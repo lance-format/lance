@@ -50,6 +50,7 @@ pub mod storage;
 pub mod transform;
 pub mod utils;
 pub mod v3;
+pub mod vamana;
 pub mod warp;
 
 use super::pb;
