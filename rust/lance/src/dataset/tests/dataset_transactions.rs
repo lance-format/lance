@@ -6292,6 +6292,7 @@ mod composite {
                     metric_type: VectorMetricType::L2.into(),
                     target_partition_size,
                     hnsw_index_config: None,
+                    vamana_index_config: None,
                     compression: Some(Compression::Flat(FlatCompression {})),
                     runtime_hints: Default::default(),
                 })

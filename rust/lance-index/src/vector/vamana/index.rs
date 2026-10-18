@@ -17,6 +17,7 @@ use lance_linalg::distance::DistanceType;
 use super::build::build_partition;
 use super::entry_points::train_entry_points;
 use super::graph::{Adjacency, LoadedGraph, PartitionGraph, neighbor_item_field};
+use super::incremental::{self, build_incremental};
 use super::params::{VAMANA_FORMAT_VERSION, VamanaBuildParams, VamanaMetadata, VamanaQueryParams};
 use super::search::{Comparisons, StopRule};
 use super::walk::{Admission, WalkParams, Walked, walk, with_scratch};
@@ -229,7 +230,10 @@ impl Vamana {
         // A store that does not match the graph, such as one remapped through
         // a fragment-reuse index while the graph was not, is scored directly.
         let num_vertices = self.len();
-        if storage.len() != num_vertices {
+        // Some filters enforce constraints beyond their row mask.
+        if storage.len() != num_vertices
+            || (!prefilter.is_empty() && !prefilter.is_mask_equivalent())
+        {
             let passing = if prefilter.is_empty() {
                 (0..storage.len() as u64).collect()
             } else {
@@ -484,6 +488,19 @@ impl IvfSubIndex for Vamana {
         let built = build_partition(storage, &params, VAMANA_SEED, &Comparisons::default())?;
         let entry_points = train_entry_points(storage, VAMANA_SEED)?;
         Self::from_graph(&built.graph, built.medoid, entry_points, params)
+    }
+
+    fn may_extend(vertices: usize, matched: usize, num_rows: usize) -> bool {
+        incremental::may_extend(vertices, matched, num_rows)
+    }
+
+    fn index_vectors_incremental(
+        base: &Self,
+        storage: &impl VectorStore,
+        base_rows: usize,
+        params: Self::BuildParams,
+    ) -> Result<Self> {
+        build_incremental(base, storage, base_rows, params)
     }
 
     fn remap(&self, mapping: &RowAddrRemap, store: &impl VectorStore) -> Result<Self> {
@@ -1068,11 +1085,31 @@ mod tests {
         refused(build_incremental(&index, &dot, 40, params()), "not dot");
     }
 
-    #[test]
-    fn a_prefilter_that_passes_nothing_returns_nothing() {
+    // A custom predicate can reject rows even when its mask allows every row.
+    struct RejectAll;
+
+    #[async_trait::async_trait]
+    impl PreFilter for RejectAll {
+        async fn wait_for_ready(&self) -> Result<()> {
+            Ok(())
+        }
+        fn is_empty(&self) -> bool {
+            false
+        }
+        fn mask(&self) -> Arc<RowAddrMask> {
+            Arc::new(RowAddrMask::default())
+        }
+        fn filter_row_ids<'a>(&self, _: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+            Vec::new()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::mask(mask_filter(RowAddrMask::allow_nothing()))]
+    #[case::predicate(Arc::new(RejectAll))]
+    fn a_prefilter_that_passes_nothing_returns_nothing(#[case] prefilter: Arc<dyn PreFilter>) {
         let (storage, queries) = flat_fixture(300, 1);
         let index = Vamana::index_vectors(&storage, params()).unwrap();
-        let prefilter = mask_filter(RowAddrMask::allow_nothing());
         assert!(
             search(
                 &index,

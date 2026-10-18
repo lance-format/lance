@@ -283,6 +283,9 @@ pub(in crate::index::vector) async fn build_ivf_index<
         };
     let existing_sources =
         existing_sources[existing_sources.len().saturating_sub(count)..].to_vec();
+    if S::name() == lance_index::vector::vamana::Vamana::name() {
+        super::super::vamana::segments::check_graph_params(&existing_sources)?;
+    }
     progress.stage_complete("train_ivf").await?;
     progress.stage_start("train_quantizer", None, "").await?;
     let quantizer = match quantizer {
@@ -776,6 +779,8 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         let reuse_graphs = S::name() == HNSW::name()
             && Q::quantization_type() != QuantizationType::Rabit
             && !options.optimize_options.as_ref().is_some_and(|o| o.retrain);
+        let reuse_vamana = S::name() == lance_index::vector::vamana::Vamana::name()
+            && !options.optimize_options.as_ref().is_some_and(|o| o.retrain);
         let old_partition_ids = Arc::new(old_partition_ids.to_vec());
         stream::iter(0..ivf.num_partitions())
             .map(move |partition| {
@@ -793,6 +798,7 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
                         }
                         None => Vec::new(),
                     };
+                    let mut reassigned = false;
                     if !reassign_ids.is_empty() {
                         for batch in &mut batches {
                             let ids = batch
@@ -806,18 +812,31 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
                                     .iter()
                                     .map(|id| Some(!reassign_ids.contains(*id))),
                             );
+                            reassigned |= keep.true_count() != batch.num_rows();
                             *batch = arrow::compute::filter_record_batch(batch, &keep)?;
                         }
                     }
                     let (new_batches, loss) =
                         take_partition_batches(partition, &[], Some(reader.as_ref())).await?;
                     batches.extend(new_batches);
-                    let graphs = if let Some(old_partition) = old_partition.filter(|_| reuse_graphs)
-                    {
-                        load_partition_graphs::<S, Q>(old_partition, &sources, &reassign_ids)
-                            .await?
-                    } else {
-                        Vec::new()
+                    let graphs = match old_partition {
+                        Some(old) if reuse_graphs => {
+                            let graphs =
+                                load_partition_graphs::<S, Q>(old, &sources, &reassign_ids).await?;
+                            if graphs.is_empty() {
+                                PartitionGraphs::Rebuild
+                            } else {
+                                PartitionGraphs::Hnsw(graphs)
+                            }
+                        }
+                        // The old rows must still form the prefix used to match Vamana vertices.
+                        Some(old) if reuse_vamana && !reassigned => {
+                            let rows = batches.iter().map(RecordBatch::num_rows).sum();
+                            super::super::vamana::merge::merge_base::<S, Q>(&sources, old, rows)
+                                .await?
+                                .map_or(PartitionGraphs::Rebuild, PartitionGraphs::Vamana)
+                        }
+                        _ => PartitionGraphs::Rebuild,
                     };
                     spawn_cpu(move || {
                         Ok(Budgeted::untracked(PartitionBuildResult::built(
@@ -1487,8 +1506,8 @@ pub(super) fn build_partition_fn<S: IvfSubIndex + 'static, Q: Quantization + 'st
         if num_rows == 0 {
             return Ok(None);
         }
-        let (storage, sub_index) = if old_graphs.is_empty() {
-            build_index::<S, Q>(
+        let (storage, sub_index) = match old_graphs {
+            PartitionGraphs::Rebuild | PartitionGraphs::Vamana(_) => build_index::<S, Q>(
                 distance_type,
                 quantizer.clone(),
                 sub_index_params.clone(),
@@ -1496,9 +1515,13 @@ pub(super) fn build_partition_fn<S: IvfSubIndex + 'static, Q: Quantization + 'st
                 column.clone(),
                 frag_reuse_index.clone(),
                 centroids.as_ref().map(|c| c.value(partition_id)),
-            )?
-        } else {
-            merge_partition_graphs::<S, Q>(
+                if let PartitionGraphs::Vamana(base) = old_graphs {
+                    Some(base)
+                } else {
+                    None
+                },
+            )?,
+            PartitionGraphs::Hnsw(old_graphs) => merge_partition_graphs::<S, Q>(
                 distance_type,
                 quantizer.clone(),
                 sub_index_params.clone(),
@@ -1506,7 +1529,7 @@ pub(super) fn build_partition_fn<S: IvfSubIndex + 'static, Q: Quantization + 'st
                 column.clone(),
                 frag_reuse_index.clone(),
                 old_graphs,
-            )?
+            )?,
         };
         BuiltPartition::new::<S, Q>(storage, sub_index, loss).map(Some)
     })
@@ -1522,6 +1545,7 @@ pub(super) fn build_index<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     column: String,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     centroid: Option<ArrayRef>,
+    base: Option<super::super::vamana::merge::MergeBase>,
 ) -> Result<(Q::Storage, S)> {
     let frag_reuse_index = frag_reuse_index
         .map(|index| Arc::new(CompactFragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
@@ -1535,7 +1559,10 @@ pub(super) fn build_index<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             &storage.clone().with_centroid(centroid.as_ref())?,
             sub_index_params,
         )?,
-        None => S::index_vectors(&storage, sub_index_params)?,
+        None => match base {
+            Some(base) => super::super::vamana::merge::extend(base, &storage, sub_index_params)?,
+            None => S::index_vectors(&storage, sub_index_params)?,
+        },
     };
 
     Ok((storage.with_f32_l2(F32L2Kernel::Standard), sub_index))
@@ -1642,6 +1669,7 @@ pub(super) fn merge_partition_graphs<S: IvfSubIndex + 'static, Q: Quantization +
             batches,
             column.clone(),
             frag_reuse_index.clone(),
+            None,
             None,
         )
     };

@@ -1630,6 +1630,9 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
         let type_id = match self.sub_index_type {
             SubIndexType::Flat => std::any::TypeId::of::<IVFIndex<FlatIndex, Q>>(),
             SubIndexType::Hnsw => std::any::TypeId::of::<IVFIndex<HNSW, Q>>(),
+            SubIndexType::Vamana => {
+                std::any::TypeId::of::<IVFIndex<lance_index::vector::vamana::Vamana, Q>>()
+            }
         };
         let model = super::VectorSegmentModelRef::from_parts(
             type_id,
@@ -1727,6 +1730,17 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
                 }
                 SubIndexType::Hnsw => {
                     reconstruct_typed::<HNSW, Q>(
+                        self,
+                        storage,
+                        file_metadata_cache,
+                        index_cache,
+                        frag_reuse_index,
+                        context,
+                    )
+                    .await
+                }
+                SubIndexType::Vamana => {
+                    reconstruct_typed::<lance_index::vector::vamana::Vamana, Q>(
                         self,
                         storage,
                         file_metadata_cache,
@@ -4155,6 +4169,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
             (SubIndexType::Hnsw, QuantizationType::Flat)
             | (SubIndexType::Hnsw, QuantizationType::FlatBin) => IndexType::IvfHnswFlat,
             (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::IvfHnswRq,
+            (SubIndexType::Vamana, quantization_type) => {
+                crate::index::vector::vamana::index_type(quantization_type)
+            }
         }
     }
 

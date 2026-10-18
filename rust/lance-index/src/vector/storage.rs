@@ -1619,10 +1619,8 @@ struct AttachSchemas {
     partition: OnceLock<SchemaRef>,
 }
 
-/// The name a vector index auxiliary file gives its identity column at
-/// `index_version`: [`ROW_ADDR`] from
-/// [`VECTOR_ROW_ADDR_DOMAIN_VERSION`] onward, because a row address is what
-/// such a segment holds, and [`ROW_ID`] below it.
+/// The identity column is the physical address from version 4 onward,
+/// except for version 5, which stores logical row IDs for Vamana.
 ///
 /// This is the single rule both sides go through: a build picks the column
 /// from the version it will be stamped with, and a reader checks what it
@@ -1630,7 +1628,9 @@ struct AttachSchemas {
 /// `u64` either way, so without that check a disagreement would be read as
 /// the wrong numbering system rather than reported.
 pub fn identity_column_for_version(index_version: u32) -> &'static str {
-    if index_version >= VECTOR_ROW_ADDR_DOMAIN_VERSION {
+    if index_version >= VECTOR_ROW_ADDR_DOMAIN_VERSION
+        && index_version != crate::IVF_VAMANA_INDEX_VERSION
+    {
         ROW_ADDR
     } else {
         ROW_ID

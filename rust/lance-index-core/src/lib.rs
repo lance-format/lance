@@ -111,6 +111,9 @@ pub enum IndexType {
     IvfHnswFlat = 106,
     IvfRq = 107,
     IvfHnswRq = 108,
+    IvfVamanaFlat = 190,
+    IvfVamanaSq = 191,
+    IvfVamanaPq = 192,
 }
 
 impl std::fmt::Display for IndexType {
@@ -136,6 +139,9 @@ impl std::fmt::Display for IndexType {
             Self::IvfHnswFlat => write!(f, "IVF_HNSW_FLAT"),
             Self::IvfRq => write!(f, "IVF_RQ"),
             Self::IvfHnswRq => write!(f, "IVF_HNSW_RQ"),
+            Self::IvfVamanaFlat => write!(f, "IVF_VAMANA_FLAT"),
+            Self::IvfVamanaSq => write!(f, "IVF_VAMANA_SQ"),
+            Self::IvfVamanaPq => write!(f, "IVF_VAMANA_PQ"),
         }
     }
 }
@@ -167,6 +173,9 @@ impl TryFrom<i32> for IndexType {
             v if v == Self::IvfHnswFlat as i32 => Ok(Self::IvfHnswFlat),
             v if v == Self::IvfRq as i32 => Ok(Self::IvfRq),
             v if v == Self::IvfHnswRq as i32 => Ok(Self::IvfHnswRq),
+            v if v == Self::IvfVamanaFlat as i32 => Ok(Self::IvfVamanaFlat),
+            v if v == Self::IvfVamanaSq as i32 => Ok(Self::IvfVamanaSq),
+            v if v == Self::IvfVamanaPq as i32 => Ok(Self::IvfVamanaPq),
             _ => Err(Error::invalid_input_source(
                 format!("the input value {} is not a valid IndexType", value).into(),
             )),
@@ -198,6 +207,9 @@ impl TryFrom<&str> for IndexType {
             "IVF_HNSW_SQ" => Ok(Self::IvfHnswSq),
             "IVF_HNSW_PQ" => Ok(Self::IvfHnswPq),
             "IVF_HNSW_RQ" => Ok(Self::IvfHnswRq),
+            "IVF_VAMANA_FLAT" => Ok(Self::IvfVamanaFlat),
+            "IVF_VAMANA_SQ" => Ok(Self::IvfVamanaSq),
+            "IVF_VAMANA_PQ" => Ok(Self::IvfVamanaPq),
             "FragmentReuse" => Ok(Self::FragmentReuse),
             "MemWal" => Ok(Self::MemWal),
             _ => Err(Error::invalid_input(format!(
@@ -238,6 +250,9 @@ impl IndexType {
                 | Self::IvfSq
                 | Self::IvfRq
                 | Self::IvfHnswRq
+                | Self::IvfVamanaFlat
+                | Self::IvfVamanaSq
+                | Self::IvfVamanaPq
         )
     }
 
@@ -250,7 +265,7 @@ impl IndexType {
     /// Indices which higher version than these will be ignored for compatibility,
     /// This would happen when creating index in a newer version of Lance,
     /// but then opening the index in older version of Lance
-    pub fn version(&self) -> i32 {
+    pub const fn version(&self) -> i32 {
         match self {
             Self::Scalar => 0,
             Self::BTree => 0,
@@ -286,6 +301,7 @@ impl IndexType {
             | Self::IvfHnswFlat
             | Self::IvfRq
             | Self::IvfHnswRq => VECTOR_ROW_ADDR_DOMAIN_VERSION as i32,
+            Self::IvfVamanaFlat | Self::IvfVamanaSq | Self::IvfVamanaPq => 6,
         }
     }
 
@@ -297,11 +313,12 @@ impl IndexType {
     /// that understood the subtype and is labelled with the version it had
     /// before the row-address migration. Only vector types differ from
     /// [`Self::version`]; every other type answers the same as that.
-    pub fn row_id_domain_version(&self) -> i32 {
+    pub const fn row_id_domain_version(&self) -> i32 {
         match self {
             // Released readers accept vector versions up to 2 and cannot tell
             // subtypes apart, so 3 makes them skip IVF_HNSW_RQ.
             Self::IvfHnswRq => 3,
+            Self::IvfVamanaFlat | Self::IvfVamanaSq | Self::IvfVamanaPq => 5,
             Self::IvfRq => 2,
             Self::Vector
             | Self::IvfFlat
@@ -331,6 +348,7 @@ impl IndexType {
             Self::IvfHnswSq => 1 << 20,
             Self::IvfHnswPq => 1 << 20,
             Self::IvfHnswRq => 1 << 20,
+            Self::IvfVamanaFlat | Self::IvfVamanaSq | Self::IvfVamanaPq => 1 << 20,
             _ => 8192,
         }
     }
@@ -347,6 +365,9 @@ impl IndexType {
             Self::IvfHnswFlat,
             Self::IvfRq,
             Self::IvfHnswRq,
+            Self::IvfVamanaFlat,
+            Self::IvfVamanaSq,
+            Self::IvfVamanaPq,
         ]
         .into_iter()
         .map(|index_type| index_type.version() as u32)
@@ -377,7 +398,10 @@ impl IndexType {
             | Self::IvfHnswPq
             | Self::IvfHnswFlat
             | Self::IvfRq
-            | Self::IvfHnswRq => url.ends_with("VectorIndexDetails"),
+            | Self::IvfHnswRq
+            | Self::IvfVamanaFlat
+            | Self::IvfVamanaSq
+            | Self::IvfVamanaPq => url.ends_with("VectorIndexDetails"),
         }
     }
 }

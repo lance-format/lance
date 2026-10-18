@@ -777,6 +777,9 @@ struct ShardInfo {
     partition_offsets: Vec<usize>,
     total_rows: usize,
     row_filter: Option<Arc<OldIndexDataFilter>>,
+    // A Vamana scalar-code shard's own metadata, and how its codes are re-encoded.
+    scalar_metadata: Option<ScalarQuantizationMetadata>,
+    recode: Option<crate::vector::vamana::shards::ScalarRecode>,
 }
 
 // This is the combined decoded payload target across all shard buffers.
@@ -1233,7 +1236,7 @@ async fn read_shard_window_partitions(
     Ok(per_partition_batches)
 }
 
-fn filter_batch_to_owned_rows(
+pub(crate) fn filter_batch_to_owned_rows(
     batch: &RecordBatch,
     row_filter: &OldIndexDataFilter,
 ) -> Result<RecordBatch> {
@@ -1267,6 +1270,10 @@ fn filter_batch_to_owned_rows(
 /// segments share the same quantizer/codebook and distance type; it reuses the
 /// first encountered metadata. SQ models with different dimensions, bit widths,
 /// or bounds are rejected because codes are copied without requantization.
+///
+/// IVF_VAMANA_* storage merges too. Its product codes stay row-major, and
+/// the codes of IVF_VAMANA_SQ shards, which each train their own bounds, are
+/// re-encoded to bounds the shards share.
 pub async fn merge_partial_vector_auxiliary_files(
     storage: &lance_io::storage::Storage,
     aux_paths: &[lance_io::storage::Path],
@@ -1447,6 +1454,9 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     "IVF_HNSW_PQ" => SupportedIvfIndexType::IvfHnswPq,
                     "IVF_HNSW_SQ" => SupportedIvfIndexType::IvfHnswSq,
                     "IVF_HNSW_RQ" => SupportedIvfIndexType::IvfHnswRq,
+                    "IVF_VAMANA_FLAT" => SupportedIvfIndexType::IvfVamanaFlat,
+                    "IVF_VAMANA_PQ" => SupportedIvfIndexType::IvfVamanaPq,
+                    "IVF_VAMANA_SQ" => SupportedIvfIndexType::IvfVamanaSq,
                     other => {
                         return Err(Error::index(format!(
                             "Unsupported index type in shard index.idx: {}",
@@ -1518,6 +1528,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         // Preserve the historical fallback while keeping the writer boundary exact.
         let fv = format_version.unwrap_or(ConcreteFileVersion::V2_0);
 
+        let mut scalar_metadata = None;
         match idx_type {
             SupportedIvfIndexType::IvfSq => {
                 // Handle Scalar Quantization (SQ) storage for IVF_SQ
@@ -1812,7 +1823,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     v2w_opt = Some(w);
                 }
             }
-            SupportedIvfIndexType::IvfHnswFlat => {
+            SupportedIvfIndexType::IvfHnswFlat | SupportedIvfIndexType::IvfVamanaFlat => {
                 // Treat HNSW_FLAT storage the same as FLAT and preserve the actual flat item dtype.
                 let schema_arrow: ArrowSchema = reader.schema().as_ref().into();
                 let Some(flat_field) = schema_arrow
@@ -1853,7 +1864,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     v2w_opt = Some(w);
                 }
             }
-            SupportedIvfIndexType::IvfHnswPq => {
+            SupportedIvfIndexType::IvfHnswPq | SupportedIvfIndexType::IvfVamanaPq => {
                 // Treat HNSW_PQ storage the same as PQ: reuse PQ metadata and schema creation
                 let pm_json = if let Some(pm_json) =
                     reader.metadata().file_schema.metadata.get(PQ_METADATA_KEY)
@@ -1943,7 +1954,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 }
                 if v2w_opt.is_none() {
                     let mut pm_for_unified = pm.clone();
-                    pm_for_unified.transposed = true;
+                    pm_for_unified.transposed = idx_type != SupportedIvfIndexType::IvfVamanaPq;
                     let w = init_writer_for_pq(
                         storage,
                         &aux_out,
@@ -1956,7 +1967,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     v2w_opt = Some(w);
                 }
             }
-            SupportedIvfIndexType::IvfHnswSq => {
+            SupportedIvfIndexType::IvfHnswSq | SupportedIvfIndexType::IvfVamanaSq => {
                 // Treat HNSW_SQ storage the same as SQ: reuse SQ metadata and schema creation
                 let sq_json = if let Some(sq_json) =
                     reader.metadata().file_schema.metadata.get(SQ_METADATA_KEY)
@@ -2000,7 +2011,8 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     return Err(Error::index("Dimension mismatch across shards".to_string()));
                 }
                 if let Some(expected) = &sq_meta {
-                    if expected != &sq_meta_parsed {
+                    if idx_type != SupportedIvfIndexType::IvfVamanaSq && expected != &sq_meta_parsed
+                    {
                         return Err(Error::index(format!(
                             "SQ quantizer metadata mismatch across shards: expected {expected:?}, got {sq_meta_parsed:?}"
                         )));
@@ -2020,6 +2032,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     .await?;
                     v2w_opt = Some(w);
                 }
+                scalar_metadata = Some(sq_meta_parsed);
             }
         }
 
@@ -2043,6 +2056,8 @@ async fn merge_partial_vector_auxiliary_files_with_config(
             partition_offsets,
             total_rows: running_offset,
             row_filter: row_filters.map(|filters| Arc::new(filters[idx].clone())),
+            scalar_metadata,
+            recode: None,
         });
         progress
             .stage_progress("read_shard_metadata", idx as u64 + 1)
@@ -2060,6 +2075,40 @@ async fn merge_partial_vector_auxiliary_files_with_config(
     let nlist = nlist_opt.ok_or_else(|| Error::index("Missing IVF partition count".to_string()))?;
     let idx_type_final = detected_index_type
         .ok_or_else(|| Error::index("Unable to detect index type".to_string()))?;
+    // IVF_VAMANA_SQ shards each train their own scalar bounds; all are re-encoded to bounds
+    // they share.
+    if idx_type_final == SupportedIvfIndexType::IvfVamanaSq {
+        let mut shards = Vec::with_capacity(shard_infos.len());
+        for shard in &shard_infos {
+            let metadata = shard.scalar_metadata.clone().ok_or_else(|| {
+                Error::index("SQ metadata missing from an IVF_VAMANA_SQ shard".to_string())
+            })?;
+            let kept = crate::vector::vamana::shards::keeps_rows(
+                shard.reader.as_ref(),
+                shard.total_rows,
+                shard.row_filter.as_deref(),
+            )
+            .await?;
+            shards.push((metadata, kept));
+        }
+        if let Some((shared, recodes)) = crate::vector::vamana::shards::ScalarRecode::plan(&shards)?
+        {
+            let writer = v2w_opt
+                .as_mut()
+                .ok_or_else(|| Error::index("Failed to initialize unified writer".to_string()))?;
+            let dt = distance_type
+                .ok_or_else(|| Error::index(format!("Missing {} in shard", DISTANCE_TYPE_KEY)))?;
+            init_writer_for_storage(
+                writer,
+                dt,
+                &serde_json::to_string(&shared)?,
+                SQ_METADATA_KEY,
+            )?;
+            for (shard, recode) in shard_infos.iter_mut().zip(recodes) {
+                shard.recode = recode;
+            }
+        }
+    }
 
     let total_rows = accumulated_lengths
         .iter()
@@ -2303,7 +2352,21 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     let retained = read_ahead.as_mut().and_then(|(buffers, rows)| {
                         buffers.get_mut(shard_id).map(|buffer| (buffer, *rows))
                     });
-                    let written = if let Some((buffer, rows)) = retained {
+                    let written = if let Some(recode) = shard.recode.as_ref() {
+                        let schema: ArrowSchema = shard.reader.schema().as_ref().into();
+                        let (batch_rows, readahead) =
+                            non_transformed_stream_read_params(&schema, memory_config);
+                        crate::vector::vamana::shards::write_recoded_partition_rows(
+                            shard.reader.as_ref(),
+                            writer,
+                            offset..offset + source_len,
+                            shard.row_filter.as_deref(),
+                            recode,
+                            batch_rows,
+                            readahead,
+                        )
+                        .await?
+                    } else if let Some((buffer, rows)) = retained {
                         buffer
                             .write_partition(shard, writer, range, rows, memory_config)
                             .await?

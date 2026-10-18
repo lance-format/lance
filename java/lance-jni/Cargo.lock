@@ -4053,6 +4053,7 @@ dependencies = [
  "lance-table",
  "lance-table-runtime",
  "lance-tokenizer",
+ "libc",
  "log",
  "metrics",
  "moka",

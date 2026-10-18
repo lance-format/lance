@@ -279,6 +279,7 @@ impl VectorQuerySummary {
             (SubIndexType::Hnsw, QuantizationType::Product) => IndexType::IvfHnswPq,
             (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
             (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::IvfHnswRq,
+            (SubIndexType::Vamana, q) => super::super::vamana::index_type(q),
         }
     }
 }

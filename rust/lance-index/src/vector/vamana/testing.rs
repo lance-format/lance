@@ -241,6 +241,10 @@ impl PreFilter for MaskFilter {
         false
     }
 
+    fn is_mask_equivalent(&self) -> bool {
+        true
+    }
+
     fn mask(&self) -> Arc<RowAddrMask> {
         self.0.clone()
     }

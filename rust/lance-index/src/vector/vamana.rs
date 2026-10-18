@@ -8,8 +8,6 @@
 //! algorithm of the DiskANN paper, kept up to date through compaction with
 //! FreshVamana's delete consolidation, and extended in place when new rows are
 //! merged into a partition.
-//!
-//! This module exists only in the Vamana fork of Lance.
 
 pub mod build;
 pub mod consolidate;
@@ -21,6 +19,7 @@ pub mod insert;
 pub mod params;
 pub mod remap;
 pub mod search;
+pub(crate) mod shards;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod walk;

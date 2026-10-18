@@ -253,7 +253,7 @@ impl IndexDetailsType {
         }
     }
 
-    fn row_address_version(self) -> Option<i32> {
+    fn row_address_version(self, version: i32) -> Option<i32> {
         use IndexDetailsType::*;
 
         // These are the persisted format versions at which each index began
@@ -266,10 +266,9 @@ impl IndexDetailsType {
             // bumps unrelated to domain; see
             // `lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION`.
             Inverted => Some(4),
-            // Vector's versions 1-3 distinguished vector subtypes from one
-            // another rather than tracking a domain; every subtype migrated at
-            // once, so one threshold covers them all. See
-            // `lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION`.
+            // Vamana was added after the migration. Its first version still
+            // stores logical IDs and its next version stores addresses.
+            Vector if version == 5 => None,
             Vector => Some(4),
         }
     }
@@ -291,10 +290,13 @@ impl IndexDetailsType {
     }
 }
 
-fn details_capabilities(details: &prost_types::Any) -> Option<IndexDetailsCapabilities> {
+fn details_capabilities(
+    details: &prost_types::Any,
+    version: i32,
+) -> Option<IndexDetailsCapabilities> {
     if let Some(kind) = IndexDetailsType::from_url(&details.type_url) {
         return Some(IndexDetailsCapabilities {
-            row_address_version: kind.row_address_version(),
+            row_address_version: kind.row_address_version(version),
             supports_eager_remap: kind.supports_eager_remap(),
         });
     }
@@ -337,7 +339,7 @@ fn row_id_domain(details: &prost_types::Any, mut version: i32) -> Option<RowIdDo
         if kind != Some(IndexDetailsType::Json) || version != 0 {
             let caps = match kind {
                 Some(kind) => IndexDetailsCapabilities {
-                    row_address_version: kind.row_address_version(),
+                    row_address_version: kind.row_address_version(version),
                     supports_eager_remap: kind.supports_eager_remap(),
                 },
                 None => plugin_details_capabilities(&current.type_url)?,
@@ -383,7 +385,7 @@ fn row_id_domain(details: &prost_types::Any, mut version: i32) -> Option<RowIdDo
 /// index (e.g. JSON) can classify the target index it holds, which has details and
 /// a version but no [`IndexMetadata`] of its own.
 pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i32) -> bool {
-    details_capabilities(details)
+    details_capabilities(details, index_version)
         .and_then(|caps| caps.row_address_version)
         .is_some_and(|version| index_version >= version)
 }
@@ -543,7 +545,7 @@ impl IndexMetadata {
                 Some(IndexDetailsType::BTree | IndexDetailsType::Bitmap)
             );
         }
-        details_capabilities(details).is_some_and(|caps| {
+        details_capabilities(details, self.index_version).is_some_and(|caps| {
             caps.supports_eager_remap
                 && caps
                     .row_address_version

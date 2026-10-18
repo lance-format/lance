@@ -3325,8 +3325,7 @@ impl Dataset {
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         let metric = MetricType::try_from(metric.to_lowercase().as_str())
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        validate_vector_index(index_type, metric, &field.data_type())
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+        validate_vector_index(index_type, metric, &field.data_type()).infer_error()
     }
 
     #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]
@@ -3370,6 +3369,7 @@ impl Dataset {
             "FM" => IndexType::Fm,
             "IVF_FLAT" | "IVF_PQ" | "IVF_SQ" | "IVF_RQ" | "IVF_HNSW_FLAT" | "IVF_HNSW_PQ"
             | "IVF_HNSW_SQ" | "IVF_HNSW_RQ" => IndexType::Vector,
+            "IVF_VAMANA_FLAT" | "IVF_VAMANA_PQ" | "IVF_VAMANA_SQ" => IndexType::Vector,
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "Index type '{index_type}' is not supported."
@@ -5799,9 +5799,9 @@ fn prepare_vector_index_params(
         if let Some(rate) = kwargs.get_item("sq_sample_rate")?
             && !rate.is_none()
         {
-            if !matches!(index_type, "IVF_SQ" | "IVF_HNSW_SQ") {
+            if !matches!(index_type, "IVF_SQ" | "IVF_HNSW_SQ" | "IVF_VAMANA_SQ") {
                 return Err(PyValueError::new_err(
-                    "sq_sample_rate requires an IVF_SQ or IVF_HNSW_SQ index",
+                    "sq_sample_rate requires an IVF_SQ or IVF_HNSW_SQ index, or IVF_VAMANA_SQ",
                 ));
             }
             if rate.is_instance_of::<PyBool>() {
@@ -5953,6 +5953,9 @@ fn prepare_vector_index_params(
             let num_bits: u8 = extract_in_range("num_bits", &n)?;
             pq_params.num_bits = num_bits as usize;
             rq_params.num_bits = num_bits;
+            if index_type == "IVF_VAMANA_SQ" {
+                sq_params.num_bits = u16::from(num_bits);
+            }
         };
 
         if let Some(n) = kwargs.get_item("num_sub_vectors")? {
@@ -6036,6 +6039,12 @@ fn prepare_vector_index_params(
             hnsw_params,
             rq_params,
         ))),
+        "IVF_VAMANA_FLAT" | "IVF_VAMANA_PQ" | "IVF_VAMANA_SQ" => {
+            crate::vamana::vector_index_params(
+                index_type, m_type, ivf_params, pq_params, sq_params, kwargs,
+            )
+            .map(Box::new)
+        }
 
         _ => Err(PyValueError::new_err(format!(
             "Index type '{index_type}' is not supported."
