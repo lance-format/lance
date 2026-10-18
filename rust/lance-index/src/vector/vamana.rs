@@ -9,6 +9,7 @@
 //! FreshVamana's delete consolidation, and extended in place when new rows are
 //! merged into a partition.
 
+pub(crate) mod batch;
 pub mod build;
 pub mod consolidate;
 pub mod entry_points;
