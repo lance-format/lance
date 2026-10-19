@@ -653,6 +653,7 @@ mod tests {
             approx_mode: super::super::ApproxMode::Accurate,
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         }
     }
 

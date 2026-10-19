@@ -1928,6 +1928,7 @@ async fn test_quantized_batch_rabit_partition_reservations(
         approx_mode: ApproxMode::Accurate,
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     };
     let actual = reloaded.search(&query).await.unwrap();
     assert_eq!(actual.num_rows(), query.k);

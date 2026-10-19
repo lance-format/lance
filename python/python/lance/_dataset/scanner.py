@@ -977,6 +977,7 @@ def _build_vector_search_query(
     refine_metric: Optional[str] = None,
     warp_imputation_rank: Optional[int] = None,
     rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
+    stop_margin: Optional[float] = None,
 ) -> dict:
     """Configure nearest neighbor search.
 
@@ -1092,6 +1093,10 @@ def _build_vector_search_query(
         or 100,000 when ``k`` exceeds 100, beyond that. It is not a latency knob:
         it reads no extra data. Larger values impute lower similarities, so
         documents that only some query tokens observe rank lower.
+    stop_margin: float, optional
+        Nonnegative relative distance beyond the k-th neighbor at which a
+        Vamana walk may stop. The ef parameter still caps its search list.
+        Other index types ignore it.
     rq_graph_scoring: {"multi_bit", "one_bit_rerank"}, default "multi_bit"
         How an IVF_HNSW_RQ graph search scores the nodes it visits. Other index
         types ignore this setting. ``multi_bit`` scores every visited node with
@@ -1205,6 +1210,7 @@ def _build_vector_search_query(
         "query_parallelism": query_parallelism,
         "approx_mode": approx_mode,
         "rq_graph_scoring": rq_graph_scoring,
+        "stop_margin": stop_margin,
         "search_effort": search_effort,
         "distance_range": distance_range,
         "warp_imputation_rank": warp_imputation_rank,
@@ -1711,6 +1717,7 @@ class ScannerBuilder:
         refine_metric: Optional[str] = None,
         warp_imputation_rank: Optional[int] = None,
         rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
+        stop_margin: Optional[float] = None,
     ) -> ScannerBuilder:
         """Configure nearest neighbor search.
 
@@ -1808,6 +1815,10 @@ class ScannerBuilder:
             or 100,000 when ``k`` exceeds 100, beyond that. It is not a latency knob:
             it reads no extra data. Larger values impute lower similarities, so
             documents that only some query tokens observe rank lower.
+        stop_margin: float, optional
+            Nonnegative relative distance beyond the k-th neighbor at which a
+            Vamana walk may stop. The ef parameter still caps its search list.
+            Other index types ignore it.
         rq_graph_scoring: {"multi_bit", "one_bit_rerank"}, default "multi_bit"
             How an IVF_HNSW_RQ graph search scores the nodes it visits. Other index
             types ignore this setting. ``multi_bit`` scores every visited node with
@@ -1851,6 +1862,7 @@ class ScannerBuilder:
             refine_q=refine_q,
             refine_metric=refine_metric,
             rq_graph_scoring=rq_graph_scoring,
+            stop_margin=stop_margin,
         )
         return self
 

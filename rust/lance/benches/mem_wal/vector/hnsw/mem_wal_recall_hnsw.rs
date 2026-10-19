@@ -593,6 +593,7 @@ async fn run_checkpoint(
                     approx_mode: Default::default(),
                     segment_ef: Default::default(),
                     rq_graph_scoring: Default::default(),
+                    adaptive_stop: None,
                 };
                 // IVFIndex::search is intentionally unimplemented (top-level does
                 // partition-aware search); replicate the ANN exec node: pick the

@@ -2442,6 +2442,7 @@ pub(in crate::index::vector) mod tests {
                     approx_mode: Default::default(),
                     segment_ef: Default::default(),
                     rq_graph_scoring: Default::default(),
+                    adaptive_stop: None,
                 };
                 let results = index
                     .search_in_partition(
@@ -3054,6 +3055,7 @@ pub(in crate::index::vector) mod tests {
                 approx_mode: Default::default(),
                 segment_ef: Default::default(),
                 rq_graph_scoring: Default::default(),
+                adaptive_stop: None,
             };
             let (partitions, _) = index.find_partitions(&query)?;
             let result = index
@@ -3227,6 +3229,7 @@ pub(in crate::index::vector) mod tests {
                 approx_mode: Default::default(),
                 segment_ef: Default::default(),
                 rq_graph_scoring: Default::default(),
+                adaptive_stop: None,
             };
             let (partitions, distances) = index.find_partitions(&query)?;
             query.dist_q_c = distances.value(0);
@@ -3645,6 +3648,7 @@ pub(in crate::index::vector) mod tests {
                     approx_mode: Default::default(),
                     segment_ef: Default::default(),
                     rq_graph_scoring: Default::default(),
+                    adaptive_stop: None,
                 };
                 let found = index
                     .search_in_partition(

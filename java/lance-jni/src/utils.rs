@@ -403,6 +403,9 @@ pub fn get_query(env: &mut JNIEnv, query_obj: JObject) -> Result<Option<Query>> 
             segment_ef: Default::default(),
             // Java does not expose `rq_graph_scoring` yet.
             rq_graph_scoring: Default::default(),
+            // Only the scanner reads a stop margin; this parse serves
+            // JniTestHelper.
+            adaptive_stop: None,
         };
         query.validate_search_effort()?;
         Ok(query)

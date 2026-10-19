@@ -1917,6 +1917,10 @@ impl Dataset {
                 } else {
                     None
                 };
+            let stop_margin: Option<f32> = match nearest.get_item("stop_margin")? {
+                Some(margin) if !margin.is_none() => Some(margin.extract()?),
+                _ => None,
+            };
 
             let warp_imputation_rank: Option<usize> =
                 match nearest.get_item("warp_imputation_rank")? {
@@ -1941,6 +1945,9 @@ impl Dataset {
                     }
                     if let Some(ef) = ef {
                         s = s.ef(ef);
+                    }
+                    if let Some(margin) = stop_margin {
+                        s = s.stop_margin(margin)?;
                     }
                     s = s.query_parallelism(query_parallelism);
                     s = s.approx_mode(approx_mode);

@@ -238,6 +238,7 @@ fn partition_query(column: String, key: Float32Array, k: usize, metric: Distance
         approx_mode: Default::default(),
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     }
 }
 

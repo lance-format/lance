@@ -353,6 +353,7 @@ mod tests {
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         };
 
         let params: CapturedParams = query_params_from_processed(&query, &processed_key, 9.5);

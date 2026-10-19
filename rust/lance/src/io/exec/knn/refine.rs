@@ -1161,6 +1161,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
             segment_ef: Default::default(),
         };
         let input = if scenario == "empty" {
@@ -1405,6 +1406,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
             segment_ef: Default::default(),
         };
         let mut node = BatchRefineExec::try_new(dataset, input, query, 1).unwrap();

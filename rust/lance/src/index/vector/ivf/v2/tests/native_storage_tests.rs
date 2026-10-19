@@ -38,6 +38,7 @@ pub(super) fn lazy_test_query(key: ArrayRef, k: usize, nprobes: usize) -> Query 
         approx_mode: ApproxMode::Normal,
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     }
 }
 

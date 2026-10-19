@@ -6612,6 +6612,7 @@ mod tests {
                     approx_mode: Default::default(),
                     segment_ef: Default::default(),
                     rq_graph_scoring: Default::default(),
+                    adaptive_stop: None,
                 };
                 let (partitions, _) = index.find_partitions(&query).unwrap();
                 let nearest_partition_id = partitions.value(0) as usize;

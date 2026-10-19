@@ -1478,6 +1478,7 @@ async fn test_direct_take_rejects_inexact_scalar_prefilter_overestimate() {
         approx_mode: lance_index::vector::ApproxMode::Accurate,
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     };
     let part_exec = Arc::new(
         super::ANNIvfPartitionExec::try_new(cold_ds.clone(), vec![vec_meta.uuid], query.clone())

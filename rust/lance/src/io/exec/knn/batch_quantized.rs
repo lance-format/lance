@@ -1150,6 +1150,7 @@ mod tests {
             approx_mode: Default::default(),
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         };
         let one_probe = QuantizedBatchOptions::for_query(&query, 1, 4, None, 0).unwrap();
         assert_eq!(one_probe.queries_per_chunk, 84);

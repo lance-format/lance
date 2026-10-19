@@ -293,6 +293,7 @@ fn test_query(dim: usize, minimum_nprobes: usize, query_parallelism: i32) -> Que
         dist_q_c: 0.0,
         approx_mode: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
         segment_ef: Default::default(),
     }
 }

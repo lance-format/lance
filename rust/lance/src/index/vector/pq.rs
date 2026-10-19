@@ -1673,6 +1673,7 @@ mod tests {
             approx_mode: Default::default(),
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         };
         let is_empty_threads = Arc::new(Mutex::new(Vec::new()));
         let pre_filter = Arc::new(TestPreFilter::with_thread_capture(

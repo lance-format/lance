@@ -117,6 +117,12 @@ pub struct VectorQueryProto {
     /// the field, means every segment is searched with ef (Uniform).
     #[prost(message, optional, tag = "18")]
     pub segment_ef: ::core::option::Option<SegmentEfProto>,
+    /// How far past its k-th candidate an IVF_VAMANA_* walk goes on expanding,
+    /// as a fraction of that candidate's length (adaptive beam search). Absent,
+    /// each partition's walk runs its list of ef candidates to the end. Other
+    /// index types ignore it.
+    #[prost(float, optional, tag = "100")]
+    pub stop_margin: ::core::option::Option<f32>,
 }
 impl ::prost::Name for VectorQueryProto {
     const NAME: &'static str = "VectorQueryProto";
