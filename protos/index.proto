@@ -234,7 +234,7 @@ message VectorIndexDetails {
   /* Set on an IVF_VAMANA_* index, whose partitions each hold a Vamana graph;
    * absent on every other vector index.
    */
-  optional VamanaParameters vamana_index_config = 100;
+  optional VamanaParameters vamana_index_config = 10;
 }
 
 // How the Vamana (DiskANN) graph of each IVF partition was built.

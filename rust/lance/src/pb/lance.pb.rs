@@ -121,7 +121,7 @@ pub struct VectorQueryProto {
     /// as a fraction of that candidate's length (adaptive beam search). Absent,
     /// each partition's walk runs its list of ef candidates to the end. Other
     /// index types ignore it.
-    #[prost(float, optional, tag = "100")]
+    #[prost(float, optional, tag = "19")]
     pub stop_margin: ::core::option::Option<f32>,
 }
 impl ::prost::Name for VectorQueryProto {

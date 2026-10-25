@@ -425,19 +425,19 @@ fn the_vamana_types_name_and_number_themselves() {
         (
             IndexType::IvfVamanaFlat,
             "IVF_VAMANA_FLAT",
-            190,
+            109,
             QuantizationType::Flat,
         ),
         (
             IndexType::IvfVamanaSq,
             "IVF_VAMANA_SQ",
-            191,
+            110,
             QuantizationType::Scalar,
         ),
         (
             IndexType::IvfVamanaPq,
             "IVF_VAMANA_PQ",
-            192,
+            111,
             QuantizationType::Product,
         ),
     ] {

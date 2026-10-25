@@ -111,9 +111,9 @@ pub enum IndexType {
     IvfHnswFlat = 106,
     IvfRq = 107,
     IvfHnswRq = 108,
-    IvfVamanaFlat = 190,
-    IvfVamanaSq = 191,
-    IvfVamanaPq = 192,
+    IvfVamanaFlat = 109,
+    IvfVamanaSq = 110,
+    IvfVamanaPq = 111,
 }
 
 impl std::fmt::Display for IndexType {

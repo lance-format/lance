@@ -326,7 +326,7 @@ pub struct VectorIndexDetails {
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     /// Set on an IVF_VAMANA_* index, whose partitions each hold a Vamana graph;
     /// absent on every other vector index.
-    #[prost(message, optional, tag = "100")]
+    #[prost(message, optional, tag = "10")]
     pub vamana_index_config: ::core::option::Option<VamanaParameters>,
     #[prost(oneof = "vector_index_details::Compression", tags = "4, 5, 6, 8")]
     pub compression: ::core::option::Option<vector_index_details::Compression>,
