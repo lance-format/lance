@@ -19,6 +19,7 @@ pub(super) mod hnsw_statistics;
 pub mod ivf;
 mod partition_artifact;
 pub mod pq;
+pub mod sq;
 pub mod utils;
 
 #[cfg(test)]
@@ -900,6 +901,10 @@ async fn prepare_vector_segment_build(
         ));
     }
     let index_type = params.index_type();
+
+    if let Some(StageParams::SQ(sq_params)) = stages.last() {
+        sq_params.validate(utils::get_vector_dim(dataset.schema(), column)?)?;
+    }
 
     let num_partitions = match (ivf_params0.num_partitions, ivf_params0.centroids.as_ref()) {
         (Some(num_partitions), Some(centroids)) if num_partitions != centroids.len() => {
@@ -2945,6 +2950,7 @@ fn derive_sq_params(sq_quantizer: &ScalarQuantizer) -> SQBuildParams {
     SQBuildParams {
         num_bits: sq_quantizer.num_bits(),
         sample_rate: 256, // Default
+        model: None,
     }
 }
 
