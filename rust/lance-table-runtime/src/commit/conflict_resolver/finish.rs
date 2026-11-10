@@ -63,6 +63,13 @@ impl<'a> TransactionRebase<'a> {
             // whichever manifest they land on, and its committed references
             // name coordinates that do not move.
             | Operation::CompositeOperation(_) => Ok(self.transaction),
+            Operation::AcquireLease { .. }
+            | Operation::RenewLease { .. }
+            | Operation::ReleaseLease { .. } => Err(Error::not_supported(format!(
+                "{} cannot be committed: retention lease operations are not wired into the \
+                 commit path yet",
+                self.transaction.operation.name()
+            ))),
             Operation::Unknown { .. } => Err(Error::not_supported(format!(
                 "Transaction {} has an operation written by a newer version of Lance \
                  and cannot be committed by this version",
