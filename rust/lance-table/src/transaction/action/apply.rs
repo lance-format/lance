@@ -30,6 +30,7 @@ use crate::feature_flags::{
     settings_with_prefix, validate_auto_cleanup_config, validate_written_auto_cleanup_interval,
     validate_zone_write_seeds_config,
 };
+use crate::format::RetentionLease;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
     BasePath, DataFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig, RowIdMeta,
@@ -79,6 +80,7 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
         frag_reuse: &FragReuseUpdate,
+        retention_leases: Vec<RetentionLease>,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
         // No `migration_next_row_id` escape, unlike the legacy guard in
         // `build_manifest_with_read_version`: `migrate_to_stable_row_ids`
@@ -139,6 +141,7 @@ impl Transaction {
             transaction_file_path,
             mem_wal_segments_before.as_ref(),
             read_version_state,
+            retention_leases,
         )
     }
 }
@@ -344,6 +347,7 @@ impl<'a> ApplyState<'a> {
         transaction_file_path: &str,
         mem_wal_segments_before: Option<&LogicalIndexSegments>,
         read_version_state: Option<ReadVersionState<'_>>,
+        retention_leases: Vec<RetentionLease>,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
         let current_manifest = self.current_manifest;
         let config = self.build_config;
@@ -422,6 +426,7 @@ impl<'a> ApplyState<'a> {
             false,
             // The actions do not yet say which fragments they leave untouched.
             None,
+            retention_leases,
             config,
         )?;
         // After assembly, which may promote a blob to v2.

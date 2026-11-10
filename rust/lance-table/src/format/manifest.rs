@@ -21,7 +21,9 @@ use std::sync::Arc;
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RetentionLease, RowIdMeta};
 use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
-use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
+use crate::feature_flags::{
+    FLAG_RETENTION_LEASES, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
+};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
@@ -202,6 +204,19 @@ impl Manifest {
     /// Why the stored retention lease list is invalid, if it is.
     pub(crate) fn retention_lease_error(&self) -> Option<&str> {
         self.retention_lease_error.as_deref()
+    }
+
+    /// Replace the lease list with one the caller derived, setting writer
+    /// flag 20 exactly when it is nonempty. A list read with invalid records
+    /// is replaced whole, so its decode error no longer applies.
+    pub fn set_retention_leases(&mut self, leases: Vec<RetentionLease>) {
+        if leases.is_empty() {
+            self.writer_feature_flags &= !FLAG_RETENTION_LEASES;
+        } else {
+            self.writer_feature_flags |= FLAG_RETENTION_LEASES;
+        }
+        self.retention_leases = leases;
+        self.retention_lease_error = None;
     }
 
     /// Whether this table requires independently addressed Managed Blob support.
@@ -993,6 +1008,21 @@ impl ManifestBuildConfig {
     /// The resolved manifest timestamp in nanoseconds since the Unix epoch, if set.
     pub fn timestamp_nanos(&self) -> Option<u128> {
         self.timestamp_nanos
+    }
+
+    /// The time this commit attempt judges retention lease expiry against: the
+    /// manifest timestamp, so a lease the new version drops has expired by the
+    /// time that version records. The Unix epoch when no timestamp is set, as
+    /// for the manifest timestamp itself.
+    pub fn lease_clock(&self) -> Result<DateTime<Utc>> {
+        let nanos = self.timestamp_nanos.unwrap_or(0);
+        let nanos = i64::try_from(nanos).map_err(|_| {
+            Error::invalid_input(format!(
+                "manifest timestamp {nanos} ns since the Unix epoch is out of range for a \
+                 retention lease clock"
+            ))
+        })?;
+        Ok(DateTime::from_timestamp_nanos(nanos))
     }
 
     /// Request the stable row id feature. The flag is also inherited from the
