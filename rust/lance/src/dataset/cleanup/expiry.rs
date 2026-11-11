@@ -286,13 +286,23 @@ impl VersionExpiry {
     }
 
     pub(super) fn classify(&self, version: u64, timestamp: DateTime<Utc>) -> Verdict {
+        if self.is_leased(version) {
+            return Verdict::Retained;
+        }
+        self.classify_ignoring_leases(version, timestamp)
+    }
+
+    /// True when the version would expire but a retention lease keeps it.
+    pub(super) fn is_expired_but_leased(&self, version: u64, timestamp: DateTime<Utc>) -> bool {
+        self.is_leased(version)
+            && self.classify_ignoring_leases(version, timestamp) == Verdict::Expired
+    }
+
+    fn classify_ignoring_leases(&self, version: u64, timestamp: DateTime<Utc>) -> Verdict {
         // Versions at or above the read version are current, in progress, or
         // committed since this cleanup started. Detached versions set the high
         // bit, so they are above any attached read version and never expire.
-        if version >= self.read_version
-            || self.is_leased(version)
-            || !self.legacy_policy.matches_version_filters(version)
-        {
+        if version >= self.read_version || !self.legacy_policy.matches_version_filters(version) {
             return Verdict::Retained;
         }
         let hard_expired = self.is_hard_expired(timestamp);
