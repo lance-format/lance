@@ -38,6 +38,7 @@ use roaring::RoaringBitmap;
 use tracing::instrument;
 use uuid::Uuid;
 
+use crate::dataset::RetentionLease;
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::transaction::{Operation, ReadVersionState, Transaction};
 use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
@@ -1809,6 +1810,17 @@ impl DatasetIndexExt for Dataset {
             lance_index::progress::noop_progress(),
         )
         .await
+    }
+
+    async fn commit_existing_index_segments_for_lease(
+        &mut self,
+        index_name: &str,
+        column: &str,
+        segments: Vec<impl IntoIndexSegment + Send>,
+        _lease: &RetentionLease,
+    ) -> Result<()> {
+        self.commit_existing_index_segments(index_name, column, segments)
+            .await
     }
 
     /// A decision that depends on derived coverage is made again on the latest
