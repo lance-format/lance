@@ -3469,6 +3469,44 @@ impl Dataset {
             _ => None,
         };
         let is_arrow = input_schema.is_some_and(|schema| !schema.is_instance_of::<LanceSchema>());
+
+        // The schema witness travels with each staged fragment from the writer
+        // to the committer (in memory or through pickling; it is never
+        // persisted). A fragment that carries one is validated against the
+        // snapshot this commit is based on, so a fragment written from a
+        // mismapped field-id-to-column mapping is rejected instead of silently
+        // misaligned. Each fragment validates against its own decoded witness:
+        // identical schemas can serialize differently (schema metadata is a
+        // protobuf map), so the payloads themselves are never compared.
+        let append_witnesses = match &rust_transaction.operation {
+            Operation::Append { fragments } => {
+                let mut decoded: HashMap<Vec<u8>, lance_core::datatypes::Schema> = HashMap::new();
+                let mut witnesses: Vec<Option<lance_core::datatypes::Schema>> =
+                    Vec::with_capacity(fragments.len());
+                for fragment in operation.getattr("fragments")?.try_iter()? {
+                    let bytes: Option<Vec<u8>> = fragment?.getattr("schema_witness")?.extract()?;
+                    match bytes {
+                        Some(bytes) => {
+                            let witness = match decoded.entry(bytes) {
+                                std::collections::hash_map::Entry::Occupied(entry) => {
+                                    entry.into_mut()
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    let witness =
+                                        crate::fragment::witness_bytes_to_schema(entry.key())
+                                            .infer_error()?;
+                                    entry.insert(witness)
+                                }
+                            };
+                            witnesses.push(Some(witness.clone()));
+                        }
+                        None => witnesses.push(None),
+                    }
+                }
+                witnesses.iter().any(Option::is_some).then_some(witnesses)
+            }
+            _ => None,
+        };
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
 
@@ -3514,7 +3552,7 @@ impl Dataset {
 
         // Resolve Arrow IDs while the Python input type is still available.
         // The core commit path receives only ordinary Lance operations.
-        let read_dataset = if is_arrow {
+        let read_dataset = if is_arrow || append_witnesses.is_some() {
             rt().block_on(Some(transaction.py()), async {
                 let dataset = match &dest {
                     PyWriteDest::Dataset(dataset) => Some(dataset.ds.clone()),
@@ -3560,6 +3598,30 @@ impl Dataset {
         let destination = read_dataset
             .map(WriteDestination::Dataset)
             .unwrap_or_else(|| dest.as_dest());
+
+        // The committer checks each fragment's witness against the snapshot
+        // this commit is based on, once. A retry after a conflict keeps the
+        // existing schema-evolution checks, so an append can still rebase
+        // across a concurrent column rename.
+        if let Some(witnesses) = &append_witnesses {
+            let Some(dataset) = destination.dataset() else {
+                return Err(PyValueError::new_err(
+                    "append fragments carry a schema witness but the destination dataset \
+                     could not be opened",
+                ));
+            };
+            let Operation::Append { fragments } = &rust_transaction.operation else {
+                unreachable!("witness is only collected for Append operations");
+            };
+            for (fragment, witness) in fragments.iter().zip(witnesses) {
+                if let Some(witness) = witness {
+                    fragment
+                        .validate_schema_witness(witness, dataset.schema())
+                        .infer_error()?;
+                }
+            }
+        }
+
         let mut builder = CommitBuilder::new(destination)
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))

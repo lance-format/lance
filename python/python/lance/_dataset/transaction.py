@@ -208,6 +208,12 @@ class LanceOperation:
         fragments: list[FragmentMetadata]
             The fragments that contain the new rows.
 
+        Fragments staged with :meth:`lance.fragment.LanceFragment.create`
+        carry an in-memory schema witness. When present, the commit validates
+        the writer's field-id mapping against the dataset schema and rejects
+        fragments that would silently misalign columns, instead of surfacing
+        a decode error on later reads.
+
         Warning
         -------
         This is an advanced API for distributed operations. To append to a

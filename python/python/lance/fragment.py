@@ -109,6 +109,15 @@ class FragmentMetadata:
         Generic metadata attached to this fragment. Preserved verbatim through
         operations on the fragment, including keys this library does not
         understand; carried here so manual commits round-trip it.
+    schema_witness : Optional[bytes]
+        The identity of the schema the writer used to stage this fragment,
+        returned by :meth:`LanceFragment.create`. It travels with the fragment
+        metadata from the writer to the committer (including through pickling)
+        and is never persisted in the dataset. When an
+        :class:`LanceOperation.Append` carries it, the commit validates it
+        against the dataset schema and rejects a fragment whose field-id
+        mapping would silently misalign columns. ``None`` on fragments read
+        back from a dataset, which keeps the legacy unvalidated behavior.
     """
 
     id: int
@@ -121,6 +130,7 @@ class FragmentMetadata:
     overlays: List["LanceOperation.DataOverlayFile"] = field(default_factory=list)
     clustering_id: Optional[int] = None
     metadata: Dict[str, str] = field(default_factory=dict)
+    schema_witness: Optional[bytes] = field(default=None, repr=False)
 
     @property
     def num_deletions(self) -> int:
@@ -523,7 +533,7 @@ class LanceFragment(pa.dataset.Fragment):
         if progress is None:
             progress = NoopFragmentWriteProgress()
 
-        return _Fragment.create(
+        fragment, witness = _Fragment.create(
             dataset_uri,
             fragment_id,
             reader,
@@ -536,6 +546,8 @@ class LanceFragment(pa.dataset.Fragment):
             table_id=table_id,
             session=session,
         )
+        fragment.schema_witness = witness
+        return fragment
 
     @property
     def fragment_id(self):

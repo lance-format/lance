@@ -3285,6 +3285,83 @@ def test_fragment_object_metadata_round_trips_through_append(tmp_path: Path):
     assert kept.deletion_file is not None
 
 
+def test_append_rejects_fragment_schema_witness_mismatch(tmp_path: Path):
+    """A staged fragment written from a mismapped schema is rejected on append.
+
+    Reproduces #7146: a distributed writer assigns field ids from its own
+    column order, and appending those fragments by field id would silently
+    misalign columns. The schema witness returned by ``LanceFragment.create``
+    lets the committer detect the mismatch; nothing is persisted in the
+    fragment itself.
+    """
+    import pickle
+
+    dataset_dir = tmp_path / "dataset"
+    work_dir = tmp_path / "work"
+
+    table = pa.table({"id": [1, 2], "name": ["a", "b"], "count": [10, 20]})
+    dataset = lance.write_dataset(table, dataset_dir)
+
+    # The writer's order is (id=0, count=1, name=2) instead of the dataset's
+    # (id=0, name=1, count=2).
+    wrong = pa.table({"id": [3], "count": [30], "name": ["c"]})
+    fragment = lance.fragment.LanceFragment.create(str(work_dir), wrong)
+    assert fragment.schema_witness is not None
+    assert fragment.metadata == {}
+
+    # The witness survives the worker -> committer trip through pickle.
+    restored = pickle.loads(pickle.dumps(fragment))
+    assert restored.schema_witness == fragment.schema_witness
+
+    # Either mismapped id can be reported first: the writer's ids 1 and 2
+    # both differ in type from the dataset's.
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit(
+            dataset,
+            lance.LanceOperation.Append([restored]),
+            read_version=dataset.version,
+        )
+
+    # A fragment staged with the dataset's schema passes the check, and the
+    # append reads back aligned. It is staged inside the dataset directory
+    # because its relative data paths resolve there.
+    matching = pa.table({"id": [4], "name": ["d"], "count": [40]})
+    fragment = lance.fragment.LanceFragment.create(str(dataset_dir), matching)
+    dataset = lance.LanceDataset.commit(
+        dataset,
+        lance.LanceOperation.Append([fragment]),
+        read_version=dataset.version,
+    )
+    assert dataset.to_table()["name"].to_pylist() == ["a", "b", "d"]
+    assert dataset.to_table()["count"].to_pylist() == [10, 20, 40]
+
+    # Fragment metadata read back from a dataset carries no witness and keeps
+    # the legacy unvalidated behavior.
+    assert all(f.metadata.schema_witness is None for f in dataset.get_fragments())
+
+
+def test_append_accepts_equal_schemas_with_different_witness_bytes(tmp_path: Path):
+    """Equal worker schemas must append even if their witnesses differ as bytes.
+
+    Schema metadata is a protobuf map, so identical schemas need not serialize
+    to identical payloads. Each fragment is validated against its own decoded
+    witness instead of comparing payloads across fragments.
+    """
+    table = pa.table({"value": [1]}).replace_schema_metadata(
+        {b"source": b"worker", b"revision": b"1", b"application": b"example"}
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    fragments = [
+        lance.fragment.LanceFragment.create(tmp_path, table) for _ in range(32)
+    ]
+    appended = lance.LanceDataset.commit(
+        dataset,
+        lance.LanceOperation.Append(fragments),
+        read_version=dataset.version,
+    )
+    assert appended.count_rows() == 33
+
+
 def test_nonzero_clustering_reference_reaches_rust_validation(tmp_path: Path):
     """A nonzero clustering_id crosses Python -> Rust on fragments and indices.
 
