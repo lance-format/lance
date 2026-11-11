@@ -1472,8 +1472,9 @@ impl<'a> CleanupTask<'a> {
                 self.dataset
                     .table_state
                     .base
-                    .child(TRANSACTIONS_DIR)
-                    .child(file)
+                    .clone()
+                    .join(TRANSACTIONS_DIR)
+                    .join(file)
             });
             if manifest.version == leases.oldest_version {
                 inspection.lease_history.insert(manifest.version, None);

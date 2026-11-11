@@ -230,8 +230,9 @@ async fn cleanup_refuses_to_delete_when_lease_history_is_missing(#[case] missing
             dataset
                 .table_state
                 .base
-                .child(TRANSACTIONS_DIR)
-                .child(transaction_file)
+                .clone()
+                .join(TRANSACTIONS_DIR)
+                .join(transaction_file)
         }
     };
     dataset.table_state.object_store.delete(&gap).await.unwrap();
