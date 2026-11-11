@@ -268,6 +268,49 @@ pub(super) async fn build_index_metadata_from_segments(
     Ok(new_indices)
 }
 
+/// Refuse to publish an index whose files are gone. A lease keeps staged
+/// files from cleanup only within its clock-skew margin, so a commit made for
+/// a lease checks rather than publishing an index that cannot be opened.
+pub async fn ensure_index_files_exist(dataset: &Dataset, indices: &[IndexMetadata]) -> Result<()> {
+    for index in indices {
+        let Some(files) = &index.files else {
+            continue;
+        };
+        let index_dir = dataset.indices_dir().join(index.uuid.to_string());
+        if files.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "CreateIndex: index segment {} of '{}' has no files under {index_dir}; \
+                 they may have been removed by cleanup, so rebuild the segment",
+                index.uuid, index.name
+            )));
+        }
+        let paths = files
+            .iter()
+            .map(|file| index_dir.clone().join(file.path.as_str()))
+            .collect::<Vec<_>>();
+        let exists = futures::stream::iter(paths.clone().into_iter().map(|path| {
+            let object_store = dataset.table_state.object_store.clone();
+            async move { object_store.exists(&path).await }
+        }))
+        .buffered(dataset.table_state.object_store.io_parallelism())
+        .try_collect::<Vec<_>>()
+        .await?;
+        let missing = paths
+            .iter()
+            .zip(exists)
+            .filter_map(|(path, exists)| (!exists).then_some(path))
+            .collect::<Vec<_>>();
+        if let Some(path) = missing.first() {
+            return Err(Error::invalid_input(format!(
+                "CreateIndex: index segment {} of '{}' is missing {path}; it may have \
+                 been removed by cleanup, so rebuild the segment",
+                index.uuid, index.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Dataset {
     pub(super) async fn merge_existing_index_segments_with_fts_progress(
         &self,
@@ -1171,6 +1214,114 @@ async fn decide_partial_composition(
     })
 }
 
+/// Commit staged segments, publishing the result of `lease` when given.
+///
+/// See [`DatasetIndexExt::commit_existing_index_segments`] for the retry
+/// rules. On error `dataset` is left at the version it was called with.
+async fn commit_segments(
+    dataset: &mut Dataset,
+    index_name: &str,
+    column: &str,
+    segments: Vec<impl IntoIndexSegment + Send>,
+    lease: Option<&RetentionLease>,
+) -> Result<()> {
+    let segments = segments
+        .into_iter()
+        .map(IntoIndexSegment::into_index_segment)
+        .collect::<Result<Vec<_>>>()?;
+    let entry = dataset.clone();
+    // A commit whose choice of segments rests on coverage derived from
+    // its snapshot lands only on that snapshot. When another writer
+    // commits first, the whole decision is made again on the latest
+    // version from the original segments, within the attempts the commit
+    // loop allows a rebasing commit.
+    let budget = commit_attempt_budget(&CommitConfig::default());
+    let result = async {
+        // Deciding on the leased version lets the commit carry the
+        // segments across everything committed since they were built.
+        if let Some(lease) = lease
+            && dataset.manifest.version != lease.version()
+        {
+            *dataset = dataset.checkout_lease(lease).await?;
+        }
+        let mut attempt = 1;
+        loop {
+            let (transaction, requires_unchanged_snapshot) =
+                decide_segment_commit(dataset, index_name, column, segments.clone()).await?;
+            // Publishing under the lease's id releases it. The read version
+            // stays the one decided on: the leased version first, a newer
+            // one only when the decision is made again.
+            let transaction = match lease {
+                Some(lease) => {
+                    if let Operation::CreateIndex { new_indices, .. } = &transaction.operation {
+                        ensure_index_files_exist(dataset, new_indices).await?;
+                    }
+                    Transaction {
+                        uuid: lease.id().hyphenated().to_string(),
+                        ..transaction
+                    }
+                }
+                None => transaction,
+            };
+            if !requires_unchanged_snapshot {
+                // The attempts left after earlier decisions, so all of
+                // them share one budget.
+                let commit_config = if attempt == 1 {
+                    CommitConfig::default()
+                } else {
+                    CommitConfig {
+                        num_retries: budget - attempt + 1,
+                        ..CommitConfig::default()
+                    }
+                };
+                return dataset
+                    .apply_commit(transaction, &Default::default(), &commit_config)
+                    .await;
+            }
+            let read_version = dataset.manifest.version;
+            let build_config = ManifestBuildConfig::default();
+            let outcome = dataset
+                .apply_commit_with_expected_latest_version(
+                    transaction.clone(),
+                    &build_config,
+                    &Default::default(),
+                    Some(read_version),
+                )
+                .await;
+            if decides_again(&outcome, attempt, budget) {
+                attempt += 1;
+                // The next decision runs on exactly the versions checked
+                // here; a conflict ends the call.
+                *dataset = check_versions_since_read(dataset, &transaction, &build_config).await?;
+                continue;
+            }
+            return match outcome {
+                Err(error) if ConcurrentVersion::caused(&error) => {
+                    let version = match error.find_root() {
+                        Error::RetryableCommitConflict { version, .. } => *version,
+                        _ => read_version,
+                    };
+                    Err(Error::retryable_commit_conflict_source(
+                        version,
+                        Box::new(NotAppliedAtReadVersion {
+                            index_name: index_name.to_owned(),
+                            read_version,
+                            attempts: attempt,
+                            source: error,
+                        }),
+                    ))
+                }
+                other => other,
+            };
+        }
+    }
+    .await;
+    if result.is_err() {
+        *dataset = entry;
+    }
+    result
+}
+
 /// Decides, on `dataset`'s snapshot, the CreateIndex transaction committing
 /// `segments` as `index_name` on `column`, and whether it has to land on that
 /// snapshot unchanged: true when which segments stay rests on coverage
@@ -1812,17 +1963,6 @@ impl DatasetIndexExt for Dataset {
         .await
     }
 
-    async fn commit_existing_index_segments_for_lease(
-        &mut self,
-        index_name: &str,
-        column: &str,
-        segments: Vec<impl IntoIndexSegment + Send>,
-        _lease: &RetentionLease,
-    ) -> Result<()> {
-        self.commit_existing_index_segments(index_name, column, segments)
-            .await
-    }
-
     /// A decision that depends on derived coverage is made again on the latest
     /// version when another commit lands first, a bounded number of times and
     /// without waiting between attempts, so it improves progress but does not
@@ -1836,79 +1976,17 @@ impl DatasetIndexExt for Dataset {
         column: &str,
         segments: Vec<impl IntoIndexSegment + Send>,
     ) -> Result<()> {
-        let segments = segments
-            .into_iter()
-            .map(IntoIndexSegment::into_index_segment)
-            .collect::<Result<Vec<_>>>()?;
-        let entry = self.clone();
-        // A commit whose choice of segments rests on coverage derived from
-        // its snapshot lands only on that snapshot. When another writer
-        // commits first, the whole decision is made again on the latest
-        // version from the original segments, within the attempts the commit
-        // loop allows a rebasing commit.
-        let budget = commit_attempt_budget(&CommitConfig::default());
-        let result = async {
-            let mut attempt = 1;
-            loop {
-                let (transaction, requires_unchanged_snapshot) =
-                    decide_segment_commit(self, index_name, column, segments.clone()).await?;
-                if !requires_unchanged_snapshot {
-                    // The attempts left after earlier decisions, so all of
-                    // them share one budget.
-                    let commit_config = if attempt == 1 {
-                        CommitConfig::default()
-                    } else {
-                        CommitConfig {
-                            num_retries: budget - attempt + 1,
-                            ..CommitConfig::default()
-                        }
-                    };
-                    return self
-                        .apply_commit(transaction, &Default::default(), &commit_config)
-                        .await;
-                }
-                let read_version = self.manifest.version;
-                let build_config = ManifestBuildConfig::default();
-                let outcome = self
-                    .apply_commit_with_expected_latest_version(
-                        transaction.clone(),
-                        &build_config,
-                        &Default::default(),
-                        Some(read_version),
-                    )
-                    .await;
-                if decides_again(&outcome, attempt, budget) {
-                    attempt += 1;
-                    // The next decision runs on exactly the versions checked
-                    // here; a conflict ends the call.
-                    *self = check_versions_since_read(self, &transaction, &build_config).await?;
-                    continue;
-                }
-                return match outcome {
-                    Err(error) if ConcurrentVersion::caused(&error) => {
-                        let version = match error.find_root() {
-                            Error::RetryableCommitConflict { version, .. } => *version,
-                            _ => read_version,
-                        };
-                        Err(Error::retryable_commit_conflict_source(
-                            version,
-                            Box::new(NotAppliedAtReadVersion {
-                                index_name: index_name.to_owned(),
-                                read_version,
-                                attempts: attempt,
-                                source: error,
-                            }),
-                        ))
-                    }
-                    other => other,
-                };
-            }
-        }
-        .await;
-        if result.is_err() {
-            *self = entry;
-        }
-        result
+        commit_segments(self, index_name, column, segments, None).await
+    }
+
+    async fn commit_existing_index_segments_for_lease(
+        &mut self,
+        index_name: &str,
+        column: &str,
+        segments: Vec<impl IntoIndexSegment + Send>,
+        lease: &RetentionLease,
+    ) -> Result<()> {
+        commit_segments(self, index_name, column, segments, Some(lease)).await
     }
 
     async fn load_scalar_index<'a, 'b>(
