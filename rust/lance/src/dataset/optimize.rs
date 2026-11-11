@@ -154,7 +154,12 @@ pub async fn compact_files_with_planner(
     let remap_options =
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
     let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
-    let plan = planner.plan(dataset).await?;
+    let mut plan = planner.plan(dataset).await?;
+    // A custom planner may not know that listed retention leases require
+    // this compaction to record its moves (see `DefaultCompactionPlanner`).
+    if !dataset.manifest.retention_leases.is_empty() {
+        plan.options.defer_index_remap = true;
+    }
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
     let mut table = dataset.table_view().to_table();
     let result = runtime::execute_compaction_plan_with_stages(

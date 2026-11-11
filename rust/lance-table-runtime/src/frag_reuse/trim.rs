@@ -5,6 +5,7 @@ use lance_core::Error;
 use lance_table::format::IndexMetadata;
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME,
+    leases::{LeaseRequirement, RecordLineage},
     metadata::is_tagged,
     retention::{TrimRecord, compute_tagged_retention, split_trim_elements},
 };
@@ -15,7 +16,7 @@ use crate::Table;
 use crate::commit::{CommitIndexHook, index::index_usability};
 
 use super::{
-    build_tagged_frag_reuse_entry, decode_frag_reuse_ledger_from_content,
+    build_tagged_frag_reuse_entry, decode_frag_reuse_ledger_from_content, leased_fragments,
     load_raw_frag_reuse_content,
 };
 
@@ -141,12 +142,28 @@ pub async fn derive_tagged_trim(
     let elements = split_trim_elements(&content)?;
     // The live fragments of the same snapshot `indices` was read from; the
     // commit-time rebase calls this again with the rebased dataset.
-    let retained = compute_tagged_retention(
+    let mut retained = compute_tagged_retention(
         &elements,
         &indices,
         dataset.state.fragment_bitmap.as_ref(),
         index_usability(index_hook),
     );
+    // A lease requirement is closed forward over the lineage, so adding it
+    // after the index-driven closure keeps the retained set closed.
+    if !dataset.manifest.retention_leases.is_empty() {
+        let records: Vec<RecordLineage> = elements
+            .iter()
+            .map(|element| match &element.record {
+                TrimRecord::LegacyVersion(version) => RecordLineage::from(version),
+                TrimRecord::Transition(transition) => RecordLineage::from(transition),
+            })
+            .collect();
+        let required =
+            LeaseRequirement::compute(&Box::pin(leased_fragments(dataset)).await, &records);
+        for (position, kept) in retained.iter_mut().enumerate() {
+            *kept |= required.requires_record(position);
+        }
+    }
 
     if retained.iter().all(|kept| *kept) {
         return Ok(TaggedTrimOutcome::NothingToTrim);

@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use crate::Table;
 use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
+use crate::frag_reuse::ensure_rewrite_records_lease_transitions;
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::rowids::load_spilled_row_lineage;
 
@@ -876,6 +877,11 @@ async fn commit_transaction_inner(
         } else {
             ensure_can_write_manifest(&dataset.manifest)?;
         }
+        Box::pin(ensure_rewrite_records_lease_transitions(
+            &dataset,
+            &transaction,
+        ))
+        .await?;
 
         // Migration can rename manifests without advancing the version, leaving
         // idle writers' cached V1 locations stale. Reuse catch-up's authoritative

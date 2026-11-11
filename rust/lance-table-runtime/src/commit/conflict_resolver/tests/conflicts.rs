@@ -2198,6 +2198,7 @@ fn test_lease_operations_never_conflict() {
                 0,
                 DataFile::new_legacy_from_fields("path", vec![0], None),
             )],
+            data_change: true,
         },
         Operation::DataOverlay { groups: vec![] },
         Operation::Merge {
@@ -2252,6 +2253,7 @@ fn test_lease_operations_never_conflict() {
         initial_fragments: HashMap::new(),
         modified_fragment_ids: modified_fragment_ids(operation).collect::<HashSet<_>>(),
         affected_rows: None,
+        row_history: None,
         frag_reuse_base: None,
         conflicting_mem_wal_compacted_sstables: Vec::new(),
         current_lineage: None,
@@ -2259,7 +2261,6 @@ fn test_lease_operations_never_conflict() {
         current_live: None,
         current_schema: None,
         read_fragments: None,
-        read_version_fragments: None,
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
