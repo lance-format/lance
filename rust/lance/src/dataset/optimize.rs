@@ -156,8 +156,9 @@ pub async fn compact_files_with_planner(
     let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
     let mut plan = planner.plan(dataset).await?;
     // A custom planner may not know that listed retention leases require
-    // this compaction to record its moves (see `DefaultCompactionPlanner`).
-    if !dataset.manifest.retention_leases.is_empty() {
+    // this compaction to record its moves (see
+    // `DefaultCompactionPlanner::deferring_under_leases`).
+    if !dataset.manifest.retention_leases().is_empty() {
         plan.options.defer_index_remap = true;
     }
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));

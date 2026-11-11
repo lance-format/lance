@@ -23,7 +23,7 @@ use crate::Table;
 /// The oldest version a lease listed on `manifest` retains.
 pub fn oldest_leased_version(manifest: &Manifest) -> Option<u64> {
     manifest
-        .retention_leases
+        .retention_leases()
         .iter()
         .map(|lease| lease.version())
         .min()
@@ -39,7 +39,7 @@ pub fn oldest_leased_version(manifest: &Manifest) -> Option<u64> {
 pub async fn leased_fragments(dataset: &Table) -> LeasedFragments {
     let versions: BTreeSet<u64> = dataset
         .manifest
-        .retention_leases
+        .retention_leases()
         .iter()
         .map(|lease| lease.version())
         .collect();
@@ -100,7 +100,7 @@ pub async fn record_lineages(dataset: &Table, entry: &IndexMetadata) -> Result<V
 /// What `dataset`'s listed leases require of its current fragment reuse
 /// history, or `None` when no lease is listed.
 pub async fn lease_requirement(dataset: &Table) -> Result<Option<LeaseRequirement>> {
-    if dataset.manifest.retention_leases.is_empty() {
+    if dataset.manifest.retention_leases().is_empty() {
         return Ok(None);
     }
     let leased = leased_fragments(dataset).await;

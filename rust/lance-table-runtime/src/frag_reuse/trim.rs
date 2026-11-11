@@ -148,9 +148,11 @@ pub async fn derive_tagged_trim(
         dataset.state.fragment_bitmap.as_ref(),
         index_usability(index_hook),
     );
-    // A lease requirement is closed forward over the lineage, so adding it
-    // after the index-driven closure keeps the retained set closed.
-    if !dataset.manifest.retention_leases.is_empty() {
+    // Read from the manifest this derivation runs against, which on a retry
+    // is the attempt's predecessor: leases acquired concurrently count too. A
+    // lease requirement is closed forward over the lineage, so adding it after
+    // the index-driven closure keeps the retained set closed.
+    if !dataset.manifest.retention_leases().is_empty() {
         let records: Vec<RecordLineage> = elements
             .iter()
             .map(|element| match &element.record {
