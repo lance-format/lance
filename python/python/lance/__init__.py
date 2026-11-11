@@ -33,6 +33,7 @@ from .blob import (
 )
 from .dataset import (
     LanceDataset,
+    LeaseOptions,
     Session,
     __version__,
     batch_udf,
@@ -49,6 +50,7 @@ from .lance import (
     FragmentAddColumnsCleanup,
     FtsToken,
     InsertedRowsFilter,
+    LeaseKeeper,
     RetentionLease,
     ScanStatistics,
     bytes_read_counter,
@@ -116,6 +118,8 @@ __all__ = [
     "LanceFragment",
     "LanceOperation",
     "LanceScanner",
+    "LeaseKeeper",
+    "LeaseOptions",
     "MergeInsertBuilder",
     "RetentionLease",
     "ScanStatistics",
