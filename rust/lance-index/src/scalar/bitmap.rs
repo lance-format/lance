@@ -1459,6 +1459,10 @@ impl ScalarIndex for BitmapIndex {
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap))
     }
+
+    fn training_data_type(&self) -> Option<DataType> {
+        Some(self.value_type.clone())
+    }
 }
 
 /// Buffers serialized (key, bitmap) pairs and flushes them as record batches

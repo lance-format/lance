@@ -199,8 +199,7 @@ impl JsonIndex {
         if self.recorded_target_data_type != crate::pb::JsonTargetDataType::Unspecified as i32 {
             return self.recorded_target_data_type;
         }
-        self.target_index
-            .training_data_type()
+        self.training_data_type()
             .as_ref()
             .and_then(|data_type| JsonIndexTargetType::try_from(data_type).ok())
             .map(|target_type| target_type.to_pb() as i32)
@@ -212,8 +211,7 @@ impl JsonIndex {
     ///
     /// Prefers the value the details recorded. Indices built before that field
     /// existed record `Unspecified`, and so does a value this build does not
-    /// recognize, so both fall back to asking the target index -- which only
-    /// BTree answers.
+    /// recognize, so both fall back to the type the opened target can report.
     ///
     /// Unlike [`Self::target_data_type_to_record`], this errors rather than
     /// degrading when the target reports an Arrow type with no representation
@@ -223,8 +221,7 @@ impl JsonIndex {
         if let Some(recorded) = JsonIndexTargetType::from_pb(self.recorded_target_data_type) {
             return Ok(Some(recorded));
         }
-        self.target_index
-            .training_data_type()
+        self.training_data_type()
             .as_ref()
             .map(JsonIndexTargetType::try_from)
             .transpose()
@@ -326,8 +323,57 @@ impl Index for JsonIndex {
 }
 
 impl JsonIndex {
-    /// The JSON index over a rewritten target index.
-    fn wrap_target(&self, target_created: CreatedIndex) -> Result<CreatedIndex> {
+    /// The scalar index storing the extracted path values.
+    ///
+    /// ```
+    /// # use lance_index::scalar::json::JsonIndex;
+    /// fn target_type(index: &JsonIndex) -> lance_index::IndexType {
+    ///     index.target_index().index_type()
+    /// }
+    /// ```
+    pub fn target_index(&self) -> &Arc<dyn ScalarIndex> {
+        &self.target_index
+    }
+
+    /// Extract and order new path values using the persisted target type.
+    /// Used by both single-segment updates and multi-segment merges.
+    ///
+    /// ```
+    /// # use lance_index::scalar::{json::JsonIndex, IndexStore, CreatedIndex};
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # async fn update(index: &JsonIndex, data: SendableRecordBatchStream,
+    /// #                 store: &dyn IndexStore) -> lance_core::Result<CreatedIndex> {
+    /// let values = index.prepare_update_data(data).await?;
+    /// let target = index.target_index().update(values, store, None).await?;
+    /// index.wrap_target(target)
+    /// # }
+    /// ```
+    pub async fn prepare_update_data(
+        &self,
+        new_data: SendableRecordBatchStream,
+    ) -> Result<SendableRecordBatchStream> {
+        let target_criteria = self.target_index.update_criteria().data_criteria;
+        let target_type = self.resolve_target_data_type()?.map(DataType::from).ok_or_else(|| {
+            Error::not_supported(format!(
+                "JSON index updates for path '{}' cannot recover the training data type of target index {}",
+                self.path,
+                self.target_index.index_type()
+            ))
+        })?;
+        let new_data = JsonIndexPlugin::extract_json(new_data, self.path.clone())?;
+        let new_data =
+            JsonIndexPlugin::convert_stream_by_type(new_data, target_type, self.path.clone())?;
+        let new_data = if target_criteria.ordering == TrainingOrdering::Values {
+            JsonIndexPlugin::sort_stream_by_value(new_data).await?
+        } else {
+            new_data
+        };
+        Ok(new_data)
+    }
+
+    /// Preserve the JSON path and value type around a rewritten target index.
+    /// See [`Self::prepare_update_data`] for an example.
+    pub fn wrap_target(&self, target_created: CreatedIndex) -> Result<CreatedIndex> {
         let index_version = json_index_version_for_target(
             &target_created.index_details,
             target_created.index_version,
@@ -413,22 +459,7 @@ impl ScalarIndex for JsonIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
-        let target_criteria = self.target_index.update_criteria().data_criteria;
-        let target_type = self.resolve_target_data_type()?.map(DataType::from).ok_or_else(|| {
-            Error::not_supported(format!(
-                "JSON index updates for path '{}' cannot recover the training data type of target index {}",
-                self.path,
-                self.target_index.index_type()
-            ))
-        })?;
-        let new_data = JsonIndexPlugin::extract_json(new_data, self.path.clone())?;
-        let new_data =
-            JsonIndexPlugin::convert_stream_by_type(new_data, target_type, self.path.clone())?;
-        let new_data = if target_criteria.ordering == TrainingOrdering::Values {
-            JsonIndexPlugin::sort_stream_by_value(new_data).await?
-        } else {
-            new_data
-        };
+        let new_data = self.prepare_update_data(new_data).await?;
         let target_created = self
             .target_index
             .update(new_data, dest_store, old_data_filter)
@@ -457,7 +488,13 @@ impl ScalarIndex for JsonIndex {
     }
 
     fn training_data_type(&self) -> Option<DataType> {
-        self.target_index.training_data_type()
+        self.target_index.training_data_type().or_else(|| {
+            // NGram postings do not record the input type, but JSON trains
+            // NGram targets on Utf8, even when older wrappers omitted it.
+            (self.recorded_target_data_type == JsonTargetDataType::Unspecified as i32
+                && self.target_index.index_type() == IndexType::NGram)
+                .then_some(DataType::Utf8)
+        })
     }
 }
 
@@ -4022,23 +4059,18 @@ mod tests {
             .await
             .unwrap();
 
-        // BTree can report its training type, so compacting upgrades the details
-        // in passing. Targets that cannot report it stay as lossy as they were.
-        let expected = if target_index_type == "btree" {
-            crate::pb::JsonTargetDataType::Int64 as i32
-        } else {
-            crate::pb::JsonTargetDataType::Unspecified as i32
-        };
-        assert_eq!(decode_target_data_type(&remapped.index_details), expected);
+        assert_eq!(
+            decode_target_data_type(&remapped.index_details),
+            JsonTargetDataType::Int64 as i32
+        );
 
-        // Same split for a rebuild: BTree recovers the type, and a target that
-        // cannot report one must derive no type so the rebuild re-infers it
-        // rather than being handed a wrong one.
         let derived = index.derive_index_params().unwrap();
         let parameters: JsonIndexParameters =
             serde_json::from_str(derived.params.as_deref().unwrap()).unwrap();
-        let expected_derived = (target_index_type == "btree").then_some(JsonIndexTargetType::Int64);
-        assert_eq!(parameters.target_data_type, expected_derived);
+        assert_eq!(
+            parameters.target_data_type,
+            Some(JsonIndexTargetType::Int64)
+        );
     }
 
     /// A variant added after this build must survive a compaction this build
