@@ -1484,6 +1484,7 @@ impl InvertedIndex {
         struct ScopedMetricsCollector {
             local: LocalMetricsCollector,
             io_stats: Option<lance_io::scheduler::IoStats>,
+            read_budget: Option<lance_io::read_budget::BudgetReader>,
         }
 
         impl MetricsCollector for ScopedMetricsCollector {
@@ -1514,11 +1515,17 @@ impl InvertedIndex {
             fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
                 self.io_stats.clone()
             }
+            fn read_budget(&self) -> Option<lance_io::read_budget::BudgetReader> {
+                self.read_budget
+                    .as_ref()
+                    .map(lance_io::read_budget::BudgetReader::sibling)
+            }
         }
 
         let scoped = Arc::new(ScopedMetricsCollector {
             local: LocalMetricsCollector::default(),
             io_stats: metrics.io_stats(),
+            read_budget: metrics.read_budget(),
         });
         let params = FtsSearchParams::new();
         let res = self

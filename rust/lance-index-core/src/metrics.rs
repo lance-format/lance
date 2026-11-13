@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use std::sync::Arc;
+
+use lance_core::Result;
+use lance_core::cache::{CacheKey, WeakLanceCache};
+use lance_core::deepsize::DeepSizeOf;
+use lance_io::read_budget::{BudgetReader, Reservation};
 
 /// Coarse ANN stage timings. Durations are cumulative wall times, including waits.
 /// Nested stages and concurrent partitions overlap; these are not additive query latency.
@@ -208,6 +216,131 @@ pub trait MetricsCollector: Send + Sync {
     fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
         None
     }
+
+    /// A reader of the query's read memory budget for loading index data;
+    /// `None` (the default) when index loads are not budgeted.
+    fn read_budget(&self) -> Option<BudgetReader> {
+        None
+    }
+}
+
+/// Waits for the query's read memory budget to admit an index load of the
+/// bytes `estimate` gives (0, or a failed estimate, reserves nothing), and
+/// returns the reservation to hold until the load finishes. Never call this
+/// inside a cache's single-flight loader: other queries waiting on that
+/// loader could hold the memory this one waits for.
+pub async fn reserve_index_load<F, Fut>(
+    metrics: &dyn MetricsCollector,
+    estimate: F,
+) -> Option<Reservation>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<u64>>,
+{
+    reserve_with(metrics.read_budget(), estimate).await
+}
+
+/// [`reserve_index_load`] from `budget`, for a load that outlives the call.
+pub async fn reserve_with<F, Fut>(budget: Option<BudgetReader>, estimate: F) -> Option<Reservation>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<u64>>,
+{
+    let reader = budget?;
+    match estimate().await {
+        Ok(0) => None,
+        Ok(bytes) => Some(reader.admission().reserve(bytes).await),
+        // Sizing is advisory: the load itself reports a real failure.
+        Err(_) => None,
+    }
+}
+
+/// The entry for `key` if the cache has it. Under a read budget only an entry
+/// in RAM counts: one below RAM would be read back into memory unreserved,
+/// so the caller loads it through [`get_or_load`] or its own reserved read.
+pub async fn get_cached<K>(
+    cache: &WeakLanceCache,
+    key: &K,
+    metrics: &dyn MetricsCollector,
+) -> Option<Arc<K::ValueType>>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    if metrics.read_budget().is_some() {
+        cache.get_resident_with_key(key).await
+    } else {
+        cache.get_with_key(key).await
+    }
+}
+
+/// An entry [`get_cached`] passed over because it is below RAM, taken from
+/// the cache once its load is reserved rather than read from the source.
+/// `None` without a budget, where `get_cached` already looked.
+pub async fn get_reserved<K>(
+    cache: &WeakLanceCache,
+    key: &K,
+    metrics: &dyn MetricsCollector,
+) -> Option<Arc<K::ValueType>>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    if metrics.read_budget().is_some() {
+        cache.get_with_key(key).await
+    } else {
+        None
+    }
+}
+
+/// Reads `key` through `cache`, loading it with `load` on a miss after
+/// reserving `estimate` ([`reserve_index_load`]). Under a budget an entry in
+/// RAM is taken first, which also keeps it from being evicted. Returns the
+/// entry and whether the cache served it.
+pub async fn get_or_load<K, E, EFut, L, LFut>(
+    cache: &WeakLanceCache,
+    key: K,
+    metrics: &dyn MetricsCollector,
+    estimate: E,
+    load: L,
+) -> Result<(Arc<K::ValueType>, bool)>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    E: FnOnce() -> EFut,
+    EFut: Future<Output = Result<u64>>,
+    L: FnOnce() -> LFut + Send,
+    LFut: Future<Output = Result<K::ValueType>> + Send,
+{
+    let (entry, hit, _) = get_or_load_with_reservation(cache, key, metrics, estimate, load).await?;
+    Ok((entry, hit))
+}
+
+/// [`get_or_load`], also returning the load's reservation, for a caller that
+/// holds the entry's bytes while the cache does not.
+pub async fn get_or_load_with_reservation<K, E, EFut, L, LFut>(
+    cache: &WeakLanceCache,
+    key: K,
+    metrics: &dyn MetricsCollector,
+    estimate: E,
+    load: L,
+) -> Result<(Arc<K::ValueType>, bool, Option<Reservation>)>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    E: FnOnce() -> EFut,
+    EFut: Future<Output = Result<u64>>,
+    L: FnOnce() -> LFut + Send,
+    LFut: Future<Output = Result<K::ValueType>> + Send,
+{
+    if metrics.read_budget().is_some()
+        && let Some(entry) = cache.get_resident_with_key(&key).await
+    {
+        return Ok((entry, true, None));
+    }
+    let reservation = reserve_index_load(metrics, estimate).await;
+    let (entry, hit) = cache.get_or_insert_with_key_hit(key, load).await?;
+    Ok((entry, hit, reservation))
 }
 
 /// A no-op metrics collector that does nothing

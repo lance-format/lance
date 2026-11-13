@@ -6,6 +6,7 @@
 //! prewarming, and the rebuilds that update, remap or merge segments.
 
 use super::*;
+use crate::metrics::{get_cached, get_reserved, reserve_index_load, reserve_with};
 use crate::progress::{IndexBuildProgress, noop_progress};
 use crate::scalar::RowAddrTranslatorRef;
 use lance_arrow::deepcopy::deep_copy_batch_sliced;
@@ -13,6 +14,7 @@ use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheLoadOrigin,
 };
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_io::read_budget::{BudgetReader, Reservation};
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -469,9 +471,10 @@ impl MinHashLshIndex {
             0,
             self.num_docs,
             rows_per_batch(signature_row_bytes(num_hashes)),
+            None,
         )
         .map(move |batch| {
-            let batch = batch?;
+            let (batch, _) = batch?;
             let id_col = signature_id_col(&batch)?;
             let (stored_ids, _) = signature_columns(&batch, num_hashes)?;
             let mut row_ids = Vec::with_capacity(batch.num_rows());
@@ -773,7 +776,7 @@ impl MinHashLshIndex {
         let mut loaded = HashMap::with_capacity(pages.len());
         let mut missing = Vec::new();
         for &page in pages {
-            match self.cache.get_with_key(&BandPageKey { page }).await {
+            match get_cached(&self.cache, &BandPageKey { page }, metrics).await {
                 Some(cached) => {
                     metrics.record_index_cache_hit();
                     loaded.insert(page, cached);
@@ -781,9 +784,26 @@ impl MinHashLshIndex {
                 None => missing.push(page),
             }
         }
-        metrics.record_index_cache_misses(missing.len());
         let pages_per_read = (rows_per_batch(BAND_ROW_BYTES) / self.page_rows).max(1);
-        for missing in missing.chunks(pages_per_read) {
+        for chunk in missing.chunks(pages_per_read) {
+            let reserved: Vec<Range<usize>> =
+                chunk.iter().map(|&page| self.page_range(page)).collect();
+            let _reservation =
+                reserve_index_load(metrics, || self.bands.estimate_read(&reserved, None)).await;
+            let mut missing = Vec::with_capacity(chunk.len());
+            for &page in chunk {
+                match get_reserved(&self.cache, &BandPageKey { page }, metrics).await {
+                    Some(cached) => {
+                        metrics.record_index_cache_hit();
+                        loaded.insert(page, cached);
+                    }
+                    None => missing.push(page),
+                }
+            }
+            if missing.is_empty() {
+                continue;
+            }
+            metrics.record_index_cache_misses(missing.len());
             metrics.record_parts_loaded(missing.len());
             tracing::info!(
                 target: TRACE_IO_EVENTS,
@@ -1176,12 +1196,14 @@ impl MinHashLshIndex {
             start = end;
             // A chunk that is not resident is read, not loaded, so only a
             // hit is a cache event.
-            let Some(resident) = self
-                .cache
-                .get_with_key(&SignatureChunkKey {
+            let Some(resident) = get_cached(
+                &self.cache,
+                &SignatureChunkKey {
                     chunk: chunk as u32,
-                })
-                .await
+                },
+                metrics,
+            )
+            .await
             else {
                 pending.extend_from_slice(group);
                 continue;
@@ -1214,6 +1236,8 @@ impl MinHashLshIndex {
             part_id = "signatures",
         );
         let ranges = doc_id_ranges(pending.iter().copied());
+        let _reservation =
+            reserve_index_load(metrics, || self.signatures.estimate_read(&ranges, None)).await;
         let batch = self.signatures.read_ranges(&ranges, None).await?;
         if batch.num_rows() != pending.len() {
             return Err(Error::corrupt_file_named(
@@ -1264,8 +1288,9 @@ impl MinHashLshIndex {
             first_row,
             self.num_docs,
             rows_per_batch(signature_row_bytes(num_hashes)),
+            metrics.read_budget(),
         ));
-        while let Some(batch) = stream.try_next().await? {
+        while let Some((batch, _reservation)) = stream.try_next().await? {
             let end_row = first_row + batch.num_rows();
             let (row_ids, signatures) = signature_columns(&batch, num_hashes)?;
             let mut scored = 0;
@@ -1708,19 +1733,27 @@ pub(super) fn signature_columns(
 
 /// Stream rows `first_row..num_rows` of `reader` as `rows_per_read` batches
 /// with a few reads in flight.
+/// Each read reserves from `budget` before it starts; its reservation comes
+/// with its batch, to hold until the batch is consumed.
 pub(super) fn scan_rows(
     reader: Arc<dyn IndexReader>,
     first_row: usize,
     num_rows: usize,
     rows_per_read: usize,
-) -> impl Stream<Item = Result<RecordBatch>> + Send {
+    budget: Option<BudgetReader>,
+) -> impl Stream<Item = Result<(RecordBatch, Option<Reservation>)>> + Send {
     let ranges = (first_row..num_rows)
         .step_by(rows_per_read.max(1))
         .map(move |start| start..(start + rows_per_read).min(num_rows));
     futures::stream::iter(ranges)
         .map(move |range| {
             let reader = reader.clone();
-            async move { reader.read_range(range, None).await }
+            let budget = budget.as_ref().map(BudgetReader::sibling);
+            async move {
+                let rows = [range.clone()];
+                let reservation = reserve_with(budget, || reader.estimate_read(&rows, None)).await;
+                Ok((reader.read_range(range, None).await?, reservation))
+            }
         })
         .buffered(READ_CONCURRENCY)
 }

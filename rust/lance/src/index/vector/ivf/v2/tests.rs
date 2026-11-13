@@ -10486,7 +10486,7 @@ async fn test_request_planner_preloads_partitions(
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
             let memory = is_governed
                 .then(|| PartitionSearchMemory::for_pool(&pool).unwrap())
-                .map(|memory| SegmentSearchMemory::new(memory, index.as_ref()));
+                .map(|memory| SegmentSearchMemory::new(memory, &index));
             let mut runs = Vec::new();
             for _ in 0..2 {
                 let io_stats = lance_io::scheduler::IoStats::new();
@@ -10544,3 +10544,96 @@ mod native_resident_tests;
 mod native_scan_tests;
 mod native_share_tests;
 mod native_storage_tests;
+
+struct BudgetedMetrics(lance_io::read_budget::BudgetReader);
+
+impl lance_index::metrics::MetricsCollector for BudgetedMetrics {
+    fn record_parts_loaded(&self, _: usize) {}
+    fn record_index_loads(&self, _: usize) {}
+    fn record_comparisons(&self, _: usize) {}
+    fn read_budget(&self) -> Option<lance_io::read_budget::BudgetReader> {
+        Some(self.0.sibling())
+    }
+}
+
+/// Two queries sharing one load of a partition the cache refuses each hold
+/// only their own reservation, so when one finishes the other can still take
+/// its query's overdraft for its next partition.
+#[tokio::test]
+async fn test_shared_partition_load_keeps_each_query_to_its_own_reservation() {
+    use crate::index::vector::ivf::search_memory::{PartitionReservation, with_partition_memory};
+    use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+
+    let cache = LanceCache::with_backend(Arc::new(
+        lance_core::cache::QuickCacheBackend::with_capacity(1),
+    ));
+    let weak = WeakLanceCache::from(&cache);
+    let key = IVFPartitionKey::<FlatIndex, FlatQuantizer>::new(0);
+    let budget = Arc::new(ReadMemoryBudget::new(3));
+    let query_a = QueryId::unique();
+    let a_metrics = BudgetedMetrics(budget.reader(query_a.clone()));
+    let b_metrics = BudgetedMetrics(budget.reader(QueryId::unique()));
+    let entry = || {
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0_f32; 16]), 4)
+                .unwrap();
+        PartitionEntry::<FlatIndex, FlatQuantizer>::new(
+            FlatIndex::default(),
+            FlatFloatStorage::new(vectors, DistanceType::L2),
+        )
+    };
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let a = lance_index::metrics::get_or_load_with_reservation(
+        &weak,
+        key.clone(),
+        &a_metrics,
+        || async { Ok(2) },
+        || async {
+            wait.await.unwrap();
+            Ok(entry())
+        },
+    );
+    tokio::pin!(a);
+    assert!(futures::poll!(&mut a).is_pending());
+    let b = lance_index::metrics::get_or_load_with_reservation(
+        &weak,
+        key.clone(),
+        &b_metrics,
+        || async { Ok(2) },
+        || async { Ok(entry()) },
+    );
+    tokio::pin!(b);
+    assert!(futures::poll!(&mut b).is_pending());
+    release.send(()).unwrap();
+    let (a_entry, _, a_reservation) = a.await.unwrap();
+    let (b_entry, hit, b_reservation) = b.await.unwrap();
+    assert!(hit && Arc::ptr_eq(&a_entry, &b_entry));
+    assert_eq!(
+        cache.peek_tier_with_key(&key).await,
+        lance_core::cache::CacheTier::Absent
+    );
+    let hold = |reservation| {
+        let holder = PartitionReservation::unpooled();
+        let weak = &weak;
+        let key = &key;
+        async move {
+            with_partition_memory(Some(holder.clone()), async {
+                super::hold_for_scoring(super::unless_cached(weak, key, reservation).await)
+            })
+            .await;
+            holder
+        }
+    };
+    let b_holder = hold(b_reservation).await;
+    let a_holder = hold(a_reservation).await;
+    drop((b_entry, b_holder));
+    assert_eq!(budget.reserved_bytes(), 2);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        budget.reader(query_a).admission().reserve(2),
+    )
+    .await
+    .expect("a query waited on a reservation another query held");
+    drop((a_entry, a_holder));
+    assert_eq!(budget.reserved_bytes(), 0);
+}

@@ -1089,7 +1089,7 @@ impl ExecutionPlan for WarpExec {
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let pre_filter = build_prefilter(
-            context,
+            context.clone(),
             partition,
             &self.prefilter_source,
             self.dataset.clone(),
@@ -1105,7 +1105,8 @@ impl ExecutionPlan for WarpExec {
         let query = self.query.clone();
         let dim = self.dim;
         let params = self.params;
-        let metrics = AnnIndexMetrics::new(&self.metrics, partition);
+        let metrics = AnnIndexMetrics::new(&self.metrics, partition)
+            .with_read_budget(&self.dataset.session, &context);
         let reduction_metrics = WarpReductionMetrics::new(&self.metrics, partition);
 
         let search = async move {

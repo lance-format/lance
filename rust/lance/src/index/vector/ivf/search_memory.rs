@@ -13,6 +13,7 @@ use futures::{Stream, StreamExt, stream};
 use tokio::sync::Notify;
 
 use lance_index::vector::VectorIndex;
+use lance_io::read_budget::Reservation;
 
 /// One registration and one progress exception for an IVF search across all of
 /// its segments. Request admission must budget for the peak of one partition:
@@ -70,9 +71,12 @@ impl PartitionSearchMemory {
                 .store(UNKNOWN_SIZE_IN_FLIGHT, Ordering::Release);
         }
         Some(Arc::new(PartitionReservation {
-            search: self.clone(),
-            reserved,
-            is_unknown_size: bytes.is_none(),
+            pool: Some(PoolAdmission {
+                search: self.clone(),
+                reserved,
+                is_unknown_size: bytes.is_none(),
+            }),
+            read: Mutex::default(),
         }))
     }
 
@@ -93,12 +97,39 @@ impl PartitionSearchMemory {
 
 /// Kept by the prepared buffers, including work already sent to the CPU pool.
 pub struct PartitionReservation {
+    pool: Option<PoolAdmission>,
+    /// Read memory budget charges for partition data no cache keeps.
+    read: Mutex<Vec<Reservation>>,
+}
+
+impl PartitionReservation {
+    /// The holder of a partition searched without a task-pool limit.
+    pub(crate) fn unpooled() -> Arc<Self> {
+        Arc::new(Self {
+            pool: None,
+            read: Mutex::default(),
+        })
+    }
+
+    /// Keeps `reservation` until the partition is scored, unless the task
+    /// pool already charges the partition.
+    pub(crate) fn hold_read(&self, reservation: Reservation) {
+        if self.pool.is_none() {
+            self.read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(reservation);
+        }
+    }
+}
+
+struct PoolAdmission {
     search: Arc<PartitionSearchMemory>,
     reserved: MemoryReservation,
     is_unknown_size: bool,
 }
 
-impl Drop for PartitionReservation {
+impl Drop for PoolAdmission {
     fn drop(&mut self) {
         self.reserved.free();
         if self.is_unknown_size {
@@ -115,10 +146,11 @@ impl Drop for PartitionReservation {
 pub struct SegmentSearchMemory {
     search: Arc<PartitionSearchMemory>,
     partition_bytes: Option<Arc<[u64]>>,
+    index: Option<Arc<dyn VectorIndex>>,
 }
 
 impl SegmentSearchMemory {
-    pub(crate) fn new(search: Arc<PartitionSearchMemory>, index: &dyn VectorIndex) -> Self {
+    pub(crate) fn new(search: Arc<PartitionSearchMemory>, index: &Arc<dyn VectorIndex>) -> Self {
         let partition_bytes = match index.ivf_partition_payload_bytes() {
             Ok(bytes) => bytes.map(Arc::from),
             Err(error) => {
@@ -131,22 +163,37 @@ impl SegmentSearchMemory {
         Self {
             search,
             partition_bytes,
+            index: Some(index.clone()),
         }
     }
 
-    fn bytes(&self, partition: usize) -> Option<usize> {
-        self.partition_bytes
-            .as_ref()?
-            .get(partition)
-            .and_then(|&bytes| usize::try_from(bytes).ok())
+    /// The bytes admitting `partition` charges: what the index says loading
+    /// it brings into memory, else its recorded payload.
+    async fn bytes(&self, partition: usize) -> Option<usize> {
+        let load = match &self.index {
+            Some(index) => index
+                .ivf_partition_load_bytes(partition)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error, partition, "IVF partition load size is unavailable");
+                    None
+                }),
+            None => None,
+        };
+        load.or_else(|| {
+            self.partition_bytes
+                .as_ref()
+                .and_then(|bytes| bytes.get(partition).copied())
+        })
+        .and_then(|bytes| usize::try_from(bytes).ok())
     }
 
-    pub(crate) fn try_reserve(&self, partition: usize) -> Option<Arc<PartitionReservation>> {
-        self.search.try_reserve(self.bytes(partition))
+    pub(crate) async fn try_reserve(&self, partition: usize) -> Option<Arc<PartitionReservation>> {
+        self.search.try_reserve(self.bytes(partition).await)
     }
 
     pub(crate) async fn reserve(&self, partition: usize) -> Arc<PartitionReservation> {
-        self.search.reserve(self.bytes(partition)).await
+        self.search.reserve(self.bytes(partition).await).await
     }
 }
 
@@ -201,7 +248,7 @@ where
         return Either::Left(partitions.map(|probe| {
             Some(AdmittedPartition {
                 probe,
-                reservation: None,
+                reservation: Some(PartitionReservation::unpooled()),
             })
         }));
     };
@@ -220,7 +267,7 @@ where
                 }
                 let probe = partitions.next().await?;
                 let id = partition_id(&probe);
-                match memory.try_reserve(id) {
+                match memory.try_reserve(id).await {
                     Some(reservation) => Some((
                         Some(AdmittedPartition {
                             probe,
@@ -257,6 +304,7 @@ mod tests {
         let search = PartitionSearchMemory::for_pool(&pool).unwrap();
         let first = SegmentSearchMemory {
             search: search.clone(),
+            index: None,
             partition_bytes: Some(Arc::from([4_u64])),
         };
         let second = first.clone();
@@ -285,6 +333,7 @@ mod tests {
         let search = PartitionSearchMemory::for_pool(&pool).unwrap();
         let segment = SegmentSearchMemory {
             search: search.clone(),
+            index: None,
             partition_bytes: Some(Arc::from([4_u64, 1])),
         };
         let preparing = admit_partitions(stream::iter([0, 1]), Some(segment), |id| *id)
@@ -307,6 +356,7 @@ mod tests {
         let search = PartitionSearchMemory::for_pool(&pool).unwrap();
         let segment = SegmentSearchMemory {
             search,
+            index: None,
             partition_bytes: Some(Arc::from([4_u64, 4, 1])),
         };
         let prepared = admit_partitions(stream::iter([0, 1, 2]), Some(segment), |id| *id);

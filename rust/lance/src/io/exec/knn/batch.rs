@@ -161,7 +161,7 @@ impl ANNIvfBatchExec {
         })?;
         let target_partitions = explicit_target_partitions(context.session_config());
         let pre_filter = build_prefilter(
-            context,
+            context.clone(),
             partition,
             &self.prefilter_source,
             self.dataset.clone(),
@@ -172,7 +172,10 @@ impl ANNIvfBatchExec {
             },
             &self.metrics,
         )?;
-        let metrics = Arc::new(AnnIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            AnnIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let metrics_clone = metrics.clone();
         let vector_partitions_loaded = self
             .metrics
@@ -383,7 +386,10 @@ impl ExecutionPlan for ANNIvfBatchExec {
         let indices = self.indices.clone();
         let query = self.query.clone();
         let query_count = self.query_count;
-        let metrics = Arc::new(AnnIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            AnnIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let metrics_clone = metrics.clone();
         let timer = Instant::now();
 

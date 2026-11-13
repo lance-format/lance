@@ -16,9 +16,11 @@ use rstest::rstest;
 use tokio::sync::Notify;
 
 use super::*;
+use crate::metrics::MetricsCollector;
 use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
 use crate::progress::noop_progress;
 use crate::scalar::lance_format::LanceIndexStore;
+use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
 
 fn test_store() -> (TempObjDir, Arc<LanceIndexStore>) {
     let tmpdir = TempObjDir::default();
@@ -1135,6 +1137,60 @@ async fn test_overflowing_lower_level_is_continued(#[case] num_fillers: usize) {
             search(&unbounded, &near, limit).await,
             "limit {limit}"
         );
+    }
+
+    // The dense scan runs under a read budget too, and releases what it held.
+    let budget = Arc::new(ReadMemoryBudget::new(64 << 20));
+    let budgeted = Budgeted(budget.reader(QueryId::unique()));
+    let found = bounded
+        .search_text(&near, 250, &RowAddrMask::all_rows(), &budgeted)
+        .await
+        .unwrap();
+    assert_eq!(ids(&found), hits);
+    assert!(budget.stats().peak_reserved_bytes > 0);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// Each read of a dense signature scan reserves before it starts, and its
+/// batch carries the reservation until the consumer drops it, so read-ahead
+/// stays charged.
+#[tokio::test]
+async fn test_dense_scan_reserves_each_read() {
+    let (bases, _) = near_duplicate_corpus(200, 40);
+    let texts: Vec<&str> = bases.iter().map(String::as_str).collect();
+    let (_tmpdir, store) = test_store();
+    default_builder()
+        .train(text_stream(&rows_from(&texts), 64), store.as_ref())
+        .await
+        .unwrap();
+    let reader = store.open_index_file(SIGNATURES_FILENAME).await.unwrap();
+    let budget = Arc::new(ReadMemoryBudget::new(64 << 20));
+    let stream = super::index::scan_rows(
+        reader,
+        0,
+        texts.len(),
+        16,
+        Some(budget.reader(QueryId::unique())),
+    );
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(batches.len(), texts.len().div_ceil(16));
+    for (_, reservation) in &batches {
+        assert!(reservation.as_ref().is_some_and(|held| held.bytes() > 0));
+    }
+    assert!(budget.reserved_bytes() > 0);
+    drop(batches);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// Searches under a read budget.
+struct Budgeted(BudgetReader);
+
+impl MetricsCollector for Budgeted {
+    fn record_parts_loaded(&self, _num_parts: usize) {}
+    fn record_index_loads(&self, _num_indexes: usize) {}
+    fn record_comparisons(&self, _num_comparisons: usize) {}
+    fn read_budget(&self) -> Option<BudgetReader> {
+        Some(self.0.sibling())
     }
 }
 

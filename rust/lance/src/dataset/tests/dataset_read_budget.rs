@@ -23,9 +23,17 @@ use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
+};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::ROW_ID;
+use lance_core::cache::{
+    CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheTier, InternalCacheKey,
+    MokaCacheBackend,
+};
 use lance_core::datatypes::{BlobHandling, OnMissing};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{ArrayGenerator, ArrayGeneratorExt, ByteCount, array, gen_batch};
@@ -51,10 +59,12 @@ use crate::blob::blob_field;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::fragment::FragReadConfig;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::scanner::DecodedColumnWidths;
+use crate::dataset::scanner::{ColumnOrdering, DecodedColumnWidths};
 use crate::dataset::{ColumnAlteration, ProjectionRequest, WriteParams};
 use crate::index::DatasetIndexExt;
+use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::VectorIndexParams;
+use crate::index::vector::ivf::search_memory::{PartitionReservation, with_partition_memory};
 use crate::io::exec::filtered_read::{
     FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode, GatherProbe, io_buffer_size,
 };
@@ -158,6 +168,11 @@ pub(super) async fn open(dir: &str, limit: Option<u64>) -> Arc<Dataset> {
     if let Some(limit) = limit {
         session = session.with_read_memory_limit(limit);
     }
+    open_with(dir, session).await
+}
+
+/// The dataset at `dir` opened on `session`.
+async fn open_with(dir: &str, session: Session) -> Arc<Dataset> {
     // Through the object store, as remote storage is read, rather than the
     // local file reader.
     let dataset = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
@@ -1192,13 +1207,10 @@ async fn test_budgeted_reads_of_extreme_layouts(
     assert_released(&dataset);
 }
 
-/// Index-driven reads: a scalar-index filter loads scattered rows, and a
-/// vector search refines its candidates with a take.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn test_budgeted_index_reads() {
-    let dir = TempStrDir::default();
-    let rows = write(&dir, LanceFileVersion::V2_2, Shape::Vector, 4, None).await;
-    let mut dataset = (*open(&dir, None).await).clone();
+/// Writes vectors with a BTree index on `id` and an IVF_FLAT index on `value`.
+async fn write_indexed(dir: &str) -> u64 {
+    let rows = write(dir, LanceFileVersion::V2_2, Shape::Vector, 4, None).await;
+    let mut dataset = (*open(dir, None).await).clone();
     dataset
         .create_index(
             &["id"],
@@ -1219,7 +1231,20 @@ async fn test_budgeted_index_reads() {
         )
         .await
         .unwrap();
-    let query = arrow_array::Float32Array::from(vec![0.5; 128]);
+    rows
+}
+
+fn query_vector() -> arrow_array::Float32Array {
+    arrow_array::Float32Array::from(vec![0.5; 128])
+}
+
+/// Index-driven reads: a scalar-index filter loads scattered rows, and a
+/// vector search refines its candidates with a take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_budgeted_index_reads() {
+    let dir = TempStrDir::default();
+    let rows = write_indexed(&dir).await;
+    let query = query_vector();
     let search = |dataset: Arc<Dataset>| {
         let query = query.clone();
         async move {
@@ -1251,6 +1276,838 @@ async fn test_budgeted_index_reads() {
         assert_eq!(actual, expected, "limit {limit}");
         assert_released(&dataset);
     }
+}
+
+/// Index searches that read no table data, so only their index loads reserve.
+#[derive(Clone, Copy, Debug)]
+enum IndexSearch {
+    /// An IVF search, which loads partitions.
+    Vector,
+    /// A BTree equality filter, which loads a page.
+    BTree,
+    /// A BTree filter every page matches in full, which reads only their row
+    /// ids when the index cache is off.
+    BTreeAllIds,
+    /// The first rows by `id`, which the ordered index scan walks the BTree
+    /// for.
+    OrderedBTree,
+    /// An IVF search prefiltered by a BTree filter.
+    PrefilteredVector,
+}
+
+/// The row ids `search` finds, without reading any column.
+async fn index_search(dataset: &Arc<Dataset>, search: IndexSearch) -> RecordBatch {
+    let mut scanner = dataset.scan();
+    match search {
+        IndexSearch::Vector => {
+            scanner.nearest("value", &query_vector(), 10).unwrap();
+        }
+        IndexSearch::BTree => {
+            scanner.filter("id = 4000").unwrap();
+        }
+        IndexSearch::BTreeAllIds => {
+            scanner.filter("id >= 0").unwrap();
+        }
+        IndexSearch::OrderedBTree => {
+            scanner
+                .order_by(Some(vec![ColumnOrdering::asc_nulls_last("id".into())]))
+                .unwrap()
+                .limit(Some(10), None)
+                .unwrap();
+        }
+        IndexSearch::PrefilteredVector => {
+            scanner
+                .nearest("value", &query_vector(), 10)
+                .unwrap()
+                .prefilter(true)
+                .filter("id < 4000")
+                .unwrap();
+        }
+    }
+    scanner.with_row_id().project::<&str>(&[]).unwrap();
+    let batches: Vec<RecordBatch> = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    concat_batches(&batches[0].schema(), &batches).unwrap()
+}
+
+/// An index search on a cold cache reserves what its index loads read and
+/// releases it once loaded, so it peaks above the same search on a warm cache.
+#[rstest]
+#[case::vector(IndexSearch::Vector)]
+#[case::btree(IndexSearch::BTree)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_index_loads_reserve_the_budget(#[case] search: IndexSearch) {
+    let dir = TempStrDir::default();
+    write_indexed(&dir).await;
+    let expected = index_search(&open(&dir, None).await, search).await;
+    assert!(expected.num_rows() > 0);
+    let dataset = open(&dir, Some(64 * 1024 * 1024)).await;
+    let budget = dataset.session.read_budget().unwrap();
+    let mut peaks = Vec::new();
+    for _ in 0..2 {
+        budget.reset_peak();
+        assert_eq!(index_search(&dataset, search).await, expected);
+        assert_released(&dataset);
+        peaks.push(budget.stats().peak_reserved_bytes);
+    }
+    assert!(peaks[0] > peaks[1], "cold peak {peaks:?} not above warm");
+}
+
+/// A finite task pool that records the peak the IVF search's partition
+/// admission reserves in it.
+#[derive(Debug)]
+struct IvfAdmissionPool {
+    inner: GreedyMemoryPool,
+    admitted: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl IvfAdmissionPool {
+    const CONSUMER: &str = "IVF partition search";
+
+    fn new() -> Self {
+        Self {
+            inner: GreedyMemoryPool::new(64 * 1024 * 1024),
+            admitted: Default::default(),
+            peak: Default::default(),
+        }
+    }
+
+    fn admit(&self, reservation: &MemoryReservation, bytes: usize) {
+        use std::sync::atomic::Ordering;
+        if reservation.consumer().name() == Self::CONSUMER {
+            let now = self.admitted.fetch_add(bytes, Ordering::SeqCst) + bytes;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+        }
+    }
+}
+
+impl std::fmt::Display for IvfAdmissionPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl MemoryPool for IvfAdmissionPool {
+    fn name(&self) -> &str {
+        "ivf admission"
+    }
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+        self.admit(reservation, additional);
+    }
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink);
+        if reservation.consumer().name() == Self::CONSUMER {
+            self.admitted
+                .fetch_sub(shrink, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        self.inner.try_grow(reservation, additional)?;
+        self.admit(reservation, additional);
+        Ok(())
+    }
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+    fn memory_limit(&self) -> MemoryLimit {
+        self.inner.memory_limit()
+    }
+}
+
+/// The peaks a vector search for row ids reaches in the session's read
+/// budget, when it has one, and in a finite task pool's partition admission,
+/// when `pooled`; without it the search runs in an unbounded pool.
+async fn vector_search_peaks(dataset: &Arc<Dataset>, pooled: bool) -> (Option<u64>, usize) {
+    let budget = dataset.session.read_budget();
+    if let Some(budget) = &budget {
+        budget.reset_peak();
+    }
+    let pool = Arc::new(IvfAdmissionPool::new());
+    let batch = vector_search_in(dataset, pooled.then(|| pool.clone())).await;
+    assert!(batch.num_rows() > 0);
+    assert_eq!(pool.reserved(), 0);
+    if budget.is_some() {
+        assert_released(dataset);
+    }
+    (
+        budget.map(|budget| budget.stats().peak_reserved_bytes),
+        pool.peak.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// The row ids of a vector search run in `pool`, or an unbounded pool.
+async fn vector_search_in(
+    dataset: &Arc<Dataset>,
+    pool: Option<Arc<IvfAdmissionPool>>,
+) -> RecordBatch {
+    let mut runtime = RuntimeEnvBuilder::new();
+    if let Some(pool) = pool {
+        runtime = runtime.with_memory_pool(pool);
+    }
+    let context = Arc::new(TaskContext::default().with_runtime(runtime.build_arc().unwrap()));
+    let mut scanner = dataset.scan();
+    scanner.nearest("value", &query_vector(), 10).unwrap();
+    scanner.with_row_id().project::<&str>(&[]).unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let batches = datafusion::physical_plan::collect(plan, context)
+        .await
+        .unwrap();
+    concat_batches(&batches[0].schema(), &batches).unwrap()
+}
+
+/// How a RaBitQ (IVF_RQ) search loads its partitions.
+#[derive(Clone, Copy, Debug)]
+enum RabitPath {
+    /// The direct scan an unlimited task pool takes, over cached codes.
+    Direct,
+    /// Code-only partition entries, as under a finite task pool.
+    CodeOnly,
+    /// The sign and ex planes of the plane cache.
+    Planes,
+}
+
+/// A scan strategy that keeps the plane cache and leaves the search to the
+/// built-in scan.
+#[derive(Debug)]
+struct PlaneCacheScan;
+
+#[async_trait::async_trait]
+impl crate::index::vector::ivf::v2::rabit_scan::RabitScan for PlaneCacheScan {
+    fn cache_layout(&self) -> crate::index::vector::ivf::v2::rabit_scan::RabitCacheLayout {
+        crate::index::vector::ivf::v2::rabit_scan::RabitCacheLayout::Planes
+    }
+    async fn search(
+        &self,
+        _context: Arc<crate::index::vector::ivf::v2::rabit_scan::RabitScanContext>,
+    ) -> lance_core::Result<Option<RecordBatch>> {
+        Ok(None)
+    }
+}
+
+impl crate::index::vector::ivf::v2::rabit_scan::RabitScanFactory for PlaneCacheScan {
+    fn create(
+        &self,
+        _file: &lance_index::vector::storage::IndexFileKey,
+        _latency: lance_index::vector::storage::OriginLatencyClass,
+    ) -> lance_core::Result<Arc<dyn crate::index::vector::ivf::v2::rabit_scan::RabitScan>> {
+        Ok(Arc::new(Self))
+    }
+}
+
+/// Vector data with an IVF_RQ index on `value`.
+async fn write_rabit_indexed(dir: &str) {
+    write(dir, LanceFileVersion::V2_2, Shape::Vector, 4, None).await;
+    let mut dataset = (*open(dir, None).await).clone();
+    let params = VectorIndexParams::with_ivf_rq_params(
+        lance_linalg::distance::MetricType::L2,
+        lance_index::vector::ivf::IvfBuildParams::new(4),
+        lance_index::vector::bq::RQBuildParams::new(5),
+    );
+    dataset
+        .create_index(&["value"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+}
+
+/// Each way a RaBitQ search loads partitions waits for the budget.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_rabit_partition_loads_wait_for_the_budget(
+    #[values(RabitPath::Direct, RabitPath::CodeOnly, RabitPath::Planes)] path: RabitPath,
+) {
+    let dir = TempStrDir::default();
+    write_rabit_indexed(&dir).await;
+    let session = || match path {
+        RabitPath::Planes => Session::default().with_rabit_scan_factory(Arc::new(PlaneCacheScan)),
+        _ => Session::default(),
+    };
+    let pooled = matches!(path, RabitPath::CodeOnly);
+    let search = move |dataset: Arc<Dataset>| async move {
+        vector_search_in(&dataset, pooled.then(|| Arc::new(IvfAdmissionPool::new()))).await
+    };
+    let expected = search(open_with(&dir, session()).await).await;
+    let dataset = open_with(&dir, session().with_read_memory_limit(64 * 1024)).await;
+    assert_waits_for_the_budget(&dataset, search, &expected).await;
+}
+
+/// Loads IVF partition 0 of `dataset`'s vector index, an IVF_RQ one when
+/// `rabit`, as one budgeted query does, and returns the entry it holds.
+async fn load_ivf_partition(
+    dataset: &Arc<Dataset>,
+    rabit: bool,
+    write_cache: bool,
+) -> Box<dyn std::any::Any + Send> {
+    use crate::index::vector::ivf::v2::{IVFIndex, IvfFlatIndex};
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::flat::index::FlatIndex;
+    let metadata = dataset
+        .load_index_by_name("value_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    let index = dataset
+        .open_vector_index(
+            "value",
+            &metadata.uuid,
+            &lance_index::metrics::NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+    let metrics = crate::io::exec::utils::IndexMetrics::new(
+        &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
+        0,
+    )
+    .with_read_budget(&dataset.session, &context());
+    let index = index.as_any();
+    if rabit {
+        let ivf = index
+            .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+            .unwrap();
+        Box::new(ivf.load_partition(0, write_cache, &metrics).await.unwrap())
+    } else {
+        let ivf = index.downcast_ref::<IvfFlatIndex>().unwrap();
+        Box::new(ivf.load_partition(0, write_cache, &metrics).await.unwrap())
+    }
+}
+
+/// A partition no cache keeps stays charged while the partition search that
+/// loaded it holds it to score, and is released when that search drops it,
+/// on finishing or on cancellation. One the cache keeps is charged to the
+/// cache.
+#[rstest]
+#[case::kept(true, 256 * 1024 * 1024, false)]
+#[case::refused(true, 0, true)]
+#[case::not_written(false, 256 * 1024 * 1024, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_uncached_partitions_stay_charged_while_held(
+    #[case] write_cache: bool,
+    #[case] index_cache_bytes: usize,
+    #[case] held: bool,
+    #[values(false, true)] rabit: bool,
+) {
+    let dir = TempStrDir::default();
+    if rabit {
+        write_rabit_indexed(&dir).await;
+    } else {
+        write_indexed(&dir).await;
+    }
+    let session = Session::new(
+        index_cache_bytes,
+        64 * 1024 * 1024,
+        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+    )
+    .with_read_memory_limit(64 * 1024 * 1024);
+    let dataset = open_with(&dir, session).await;
+    let search = PartitionReservation::unpooled();
+    let partition = with_partition_memory(
+        Some(search.clone()),
+        load_ivf_partition(&dataset, rabit, write_cache),
+    )
+    .await;
+    drop(partition);
+    let budget = dataset.session.read_budget().unwrap();
+    assert_eq!(budget.reserved_bytes() > 0, held);
+    drop(search);
+    assert_released(&dataset);
+}
+
+/// A partition already in RAM is read without waiting for the budget, also
+/// when the search does not write the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_resident_partition_does_not_wait_for_the_budget() {
+    let dir = TempStrDir::default();
+    write_indexed(&dir).await;
+    let dataset = open(&dir, Some(64 * 1024)).await;
+    load_ivf_partition(&dataset, false, true).await;
+    let budget = dataset.session.read_budget().unwrap();
+    let held = budget
+        .reader(QueryId::unique())
+        .admission()
+        .reserve(budget.limit() + 1)
+        .await;
+    within(30, load_ivf_partition(&dataset, false, false)).await;
+    drop(held);
+    assert_released(&dataset);
+}
+
+/// A finite task pool and the session's read budget are separate limits,
+/// one per query and one shared by all: a cold vector search charges both,
+/// and a warm one, whose partitions the cache holds, charges neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_vector_search_charges_both_limits() {
+    let dir = TempStrDir::default();
+    write_indexed(&dir).await;
+    let dataset = open(&dir, Some(64 * 1024 * 1024)).await;
+    let (cold, cold_pool) = vector_search_peaks(&dataset, true).await;
+    let (warm, warm_pool) = vector_search_peaks(&dataset, true).await;
+    assert!(cold.unwrap() > 0);
+    assert!(cold_pool > 0, "an IVF_FLAT partition was admitted unsized");
+    assert_eq!((warm, warm_pool), (Some(0), 0));
+
+    let dataset = open(&dir, None).await;
+    let (_, cold_pool) = vector_search_peaks(&dataset, true).await;
+    let (_, warm_pool) = vector_search_peaks(&dataset, true).await;
+    assert!(cold_pool > 0);
+    assert_eq!(warm_pool, 0);
+}
+
+/// An in-memory cache that reports what it holds as kept below RAM, as a
+/// persistent tier does.
+#[derive(Debug)]
+struct BelowRamCache(MokaCacheBackend);
+
+#[async_trait::async_trait]
+impl CacheBackend for BelowRamCache {
+    async fn peek_tier(&self, key: &InternalCacheKey) -> CacheTier {
+        match self.0.peek_tier(key).await {
+            CacheTier::Resident => CacheTier::Local,
+            tier => tier,
+        }
+    }
+    async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
+        self.0.get(key, codec).await
+    }
+    async fn insert(
+        &self,
+        key: &InternalCacheKey,
+        entry: CacheEntry,
+        size_bytes: usize,
+        codec: Option<CacheCodec>,
+    ) {
+        self.0.insert(key, entry, size_bytes, codec).await
+    }
+    async fn get_or_insert<'a>(
+        &self,
+        key: &InternalCacheKey,
+        loader: CacheLoader<'a>,
+        codec: Option<CacheCodec>,
+    ) -> lance_core::Result<(CacheEntry, bool)> {
+        self.0.get_or_insert(key, loader, codec).await
+    }
+    async fn clear(&self) {
+        self.0.clear().await
+    }
+    async fn num_entries(&self) -> usize {
+        self.0.num_entries().await
+    }
+    async fn size_bytes(&self) -> usize {
+        self.0.size_bytes().await
+    }
+}
+
+/// A budgeted session whose index cache keeps every entry below RAM.
+fn below_ram_session() -> Session {
+    Session::with_index_cache_backend(
+        Arc::new(BelowRamCache(MokaCacheBackend::with_capacity(
+            256 * 1024 * 1024,
+        ))),
+        256 * 1024 * 1024,
+        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+    )
+    .with_read_memory_limit(64 * 1024 * 1024)
+}
+
+/// Index data kept below RAM is read back into memory, so a search that
+/// reads it there reserves as a cold one does.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_index_search_reserves_reads_from_below_ram(
+    #[values(IndexSearch::Vector, IndexSearch::BTree)] search: IndexSearch,
+) {
+    let dir = TempStrDir::default();
+    write_indexed(&dir).await;
+    let dataset = open_with(&dir, below_ram_session()).await;
+    index_search(&dataset, search).await;
+    let budget = dataset.session.read_budget().unwrap();
+    budget.reset_peak();
+    index_search(&dataset, search).await;
+    assert!(budget.stats().peak_reserved_bytes > 0);
+}
+
+/// A BTree range filter whose pages are below RAM takes them from the cache
+/// once they are reserved, without reading the index file again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_btree_pages_below_ram_are_not_read_again() {
+    let dir = TempStrDir::default();
+    write_indexed(&dir).await;
+    let dataset = open_with(&dir, below_ram_session()).await;
+    let range_filter = || async {
+        let mut scanner = dataset.scan();
+        scanner.filter("id >= 100 AND id < 7000").unwrap();
+        scanner.with_row_id().project::<&str>(&[]).unwrap();
+        scanner.try_into_batch().await.unwrap()
+    };
+    let expected = range_filter().await;
+    let budget = dataset.session.read_budget().unwrap();
+    budget.reset_peak();
+    let object_store = dataset.object_store(None).await.unwrap();
+    object_store.io_stats_incremental();
+    assert_eq!(range_filter().await, expected);
+    let page_reads = object_store
+        .io_stats_incremental()
+        .requests
+        .iter()
+        .filter(|request| request.path.filename() == Some("page_data.lance"))
+        .count();
+    assert_eq!(page_reads, 0);
+    assert!(budget.stats().peak_reserved_bytes > 0);
+}
+
+/// As for index searches, text searches reserve index data read from below
+/// RAM: MinHash band pages, taken from the cache rather than read again, and
+/// full-text posting lists.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_text_search_reserves_reads_from_below_ram(
+    #[values(TextSearch::MinHashUnmatched, TextSearch::Match)] search: TextSearch,
+) {
+    let dir = TempStrDir::default();
+    write_text_indexed(&dir).await;
+    let dataset = open_with(&dir, below_ram_session()).await;
+    text_search(&dataset, search).await;
+    let budget = dataset.session.read_budget().unwrap();
+    budget.reset_peak();
+    let object_store = dataset.object_store(None).await.unwrap();
+    object_store.io_stats_incremental();
+    text_search(&dataset, search).await;
+    assert!(budget.stats().peak_reserved_bytes > 0);
+    let band_reads = object_store
+        .io_stats_incremental()
+        .requests
+        .iter()
+        .filter(|request| request.path.filename() == Some("bands.lance"))
+        .count();
+    assert_eq!(band_reads, 0);
+}
+
+/// Under a read budget a search with planned reads does not preload its
+/// partitions outside the budget: each loads under its own reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_budgeted_search_with_planned_reads_reserves_each_partition() {
+    let dir = TempStrDir::default();
+    write_indexed(&dir).await;
+    let session = Session::default()
+        .with_ivf_request_planner(Some(crate::session::RequestPlannerConfig::default()))
+        .with_read_memory_limit(64 * 1024 * 1024);
+    let dataset = open_with(&dir, session).await;
+    let (cold, _) = vector_search_peaks(&dataset, false).await;
+    let (warm, _) = vector_search_peaks(&dataset, false).await;
+    assert!(cold.unwrap() > 0);
+    assert_eq!(warm, Some(0));
+}
+
+/// Concurrent index searches on a budget smaller than one partition all
+/// finish with the same results, with and without planned partition reads:
+/// each load takes the overdraft in turn.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_index_searches_under_a_tiny_budget_finish(
+    #[values(false, true)] planned: bool,
+) {
+    let dir = TempStrDir::default();
+    write_indexed(&dir).await;
+    let unbudgeted = open(&dir, None).await;
+    let vector = index_search(&unbudgeted, IndexSearch::Vector).await;
+    let btree = index_search(&unbudgeted, IndexSearch::BTree).await;
+    let mut session = Session::default().with_read_memory_limit(256 * 1024);
+    if planned {
+        session =
+            session.with_ivf_request_planner(Some(crate::session::RequestPlannerConfig::default()));
+    }
+    let dataset = open_with(&dir, session).await;
+    let searches = (0..8).map(|i| {
+        let dataset = dataset.clone();
+        let search = if i % 2 == 0 {
+            IndexSearch::Vector
+        } else {
+            IndexSearch::BTree
+        };
+        tokio::spawn(async move { (search, index_search(&dataset, search).await) })
+    });
+    for result in within(120, futures::future::join_all(searches)).await {
+        let (search, batch) = result.unwrap();
+        let expected = match search {
+            IndexSearch::Vector => &vector,
+            _ => &btree,
+        };
+        assert_eq!(&batch, expected, "{search:?}");
+    }
+    assert_released(&dataset);
+}
+
+/// A range filter on a bitmap index reserves its row sets once, before the
+/// cache loads the range, and concurrent range filters on a budget smaller
+/// than the range all finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_bitmap_range_loads_reserve_the_budget() {
+    use lance_index::scalar::BuiltinIndexType;
+    let dir = TempStrDir::default();
+    write(&dir, LanceFileVersion::V2_2, Shape::Vector, 4, None).await;
+    let mut dataset = (*open(&dir, None).await).clone();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::Bitmap,
+            None,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+            true,
+        )
+        .await
+        .unwrap();
+    let range = |dataset: Arc<Dataset>| async move {
+        let mut scanner = dataset.scan();
+        scanner.filter("id >= 100 AND id < 200").unwrap();
+        scanner.with_row_id().project::<&str>(&[]).unwrap();
+        let batches: Vec<RecordBatch> = scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    };
+    let expected = range(open(&dir, None).await).await;
+    assert_eq!(expected.num_rows(), 100);
+
+    let dataset = open(&dir, Some(64 * 1024 * 1024)).await;
+    let budget = dataset.session.read_budget().unwrap();
+    let mut peaks = Vec::new();
+    for _ in 0..2 {
+        budget.reset_peak();
+        assert_eq!(range(dataset.clone()).await, expected);
+        assert_released(&dataset);
+        peaks.push(budget.stats().peak_reserved_bytes);
+    }
+    assert!(peaks[0] > peaks[1], "cold peak {peaks:?} not above warm");
+
+    let dataset = open(&dir, Some(64 * 1024)).await;
+    let ranges = (0..8).map(|_| tokio::spawn(range(dataset.clone())));
+    for result in within(120, futures::future::join_all(ranges)).await {
+        assert_eq!(result.unwrap(), expected);
+    }
+    assert_released(&dataset);
+}
+
+/// Runs `search` while another query holds the overdraft on a full budget:
+/// its index load waits, and once that query releases, it returns `expected`.
+async fn assert_waits_for_the_budget<F>(
+    dataset: &Arc<Dataset>,
+    search: impl FnOnce(Arc<Dataset>) -> F,
+    expected: &RecordBatch,
+) where
+    F: std::future::Future<Output = RecordBatch> + Send + 'static,
+{
+    let budget = dataset.session.read_budget().unwrap();
+    let limit = budget.limit();
+    let held = budget
+        .reader(QueryId::unique())
+        .admission()
+        .reserve(limit + 1)
+        .await;
+    held.resize(limit);
+    let search = tokio::spawn(search(dataset.clone()));
+    within(30, async {
+        while budget.waiting_readers() == 0 {
+            assert!(
+                !search.is_finished(),
+                "the search finished without waiting for the budget"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    drop(held);
+    let actual = tokio::time::timeout(Duration::from_secs(60), search)
+        .await
+        .expect("the index load stayed blocked after the budget freed")
+        .unwrap();
+    assert_eq!(&actual, expected);
+    assert_released(dataset);
+}
+
+/// A cold index load waits for room, for each kind of index search; a
+/// prefiltered search's vector index is warmed first, so only its prefilter
+/// loads.
+#[rstest]
+#[case::vector(IndexSearch::Vector)]
+#[case::ordered(IndexSearch::OrderedBTree)]
+#[case::all_ids(IndexSearch::BTreeAllIds)]
+#[case::prefiltered(IndexSearch::PrefilteredVector)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_index_load_waits_for_the_budget(#[case] search: IndexSearch) {
+    let dir = TempStrDir::default();
+    write_indexed(&dir).await;
+    let expected = index_search(&open(&dir, None).await, search).await;
+    let dataset = if matches!(search, IndexSearch::BTreeAllIds) {
+        let uncached = Session::new(
+            0,
+            64 * 1024 * 1024,
+            Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        );
+        open_with(&dir, uncached.with_read_memory_limit(64 * 1024)).await
+    } else {
+        open(&dir, Some(64 * 1024)).await
+    };
+    if matches!(search, IndexSearch::PrefilteredVector) {
+        index_search(&dataset, IndexSearch::Vector).await;
+    }
+    assert_waits_for_the_budget(
+        &dataset,
+        move |dataset| async move { index_search(&dataset, search).await },
+        &expected,
+    )
+    .await;
+}
+
+/// A vector search in a finite task pool still waits for the shared read
+/// budget: the pool limits one query, the budget every query of the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_pooled_vector_search_waits_for_the_budget() {
+    let dir = TempStrDir::default();
+    write_indexed(&dir).await;
+    let expected = vector_search_in(&open(&dir, None).await, None).await;
+    let dataset = open(&dir, Some(64 * 1024)).await;
+    assert_waits_for_the_budget(
+        &dataset,
+        |dataset| async move {
+            vector_search_in(&dataset, Some(Arc::new(IvfAdmissionPool::new()))).await
+        },
+        &expected,
+    )
+    .await;
+}
+
+/// Text searches through the MinHash and full-text indexes of
+/// [`write_text_indexed`].
+#[derive(Clone, Copy, Debug)]
+enum TextSearch {
+    MinHash,
+    /// A MinHash search for words the column does not have: it looks up band
+    /// pages and finds no candidates whose signatures to read.
+    MinHashUnmatched,
+    /// Loads the terms' posting lists, not their positions.
+    Match,
+    /// Needs the terms' positions as well.
+    Phrase,
+}
+
+/// A text dataset at `dir` with a MinHash and a positional full-text index
+/// on its `text` column.
+async fn write_text_indexed(dir: &str) {
+    use lance_index::scalar::BuiltinIndexType;
+    use lance_index::scalar::inverted::InvertedIndexParams;
+    let text = (0..2000)
+        .map(|i| format!("word{} word{} word{}", i % 50, (i + 1) % 50, i % 7))
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_from_iter(vec![(
+        "text",
+        Arc::new(StringArray::from(text)) as ArrayRef,
+    )])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        dir,
+        None,
+    )
+    .await
+    .unwrap();
+    let minhash = ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
+        .with_params(&serde_json::json!({"num_hashes": 32, "num_bands": 8, "shingle_size": 1}));
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::MinHashLsh,
+            Some("text_minhash".into()),
+            &minhash,
+            true,
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_fts".into()),
+            &InvertedIndexParams::default().with_position(true),
+            true,
+        )
+        .await
+        .unwrap();
+}
+
+/// The row ids `search` finds for "word1 word2", without reading any column.
+async fn text_search(dataset: &Arc<Dataset>, search: TextSearch) -> RecordBatch {
+    use lance_index::scalar::FullTextSearchQuery;
+    use lance_index::scalar::inverted::query::PhraseQuery;
+    use lance_index::scalar::minhash_lsh::MinHashQuery;
+    let mut scanner = dataset.scan();
+    match search {
+        TextSearch::MinHash | TextSearch::MinHashUnmatched => {
+            let text = match search {
+                TextSearch::MinHash => "word1 word2",
+                _ => "absent terms",
+            };
+            scanner
+                .minhash_search(MinHashQuery::new(text, "text"))
+                .unwrap()
+                .limit(Some(10), None)
+                .unwrap();
+        }
+        TextSearch::Match => {
+            scanner
+                .full_text_search(FullTextSearchQuery::new("word1 word2".into()))
+                .unwrap();
+        }
+        TextSearch::Phrase => {
+            scanner
+                .full_text_search(FullTextSearchQuery::new_query(
+                    PhraseQuery::new("word1 word2".into()).into(),
+                ))
+                .unwrap();
+        }
+    }
+    scanner.with_row_id().project::<&str>(&[]).unwrap();
+    scanner.try_into_batch().await.unwrap()
+}
+
+/// Text searches wait for the budget to read their index data: a MinHash
+/// search with its band pages cached reads only signatures, one for absent
+/// words reads only band pages, and a phrase search with its postings
+/// loaded reads only positions.
+#[rstest]
+#[case::minhash_signatures(TextSearch::MinHash, Some(TextSearch::MinHash))]
+#[case::minhash_bands(TextSearch::MinHashUnmatched, None)]
+#[case::phrase(TextSearch::Phrase, Some(TextSearch::Match))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_text_index_loads_wait_for_the_budget(
+    #[case] search: TextSearch,
+    #[case] warm: Option<TextSearch>,
+) {
+    let dir = TempStrDir::default();
+    write_text_indexed(&dir).await;
+    let expected = text_search(&open(&dir, None).await, search).await;
+    let dataset = open(&dir, Some(64 * 1024)).await;
+    if let Some(warm) = warm {
+        text_search(&dataset, warm).await;
+    }
+    assert_waits_for_the_budget(
+        &dataset,
+        move |dataset| async move { text_search(&dataset, search).await },
+        &expected,
+    )
+    .await;
 }
 
 /// A read dropped after its first batch releases everything it reserved,

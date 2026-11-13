@@ -919,6 +919,27 @@ impl IndexReader for CurrentIndexReader {
         Ok(batch)
     }
 
+    async fn estimate_read(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        projection: Option<&[&str]>,
+    ) -> Result<u64> {
+        let num_rows = self.0.num_rows();
+        let ranges = ranges
+            .iter()
+            .map(|range| (range.start as u64).min(num_rows)..(range.end as u64).min(num_rows))
+            .filter(|range| !range.is_empty())
+            .collect::<Vec<_>>();
+        if ranges.is_empty() {
+            return Ok(0);
+        }
+        let estimate = self
+            .0
+            .estimate_read(&ranges, Some(self.resolve_projection(projection)?))
+            .await?;
+        Ok(estimate.bytes + estimate.decoded_bytes)
+    }
+
     async fn read_ranges(
         &self,
         ranges: &[std::ops::Range<usize>],
@@ -932,18 +953,7 @@ impl IndexReader for CurrentIndexReader {
         if ranges.is_empty() {
             return empty_batch();
         }
-        let projection = if let Some(projection) = projection {
-            versions::reader_projection_from_column_names(
-                self.0.metadata().version(),
-                self.0.schema(),
-                projection,
-            )?
-        } else {
-            versions::reader_projection_from_whole_schema(
-                self.0.schema(),
-                self.0.metadata().version(),
-            )
-        };
+        let projection = self.resolve_projection(projection)?;
         // `DecodeBatchScheduler::schedule_ranges` requires sorted,
         // non-overlapping ranges; sort internally and permute the
         // result back to caller order so callers don't have to know.
@@ -1015,18 +1025,7 @@ impl IndexReader for CurrentIndexReader {
                 futures::stream::empty(),
             )));
         }
-        let projection = if let Some(projection) = projection {
-            versions::reader_projection_from_column_names(
-                self.0.metadata().version(),
-                self.0.schema(),
-                projection,
-            )?
-        } else {
-            versions::reader_projection_from_whole_schema(
-                self.0.schema(),
-                self.0.metadata().version(),
-            )
-        };
+        let projection = self.resolve_projection(projection)?;
         // The v2 decoder emits exactly `batch_size` rows per batch for a range read
         // (only the final batch is shorter), so the stream is page-aligned with
         // `read_record_batch` when the range starts on a page boundary.
