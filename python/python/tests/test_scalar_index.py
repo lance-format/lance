@@ -7649,7 +7649,9 @@ def test_ordered_index_read_serves_order_by_limit(tmp_path, options):
 
 def test_ordered_index_rejects_unknown_mode(tmp_path):
     dataset = lance.write_dataset(pa.table({"ts": pa.array([2, 1])}), tmp_path)
-    expected = "unknown ordered_index mode 'sorted', expected one of: off, auto"
+    expected = (
+        "unknown ordered_index mode 'sorted', expected one of: off, auto, required"
+    )
     with pytest.raises(ValueError, match=expected):
         dataset.scanner(order_by=["ts"], limit=1, ordered_index="sorted")
 
@@ -7666,6 +7668,34 @@ def test_ordered_index_read_honors_batch_size(tmp_path):
     batches = list(dataset.to_batches(**options))
     assert all(batch.num_rows <= 2 for batch in batches), [b.num_rows for b in batches]
     assert pa.Table.from_batches(batches)["ts"].to_pylist() == list(range(16))
+
+
+@pytest.fixture
+def ts_index_dataset(tmp_path):
+    table = pa.table({"ts": pa.array(range(59, -1, -1), pa.int32())})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=20)
+    dataset.create_scalar_index("ts", "BTREE", name="ts_idx")
+    return dataset
+
+
+def test_ordered_index_required_without_limit(ts_index_dataset):
+    reason = (
+        "OrderedIndexScan declined: the scan has no limit, so an ordered index read "
+        "of column 'ts' could not stop early"
+    )
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        ts_index_dataset.to_table(order_by=["ts"], ordered_index="required")
+    plan = ts_index_dataset.scanner(order_by=["ts"]).explain_plan(verbose=True)
+    assert plan.endswith(reason + "\n") and "SortExec" in plan, plan
+
+
+def test_ordered_index_required_reads_the_index(ts_index_dataset):
+    scanner = ts_index_dataset.scanner(
+        order_by=["ts"], limit=10, ordered_index="required"
+    )
+    plan = scanner.explain_plan(verbose=True)
+    assert "OrderedIndexScan: index=ts_idx" in plan and "declined" not in plan, plan
+    assert scanner.to_table()["ts"].to_pylist() == list(range(10))
 
 
 @pytest.mark.parametrize("second_size", [64, 16_384], ids=["equal", "different"])
