@@ -256,7 +256,7 @@ pub(super) async fn validate_new_segments(
         Operation::CompositeOperation(composite) => composite
             .iter_actions()
             .filter_map(|action| match action {
-                Action::AddIndexSegment(index) => Some(index.name.as_str()),
+                Action::AddIndexSegment(index) => Some(index.parts().name.as_str()),
                 _ => None,
             })
             .collect(),
