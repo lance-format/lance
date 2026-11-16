@@ -2287,6 +2287,18 @@ impl ProjectedFileReader {
         }
     }
 
+    /// Returns a clone of this reader whose I/O is additionally recorded into
+    /// `stats`, as [`FileReader::with_io_stats`] does.
+    pub fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Self {
+        match self.core.scheduler.with_io_stats(stats) {
+            Some(scheduler) => self.with_scheduler(scheduler),
+            None => self.clone(),
+        }
+    }
+
     /// Returns the number of rows in the file.
     pub fn num_rows(&self) -> u64 {
         self.core.num_rows()

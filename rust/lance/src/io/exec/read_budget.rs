@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::RecordBatch;
 use datafusion::physical_plan::metrics::Time;
 use lance_core::Result;
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_file::reader::ReadEstimate;
 use lance_io::read_budget::{Admission, BudgetReader, Reservation};
 
@@ -286,7 +287,11 @@ impl ChunkAdmission {
             estimate,
             rows,
             decoded: self.decoded,
-            measured: Mutex::new(false),
+            loaded: Mutex::new(ChunkLoad {
+                measured: false,
+                requested: 0,
+                reserved_pages: estimate.bytes,
+            }),
         })
     }
 }
@@ -294,22 +299,51 @@ impl ChunkAdmission {
 /// The memory reserved for decoding one chunk: its pages and decoded data,
 /// released once the chunk is decoded. Its output batches move their share
 /// out with [`ChunkBudget::charge_output`] and keep it until emitted.
+///
+/// The estimate splits a page's bytes evenly over its rows, so a chunk whose
+/// rows hold most of a page's bytes, such as the only non-null rows of a
+/// mostly-null page, requests more than estimated. The chunk records its
+/// requests as they are submitted, before their data arrives, and grows its
+/// reservation to cover them.
 pub struct ChunkBudget {
     reservation: Reservation,
     reader: BudgetReader,
     estimate: ReadEstimate,
     rows: u64,
     decoded: Arc<DecodedSize>,
-    /// Held while the first batch resizes the reservation, so no batch moves
-    /// its share out of a reservation that is about to be replaced.
-    measured: Mutex<bool>,
+    /// Held while the reservation is resized, so no batch moves its share out
+    /// of a reservation that is about to be replaced.
+    loaded: Mutex<ChunkLoad>,
+}
+
+impl std::fmt::Debug for ChunkBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChunkBudget")
+            .field("estimate", &self.estimate)
+            .field("rows", &self.rows)
+            .field("loaded", &self.loaded)
+            .finish()
+    }
+}
+
+/// What a chunk has requested and reserved for its pages so far.
+#[derive(Debug)]
+struct ChunkLoad {
+    /// Whether the first batch has resized the reservation.
+    measured: bool,
+    /// Bytes requested from storage.
+    requested: u64,
+    /// Bytes of the reservation that are for pages: the estimate, or what was
+    /// requested once that is more.
+    reserved_pages: u64,
 }
 
 impl ChunkBudget {
     /// Charges an output batch of the chunk until the batch is dropped, taken
     /// from the chunk's decoded share so it is not counted twice. Never waits.
     pub fn charge_output(&self, bytes: u64) -> Reservation {
-        self.reservation.split_off(bytes, self.estimate.bytes)
+        let pages = self.loaded.lock().unwrap().reserved_pages;
+        self.reservation.split_off(bytes, pages)
     }
 
     /// A reader for the blob payloads of the chunk's batches, which are
@@ -327,18 +361,51 @@ impl ChunkBudget {
         }
         let decoded =
             batch.get_array_memory_size() as f64 * self.rows as f64 / batch.num_rows() as f64;
-        {
-            let mut measured = self.measured.lock().unwrap();
-            if !std::mem::replace(&mut *measured, true) {
+        let requested = {
+            let mut loaded = self.loaded.lock().unwrap();
+            if !std::mem::replace(&mut loaded.measured, true) {
                 self.reservation
-                    .resize(self.estimate.bytes + decoded as u64);
+                    .resize(loaded.reserved_pages + decoded as u64);
+            }
+            loaded.requested
+        };
+        if self.estimate.unknown_bytes > 0 {
+            // Learned per byte actually read, so a misplaced estimate of a
+            // page's bytes does not skew it. Requests not yet submitted make
+            // the ratio larger, which reserves more.
+            let unknown_read = if requested > 0 {
+                requested.saturating_sub(self.estimate.bytes - self.estimate.unknown_bytes)
+            } else {
+                self.estimate.unknown_bytes
+            };
+            if unknown_read > 0 {
+                let unknown = (decoded - known_decoded(self.estimate)).max(0.0);
+                self.decoded.learn(unknown / unknown_read as f64);
             }
         }
-        if self.estimate.unknown_bytes > 0 {
-            let unknown = (decoded - known_decoded(self.estimate)).max(0.0);
-            self.decoded
-                .learn(unknown / self.estimate.unknown_bytes as f64);
+    }
+}
+
+impl IoStatsRecorder for ChunkBudget {
+    /// Grows the reservation once the chunk has requested more than it
+    /// reserved for its pages, with their expected decoded size until the
+    /// first batch has measured it. Never waits: the requests are already
+    /// submitted.
+    fn record_request(&self, ranges: &[Range<u64>]) {
+        let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        let mut loaded = self.loaded.lock().unwrap();
+        loaded.requested += bytes;
+        let extra = loaded.requested.saturating_sub(loaded.reserved_pages);
+        if extra == 0 {
+            return;
         }
+        loaded.reserved_pages = loaded.requested;
+        let decoded = if loaded.measured || self.estimate.unknown_bytes == 0 {
+            0
+        } else {
+            (extra as f64 * self.decoded.per_raw()) as u64
+        };
+        self.reservation.grow(extra + decoded);
     }
 }
 
@@ -400,6 +467,41 @@ mod tests {
             .reserve(100, estimate(1000, 100, 500))
             .await;
         assert_eq!(budget.reserved_bytes(), 2 * (1000 + decoded));
+    }
+
+    /// A chunk that requests more than estimated grows its reservation for
+    /// the extra bytes and, until a batch is measured, their expected decoded
+    /// size; the scan learns its decoded size per byte actually read.
+    #[tokio::test]
+    async fn test_chunk_budget_grows_to_what_it_requests() {
+        let (budget, scan) = scan_budget();
+        let chunk = scan
+            .admission()
+            .reserve(100, estimate(1000, 100, 500))
+            .await;
+        let unmeasured = 1000 + 100 + 500 * UNMEASURED_DECODED_PER_RAW as u64;
+        // Within the estimate: nothing changes.
+        chunk.record_request(&[0..400, 400..1000]);
+        assert_eq!(budget.reserved_bytes(), unmeasured);
+        // Past it: the extra bytes and their expected decoded size.
+        chunk.record_request(&[1000..1300]);
+        let grown = 300 + 300 * UNMEASURED_DECODED_PER_RAW as u64;
+        assert_eq!(budget.reserved_bytes(), unmeasured + grown);
+        assert_eq!(budget.stats().grown_bytes, grown);
+
+        let batch =
+            arrow_array::record_batch!(("x", Int32, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).unwrap();
+        let decoded = (batch.get_array_memory_size() as f64 * 10.0) as u64;
+        chunk.observe_decoded(&batch);
+        assert_eq!(budget.reserved_bytes(), 1300 + decoded);
+        // 1300 bytes read, of which the 500 of known pages decode to 100.
+        let per_unknown = (decoded as f64 - 100.0) / 800.0;
+        assert_eq!(scan.decoded.learned(), Some(per_unknown));
+        // Once measured, later requests add only their bytes.
+        chunk.record_request(&[2000..2100]);
+        assert_eq!(budget.reserved_bytes(), 1300 + decoded + 100);
+        drop(chunk);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     /// Output is taken from its chunk's decoded share and charged until

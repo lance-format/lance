@@ -90,6 +90,10 @@ pub struct ReadMemoryBudget {
     notify: Notify,
     /// Total time admissions spent waiting for memory, in nanoseconds.
     waited_nanos: AtomicU64,
+    /// Bytes reservations grew by after they were admitted.
+    grown_bytes: AtomicU64,
+    /// Bytes admitted over the limit through the overdraft.
+    overdrawn_bytes: AtomicU64,
 }
 
 /// What a [`ReadMemoryBudget`] has seen, for callers that report or size from it.
@@ -101,6 +105,11 @@ pub struct ReadBudgetStats {
     /// Time admissions waited for memory, summed over readers, so it can
     /// exceed the elapsed time.
     pub waited: std::time::Duration,
+    /// Bytes reservations grew by after they were admitted, without waiting:
+    /// what reads loaded or decoded beyond what was reserved for them.
+    pub grown_bytes: u64,
+    /// Bytes admitted over the limit through the overdraft.
+    pub overdrawn_bytes: u64,
 }
 
 impl std::fmt::Debug for ReadMemoryBudget {
@@ -182,14 +191,19 @@ impl ReadMemoryBudget {
             state: Mutex::default(),
             notify: Notify::new(),
             waited_nanos: AtomicU64::new(0),
+            grown_bytes: AtomicU64::new(0),
+            overdrawn_bytes: AtomicU64::new(0),
         }
     }
 
-    /// The peak reserved bytes and the total time admissions waited.
+    /// The peak reserved bytes, the total time admissions waited, and what
+    /// was reserved past estimates and over the limit.
     pub fn stats(&self) -> ReadBudgetStats {
         ReadBudgetStats {
             peak_reserved_bytes: self.state.lock().unwrap().peak_reserved,
             waited: std::time::Duration::from_nanos(self.waited_nanos.load(Ordering::Relaxed)),
+            grown_bytes: self.grown_bytes.load(Ordering::Relaxed),
+            overdrawn_bytes: self.overdrawn_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -383,6 +397,9 @@ impl Admission {
                         .then_some(false)
                 };
                 if let Some(overdraft) = grant {
+                    if overdraft {
+                        budget.overdrawn_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    }
                     let reservation = self
                         .reader
                         .reserve_locked(&mut state, &mut queue, bytes, overdraft);
@@ -502,12 +519,33 @@ impl Reservation {
         state.reserved -= old;
         state.add(bytes);
         queue.held = queue.held - old + bytes;
+        if bytes > old {
+            reader
+                .budget
+                .grown_bytes
+                .fetch_add(bytes - old, Ordering::Relaxed);
+        }
         let shrunk = bytes < old;
         drop(queue);
         drop(state);
         if shrunk {
             reader.budget.notify.notify_waiters();
         }
+    }
+
+    /// Adds `bytes` without waiting, once the unit is known to need more than
+    /// it reserved.
+    pub fn grow(&self, bytes: u64) {
+        let reader = &self.reader.0;
+        let mut state = reader.budget.state.lock().unwrap();
+        let mut queue = reader.queue.lock().unwrap();
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        state.add(bytes);
+        queue.held += bytes;
+        reader
+            .budget
+            .grown_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -736,6 +774,7 @@ mod tests {
         let reader = budget.reader(QueryId::unique());
         let overdrawn = reader.admission().reserve(500).await;
         assert_eq!(budget.reserved_bytes(), 590);
+        assert_eq!(budget.stats().overdrawn_bytes, 500);
         drop((other, overdrawn));
         assert_eq!(budget.reserved_bytes(), 0);
     }
@@ -834,6 +873,25 @@ mod tests {
         let _admitted = waiting.await.unwrap();
         held.resize(200);
         assert_eq!(budget.reserved_bytes(), 250);
+        assert_eq!(budget.stats().grown_bytes, 170);
+    }
+
+    /// Growing never waits, even past the limit, and the growth is released
+    /// with the reservation and makes later units wait.
+    #[tokio::test]
+    async fn test_grow() {
+        let budget = budget(100);
+        let reader = budget.reader(QueryId::unique());
+        let held = reader.admission().reserve(50).await;
+        held.grow(80);
+        assert_eq!(held.bytes(), 130);
+        assert_eq!(budget.reserved_bytes(), 130);
+        assert_eq!(budget.stats().peak_reserved_bytes, 130);
+        assert_eq!(budget.stats().grown_bytes, 80);
+        let waiting = assert_waits(reader.admission(), 10).await;
+        drop(held);
+        let _admitted = waiting.await.unwrap();
+        assert_eq!(budget.reserved_bytes(), 10);
     }
 
     /// Many queries with chained readers and units of every size, including

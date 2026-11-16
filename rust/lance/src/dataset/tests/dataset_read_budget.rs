@@ -309,7 +309,11 @@ async fn read(dataset: &Arc<Dataset>, read: Read, batch_size: usize, rows: u64) 
     by_id(batches).unwrap_or_else(|| RecordBatch::new_empty(Arc::new(dataset.schema().into())))
 }
 
-async fn read_all(dataset: &Arc<Dataset>, batch_size: usize, rows: u64) -> Vec<RecordBatch> {
+pub(super) async fn read_all(
+    dataset: &Arc<Dataset>,
+    batch_size: usize,
+    rows: u64,
+) -> Vec<RecordBatch> {
     let mut results = Vec::new();
     for kind in READS {
         results.push(read(dataset, kind, batch_size, rows).await);

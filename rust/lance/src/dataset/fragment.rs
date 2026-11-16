@@ -29,6 +29,7 @@ use lance_core::datatypes::{
     BlobHandling, NullabilityComparison, OnMissing, OnTypeMismatch, SchemaCompareOptions,
 };
 use lance_core::utils::deletion::DeletionVector;
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{
     Error, Result,
@@ -209,6 +210,12 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     // Clone the reader, this is needed because Box<dyn Foo: Clone> doesn't
     // implement Clone
     fn clone_box(&self) -> Box<dyn GenericFileReader>;
+
+    /// A clone whose I/O is also recorded into `stats`. Readers that cannot
+    /// record (v1, all-null) return a plain clone.
+    fn with_io_stats(&self, _stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {
+        self.clone_box()
+    }
 }
 
 fn ranges_to_tasks(
@@ -792,6 +799,13 @@ mod v2_adapter {
 
         fn clone_box(&self) -> Box<dyn GenericFileReader> {
             Box::new(self.clone())
+        }
+
+        fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {
+            Box::new(Self {
+                reader: Arc::new(self.reader.with_io_stats(stats)),
+                ..self.clone()
+            })
         }
     }
 }
@@ -3743,6 +3757,19 @@ impl Clone for FragmentReader {
             num_physical_rows: self.num_physical_rows,
             overlay: self.overlay.clone(),
         }
+    }
+}
+
+impl FragmentReader {
+    /// A clone whose data file reads are also recorded into `stats`.
+    pub(crate) fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Self {
+        let mut reader = self.clone();
+        reader.readers = self
+            .readers
+            .iter()
+            .map(|reader| reader.with_io_stats(stats.clone()))
+            .collect();
+        reader
     }
 }
 

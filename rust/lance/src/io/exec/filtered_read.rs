@@ -601,8 +601,13 @@ impl OpenedFragmentRead {
         let batch_size_bytes = self.batch_size_bytes;
         let chunk_budget_for_output = chunk_budget.clone();
         let payload_reader = chunk_budget.as_ref().map(|chunk| chunk.payload_reader());
-        let fragment_stream = self
-            .reader
+        // A chunk records its requests so its reservation covers what it loads.
+        let chunk_reader = chunk_budget
+            .as_ref()
+            .map(|chunk| self.reader.with_io_stats(chunk.clone()));
+        let fragment_stream = chunk_reader
+            .as_ref()
+            .unwrap_or(&self.reader)
             .read_ranges(ranges.into(), self.batch_size)
             .await?
             .map(move |batch_fut: ReadBatchFut| {
