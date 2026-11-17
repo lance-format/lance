@@ -16,7 +16,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use datafusion::physical_plan::metrics::Time;
@@ -116,13 +116,20 @@ pub(super) async fn plan_chunks(
 struct DecodedSize {
     /// NaN until a batch has been decoded.
     decoded_per_raw: AtomicU64,
+    /// Whether a batch with bytes of unknown decoded size has been measured.
+    measured: AtomicBool,
 }
 
 impl DecodedSize {
     fn new() -> Self {
         Self {
             decoded_per_raw: AtomicU64::new(f64::NAN.to_bits()),
+            measured: AtomicBool::new(false),
         }
+    }
+
+    fn measured(&self) -> bool {
+        self.measured.load(Ordering::Acquire)
     }
 
     fn learned(&self) -> Option<f64> {
@@ -179,11 +186,41 @@ fn known_decoded(estimate: ReadEstimate) -> f64 {
         .saturating_sub(estimate.unknown_bytes) as f64
 }
 
+/// Holds back a reader's units of unknown decoded size while one of them is
+/// being measured, until the scan has measured one.
+///
+/// Before then a unit reserves an assumed ratio, and data that decodes to many
+/// times its size on disk, such as compressed text, would let the reader admit
+/// far more than the limit at once. The gate is checked only in the reader's
+/// line, so the unit being measured is always ahead of the units it holds
+/// back, and its consumer reads it first.
+#[derive(Debug, Default)]
+struct StartGate {
+    probing: Mutex<bool>,
+}
+
+/// The unit a [`StartGate`] let through to be measured. Opens the gate for
+/// the reader's next unit when dropped: once measured, or if the unit is
+/// dropped first.
+#[derive(Debug)]
+struct GateProbe {
+    gate: Arc<StartGate>,
+    reader: BudgetReader,
+}
+
+impl Drop for GateProbe {
+    fn drop(&mut self) {
+        *self.gate.probing.lock().unwrap() = false;
+        self.reader.wake();
+    }
+}
+
 /// One scan's use of the read memory budget.
 pub struct ScanBudget {
     reader: BudgetReader,
     whole_read: bool,
     decoded: Arc<DecodedSize>,
+    gate: Arc<StartGate>,
     /// Where the scan's reads add the time they waited for the budget.
     wait_time: Time,
 }
@@ -194,6 +231,7 @@ impl ScanBudget {
             reader,
             whole_read: false,
             decoded: Arc::new(DecodedSize::new()),
+            gate: Arc::default(),
             wait_time,
         }
     }
@@ -215,6 +253,7 @@ impl ScanBudget {
             reader: self.reader.sibling(),
             whole_read: self.whole_read,
             decoded: self.decoded.clone(),
+            gate: Arc::default(),
             wait_time: self.wait_time.clone(),
         }
     }
@@ -243,6 +282,7 @@ impl ScanBudget {
             admission: self.reader.admission(),
             reader: self.reader.clone(),
             decoded: self.decoded.clone(),
+            gate: self.gate.clone(),
             chunk_bytes: self.reader.chunk_bytes(),
             wait_time: self.wait_time.clone(),
         }
@@ -268,6 +308,7 @@ pub struct ChunkAdmission {
     admission: Admission,
     reader: BudgetReader,
     decoded: Arc<DecodedSize>,
+    gate: Arc<StartGate>,
     chunk_bytes: u64,
     wait_time: Time,
 }
@@ -276,11 +317,33 @@ impl ChunkAdmission {
     /// Waits until `rows` loading `estimate` may be read and reserves their
     /// pages and decoded data, which are in memory at once.
     pub async fn reserve(self, rows: u64, estimate: ReadEstimate) -> Arc<ChunkBudget> {
-        let decoded = self.decoded.decoded(estimate, self.chunk_bytes);
+        let probe = Mutex::new(None);
         let reservation = {
             let _waiting = self.wait_time.timer();
-            self.admission.reserve(estimate.bytes + decoded).await
+            let (decoded, gate, reader) = (&self.decoded, &self.gate, &self.reader);
+            self.admission
+                .reserve_when(|| {
+                    if estimate.unknown_bytes > 0 && !decoded.measured() {
+                        let mut probe = probe.lock().unwrap();
+                        if probe.is_none() {
+                            let mut probing = gate.probing.lock().unwrap();
+                            if *probing {
+                                return None;
+                            }
+                            *probing = true;
+                            *probe = Some(GateProbe {
+                                gate: gate.clone(),
+                                reader: reader.clone(),
+                            });
+                        }
+                    }
+                    // Sized in turn, so a unit admitted once the scan has
+                    // measured a batch reserves the measured size.
+                    Some(estimate.bytes + decoded.decoded(estimate, self.chunk_bytes))
+                })
+                .await
         };
+        let probe = probe.into_inner().unwrap();
         Arc::new(ChunkBudget {
             reservation,
             reader: self.reader,
@@ -291,6 +354,7 @@ impl ChunkAdmission {
                 measured: false,
                 requested: 0,
                 reserved_pages: estimate.bytes,
+                probe,
             }),
         })
     }
@@ -336,6 +400,9 @@ struct ChunkLoad {
     /// Bytes of the reservation that are for pages: the estimate, or what was
     /// requested once that is more.
     reserved_pages: u64,
+    /// Set if this is the unit its reader's start gate let through to be
+    /// measured; dropped once it is.
+    probe: Option<GateProbe>,
 }
 
 impl ChunkBudget {
@@ -366,6 +433,10 @@ impl ChunkBudget {
             if !std::mem::replace(&mut loaded.measured, true) {
                 self.reservation
                     .resize(loaded.reserved_pages + decoded as u64);
+                if self.estimate.unknown_bytes > 0 {
+                    self.decoded.measured.store(true, Ordering::Release);
+                }
+                loaded.probe = None;
             }
             loaded.requested
         };
@@ -442,7 +513,10 @@ mod tests {
             .admission()
             .reserve(100, estimate(1000, 100, 500))
             .await;
+        // Another reader's unit: the scan's own next one waits until the
+        // first is measured.
         let unused = scan
+            .sibling()
             .admission()
             .reserve(100, estimate(1000, 100, 500))
             .await;
@@ -467,6 +541,67 @@ mod tests {
             .reserve(100, estimate(1000, 100, 500))
             .await;
         assert_eq!(budget.reserved_bytes(), 2 * (1000 + decoded));
+    }
+
+    fn small_batch() -> RecordBatch {
+        arrow_array::record_batch!(("x", Int32, [1, 2, 3])).unwrap()
+    }
+
+    /// Until the scan has measured a batch, a reader admits one unit of
+    /// unknown decoded size at a time, the next in its line, whatever order
+    /// the units ask in; units the metadata sizes fully are not held back.
+    #[tokio::test]
+    async fn test_start_gate() {
+        let (budget, scan) = scan_budget();
+        let unknown = estimate(1000, 0, 1000);
+        let admissions: Vec<_> = (0..3).map(|_| scan.admission()).collect();
+        // Asked for last first, as units set up in their own tasks may.
+        let mut pending: Vec<_> = admissions
+            .into_iter()
+            .map(|admission| tokio::spawn(admission.reserve(10, unknown)))
+            .collect();
+        let third = pending.pop().unwrap();
+        let second = pending.pop().unwrap();
+        let first = pending.pop().unwrap().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!second.is_finished() && !third.is_finished());
+
+        // Measuring the first lets the rest through at the measured size.
+        first.observe_decoded(&small_batch());
+        let second = second.await.unwrap();
+        let third = third.await.unwrap();
+        assert!(scan.decoded.measured());
+        drop((first, second, third));
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        // A fully sized unit is never held back.
+        let (_, scan) = scan_budget();
+        let _probe = scan.admission().reserve(10, unknown).await;
+        let _known = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            scan.admission().reserve(10, estimate(1000, 1000, 0)),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A unit dropped before it is measured lets the next one through.
+    #[tokio::test]
+    async fn test_start_gate_opens_when_its_unit_is_dropped() {
+        let (_, scan) = scan_budget();
+        let unknown = estimate(1000, 0, 1000);
+        let first = scan.admission().reserve(10, unknown).await;
+        let second = tokio::spawn(scan.admission().reserve(10, unknown));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!second.is_finished());
+        drop(first);
+        let second = second.await.unwrap();
+        // Still unmeasured: the next unit waits for this one.
+        let third = tokio::spawn(scan.admission().reserve(10, unknown));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!third.is_finished());
+        second.observe_decoded(&small_batch());
+        third.await.unwrap();
     }
 
     /// A chunk that requests more than estimated grows its reservation for

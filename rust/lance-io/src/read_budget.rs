@@ -334,6 +334,12 @@ impl BudgetReader {
         }
     }
 
+    /// Wakes the reader's units waiting in line, after a condition a unit is
+    /// held back on (see [`Admission::reserve_when`]) has changed.
+    pub fn wake(&self) {
+        self.0.budget.notify.notify_waiters();
+    }
+
     /// Takes the reader's next place in line. A reader's units are admitted in
     /// the order their admissions are created, so create them in the order the
     /// reader consumes the units.
@@ -361,11 +367,21 @@ pub struct Admission {
 
 impl Admission {
     /// Waits until `bytes` may be loaded and reserves them.
-    pub async fn reserve(mut self, bytes: u64) -> Reservation {
+    pub async fn reserve(self, bytes: u64) -> Reservation {
+        self.reserve_when(|| Some(bytes)).await
+    }
+
+    /// Waits until it is this unit's turn and `size` gives its size, then
+    /// reserves it as [`Self::reserve`] does. `size` is called only in turn,
+    /// under the budget's lock, so it must not take the budget's locks; a
+    /// caller holding a unit back on a condition of its own reader calls
+    /// [`BudgetReader::wake`] once the condition may have changed.
+    pub async fn reserve_when(mut self, mut size: impl FnMut() -> Option<u64>) -> Reservation {
         let reader = self.reader.0.clone();
         let budget = &reader.budget;
         let mut waiting_since: Option<std::time::Instant> = None;
         let mut logged_long_wait = false;
+        let mut bytes = 0;
         loop {
             // Created before checking so a release between the check and the
             // wait still wakes us.
@@ -373,8 +389,13 @@ impl Admission {
             {
                 let mut state = budget.state.lock().unwrap();
                 let mut queue = reader.queue.lock().unwrap();
+                let in_turn = self.ticket == queue.serving_ticket;
+                let sized = if in_turn { size() } else { None };
+                if let Some(sized) = sized {
+                    bytes = sized;
+                }
                 let total = state.reserved.saturating_add(bytes);
-                let grant = if self.ticket != queue.serving_ticket {
+                let grant = if sized.is_none() {
                     None
                 } else if queue.held == 0 {
                     // The reader's first unit: under the limit or through the
@@ -419,7 +440,7 @@ impl Admission {
                     budget.notify.notify_waiters();
                     return reservation;
                 }
-                let stuck = self.ticket == queue.serving_ticket && queue.held == 0;
+                let stuck = sized.is_some() && queue.held == 0;
                 match self.stuck {
                     None if stuck => {
                         let id = state.next_stuck_id;
