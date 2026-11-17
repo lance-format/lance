@@ -392,6 +392,12 @@ impl TakeStream {
         let mut futures = FuturesOrdered::new();
         for ((_, offsets), reader) in groups.into_iter().zip(readers) {
             let chunk_budget = chunk_budget.clone();
+            // The take records its requests so its reservation covers what it
+            // loads.
+            let reader = match &chunk_budget {
+                Some(chunk_budget) => Arc::new(reader.with_io_stats(chunk_budget.clone())),
+                None => reader,
+            };
             futures.push_back(
                 async move {
                     reader

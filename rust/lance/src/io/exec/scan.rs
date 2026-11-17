@@ -167,6 +167,9 @@ fn budgeted_fragment_batches(
                 let read = async move {
                     let (reader, has_scan_range, chunk) = chunk?;
                     let chunk_budget = admission.reserve(chunk.rows(), chunk.estimate).await;
+                    // The chunk records its requests so its reservation covers
+                    // what it loads.
+                    let reader = reader.with_io_stats(chunk_budget.clone());
                     let batches = if has_scan_range {
                         // A chunk of one range is one contiguous range.
                         let range = chunk.ranges[0].start as u32
