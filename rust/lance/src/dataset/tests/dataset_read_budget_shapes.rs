@@ -77,8 +77,15 @@ impl Uneven {
     }
 }
 
-/// Writes one fragment of `id` and `value` columns.
-async fn write(dir: &str, version: LanceFileVersion, shape: Uneven, rows: usize) {
+/// Writes `id` and `value` columns, in one fragment unless `rows_per_fragment`
+/// is set.
+async fn write_fragments(
+    dir: &str,
+    version: LanceFileVersion,
+    shape: Uneven,
+    rows: usize,
+    rows_per_fragment: Option<usize>,
+) {
     let (values, metadata) = shape.values(rows);
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("id", DataType::Int32, false),
@@ -94,10 +101,15 @@ async fn write(dir: &str, version: LanceFileVersion, shape: Uneven, rows: usize)
     .unwrap();
     let params = WriteParams {
         data_storage_version: Some(version),
+        max_rows_per_file: rows_per_fragment.unwrap_or(rows),
         ..Default::default()
     };
     let reader = RecordBatchIterator::new([Ok(batch)], schema);
     Dataset::write(reader, dir, Some(params)).await.unwrap();
+}
+
+async fn write(dir: &str, version: LanceFileVersion, shape: Uneven, rows: usize) {
+    write_fragments(dir, version, shape, rows, None).await;
 }
 
 /// Reads the `value` column of the dataset's only fragment in `chunks` equal
@@ -205,4 +217,47 @@ async fn test_budgeted_reads_of_uneven_shapes() {
             assert_released(&dataset);
         }
     }
+}
+
+/// Concurrent scans of text that decodes to tens of times its size on disk
+/// stay near the limit: a scan measures one batch before it admits more of
+/// it, instead of admitting the limit's worth at an assumed ratio.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_compressible_scans_stay_near_the_limit() {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let dir = TempStrDir::default();
+    write_fragments(
+        &dir,
+        LanceFileVersion::V2_2,
+        Uneven::CompressibleText,
+        16 * 2048,
+        Some(2048),
+    )
+    .await;
+    let dataset = open(&dir, Some(LIMIT)).await;
+    let budget = dataset.session.read_budget().unwrap().clone();
+    let scans = (0..4).map(|_| {
+        let dataset = dataset.clone();
+        async move {
+            let mut stream = dataset.scan().try_into_stream().await.unwrap();
+            let mut rows = 0;
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                rows += batch.num_rows();
+            }
+            rows
+        }
+    });
+    let rows = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        futures::future::join_all(scans),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows, vec![16 * 2048; 4]);
+    let peak = budget.stats().peak_reserved_bytes;
+    assert!(
+        peak <= 2 * LIMIT,
+        "scans reserved {peak} bytes under a limit of {LIMIT}"
+    );
+    assert_released(&dataset);
 }
