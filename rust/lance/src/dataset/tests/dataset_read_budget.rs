@@ -34,7 +34,7 @@ use crate::dataset::{ProjectionRequest, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::{
-    FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode,
+    FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode, io_buffer_size,
 };
 use crate::io::exec::{LanceScanConfig, LanceScanExec, TakeExec};
 use crate::session::Session;
@@ -404,6 +404,19 @@ async fn test_budgeted_reads_match_unbudgeted(
         );
     }
     assert_released(&dataset);
+}
+
+/// Under a limit, a filtered read has no I/O buffer of its own unless one is
+/// set on it: the limit's admissions already count its bytes in flight.
+#[tokio::test]
+async fn test_limit_replaces_the_default_io_buffer() {
+    let dir = TempStrDir::default();
+    write(&dir, LanceFileVersion::V2_2, Shape::Int, 1, None).await;
+    let dataset = open(&dir, Some(64 * 1024 * 1024)).await;
+    let options = FilteredReadOptions::basic_full_read(&dataset);
+    assert_eq!(io_buffer_size(&dataset, &options), Some(0));
+    let options = options.with_io_buffer_size(4096);
+    assert_eq!(io_buffer_size(&dataset, &options), Some(4096));
 }
 
 /// Every read path returns what it returns without a limit for any batch size,

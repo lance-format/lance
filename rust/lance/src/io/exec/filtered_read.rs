@@ -708,6 +708,21 @@ impl OpenedFragmentRead {
     }
 }
 
+/// The I/O buffer of a read: the explicit option, else none under a
+/// session read memory limit, else the env override; `None` means max
+/// bandwidth. The limit's admissions already count the bytes a read has
+/// in flight, so a per-scan buffer would only hold back read-ahead the
+/// limit allows.
+pub(crate) fn io_buffer_size(dataset: &Dataset, options: &FilteredReadOptions) -> Option<u64> {
+    options.io_buffer_size_bytes.or_else(|| {
+        if dataset.session.read_budget().is_some() {
+            Some(0)
+        } else {
+            get_default_io_buffer_size_override()
+        }
+    })
+}
+
 /// The stream of filtered rows that satisfies the FilteredReadExec node
 ///
 /// This represents a scan of a Lance dataset.  Upon creation of the stream we will
@@ -884,7 +899,7 @@ impl FilteredReadStream {
         let scan_scheduler =
             scan_scheduler.unwrap_or_else(|| Self::make_scan_scheduler(&dataset, &options));
         let base_schedulers =
-            base_schedulers.unwrap_or_else(|| Self::make_base_schedulers(&options));
+            base_schedulers.unwrap_or_else(|| Self::make_base_schedulers(&dataset, &options));
         let threading_mode = options.threading_mode;
 
         let io_parallelism = dataset.object_store.io_parallelism();
@@ -1068,28 +1083,21 @@ impl FilteredReadStream {
             .await
     }
 
-    /// Create the I/O scheduler for a read (explicit option → env override →
-    /// max bandwidth)
+    /// Create the I/O scheduler for a read, with the I/O buffer of
+    /// [`io_buffer_size`]
     fn make_scan_scheduler(dataset: &Dataset, options: &FilteredReadOptions) -> Arc<ScanScheduler> {
         let obj_store = dataset.object_store.clone();
-        let scheduler_config = if let Some(io_buffer_size_bytes) = options
-            .io_buffer_size_bytes
-            .or_else(get_default_io_buffer_size_override)
-        {
-            SchedulerConfig::new(io_buffer_size_bytes)
-        } else {
-            SchedulerConfig::max_bandwidth(obj_store.as_ref())
+        let scheduler_config = match io_buffer_size(dataset, options) {
+            Some(io_buffer_size_bytes) => SchedulerConfig::new(io_buffer_size_bytes),
+            None => SchedulerConfig::max_bandwidth(obj_store.as_ref()),
         };
         ScanScheduler::new(obj_store, scheduler_config)
     }
 
     /// Create the per-base scheduler cache for a read, sized like the scan
-    /// scheduler (explicit option → env override → max bandwidth)
-    fn make_base_schedulers(options: &FilteredReadOptions) -> BaseSchedulers {
-        match options
-            .io_buffer_size_bytes
-            .or_else(get_default_io_buffer_size_override)
-        {
+    /// scheduler
+    fn make_base_schedulers(dataset: &Dataset, options: &FilteredReadOptions) -> BaseSchedulers {
+        match io_buffer_size(dataset, options) {
             Some(io_buffer_size_bytes) => BaseSchedulers::new(io_buffer_size_bytes),
             None => BaseSchedulers::max_bandwidth(),
         }
@@ -3654,7 +3662,8 @@ impl RowStreamRead {
     ) -> Self {
         let scan_scheduler =
             FilteredReadStream::make_scan_scheduler(&dataset, &source.read_options);
-        let base_schedulers = FilteredReadStream::make_base_schedulers(&source.read_options);
+        let base_schedulers =
+            FilteredReadStream::make_base_schedulers(&dataset, &source.read_options);
         let dataset_budget = dataset.session.read_budget().cloned();
         Self {
             dataset,
@@ -5822,7 +5831,7 @@ mod tests {
             &fixture.dataset,
             &options,
             FilteredReadStream::make_scan_scheduler(&fixture.dataset, &options),
-            FilteredReadStream::make_base_schedulers(&options),
+            FilteredReadStream::make_base_schedulers(&fixture.dataset, &options),
         )
         .unwrap();
         assert_eq!(scoped.len(), 3);
@@ -7711,7 +7720,7 @@ mod tests {
             };
             let options = FilteredReadOptions::basic_full_read(dataset);
             let scheduler = FilteredReadStream::make_scan_scheduler(dataset, &options);
-            let base_schedulers = FilteredReadStream::make_base_schedulers(&options);
+            let base_schedulers = FilteredReadStream::make_base_schedulers(dataset, &options);
 
             let scoped = FilteredReadStream::plan_to_scoped_fragments(
                 &plan,
@@ -7765,7 +7774,7 @@ mod tests {
             };
             let options = FilteredReadOptions::basic_full_read(&cloned);
             let scheduler = FilteredReadStream::make_scan_scheduler(&cloned, &options);
-            let base_schedulers = FilteredReadStream::make_base_schedulers(&options);
+            let base_schedulers = FilteredReadStream::make_base_schedulers(&cloned, &options);
             let scoped = FilteredReadStream::plan_to_scoped_fragments(
                 &plan,
                 &descriptors,
