@@ -106,6 +106,10 @@ mod take;
 ///
 /// For more details please refer to the
 /// [Transaction Specification](https://lance.org/format/table/transaction/#transaction-types).
+mod staged;
+pub(crate) use staged::{STAGED_VERSION, ensure_prepared_on_published};
+pub use staged::{StagedCommitBuilder, StagedTransaction};
+
 pub mod transaction {
     pub use lance_table::transaction::{
         DataOverlayGroup, DataReplacementGroup, Operation, ReadVersionState, RewriteGroup,
@@ -265,6 +269,8 @@ pub struct Dataset {
     pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
+    /// Index metadata held in memory for an uncommitted staged dataset.
+    pub(crate) staged_indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -554,6 +560,7 @@ impl Dataset {
             index_cache,
             opened_vector_indices: Arc::default(),
             filter_schema: Default::default(),
+            staged_indices: None,
         }
     }
 
@@ -609,6 +616,7 @@ impl Dataset {
         // Drop any cached live index references tied to the previous snapshot.
         self.opened_vector_indices = Arc::default();
         self.filter_schema = Default::default();
+        self.staged_indices = None;
     }
 
     /// Check out the latest version of the branch.
@@ -1172,6 +1180,7 @@ impl Dataset {
     /// If there was no transaction file written for this version of the dataset
     /// then this will return None.
     pub async fn read_transaction(&self) -> Result<Option<Transaction>> {
+        self.ensure_published()?;
         self.table_view().read_transaction().await
     }
 
@@ -2884,6 +2893,7 @@ impl Dataset {
 
     /// Return whether the dataset has a newer committed version.
     pub async fn is_stale(&self) -> Result<bool> {
+        self.ensure_published()?;
         self.table_view().is_stale().await
     }
 
@@ -2895,6 +2905,7 @@ impl Dataset {
     /// [`Self::is_stale`].
     #[doc(hidden)]
     pub async fn has_successor_version(&self) -> Result<bool> {
+        self.ensure_published()?;
         self.table_view().has_successor_version().await
     }
 
