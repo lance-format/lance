@@ -80,6 +80,62 @@ pub(super) async fn build_config_for_attempt(
     Ok(config)
 }
 
+/// `error`, which applying `staged` to the latest version, `latest`, raised,
+/// as the commit reports it.
+///
+/// An action set that fails to apply on the latest version after it applied
+/// on its own read version failed because of what committed in between: a
+/// fragment or field it names is gone, or a name it adds is now taken. That
+/// is a conflict to retry, not invalid input. A set that fails on its read
+/// version too was malformed to begin with, and keeps its error.
+#[allow(clippy::too_many_arguments)]
+async fn classify_failed_apply(
+    error: Error,
+    read: &Table,
+    staged: &Transaction,
+    build_config: &ManifestBuildConfig,
+    transaction_file: &str,
+    read_version_state: Option<lance_table::transaction::ReadVersionState<'_>>,
+    latest: u64,
+    index_hook: Option<&dyn CommitIndexHook>,
+) -> Error {
+    if !matches!(staged.operation, Operation::CompositeOperation(_)) {
+        return error;
+    }
+    let Ok(prepared) = prepare_attempt(
+        read,
+        staged,
+        build_config,
+        FragReuseUpdate::None,
+        index_hook,
+    )
+    .await
+    else {
+        return error;
+    };
+    let applies_at_read_version = staged
+        .build_manifest_prepared(
+            Some(read.manifest.as_ref()),
+            prepared,
+            transaction_file,
+            build_config,
+            read_version_state,
+        )
+        .is_ok();
+    if !applies_at_read_version {
+        return error;
+    }
+    Error::retryable_commit_conflict_source(
+        latest,
+        format!(
+            "this action set applies to the version it read, {}, but not to the latest, \
+             {latest}: {error}",
+            read.manifest.version
+        )
+        .into(),
+    )
+}
+
 /// What an action-based transaction's attempt supplies for the fragment reuse
 /// history: the history itself when it lives in an external file, which
 /// applying the actions cannot read, and this build's notion of a usable
@@ -957,13 +1013,36 @@ async fn commit_transaction_inner(
                     hooks.index,
                 )
                 .await?;
-                let (manifest, mut indices) = attempt_transaction.build_manifest_prepared(
+                let built = attempt_transaction.build_manifest_prepared(
                     Some(dataset.manifest.as_ref()),
                     prepared,
                     transaction_file,
                     &attempt_build_config,
                     read_version_state,
-                )?;
+                );
+                // Boxed whole, the failed build's error included, so nothing
+                // it holds sits in the commit future across the await.
+                let built = match built {
+                    Err(error)
+                        if matches!(error, Error::InvalidInput { .. })
+                            && dataset.manifest.version
+                                != read_version_dataset.manifest.version =>
+                    {
+                        Err(Box::pin(classify_failed_apply(
+                            error,
+                            &read_version_dataset,
+                            submitted_transaction,
+                            &attempt_build_config,
+                            transaction_file,
+                            read_version_state,
+                            dataset.manifest.version,
+                            hooks.index,
+                        ))
+                        .await)
+                    }
+                    built => built,
+                };
+                let (manifest, mut indices) = built?;
                 finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
                 (manifest, indices)
             }
@@ -1331,5 +1410,82 @@ mod tests {
         assert_eq!(minted_index_uuids(&operation), vec![created]);
 
         assert!(minted_index_uuids(&Operation::Append { fragments: vec![] }).is_empty());
+    }
+
+    /// A failure to apply an action set at the latest version is classified
+    /// by re-applying it at its read version: if it applies there, what
+    /// committed in between broke it and the commit may retry; if not, the
+    /// set was malformed and keeps its original error.
+    #[rstest::rstest]
+    #[case::applies_at_read_version(0, true)]
+    #[case::fails_at_read_version_too(99, false)]
+    #[tokio::test]
+    async fn test_failed_apply_is_retryable_only_if_it_applies_at_read_version(
+        #[case] tombstoned_fragment: u64,
+        #[case] retryable: bool,
+    ) {
+        use lance_table::transaction::action::{
+            Action, CompositeOperation, FieldRef, Ref, TombstoneFieldData, UserStep,
+        };
+
+        let read = crate::test_util::test_commit_table(4, 2).await;
+        let staged = Transaction::new_from_version(
+            read.manifest.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "step",
+                // Field 1 is the fixture's nullable column; a non-nullable
+                // one cannot be tombstoned at all.
+                vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Committed(tombstoned_fragment),
+                    vec![FieldRef::Committed(1)],
+                ))],
+            )])),
+        );
+        let build_config = build_config_for_attempt(
+            &read,
+            &staged,
+            &ManifestBuildConfig::default(),
+            CommitHooks::default(),
+        )
+        .await
+        .unwrap();
+        let indices = load_attempt_indices(&read, &staged.operation, None)
+            .await
+            .unwrap();
+        let read_version_state = Some(lance_table::transaction::ReadVersionState {
+            manifest: read.manifest.as_ref(),
+            indices: indices.as_slice(),
+        });
+        let latest = read.manifest.version + 1;
+
+        let classified = classify_failed_apply(
+            Error::invalid_input("fragment 0 is gone at the latest version"),
+            &read,
+            &staged,
+            &build_config,
+            "transaction_file",
+            read_version_state,
+            latest,
+            None,
+        )
+        .await;
+
+        if retryable {
+            assert!(
+                matches!(classified, Error::RetryableCommitConflict { version, .. } if version == latest),
+                "{classified:?}"
+            );
+        } else {
+            assert!(
+                matches!(classified, Error::InvalidInput { .. }),
+                "{classified:?}"
+            );
+            assert!(
+                classified
+                    .to_string()
+                    .contains("fragment 0 is gone at the latest version"),
+                "{classified}"
+            );
+        }
     }
 }
