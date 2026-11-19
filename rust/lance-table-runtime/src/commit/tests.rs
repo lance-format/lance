@@ -1479,8 +1479,9 @@ async fn standalone_conflict_counts_the_steps_its_cause_does_not_explain() {
     );
 }
 
-/// A named operation that loses to an action set names the action set's
-/// step, not `CompositeOperation`.
+/// A named operation that loses to an action set without a cause to give,
+/// here because a projection's footprint cannot be stated, names the action
+/// set's step, not `CompositeOperation`.
 #[tokio::test]
 async fn standalone_named_operation_conflict_names_the_concurrent_step() {
     let read = test_commit_table(4, 2).await;
@@ -1497,10 +1498,9 @@ async fn standalone_named_operation_conflict_names_the_concurrent_step() {
     );
     let ours = Transaction::new_from_version(
         read.version_id(),
-        Operation::Delete {
-            updated_fragments: vec![],
-            deleted_fragment_ids: vec![1],
-            predicate: "a >= 2".into(),
+        Operation::Project {
+            schema: read.manifest.schema.clone(),
+            preserves_nullability: true,
         },
     );
 
@@ -1508,7 +1508,7 @@ async fn standalone_named_operation_conflict_names_the_concurrent_step() {
 
     assert_eq!(
         conflict_message(&error),
-        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Delete. \
+        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Project. \
          Retry the operation."
     );
 }

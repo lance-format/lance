@@ -739,111 +739,289 @@ fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
     )])
 }
 
-/// A named operation on the other side conflicts whatever it names, even
-/// when it plainly touches nothing the action set does. Footprints are only
-/// defined over actions, so there is nothing to compare a post-image
-/// against; the pair fails closed rather than guessing.
+/// A named operation is compared with an action set by footprint, in
+/// either order, so it conflicts only where it touches what the set does.
 #[rstest::rstest]
-#[case::append(Operation::Append {
-    fragments: vec![{
-        let mut fragment = Fragment::new(0);
-        fragment.physical_rows = Some(5);
-        fragment
-    }],
-})]
-#[case::delete(Operation::Delete {
-    updated_fragments: vec![],
-    deleted_fragment_ids: vec![7],
-    predicate: "a > 5".into(),
-})]
-#[case::update_config(Operation::UpdateConfig {
-    config_updates: None,
-    table_metadata_updates: None,
-    schema_metadata_updates: None,
-    field_metadata_updates: HashMap::new(),
-})]
-// The two operations whose checkers would otherwise answer Ok without
-// inspecting the other side: UpdateBases, which treats every named operation
-// as compatible, and Clone, which has no checker of its own.
-#[case::update_bases(Operation::UpdateBases {
-    new_bases: vec![lance_table::format::BasePath {
-        id: 1,
-        path: "s3://bucket/base".to_string(),
-        name: Some("base".to_string()),
-        is_dataset_root: false,
-    }],
-})]
-#[case::clone(Operation::Clone {
-    is_shallow: true,
-    ref_name: None,
-    ref_version: 1,
-    ref_path: "memory://source".to_string(),
-    branch_name: None,
-})]
-#[case::update(Operation::Update {
-    removed_fragment_ids: vec![],
-    updated_fragments: vec![],
-    new_fragments: vec![],
-    fields_modified: vec![],
-    compacted_sstables: vec![],
-    mem_wal_dir_id: None,
-    fields_for_preserving_frag_bitmap: vec![],
-    update_mode: None,
-    inserted_rows_filter: None,
-    updated_fragment_offsets: None,
-})]
-#[case::create_index(Operation::CreateIndex {
-    new_indices: vec![],
-    removed_indices: vec![],
-})]
-#[case::rewrite(Operation::Rewrite {
-    groups: vec![],
-    rewritten_indices: vec![],
-    frag_reuse_index: None,
-})]
-#[case::overwrite(Operation::Overwrite {
-    fragments: vec![],
-    schema: lance_core::datatypes::Schema::default(),
-    config_upsert_values: None,
-    initial_bases: None,
-})]
-#[case::data_replacement(Operation::DataReplacement { replacements: vec![], data_change: true })]
-#[case::data_overlay(Operation::DataOverlay { groups: vec![] })]
-#[case::merge(Operation::Merge {
-    fragments: vec![],
-    schema: lance_core::datatypes::Schema::default(),
-    preserves_nullability: true,
-})]
-#[case::restore(Operation::Restore { version: 1 })]
-#[case::reserve_fragments(Operation::ReserveFragments { num_fragments: 1 })]
-#[case::project(Operation::Project {
-    schema: lance_core::datatypes::Schema::default(),
-    preserves_nullability: true,
-})]
-#[case::update_mem_wal_state(Operation::UpdateMemWalState {
-    compacted_sstables: vec![],
-    dir_id: String::new(),
-})]
+#[case::append(
+    Operation::Append {
+        fragments: vec![{
+            let mut fragment = Fragment::new(0);
+            fragment.physical_rows = Some(5);
+            fragment
+        }],
+    },
+    false
+)]
+#[case::delete_elsewhere(
+    Operation::Delete {
+        updated_fragments: vec![],
+        deleted_fragment_ids: vec![7],
+        predicate: "a > 5".into(),
+    },
+    false
+)]
+#[case::update_config(
+    Operation::UpdateConfig {
+        config_updates: None,
+        table_metadata_updates: None,
+        schema_metadata_updates: None,
+        field_metadata_updates: HashMap::new(),
+    },
+    false
+)]
+// The two operations whose checkers answer Ok without inspecting the other
+// side: UpdateBases matched with a wildcard, and Clone has no checker at
+// all. Both have to reach the comparison from either side.
+#[case::update_bases(
+    Operation::UpdateBases {
+        new_bases: vec![lance_table::format::BasePath {
+            id: 1,
+            path: "s3://bucket/base".to_string(),
+            name: Some("base".to_string()),
+            is_dataset_root: false,
+        }],
+    },
+    false
+)]
+#[case::clone(
+    Operation::Clone {
+        is_shallow: true,
+        ref_name: None,
+        ref_version: 1,
+        ref_path: "memory://source".to_string(),
+        branch_name: None,
+    },
+    false
+)]
+#[case::update(
+    Operation::Update {
+        removed_fragment_ids: vec![],
+        updated_fragments: vec![],
+        new_fragments: vec![],
+        fields_modified: vec![],
+        compacted_sstables: vec![],
+        mem_wal_dir_id: None,
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: None,
+        inserted_rows_filter: None,
+        updated_fragment_offsets: None,
+    },
+    false
+)]
+#[case::create_index(
+    Operation::CreateIndex {
+        new_indices: vec![],
+        removed_indices: vec![],
+    },
+    false
+)]
+#[case::rewrite(
+    Operation::Rewrite {
+        groups: vec![],
+        rewritten_indices: vec![],
+        frag_reuse_index: None,
+    },
+    false
+)]
+#[case::data_replacement(Operation::DataReplacement { replacements: vec![], data_change: true }, false)]
+#[case::data_overlay(Operation::DataOverlay { groups: vec![] }, false)]
+#[case::reserve_fragments(Operation::ReserveFragments { num_fragments: 1 }, false)]
+// Opaque: these restate the whole schema or the MemWAL state, which no
+// coordinates describe yet.
+#[case::merge(
+    Operation::Merge {
+        fragments: vec![],
+        schema: lance_core::datatypes::Schema::default(),
+        preserves_nullability: true,
+    },
+    true
+)]
+#[case::project(
+    Operation::Project {
+        schema: lance_core::datatypes::Schema::default(),
+        preserves_nullability: true,
+    },
+    true
+)]
+#[case::update_mem_wal_state(
+    Operation::UpdateMemWalState {
+        compacted_sstables: vec![],
+        dir_id: String::new(),
+    },
+    true
+)]
 #[tokio::test]
-async fn test_a_legacy_operation_conflicts_with_an_action_txn(#[case] legacy: Operation) {
+async fn test_a_legacy_operation_against_an_action_txn(
+    #[case] legacy: Operation,
+    #[case] expected: bool,
+) {
     let dataset = test_dataset(10, 2).await;
     let legacy = Transaction::new_from_version(1, legacy);
     let action = tombstone_txn(0, 0);
 
-    // Retryable, not incompatible: the mixed pair may well commute, so the
-    // loser re-runs against the winner rather than giving up.
     for (ours, theirs) in [(action.clone(), legacy.clone()), (legacy, action)] {
-        let ours_name = ours.operation.to_string();
-        let mut rebase = TransactionRebase::try_new(&dataset, ours, None)
-            .await
-            .unwrap();
-        let result = rebase.check_txn(&theirs, 2);
+        assert_retryable_or_ok(&dataset, ours, &theirs, expected).await;
+    }
+}
+
+/// Operations whose verdict depends on the order. A reset that landed
+/// first conflicts with the action set, and one landing second wins over
+/// it.
+#[rstest::rstest]
+#[case::overwrite(
+    Operation::Overwrite {
+        fragments: vec![],
+        schema: lance_core::datatypes::Schema::default(),
+        config_upsert_values: None,
+        initial_bases: None,
+    },
+    true,
+    false
+)]
+#[case::restore(Operation::Restore { version: 1 }, true, false)]
+#[tokio::test]
+async fn test_a_legacy_operation_against_an_action_txn_by_order(
+    #[case] legacy: Operation,
+    #[case] action_over_legacy: bool,
+    #[case] legacy_over_action: bool,
+) {
+    let dataset = test_dataset(10, 2).await;
+    let legacy = Transaction::new_from_version(1, legacy);
+    let action = tombstone_txn(0, 0);
+
+    assert_retryable_or_ok(&dataset, action.clone(), &legacy, action_over_legacy).await;
+    assert_retryable_or_ok(&dataset, legacy, &action, legacy_over_action).await;
+}
+
+/// The manifest `committed` leaves on `dataset`'s as version 2: the fields a
+/// tombstone set names tombstoned, and nothing else changed.
+fn committed_manifest(dataset: &Table, committed: &Transaction) -> Manifest {
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.version = 2;
+    if let Operation::CompositeOperation(set) = &committed.operation {
+        let mut fragments = manifest.fragments.as_ref().clone();
+        for action in set.iter_actions() {
+            let TxnAction::TombstoneFieldData(tombstone) = action else {
+                continue;
+            };
+            let fragment = fragments
+                .iter_mut()
+                .find(|fragment| Some(fragment.id) == tombstone.fragment().committed())
+                .unwrap();
+            let tombstoned: Vec<i32> = tombstone
+                .field_ids()
+                .iter()
+                .filter_map(|field| field.committed())
+                .collect();
+            for file in &mut fragment.files {
+                file.fields = file
+                    .fields
+                    .iter()
+                    .map(|id| if tombstoned.contains(id) { -2 } else { *id })
+                    .collect();
+            }
+        }
+        manifest.fragments = Arc::new(fragments);
+    }
+    manifest
+}
+
+/// Check `ours` against `theirs`, committed as version 2. A conflict must be retryable, not incompatible: the loser
+/// re-runs against the winner rather than giving up.
+async fn assert_retryable_or_ok(
+    dataset: &Table,
+    ours: Transaction,
+    theirs: &Transaction,
+    expected: bool,
+) {
+    let ours_name = ours.operation.to_string();
+    let mut rebase = TransactionRebase::try_new(dataset, ours, None)
+        .await
+        .unwrap();
+    let latest = committed_manifest(dataset, theirs);
+    let result = rebase.check_txns(&dataset.manifest, &latest, &[(2, theirs)]);
+    if expected {
         assert!(
             matches!(result, Err(Error::RetryableCommitConflict { .. })),
             "{ours_name} against {}: expected a retryable conflict, got {result:?}",
             theirs.operation
         );
+    } else {
+        assert!(
+            result.is_ok(),
+            "{ours_name} against {}: expected no conflict, got {result:?}",
+            theirs.operation
+        );
     }
+}
+
+/// Pending, a delete installs its post-image of fragment 0 and would put
+/// back the tombstoned data. Committed, it is held to what it changed,
+/// which here is nothing the tombstone touches.
+#[tokio::test]
+async fn test_a_legacy_delete_restating_a_tombstoned_fragment() {
+    let dataset = test_dataset(10, 2).await;
+    let delete = Transaction::new_from_version(
+        1,
+        Operation::Delete {
+            updated_fragments: vec![Fragment::new(0)],
+            deleted_fragment_ids: vec![],
+            predicate: "a > 5".into(),
+        },
+    );
+    let tombstone = tombstone_txn(0, 0);
+
+    assert_retryable_or_ok(&dataset, tombstone.clone(), &delete, false).await;
+    assert_retryable_or_ok(&dataset, delete, &tombstone, true).await;
+}
+
+fn create_index_txn(fragments: impl IntoIterator<Item = u32>) -> Transaction {
+    Transaction::new_from_version(
+        1,
+        Operation::CreateIndex {
+            new_indices: vec![IndexMetadata {
+                uuid: uuid::Uuid::new_v4(),
+                name: "by_i".to_string(),
+                fields: vec![0],
+                covering_fields: vec![],
+                dataset_version: 1,
+                fragment_bitmap: Some(fragments.into_iter().collect()),
+                index_details: None,
+                index_version: 0,
+                created_at: None,
+                base_id: None,
+                files: None,
+                clustering_id: None,
+                metadata: HashMap::new(),
+            }],
+            removed_indices: vec![],
+        },
+    )
+}
+
+/// A legacy index build landing over an action set that rewrote an indexed
+/// column in a fragment it covers conflicts; a rewrite of another column
+/// leaves it be.
+///
+/// TODO: a stand-in until the build gives up the rewritten fragment
+/// instead, as it does over a legacy `Update` in
+/// `test_create_index_rebase_prunes_updated_field_coverage`.
+#[rstest::rstest]
+#[case::indexed_field_rewritten(0, true)]
+#[case::other_field_rewritten(1, false)]
+#[tokio::test]
+async fn test_a_legacy_index_build_over_a_column_an_action_set_rewrote(
+    #[case] field: i32,
+    #[case] expected: bool,
+) {
+    let dataset = test_dataset(10, 2).await;
+    assert_retryable_or_ok(
+        &dataset,
+        create_index_txn([0, 1]),
+        &tombstone_txn(0, field),
+        expected,
+    )
+    .await;
 }
 
 /// Commit each transaction in turn on top of `dataset`, each read at the
@@ -867,6 +1045,18 @@ fn table_metadata_update(key: &str) -> UpdateMap {
     }
 }
 
+fn named_table_metadata_txn(read_version: u64, key: &str) -> Transaction {
+    Transaction::new_from_version(
+        read_version,
+        Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: Some(table_metadata_update(key)),
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::new(),
+        },
+    )
+}
+
 fn action_table_metadata_txn(read_version: u64, key: &str) -> Transaction {
     Transaction::new_from_version(
         read_version,
@@ -881,10 +1071,12 @@ fn action_table_metadata_txn(read_version: u64, key: &str) -> Transaction {
 }
 
 /// An action set catching up is checked once against every commit since it
-/// read, conflicting only if one touched its key.
+/// read, named or not, conflicting only if one touched its key.
 #[rstest::rstest]
 #[case::one_touches_its_key(|version| action_table_metadata_txn(version, "a"), true)]
+#[case::a_named_one_touches_its_key(|version| named_table_metadata_txn(version, "a"), true)]
 #[case::all_touch_other_keys(|version| action_table_metadata_txn(version, "d"), false)]
+#[case::named_ones_touch_other_keys(|version| named_table_metadata_txn(version, "d"), false)]
 #[tokio::test]
 async fn test_an_action_catch_up_is_checked_against_every_commit(
     #[case] third: fn(u64) -> Transaction,
@@ -894,7 +1086,7 @@ async fn test_an_action_catch_up_is_checked_against_every_commit(
     commit_each(
         &read,
         vec![
-            |version| action_table_metadata_txn(version, "b"),
+            |version| named_table_metadata_txn(version, "b"),
             |version| action_table_metadata_txn(version, "c"),
             third,
         ],
@@ -929,19 +1121,17 @@ async fn test_an_action_catch_up_is_checked_against_every_commit(
     }
 }
 
-/// A named operation in the window has no footprint, so an action set
-/// catching up across it retries; the error names that operation, not the
-/// last commit.
+/// A named operation in the window whose footprint cannot be stated makes
+/// an action set catching up across it retry; the error names that
+/// operation, not the last commit.
 #[tokio::test]
 async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
     let read = test_dataset(10, 2).await;
     let named = Transaction::new_from_version(
         read.manifest.version,
-        Operation::UpdateConfig {
-            config_updates: None,
-            table_metadata_updates: None,
-            schema_metadata_updates: None,
-            field_metadata_updates: HashMap::new(),
+        Operation::Project {
+            schema: read.manifest.schema.clone(),
+            preserves_nullability: true,
         },
     );
     let actions = action_table_metadata_txn(read.manifest.version + 1, "b");
@@ -964,7 +1154,7 @@ async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
             version, source, ..
         }) => {
             assert_eq!(version, named_version);
-            assert!(source.to_string().contains("UpdateConfig"), "{source}");
+            assert!(source.to_string().contains("Project"), "{source}");
         }
         other => panic!("expected a retryable conflict, got {other:?}"),
     }

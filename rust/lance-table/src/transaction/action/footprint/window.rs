@@ -278,7 +278,7 @@ impl Footprint {
         for (index, theirs) in committed.iter().enumerate() {
             for (forbid, step) in &self.forbids {
                 if forbid.occurs_in(&theirs.did, &window.since.schema) {
-                    steps.insert(*step);
+                    steps.extend(*step);
                     offenders.insert(index);
                     collisions.push((forbid.collision(), *step));
                 }
@@ -295,7 +295,7 @@ impl Footprint {
                 let collision_steps = collisions
                     .iter()
                     .filter(|(other, _)| other == collision)
-                    .map(|(_, step)| *step)
+                    .filter_map(|(_, step)| *step)
                     .collect();
                 (ConflictCause::Collision(collision.clone()), collision_steps)
             }

@@ -57,7 +57,7 @@ fn test_a_window_conflict_names_the_step_the_commit_and_the_field() {
 
     let message = window_conflict_message(
         &conflict,
-        &steps(&["add column 'embedding'"]),
+        &Operation::CompositeOperation(steps(&["add column 'embedding'"])),
         &read_schema(),
         &[(6, &append), (7, &delete)],
     );
@@ -81,7 +81,7 @@ fn test_a_window_conflict_names_a_concurrent_step() {
 
     let message = window_conflict_message(
         &conflict,
-        &steps(&["compact"]),
+        &Operation::CompositeOperation(steps(&["compact"])),
         &read_schema(),
         &[(7, &theirs)],
     );
@@ -110,7 +110,14 @@ fn test_a_window_conflict_names_several_steps_and_a_range_of_commits() {
 
     let message = window_conflict_message(
         &conflict,
-        &steps(&["add column 'a'", "", "x", "add column 'b'", "y", "z"]),
+        &Operation::CompositeOperation(steps(&[
+            "add column 'a'",
+            "",
+            "x",
+            "add column 'b'",
+            "y",
+            "z",
+        ])),
         &read_schema(),
         &[(6, &six), (7, &seven), (8, &eight)],
     );
@@ -196,7 +203,7 @@ fn test_a_whole_operation_conflict_names_no_steps() {
 
     let message = window_conflict_message(
         &conflict,
-        &steps(&["a", "b", "c", "d"]),
+        &Operation::CompositeOperation(steps(&["a", "b", "c", "d"])),
         &read_schema(),
         &[(7, &delete)],
     );
@@ -205,6 +212,32 @@ fn test_a_whole_operation_conflict_names_no_steps() {
         message,
         "Commit conflict with a concurrent Delete (version 7) in this operation: the table was \
          overwritten. Retry the operation."
+    );
+}
+
+/// A named operation has no steps, so a conflict it meets over an action set
+/// names the whole operation.
+#[test]
+fn test_a_named_operations_window_conflict_names_the_operation() {
+    let conflict = Conflict {
+        steps: vec![],
+        other_steps: 0,
+        cause: ConflictCause::Changed(Part::Deletions(12)),
+        committed: Some(0),
+    };
+    let theirs = action_set("delete duplicates");
+
+    let message = window_conflict_message(
+        &conflict,
+        &delete().operation,
+        &read_schema(),
+        &[(7, &theirs)],
+    );
+
+    assert_eq!(
+        message,
+        "Commit conflict with a concurrent step \"delete duplicates\" (version 7) in this \
+         operation: the deletion file of fragment 12 changed. Retry the operation."
     );
 }
 
