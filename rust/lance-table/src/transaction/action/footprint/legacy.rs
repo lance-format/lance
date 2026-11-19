@@ -213,14 +213,14 @@ impl Footprint {
     }
 
     /// A fragment a `Delete` or `Update` restates whole from its read version,
-    /// with deletions added. Any change to it since conflicts, a concurrent
-    /// deletion included.
+    /// with deletions added. Legacy merges a concurrent deletion into the
+    /// restatement row by row, so the deletions are taken as an addition.
     fn restate_with_deletions_added(&mut self, fragment: u64) {
         self.touch(Part::FragmentExists(fragment));
         self.touch(Part::DataFiles(fragment));
         self.touch(Part::Overlays(fragment));
         self.touch(Part::RowVersions(fragment));
-        self.touch(Part::Deletions(fragment));
+        self.touch(Part::MergedDeletions(fragment));
     }
 
     /// Fragments added with rows that were not in the dataset before. Their

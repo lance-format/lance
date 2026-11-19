@@ -4,7 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
-use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
+use super::{ConfigMap, Conflict, ConflictCause, Footprint, Overlap, Part, Verdict};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
 use crate::transaction::action::apply::TOMBSTONED_FIELD;
@@ -63,6 +63,18 @@ impl<'a> Window<'a> {
         self.fragment_lookups.get()
     }
 
+    /// The overlap `part` names, when it changed only in a way that can be
+    /// rebased past: a fragment whose deletions are only added to.
+    fn overlap(&self, part: &Part) -> Option<Overlap> {
+        let Part::MergedDeletions(id) = part else {
+            return None;
+        };
+        let since = self.fragment(self.since, *id)?;
+        let latest = self.fragment(self.latest, *id)?;
+        (since.deletion_file != latest.deletion_file && adds_deletions(since, latest))
+            .then_some(Overlap::Deletions { fragment: *id })
+    }
+
     /// Whether `part` differs between the `since` and the latest manifest.
     fn changed(&self, part: &Part) -> bool {
         let (since, latest) = (self.since, self.latest);
@@ -73,7 +85,8 @@ impl<'a> Window<'a> {
             Part::DataFiles(id)
             | Part::Overlays(id)
             | Part::RowVersions(id)
-            | Part::Deletions(id) => self.piece_changed(*id, part),
+            | Part::Deletions(id)
+            | Part::MergedDeletions(id) => self.piece_changed(*id, part),
             Part::FieldData { fragment, field } => {
                 self.fragment(since, *fragment).map(|f| backing(f, *field))
                     != self.fragment(latest, *fragment).map(|f| backing(f, *field))
@@ -185,7 +198,7 @@ impl<'a> Window<'a> {
             Part::DataFiles(_) => since.data_files != latest.data_files,
             Part::Overlays(_) => since.overlays != latest.overlays,
             Part::RowVersions(_) => since.row_versions != latest.row_versions,
-            Part::Deletions(_) => since.deletions != latest.deletions,
+            Part::Deletions(_) | Part::MergedDeletions(_) => since.deletions != latest.deletions,
             _ => unreachable!("{part:?} is not a piece of a fragment"),
         }
     }
@@ -241,19 +254,22 @@ impl Footprint {
     /// What it takes for this transaction, pending, to land at the end of
     /// `window`.
     pub fn check(&self, window: &Window<'_>) -> Verdict {
-        match self.conflict_in(window) {
-            None => Verdict::Compatible,
+        let mut overlaps = vec![];
+        match self.conflict_in(window, &mut overlaps) {
             Some(conflict) => Verdict::Conflict(conflict),
+            None if overlaps.is_empty() => Verdict::Compatible,
+            None => Verdict::Rebase(overlaps),
         }
     }
 
     /// Why this transaction cannot land at the end of `window`, if it cannot.
+    /// The changes it can be rebased past are pushed onto `overlaps`.
     ///
     /// Checks every part and forbid, which a compatible transaction costs
     /// anyway, so every conflicting step is found. An opaque committed
     /// transaction is blamed only when nothing the manifests show explains
     /// the conflict.
-    fn conflict_in(&self, window: &Window<'_>) -> Option<Conflict> {
+    fn conflict_in(&self, window: &Window<'_>, overlaps: &mut Vec<Overlap>) -> Option<Conflict> {
         if self.did.opaque {
             return Some(Conflict {
                 steps: self.opaque_step.into_iter().collect(),
@@ -270,7 +286,9 @@ impl Footprint {
         let mut steps: BTreeSet<usize> = BTreeSet::new();
         let mut changed: Option<(&Part, &BTreeSet<usize>)> = None;
         for (part, part_steps) in &self.parts {
-            if window.changed(part) {
+            if let Some(overlap) = window.overlap(part) {
+                overlaps.push(overlap);
+            } else if window.changed(part) {
                 steps.extend(part_steps);
                 changed.get_or_insert((part, part_steps));
             }
@@ -287,6 +305,7 @@ impl Footprint {
                 }
             }
         }
+        overlaps.sort_unstable();
 
         // The cause is given only for the steps it explains; the other
         // conflicting steps are counted.
@@ -386,5 +405,22 @@ fn map_of<'m>(manifest: &'m Manifest, map: &ConfigMap) -> Option<&'m HashMap<Str
             .schema
             .field_by_id(*id)
             .map(|field| &field.metadata),
+    }
+}
+
+/// Whether `latest`'s deletions can only have added to `since`'s, as far as
+/// the manifests tell: there is a deletion file, and it counts no fewer rows.
+/// The rebase that merges them reads both files to make sure.
+fn adds_deletions(since: &Fragment, latest: &Fragment) -> bool {
+    let deleted = |fragment: &Fragment| {
+        fragment
+            .deletion_file
+            .as_ref()
+            .map(|file| file.num_deleted_rows)
+    };
+    match (deleted(since), deleted(latest)) {
+        (_, None) => false,
+        (Some(Some(since)), Some(Some(latest))) => latest >= since,
+        _ => true,
     }
 }

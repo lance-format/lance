@@ -179,7 +179,7 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
             Part::RowVersions(fragment) => {
                 format!("the row versions of fragment {fragment} changed")
             }
-            Part::Deletions(fragment) => {
+            Part::Deletions(fragment) | Part::MergedDeletions(fragment) => {
                 format!("the deletion file of fragment {fragment} changed")
             }
             Part::FieldData {

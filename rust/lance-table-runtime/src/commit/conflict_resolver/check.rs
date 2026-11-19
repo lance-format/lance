@@ -6,7 +6,8 @@ mod rewrite;
 
 use super::*;
 use lance_table::transaction::action::{
-    Collision, Conflict, ConflictCause, FieldRef as ActionFieldRef, Footprint, Verdict, Window,
+    Collision, Conflict, ConflictCause, FieldRef as ActionFieldRef, Footprint, Overlap, Verdict,
+    Window,
 };
 use lance_table::transaction::coverage_repair::{CommittedSince, NewCoverage, stale_coverage};
 
@@ -125,7 +126,8 @@ impl<'a> TransactionRebase<'a> {
         // was already checked against what came before.
         let pending = Footprint::of(&self.transaction, since);
         if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
-            return self.check_window(&pending, since, latest, committed, |_| true);
+            let overlaps = self.check_window(&pending, since, latest, committed, |_| true)?;
+            return self.rebase_past(&overlaps, since, committed);
         }
         let is_action_set = |index: usize| {
             matches!(
@@ -135,7 +137,8 @@ impl<'a> TransactionRebase<'a> {
         };
         let windowed = !pending.is_opaque() && (0..committed.len()).any(is_action_set);
         if windowed {
-            self.check_window(&pending, since, latest, committed, is_action_set)?;
+            let overlaps = self.check_window(&pending, since, latest, committed, is_action_set)?;
+            self.rebase_past(&overlaps, since, committed)?;
         }
         for (index, &(version, transaction)) in committed.iter().enumerate() {
             if windowed && is_action_set(index) {
@@ -175,7 +178,7 @@ impl<'a> TransactionRebase<'a> {
     /// `since` to `latest`, holding it to what the commits in `committed` that
     /// `stated` picks did. The rest count toward the window but state nothing,
     /// so a change is never blamed on one commit while others could have made
-    /// it.
+    /// it. Returns what `pending` overlaps and can be rebased past.
     fn check_window(
         &self,
         pending: &Footprint,
@@ -183,9 +186,9 @@ impl<'a> TransactionRebase<'a> {
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
         stated: impl Fn(usize) -> bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<Overlap>> {
         let Some(&(latest_version, _)) = committed.last() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         // Of a committed footprint only what it did is read. `since` stands
         // in for the manifest each one read; `Window::new` corrects the
@@ -211,7 +214,8 @@ impl<'a> TransactionRebase<'a> {
             None => pending.check(&Window::new(since, latest, footprints)),
         };
         match verdict {
-            Verdict::Compatible => Ok(()),
+            Verdict::Compatible => Ok(Vec::new()),
+            Verdict::Rebase(overlaps) => Ok(overlaps),
             Verdict::Conflict(conflict) => {
                 let read_schema = self.read_schema.as_ref().unwrap_or(&since.schema);
                 let version = conflict
@@ -231,6 +235,34 @@ impl<'a> TransactionRebase<'a> {
         }
     }
 
+    /// Rebase this transaction past `overlaps`, what it overlaps in the window
+    /// from `since` to the last of `committed`, or conflict where it cannot be.
+    fn rebase_past(
+        &mut self,
+        overlaps: &[Overlap],
+        since: &Manifest,
+        committed: &[(u64, &Transaction)],
+    ) -> Result<()> {
+        let Some(&(last_version, last)) = committed.last() else {
+            return Ok(());
+        };
+        for overlap in overlaps {
+            if !self.flag_rows_to_check(overlap, since) {
+                return Err(self.retryable_conflict_err(last, last_version));
+            }
+        }
+        match &mut self.transaction.operation {
+            _ if overlaps.is_empty() => Ok(()),
+            Operation::CompositeOperation(composite_operation) => {
+                composite_operation.rebase(overlaps)
+            }
+            // Flagged above on the marks their own checks set, so `finish`
+            // settles them row by row as it does against a named operation.
+            Operation::Delete { .. } | Operation::Update { .. } => Ok(()),
+            _ => Err(self.retryable_conflict_err(last, last_version)),
+        }
+    }
+
     /// A pair where at least one side is an action set, checked alone,
     /// conflicts: an action set is checked against a whole window, which only
     /// [`Self::check_txns`] has, and some named operations cannot state what
@@ -241,6 +273,32 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         Err(self.retryable_conflict_err(other_transaction, other_version))
+    }
+
+    /// Flag a fragment whose deletions `overlap` merges for `finish` to check
+    /// row by row, as the legacy checks flag one through `initial_fragments`.
+    ///
+    /// Returns false where the overlap cannot be resolved: this transaction
+    /// does not say which rows it deleted, or the fragment is not in `since`.
+    fn flag_rows_to_check(&mut self, overlap: &Overlap, since: &Manifest) -> bool {
+        let Overlap::Deletions { fragment } = *overlap;
+        if self.affected_rows.is_none() {
+            return false;
+        }
+        if let Some((_, flagged)) = self.initial_fragments.get_mut(&fragment) {
+            *flagged = true;
+            return true;
+        }
+        // This transaction's deletion file was built on the deletions at
+        // `since`: on a first attempt those it read, and on a retry either
+        // those the previous attempt merged in or, had it nothing to merge,
+        // the same ones it read.
+        let Some(initial) = since.fragment_by_id(fragment) else {
+            return false;
+        };
+        self.initial_fragments
+            .insert(fragment, (initial.clone(), true));
+        true
     }
 
     /// A committed fragment this transaction newly covers that a commit in
