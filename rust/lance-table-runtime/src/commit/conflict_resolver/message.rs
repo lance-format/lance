@@ -32,7 +32,7 @@ const NAMED_STEPS: usize = 3;
 /// from `read_schema`, the schema `ours` was written against.
 pub fn window_conflict_message(
     conflict: &Conflict,
-    ours: &CompositeOperation,
+    ours: &Operation,
     read_schema: &Schema,
     committed: &[(u64, &Transaction)],
 ) -> String {
@@ -52,16 +52,22 @@ pub fn window_conflict_message(
         1 => " 1 other step also conflicts.".to_string(),
         count => format!(" {count} other steps also conflict."),
     };
+    // A named operation has no steps to name.
+    let ours_steps = match ours {
+        Operation::CompositeOperation(ours) => Some(ours),
+        _ => None,
+    };
     format!(
         "Commit conflict with {theirs} in {}: {}.{others} Retry the operation.",
-        steps(ours, &conflict.steps),
+        steps(ours_steps, &conflict.steps),
         cause_clause(&conflict.cause, read_schema)
     )
 }
 
 /// The message for a named operation, `ours`, that conflicts with
-/// `theirs`, an action set committed as `version`. What the named operation
-/// touched cannot be stated, so there is no cause to give.
+/// `theirs`, an action set committed as `version`, without a cause to give:
+/// what the named operation touches cannot be stated, or the pair was
+/// checked without the window that would say what changed.
 pub fn named_conflict_message(ours: &Operation, theirs: &Transaction, version: u64) -> String {
     format!(
         "Commit conflict with a concurrent {} (version {version}) in this {}. Retry the \
@@ -98,17 +104,17 @@ pub fn replay_conflict_message(
     }
     format!(
         "Commit conflict with concurrent commits ({listed}) in {}: {}. Retry the operation.",
-        steps(ours, step.as_slice()),
+        steps(Some(ours), step.as_slice()),
         reason.trim_end_matches('.')
     )
 }
 
 /// `indices` of `operation`'s steps, the first [`NAMED_STEPS`] named and the
-/// rest counted. With no indices, the whole operation.
-fn steps(operation: &CompositeOperation, indices: &[usize]) -> String {
-    if indices.is_empty() {
+/// rest counted. With no indices, or no steps to name, the whole operation.
+fn steps(operation: Option<&CompositeOperation>, indices: &[usize]) -> String {
+    let Some(operation) = operation.filter(|_| !indices.is_empty()) else {
         return "this operation".to_string();
-    }
+    };
     let named = indices.len().min(NAMED_STEPS);
     let mut listed = indices[..named]
         .iter()
@@ -226,6 +232,9 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
                     .join(", ")
             ),
             Collision::RowsMoved(fragment) => format!("rows were moved out of fragment {fragment}"),
+            Collision::IndexCoverageAdded => {
+                "an index was extended over the moved rows".to_string()
+            }
             Collision::RowIdsReused => "rows were added with some of the same row ids".to_string(),
             Collision::IndexWritten(name) => format!("index '{name}' was changed"),
             Collision::IndexSegmentEdited(_) => "the same index segment was changed".to_string(),

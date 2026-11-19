@@ -108,29 +108,54 @@ impl<'a> TransactionRebase<'a> {
     /// after `since`, in version order, ending at `latest`.
     ///
     /// An action set is checked once, against the change from `since` to
-    /// `latest` (see [`Footprint`]). A named operation among the commits has
-    /// an opaque footprint, so the set conflicts with it.
-    /// Anything else is checked pair by pair, as [`Self::check_txn`] does.
+    /// `latest` (see [`Footprint`]). A named operation is checked pair by
+    /// pair, as [`Self::check_txn`] does, except against an action set: when
+    /// what it touches can be stated, that pair is checked against the whole
+    /// window with only the action set's footprint, which holds what the
+    /// other commits changed against it too and so fails safe.
     pub fn check_txns(
         &mut self,
         since: &Manifest,
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
     ) -> Result<()> {
-        let Operation::CompositeOperation(ours) = &self.transaction.operation else {
-            for (version, transaction) in committed {
-                self.check_txn(transaction, *version)?;
+        if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
+            return self.check_window(since, latest, committed);
+        }
+        let stated = !Footprint::of(&self.transaction, since).is_opaque();
+        for &(version, transaction) in committed {
+            if stated && matches!(transaction.operation, Operation::CompositeOperation(_)) {
+                self.check_window(since, latest, &[(version, transaction)])?;
+                self.record_row_changes(transaction, version);
+            } else {
+                self.check_txn(transaction, version)?;
             }
-            return Ok(());
-        };
+        }
+        Ok(())
+    }
+
+    /// Check this transaction against the change from `since` to `latest`,
+    /// holding it to what `committed`, the last of which landed at `latest`,
+    /// did.
+    fn check_window(
+        &self,
+        since: &Manifest,
+        latest: &Manifest,
+        committed: &[(u64, &Transaction)],
+    ) -> Result<()> {
         let Some(&(latest_version, _)) = committed.last() else {
             return Ok(());
         };
+        // Of a committed footprint only what it did is read, which does not
+        // depend on the manifest it read, so `since` stands in for it. A
+        // retry's `since` is newer than what this transaction read, but it
+        // was already checked against what came before.
         let footprints = committed
             .iter()
-            .map(|(_, transaction)| Footprint::of(transaction))
+            .map(|(_, transaction)| Footprint::of(transaction, since))
             .collect();
-        match Footprint::of(&self.transaction).check(&Window::new(since, latest, footprints)) {
+        let pending = Footprint::of(&self.transaction, since);
+        match pending.check(&Window::new(since, latest, footprints)) {
             Verdict::Compatible => Ok(()),
             Verdict::Conflict(conflict) => {
                 let read_schema = self.read_schema.as_ref().unwrap_or(&since.schema);
@@ -139,16 +164,22 @@ impl<'a> TransactionRebase<'a> {
                     .map_or(latest_version, |index| committed[index].0);
                 Err(Error::retryable_commit_conflict_source(
                     version,
-                    message::window_conflict_message(&conflict, ours, read_schema, committed)
-                        .into(),
+                    message::window_conflict_message(
+                        &conflict,
+                        &self.transaction.operation,
+                        read_schema,
+                        committed,
+                    )
+                    .into(),
                 ))
             }
         }
     }
 
-    /// A pair where at least one side is an action set always conflicts: a
-    /// named operation has no footprint, and an action set is checked against
-    /// a whole window, which only [`Self::check_txns`] has.
+    /// A pair where at least one side is an action set, checked alone,
+    /// conflicts: an action set is checked against a whole window, which only
+    /// [`Self::check_txns`] has, and some named operations cannot state what
+    /// they touch.
     fn check_action_txn(
         &mut self,
         other_transaction: &Transaction,
