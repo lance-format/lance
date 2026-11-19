@@ -142,10 +142,12 @@ fn overlays_over(fragment: Option<&Fragment>, field: i32) -> Vec<&str> {
 /// parts [`changed_parts`] looks for, or with those it leaves to finer ones.
 fn wider_parts(part: &Part) -> Vec<Part> {
     match part {
-        Part::FragmentExists(_)
-        | Part::DataFiles(_)
-        | Part::RowVersions(_)
-        | Part::Deletions(_) => vec![Part::Fragments],
+        Part::FragmentExists(_) | Part::DataFiles(_) | Part::RowVersions(_) => {
+            vec![Part::Fragments]
+        }
+        // A transaction that only adds deletions declares the file as one
+        // they merge into.
+        Part::Deletions(fragment) => vec![Part::MergedDeletions(*fragment), Part::Fragments],
         Part::FieldData { fragment, .. } => vec![Part::DataFiles(*fragment), Part::Fragments],
         Part::Cells { fragment, .. } => vec![Part::Overlays(*fragment), Part::Fragments],
         Part::FieldExists(field) => vec![Part::FieldDefinition(*field), Part::Schema],
@@ -162,6 +164,7 @@ fn wider_parts(part: &Part) -> Vec<Part> {
         | Part::Fragments
         | Part::Map(_)
         | Part::Overlays(_)
+        | Part::MergedDeletions(_)
         | Part::FieldTypeIdentity(_) => unreachable!("{part:?} is left to finer parts"),
     }
 }
