@@ -27,6 +27,7 @@ use lance_table::system_index::is_system_index;
 use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
+use lance_table::transaction::action::{Action, Ref as ActionRef};
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
 };
@@ -116,6 +117,29 @@ pub struct TransactionRebase<'a> {
     /// settle it at commit time. A same-name CreateIndex that changed what
     /// the index is (its fields or type) still conflicts.
     staged_replay: bool,
+    /// What the index coverage this transaction adds is repaired against.
+    coverage_repair: CoverageRepair,
+}
+
+/// What [`TransactionRebase::repair_index_coverage`] needs, gathered while the
+/// commits since the read are checked.
+#[derive(Debug, Default)]
+struct CoverageRepair {
+    /// Set once the window check passed, so the index coverage this
+    /// transaction adds is repaired against the latest manifest before it
+    /// lands. Always the case for an action set that commits over anything;
+    /// for a legacy `CreateIndex`, only once an action set committed
+    /// underneath it, since its own checks settle what a named operation did.
+    pending: bool,
+    /// The segments the action set widens that are NGram segments in the
+    /// latest manifest, which cannot follow moved rows. An
+    /// `AdjustIndexCoverage` carries no index details of its own, so they are
+    /// looked up by [`TransactionRebase::load_current_lineage`].
+    ngram_segments: HashSet<uuid::Uuid>,
+    /// The manifest the window starts from, then every one committed since in
+    /// version order. Recorded only for a transaction that adds index
+    /// coverage over committed fragments; empty otherwise.
+    history: Vec<Arc<Manifest>>,
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements
@@ -499,6 +523,22 @@ impl UntaggedReuse {
                 self.groups
                     .contains(sorted_ids(group.old_fragments.iter().map(|f| f.id)).as_slice())
             })
+    }
+
+    /// Every fragment a recorded group moved `fragment`'s rows into, through
+    /// later groups that compacted those in turn.
+    fn moved_to(&self, fragment: u32) -> Vec<u32> {
+        let mut reached = Vec::new();
+        let mut pending = vec![fragment];
+        while let Some(id) = pending.pop() {
+            for (output, sources) in &self.sources {
+                if sources.contains(&u64::from(id)) && !reached.contains(output) {
+                    reached.push(*output);
+                    pending.push(*output);
+                }
+            }
+        }
+        reached
     }
 
     fn compacted_from(&self, fragment: u32) -> RoaringBitmap {

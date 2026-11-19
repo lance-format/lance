@@ -193,13 +193,6 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
                 "the data of {} in fragment {fragment} changed",
                 field(schema, *id)
             ),
-            Part::IndexedFieldData {
-                fragment,
-                field: id,
-            } => format!(
-                "the data indexed for {} in fragment {fragment} changed",
-                field(schema, *id)
-            ),
             Part::FieldExists(id) => format!("{} no longer exists", field(schema, *id)),
             Part::FieldDefinition(id) => {
                 format!("the definition of {} changed", field(schema, *id))

@@ -5,7 +5,10 @@ mod create_index;
 mod rewrite;
 
 use super::*;
-use lance_table::transaction::action::{Footprint, Verdict, Window};
+use lance_table::transaction::action::{
+    Collision, Conflict, ConflictCause, FieldRef as ActionFieldRef, Footprint, Verdict, Window,
+};
+use lance_table::transaction::coverage_repair::{CommittedSince, NewCoverage, stale_coverage};
 
 impl<'a> TransactionRebase<'a> {
     pub fn check_txn(&mut self, other_transaction: &Transaction, other_version: u64) -> Result<()> {
@@ -144,13 +147,34 @@ impl<'a> TransactionRebase<'a> {
         Ok(())
     }
 
+    /// Whether this transaction, checking `committed`, needs every manifest
+    /// committed since it read: only to repair the index coverage it adds over
+    /// committed fragments, and for a named `CreateIndex` only once an action
+    /// set committed underneath it (see [`Self::repair_index_coverage`]).
+    pub fn needs_committed_history(&self, committed: &[(u64, &Transaction)]) -> bool {
+        if new_coverage(&self.transaction, &HashSet::new()).is_empty() {
+            return false;
+        }
+        matches!(self.transaction.operation, Operation::CompositeOperation(_))
+            || committed.iter().any(|(_, transaction)| {
+                matches!(transaction.operation, Operation::CompositeOperation(_))
+            })
+    }
+
+    /// Record `history`, the manifest the window starts from followed by
+    /// every one committed since in version order, for the coverage repair to
+    /// walk. See [`Self::needs_committed_history`].
+    pub fn record_history(&mut self, history: Vec<Arc<Manifest>>) {
+        self.coverage_repair.history = history;
+    }
+
     /// Check `pending`, this transaction's footprint, against the change from
     /// `since` to `latest`, holding it to what the commits in `committed` that
     /// `stated` picks did. The rest count toward the window but state nothing,
     /// so a change is never blamed on one commit while others could have made
     /// it.
     fn check_window(
-        &self,
+        &mut self,
         pending: &Footprint,
         since: &Manifest,
         latest: &Manifest,
@@ -173,9 +197,24 @@ impl<'a> TransactionRebase<'a> {
                     Footprint::default()
                 }
             })
-            .collect();
-        match pending.check(&Window::new(since, latest, footprints)) {
-            Verdict::Compatible => Ok(()),
+            .collect::<Vec<_>>();
+        let verdict = match self.unrecorded_move_under_new_coverage(&footprints) {
+            Some((index, fragment)) => Verdict::Conflict(Conflict {
+                steps: Vec::new(),
+                other_steps: 0,
+                cause: ConflictCause::Collision(Collision::RowsMoved(fragment)),
+                committed: Some(index),
+            }),
+            None => pending.check(&Window::new(since, latest, footprints)),
+        };
+        match verdict {
+            Verdict::Compatible => {
+                // What the index coverage this transaction adds gives up is
+                // settled against the latest manifest once every committed
+                // transaction is checked; see `repair_index_coverage`.
+                self.coverage_repair.pending = true;
+                Ok(())
+            }
             Verdict::Conflict(conflict) => {
                 let read_schema = self.read_schema.as_ref().unwrap_or(&since.schema);
                 let version = conflict
@@ -205,6 +244,59 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         Err(self.retryable_conflict_err(other_transaction, other_version))
+    }
+
+    /// A committed fragment this transaction adds index coverage of that a
+    /// commit in `committed` compacted without the fragment reuse history
+    /// recording where the rows went, with that commit's index. Coverage of a
+    /// recorded move is followed by the repair; of an unrecorded one it names
+    /// rows that are gone, which legacy `CreateIndex` retries over an eager
+    /// compaction too.
+    fn unrecorded_move_under_new_coverage(&self, committed: &[Footprint]) -> Option<(usize, u64)> {
+        if committed
+            .iter()
+            .all(|footprint| footprint.compacted_fragments().is_empty())
+        {
+            return None;
+        }
+        new_coverage(&self.transaction, &self.coverage_repair.ngram_segments)
+            .iter()
+            .flat_map(|coverage| coverage.fragments.iter().copied())
+            .filter(|fragment| {
+                self.moved_to(*fragment)
+                    .is_some_and(|moved| moved.is_empty())
+            })
+            .find_map(|fragment| {
+                committed
+                    .iter()
+                    .position(|footprint| footprint.compacted_fragments().contains(&fragment))
+                    .map(|index| (index, fragment))
+            })
+    }
+
+    /// The fragments the latest fragment reuse index records `fragment`'s
+    /// rows as moved into, following one compaction after another: empty
+    /// when it records no move of `fragment`, and `None` when a tagged
+    /// history has it on its lineage but cannot be walked.
+    ///
+    /// Only a move out of `fragment` counts, never one into it, so a
+    /// compaction of a fragment some recorded move produced, which recorded
+    /// nothing itself, is not taken for a recorded one.
+    fn moved_to(&self, fragment: u64) -> Option<Vec<u64>> {
+        let Ok(fragment) = u32::try_from(fragment) else {
+            return Some(Vec::new());
+        };
+        let moved = if let Some(lineage) = &self.current_lineage {
+            if !lineage.contains(fragment) {
+                return Some(Vec::new());
+            }
+            lineage.destinations_of(fragment)?
+        } else if let Some(reuse) = &self.untagged_reuse {
+            reuse.moved_to(fragment)
+        } else {
+            Vec::new()
+        };
+        Some(moved.into_iter().map(u64::from).collect())
     }
 
     fn check_delete_txn(
@@ -1413,5 +1505,131 @@ impl<'a> TransactionRebase<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Withdraw, from the index coverage this transaction adds or widens,
+    /// whatever the commits since it read invalidated: a column rewritten
+    /// under it, rows moved somewhere rewritten since, an overlay a
+    /// compaction folded in. A no-op unless an action set was checked against
+    /// it (`CoverageRepair::pending`). See
+    /// [`lance_table::transaction::coverage_repair`].
+    pub(super) fn repair_index_coverage(&mut self) {
+        if !self.coverage_repair.pending {
+            return;
+        }
+        let Some((read, committed)) = self.coverage_repair.history.split_first() else {
+            return;
+        };
+        let moved_to = |fragment| self.moved_to(fragment);
+        let since = CommittedSince {
+            read,
+            committed: committed.iter().map(|manifest| manifest.as_ref()).collect(),
+            moved_to: &moved_to,
+        };
+        let withdrawals: Vec<(uuid::Uuid, Vec<u64>)> =
+            new_coverage(&self.transaction, &self.coverage_repair.ngram_segments)
+                .into_iter()
+                .map(|coverage| (coverage.segment, stale_coverage(&since, &coverage)))
+                .filter(|(_, stale)| !stale.is_empty())
+                .collect();
+        for (segment, stale) in withdrawals {
+            match &mut self.transaction.operation {
+                Operation::CompositeOperation(composite_operation) => {
+                    for fragment in stale {
+                        composite_operation.withdraw_index_coverage(segment, fragment);
+                    }
+                }
+                Operation::CreateIndex { new_indices, .. } => {
+                    if let Some(bitmap) = new_indices
+                        .iter_mut()
+                        .find(|index| index.uuid == segment)
+                        .and_then(|index| index.fragment_bitmap.as_mut())
+                    {
+                        for fragment in stale {
+                            if let Ok(fragment) = u32::try_from(fragment) {
+                                bitmap.remove(fragment);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether index details describe an NGram index, whose segments cannot
+/// reach rows through the fragment reuse history.
+pub(super) fn is_ngram(details: Option<&Arc<prost_types::Any>>) -> bool {
+    details.is_some_and(|details| details.type_url.ends_with("NGramIndexDetails"))
+}
+
+/// Every index segment `transaction` adds or widens over committed fragments,
+/// where `ngram_segments` are the widened segments that are NGram segments.
+/// System indices cover no rows a commit could rewrite.
+fn new_coverage(
+    transaction: &Transaction,
+    ngram_segments: &HashSet<uuid::Uuid>,
+) -> Vec<NewCoverage> {
+    let committed_fields = |fields: &[ActionFieldRef], covering: &[ActionFieldRef]| {
+        fields
+            .iter()
+            .chain(covering)
+            .filter_map(|field| field.committed())
+            .filter(|field| *field >= 0)
+            .collect::<Vec<i32>>()
+    };
+    let committed_fragments = |fragments: &[ActionRef]| {
+        fragments
+            .iter()
+            .filter_map(|fragment| fragment.committed())
+            .collect::<Vec<u64>>()
+    };
+    match &transaction.operation {
+        Operation::CreateIndex { new_indices, .. } => new_indices
+            .iter()
+            .filter(|index| !is_system_index(index))
+            .filter_map(|index| {
+                Some(NewCoverage {
+                    segment: index.uuid,
+                    fields: index.dependency_fields().into_owned(),
+                    fragments: index
+                        .fragment_bitmap
+                        .as_ref()?
+                        .iter()
+                        .map(u64::from)
+                        .collect(),
+                    built_at: index.dataset_version,
+                    cannot_follow_moves: is_ngram(index.index_details.as_ref()),
+                })
+            })
+            .collect(),
+        Operation::CompositeOperation(composite_operation) => composite_operation
+            .iter_actions()
+            .filter_map(|action| match action {
+                Action::AddIndexSegment(segment) => {
+                    let parts = segment.parts();
+                    Some(NewCoverage {
+                        segment: parts.uuid,
+                        fields: committed_fields(&parts.fields, &parts.covering_fields),
+                        fragments: committed_fragments(parts.covered_fragments.as_deref()?),
+                        built_at: transaction.read_version,
+                        cannot_follow_moves: is_ngram(parts.index_details.as_ref()),
+                    })
+                }
+                Action::AdjustIndexCoverage(adjust) => {
+                    let parts = adjust.parts();
+                    Some(NewCoverage {
+                        segment: parts.uuid,
+                        fields: committed_fields(&parts.fields, &parts.covering_fields),
+                        fragments: committed_fragments(&parts.add_fragments),
+                        built_at: transaction.read_version,
+                        cannot_follow_moves: ngram_segments.contains(&parts.uuid),
+                    })
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }

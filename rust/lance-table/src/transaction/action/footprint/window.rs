@@ -6,7 +6,6 @@
 
 use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
 use crate::format::overlay::DataOverlayFile;
-use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
 use crate::transaction::action::apply::TOMBSTONED_FIELD;
 use lance_core::datatypes::{Field, LogicalType};
@@ -85,20 +84,6 @@ impl<'a> Window<'a> {
                     != self
                         .fragment(latest, *fragment)
                         .map(|f| (backing(f, *field), overlays_over(f, *field)))
-            }
-            Part::IndexedFieldData { fragment, field } => {
-                let (Some(was), Some(now)) = (
-                    self.fragment(since, *fragment).map(|f| self.live(f)),
-                    self.fragment(latest, *fragment).map(|f| self.live(f)),
-                ) else {
-                    return false;
-                };
-                [&since.schema, &latest.schema].into_iter().any(|schema| {
-                    schema
-                        .fields_pre_order()
-                        .filter(|related| field_affects_index(related.id, &[*field], schema))
-                        .any(|related| backing(&was, related.id) != backing(&now, related.id))
-                })
             }
             Part::FieldExists(id) => {
                 since.schema.field_by_id(*id).is_some() != latest.schema.field_by_id(*id).is_some()
