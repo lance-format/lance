@@ -1856,11 +1856,6 @@ impl IvfSubIndex for HNSW {
             return Ok(RecordBatch::new_empty(schema));
         }
 
-        let mut prefilter_generator = self
-            .inner
-            .visited_generator_queue
-            .pop()
-            .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
         let rerank_query = query.clone();
         // A reranking search keeps `ef` candidates on every path for `VectorStore::rerank`.
         let (top_k, k) = (k, if params.reranks() { params.ef } else { k });
@@ -1875,15 +1870,18 @@ impl IvfSubIndex for HNSW {
         } else if prefilter.is_empty() {
             self.search_basic(query, k, &params, None, storage)?
         } else {
-            // the bitset must be moved into a callee on every path so its
-            // borrow of `prefilter_generator` ends before the push below
+            let mut prefilter_generator = self
+                .inner
+                .visited_generator_queue
+                .pop()
+                .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
             let indices = prefilter.filter_row_ids(Box::new(storage.row_ids()));
             let mut prefilter_bitset = prefilter_generator.generate(storage.len());
             for index in indices {
                 prefilter_bitset.insert(index as u32);
             }
             let remained = prefilter_bitset.count_ones();
-            if remained == storage.len() {
+            let filtered_results = if remained == storage.len() {
                 // mask passes every row: same as unfiltered
                 drop(prefilter_bitset);
                 self.search_basic(query, k, &params, None, storage)?
@@ -1908,11 +1906,12 @@ impl IvfSubIndex for HNSW {
                 }
             } else {
                 self.search_basic(query, k, &params, Some(prefilter_bitset), storage)?
-            }
+            };
+            // Another search can already have returned a generator to the queue.
+            let _ = self.inner.visited_generator_queue.push(prefilter_generator);
+            filtered_results
         };
         metrics.record_comparisons(deletion_comparisons + comparisons);
-        // if the queue is full, we just don't push it back, so ignore the error here
-        let _ = self.inner.visited_generator_queue.push(prefilter_generator);
         if params.reranks() && storage.rerank(rerank_query, params.dist_q_c, &mut results) {
             // The search applied the bounds to the scores rerank replaced.
             let lower = params.lower_bound.unwrap_or(f32::MIN);
@@ -3561,17 +3560,36 @@ mod tests {
         let share = sample_blocked_share(&filter.mask(), TOTAL, 64, |id| store.row_id(id));
         assert_eq!(share, 0.0);
 
-        let batch = hnsw
+        let (_, speculative_comparisons) = hnsw
+            .search_past_deletions(&query, 10, &params, &store, filter.as_ref())
+            .unwrap();
+        assert!(speculative_comparisons > 0);
+        let fallback_metrics = LocalMetricsCollector::default();
+        let fallback = masked_prefilter(
+            (0..TOTAL as u64)
+                .filter(|id| !deleted.contains(id))
+                .collect(),
+        );
+        let expected = hnsw
             .search(
-                query,
+                query.clone(),
                 10,
                 params,
                 &store,
-                filter.clone(),
-                &NoOpMetricsCollector,
+                fallback,
+                &fallback_metrics,
             )
             .unwrap();
+        let metrics = LocalMetricsCollector::default();
+        let batch = hnsw
+            .search(query, 10, params, &store, filter.clone(), &metrics)
+            .unwrap();
         assert_eq!(batch.num_rows(), 10);
+        assert_eq!(batch, expected);
+        assert_eq!(
+            metrics.comparisons.load(Ordering::Relaxed),
+            speculative_comparisons + fallback_metrics.comparisons.load(Ordering::Relaxed)
+        );
         let row_ids = batch[lance_core::ROW_ID]
             .as_primitive::<arrow_array::types::UInt64Type>()
             .values();
