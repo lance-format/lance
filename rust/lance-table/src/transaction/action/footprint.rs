@@ -94,6 +94,10 @@ pub enum Part {
     /// becomes required, or a child is added under a committed field, which a
     /// stale writer may write packed without the child.
     NewRowSchema,
+    /// The whole schema: every field and all its metadata.
+    Schema,
+    /// Every fragment.
+    Fragments,
     /// One key of one of the manifest's string maps.
     MapEntry { map: ConfigMap, key: String },
     /// One of the manifest's string maps, every key included.
@@ -146,6 +150,10 @@ struct Did {
     /// The (fragment, field) pairs it wrote new base values for, which
     /// tombstone every overlay on them as they land.
     superseded_overlays: HashSet<(u64, i32)>,
+    /// Committed fields it replaced by a field of the same name with an id of
+    /// its own, as a cast does. A writer that bound the old id in a fragment
+    /// of its own wrote values the new field would read back as null.
+    replaced_fields: HashSet<i32>,
     /// Rewrote the table wholesale, preempting everything that read before
     /// it. Read only on the committed side: a pending reset touches no part
     /// itself, so it wins over what landed since it read.
@@ -187,6 +195,10 @@ enum Forbid {
     IndexWrite(IndexWrite),
     /// No edit of this index segment.
     SegmentEdit(Uuid),
+    /// This field, bound in a fragment the transaction mints, was not replaced
+    /// by a field of the same name: the values would be read back as null.
+    /// A plain drop is adapted to after the check instead.
+    FieldReplaced(i32),
     /// No new base values were written for this field in this fragment: they
     /// tombstone every overlay on it as they land, this transaction's
     /// included, so its values would be lost without a trace.
@@ -242,6 +254,7 @@ impl Forbid {
             Self::OverlaySuperseded { fragment, field } => {
                 theirs.superseded_overlays.contains(&(*fragment, *field))
             }
+            Self::FieldReplaced(field) => theirs.replaced_fields.contains(field),
         }
     }
 
@@ -267,6 +280,7 @@ impl Forbid {
                 fragment: *fragment,
                 field: *field,
             },
+            Self::FieldReplaced(field) => Collision::FieldReplaced(*field),
         }
     }
 }
@@ -434,6 +448,9 @@ pub enum Collision {
     /// New base values for this field in this fragment tombstone the
     /// pending transaction's overlay.
     OverlaySuperseded { fragment: u64, field: i32 },
+    /// This field, which the pending transaction writes into a fragment of
+    /// its own, was replaced by a field of the same name.
+    FieldReplaced(i32),
 }
 
 impl Footprint {
@@ -488,10 +505,12 @@ impl Footprint {
 
     /// Record that this transaction writes `fields`' data in `fragment`.
     ///
-    /// Each committed field must still exist, even in a minted fragment, since
-    /// apply rejects a file naming a field the schema no longer has. A
-    /// committed fragment must stay, or the cells of minted fields are lost
-    /// with it. New values are prepared against the read schema, so they need
+    /// In a committed fragment, each committed field must still exist: a drop
+    /// landing first tombstoned it out of the fragment, and a file written for
+    /// it now would put the column back. The fragment must stay too, or the
+    /// cells of minted fields are lost with it. In a minted fragment, a drop is
+    /// adapted to after the check instead, but a replacement is forbidden. New
+    /// values are prepared against the read schema, so they need
     /// [`Part::NewRowSchema`].
     pub(super) fn write_field_data(
         &mut self,
@@ -503,15 +522,16 @@ impl Footprint {
         if data_change && !fields.is_empty() {
             self.touch(Part::NewRowSchema);
         }
-        for field in fields.iter().copied() {
-            self.touch(Part::FieldExists(field));
-        }
         let Some(fragment) = fragment.committed() else {
+            for field in fields {
+                self.forbid(Forbid::FieldReplaced(field));
+            }
             return;
         };
         self.require_fragment(fragment);
         self.forbid(Forbid::RelocationFrom(fragment));
         for field in fields.iter().copied() {
+            self.touch(Part::FieldExists(field));
             self.touch(Part::FieldData { fragment, field });
         }
         if data_change {
@@ -848,7 +868,9 @@ impl From<&CompositeOperation> for Footprint {
         // A cast is spelled as a drop plus an add of the same name, rewriting
         // the data from the values read, so values written since would be
         // lost. Names are not matched, so an unrelated drop and add in one set
-        // conflicts spuriously.
+        // conflicts spuriously. Committed, the dropped field counts as
+        // replaced, so a writer that bound it in a fragment of its own is not
+        // adapted as for a drop.
         let adds_field = composite_operation
             .iter_actions()
             .any(|action| matches!(action, Action::AddField(_)));
@@ -857,6 +879,9 @@ impl From<&CompositeOperation> for Footprint {
                 if let Action::DropField(drop) = action {
                     footprint.step = Some(step);
                     footprint.require_no_values_written(drop.field());
+                    if let Some(field) = committed_field(drop.field()) {
+                        footprint.did.replaced_fields.insert(field);
+                    }
                 }
             }
         }

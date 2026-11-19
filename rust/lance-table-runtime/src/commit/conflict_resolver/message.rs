@@ -205,6 +205,8 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
                 format!("the definition of {} changed", field(schema, *id))
             }
             Part::NewRowSchema => "a field was added or made required".to_string(),
+            Part::Schema => "the schema changed".to_string(),
+            Part::Fragments => "the fragments changed".to_string(),
             Part::MapEntry {
                 map: ConfigMap::Field(id),
                 key,
@@ -241,6 +243,10 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
                 field: id,
             } => format!(
                 "{} was rewritten in fragment {fragment}, discarding updates to it",
+                field(schema, *id)
+            ),
+            Collision::FieldReplaced(id) => format!(
+                "{} was replaced by a field of the same name",
                 field(schema, *id)
             ),
         },

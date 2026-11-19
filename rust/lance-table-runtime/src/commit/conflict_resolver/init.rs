@@ -318,16 +318,23 @@ impl<'a> TransactionRebase<'a> {
         self
     }
 
-    /// Use the transaction's read snapshot for every CreateIndex check. The
+    /// Use the transaction's read snapshot for every CreateIndex check, and
+    /// for the fields an action set's finish finds dropped since it read. The
     /// submitting handle may already be newer, hiding rewritten columns or
     /// removed fields when compared with the latest version.
     pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {
-        if let Operation::CreateIndex { .. } = self.transaction.operation {
-            self.read_fragments = Some(ReadFragments {
-                fragments: dataset.fragments().clone(),
-                moved_files: None,
-            });
-            self.read_schema = Some(dataset.schema().clone());
+        match self.transaction.operation {
+            Operation::CreateIndex { .. } => {
+                self.read_fragments = Some(ReadFragments {
+                    fragments: dataset.fragments().clone(),
+                    moved_files: None,
+                });
+                self.read_schema = Some(dataset.schema().clone());
+            }
+            Operation::CompositeOperation(_) => {
+                self.read_schema = Some(dataset.schema().clone());
+            }
+            _ => {}
         }
         self
     }
