@@ -26,6 +26,7 @@ use lance_table::{
         DataFile, DeletionFile, DeletionFileType, IndexMetadata, Manifest,
         RowDatasetVersionSequence, RowIdMeta,
     },
+    io::deletion::relative_deletion_file_path,
     rowids::{RowIdIndex, RowIdSequence},
 };
 use object_store::path::Path;
@@ -183,39 +184,43 @@ impl CacheKey for ManifestTransactionKey<'_> {
 pub struct DeletionFileKey<'a> {
     pub fragment_id: u64,
     pub deletion_file: &'a DeletionFile,
+    pub base_path: Option<&'a str>,
 }
 
 impl CacheKey for DeletionFileKey<'_> {
     type ValueType = DeletionVector;
     fn key(&self) -> Cow<'_, str> {
-        let mut key = format!(
-            "deletion/{}/{}/{}/{}",
-            self.fragment_id,
-            self.deletion_file.read_version,
-            self.deletion_file.id,
-            self.deletion_file.file_type.suffix()
-        );
-        if let Some(path) = &self.deletion_file.path {
-            key.push('/');
-            key.push_str(path);
+        if let Some(inline) = &self.deletion_file.inline {
+            return Cow::Owned(format!("deletion/inline/{}", blake3::hash(inline)));
         }
-        Cow::Owned(key)
+        let location = relative_deletion_file_path(self.fragment_id, self.deletion_file);
+        match (self.deletion_file.base_id, self.base_path) {
+            (Some(base_id), Some(base_path)) => {
+                Cow::Owned(format!("deletion/{base_id}/{base_path}/{location}"))
+            }
+            (Some(base_id), None) => Cow::Owned(format!("deletion/{base_id}/{location}")),
+            (None, Some(base_path)) => Cow::Owned(format!("deletion/{base_path}/{location}")),
+            (None, None) => Cow::Owned(format!("deletion/{location}")),
+        }
     }
     fn type_name() -> &'static str {
         "DeletionVector"
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.deletion-file-key", 3)
+        CacheKeySchema::new("lance.dataset.deletion-file-key", 4)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
-        builder.write_u64(self.fragment_id);
-        builder.write_u64(self.deletion_file.read_version);
-        builder.write_u64(self.deletion_file.id);
-        builder.write_variant(match &self.deletion_file.file_type {
-            DeletionFileType::Array => 0,
-            DeletionFileType::Bitmap => 1,
+        if let Some(inline) = &self.deletion_file.inline {
+            builder.write_variant(0);
+            builder.write_bytes(inline);
+            return;
+        }
+        builder.write_variant(if self.deletion_file.path.is_some() {
+            1
+        } else {
+            2
         });
         if let Some(base_id) = self.deletion_file.base_id {
             builder.write_some();
@@ -223,15 +228,22 @@ impl CacheKey for DeletionFileKey<'_> {
         } else {
             builder.write_none();
         }
-        // An explicit path identifies the file along with the fields above.
-        if let Some(path) = &self.deletion_file.path {
+        if let Some(base_path) = self.base_path {
             builder.write_some();
-            builder.write_str(path);
+            builder.write_str(base_path);
         } else {
             builder.write_none();
         }
-        if let Some(inline) = &self.deletion_file.inline {
-            builder.write_bytes(inline);
+        if let Some(path) = &self.deletion_file.path {
+            builder.write_str(path);
+        } else {
+            builder.write_u64(self.fragment_id);
+            builder.write_u64(self.deletion_file.read_version);
+            builder.write_u64(self.deletion_file.id);
+            builder.write_variant(match &self.deletion_file.file_type {
+                DeletionFileType::Array => 0,
+                DeletionFileType::Bitmap => 1,
+            });
         }
     }
 }
@@ -644,6 +656,7 @@ mod tests {
                 &DeletionFileKey {
                     fragment_id: 2,
                     deletion_file: &deletion_file,
+                    base_path: None,
                 },
                 Arc::new(DeletionVector::NoDeletions),
             )
@@ -658,6 +671,7 @@ mod tests {
                 .get_with_key(&DeletionFileKey {
                     fragment_id: 2,
                     deletion_file: &deletion_file_on_other_base,
+                    base_path: Some("s3://bucket/base"),
                 })
                 .await
                 .is_none()
@@ -681,6 +695,7 @@ mod tests {
                 &DeletionFileKey {
                     fragment_id: 2,
                     deletion_file: &deletion_file,
+                    base_path: None,
                 },
                 Arc::new(DeletionVector::NoDeletions),
             )
@@ -695,9 +710,193 @@ mod tests {
                 .get_with_key(&DeletionFileKey {
                     fragment_id: 2,
                     deletion_file: &other_path,
+                    base_path: None,
                 })
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn deletion_file_key_uses_base_and_path_identity() {
+        let cache = LanceCache::with_capacity(4096);
+        let first = DeletionFile {
+            read_version: 3,
+            id: 4,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: Some("_deletions/ab/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6b.bin".to_string()),
+            inline: None,
+        };
+        let deletion_vector = Arc::new(DeletionVector::from_iter([1_u32]));
+        cache
+            .insert_with_key(
+                &DeletionFileKey {
+                    fragment_id: 42,
+                    deletion_file: &first,
+                    base_path: None,
+                },
+                deletion_vector.clone(),
+            )
+            .await;
+
+        let renumbered = DeletionFile {
+            read_version: 9,
+            id: 99,
+            ..first.clone()
+        };
+        let cached = cache
+            .get_with_key(&DeletionFileKey {
+                fragment_id: 43,
+                deletion_file: &renumbered,
+                base_path: None,
+            })
+            .await
+            .expect("explicit path identity should depend only on (base_id, base_path, path)");
+        assert!(Arc::ptr_eq(&cached, &deletion_vector));
+        assert_eq!(
+            DeletionFileKey {
+                fragment_id: 42,
+                deletion_file: &first,
+                base_path: None,
+            }
+            .key(),
+            DeletionFileKey {
+                fragment_id: 43,
+                deletion_file: &renumbered,
+                base_path: None,
+            }
+            .key()
+        );
+
+        let other_base = DeletionFile {
+            base_id: Some(7),
+            ..first.clone()
+        };
+        assert!(
+            cache
+                .get_with_key(&DeletionFileKey {
+                    fragment_id: 42,
+                    deletion_file: &other_base,
+                    base_path: Some("s3://bucket/base-a"),
+                })
+                .await
+                .is_none()
+        );
+
+        let derived = DeletionFile {
+            path: None,
+            ..first
+        };
+        assert!(
+            cache
+                .get_with_key(&DeletionFileKey {
+                    fragment_id: 42,
+                    deletion_file: &derived,
+                    base_path: None,
+                })
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn deletion_file_key_separates_rebound_base_ids() {
+        let cache = LanceCache::with_capacity(4096);
+        let deletion_file = DeletionFile {
+            read_version: 3,
+            id: 4,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: Some(7),
+            path: Some("_deletions/shared.bin".to_string()),
+            inline: None,
+        };
+        let first_dv = Arc::new(DeletionVector::from_iter([1_u32]));
+        let first_key = DeletionFileKey {
+            fragment_id: 42,
+            deletion_file: &deletion_file,
+            base_path: Some("s3://bucket/a"),
+        };
+        let rebound_key = DeletionFileKey {
+            fragment_id: 42,
+            deletion_file: &deletion_file,
+            base_path: Some("s3://bucket/b"),
+        };
+
+        cache.insert_with_key(&first_key, first_dv).await;
+
+        assert!(cache.get_with_key(&rebound_key).await.is_none());
+        assert_ne!(first_key.key(), rebound_key.key());
+    }
+
+    #[tokio::test]
+    async fn deletion_file_key_uses_inline_bytes() {
+        let cache = LanceCache::with_capacity(4096);
+        let first = DeletionFile {
+            read_version: 1,
+            id: 1,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: Some(bytes::Bytes::from_static(b"first")),
+        };
+        let second = DeletionFile {
+            inline: Some(bytes::Bytes::from_static(b"second")),
+            ..first.clone()
+        };
+        let first_dv = Arc::new(DeletionVector::from_iter([1_u32]));
+        cache
+            .insert_with_key(
+                &DeletionFileKey {
+                    fragment_id: 0,
+                    deletion_file: &first,
+                    base_path: None,
+                },
+                first_dv.clone(),
+            )
+            .await;
+
+        let same_bytes_different_frag = DeletionFile {
+            read_version: 9,
+            id: 99,
+            ..first.clone()
+        };
+        let cached = cache
+            .get_with_key(&DeletionFileKey {
+                fragment_id: 42,
+                deletion_file: &same_bytes_different_frag,
+                base_path: None,
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &first_dv));
+
+        assert!(
+            cache
+                .get_with_key(&DeletionFileKey {
+                    fragment_id: 0,
+                    deletion_file: &second,
+                    base_path: None,
+                })
+                .await
+                .is_none()
+        );
+        assert_ne!(
+            DeletionFileKey {
+                fragment_id: 0,
+                deletion_file: &first,
+                base_path: None,
+            }
+            .key(),
+            DeletionFileKey {
+                fragment_id: 0,
+                deletion_file: &second,
+                base_path: None,
+            }
+            .key()
         );
     }
 

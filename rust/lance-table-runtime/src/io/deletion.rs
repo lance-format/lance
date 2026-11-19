@@ -18,6 +18,7 @@ impl TableView<'_> {
         let key = DeletionFileKey {
             fragment_id,
             deletion_file,
+            base_path: None,
         };
 
         // Scope external `base_id` deletion files by their resolved base path so
@@ -136,4 +137,64 @@ pub fn inline_deletions_max_bytes(
             "table config {INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY} must be a number of bytes, got `{value}`: {err}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_io::object_store::ObjectStore;
+    use lance_table::format::{BasePath, DeletionFileType};
+    use lance_table::io::deletion::deletion_file_path;
+    use roaring::RoaringBitmap;
+
+    #[tokio::test]
+    async fn read_table_deletion_file_separates_rebound_base_ids() {
+        let base_table = crate::test_util::test_commit_table(4, 1).await;
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let uri_a = dir_a.path().to_str().unwrap().to_string();
+        let uri_b = dir_b.path().to_str().unwrap().to_string();
+
+        let file = DeletionFile {
+            read_version: 1,
+            id: 1,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: Some(7),
+            path: Some("_deletions/shared.bin".to_string()),
+            inline: None,
+        };
+
+        for (uri, row) in [(&uri_a, 1_u32), (&uri_b, 2_u32)] {
+            let (store, root) = ObjectStore::from_uri(uri).await.unwrap();
+            let mut encoded = Vec::new();
+            RoaringBitmap::from_iter([row])
+                .serialize_into(&mut encoded)
+                .unwrap();
+            let path = deletion_file_path(&root, 0, &file);
+            store.put(&path, &encoded).await.unwrap();
+        }
+
+        let mut table_a = base_table.clone();
+        let mut manifest_a = (*table_a.manifest).clone();
+        manifest_a.base_paths.insert(
+            7,
+            BasePath::new(7, uri_a.clone(), Some("base_a".to_string()), true),
+        );
+        table_a.manifest = Arc::new(manifest_a);
+
+        let mut table_b = base_table;
+        let mut manifest_b = (*table_b.manifest).clone();
+        manifest_b.base_paths.insert(
+            7,
+            BasePath::new(7, uri_b.clone(), Some("base_b".to_string()), true),
+        );
+        table_b.manifest = Arc::new(manifest_b);
+
+        let dv_a = read_table_deletion_file(&table_a, 0, &file).await.unwrap();
+        let dv_b = read_table_deletion_file(&table_b, 0, &file).await.unwrap();
+
+        assert_eq!(dv_a.to_sorted_iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(dv_b.to_sorted_iter().collect::<Vec<_>>(), vec![2]);
+    }
 }

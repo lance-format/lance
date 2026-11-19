@@ -204,9 +204,21 @@ pub(super) fn deletion_identity(
                 DeletionFileKey::stable_type_id(),
                 DeletionFileKey::schema(),
             );
+            let base_path = if file.inline.is_none() {
+                file.base_id.and_then(|id| {
+                    dataset
+                        .manifest
+                        .base_paths
+                        .get(&id)
+                        .map(|base| base.path.as_str())
+                })
+            } else {
+                None
+            };
             DeletionFileKey {
                 fragment_id: fragment.id,
                 deletion_file: file,
+                base_path,
             }
             .write_key(&mut builder);
             if let Some(inline) = &file.inline {

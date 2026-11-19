@@ -95,6 +95,7 @@ async fn apply_deletion(
     let key = DeletionFileKey {
         fragment_id: fragment.id,
         deletion_file,
+        base_path: None,
     };
     dataset
         .table_state

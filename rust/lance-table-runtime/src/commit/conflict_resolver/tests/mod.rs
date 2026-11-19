@@ -99,6 +99,7 @@ async fn apply_deletion(delete_rows: &[u32], fragment: &mut Fragment, dataset: &
     let key = DeletionFileKey {
         fragment_id: fragment.id,
         deletion_file,
+        base_path: None,
     };
     dataset
         .state
