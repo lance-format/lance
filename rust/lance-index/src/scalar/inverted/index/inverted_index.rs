@@ -951,26 +951,48 @@ impl InvertedIndex {
         store: &dyn IndexStore,
         document_granularity: DocumentGranularity,
     ) -> Result<ScalarIndexParams> {
+        Self::scalar_training_params(Self::load_build_params(store, document_granularity).await?)
+    }
+
+    /// Read the typed configuration needed to rebuild a segment.
+    /// The manifest supplies the document boundary. The physical metadata supplies the
+    /// tokenizer and posting format, even when the merge retains no postings.
+    ///
+    /// ```
+    /// use lance_index::scalar::{IndexStore, inverted::{DocumentGranularity, InvertedIndex}};
+    /// # async fn example(store: &dyn IndexStore) -> lance_core::Result<()> {
+    /// let params = InvertedIndex::load_build_params(store, DocumentGranularity::Row).await?;
+    /// assert_eq!(params.get_document_granularity(), DocumentGranularity::Row);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn load_build_params(
+        store: &dyn IndexStore,
+        document_granularity: DocumentGranularity,
+    ) -> Result<InvertedIndexParams> {
         let (params, metadata_reader) = Self::load_params_with_metadata(store).await?;
         let format_version = match metadata_reader {
             Some(reader) => parse_format_version_from_metadata(&reader.schema().metadata)?,
             None => InvertedListFormatVersion::V1,
         };
-        Self::params_for_training(
+        Ok(Self::params_for_training(
             params.document_granularity(document_granularity),
             format_version,
-        )
+        ))
     }
 
     fn params_for_training(
         mut params: InvertedIndexParams,
         format_version: InvertedListFormatVersion,
-    ) -> Result<ScalarIndexParams> {
+    ) -> InvertedIndexParams {
         if params.base_tokenizer.is_empty() {
             // Empty tokenizer metadata only appears in legacy simple-tokenizer indices.
             params.base_tokenizer = "simple".to_string();
         }
-        params = params.format_version(format_version);
+        params.format_version(format_version)
+    }
+
+    fn scalar_training_params(params: InvertedIndexParams) -> Result<ScalarIndexParams> {
         Ok(ScalarIndexParams {
             index_type: BuiltinIndexType::Inverted.as_str().to_string(),
             params: Some(params.to_training_json()?.to_string()),
@@ -1831,7 +1853,10 @@ impl ScalarIndex for InvertedIndex {
     }
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
-        Self::params_for_training(self.params.clone(), self.format_version())
+        Self::scalar_training_params(Self::params_for_training(
+            self.params.clone(),
+            self.format_version(),
+        ))
     }
 
     fn results_are_row_addresses(&self) -> bool {

@@ -70,7 +70,6 @@ async fn test_a_compaction_is_dated_by_its_own_commit_record() {
         )
         .await
         .unwrap();
-    let sources = all_fragment_ids(&dataset);
     compact_files(
         &mut dataset,
         CompactionOptions {
@@ -83,39 +82,34 @@ async fn test_a_compaction_is_dated_by_its_own_commit_record() {
     .await
     .unwrap();
     let committed = dataset.manifest.version;
-    let recorded = dataset
+    let reuse = dataset
         .open_frag_reuse_index(&NoOpMetricsCollector)
         .await
         .unwrap()
-        .expect("a deferred compaction records itself")
-        .details
-        .versions[0]
-        .dataset_version;
-    let produced = all_fragment_ids(&dataset);
+        .expect("a deferred compaction records itself");
+    let version = &reuse.details.versions[0];
+    let recorded = version.dataset_version;
+    let produced = version.groups.iter().collect::<Vec<_>>();
+    let mut reversed = version.groups[0].clone();
+    std::mem::swap(&mut reversed.old_frags, &mut reversed.new_frags);
     let reader = RecordBatchIterator::new(vec![Ok(batch(4..6))], schema);
     dataset.append(reader, None).await.unwrap();
 
-    let history = History::new(&dataset).await.unwrap();
+    let mut history = History::new(&dataset).await.unwrap();
     assert_eq!(
-        history
-            .rewrite_commit(recorded, produced.iter().copied())
-            .await
-            .unwrap(),
+        history.rewrite_commit(recorded, &produced).await.unwrap(),
         Some(committed)
     );
     assert_eq!(
         history
-            .rewrite_commit(recorded, sources.iter().copied())
+            .rewrite_commit(recorded, &[&reversed])
             .await
             .unwrap(),
         None,
         "the commit is a rewrite, but not the one that produced these fragments"
     );
     assert_eq!(
-        history
-            .rewrite_commit(committed, produced.iter().copied())
-            .await
-            .unwrap(),
+        history.rewrite_commit(committed, &produced).await.unwrap(),
         None,
         "the commit after this version is an append, not a rewrite"
     );
@@ -986,15 +980,15 @@ impl ModelTable {
     }
 
     /// A `val` segment over `fragments` built at the current version, and the
-    /// values it indexed for each row.
-    fn stage(&self, fragments: &RoaringBitmap) -> (IndexMetadata, HashMap<u32, u32>) {
+    /// build version and value it indexed for each row.
+    fn stage(&self, fragments: &RoaringBitmap) -> (IndexMetadata, HashMap<u32, (u64, u32)>) {
         let indexed = self
             .current()
             .fragments
             .iter()
             .filter(|fragment| fragments.contains(fragment.id as u32))
             .flat_map(ModelFragment::live_rows)
-            .map(|row| (row.token, row.val))
+            .map(|row| (row.token, (self.version, row.val)))
             .collect();
         let segment = IndexMetadata {
             uuid: Uuid::new_v4(),
@@ -1056,7 +1050,7 @@ async fn carry_under_workload(seed: u64) -> u64 {
     let len = table.next(6);
     table.run(len);
 
-    let segments = [first, second];
+    let mut segments = [first, second];
     let staged_coverage = segments
         .iter()
         .filter_map(|segment| segment.fragment_bitmap.clone())
@@ -1075,25 +1069,39 @@ async fn carry_under_workload(seed: u64) -> u64 {
         history: Arc::new(table.history),
         version,
     };
-    let fresh = fresh_fragments(&latest, &frag_reuse_index, &segments)
-        .await
-        .unwrap();
-    let carried = carry_coverage(
+    let sources = segments.clone();
+    let remap = carry_coverage(
         &latest,
         "val_idx",
         &frag_reuse_index,
+        &mut segments,
+        &sources,
         &staged_coverage,
-        &fresh,
     )
+    .await
     .unwrap();
 
+    let carried = segments
+        .iter()
+        .filter_map(|s| s.fragment_bitmap.as_ref())
+        .fold(remap.rescan, |acc, coverage| acc | coverage);
     for fragment in fragments
         .iter()
         .filter(|fragment| carried.contains(fragment.id as u32))
     {
+        // Model the replacements from this fragment's surviving overlays. Each
+        // row may only be refreshed from an overlay newer than its own source.
+        for overlay in &fragment.overlays {
+            let token = fragment.rows[overlay.offset as usize].token;
+            if let Some((built_at, indexed_value)) = indexed.get_mut(&token)
+                && overlay.committed_version > *built_at
+            {
+                *indexed_value = overlay.val;
+            }
+        }
         for row in fragment.live_rows() {
             assert_eq!(
-                indexed.get(&row.token),
+                indexed.get(&row.token).map(|(_, val)| val),
                 Some(&row.val),
                 "seed {seed} {ops:?}: fragment {} stayed covered, but its row {} changed",
                 fragment.id,
@@ -1105,10 +1113,9 @@ async fn carry_under_workload(seed: u64) -> u64 {
 }
 
 /// Many short workloads of writes, overlays, restores, cleanups and recorded
-/// compactions: coverage carried to the latest version only stays on
-/// fragments whose rows the segments indexed with the values they hold now.
+/// compactions: after applying live overlays, every covered row must match the snapshot.
 #[tokio::test]
-async fn test_carried_coverage_holds_only_unchanged_rows() {
+async fn test_carried_coverage_matches_the_snapshot_after_overlay_refresh() {
     let mut covered = 0;
     for seed in 0..1000 {
         covered += carry_under_workload(seed).await;
@@ -1192,9 +1199,14 @@ async fn test_row_id_index_fresh_after_non_deferred_compaction() {
     assert_eq!(fresh, compacted_fragments);
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(segments[0].fragment_bitmap(), &compacted_fragments);
 }
 
@@ -1235,9 +1247,14 @@ async fn test_row_id_index_fresh_after_pure_rewrite_rows_update() {
     assert_eq!(fresh, live_fragments);
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(segments[0].fragment_bitmap(), &live_fragments);
 }
 
@@ -1286,9 +1303,14 @@ async fn test_row_id_index_fresh_after_whole_fragment_rewrite_rows_update() {
     assert_eq!(fresh, live_fragments);
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(segments[0].fragment_bitmap(), &live_fragments);
 }
 
@@ -1343,9 +1365,14 @@ async fn test_row_id_index_fresh_after_chained_update_and_compaction() {
     assert_eq!(fresh, compacted_fragments);
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(segments[0].fragment_bitmap(), &compacted_fragments);
 }
 
@@ -1392,9 +1419,14 @@ async fn test_row_id_index_rejects_update_modifying_indexed_column() {
     assert_eq!(fresh, RoaringBitmap::from_iter([0, 1]));
 
     let mut segments = [claimed.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         segments[0].fragment_bitmap(),
         &RoaringBitmap::from_iter([0, 1])
@@ -1492,9 +1524,14 @@ async fn test_row_id_index_rejects_in_place_rewrite_before_or_after_compaction()
         );
 
         let mut segments = [claimed.into_index_segment().unwrap()];
-        prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-            .await
-            .unwrap();
+        prune_stale_segment_coverage(
+            &dataset,
+            &mut segments,
+            &RoaringBitmap::new(),
+            StagedCoverageMode::Merge,
+        )
+        .await
+        .unwrap();
         assert!(
             segments[0].fragment_bitmap().is_empty(),
             "rewrite_before={rewrite_before}: {:?}",
@@ -1547,9 +1584,14 @@ async fn test_row_id_index_rejects_inserted_rows_fragment_from_merge_insert() {
     assert_eq!(fresh, RoaringBitmap::from_iter([0, 1]));
 
     let mut segments = [claimed.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         segments[0].fragment_bitmap(),
         &RoaringBitmap::from_iter([0, 1])
@@ -1607,9 +1649,14 @@ async fn test_address_domain_index_does_not_follow_row_id_compaction_moves() {
     assert!(fresh.is_empty());
 
     let mut segments = [claimed.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert!(segments[0].fragment_bitmap().is_empty());
 }
 
@@ -1710,9 +1757,14 @@ async fn test_row_id_index_cleaned_up_intermediate_version_breaks_chain() {
     assert!(fresh.is_empty(), "expected empty fresh set, got {fresh:?}");
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert!(
         segments[0].fragment_bitmap().is_empty(),
         "expected unverified compacted fragment to be pruned, got {:?}",
@@ -1964,9 +2016,14 @@ async fn test_prune_stale_segment_coverage_shared_history_isolates_multiple_segm
         vec_a_idx.into_index_segment().unwrap(),
         vec_b_idx.into_index_segment().unwrap(),
     ];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         segments[0].fragment_bitmap(),
@@ -2083,6 +2140,11 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
     let table = MemoryTable {
         history: Arc::new(MemoryHistory {
             manifests,
+            rewrites: rewritten_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (2 * i as u64 + 2, HashSet::from([id])))
+                .collect(),
             operations,
             ..Default::default()
         }),
@@ -2116,7 +2178,7 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
     .await
     .unwrap();
 
-    let mut expected = RoaringBitmap::from_iter(rewritten_ids);
+    let mut expected = RoaringBitmap::from_iter(rewritten_ids.iter().copied());
     expected.remove(mutated_id as u32);
     assert_eq!(fresh, expected);
     assert_eq!(history.snapshots.len(), 1);
@@ -2128,6 +2190,59 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
         "expected bounded peak snapshots during replay and final validation, got {}",
         history.peak_snapshots
     );
+
+    // Replay the same moves through deferred compaction, both with the
+    // physical input IDs and with an already projected manifest bitmap.
+    let digest = |id| FragDigest {
+        id,
+        physical_rows: 1,
+        num_deleted_rows: 0,
+    };
+    let versions = rewritten_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| FragReuseVersion {
+            dataset_version: 2 * i as u64 + 1,
+            groups: vec![FragReuseGroup {
+                changed_row_addrs: Vec::new(),
+                old_frags: vec![digest(i as u64)],
+                new_frags: vec![digest(u64::from(id))],
+            }],
+        })
+        .collect();
+    let reuse = CompactFragReuseIndex::from_row_id_maps(
+        Uuid::nil(),
+        vec![],
+        FragReuseIndexDetails { versions },
+    );
+    let outputs = RoaringBitmap::from_iter(rewritten_ids);
+    for bitmap in [(0..initial_count as u32).collect(), outputs.clone()] {
+        let mut history = History::new(&table).await.unwrap();
+        let sources = [IndexMetadata {
+            fragment_bitmap: Some(bitmap),
+            ..segment.clone()
+        }];
+        let before = table.history.checkout_calls.load(Ordering::Relaxed);
+        let (retained, rescan) =
+            merge_fragment_claims(&mut history, &reuse, &sources, &sources, &outputs)
+                .await
+                .unwrap();
+        // Each rewrite needs its input and output snapshot. The common
+        // build must not be reloaded for each independent rewrite.
+        let reads = table.history.checkout_calls.load(Ordering::Relaxed) - before;
+        assert!(
+            reads <= 2 * initial_count as usize + 2,
+            "{reads} snapshot reads"
+        );
+        assert_eq!(retained, [expected.clone()]);
+        assert!(rescan.is_empty());
+        assert!(
+            history.peak_snapshots <= 3,
+            "merge retained {} snapshots",
+            history.peak_snapshots
+        );
+        assert_eq!(history.snapshots.len(), 1);
+    }
 }
 
 #[rstest::rstest]
@@ -2331,6 +2446,38 @@ async fn test_restamped_staged_btree_rejects_stale_coverage_after_overlay(
             "published indexed vs flat mismatch for {age}"
         );
         assert_eq!(indexed, expected, "unexpected rows for {age}");
+    }
+
+    // A second source at its true version must not let a restamped file
+    // carry stale entries into a new merge-snapshot receipt.
+    let (mut mixed, mut first) = build_fixture().await;
+    first.fragment_bitmap = Some(RoaringBitmap::from([0]));
+    let mut original = mixed.checkout_version(1).await.unwrap();
+    let second = CreateIndexBuilder::new(
+        &mut original,
+        &["age"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("age_idx".into())
+    .fragments(vec![1])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    let merged = mixed
+        .merge_existing_index_segments(vec![first, second])
+        .await
+        .unwrap();
+    assert_eq!(merged.fragment_bitmap, Some(RoaringBitmap::from([1])));
+    mixed
+        .commit_existing_index_segments("age_idx", "age", vec![merged])
+        .await
+        .unwrap();
+    for age in [10, 999, 60] {
+        assert_eq!(
+            scan_ids(&mixed, age, true).await,
+            scan_ids(&mixed, age, false).await
+        );
     }
 
     // Merging the restamped BTree on a fresh V+1 snapshot must also withdraw fragment 0.
@@ -2928,7 +3075,7 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
         .merge_existing_index_segments(vec![seg_0, seg_1])
         .await
         .unwrap();
-    assert_eq!(merged_01.dataset_version, v_before_update);
+    assert_eq!(merged_01.dataset_version, updated.version_id());
     let mut expected_merged_01 = RoaringBitmap::from_iter(seg_0_frags);
     expected_merged_01.insert(1);
     assert_eq!(merged_01.fragment_bitmap, Some(expected_merged_01));

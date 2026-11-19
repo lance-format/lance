@@ -3126,7 +3126,7 @@ mod tests {
             .await
             .unwrap();
         if restore_after_merge {
-            assert_eq!(merged.dataset_version, build_version);
+            assert_eq!(merged.dataset_version, dataset.version_id());
             dataset
                 .checkout_version(build_version)
                 .await
@@ -3228,11 +3228,13 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-        let merged = later
+        let mut merged = later
             .merge_existing_index_segments(vec![first.clone(), second])
             .await
             .unwrap();
-        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(merged.dataset_version, later.version_id());
+        // Reproduce a historical writer that stamped the oldest source version.
+        merged.dataset_version = base.version_id();
         assert_eq!(
             merged.fragment_bitmap,
             Some(RoaringBitmap::from_iter([0, 1]))
@@ -3340,11 +3342,14 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-        let stale = other
+        let mut stale = other
             .merge_existing_index_segments(vec![first.clone(), second.clone()])
             .await
             .unwrap();
-        assert_eq!(stale.dataset_version, base.version_id());
+        assert_eq!(stale.dataset_version, other.version_id());
+        // Reproduce a historical writer that hid the detached build behind
+        // its oldest input. The version guard alone cannot reject this file.
+        stale.dataset_version = base.version_id();
         let sources = RoaringBitmap::from_iter([0, 1]);
         assert_eq!(stale.fragment_bitmap.as_ref(), Some(&sources));
         if !with_receipt {
@@ -4015,11 +4020,13 @@ mod tests {
             base.clone()
         };
         let second = staged_value_index(&mut current, index_type, vec![1]).await;
-        let merged = current
+        let mut merged = current
             .merge_existing_index_segments(vec![first, second])
             .await
             .unwrap();
-        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(merged.dataset_version, current.version_id());
+        // Exercise publication of older merges stamped with their earliest input.
+        merged.dataset_version = base.version_id();
         let physical = RoaringBitmap::from_iter([0, 1]);
         assert_eq!(merged.fragment_bitmap.as_ref(), Some(&physical));
         if !with_receipt {
@@ -4538,11 +4545,13 @@ mod tests {
             rewrite_values(restored.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
         };
         let second = staged_value_index(&mut updated, index_type, vec![1]).await;
-        let stale = updated
+        let mut stale = updated
             .merge_existing_index_segments(vec![first, second])
             .await
             .unwrap();
-        assert_eq!(stale.dataset_version, restored.version_id());
+        assert_eq!(stale.dataset_version, updated.version_id());
+        // Keep exercising source validation for merges from older writers.
+        stale.dataset_version = restored.version_id();
         let kept_live = RoaringBitmap::from_iter([0, 1]);
         let actual_coverage = if detached {
             // The attached history cannot prove fragment 0 on the detached
@@ -4671,7 +4680,7 @@ mod tests {
         }
     }
 
-    /// A merge stamps its oldest input's version but can hold values written
+    /// A historical merge can carry its oldest input's version with values written
     /// after it. Merged again on that version, it must not be certified as
     /// built there: a restore to that version would then serve the newer values.
     #[rstest::rstest]
@@ -4694,25 +4703,15 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-        let merged = later
+        let mut merged = later
             .merge_existing_index_segments(vec![first, new])
             .await
             .unwrap();
-        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(merged.dataset_version, later.version_id());
+        // Simulate a historical merge with or without a record of its actual build.
+        merged.dataset_version = base.version_id();
         if delete_record {
-            // Older writers did not record the merge's build snapshot.
-            let proof = later
-                .indice_files_dir(&merged)
-                .unwrap()
-                .join(merged.uuid.to_string())
-                .join(super::super::provenance::STAGED_COVERAGE_FILE);
-            later
-                .storage_for_index(&merged)
-                .await
-                .unwrap()
-                .delete(&proof)
-                .await
-                .unwrap();
+            remove_staged_coverage_receipt(&later, &merged).await;
         }
 
         let remerged = base
@@ -4781,11 +4780,13 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-        let merged = later
+        let mut merged = later
             .merge_existing_index_segments(vec![first, new])
             .await
             .unwrap();
-        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(merged.dataset_version, later.version_id());
+        // Reproduce a historical writer that stamped the oldest source version.
+        merged.dataset_version = base.version_id();
         assert_eq!(
             merged.fragment_bitmap,
             Some(RoaringBitmap::from_iter([0, 1]))
@@ -4912,7 +4913,7 @@ mod tests {
             .await
             .unwrap();
         let uuid = merged.uuid;
-        assert_eq!(merged.dataset_version, restored.version_id());
+        assert_eq!(merged.dataset_version, later.version_id());
         if remove_receipt {
             let receipt = later
                 .indice_files_dir(&merged)
@@ -5082,13 +5083,18 @@ mod tests {
             .unwrap()
     }
 
+    enum StagedBuild {
+        BeforeOverlay,
+        AfterOverlay,
+        Merge,
+    }
+
     #[rstest::rstest]
-    #[case::merge_keeps_pre_overlay_entries(false)]
-    #[case::build_indexes_overlay_values(true)]
+    #[case::pre_overlay_entries(StagedBuild::BeforeOverlay)]
+    #[case::build_indexes_overlay_values(StagedBuild::AfterOverlay)]
+    #[case::merge_refreshes_overlay_values(StagedBuild::Merge)]
     #[tokio::test]
-    async fn test_v0_staged_btree_coverage_after_overlay_is_folded(
-        #[case] build_after_overlay: bool,
-    ) {
+    async fn test_v0_staged_btree_coverage_after_overlay_is_folded(#[case] build: StagedBuild) {
         let dir = TempStrDir::default();
         let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
@@ -5105,23 +5111,37 @@ mod tests {
                 .unwrap();
         }
         let mut current = overlay_value(&dataset).await;
-        let staged = if build_after_overlay {
-            CreateIndexBuilder::new(&mut current, &["value"], IndexType::BTree, &params)
-                .execute_uncommitted()
-                .await
-                .unwrap()
-        } else {
-            let registered = segments(&current, SCALAR_INDEX).await;
-            assert_eq!(coverage(&registered), RoaringBitmap::from_iter([0, 1]));
-            current
-                .merge_existing_index_segments(registered)
-                .await
-                .unwrap()
+        let staged = match build {
+            StagedBuild::BeforeOverlay => {
+                // Historical merges could copy old entries while recording a
+                // receipt for the newer snapshot on which they ran.
+                let staged =
+                    CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::BTree, &params)
+                        .execute_uncommitted()
+                        .await
+                        .unwrap();
+                super::super::provenance::record_written_coverage(&current, &staged)
+                    .await
+                    .unwrap();
+                staged
+            }
+            StagedBuild::AfterOverlay => {
+                CreateIndexBuilder::new(&mut current, &["value"], IndexType::BTree, &params)
+                    .execute_uncommitted()
+                    .await
+                    .unwrap()
+            }
+            StagedBuild::Merge => {
+                let registered = segments(&current, SCALAR_INDEX).await;
+                assert_eq!(coverage(&registered), RoaringBitmap::from_iter([0, 1]));
+                current
+                    .merge_existing_index_segments(registered)
+                    .await
+                    .unwrap()
+            }
         };
-        assert_eq!(
-            staged.dataset_version == current.version_id(),
-            build_after_overlay
-        );
+        let refreshed = !matches!(build, StagedBuild::BeforeOverlay);
+        assert_eq!(staged.dataset_version == current.version_id(), refreshed);
         assert_eq!(
             staged.fragment_bitmap,
             Some(RoaringBitmap::from_iter([0, 1]))
@@ -5174,7 +5194,7 @@ mod tests {
             );
             assert_eq!(ids_where(&current, filter).await, expected, "{filter}");
         }
-        let expected = if build_after_overlay {
+        let expected = if refreshed {
             destination
         } else {
             RoaringBitmap::new()

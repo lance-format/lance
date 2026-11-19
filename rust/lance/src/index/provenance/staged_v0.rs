@@ -34,12 +34,33 @@ pub(super) async fn fresh_fragments_with_build_receipts(
     segments: &[IndexMetadata],
     local_built_indices: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
+    let (sources, unverified) =
+        sources_with_build_receipts(dataset, reuse, segments, local_built_indices).await?;
+    let mut history = History::new(dataset).await?;
+    fragments_with_freshness(
+        &mut history,
+        reuse,
+        &sources,
+        unverified,
+        Freshness::Verified,
+    )
+    .await
+}
+
+/// Only proven contributions can supply postings. Publication also needs
+/// the rejected fragments to invalidate destinations with incomplete inputs.
+pub(super) async fn sources_with_build_receipts(
+    dataset: &Dataset,
+    reuse: &CompactFragReuseIndex,
+    segments: &[IndexMetadata],
+    local_built_indices: &[IndexMetadata],
+) -> Result<(Vec<IndexMetadata>, RoaringBitmap)> {
     let registered = dataset
         .table_view()
         .to_table()
         .load_index_metadata()
         .await?;
-    let mut history = History::new(dataset).await?;
+
     let mut sources = Vec::with_capacity(segments.len());
     let mut unverified = RoaringBitmap::new();
     for mut segment in segments.iter().cloned() {
@@ -137,14 +158,7 @@ pub(super) async fn fresh_fragments_with_build_receipts(
         }
         sources.push(segment);
     }
-    fragments_with_freshness(
-        &mut history,
-        reuse,
-        &sources,
-        unverified,
-        Freshness::Verified,
-    )
-    .await
+    Ok((sources, unverified))
 }
 
 pub(super) struct ValidatedBuild {
