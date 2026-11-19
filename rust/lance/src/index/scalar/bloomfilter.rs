@@ -21,19 +21,48 @@ pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     staged: Option<&StagedRemappingPlans>,
+    refresh: &super::merge::MergeRefresh,
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "BloomFilter", &segments)?;
-    let fragment_filters = effective_coverage(dataset, merge.segments())?;
+    let mut fragment_filters = effective_coverage(dataset, merge.segments())?;
+    let refreshed = refresh.fragments();
     let fragment_bitmap = fragment_filters
         .iter()
-        .fold(RoaringBitmap::new(), |acc, effective| acc | effective);
+        .fold(refreshed.clone(), |acc, effective| acc | effective);
 
+    let new_data = if refreshed.is_empty() {
+        None
+    } else {
+        for filter in &mut fragment_filters {
+            *filter -= &refreshed;
+        }
+        let fragments = dataset
+            .fragments()
+            .iter()
+            .filter(|fragment| refreshed.contains(fragment.id as u32))
+            .cloned()
+            .collect();
+        let criteria = lance_index::scalar::TrainingCriteria::new(
+            lance_index::scalar::TrainingOrdering::Addresses,
+        )
+        .with_row_addr();
+        Some(
+            super::scan_training_data(
+                dataset,
+                merge.field_path(),
+                &criteria,
+                Some(super::TrainingRows::Fragments(fragments)),
+                super::TrainingScanOptions::default(),
+            )
+            .await?,
+        )
+    };
     let (new_uuid, new_store) = merge.new_store(dataset)?;
     let created_index = open_and_merge_segments(
         dataset,
         merge.field_path(),
         merge.segments(),
-        None,
+        new_data,
         &new_store,
         &fragment_filters,
         staged,
@@ -42,7 +71,6 @@ pub(in crate::index) async fn merge_segments(
 
     Ok(merge.build_metadata(
         new_uuid,
-        merge.dataset_version(),
         fragment_bitmap,
         super::BuiltScalarIndex::from_created(created_index, &new_store),
     ))

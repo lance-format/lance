@@ -717,7 +717,7 @@ fn source_before_overlay(value: i32, s: Uuid, t: Uuid) -> Uuid {
 }
 
 /// Rewrites the indexed value of the row at [`OVERLAID_OFFSET`] of
-/// destination 10 with a data overlay committed after S and T were built,
+/// destination 10 with a data overlay committed after the sources were built,
 /// and returns the reopened table with the overlay's commit version. An
 /// overlay commit on a tagged table is refused by the gate, so the staged
 /// overlay is persisted as a manifest fixture, as the tagged overlay
@@ -726,7 +726,7 @@ async fn overlay_destination(
     dataset: Dataset,
     uri: &str,
     kind: Kind,
-    sources: [&IndexMetadata; 2],
+    sources: &[&IndexMetadata],
 ) -> (Dataset, u64) {
     let destination = DESTINATIONS[0];
     let address = u64::from(RowAddress::new_from_parts(destination, OVERLAID_OFFSET));
@@ -834,15 +834,10 @@ async fn overlay_destination(
         fragments_now, fragments_before,
         "fixture: the overlay rewrites no fragment: ids, files and rows unchanged"
     );
-    assert_stored(
-        &dataset,
-        kind.name(),
-        &[(sources[0].uuid, &[0]), (sources[1].uuid, &[1])],
-        "the overlay leaves S, T",
-    )
-    .await;
+    let name = &sources[0].name;
+    assert_eq!(raw_segments(&dataset, name).await.len(), sources.len());
     for source in sources {
-        assert_unchanged(&dataset, kind.name(), source, "fixture: across the overlay").await;
+        assert_unchanged(&dataset, name, source, "fixture: across the overlay").await;
     }
     assert_eq!(
         ledger_transitions(&dataset).await,
@@ -1030,17 +1025,7 @@ async fn merge_of_every_holder_commits_the_live_coverage(#[case] kind: Kind) {
     }
     report(&mismatches, label);
 
-    // What the merge stamps today: a remapping (BTree) merge the manifest it
-    // read, an FTS merge the oldest selected source's stamp.
-    let expected_stamp = match kind {
-        Kind::BTree => read_version,
-        Kind::Fts => state.s.dataset_version.min(state.t.dataset_version),
-    };
-    assert_eq!(
-        m.dataset_version, expected_stamp,
-        "M's stamp (read {read_version}, S {}, T {})",
-        state.s.dataset_version, state.t.dataset_version
-    );
+    assert_eq!(m.dataset_version, read_version);
 
     // No segment names the transition's sources any more, so the trim
     // releases it; M must keep answering, as committed, without it.
@@ -1194,13 +1179,19 @@ async fn untagged_merge_commits_the_merged_fragments() {
 /// {10, 11} and an append. The default optimize updates Z alone, carrying
 /// its zones forward keyed by 0 and 1, so the new segment commits that
 /// provenance with the appended fragment, and the trim keeps the transition
-/// those zones are translated through.
+/// those zones are translated through. With an overlay on a destination,
+/// the merge must replace the retired zones and publish live coverage.
 #[rstest::rstest]
-#[case::zonemap(IndexType::ZoneMap)]
-#[case::bloomfilter(IndexType::BloomFilter)]
+#[case::zonemap(IndexType::ZoneMap, false)]
+#[case::bloomfilter(IndexType::BloomFilter, false)]
+#[case::zonemap_overlay(IndexType::ZoneMap, true)]
+#[case::bloomfilter_overlay(IndexType::BloomFilter, true)]
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
-async fn zone_carrying_update_keeps_its_provenance_across_the_trim(#[case] index_type: IndexType) {
+async fn zone_update_commits_the_coverage_its_file_uses(
+    #[case] index_type: IndexType,
+    #[case] overlay: bool,
+) {
     let name = "i_zones";
     let dir = TempStrDir::default();
     let uri = dir.as_str().to_string();
@@ -1257,30 +1248,42 @@ async fn zone_carrying_update_keeps_its_provenance_across_the_trim(#[case] index
     let appended = added[0];
     assert_stored(&dataset, name, &[(z.uuid, &[0, 1][..])], "step 3: Z {0, 1}").await;
 
+    if overlay {
+        (dataset, _) = overlay_destination(dataset, &uri, Kind::BTree, &[&z]).await;
+    }
     dataset
         .optimize_indices(&OptimizeOptions::default())
         .await
         .unwrap();
     let dataset = fresh_session(&uri).await;
     let m = only_new_segment(&dataset, name, &[z.uuid]).await;
-    assert_eq!(
-        raw_bitmaps(&dataset, name).await,
-        expected_bitmaps(&[(m.uuid, &[0, 1, appended])]),
-        "the update replaces Z and commits its provenance with the appended fragment"
-    );
-    let label = "after the update";
-    report(&btree_mismatches(&dataset, label).await, label);
+    let [first, second] = if overlay { DESTINATIONS } else { [0, 1] };
+    assert_stored(
+        &dataset,
+        name,
+        &[(m.uuid, &[first, second, appended])],
+        "after the update",
+    )
+    .await;
+    let check_queries = async |dataset: &Dataset, label: &str| {
+        let mismatches = if overlay {
+            overlaid_read_mismatches(Kind::BTree, dataset, label, None).await
+        } else {
+            btree_mismatches(dataset, label).await
+        };
+        report(&mismatches, label);
+    };
+    check_queries(&dataset, "after the update").await;
 
     let dataset = trim_and_reopen(dataset, &uri).await;
     assert_eq!(
         ledger_transitions(&dataset).await,
-        transition,
-        "the trim keeps the transition the carried zones are keyed through"
+        if overlay { Vec::new() } else { transition },
+        "only carried zones still need the transition"
     );
     assert_unchanged(&dataset, name, &m, "M across the trim").await;
     // The point queries cover the values living in 10 and 11.
-    let label = "after the trim";
-    report(&btree_mismatches(&dataset, label).await, label);
+    check_queries(&dataset, "after the trim").await;
 }
 
 /// The one committed segment of [`BTREE`] after a merge that replaced every
@@ -1361,7 +1364,7 @@ async fn overlay_before_full_merge_is_honored(#[case] kind: Kind) {
         state.dataset,
         &state.uri,
         kind,
-        [&state.s, &state.t],
+        &[&state.s, &state.t],
     ))
     .await;
     let label = "before the merge";
@@ -1422,25 +1425,7 @@ async fn overlay_before_full_merge_is_honored(#[case] kind: Kind) {
     mismatches.extend(overlaid_read_mismatches(kind, &dataset, label, Some(&answered_by_m)).await);
     report(&mismatches, label);
 
-    // A remapping (BTree) merge re-reads the overlaid row and is stamped with
-    // the manifest it read; an FTS merge keeps the oldest selected source's
-    // stamp, below the overlay, so readers keep replaying the overlaid row.
-    let expected_stamp = match kind {
-        Kind::BTree => read_version,
-        Kind::Fts => state.s.dataset_version.min(state.t.dataset_version),
-    };
-    assert_eq!(
-        m.dataset_version, expected_stamp,
-        "M's stamp (read {read_version}, overlay {overlay_version}, S {}, T {})",
-        state.s.dataset_version, state.t.dataset_version
-    );
-    if kind == Kind::Fts {
-        assert!(
-            m.dataset_version < overlay_version,
-            "M's stamp {} stays below the overlay's version {overlay_version}",
-            m.dataset_version
-        );
-    }
+    assert_eq!(m.dataset_version, read_version);
 
     let dataset = trim_and_reopen(dataset, &state.uri).await;
     assert!(
@@ -1477,7 +1462,7 @@ async fn overlay_before_declined_merge_is_honored(#[case] kind: Kind) {
         state.dataset,
         &state.uri,
         kind,
-        [&state.s, &state.t],
+        &[&state.s, &state.t],
     ))
     .await;
     let label = "before the optimize";
