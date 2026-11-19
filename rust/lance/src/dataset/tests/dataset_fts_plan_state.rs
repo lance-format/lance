@@ -1882,12 +1882,14 @@ async fn fts_reopens_merge_with_an_old_watermark(
     assert_eq!(sources.len(), 2);
     assert_eq!(needle_matches(&dataset, true).await, expected);
     let source_uuids: Vec<_> = sources.iter().map(|source| source.uuid).collect();
-    let merged = dataset
+    let mut merged = dataset
         .merge_existing_index_segments(sources)
         .await
         .unwrap();
     assert!(!source_uuids.contains(&merged.uuid));
-    assert_eq!(merged.dataset_version, build_version);
+    assert_eq!(merged.dataset_version, dataset.version_id());
+    // Reproduce a historical merge that recorded the oldest source version.
+    merged.dataset_version = build_version;
     dataset
         .commit_existing_index_segments("text_idx", "text", vec![merged])
         .await

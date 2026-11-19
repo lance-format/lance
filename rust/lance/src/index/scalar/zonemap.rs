@@ -11,7 +11,6 @@ use arrow_select::filter::filter_record_batch;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use itertools::Itertools;
 use lance_core::cache::LanceCache;
 use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -34,7 +33,8 @@ use roaring::RoaringBitmap;
 use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
 use crate::index::append::SeedHarvester;
 use crate::index::scalar::{
-    SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
+    SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, fragments_by_id,
+    scan_training_data,
 };
 use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
 
@@ -203,24 +203,41 @@ pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
+    refresh: &super::merge::MergeRefresh,
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "ZoneMap", &segments)?;
-    let source_coverages = effective_coverage(dataset, merge.segments())?;
-    let mut fragment_bitmap = RoaringBitmap::new();
-    for coverage in &source_coverages {
-        fragment_bitmap |= coverage;
+    let refreshed = refresh.fragments();
+    let mut fragment_bitmap = refreshed.clone();
+    let mut retained = effective_coverage(dataset, merge.segments())?;
+    for coverage in &mut retained {
+        fragment_bitmap |= &*coverage;
+        *coverage -= &refreshed;
     }
 
     let opened = open_dyn_sources(dataset, merge.field_path(), merge.segments(), staged).await?;
     let source_indices = downcast_sources::<ZoneMapIndex>(&opened, merge.segments(), "ZoneMap")?;
-    let sources: Vec<_> = source_indices.into_iter().zip(&source_coverages).collect();
-
+    let sources: Vec<_> = source_indices.into_iter().zip(&retained).collect();
     let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let created_index = merge_zonemap_indices_with_filters(&sources, &new_store).await?;
+    let created_index = if refreshed.is_empty() {
+        merge_zonemap_indices_with_filters(&sources, &new_store).await?
+    } else {
+        let builder = collect_zonemap_sources(&sources)?;
+        let fragments = fragments_by_id(dataset, refreshed.iter().collect())?;
+        assemble_segment(
+            dataset,
+            merge.field_path(),
+            builder,
+            &fragments,
+            None,
+            &sources[0].0.update_criteria().data_criteria,
+            &new_store,
+            &NoopIndexBuildProgress,
+        )
+        .await?
+    };
 
     Ok(merge.build_metadata(
         new_uuid,
-        dataset.manifest.version,
         fragment_bitmap,
         super::BuiltScalarIndex::from_created(created_index, &new_store),
     ))
@@ -499,7 +516,7 @@ fn scan_batch<'a>(
                     masked = true;
                 }
             }
-            fragments.push(plan.fragment.clone());
+            fragments.push(plan.fragment);
             physical_rows.insert(plan.fragment.id, plan.physical_rows);
             batch_rows += plan.scanned_rows;
         }
@@ -517,9 +534,12 @@ fn scan_batch<'a>(
             dataset,
             column,
             criteria,
-            Some(TrainingRows::Fragments(fragments)),
+            Some(if masked {
+                TrainingRows::RowAddrs(mask)
+            } else {
+                TrainingRows::Fragments(fragments.into_iter().cloned().collect())
+            }),
             TrainingScanOptions {
-                physical_rows: masked.then_some(mask),
                 expected_rows: Some(batch_rows),
                 ..Default::default()
             },
@@ -663,19 +683,6 @@ async fn assemble_segment(
     let created = builder.write_with_new_zones(reused, scanned, store).await?;
     progress.stage_complete("write_zonemap_index").await?;
     Ok(created)
-}
-
-/// The fragments with these ids, in id order, erroring on an unknown id.
-fn fragments_by_id(dataset: &Dataset, ids: Vec<u32>) -> Result<Vec<Fragment>> {
-    let ids: Vec<u32> = ids.into_iter().sorted().dedup().collect();
-    ids.iter()
-        .zip(dataset.get_frags_from_ordered_ids(&ids))
-        .map(|(id, fragment)| {
-            fragment.map(|f| f.metadata().clone()).ok_or_else(|| {
-                Error::invalid_input_source(format!("No fragment with id {}", id).into())
-            })
-        })
-        .collect()
 }
 
 /// Train a new ZoneMap segment over `fragment_ids` (all fragments when

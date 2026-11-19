@@ -10,7 +10,7 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
 use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::{CreatedIndex, OldIndexDataFilter};
+use lance_index::scalar::{CreatedIndex, OldIndexDataFilter, TrainingCriteria, TrainingOrdering};
 use lance_table::format::{IndexDetailsType, IndexMetadata};
 use prost::Message;
 
@@ -196,6 +196,8 @@ pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     staged: Option<&StagedRemappingPlans>,
+    refresh: &super::merge::MergeRefresh,
+    v0_remapped: bool,
 ) -> Result<(IndexMetadata, bool)> {
     let merge = SegmentMerge::new(dataset, "JSON", &segments)?;
     let details = segments
@@ -211,17 +213,22 @@ pub(in crate::index) async fn merge_segments(
         .and_then(merge_target_type)
         == Some(IndexType::NGram)
     {
-        return super::ngram::merge_segments(dataset, segments, staged).await;
+        return super::ngram::merge_segments(dataset, segments, staged, refresh, v0_remapped).await;
     }
     merge.reject_legacy_segments_on_stable(dataset, "JSON")?;
-    let (fragment_bitmap, old_data_filters) =
-        merge.per_segment_filters(dataset, staged, true).await?;
+    let (fragment_bitmap, old_data_filters, new_data) = merge
+        .staged_row_inputs(
+            dataset,
+            refresh,
+            TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+        )
+        .await?;
     let (uuid, store) = merge.new_store(dataset)?;
     let created = open_and_merge_segments(
         dataset,
         merge.field_path(),
         merge.segments(),
-        None,
+        new_data,
         &store,
         &old_data_filters,
         staged,
@@ -230,7 +237,6 @@ pub(in crate::index) async fn merge_segments(
     Ok((
         merge.build_metadata(
             uuid,
-            merge.dataset_version(),
             fragment_bitmap,
             super::BuiltScalarIndex::from_created(created, &store),
         ),
