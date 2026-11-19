@@ -942,6 +942,16 @@ impl ListElementIndex {
         dest_store: &dyn IndexStore,
         filters: &[Option<OldIndexDataFilter>],
     ) -> Result<CreatedIndex> {
+        Self::merge_segments_with_new_data(segments, None, dest_store, filters).await
+    }
+
+    /// Merge existing postings and replacement lists read from the current snapshot.
+    pub async fn merge_segments_with_new_data(
+        segments: &[&Self],
+        new_data: Option<SendableRecordBatchStream>,
+        dest_store: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
+    ) -> Result<CreatedIndex> {
         let first = segments.first().ok_or_else(|| {
             Error::invalid_input("cannot merge a list-element index without source segments")
         })?;
@@ -977,10 +987,13 @@ impl ListElementIndex {
                 Ok(Arc::new(target.clone()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let new_data = Box::pin(RecordBatchStreamAdapter::new(
-            training_schema(),
-            futures::stream::empty(),
-        ));
+        let new_data = match new_data {
+            Some(data) => sort_by_key(explode_stream(data, first.codec.clone())).await?,
+            None => Box::pin(RecordBatchStreamAdapter::new(
+                training_schema(),
+                futures::stream::empty(),
+            )),
+        };
         let merged = BTreeIndex::merge_segments(&targets, new_data, dest_store, filters).await?;
         first.wrap_target(merged)
     }
