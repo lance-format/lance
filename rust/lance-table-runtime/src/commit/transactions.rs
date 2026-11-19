@@ -22,9 +22,14 @@ use crate::Table;
 use crate::manifest::{ManifestSections, decode_index_metadata};
 use crate::table::CatchUpSnapshot;
 
+/// A transaction committed since a table version: the version it committed,
+/// the transaction, and where the manifest it committed is. The manifest
+/// itself is not kept: a writer far behind would hold one per version.
+pub(super) type NewTransaction = (u64, Arc<Transaction>, ManifestLocation);
+
 struct NewTransactionResult<'a> {
     dataset: BoxFuture<'a, Result<(Table, Option<ManifestLocation>)>>,
-    new_transactions: BoxStream<'a, Result<(u64, Arc<Transaction>)>>,
+    new_transactions: BoxStream<'a, Result<NewTransaction>>,
 }
 
 struct LatestSnapshot {
@@ -443,7 +448,7 @@ fn load_new_transactions(
             if let (Some(latest_tx), Some(latest)) = (latest_tx, latest) {
                 let _ = latest_tx.send(latest);
             }
-            Ok((version, transaction))
+            Ok((version, transaction, location))
         })
         .try_buffer_unordered(stage_parallelism);
 
@@ -478,6 +483,10 @@ pub async fn load_and_sort_new_transactions(
 ) -> Result<(Table, Vec<(u64, Arc<Transaction>)>)> {
     let (dataset, transactions, _) =
         load_and_sort_new_transactions_with_location(dataset, source).await?;
+    let transactions = transactions
+        .into_iter()
+        .map(|(version, transaction, _)| (version, transaction))
+        .collect();
     Ok((dataset, transactions))
 }
 
@@ -487,11 +496,7 @@ pub async fn load_and_sort_new_transactions(
 pub(super) async fn load_and_sort_new_transactions_with_location(
     dataset: &Table,
     source: TransactionReadSource,
-) -> Result<(
-    Table,
-    Vec<(u64, Arc<Transaction>)>,
-    Option<ManifestLocation>,
-)> {
+) -> Result<(Table, Vec<NewTransaction>, Option<ManifestLocation>)> {
     let NewTransactionResult {
         dataset: new_ds,
         new_transactions,
@@ -499,6 +504,6 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
     let new_transactions = new_transactions.try_collect::<Vec<_>>();
     let ((new_ds, location), mut txns) =
         futures::future::try_join(new_ds, new_transactions).await?;
-    txns.sort_by_key(|(version, _)| *version);
+    txns.sort_by_key(|(version, _, _)| *version);
     Ok((new_ds, txns, location))
 }

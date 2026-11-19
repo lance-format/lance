@@ -41,7 +41,8 @@ use super::publish::{
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
 use super::transactions::{
-    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
+    NewTransaction, TransactionReadSource, cache_catch_up_transaction,
+    load_and_sort_new_transactions_with_location,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
@@ -142,6 +143,37 @@ fn classify_failed_apply(
         Ok(Err(replay_error)) => replay_error.into(),
         Err(replay_error) => replay_error,
     }
+}
+
+/// Record in `rebase` what its footprint checks need of `transactions`, which
+/// committed on top of `since`, in version order: the latest manifest. Only
+/// the manifests either side of the commits are needed, never one per
+/// version.
+pub(super) async fn record_committed_history(
+    rebase: &mut TransactionRebase<'_>,
+    dataset: &Table,
+    since: Arc<Manifest>,
+    transactions: &[NewTransaction],
+) -> Result<()> {
+    let Some((_, _, last_location)) = transactions.last() else {
+        return Ok(());
+    };
+    let committed: Vec<Arc<Transaction>> = transactions
+        .iter()
+        .map(|(_, transaction, _)| transaction.clone())
+        .collect();
+    if !rebase.checks_by_footprint(&committed) {
+        return Ok(());
+    }
+    let latest = Table::get_manifest(
+        dataset.state.object_store.as_ref(),
+        last_location,
+        &dataset.state.uri,
+        dataset.state.session.as_ref(),
+    )
+    .await?;
+    rebase.record_window(since, latest);
+    Ok(())
 }
 
 /// What an action-based transaction's attempt supplies for the fragment reuse
@@ -593,7 +625,7 @@ struct CommitWindow<'a> {
     dataset: Table,
     /// The rebase to finish against `dataset`.
     rebase: TransactionRebase<'a>,
-    other_transactions: Vec<(u64, Arc<Transaction>)>,
+    other_transactions: Vec<NewTransaction>,
     latest_location: Option<ManifestLocation>,
 }
 
@@ -611,7 +643,7 @@ async fn check_commit_window<'a>(
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
     identity_fence: Option<&lance_core::datatypes::Schema>,
 ) -> Result<CommitWindow<'a>> {
-    let checked_since = dataset.manifest.version;
+    let checked_since = dataset.manifest.clone();
     let source = if append_idempotency_key.is_some() {
         TransactionReadSource::Storage
     } else {
@@ -637,11 +669,18 @@ async fn check_commit_window<'a>(
     .await?
     .with_read_version_dataset(read_version_dataset);
     rebase.load_current_lineage(&dataset).await?;
+    record_committed_history(
+        &mut rebase,
+        &dataset,
+        checked_since.clone(),
+        &other_transactions,
+    )
+    .await?;
     let seen = other_transactions
         .iter()
-        .map(|(version, _)| *version)
+        .map(|(version, _, _)| *version)
         .collect::<HashSet<_>>();
-    let missing = (checked_since + 1..=dataset.manifest.version)
+    let missing = (checked_since.version + 1..=dataset.manifest.version)
         .filter(|version| !seen.contains(version))
         .collect::<Vec<_>>();
     if let Some(key) = append_idempotency_key {
@@ -668,7 +707,7 @@ async fn check_commit_window<'a>(
     )?;
     // A retry's window starts after its previous attempt, so it would
     // miss the moves recorded there; not tracking only costs coverage.
-    if checked_since == read_version && missing.is_empty() {
+    if checked_since.version == read_version && missing.is_empty() {
         rebase.track_moved_files();
     }
     // A cleaned-up version may have replaced a key field; an identity
@@ -685,16 +724,20 @@ async fn check_commit_window<'a>(
         ));
     }
 
-    for (other_version, other_transaction) in other_transactions.iter() {
-        if let Some(read_schema) = identity_fence {
+    if let Some(read_schema) = identity_fence {
+        for (other_version, other_transaction, _) in other_transactions.iter() {
             conflict_resolver::refuse_field_identity_change(
                 read_schema,
                 other_transaction,
                 *other_version,
             )?;
         }
-        rebase.check_txn(other_transaction, *other_version)?;
     }
+    let committed: Vec<(u64, &Transaction)> = other_transactions
+        .iter()
+        .map(|(version, transaction, _)| (*version, transaction.as_ref()))
+        .collect();
+    rebase.check_txns(&committed)?;
     Ok(CommitWindow {
         dataset,
         rebase,
