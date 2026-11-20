@@ -1041,16 +1041,8 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         start.elapsed().as_secs_f32()
     );
 
-    // If metric type is cosine, normalize the training data, and after this point,
-    // treat the metric type as L2.
-    let training_data = if options.distance_type == DistanceType::Cosine {
-        lance_linalg::kernels::normalize_fsl_owned(training_data)?
-    } else {
-        training_data
-    };
-
-    // we filtered out nulls when sampling, but we still need to filter out NaNs and INFs here
-    let training_data = utils::filter_finite_training_data(training_data)?;
+    let training_data =
+        utils::prepare_quantizer_training_data(training_data, options.distance_type)?;
 
     let training_data = if Q::use_residual(options.distance_type) {
         let centroids = ivf

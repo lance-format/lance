@@ -819,7 +819,7 @@ pub(crate) fn vector_quantizer_minimum_rows(stages: &[StageParams]) -> Option<us
 pub(crate) fn vector_training_minimum_rows(stages: &[StageParams]) -> usize {
     let learns = stages.iter().any(|stage| match stage {
         StageParams::Ivf(ivf) => ivf.centroids.is_none(),
-        StageParams::SQ(_) => true,
+        StageParams::SQ(sq) => sq.model.is_none(),
         _ => false,
     });
     vector_quantizer_minimum_rows(stages).unwrap_or(usize::from(learns))
@@ -973,7 +973,6 @@ pub(crate) async fn build_distributed_vector_index(
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     fragment_ids: &[u32],
     progress: Arc<dyn IndexBuildProgress>,
-    sq_quantizer: Option<ScalarQuantizer>,
 ) -> Result<(Uuid, Vec<IndexFile>)> {
     let (element_type, index_type, ivf_params, shuffler) = prepare_vector_segment_build(
         dataset,
@@ -1173,6 +1172,13 @@ pub(crate) async fn build_distributed_vector_index(
                     stages
                 )));
             };
+            let quantizer = sq::pretrained_sq_model(
+                filtered_dataset.schema(),
+                column,
+                params.metric_type,
+                sq_params,
+            )?
+            .map(sq::SqModel::quantizer);
             let summary = build_ivf_index(
                 &BuildOptions::<FlatIndex, ScalarQuantizer> {
                     fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
@@ -1192,7 +1198,7 @@ pub(crate) async fn build_distributed_vector_index(
                 &mut BuildInput {
                     update: None,
                     ivf: None,
-                    quantizer: sq_quantizer,
+                    quantizer,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -1332,6 +1338,13 @@ pub(crate) async fn build_distributed_vector_index(
                     stages
                 )));
             };
+            let quantizer = sq::pretrained_sq_model(
+                filtered_dataset.schema(),
+                column,
+                params.metric_type,
+                sq_params,
+            )?
+            .map(sq::SqModel::quantizer);
             let summary = build_ivf_index(
                 &BuildOptions::<HNSW, ScalarQuantizer> {
                     fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
@@ -1351,7 +1364,7 @@ pub(crate) async fn build_distributed_vector_index(
                 &mut BuildInput {
                     update: None,
                     ivf: None,
-                    quantizer: sq_quantizer,
+                    quantizer,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -1461,7 +1474,6 @@ pub(crate) struct BuiltVectorSegment {
 }
 
 /// Build a Vector Index
-#[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip(dataset))]
 pub(crate) async fn build_vector_index(
     dataset: &Dataset,
@@ -1471,7 +1483,6 @@ pub(crate) async fn build_vector_index(
     params: &VectorIndexParams,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     progress: Arc<dyn IndexBuildProgress>,
-    sq_quantizer: Option<ScalarQuantizer>,
 ) -> Result<BuiltVectorSegment> {
     build_vector_index_impl(
         dataset,
@@ -1483,7 +1494,6 @@ pub(crate) async fn build_vector_index(
         progress,
         None,
         false,
-        sq_quantizer,
     )
     .await
 }
@@ -1515,7 +1525,6 @@ pub(crate) async fn build_vector_model_segment(
         progress,
         fragment_ids,
         true,
-        None,
     )
     .await
 }
@@ -1531,7 +1540,6 @@ pub(crate) async fn build_filtered_vector_index(
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     fragment_ids: &[u32],
     progress: Arc<dyn IndexBuildProgress>,
-    sq_quantizer: Option<ScalarQuantizer>,
 ) -> Result<BuiltVectorSegment> {
     build_vector_index_impl(
         dataset,
@@ -1543,7 +1551,6 @@ pub(crate) async fn build_filtered_vector_index(
         progress,
         Some(fragment_ids),
         false,
-        sq_quantizer,
     )
     .await
 }
@@ -1559,7 +1566,6 @@ async fn build_vector_index_impl(
     progress: Arc<dyn IndexBuildProgress>,
     fragment_ids: Option<&[u32]>,
     train_only: bool,
-    sq_quantizer: Option<ScalarQuantizer>,
 ) -> Result<BuiltVectorSegment> {
     let (element_type, index_type, ivf_params, shuffler) = prepare_vector_segment_build(
         dataset,
@@ -1742,6 +1748,9 @@ async fn build_vector_index_impl(
                 )));
             };
 
+            let quantizer =
+                sq::pretrained_sq_model(dataset.schema(), column, params.metric_type, sq_params)?
+                    .map(sq::SqModel::quantizer);
             let summary = build_ivf_index(
                 &BuildOptions::<FlatIndex, ScalarQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
@@ -1761,7 +1770,7 @@ async fn build_vector_index_impl(
                 &mut BuildInput {
                     update: None,
                     ivf: None,
-                    quantizer: sq_quantizer,
+                    quantizer,
                     vectors: if train_only {
                         VectorInput::Prepared(Arc::new(
                             lance_index::vector::v3::shuffler::EmptyReader,
@@ -1954,6 +1963,9 @@ async fn build_vector_index_impl(
                     stages
                 )));
             };
+            let quantizer =
+                sq::pretrained_sq_model(dataset.schema(), column, params.metric_type, sq_params)?
+                    .map(sq::SqModel::quantizer);
             let summary = build_ivf_index(
                 &BuildOptions::<HNSW, ScalarQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
@@ -1973,7 +1985,7 @@ async fn build_vector_index_impl(
                 &mut BuildInput {
                     update: None,
                     ivf: None,
-                    quantizer: sq_quantizer,
+                    quantizer,
                     vectors: if train_only {
                         VectorInput::Prepared(Arc::new(
                             lance_index::vector::v3::shuffler::EmptyReader,
@@ -2441,6 +2453,11 @@ pub(crate) async fn build_empty_vector_index(
     {
         return Err(Error::invalid_input(
             "precomputed_partition_artifact_uri requires building an index with rows",
+        ));
+    }
+    if matches!(params.stages.last(), Some(StageParams::SQ(sq)) if sq.model.is_some()) {
+        return Err(Error::invalid_input(
+            "A shared SQ model requires a data build",
         ));
     }
     Ok(Vec::new())
@@ -2953,7 +2970,7 @@ fn derive_pq_params(pq_quantizer: &ProductQuantizer) -> PQBuildParams {
 fn derive_sq_params(sq_quantizer: &ScalarQuantizer) -> SQBuildParams {
     SQBuildParams {
         num_bits: sq_quantizer.num_bits(),
-        sample_rate: 256, // Default
+        ..Default::default()
     }
 }
 
@@ -4447,7 +4464,6 @@ mod tests {
             None,
             &[invalid_id],
             noop_progress(),
-            None,
         )
         .await;
 
@@ -4501,7 +4517,6 @@ mod tests {
             None,
             &fragments,
             noop_progress(),
-            None,
         )
         .await
         .unwrap_err();
@@ -4557,7 +4572,6 @@ mod tests {
             None,
             &[],
             noop_progress(),
-            None,
         )
         .await;
 
@@ -4630,7 +4644,6 @@ mod tests {
             &params,
             None,
             progress.clone(),
-            None,
         )
         .await
         .unwrap();
@@ -4703,7 +4716,6 @@ mod tests {
             None,
             &[valid_id],
             noop_progress(),
-            None,
         )
         .await;
 
