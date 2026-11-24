@@ -979,7 +979,7 @@ impl ApplyState {
         self.added_fragment_order
             .iter()
             .filter_map(|slot| match slot {
-                AddedFragment::Present(id) => self.fragments.patched.get(id)?.as_deref(),
+                AddedFragment::Present(id) => self.fragments.patch(*id)?.map(Arc::as_ref),
                 AddedFragment::Removed { .. } => None,
             })
     }
@@ -4229,7 +4229,7 @@ mod tests {
             ))
             .unwrap();
         assert!(working.unvalidated.dirty_fragments.is_empty());
-        assert!(!working.fragments.patched.contains_key(&1));
+        assert!(working.fragments.patch(1).is_none());
     }
 
     #[rstest]
