@@ -245,6 +245,28 @@ pub(super) fn widen_limit_for_tie_rerank(limit: Option<usize>, translating: bool
     }
 }
 
+/// Whether a search could have cut a tie at all, decided from counts alone.
+///
+/// The cheap half of [`cutoff_tie_unresolved`]'s preconditions, split out so a
+/// caller can skip materializing the scores when the answer is already no --
+/// which is every unbounded search, where the match set is also at its
+/// largest. `cutoff_tie_unresolved` calls it too, so the two cannot drift
+/// apart.
+///
+/// False when the search was unbounded (no cutoff exists), asked for nothing,
+/// ran out of matches before reaching its cap (nothing was cut), or returned
+/// no more than the requested limit (everything it found survives anyway).
+pub(super) fn cutoff_may_be_tied(
+    count: usize,
+    requested_limit: Option<usize>,
+    searched_limit: Option<usize>,
+) -> bool {
+    let (Some(requested), Some(searched)) = (requested_limit, searched_limit) else {
+        return false;
+    };
+    requested > 0 && count >= searched && count > requested
+}
+
 /// Whether a bounded search may have cut a tie group that straddles the top-k
 /// cutoff, so its result cannot be re-ranked into the right order.
 ///
@@ -262,18 +284,38 @@ pub(super) fn cutoff_tie_unresolved(
     requested_limit: Option<usize>,
     searched_limit: Option<usize>,
 ) -> bool {
-    let (Some(requested), Some(searched)) = (requested_limit, searched_limit) else {
+    let Some(requested) = requested_limit else {
         return false;
     };
-    if requested == 0 || scores.len() < searched || scores.len() <= requested {
-        // Nothing was cut: the search ran out of matches before its cap, or
-        // everything it found survives the requested limit anyway.
+    if !cutoff_may_be_tied(scores.len(), requested_limit, searched_limit) {
         return false;
     }
     scores
         .get(requested - 1)
         .zip(scores.last())
         .is_some_and(|(cutoff, last)| cutoff == last)
+}
+
+/// An upper bound on how many rows any query over `dataset` could match:
+/// every row it physically stores.
+///
+/// Completing a cutoff tie needs a search that sees every match, but not every
+/// collector accepts an unbounded limit -- `cross_column_compound_search`
+/// rejects `None` outright -- so the replay passes a bound no result set can
+/// exceed instead. Read from the manifest, with no per-fragment I/O; a legacy
+/// fragment that does not record its row count falls back to no bound at all
+/// rather than to an undercount that would silently truncate the tie again.
+pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
+    let mut total: usize = 0;
+    for fragment in dataset.manifest.fragments.iter() {
+        let Some(physical_rows) = fragment.physical_rows else {
+            return usize::MAX;
+        };
+        total = total.saturating_add(physical_rows);
+    }
+    // A zero limit means "no results"; a dataset with no rows has none to
+    // return anyway, and the collectors reject 0.
+    total.max(1)
 }
 
 /// Translate a final `(row_ids, scores)` pair out of the index's stored domain
@@ -587,6 +629,59 @@ pub(super) async fn search_segments(
 
 #[cfg(test)]
 mod tests {
+    /// The cheap gate never hides a tie the full check would have found: for
+    /// every shape of (count, requested, searched), `cutoff_tie_unresolved`
+    /// implies `cutoff_may_be_tied`. Callers skip materializing scores on the
+    /// strength of that, so a drift between the two would silently stop
+    /// completing ties.
+    #[test]
+    fn test_cutoff_may_be_tied_admits_everything_the_full_check_resolves() {
+        let mut resolved_any = false;
+        for count in 0..6usize {
+            // All-equal scores, the case most likely to be reported as a tie.
+            let scores = vec![1.0f32; count];
+            for requested in [None, Some(0), Some(1), Some(2), Some(5)] {
+                for searched in [None, Some(0), Some(1), Some(2), Some(5)] {
+                    let unresolved = super::cutoff_tie_unresolved(&scores, requested, searched);
+                    let may = super::cutoff_may_be_tied(count, requested, searched);
+                    assert!(
+                        !unresolved || may,
+                        "count={count} requested={requested:?} searched={searched:?}: \
+                         the full check resolved a tie the gate would have skipped"
+                    );
+                    resolved_any |= unresolved;
+                }
+            }
+        }
+        assert!(
+            resolved_any,
+            "no case reported a tie, so the implication above held vacuously"
+        );
+    }
+
+    /// The gate is what keeps an unbounded search from paying for scores it
+    /// cannot use -- it has no cutoff to tie at, and is the case with the
+    /// largest match set.
+    #[test]
+    fn test_cutoff_may_be_tied_is_false_without_a_bound() {
+        assert!(!super::cutoff_may_be_tied(10_000, None, None));
+        assert!(!super::cutoff_may_be_tied(10_000, None, Some(4)));
+        assert!(!super::cutoff_may_be_tied(10_000, Some(4), None));
+        assert!(super::cutoff_may_be_tied(10, Some(2), Some(4)));
+    }
+
+    /// `cutoff_tie_unresolved` reads its scores positionally, so a caller has
+    /// to hand them over in rank order. The same page of the same tie answers
+    /// the opposite way unordered, which would cut a tie at an arbitrary
+    /// address instead of completing it -- see the sort in `MatchQueryExec`.
+    #[test]
+    fn test_cutoff_tie_unresolved_reads_scores_positionally() {
+        let ranked = [2.0, 1.0, 1.0, 1.0];
+        assert!(super::cutoff_tie_unresolved(&ranked, Some(2), Some(4)));
+        let unordered = [1.0, 1.0, 1.0, 2.0];
+        assert!(!super::cutoff_tie_unresolved(&unordered, Some(2), Some(4)));
+    }
+
     use super::*;
     use lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION;
 
