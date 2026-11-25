@@ -1508,53 +1508,6 @@ async fn read_staged_coverage_record(
     Ok(Some((record, None)))
 }
 
-/// Verify the actual staging directory on both sides of a copy into a fresh UUID.
-/// A missing receipt or a store without comparable object identities can still
-/// finalize legacy files, but cannot transfer a covering population to the copy.
-pub(super) async fn verify_staged_fts_copy<T>(
-    dataset: &Dataset,
-    segment: &IndexMetadata,
-    copy: impl Future<Output = Result<T>>,
-) -> Result<(T, bool)> {
-    let Some((record, _)) = read_staged_coverage_record(dataset, segment).await? else {
-        return Ok((copy.await?, false));
-    };
-    let store = dataset.object_store_for_index(segment).await?;
-    let directory = dataset
-        .indice_files_dir(segment)?
-        .join(segment.uuid.to_string());
-    if !record.matches_segment(segment) {
-        return Err(Error::invalid_input(format!(
-            "Invalid staged FTS build receipt in {directory}"
-        )));
-    }
-    let verify = || async {
-        let mut files =
-            lance_table::format::list_index_files_with_sizes(&store, &directory).await?;
-        files.retain(|file| is_staged_path(&file.path));
-        let actual = staged_index_file_identities(&store, &directory, &files).await?;
-        if actual.len() != record.files.len()
-            || record
-                .files
-                .iter()
-                .zip(&actual)
-                .any(|(expected, found)| expected.conflicts_with(found))
-        {
-            return Err(Error::invalid_input(format!(
-                "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
-            )));
-        }
-        Ok(record.files.iter().zip(&actual).all(|(expected, found)| {
-            expected.etag().zip(found.etag()).is_some()
-                || expected.version().zip(found.version()).is_some()
-        }))
-    };
-    let verified_before = verify().await?;
-    let output = copy.await?;
-    let verified_after = verify().await?;
-    Ok((output, verified_before && verified_after))
-}
-
 enum CoverageComparison {
     Rebased,
     Endpoints { overlay_watermark: Option<u64> },

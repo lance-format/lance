@@ -235,48 +235,9 @@ pub(super) async fn build_index_metadata_from_segments(
             dataset_version,
         ) = segment.into_parts();
         let is_inverted_index = is_inverted_details_type(&index_details.type_url);
-        let finalized = if is_inverted_index {
-            let staged_files = (!file_metadata_sizes.is_empty()).then(|| {
-                file_metadata_sizes
-                    .iter()
-                    .map(
-                        |(path, &(size_bytes, meta_size))| lance_table::format::IndexFile {
-                            path: path.clone(),
-                            size_bytes,
-                            file_metadata_size_bytes: Some(meta_size),
-                        },
-                    )
-                    .collect()
-            });
-            let metadata = IndexMetadata {
-                uuid,
-                name: index_name.to_string(),
-                fields: fields.clone(),
-                covering_fields: covering_fields.clone(),
-                dataset_version,
-                fragment_bitmap: Some(fragment_bitmap.clone()),
-                index_details: Some(index_details.clone()),
-                index_version,
-                created_at: Some(chrono::Utc::now()),
-                base_id: None,
-                files: staged_files,
-                clustering_id,
-                metadata: metadata.clone(),
-                local_fragment_aliases: Default::default(),
-                minor_version,
-            };
-            crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &metadata)
-                .await?
-        } else {
-            None
-        };
-        let mut files = match finalized {
-            Some(files) => files,
-            None => {
-                let index_dir = dataset.indices_dir().join(uuid.to_string());
-                list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?
-            }
-        };
+        let index_dir = dataset.indices_dir().join(uuid.to_string());
+        let mut files =
+            list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
         files.retain(|file| file.path != super::provenance::STAGED_COVERAGE_FILE);
         for file in &mut files {
             if file.file_metadata_size_bytes.is_none()

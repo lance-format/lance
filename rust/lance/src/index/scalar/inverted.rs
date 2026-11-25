@@ -35,7 +35,6 @@ use lance_derive::async_trait;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::progress::IndexBuildProgress;
-use lance_index::scalar::inverted::builder::{FinalizeOptions, finalize_staged_index_to};
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
     DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams,
@@ -1136,163 +1135,7 @@ fn empty_inverted_update_stream(
     )))
 }
 
-impl Dataset {
-    /// Merge fragment-scoped, staged FTS builds into an uncommitted segment with a fresh UUID.
-    /// Concurrent attempts can share the same inputs. Each attempt reads the staged files and
-    /// writes its own finalized partitions. The coordinator can commit the selected result with
-    /// [`DatasetIndexExt::commit_existing_index_segments`] and retire the inputs once every
-    /// attempt has stopped reading them. An abandoned result is an unreferenced index directory.
-    ///
-    /// The callback reports each input's finalization stages followed by the stages of
-    /// the final segment merge, when one is needed. It can also observe individual file copies.
-    /// Merging multiple current covered segments reuses their postings and reads the
-    /// projected covering values from the table when writing consolidated documents.
-    ///
-    /// ```
-    /// # use lance::{Dataset, Result};
-    /// # use lance_table::format::IndexMetadata;
-    /// # async fn worker(dataset: &Dataset, inputs: Vec<IndexMetadata>) -> Result<IndexMetadata> {
-    /// dataset.merge_staged_fts_segments(inputs, lance_index::progress::noop_progress()).await
-    /// # }
-    /// ```
-    pub async fn merge_staged_fts_segments(
-        &self,
-        sources: Vec<IndexMetadata>,
-        progress: Arc<dyn IndexBuildProgress>,
-    ) -> Result<IndexMetadata> {
-        crate::index::segment::validate_segment_metadata("staged FTS merge", &sources)?;
-        if let Some(segment) = sources
-            .iter()
-            .find(|segment| !crate::index::segment::segment_has_inverted_details(segment))
-        {
-            return Err(Error::invalid_input(format!(
-                "Segment {} does not declare FTS index details",
-                segment.uuid
-            )));
-        }
-        // Only UUIDs allocated by this call are eligible for intermediate cleanup.
-        let mut intermediates = Vec::with_capacity(sources.len());
-        let result = async {
-            let mut finalized = Vec::with_capacity(sources.len());
-            for source in sources {
-                let source_store =
-                    LanceIndexStore::from_dataset_for_existing(self, &source).await?;
-                let uuid = Uuid::new_v4();
-                let destination = LanceIndexStore::from_dataset_for_new(self, &uuid)?;
-                let destination = Arc::new(
-                    bind_document_columns(self, destination, &source.covering_fields).await?,
-                );
-                intermediates.push(uuid);
-                let copy = finalize_staged_index_to(
-                    self.table_state.object_store.as_ref(),
-                    Arc::new(source_store),
-                    destination.clone(),
-                    if source.covering_fields.is_empty() {
-                        FinalizeOptions::default()
-                    } else {
-                        FinalizeOptions::copy_only()
-                    },
-                    progress.clone(),
-                );
-                let (files, verified) =
-                    crate::index::provenance::verify_staged_fts_copy(self, &source, copy).await?;
-                // The covering population is bound to the UUID that built it.
-                // Verify it under the source UUID before rebinding a byte-for-byte
-                // copy. A stale or missing source proof must still force a rescan.
-                let carry_population = verified
-                    && !source.covering_fields.is_empty()
-                    && !crate::index::fts_covering::needs_rescan(self, &source);
-                let mut copied = IndexMetadata {
-                    uuid,
-                    base_id: None,
-                    files: Some(destination.enrich_table_index_files(files)),
-                    ..source
-                };
-                if carry_population {
-                    crate::index::fts_covering::record_population(&mut copied, self);
-                }
-                finalized.push(copied);
-            }
-            self.merge_existing_index_segments_with_fts_progress(finalized, progress)
-                .await
-        }
-        .await;
-        for uuid in intermediates {
-            // A single input can be promoted as the result of this attempt.
-            if result.as_ref().is_ok_and(|segment| segment.uuid == uuid) {
-                continue;
-            }
-            let dir = self.indices_dir().join(uuid.to_string());
-            if let Err(error) = self.table_state.object_store.remove_dir_all(dir).await {
-                log::warn!("Failed to remove intermediate FTS index {uuid}: {error}");
-            }
-        }
-        result
-    }
-}
-
-/// Finalize a staged segment in place. Returns the final index files enriched
-/// with `file_metadata_size_bytes` hints where known, or `None` for an already
-/// finalized segment without a staged build receipt.
-pub(crate) async fn finalize_segment_files_if_needed(
-    dataset: &Dataset,
-    segment: &IndexMetadata,
-) -> Result<Option<Vec<lance_table::format::IndexFile>>> {
-    let index_dir = dataset.indices_dir().join(segment.uuid.to_string());
-    let metadata_path = index_dir
-        .clone()
-        .join(lance_index::scalar::inverted::METADATA_FILE);
-    let object_store = dataset.table_state.object_store.as_ref();
-    let receipt_path = index_dir
-        .clone()
-        .join(crate::index::provenance::STAGED_COVERAGE_FILE);
-    if object_store.exists(&metadata_path).await? && !object_store.exists(&receipt_path).await? {
-        return Ok(None);
-    }
-
-    let listed_sizes: HashMap<String, u64> =
-        lance_table::format::list_index_files_with_sizes(object_store, &index_dir)
-            .await?
-            .into_iter()
-            .map(|f| (f.path, f.size_bytes))
-            .collect();
-    let verified_metadata_sizes: HashMap<String, u64> = segment
-        .files
-        .as_ref()
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(|f| {
-                    let meta_size = f.file_metadata_size_bytes?.get();
-                    (listed_sizes.get(&f.path) == Some(&f.size_bytes))
-                        .then(|| (f.path.clone(), meta_size))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?
-        .with_file_sizes(listed_sizes)
-        .with_file_metadata_sizes(verified_metadata_sizes);
-    let store = Arc::new(bind_document_columns(dataset, store, &segment.covering_fields).await?);
-    let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
-        object_store,
-        &index_dir,
-        store.clone(),
-        // Staged rows belong to the builder's snapshot. Preserve their embedded
-        // values when promoting a segment after a concurrent table update.
-        if segment.covering_fields.is_empty() {
-            FinalizeOptions::default()
-        } else {
-            FinalizeOptions::copy_only()
-        },
-        lance_index::progress::noop_progress(),
-    )
-    .await?;
-    Ok(Some(store.enrich_table_index_files(files)))
-}
-
-/// A lone staged segment is the merged segment as it stands only while its
+/// A lone segment is the merged segment as it stands only while its
 /// files hold live row addresses: no reuse mapping moved its coverage and no
 /// tagged plan asks to translate it. Anything else must be rewritten.
 fn single_segment_keeps_row_addresses(
@@ -1311,47 +1154,33 @@ fn single_segment_keeps_row_addresses(
     }
 }
 
-/// Promote a lone staged segment under its own uuid: finalize its files in
-/// place and return its metadata with the final file list, with no second
-/// copy of the index.
-async fn promote_finalized_segment(
+/// Reuse a complete segment under its own UUID when its row addresses still apply.
+async fn promote_segment(
     dataset: &Dataset,
     segment: &IndexMetadata,
     details: InvertedIndexDetails,
 ) -> Result<IndexMetadata> {
-    let mut files = match finalize_segment_files_if_needed(dataset, segment).await? {
-        Some(files) => files,
-        None => {
-            let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
-            index_files_to_table(
-                store
-                    .list_files_with_sizes()
-                    .await?
-                    .into_iter()
-                    .filter(|file| {
-                        !lance_index::scalar::inverted::builder::is_staged_path(&file.path)
-                    })
-                    .collect(),
-            )
-        }
-    };
-    if let Some(input_files) = &segment.files {
-        let input_hints: HashMap<&str, (u64, std::num::NonZero<u64>)> = input_files
-            .iter()
-            .filter_map(|f| {
-                f.file_metadata_size_bytes
-                    .map(|meta_size| (f.path.as_str(), (f.size_bytes, meta_size)))
-            })
-            .collect();
-        for file in &mut files {
-            if file.file_metadata_size_bytes.is_none()
-                && let Some(&(expected_size, meta_size)) = input_hints.get(file.path.as_str())
-                && file.size_bytes == expected_size
-            {
-                file.file_metadata_size_bytes = Some(meta_size);
-            }
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+    let mut files = index_files_to_table(store.list_files_with_sizes().await?);
+    // Directory listings do not carry metadata-tail sizes from the writer.
+    let metadata_sizes = segment
+        .files
+        .iter()
+        .flatten()
+        .filter_map(|file| {
+            file.file_metadata_size_bytes
+                .map(|size| (file.path.as_str(), (file.size_bytes, size)))
+        })
+        .collect::<HashMap<_, _>>();
+    for file in &mut files {
+        if let Some(&(expected_size, meta_size)) = metadata_sizes.get(file.path.as_str())
+            && file.size_bytes == expected_size
+        {
+            file.file_metadata_size_bytes = Some(meta_size);
         }
     }
+    files.retain(|file| file.path != crate::index::provenance::STAGED_COVERAGE_FILE);
+    crate::index::segment::retain_committed_inverted_files(&mut files);
     let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
         Error::io(format!(
             "failed to encode InvertedIndexDetails payload: {error}"
@@ -2015,24 +1844,10 @@ pub(crate) async fn merge_segments(
     if let [segment] = segments.as_slice()
         && single_segment_keeps_row_addresses(staged, &segment.uuid, source_coverage_moved)
     {
-        return promote_finalized_segment(dataset, segment, details).await;
+        return promote_segment(dataset, segment, details).await;
     }
 
     let fragment_bitmap = merge.stored_coverage_union()?;
-    progress
-        .stage_start(
-            "prepare_fts_segments",
-            Some(segments.len() as u64),
-            "segments",
-        )
-        .await?;
-    for (i, segment) in merge.segments().iter().enumerate() {
-        finalize_segment_files_if_needed(dataset, segment).await?;
-        progress
-            .stage_progress("prepare_fts_segments", (i + 1) as u64)
-            .await?;
-    }
-    progress.stage_complete("prepare_fts_segments").await?;
     // Like the BTree merge, each source keeps only its rows still stored in the
     // fragments it covers, so a stale posting for a row that moved into another
     // source's fragment is not carried into the merged segment. The filters are
@@ -2655,279 +2470,16 @@ mod tests {
         .unwrap()
     }
 
-    async fn fts_hits(dataset: &Dataset, column: &str, terms: &str) -> Vec<(u64, u32)> {
-        use lance_index::scalar::FullTextSearchQuery;
-        let mut scan = dataset.scan();
-        scan.full_text_search(
-            FullTextSearchQuery::new(terms.to_string())
-                .with_column(column.to_string())
-                .unwrap()
-                .limit(Some(1_000_000)),
-        )
-        .unwrap();
-        scan.with_row_id();
-        let batch = scan.try_into_batch().await.unwrap();
-        let row_ids = batch
-            .column_by_name(ROW_ID)
-            .unwrap()
-            .as_primitive::<arrow_array::types::UInt64Type>();
-        let scores = batch
-            .column_by_name(lance_index::scalar::inverted::SCORE_COL)
-            .unwrap()
-            .as_primitive::<arrow_array::types::Float32Type>();
-        let mut hits = row_ids
-            .values()
-            .iter()
-            .zip(scores.values())
-            .map(|(row_id, score)| (*row_id, score.to_bits()))
-            .collect::<Vec<_>>();
-        // Score descending, then row id: ties are ordered deterministically
-        // and scores compare bit for bit.
-        hits.sort_by(|a, b| {
-            f32::from_bits(b.1)
-                .total_cmp(&f32::from_bits(a.1))
-                .then(a.0.cmp(&b.0))
-        });
-        hits
-    }
-
-    #[derive(Debug, Default)]
-    struct PauseBeforePartitionWrites {
-        paused: tokio::sync::Notify,
-        resume: tokio::sync::Notify,
-        first_write: tokio::sync::OnceCell<()>,
-        copied_files: std::sync::Mutex<BTreeMap<object_store::path::Path, u64>>,
-        merge_progress: std::sync::Mutex<Vec<u64>>,
-        last_completed_stage: std::sync::Mutex<String>,
-    }
-
-    impl lance_io::object_store::CopyObserver for PauseBeforePartitionWrites {
-        fn observe(
-            &self,
-            dest: &object_store::path::Path,
-            total: u64,
-            event: lance_io::object_store::CopyEvent,
-        ) {
-            if event == lance_io::object_store::CopyEvent::Complete {
-                self.copied_files
-                    .lock()
-                    .unwrap()
-                    .insert(dest.clone(), total);
-            }
-        }
-    }
-
-    #[lance_derive::async_trait]
-    impl IndexBuildProgress for PauseBeforePartitionWrites {
-        fn copy_observer(&self) -> Option<&dyn lance_io::object_store::CopyObserver> {
-            Some(self)
-        }
-
-        async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
-            if stage == "remap_partition_files" {
-                self.first_write
-                    .get_or_init(|| async {
-                        self.paused.notify_one();
-                        self.resume.notified().await;
-                    })
-                    .await;
-            }
-            Ok(())
-        }
-
-        async fn stage_progress(&self, stage: &str, completed: u64) -> Result<()> {
-            if stage == "merge_fts_partitions" {
-                self.merge_progress.lock().unwrap().push(completed);
-            }
-            Ok(())
-        }
-        async fn stage_complete(&self, stage: &str) -> Result<()> {
-            stage.clone_into(&mut self.last_completed_stage.lock().unwrap());
-            Ok(())
-        }
-    }
-
-    async fn index_file_contents(dataset: &Dataset, uuid: Uuid) -> BTreeMap<String, bytes::Bytes> {
-        let dir = dataset.indices_dir().join(uuid.to_string());
-        let store = &dataset.table_state.object_store;
-        let mut entries = store.read_dir_all(&dir, None);
-        let mut files = BTreeMap::new();
-        while let Some(entry) = entries.next().await {
-            let location = entry.unwrap().location;
-            let path = object_store::path::Path::from_iter(location.prefix_match(&dir).unwrap())
-                .to_string();
-            files.insert(path, store.read_one_all(&location).await.unwrap());
-        }
-        files
-    }
-
-    #[rstest::rstest]
-    #[case::single(1)]
-    #[case::multiple(2)]
-    #[tokio::test]
-    async fn staged_fts_attempts_preserve_shared_files(#[case] input_count: usize) {
-        use crate::index::provenance::STAGED_COVERAGE_FILE;
-        use lance_core::utils::tempfile::TempStrDir;
-        use lance_index::progress::noop_progress;
-        use lance_index::scalar::FullTextSearchQuery;
-
-        let dir = TempStrDir::default();
-        let batch =
-            arrow_array::record_batch!(("text", Utf8, ["one match", "skip", "two match", "other"]))
-                .unwrap();
-        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
-        let mut dataset = Dataset::write(
-            reader,
-            &dir,
-            Some(WriteParams {
-                max_rows_per_file: 2,
-                max_rows_per_group: 2,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let params = InvertedIndexParams::default().num_workers(1);
-        crate::index::segment::test_minor_version::set(1);
-        let mut sources = Vec::new();
-        let mut originals = Vec::new();
-        for fragments in [0, 1].chunks(2 / input_count) {
-            let segment = dataset
-                .create_index_builder(&["text"], lance_index::IndexType::Inverted, &params)
-                .fragments(fragments.to_vec())
-                .name("text_idx".into())
-                .execute_uncommitted()
-                .await
-                .unwrap();
-            let files = index_file_contents(&dataset, segment.uuid).await;
-            assert!(files.contains_key(STAGED_COVERAGE_FILE));
-            assert!(files.keys().any(|path| path.starts_with("staging/")));
-            assert!(
-                files
-                    .keys()
-                    .all(|path| { path == STAGED_COVERAGE_FILE || path.starts_with("staging/") })
-            );
-            originals.push((segment.uuid, files));
-            sources.push(segment);
-        }
-        let read_snapshot = dataset.clone();
-        let gate = Arc::new(PauseBeforePartitionWrites::default());
-        let late = read_snapshot.merge_staged_fts_segments(sources.clone(), gate.clone());
-        tokio::pin!(late);
-        tokio::select! {
-            _ = gate.paused.notified() => {},
-            result = &mut late => panic!("attempt finished before partition writes: {result:?}"),
-        }
-        let winner = read_snapshot
-            .merge_staged_fts_segments(sources.clone(), noop_progress())
-            .await
-            .unwrap();
-        let uuid = winner.uuid;
-        assert!(sources.iter().all(|source| source.uuid != uuid));
-        assert!(sources.iter().all(|source| source.minor_version == 1));
-        assert_eq!(winner.minor_version, 1);
-        let published = index_file_contents(&dataset, uuid).await;
-        let reported: BTreeMap<_, _> = winner
-            .files
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|file| (file.path.clone(), file.size_bytes))
-            .collect();
-        assert_eq!(
-            reported,
-            published
-                .iter()
-                .map(|(path, bytes)| (path.clone(), bytes.len() as u64))
-                .collect()
-        );
-        dataset
-            .commit_existing_index_segments("text_idx", "text", vec![winner])
-            .await
-            .unwrap();
-
-        // The late worker already planned its writes against the shared input.
-        gate.resume.notify_one();
-        let late = late.await.unwrap();
-        assert_ne!(late.uuid, uuid);
-        // Each input has one partition whose three files were copied to private paths.
-        let copied = gate.copied_files.lock().unwrap().clone();
-        let mut expected_sizes: Vec<_> = originals
-            .iter()
-            .flat_map(|(_, files)| {
-                files
-                    .iter()
-                    .filter(|(path, _)| {
-                        path.starts_with("staging/") && !path.ends_with("metadata.lance")
-                    })
-                    .map(|(_, data)| data.len() as u64)
-            })
-            .collect();
-        expected_sizes.sort_unstable();
-        let mut actual_sizes: Vec<_> = copied.values().copied().collect();
-        actual_sizes.sort_unstable();
-        assert_eq!(actual_sizes, expected_sizes);
-        let expected_partitions = if input_count == 1 { vec![] } else { vec![1, 2] };
-        assert_eq!(*gate.merge_progress.lock().unwrap(), expected_partitions);
-        let final_stage = if input_count == 1 {
-            "write_merged_metadata"
-        } else {
-            "write_metadata"
-        };
-        assert_eq!(
-            gate.last_completed_stage.lock().unwrap().as_str(),
-            final_stage
-        );
-        let store = &dataset.table_state.object_store;
-        store
-            .remove_dir_all(dataset.indices_dir().join(late.uuid.to_string()))
-            .await
-            .unwrap();
-        for (source, files) in originals {
-            assert_eq!(index_file_contents(&dataset, source).await, files);
-            store
-                .remove_dir_all(dataset.indices_dir().join(source.to_string()))
-                .await
-                .unwrap();
-        }
-        assert_eq!(index_file_contents(&dataset, uuid).await, published);
-        let reopened = Dataset::open(&dir).await.unwrap();
-        assert_eq!(
-            reopened.load_indices_by_name("text_idx").await.unwrap()[0].uuid,
-            uuid
-        );
-        let mut scan = reopened.scan();
-        scan.full_text_search(
-            FullTextSearchQuery::new("match".into())
-                .with_column("text".into())
-                .unwrap(),
-        )
-        .unwrap();
-        let plan = scan.explain_plan(true).await.unwrap();
-        assert!(
-            plan.contains("MatchQuery") && !plan.contains("FlatMatchQuery"),
-            "{plan}"
-        );
-        let result = scan.try_into_batch().await.unwrap();
-        let mut texts = result["text"]
-            .as_string::<i32>()
-            .iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        texts.sort_unstable();
-        assert_eq!(texts, ["one match", "two match"]);
-    }
-
     #[rstest::rstest]
     #[case::promote(vec![vec![0, 1]], false, false)]
     #[case::merge(vec![vec![0], vec![1]], false, false)]
     #[case::stable_id_deletion(vec![vec![0, 1]], true, false)]
-    #[case::unreceipted_build(vec![vec![0, 1]], false, true)]
+    #[case::missing_population(vec![vec![0, 1]], false, true)]
     #[tokio::test]
-    async fn staged_fts_copy_preserves_only_current_covering_population(
+    async fn fts_segment_merge_preserves_only_current_covering_population(
         #[case] groups: Vec<Vec<u32>>,
         #[case] delete_after_build: bool,
-        #[case] explicit_uuid: bool,
+        #[case] missing_population: bool,
     ) {
         use lance_core::utils::tempfile::TempDir;
         use lance_index::IndexType;
@@ -2966,22 +2518,23 @@ mod tests {
                 .create_index_builder(&["text"], IndexType::Inverted, &params)
                 .name("text_idx".into())
                 .fragments(fragments);
-            if explicit_uuid {
-                builder = builder.index_uuid(Uuid::new_v4());
+            let mut segment = builder.execute_uncommitted().await.unwrap();
+            if missing_population {
+                segment.metadata.remove("lance.fts.covering_population");
             }
-            sources.push(builder.execute_uncommitted().await.unwrap());
+            sources.push(segment);
         }
         if delete_after_build {
             // The fragment still exists, but its stable-ID deletion vector changed.
             dataset.delete("id = 20").await.unwrap();
-        } else if input_count == 1 && !explicit_uuid {
-            // Promotion only copies files and publishes metadata.
+        } else if input_count == 1 && !missing_population {
+            // Promotion reuses the complete segment without reading table data.
             std::fs::rename(dir.std_path().join("data"), dir.std_path().join("offline")).unwrap();
         }
         let coordinator = Dataset::open(&uri).await.unwrap();
         let progress = Arc::new(RecordingProgress::default());
         let merged = coordinator
-            .merge_staged_fts_segments(sources, progress.clone())
+            .merge_existing_index_segments_with_fts_progress(sources, progress.clone())
             .await
             .unwrap();
         let events = progress.recorded_events();
@@ -2997,7 +2550,7 @@ mod tests {
             completed("tokenize_docs"),
             if delete_after_build {
                 3
-            } else if explicit_uuid {
+            } else if missing_population {
                 4
             } else {
                 0
@@ -3039,161 +2592,37 @@ mod tests {
         );
     }
 
-    /// A single staged intermediate covering every fragment is finalized in
-    /// place and committed under its own uuid (ENT-1419 kept: the root
-    /// metadata exists), with no second copy of the index.
     #[tokio::test]
-    async fn test_single_intermediate_is_promoted_in_place() {
-        use futures::TryStreamExt;
-        use lance_core::utils::tempfile::TempStrDir;
-        use lance_index::IndexType;
-        use lance_index::scalar::inverted::METADATA_FILE;
-
-        let test_dir = TempStrDir::default();
-        let mut dataset = write_text_dataset(&test_dir, 200, 4).await;
-        let fragment_ids = dataset
-            .get_fragments()
-            .iter()
-            .map(|fragment| fragment.id() as u32)
-            .collect::<Vec<_>>();
-        // A tiny worker budget leaves several small staged partitions.
-        let params = InvertedIndexParams::default()
-            .num_workers(2)
-            .memory_limit_mb(1);
+    async fn test_single_fts_segment_keeps_its_files_when_merged() {
+        let batch = arrow_array::record_batch!(("text", Utf8, ["sample", "other"])).unwrap();
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+        let fragment = dataset.get_fragments()[0].id() as u32;
         let segment = dataset
-            .create_index_builder(&["text"], IndexType::Inverted, &params)
-            .name("text_idx".to_string())
-            .fragments(fragment_ids)
+            .create_index_builder(
+                &["text"],
+                lance_index::IndexType::Inverted,
+                &InvertedIndexParams::default(),
+            )
+            .name("text_idx".into())
+            .fragments(vec![fragment])
             .execute_uncommitted()
             .await
             .unwrap();
-        let index_dir = dataset.indices_dir().join(segment.uuid.to_string());
-        let staged_paths = dataset
-            .table_state
-            .object_store
-            .read_dir_all(&index_dir, None)
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert!(
-            staged_paths
-                .iter()
-                .any(|meta| meta.location.as_ref().contains("/staging/")),
-            "an uncommitted fragment-scoped build must be staged"
-        );
-        assert!(
-            !dataset
-                .table_state
-                .object_store
-                .exists(&index_dir.clone().join(METADATA_FILE))
-                .await
-                .unwrap()
-        );
 
+        let store = &dataset.table_state.object_store;
+        let writes_before = store.io_stats_snapshot().write_iops;
         let merged = dataset
             .merge_existing_index_segments(vec![segment.clone()])
             .await
             .unwrap();
-        assert_eq!(merged.uuid, segment.uuid, "the lone segment keeps its uuid");
-        assert_eq!(merged.fragment_bitmap, segment.fragment_bitmap);
-        assert!(
-            dataset
-                .table_state
-                .object_store
-                .exists(&index_dir.clone().join(METADATA_FILE))
-                .await
-                .unwrap(),
-            "finalize publishes the root metadata"
-        );
-        let final_paths = dataset
-            .table_state
-            .object_store
-            .read_dir_all(&index_dir, None)
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert!(
-            final_paths
-                .iter()
-                .all(|meta| !meta.location.as_ref().contains("/staging/")),
-            "staging is cleared after the root metadata is published"
-        );
-        let mut listed = final_paths
-            .iter()
-            .map(|meta| meta.location.filename().unwrap().to_string())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert!(listed.remove(crate::index::provenance::STAGED_COVERAGE_FILE));
-        let reported = merged
-            .files
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|file| file.path.clone())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(listed, reported, "metadata lists exactly the final files");
-        let index_dirs = dataset
-            .table_state
-            .object_store
-            .read_dir(dataset.indices_dir())
-            .await
-            .unwrap();
-        assert_eq!(index_dirs.len(), 1, "no second index directory is written");
-
-        dataset
-            .commit_existing_index_segments("text_idx", "text", vec![merged])
-            .await
-            .unwrap();
-        let committed = dataset.load_indices().await.unwrap();
-        assert_eq!(committed.len(), 1);
-        assert_eq!(committed[0].uuid, segment.uuid);
-
-        // Reference: the same column indexed in one committed build.
-        let reference_dir = TempStrDir::default();
-        let mut reference = Dataset::write(
-            dataset
-                .scan()
-                .try_into_batch()
-                .await
-                .map(|batch| {
-                    arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema())
-                })
-                .unwrap(),
-            &reference_dir,
-            Some(crate::dataset::WriteParams {
-                max_rows_per_file: 200,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        reference
-            .create_index(
-                &["text"],
-                IndexType::Inverted,
-                Some("text_idx".into()),
-                &InvertedIndexParams::default(),
-                true,
-            )
-            .await
-            .unwrap();
-        let probe = dataset
-            .scan()
-            .limit(Some(1), None)
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        let first_text = probe
-            .column_by_name("text")
-            .unwrap()
-            .as_string::<i32>()
-            .value(0)
-            .to_string();
-        let first_word = first_text.split_whitespace().next().unwrap().to_string();
-        let expected = fts_hits(&reference, "text", &first_word).await;
-        let actual = fts_hits(&dataset, "text", &first_word).await;
-        assert!(!expected.is_empty());
-        assert_eq!(expected, actual);
+        assert_eq!(merged.uuid, segment.uuid);
+        assert_eq!(store.io_stats_snapshot().write_iops, writes_before);
+        let mut expected_files = segment.files.unwrap();
+        let mut actual_files = merged.files.unwrap();
+        expected_files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        actual_files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(actual_files, expected_files);
     }
 
     /// Under a tagged fragment-reuse history a staged segment whose fragments
