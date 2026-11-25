@@ -1581,9 +1581,7 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
     use std::collections::BTreeSet;
 
     use crate::dataset::index::LanceIndexStoreExt;
-    use crate::index::scalar::inverted::{
-        finalize_segment_files_if_needed, read_fts_partition_ids,
-    };
+    use crate::index::scalar::inverted::read_fts_partition_ids;
     use lance_index::scalar::IndexStore;
     use lance_index::scalar::lance_format::LanceIndexStore;
 
@@ -1605,9 +1603,6 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
             .execute_uncommitted()
             .await
             .expect("fixture: D builds over destination 10");
-    finalize_segment_files_if_needed(&dataset, &direct)
-        .await
-        .expect("fixture: finalize staged FTS segment D");
 
     // Duplicate D's single partition file set into a second partition ID and
     // rewrite D's `metadata.lance` so D is genuinely multi-partition on disk.

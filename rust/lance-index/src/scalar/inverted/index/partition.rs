@@ -916,42 +916,18 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
-        Self::load_with_paths(
-            store,
-            id,
-            &token_file_path(id),
-            &posting_file_path(id),
-            &doc_file_path(id),
-            frag_reuse_index,
-            index_cache,
-            token_set_format,
-        )
-        .await
-    }
-
-    /// Load a partition whose three files sit at explicit paths, such as a
-    /// staged partition that has not been renumbered into the final layout.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn load_with_paths(
-        store: Arc<dyn IndexStore>,
-        id: u64,
-        token_path: &str,
-        posting_path: &str,
-        docs_path: &str,
-        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
-        index_cache: &LanceCache,
-        token_set_format: TokenSetFormat,
-    ) -> Result<Self> {
-        let docs_path_owned = docs_path.to_string();
+        let token_path = token_file_path(id);
+        let posting_path = posting_file_path(id);
+        let docs_path_owned = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
             TokenSet::load_partition_dictionary(
                 index_cache,
                 store.as_ref(),
-                token_path,
+                &token_path,
                 token_set_format
             ),
             async {
-                let invert_list_file = store.open_index_file(posting_path).await?;
+                let invert_list_file = store.open_index_file(&posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
             },
             store.open_index_file(&docs_path_owned),

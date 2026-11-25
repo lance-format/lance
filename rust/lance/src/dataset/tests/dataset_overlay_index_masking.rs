@@ -2276,12 +2276,9 @@ async fn fts_covering_staged_values_after_restore(
         .fragments(vec![0, 1])
         .execute_uncommitted()
         .await?;
-    let mut copied = dataset
-        .merge_staged_fts_segments(vec![staged.clone()], lance_index::progress::noop_progress())
-        .await?;
-    assert_ne!(copied.uuid, staged.uuid);
+    let mut restamped = staged.clone();
     dataset
-        .commit_existing_index_segments("fts", "text", vec![copied.clone()])
+        .commit_existing_index_segments("fts", "text", vec![restamped.clone()])
         .await?;
     dataset
         .alter_columns(&[ColumnAlteration::new("payload".into()).rename("renamed".into())])
@@ -2346,12 +2343,12 @@ async fn fts_covering_staged_values_after_restore(
     assert_eq!(before.schema().field("payload").unwrap().id, id);
 
     // A publisher can re-stamp the descriptor while retaining the same documents.
-    copied.dataset_version = before.version().version;
-    copied.metadata.clear();
+    restamped.dataset_version = before.version().version;
+    restamped.metadata.clear();
     let FtsPublication::DirectCommit { deferred, .. } = publication else {
         let incoming = match publication {
             FtsPublication::Staged => staged,
-            _ => copied,
+            _ => restamped,
         };
         let result = before
             .commit_existing_index_segments("fts", "text", vec![incoming])
@@ -2385,7 +2382,7 @@ async fn fts_covering_staged_values_after_restore(
     let mut stale = Dataset::commit(
         WriteDestination::Dataset(Arc::new(before.clone())),
         Operation::CreateIndex {
-            new_indices: vec![copied],
+            new_indices: vec![restamped],
             removed_indices: vec![],
         },
         Some(before.version().version),

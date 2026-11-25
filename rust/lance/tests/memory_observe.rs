@@ -46,7 +46,6 @@ use lance_core::utils::tracing::TRACE_MEMORY;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
-use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
@@ -56,7 +55,6 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
-use uuid::Uuid;
 
 #[cfg(feature = "metrics")]
 type Recorded = Vec<(String, Vec<(String, String)>, DebugValue)>;
@@ -117,21 +115,6 @@ const STAGES: &[(&str, Option<&str>, &str)] = &[
     ("create_index", Some("inverted"), "tokenize_docs"),
     ("create_index", Some("inverted"), "copy_partitions"),
     ("create_index", Some("inverted"), "write_metadata"),
-    (
-        "merge_index_metadata",
-        Some("inverted"),
-        "read_partition_metadata",
-    ),
-    (
-        "merge_index_metadata",
-        Some("inverted"),
-        "remap_partition_files",
-    ),
-    (
-        "merge_index_metadata",
-        Some("inverted"),
-        "write_merged_metadata",
-    ),
     ("optimize_indices", None, "load_data"),
     ("optimize_indices", None, "tokenize_docs"),
     ("optimize_indices", None, "copy_partitions"),
@@ -149,7 +132,7 @@ const STAGES: &[(&str, Option<&str>, &str)] = &[
 
 /// Observed operations below, as `(operation, index_type, started,
 /// completed)`. The inverted index is built once whole and once as one
-/// segment per fragment, which the merge then joins. The FM-Index builds one
+/// independent segment per fragment. The FM-Index builds one
 /// segment per fragment and commits them together. One BTREE and one
 /// FM-Index build, one compaction, one `optimize_indices`, the MemWAL flush
 /// of a fenced writer, the first attempt of a retried MemWAL flush, and one
@@ -164,7 +147,6 @@ const OPERATIONS: &[(&str, Option<&str>, usize, usize)] = &[
     ("create_index", Some("btree"), 5, 4),
     ("create_index", Some("bitmap"), 1, 1),
     ("create_index", Some("inverted"), 4, 4),
-    ("merge_index_metadata", Some("inverted"), 1, 1),
     ("create_index", Some("fm"), 2, 1),
     ("compaction", None, 6, 5),
     ("optimize_indices", None, 12, 11),
@@ -689,9 +671,7 @@ async fn build_indices() {
         .await
         .unwrap();
 
-    // The distributed workflow: one uncommitted segment per fragment, then a
-    // merge of their metadata.
-    let segment_uuid = Uuid::new_v4();
+    // The distributed build writes one independent segment per fragment.
     let fragment_ids: Vec<u32> = dataset
         .get_fragments()
         .iter()
@@ -706,20 +686,10 @@ async fn build_indices() {
         )
         .name("text_segments".to_string())
         .fragments(vec![fragment_id])
-        .index_uuid(segment_uuid)
         .execute_uncommitted()
         .await
         .unwrap();
     }
-    dataset
-        .merge_index_metadata(
-            &segment_uuid,
-            IndexType::Inverted,
-            None,
-            Arc::new(NoopIndexBuildProgress),
-        )
-        .await
-        .unwrap();
 
     // Retraining rebuilds the vector index as one step of another operation.
     dataset

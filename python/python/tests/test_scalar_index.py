@@ -502,50 +502,10 @@ def test_create_inverted_index_progress_callback(tmp_path):
     assert_progress_memory(progress_recorder.events)
 
 
-def test_merge_index_metadata_inverted_index_progress_callback(tmp_path):
-    ds = generate_multi_fragment_dataset(
-        tmp_path, num_fragments=3, rows_per_fragment=60
-    )
-
-    inverted_index_id = str(uuid.uuid4())
-    for fragment in ds.get_fragments():
-        ds.create_scalar_index(
-            column="text",
-            index_type="INVERTED",
-            name="text_inverted_progress_idx",
-            replace=False,
-            index_uuid=inverted_index_id,
-            fragment_ids=[fragment.fragment_id],
-            remove_stop_words=False,
-        )
-
-    progress_recorder = ProgressRecorder()
-    ds.merge_index_metadata(
-        inverted_index_id,
-        index_type="INVERTED",
-        progress_callback=progress_recorder,
-    )
-
-    tags = progress_event_tags(progress_recorder.events)
-    expected_order = [
-        "start:read_partition_metadata",
-        "complete:read_partition_metadata",
-        "start:remap_partition_files",
-        "complete:remap_partition_files",
-        "start:write_merged_metadata",
-        "complete:write_merged_metadata",
-    ]
-    positions = [tags.index(tag) for tag in expected_order]
-    assert positions == sorted(positions)
-
-    metadata_progress = stage_progress_values(
-        progress_recorder.events, "read_partition_metadata"
-    )
-    assert metadata_progress
-    assert metadata_progress[-1] == len(ds.get_fragments())
-    assert "progress:remap_partition_files" in tags
-    assert "progress:write_merged_metadata" in tags
-    assert_progress_memory(progress_recorder.events)
+def test_fts_fragment_build_requires_uncommitted_api(tmp_path):
+    ds = lance.write_dataset(pa.table({"text": ["match"]}), tmp_path)
+    with pytest.raises(ValueError, match="create_index_uncommitted"):
+        ds.create_scalar_index("text", "INVERTED", fragment_ids=[0])
 
 
 def test_create_inverted_index_progress_callback_error_on_last_start_aborts_build(
@@ -5147,7 +5107,7 @@ def build_distributed_fts_index(
     index_name : str, optional
         Name for the index. If not provided, will use f"{column}_distributed_idx"
     **index_params
-        Additional parameters to pass to create_scalar_index()
+        Additional parameters to pass to create_index_uncommitted()
         (e.g., with_position, remove_stop_words, base_tokenizer, etc.)
 
     Returns
@@ -5166,58 +5126,18 @@ def build_distributed_fts_index(
     >>> # Now compare with single-machine index results
     >>> results_distributed = ds_distributed.scanner(full_text_query="test").to_table()
     """
-    import uuid
-
-    from lance._dataset.index import Index
-
-    # Generate unique index ID for distributed indexing
-    index_id = str(uuid.uuid4())
     index_name = index_name or f"{column}_distributed_idx"
-
-    # Get all fragments from the dataset
-    fragments = dataset.get_fragments()
-    fragment_ids = [fragment.fragment_id for fragment in fragments]
-
-    # Build index on each fragment individually
-    for fragment_id in fragment_ids:
-        dataset.create_scalar_index(
+    segments = [
+        dataset.create_index_uncommitted(
             column=column,
             index_type="INVERTED",
             name=index_name,
-            replace=False,
-            index_uuid=index_id,
-            fragment_ids=[fragment_id],
+            fragment_ids=[fragment.fragment_id],
             **index_params,
         )
-
-    # Merge the inverted index metadata
-    dataset.merge_index_metadata(index_id, index_type="INVERTED")
-
-    # Create Index object for commit
-    field_id = dataset.schema.get_field_index(column)
-    index = Index(
-        uuid=index_id,
-        name=index_name,
-        fields=[field_id],
-        dataset_version=dataset.version,
-        fragment_ids=set(fragment_ids),
-        index_version=0,
-    )
-
-    # Create and commit the index operation
-    create_index_op = lance.LanceOperation.CreateIndex(
-        new_indices=[index],
-        removed_indices=[],
-    )
-
-    # Commit the distributed index
-    committed_dataset = lance.LanceDataset.commit(
-        dataset.uri,
-        create_index_op,
-        read_version=dataset.version,
-    )
-
-    return committed_dataset
+        for fragment in dataset.get_fragments()
+    ]
+    return dataset.commit_existing_index_segments(index_name, column, segments)
 
 
 def compare_fts_results(
@@ -6059,125 +5979,17 @@ def test_distributed_fts_multi_match_validation(tmp_path):
 
 
 def test_distribute_fts_index_build(tmp_path):
-    """
-    This test creates indices on individual fragments
-    and then commits them as a single index.
-    """
-    # Generate test dataset with multiple fragments
-    ds = generate_multi_fragment_dataset(
-        tmp_path, num_fragments=4, rows_per_fragment=250
+    ds = lance.write_dataset(
+        pa.table({"id": range(4), "text": ["one match", "other", "two match", "skip"]}),
+        tmp_path,
+        max_rows_per_file=2,
     )
+    ds = build_distributed_fts_index(ds, "text", remove_stop_words=False)
 
-    import uuid
-
-    index_id = str(uuid.uuid4())
-    index_name = "multiple_fragment_idx"
-
-    fragments = ds.get_fragments()
-    fragment_ids = [fragment.fragment_id for fragment in fragments]
-
-    for fragment in ds.get_fragments():
-        fragment_id = fragment.fragment_id
-
-        # Use the new fragment_ids and index_uuid parameters
-        ds.create_scalar_index(
-            column="text",
-            index_type="INVERTED",
-            name=index_name,
-            replace=False,
-            index_uuid=index_id,
-            fragment_ids=[fragment_id],
-            remove_stop_words=False,
-        )
-
-        # For fragment-level indexing, we expect the method to return successfully
-        # but not commit the index yet
-        print(f"Fragment {fragment_id} index created successfully")
-
-    # Merge the inverted index metadata
-    ds.merge_index_metadata(index_id, index_type="INVERTED")
-
-    # Create an Index object using the new dataclass format
-    from lance._dataset.index import Index
-
-    # Get the schema field for the indexed column
-    # Only use for non nested struct schema
-    field_id = ds.schema.get_field_index("text")
-
-    index = Index(
-        uuid=index_id,
-        name=index_name,
-        fields=[field_id],  # Use field index instead of field object
-        dataset_version=ds.version,
-        fragment_ids=set(fragment_ids),
-        index_version=0,
-    )
-
-    # Create the index operation
-    create_index_op = lance.LanceOperation.CreateIndex(
-        new_indices=[index],
-        removed_indices=[],
-    )
-
-    # Commit the index
-    ds_committed = lance.LanceDataset.commit(
-        ds.uri,
-        create_index_op,
-        read_version=ds.version,
-    )
-
-    # Verify the index was created and is functional
-    stats = ds_committed.stats.index_stats(index_name)
-    assert stats["name"] == index_name
-    assert stats["index_type"] == "Inverted"
-
-    # Test that the index works for searching
-    # Get a sample text from the dataset to search for
-    sample_data = ds_committed.take([0], columns=["text"])
-    sample_text = sample_data.column(0)[0].as_py()
-    search_word = sample_text.split()[0] if sample_text.split() else "test"
-
-    # Perform a full-text search to verify the index works
-    results = ds_committed.scanner(
-        full_text_query=search_word,
-        columns=["id", "text"],
-    ).to_table()
-
-    # We should get at least one result since we searched for a word from the dataset
-    assert results.num_rows > 0, f"No results found for search term '{search_word}'"
-
-
-def test_fragment_ids_parameter_validation(tmp_path):
-    """
-    Test validation of fragment_ids parameter.
-    """
-    ds = generate_multi_fragment_dataset(
-        tmp_path, num_fragments=2, rows_per_fragment=100
-    )
-
-    # Test with valid fragment IDs
-    fragments = ds.get_fragments()
-    valid_fragment_id = fragments[0].fragment_id
-
-    # This should work without errors
-    ds.create_scalar_index(
-        column="text",
-        index_type="INVERTED",
-        fragment_ids=[valid_fragment_id],
-    )
-
-    # Test with invalid fragment ID (should handle gracefully)
-    # Note: The exact behavior for invalid fragment IDs may vary
-    # This test ensures the parameter is properly passed through
-    try:
-        ds.create_scalar_index(
-            column="text",
-            index_type="INVERTED",
-            fragment_ids=[999999],  # Non-existent fragment ID
-        )
-    except Exception as e:
-        # It's acceptable for this to fail with an appropriate error
-        print(f"Expected error for invalid fragment ID: {e}")
+    scan = ds.scanner(full_text_query="match", columns=["id"])
+    plan = scan.explain_plan()
+    assert "MatchQuery" in plan and "FlatMatchQuery" not in plan
+    assert sorted(scan.to_table()["id"].to_pylist()) == [0, 2]
 
 
 def test_backward_compatibility_no_fragment_ids(tmp_path):

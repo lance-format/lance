@@ -142,9 +142,7 @@ async fn fts_covering_merge_across_append(
         dataset.fragment_bitmap().as_ref(),
         &RoaringBitmap::from([2])
     );
-    let merged = dataset
-        .merge_staged_fts_segments(segments, lance_index::progress::noop_progress())
-        .await?;
+    let merged = dataset.merge_existing_index_segments(segments).await?;
     dataset
         .commit_existing_index_segments("fts", "text", vec![merged])
         .await?;
