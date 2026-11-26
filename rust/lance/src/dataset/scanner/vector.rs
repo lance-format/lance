@@ -540,9 +540,6 @@ impl Scanner {
                 )
                 .await?;
 
-            if let Some(refine_expr) = &filter_plan.refine_expr {
-                plan = Arc::new(LanceFilterExec::try_new(refine_expr.clone(), plan)?);
-            }
             // The flat branch never reaches the index-side prefilter, so apply
             // the external row-address mask here against the scanned _rowid.
             if let Some(mask) = self.external_row_mask.clone() {
