@@ -969,13 +969,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 .chain(residual_row_ids.into_iter().zip(residual_scores))
                 .map(|(row_id, score)| ScoredDoc::new(row_id, score))
                 .collect::<Vec<_>>();
-            documents.sort_unstable_by(|left, right| {
-                right
-                    .score
-                    .0
-                    .total_cmp(&left.score.0)
-                    .then_with(|| left.row_id.cmp(&right.row_id))
-            });
+            documents.sort_unstable_by(|left, right| right.cmp(left));
             // `limit` is the widened search bound (see `widen_limit_for_tie_rerank`);
             // what the caller asked for is `requested_limit`. Truncating to the
             // widened one would return up to the whole tie margin past `k` on a
@@ -1063,13 +1057,7 @@ fn classify_wand_exactness_certificate(
     {
         return WandExactnessCertificate::Ambiguous;
     }
-    documents.sort_unstable_by(|left, right| {
-        right
-            .score
-            .0
-            .total_cmp(&left.score.0)
-            .then_with(|| left.row_id.cmp(&right.row_id))
-    });
+    documents.sort_unstable_by(|left, right| right.cmp(left));
     if documents.len() < probe_limit {
         WandExactnessCertificate::Exhaustive
     } else if documents[limit - 1].score.0.total_cmp(
