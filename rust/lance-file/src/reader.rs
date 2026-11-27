@@ -3150,7 +3150,8 @@ mod tests {
                 .map(|row| match row {
                     1 => Some(-extreme),
                     2 => Some(extreme),
-                    5 => None,
+                    // Keep the definition stream large enough to cross a buffer boundary.
+                    row if row > 3 && row % 2 == 0 => None,
                     _ => Some(i64::from(row)),
                 })
                 .collect::<Vec<_>>(),
@@ -3166,10 +3167,14 @@ mod tests {
         .await;
         let reader = open_integer_bitpacking_file(&fs).await;
         let page = &reader.metadata().column_infos[0].page_infos[0];
-        assert!(matches!(
-            integer_bitpacking_file_compression(&page.encoding),
-            metadata::compressive_encoding::Compression::IntegerBitpacking(_)
-        ));
+        assert!(
+            matches!(
+                integer_bitpacking_file_compression(&page.encoding),
+                metadata::compressive_encoding::Compression::IntegerBitpacking(_)
+            ),
+            "unexpected page encoding {:?}",
+            page.encoding
+        );
         assert_eq!(page.buffer_offsets_and_sizes[1].1.next_multiple_of(64), 192);
         let actual = read_integer_bitpacking_file(&reader, ReadBatchParams::RangeFull).await;
         assert_eq!(actual.columns(), batch.columns());
