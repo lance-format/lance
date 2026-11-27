@@ -392,27 +392,22 @@ impl IntegerMiniBlockCompressor {
             )),
         };
 
-        let cost =
-            |sizes: &PageSizes, encoding, levels| sizes.serialized_bytes(context, encoding, levels);
-        // Pages that would be larger even with no level data and the same
-        // partition as a baseline cannot win. In particular, full-width data
-        // avoids both packing and repeated level compression.
-        let no_levels = MiniBlockLevelSizes::default();
-        let integer_value_bytes = cost(&integer, &integer_encoding, no_levels);
-        let flat_value_bytes = cost(&flat, &flat_encoding, no_levels);
-        let inline_value_bytes = cost(&inline, &inline_encoding, no_levels);
-        let prefer_flat = integer.values_per_chunk.min(data.num_values)
-            == flat.values_per_chunk.min(data.num_values)
-            && integer_value_bytes >= flat_value_bytes;
-        let prefer_inline = integer.values_per_chunk.min(data.num_values)
-            == inline.values_per_chunk.min(data.num_values)
-            && integer_value_bytes >= inline_value_bytes;
-        if prefer_flat || prefer_inline {
+        // Identical partitions share the chunk headers, level buffers and index
+        // sizes. Compare value bytes before file-buffer alignment because the
+        // levels can separate sizes that would round up to the same boundary.
+        let cannot_beat = |other: &PageSizes, encoding: &CompressiveEncoding| {
+            integer.values_per_chunk.min(data.num_values)
+                == other.values_per_chunk.min(data.num_values)
+                && integer.aligned_values_bytes >= other.aligned_values_bytes
+                && integer_encoding.encoded_len() >= encoding.encoded_len()
+        };
+        if cannot_beat(&flat, &flat_encoding) || cannot_beat(&inline, &inline_encoding) {
             return Ok(None);
         }
 
         let mut cost_with_levels = |sizes: &PageSizes, encoding| {
-            level_sizes(sizes.values_per_chunk).map(|levels| cost(sizes, encoding, levels))
+            level_sizes(sizes.values_per_chunk)
+                .map(|levels| sizes.serialized_bytes(context, encoding, levels))
         };
         // If a different partition cannot represent the levels, retain the
         // original writer's decision and its normal validation path.
