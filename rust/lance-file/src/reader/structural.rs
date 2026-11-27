@@ -55,7 +55,7 @@ pub fn fetch_encoding<M: Default + Name + Sized>(encoding: &pbfile::Encoding) ->
 }
 
 /// Validate the leaf grammar shared by the stable structural formats.
-pub(crate) fn validate_stable_fsl(mut list: &pb21::FixedSizeList) -> Result<()> {
+pub fn validate_stable_fsl(mut list: &pb21::FixedSizeList) -> Result<()> {
     use pb21::compressive_encoding::Compression;
     loop {
         match list

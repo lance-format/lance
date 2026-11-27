@@ -509,7 +509,7 @@ async fn assert_selections(bytes: &[u8], expected: &RecordBatch) {
 
 #[rstest]
 #[case::flat(ChunkLeaf::Flat, &[3], false, false)]
-#[case::out_of_line(ChunkLeaf::OutOfLine, &[3], false, true)]
+#[case::out_of_line(ChunkLeaf::OutOfLine, &[3, 256], false, true)]
 #[case::inline(ChunkLeaf::Inline, &[3, 256], true, true)]
 #[case::rle(ChunkLeaf::Rle, &[3], true, true)]
 #[case::byte_stream_split(ChunkLeaf::ByteStreamSplit, &[3, 5], false, true)]
@@ -772,7 +772,7 @@ async fn rejects_fixed_addressing_with_outer_general() {
 #[case::packed_struct(Compression::PackedStruct(Box::default()))]
 #[case::variable_packed_struct(Compression::VariablePackedStruct(Default::default()))]
 #[case::range(Compression::Range(Default::default()))]
-#[case::delta(Compression::Delta(Box::default()))]
+#[case::delta(EncodingUtils::delta(64, 0, EncodingUtils::flat(64, None)).compression.unwrap())]
 #[case::axis_delta(Compression::AxisDelta(Box::default()))]
 #[case::pcodec(Compression::Pcodec(Box::default()))]
 #[tokio::test]

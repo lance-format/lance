@@ -111,7 +111,7 @@ impl FixedSizeListShape {
 }
 
 /// Check a planar list descriptor against the type of its terminal field.
-pub(crate) fn validate_fixed_size_list_type(
+pub fn validate_fixed_size_list_type(
     encoding: &metadata::CompressiveEncoding,
     mut data_type: &DataType,
 ) -> Result<()> {
@@ -284,14 +284,14 @@ impl MiniBlockDecompressor for MiniBlockLeaf {
 
 /// Chunked planar values store validity separately from the leaf codec's buffers.
 #[derive(Debug)]
-pub(crate) struct FixedSizeListMiniBlockDecompressor {
+pub struct FixedSizeListMiniBlockDecompressor {
     shape: FixedSizeListShape,
     leaf: MiniBlockLeaf,
     num_validity_buffers: usize,
 }
 
 impl FixedSizeListMiniBlockDecompressor {
-    pub(crate) fn try_new(
+    pub fn try_new(
         description: &metadata::FixedSizeList,
         strategy: &dyn DecompressionStrategy,
     ) -> Result<Self> {
@@ -392,14 +392,14 @@ impl MiniBlockDecompressor for FixedSizeListMiniBlockDecompressor {
 
 /// Fixed zipped rows pack the leaf items of each row independently.
 #[derive(Debug)]
-pub(crate) struct BitpackedFixedSizeListDecompressor {
+struct BitpackedFixedSizeListDecompressor {
     shape: FixedSizeListShape,
     leaf: OutOfLineBitpacking,
     validity_bytes_per_row: u64,
     bits_per_row: u64,
 }
 
-pub(crate) fn create_fixed_size_list_per_value_decompressor(
+pub fn create_fixed_size_list_per_value_decompressor(
     description: &metadata::FixedSizeList,
 ) -> Result<Box<dyn FixedPerValueDecompressor>> {
     let (shape, encoding) = FixedSizeListShape::parse(description)?;
