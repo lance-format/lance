@@ -72,7 +72,8 @@ impl ListRows {
             ))
         };
         for (layer, &dimension) in dimensions.iter().enumerate().rev() {
-            let child = Arc::new(Field::new("item", array.data_type().clone(), with_validity));
+            // Lance's primitive fixed-size list schema describes a nullable child.
+            let child = Arc::new(Field::new("item", array.data_type().clone(), true));
             let validity = if layer == 0 {
                 sparse.then(|| {
                     NullBuffer::new(BooleanBuffer::from_iter(
@@ -584,23 +585,28 @@ async fn zipped_fsl_values_inside_variable_lists(#[case] sparse: bool, #[case] g
             .enumerate()
             .filter(|(_, count)| **count != 0)
             .collect();
+        let all_valid = pb23::SparseValiditySet {
+            meaning: pb23::sparse_validity_set::Meaning::SparseValidityNullPositions as i32,
+            positions: Some(EncodingUtils::constant(None)),
+            num_positions: 0,
+        };
         let structure = pb23::SparseStructure {
-            layers: vec![pb23::SparseStructuralLayer {
-                layer: Some(pb23::sparse_structural_layer::Layer::List(
-                    pb23::SparseListLayer {
-                        num_child_slots: ROWS as u64,
-                        non_empty_positions: Some(EncodingUtils::flat(64, None)),
-                        num_non_empty_positions: nonempty.len() as u64,
-                        counts: Some(EncodingUtils::flat(64, None)),
-                        validity: Some(pb23::SparseValiditySet {
-                            meaning: pb23::sparse_validity_set::Meaning::SparseValidityNullPositions
-                                as i32,
-                            positions: Some(EncodingUtils::constant(None)),
-                            num_positions: 0,
-                        }),
-                    },
-                )),
-            }],
+            layers: vec![
+                pb23::SparseStructuralLayer {
+                    layer: Some(pb23::sparse_structural_layer::Layer::List(
+                        pb23::SparseListLayer {
+                            num_child_slots: ROWS as u64,
+                            non_empty_positions: Some(EncodingUtils::flat(64, None)),
+                            num_non_empty_positions: nonempty.len() as u64,
+                            counts: Some(EncodingUtils::flat(64, None)),
+                            validity: Some(all_valid.clone()),
+                        },
+                    )),
+                },
+                pb23::SparseStructuralLayer {
+                    layer: Some(pb23::sparse_structural_layer::Layer::Validity(all_valid)),
+                },
+            ],
         };
         let buffers = vec![
             (0..ROWS).flat_map(|row| rows.packed_row(row)).collect(),
@@ -916,6 +922,48 @@ async fn stable_wire_fixed_size_lists(
     }
 }
 
+#[tokio::test]
+async fn sparse_chunked_fsl_with_all_null_leaf() {
+    let mut rows = ListRows::new(&[2, 3], true, true, false);
+    let outer = rows.batch.column(0).as_fixed_size_list();
+    let inner = outer.values().as_fixed_size_list();
+    let items = Arc::new(UInt64Array::new_null(ROWS * 6));
+    let inner = Arc::new(FixedSizeListArray::new(
+        Arc::new(Field::new("item", DataType::UInt64, true)),
+        3,
+        items,
+        inner.nulls().cloned(),
+    ));
+    let array = Arc::new(FixedSizeListArray::new(
+        Arc::new(Field::new("item", inner.data_type().clone(), true)),
+        2,
+        inner,
+        outer.nulls().cloned(),
+    ));
+    rows.batch = RecordBatch::try_from_iter([("value", array as ArrayRef)]).unwrap();
+    let chunks: Vec<_> = (0..ROWS)
+        .step_by(FIRST_CHUNK_ROWS)
+        .map(|start| {
+            let range = start..(start + FIRST_CHUNK_ROWS).min(ROWS);
+            rows.validity_buffers(range).into_iter().take(1).collect()
+        })
+        .collect();
+    let layout = pb23::ChunkedValues {
+        compression: Some(EncodingUtils::fsl(
+            2,
+            true,
+            EncodingUtils::fsl(3, false, EncodingUtils::constant(None)),
+        )),
+        num_buffers: 1,
+        ..Default::default()
+    };
+    let bytes = rows.planar_file(
+        pb23::value_plane::Codec::Chunked(layout),
+        chunk_buffers(&chunks, true),
+    );
+    assert_selections(&bytes, &rows.batch).await;
+}
+
 #[rstest]
 #[case::planar_dense(ConcreteFileVersion::V2_3, Some("miniblock"), false)]
 #[case::planar_sparse(ConcreteFileVersion::V2_3, Some("sparse"), true)]
@@ -948,16 +996,25 @@ async fn all_null_fsl_children_keep_valid_rows(
         match &page.encoding {
             PageEncoding::Planar(layout) => {
                 assert_eq!(layout.sparse().is_some(), sparse);
-                let Some(pb23::value_plane::Codec::Chunked(chunked)) =
-                    layout.values.as_ref().unwrap().codec.as_ref()
-                else {
-                    panic!("expected a chunked all-null FSL leaf");
-                };
-                assert_eq!(
-                    chunked.compression,
-                    Some(EncodingUtils::fsl(3, false, EncodingUtils::constant(None)))
-                );
-                assert_eq!(chunked.num_buffers, 0);
+                match (
+                    sparse,
+                    layout.values.as_ref().unwrap().codec.as_ref().unwrap(),
+                ) {
+                    (false, pb23::value_plane::Codec::Chunked(chunked)) => {
+                        assert_eq!(
+                            chunked.compression,
+                            Some(EncodingUtils::fsl(3, false, EncodingUtils::constant(None)))
+                        );
+                        assert_eq!(chunked.num_buffers, 0);
+                    }
+                    (true, pb23::value_plane::Codec::Zipped(zipped)) => {
+                        assert_eq!(
+                            zipped.compression,
+                            Some(EncodingUtils::fsl(3, true, EncodingUtils::constant(None)))
+                        );
+                    }
+                    (_, codec) => panic!("unexpected Planar all-null FSL codec {codec:?}"),
+                }
             }
             PageEncoding::Structural(layout) => {
                 let Some(Layout::FullZipLayout(zipped)) = layout.layout.as_ref() else {
