@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use arrow_array::{FixedSizeListArray, Float64Array, UInt64Array};
+use arrow_array::{FixedSizeListArray, Float64Array, StructArray, UInt64Array};
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use lance_core::{Error, Result};
+use lance_encoding::format::pb23::sparse_structural_layer::Layer as SparseLayer;
 use lance_encoding::{
     buffer::LanceBuffer,
     compression::BlockCompressor,
@@ -21,6 +22,7 @@ use std::ops::Range;
 
 const ROWS: usize = 11;
 const FIRST_CHUNK_ROWS: usize = 4;
+const LIST_OFFSETS: [i32; ROWS + 1] = [0, 2, 2, 3, 3, 5, 5, 6, 8, 8, 9, ROWS as i32];
 const PACKED_WIDTH: u64 = 17;
 fn general_config() -> CompressionConfig {
     CompressionConfig::new(CompressionScheme::Zstd, None)
@@ -35,7 +37,7 @@ struct ListRows {
 }
 
 impl ListRows {
-    fn new(dimensions: &[usize], with_validity: bool, sparse: bool, floats: bool) -> Self {
+    fn new(dimensions: &[usize], with_validity: bool, with_null_rows: bool, floats: bool) -> Self {
         let dimension = dimensions.iter().product::<usize>();
         let words: Vec<u64> = (0..ROWS * dimension)
             .map(|index| {
@@ -47,7 +49,11 @@ impl ListRows {
                 (index as u64 / 5 * 1259) & mask
             })
             .collect();
-        let null_rows: Vec<usize> = if sparse { vec![1, 5, 9] } else { vec![] };
+        let null_rows: Vec<usize> = if with_null_rows {
+            vec![1, 5, 9]
+        } else {
+            vec![]
+        };
         let validity: Vec<Vec<bool>> = if with_validity {
             dimensions
                 .iter()
@@ -75,7 +81,7 @@ impl ListRows {
             // Lance's primitive fixed-size list schema describes a nullable child.
             let child = Arc::new(Field::new("item", array.data_type().clone(), true));
             let validity = if layer == 0 {
-                sparse.then(|| {
+                with_null_rows.then(|| {
                     NullBuffer::new(BooleanBuffer::from_iter(
                         (0..ROWS).map(|row| !null_rows.contains(&row)),
                     ))
@@ -431,26 +437,39 @@ fn chunked_fixture(
 
 fn zipped_fixture(
     rows: &ListRows,
+    sparse: bool,
     general: bool,
     mutate: impl FnOnce(&mut pb23::ZippedValues, &mut Vec<Vec<u8>>),
 ) -> Bytes {
     let mut payload = Vec::new();
     let mut offsets = Vec::new();
     offsets.extend_from_slice(&0_u64.to_le_bytes());
-    let mut width = 0;
-    for row in (0..ROWS).filter(|row| !rows.null_rows.contains(row)) {
-        let physical = rows.packed_row(row);
-        width = physical.len() as u32 * 8;
+    let dense_nulls = !sparse && !rows.null_rows.is_empty();
+    let width = rows.packed_row(0).len() as u32 * 8;
+    for row in 0..ROWS {
+        let is_null = rows.null_rows.contains(&row);
+        if sparse && is_null {
+            continue;
+        }
+        if dense_nulls {
+            payload.push(u8::from(is_null));
+        }
         if general {
-            let encoded = compress_general(&physical);
-            payload.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
-            payload.extend_from_slice(&encoded);
+            if !is_null {
+                let encoded = compress_general(&rows.packed_row(row));
+                payload.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+                payload.extend_from_slice(&encoded);
+            }
             offsets.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         } else {
-            payload.extend_from_slice(&physical);
+            payload.extend_from_slice(&rows.packed_row(row));
         }
     }
-    let num_items = (ROWS - rows.null_rows.len()) as u64;
+    let num_items = if sparse {
+        ROWS - rows.null_rows.len()
+    } else {
+        ROWS
+    } as u64;
     let encoding = rows.encoding(bitpacking());
     let (encoding, addressing, mut buffers) = if general {
         (
@@ -470,13 +489,26 @@ fn zipped_fixture(
         addressing: Some(addressing),
         num_items,
         num_visible_items: num_items,
-        levels: rows
-            .null_rows
-            .is_empty()
-            .then(pb23::DenseZipLevels::default),
+        levels: (!sparse).then_some(pb23::DenseZipLevels {
+            bits_repetition: 0,
+            bits_definition: u32::from(dense_nulls),
+        }),
     };
     mutate(&mut zipped, &mut buffers);
-    rows.planar_file(pb23::value_plane::Codec::Zipped(zipped), buffers)
+    let codec = pb23::value_plane::Codec::Zipped(zipped);
+    if sparse {
+        rows.planar_file(codec, buffers)
+    } else {
+        let layer = if dense_nulls {
+            metadata::RepDefLayer::RepdefNullableItem
+        } else {
+            metadata::RepDefLayer::RepdefAllValidItem
+        };
+        let structure = pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+            layers: vec![layer as i32],
+        });
+        planar_fixture(&rows.batch, structure, codec, buffers)
+    }
 }
 
 async fn read_selection(
@@ -544,7 +576,17 @@ async fn zipped_fsl_leaf_roundtrip(
     #[case] general: bool,
 ) {
     let rows = ListRows::new(dimensions, with_validity, sparse, false);
-    let bytes = zipped_fixture(&rows, general, |_, _| {});
+    let bytes = zipped_fixture(&rows, sparse, general, |_, _| {});
+    assert_selections(&bytes, &rows.batch).await;
+}
+
+#[rstest]
+#[case::fixed(false)]
+#[case::variable(true)]
+#[tokio::test]
+async fn dense_zipped_fsl_with_visible_null_rows(#[case] general: bool) {
+    let rows = ListRows::new(&[3, 256], true, true, false);
+    let bytes = zipped_fixture(&rows, false, general, |_, _| {});
     assert_selections(&bytes, &rows.batch).await;
 }
 
@@ -556,7 +598,7 @@ async fn zipped_fsl_leaf_roundtrip(
 async fn zipped_fsl_values_inside_variable_lists(#[case] sparse: bool, #[case] general: bool) {
     let rows = ListRows::new(&[3, 256], true, false, false);
     let values = rows.batch.column(0).clone();
-    let offsets = vec![0, 2, 2, 3, 3, 5, 5, 6, 8, 8, 9, ROWS as i32];
+    let offsets = LIST_OFFSETS.to_vec();
     let counts: Vec<_> = offsets.windows(2).map(|pair| pair[1] - pair[0]).collect();
     let list = ListArray::new(
         Arc::new(Field::new("item", values.data_type().clone(), false)),
@@ -585,11 +627,7 @@ async fn zipped_fsl_values_inside_variable_lists(#[case] sparse: bool, #[case] g
             .enumerate()
             .filter(|(_, count)| **count != 0)
             .collect();
-        let all_valid = pb23::SparseValiditySet {
-            meaning: pb23::sparse_validity_set::Meaning::SparseValidityNullPositions as i32,
-            positions: Some(EncodingUtils::constant(None)),
-            num_positions: 0,
-        };
+        let all_valid = all_valid_slots();
         let structure = pb23::SparseStructure {
             layers: vec![
                 pb23::SparseStructuralLayer {
@@ -668,6 +706,122 @@ async fn zipped_fsl_values_inside_variable_lists(#[case] sparse: bool, #[case] g
     assert_selections(&bytes, &expected).await;
 }
 
+fn all_valid_slots() -> pb23::SparseValiditySet {
+    pb23::SparseValiditySet {
+        meaning: pb23::sparse_validity_set::Meaning::SparseValidityNullPositions as i32,
+        positions: Some(EncodingUtils::constant(None)),
+        num_positions: 0,
+    }
+}
+
+#[rstest]
+#[case::schema_ancestor(false)]
+#[case::extra_structural_dimension(true)]
+#[tokio::test]
+async fn sparse_structural_fsl_ancestor_of_fsl_value(#[case] duplicate: bool) {
+    let rows = ListRows::new(&[1], true, false, false);
+    let tokens = rows.batch.column(0).clone();
+    let struct_items = Arc::new(StructArray::from(vec![(
+        Arc::new(Field::new("tokens", tokens.data_type().clone(), true)),
+        tokens,
+    )]));
+    // Both dimensions are one, so duplicating a structural layer changes neither
+    // page cardinality nor byte lengths. Only the schema path can reject it.
+    let array = Arc::new(FixedSizeListArray::new(
+        Arc::new(Field::new("item", struct_items.data_type().clone(), true)),
+        1,
+        struct_items,
+        None,
+    ));
+    let expected = RecordBatch::try_from_iter([("value", array as ArrayRef)]).unwrap();
+    let mut layers = vec![
+        pb23::SparseStructuralLayer {
+            layer: Some(SparseLayer::FixedSizeList(pb23::SparseFixedSizeListLayer {
+                dimension: 1,
+                validity: Some(all_valid_slots()),
+            })),
+        },
+        pb23::SparseStructuralLayer {
+            layer: Some(SparseLayer::Validity(all_valid_slots())),
+        },
+        pb23::SparseStructuralLayer {
+            layer: Some(SparseLayer::Validity(all_valid_slots())),
+        },
+    ];
+    if duplicate {
+        layers.insert(0, layers[0].clone());
+    }
+    let structure = pb23::structural_plane::Codec::Sparse(pb23::SparseStructure { layers });
+    let zipped = pb23::ZippedValues {
+        compression: Some(rows.encoding(bitpacking())),
+        addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(
+            (rows.packed_row(0).len() * 8) as u32,
+        )),
+        num_items: ROWS as u64,
+        num_visible_items: ROWS as u64,
+        levels: None,
+    };
+    let payload = (0..ROWS).flat_map(|row| rows.packed_row(row)).collect();
+    let bytes = planar_fixture(
+        &expected,
+        structure,
+        pb23::value_plane::Codec::Zipped(zipped),
+        vec![payload],
+    );
+    if duplicate {
+        let fs = FsFixture::default();
+        let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+        let err = read_selection(&reader, ReadBatchParams::Range(2..5))
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("unconsumed layer"), "{err}");
+    } else {
+        assert_selections(&bytes, &expected).await;
+    }
+}
+
+#[tokio::test]
+async fn dense_chunked_fsl_inside_variable_list_counts_values() {
+    let rows = ListRows::new(&[3], true, false, false);
+    let values = rows.batch.column(0).clone();
+    let item =
+        Field::new("item", values.data_type().clone(), false).with_metadata(HashMap::from([(
+            "lance-encoding:structural-encoding".into(),
+            "miniblock".into(),
+        )]));
+    let list = ListArray::new(
+        Arc::new(item),
+        OffsetBuffer::new(ScalarBuffer::from(LIST_OFFSETS.to_vec())),
+        values,
+        None,
+    );
+    let expected = RecordBatch::try_from_iter([("value", Arc::new(list) as ArrayRef)]).unwrap();
+    let schema = LanceSchema::try_from(expected.schema().as_ref()).unwrap();
+    let bytes = write_current_fixture(ConcreteFileVersion::V2_3, &expected, &schema).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let pages = &reader.metadata().column_infos[0].page_infos;
+    assert_eq!(pages.len(), 1);
+    let PageEncoding::Planar(layout) = &pages[0].encoding else {
+        panic!("expected a Planar page")
+    };
+    assert!(layout.sparse().is_none());
+    let Some(pb23::value_plane::Codec::Chunked(chunked)) =
+        layout.values.as_ref().unwrap().codec.as_ref()
+    else {
+        panic!("expected dense ChunkedValues");
+    };
+    assert_eq!(chunked.num_items, LIST_OFFSETS[ROWS] as u64);
+    assert_eq!(
+        chunked.compression,
+        Some(rows.encoding(EncodingUtils::flat(64, None)))
+    );
+    let levels = chunked.levels.as_ref().unwrap();
+    assert!(levels.repetition.is_some() && levels.definition.is_some());
+    assert_selections(&bytes, &expected).await;
+}
+
 #[rstest]
 #[case::ill_formed_width("width", "Invalid width 65")]
 #[case::truncated("truncated", "needs")]
@@ -703,7 +857,7 @@ async fn rejects_damaged_fsl_inline_segment(#[case] corruption: &str, #[case] me
 #[tokio::test]
 async fn rejects_wrong_fsl_zipped_address_width(#[case] bits: u32, #[case] message: &str) {
     let rows = ListRows::new(&[3, 256], true, false, false);
-    let bytes = zipped_fixture(&rows, false, |zipped, _| {
+    let bytes = zipped_fixture(&rows, false, false, |zipped, _| {
         zipped.addressing = Some(pb23::zipped_values::Addressing::BitsPerValue(bits));
     });
     let error = open_current_fixture(&FsFixture::default(), &bytes)
@@ -720,7 +874,7 @@ async fn rejects_wrong_fsl_zipped_address_width(#[case] bits: u32, #[case] messa
 #[tokio::test]
 async fn dense_fixed_fsl_zipped_buffer_size(#[case] padded: bool) {
     let rows = ListRows::new(&[768], false, false, false);
-    let bytes = zipped_fixture(&rows, false, |layout, buffers| {
+    let bytes = zipped_fixture(&rows, false, false, |layout, buffers| {
         if padded {
             let Some(pb23::zipped_values::Addressing::BitsPerValue(bits)) = layout.addressing
             else {
@@ -755,7 +909,7 @@ async fn dense_fixed_fsl_zipped_buffer_size(#[case] padded: bool) {
 #[tokio::test]
 async fn rejects_fixed_addressing_with_outer_general() {
     let rows = ListRows::new(&[3], false, false, false);
-    let bytes = zipped_fixture(&rows, true, |zipped, _| {
+    let bytes = zipped_fixture(&rows, false, true, |zipped, _| {
         zipped.addressing = Some(pb23::zipped_values::Addressing::BitsPerValue(192));
     });
     let error = open_current_fixture(&FsFixture::default(), &bytes)
@@ -821,7 +975,7 @@ async fn rejects_overflowing_fsl_zip_descriptor(
     #[case] message: &str,
 ) {
     let rows = ListRows::new(&[3, 2], false, false, false);
-    let bytes = zipped_fixture(&rows, false, |zipped, _| {
+    let bytes = zipped_fixture(&rows, false, false, |zipped, _| {
         zipped.compression = Some(EncodingUtils::fsl(
             outer,
             false,
@@ -839,7 +993,7 @@ async fn rejects_overflowing_fsl_zip_descriptor(
 #[tokio::test]
 async fn rejects_fsl_dimensions_that_disagree_with_field() {
     let rows = ListRows::new(&[3, 2], false, false, false);
-    let bytes = zipped_fixture(&rows, false, |zipped, _| {
+    let bytes = zipped_fixture(&rows, false, false, |zipped, _| {
         zipped.compression = Some(EncodingUtils::fsl(
             2,
             false,
