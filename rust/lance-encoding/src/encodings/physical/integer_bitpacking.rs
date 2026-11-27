@@ -366,7 +366,7 @@ impl IntegerMiniBlockCompressor {
 
         let word_bytes = size_of::<T>();
         let bits = data.bits_per_value;
-        let (_, flat_values) = ValueEncoder::find_log_vals_per_chunk(word_bytes as u64, 1)?;
+        let flat_values = ValueEncoder::default_values_per_chunk(word_bytes as u64, 1)?;
         let flat = PageSizes::new(
             flat_values as usize,
             values
