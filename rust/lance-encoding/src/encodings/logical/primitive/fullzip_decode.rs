@@ -593,7 +593,7 @@ impl FullZipScheduler {
 /// `rows_in_page * bytes_per_value` bytes, so a page one byte per value larger can only be
 /// one of those. Pages without value bytes are read as all null without looking at the
 /// buffer, so they are left alone.
-fn has_padded_fixed_control_words(
+pub(super) fn has_padded_fixed_control_words(
     ctrl_word_parser: ControlWordParser,
     bits_per_value: u64,
     rows_in_page: u64,

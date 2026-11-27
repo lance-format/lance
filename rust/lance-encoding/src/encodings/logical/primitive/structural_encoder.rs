@@ -2574,6 +2574,10 @@ impl PrimitiveStructuralEncoder {
         let dict_result =
             Self::try_dictionary_encode(&data_block, &field, dictionary_policy, num_values)?;
 
+        // Stable readers represent a null FSL leaf through full-zip validity bytes.
+        let stable_null_fsl = dictionary_policy != DictionaryEncodingPolicy::Planar
+            && !encoding_metadata.contains_key(STRUCTURAL_ENCODING_META_KEY)
+            && matches!(&data_block, DataBlock::FixedSizeList(list) if matches!(list.leaf(), DataBlock::AllNull(_)));
         if let Some((indices_data_block, dictionary_data_block)) = dict_result {
             Self::encode_miniblock(
                 column_idx,
@@ -2587,7 +2591,9 @@ impl PrimitiveStructuralEncoder {
                 miniblock_chunk_size,
             )
             .map(DensePageEncoding::Encoded)
-        } else if Self::prefers_miniblock(&data_block, encoding_metadata.as_ref()) {
+        } else if !stable_null_fsl
+            && Self::prefers_miniblock(&data_block, encoding_metadata.as_ref())
+        {
             log::debug!(
                 "Encoding column {} with {} items using mini-block layout",
                 column_idx,

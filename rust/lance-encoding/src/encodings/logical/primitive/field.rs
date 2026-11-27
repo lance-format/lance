@@ -22,7 +22,7 @@ use lance_core::error::{Error, LanceOptionExt};
 use log::{debug, trace};
 
 use crate::EncodingsIo;
-use crate::compression::DecompressionStrategy;
+use crate::compression::{DecompressionStrategy, PlanarDecompressionStrategy};
 use crate::data::{concat_decoded_arrays, dictionary_batch_limit};
 use crate::decoder::{
     ColumnInfo, DecodePageTask, DecodedArray, DrainLimit, FilterExpression, IO_REQUEST_BATCH_BYTES,
@@ -529,11 +529,12 @@ impl StructuralPrimitiveFieldScheduler {
                     })),
                 ) as Box<dyn StructuralPageScheduler>
             } else {
-                planar::validate_page(page_info, layout, target_field, decompressors)?;
+                let decompressors = PlanarDecompressionStrategy::new(decompressors);
+                planar::validate_page(page_info, layout, target_field, &decompressors)?;
                 Self::page_layout_to_scheduler(
                     page_info,
                     &layout.dense_execution_layout()?,
-                    decompressors,
+                    &decompressors,
                     cache_repetition_index,
                     target_field,
                     list_read_mode,

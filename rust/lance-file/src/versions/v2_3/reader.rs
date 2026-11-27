@@ -5,7 +5,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::{
-    compression::{DecompressionStrategy, DefaultDecompressionStrategy},
+    compression::{
+        DecompressionStrategy, DefaultDecompressionStrategy, PlanarDecompressionStrategy,
+    },
     decoder::ColumnInfo,
     encodings::physical::binary::BinaryMiniBlockDecompressor,
     format::{metadata, pb23},
@@ -33,25 +35,18 @@ enum EncodingPosition {
     OptionalPayloadBlock,
     BufferBackedBlock,
     MiniBlock,
-    PerValue,
+    FixedPerValue,
+    VariablePerValue,
 }
 
 impl EncodingPosition {
-    fn child(self) -> Self {
-        match self {
-            Self::OptionalPayloadBlock => Self::OptionalPayloadBlock,
-            Self::BufferBackedBlock => Self::BufferBackedBlock,
-            Self::MiniBlock => Self::MiniBlock,
-            Self::PerValue => Self::PerValue,
-        }
-    }
-
     fn name(self) -> &'static str {
         match self {
             Self::OptionalPayloadBlock => "optional-payload block",
             Self::BufferBackedBlock => "buffer-backed block",
             Self::MiniBlock => "mini-block",
-            Self::PerValue => "per-value",
+            Self::FixedPerValue => "fixed per-value",
+            Self::VariablePerValue => "variable per-value",
         }
     }
 }
@@ -72,42 +67,42 @@ fn validate_compressive_encoding(
         }
         Some(Compression::Variable(variable)) => validate_compressive_encoding(
             required(variable.offsets.as_deref(), "variable offsets")?,
-            position.child(),
+            position,
         ),
         Some(Compression::OutOfLineBitpacking(bitpacking)) => validate_compressive_encoding(
             required(
                 bitpacking.values.as_deref(),
                 "out-of-line bitpacking values",
             )?,
-            position.child(),
+            position,
         ),
         Some(Compression::Fsst(fsst)) => validate_compressive_encoding(
             required(fsst.values.as_deref(), "FSST values")?,
-            position.child(),
+            position,
         ),
         Some(Compression::Dictionary(dictionary)) => {
             validate_compressive_encoding(
                 required(dictionary.indices.as_deref(), "dictionary indices")?,
-                position.child(),
+                position,
             )?;
             validate_compressive_encoding(
                 required(dictionary.items.as_deref(), "dictionary items")?,
-                position.child(),
+                position,
             )
         }
         Some(Compression::Rle(rle)) => {
             validate_compressive_encoding(
                 required(rle.values.as_deref(), "RLE values")?,
-                position.child(),
+                position,
             )?;
             validate_compressive_encoding(
                 required(rle.run_lengths.as_deref(), "RLE run lengths")?,
-                position.child(),
+                position,
             )
         }
         Some(Compression::ByteStreamSplit(split)) => validate_compressive_encoding(
             required(split.values.as_deref(), "byte-stream-split values")?,
-            position.child(),
+            position,
         ),
         Some(Compression::Alp(alp)) => {
             if !matches!(alp.bits_per_value, 32 | 64) {
@@ -129,7 +124,7 @@ fn validate_compressive_encoding(
                 .map(|_| ())
         }
         Some(Compression::AxisDelta(_)) => {
-            if position != EncodingPosition::PerValue {
+            if position != EncodingPosition::FixedPerValue {
                 return Err(Error::invalid_input(format!(
                     "Tensor transform is not supported in {} positions",
                     position.name()
@@ -139,23 +134,69 @@ fn validate_compressive_encoding(
                 .create_fixed_per_value_decompressor(encoding)
                 .map(|_| ())
         }
-        Some(Compression::General(general)) => validate_compressive_encoding(
-            required(general.values.as_deref(), "general-compression values")?,
-            position.child(),
-        ),
-        Some(Compression::FixedSizeList(list)) => validate_compressive_encoding(
-            required(list.values.as_deref(), "fixed-size-list values")?,
-            position.child(),
-        ),
+        Some(Compression::General(general)) => {
+            let values = required(general.values.as_deref(), "general-compression values")?;
+            let def = DefaultDecompressionStrategy::default();
+            let strategy = PlanarDecompressionStrategy::new(&def);
+            match (&values.compression, position) {
+                (_, EncodingPosition::FixedPerValue) => Err(Error::invalid_input(
+                    "Outer General compression requires variable zipped addressing",
+                )),
+                (Some(Compression::FixedSizeList(_)), EncodingPosition::MiniBlock) => {
+                    Err(Error::invalid_input(
+                        "General mini-block compression must be inside the FSL layers",
+                    ))
+                }
+                (
+                    Some(Compression::FixedSizeList(_) | Compression::AxisDelta(_)),
+                    EncodingPosition::VariablePerValue,
+                ) => {
+                    validate_compressive_encoding(values, EncodingPosition::FixedPerValue)?;
+                    strategy
+                        .create_variable_per_value_decompressor(encoding)
+                        .map(|_| ())
+                }
+                _ => validate_compressive_encoding(values, position),
+            }
+        }
+        Some(Compression::FixedSizeList(list)) => {
+            let def = DefaultDecompressionStrategy::default();
+            let strategy = PlanarDecompressionStrategy::new(&def);
+            match position {
+                EncodingPosition::MiniBlock => strategy
+                    .create_miniblock_decompressor(encoding, &strategy)
+                    .map(|_| ()),
+                EncodingPosition::FixedPerValue => strategy
+                    .create_fixed_per_value_decompressor(encoding)
+                    .map(|_| ()),
+                EncodingPosition::VariablePerValue => Err(Error::invalid_input(
+                    "Variable zipped FSL rows require outer General compression",
+                )),
+                _ => validate_compressive_encoding(
+                    required(list.values.as_deref(), "fixed-size-list values")?,
+                    position,
+                ),
+            }
+        }
         Some(Compression::PackedStruct(packed)) => validate_compressive_encoding(
             required(packed.values.as_deref(), "packed-struct values")?,
-            position.child(),
+            position,
         ),
         Some(Compression::VariablePackedStruct(packed)) => {
+            use metadata::variable_packed_struct::field_encoding::Layout;
             for field in &packed.fields {
+                let child_position = match field.layout.as_ref() {
+                    Some(Layout::BitsPerValue(_)) => EncodingPosition::FixedPerValue,
+                    Some(Layout::BitsPerLength(_)) => EncodingPosition::VariablePerValue,
+                    None => {
+                        return Err(Error::invalid_input(
+                            "Variable packed-struct field is missing its layout",
+                        ));
+                    }
+                };
                 validate_compressive_encoding(
                     required(field.value.as_ref(), "variable packed-struct field")?,
-                    position.child(),
+                    child_position,
                 )?;
             }
             Ok(())
@@ -232,6 +273,40 @@ fn validate_sparse_structure(layout: &pb23::SparseStructure) -> Result<()> {
     Ok(())
 }
 
+fn validate_zipped_encoding(
+    encoding: &metadata::CompressiveEncoding,
+    bits_per_row: Option<u32>,
+) -> Result<()> {
+    let position = if bits_per_row.is_some() {
+        EncodingPosition::FixedPerValue
+    } else {
+        EncodingPosition::VariablePerValue
+    };
+    validate_compressive_encoding(encoding, position)?;
+    if let Some(bits) = bits_per_row {
+        PlanarDecompressionStrategy::new(&DefaultDecompressionStrategy::default())
+            .validate_fixed_zip_width(encoding, bits.into())?;
+    }
+    Ok(())
+}
+
+fn validate_sparse_zipped_values(values: &pb23::ZippedValues) -> Result<()> {
+    use pb23::zipped_values::Addressing;
+    let bits_per_row = match values.addressing {
+        Some(Addressing::BitsPerValue(bits)) => Some(bits),
+        Some(Addressing::BitsPerOffset(_)) => None,
+        None => {
+            return Err(Error::invalid_input(
+                "Planar page is missing zipped addressing",
+            ));
+        }
+    };
+    validate_zipped_encoding(
+        required(values.compression.as_ref(), "zipped values")?,
+        bits_per_row,
+    )
+}
+
 fn validate_page_layout(layout: &metadata::PageLayout) -> Result<()> {
     use metadata::page_layout::Layout;
 
@@ -257,10 +332,22 @@ fn validate_page_layout(layout: &metadata::PageLayout) -> Result<()> {
             }
             Ok(())
         }
-        Some(Layout::FullZipLayout(fullzip)) => validate_compressive_encoding(
-            required(fullzip.value_compression.as_ref(), "full-zip values")?,
-            EncodingPosition::PerValue,
-        ),
+        Some(Layout::FullZipLayout(fullzip)) => {
+            use metadata::full_zip_layout::Details;
+            let bits_per_row = match fullzip.details {
+                Some(Details::BitsPerValue(bits)) => Some(bits),
+                Some(Details::BitsPerOffset(_)) => None,
+                None => {
+                    return Err(Error::invalid_input(
+                        "Planar page is missing zipped addressing",
+                    ));
+                }
+            };
+            validate_zipped_encoding(
+                required(fullzip.value_compression.as_ref(), "full-zip values")?,
+                bits_per_row,
+            )
+        }
         Some(Layout::ConstantLayout(constant)) => {
             if let Some(rep) = constant.rep_compression.as_ref() {
                 validate_compressive_encoding(rep, EncodingPosition::BufferBackedBlock)?;
@@ -294,20 +381,14 @@ fn validate_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
                 }
                 Ok(())
             }
-            Some(Codec::Zipped(v)) => validate_compressive_encoding(
-                required(v.compression.as_ref(), "zipped values")?,
-                EncodingPosition::PerValue,
-            ),
+            Some(Codec::Zipped(v)) => validate_sparse_zipped_values(v),
             Some(Codec::Indexed(v)) => {
                 validate_compressive_encoding(
                     required(v.indices.as_ref(), "dictionary indices")?,
                     EncodingPosition::OptionalPayloadBlock,
                 )?;
                 let items = required(v.items.as_ref(), "dictionary items")?;
-                validate_compressive_encoding(
-                    required(items.compression.as_ref(), "dictionary item values")?,
-                    EncodingPosition::PerValue,
-                )
+                validate_sparse_zipped_values(items)
             }
             Some(Codec::Constant(_)) | Some(Codec::None(_)) => Ok(()),
             None => Err(Error::invalid_input("Planar page is missing values")),
@@ -448,7 +529,8 @@ mod grammar_tests {
             EncodingPosition::OptionalPayloadBlock,
             EncodingPosition::BufferBackedBlock,
             EncodingPosition::MiniBlock,
-            EncodingPosition::PerValue
+            EncodingPosition::FixedPerValue,
+            EncodingPosition::VariablePerValue
         )]
         position: EncodingPosition,
     ) {
@@ -464,7 +546,7 @@ mod grammar_tests {
             }))),
         };
         let result = validate_compressive_encoding(&encoding, position);
-        if position == EncodingPosition::PerValue {
+        if position == EncodingPosition::FixedPerValue {
             result.unwrap();
         } else {
             let error = result.unwrap_err();
@@ -495,6 +577,7 @@ mod grammar_tests {
         let layout = PageLayout {
             layout: Some(Layout::FullZipLayout(FullZipLayout {
                 value_compression: Some(dictionary),
+                details: Some(metadata::full_zip_layout::Details::BitsPerOffset(32)),
                 ..Default::default()
             })),
         };
@@ -595,6 +678,7 @@ mod grammar_tests {
             let fullzip = PageLayout {
                 layout: Some(Layout::FullZipLayout(FullZipLayout {
                     value_compression: Some(encoding),
+                    details: Some(metadata::full_zip_layout::Details::BitsPerOffset(32)),
                     ..Default::default()
                 })),
             };
