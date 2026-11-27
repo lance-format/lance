@@ -341,6 +341,12 @@ impl StructuralFileSink {
         Ok(self.global_buffers.len() as u32)
     }
 
+    pub(crate) fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        self.page_buffer_tail
+            .as_ref()
+            .map_or(0, |tail| tail.pending_bytes(position))
+    }
+
     pub(crate) async fn flush_page_buffer_tail(&mut self) -> Result<()> {
         if let Some(tail) = &mut self.page_buffer_tail {
             tail.flush(&mut self.writer).await?;
@@ -1021,8 +1027,31 @@ mod tests {
     use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
     use lance_core::datatypes::Schema;
+    use tokio::io::AsyncWriteExt;
 
-    use super::{EncodingPipeline, FileWriterOptions};
+    use super::{EncodingPipeline, FileWriterOptions, PageBufferTail};
+
+    #[tokio::test]
+    async fn flushed_page_buffers_are_no_longer_pending() {
+        let store = lance_io::object_store::ObjectStore::memory();
+        let path = object_store::path::Path::from("page-buffer-tail.lance");
+        let mut writer = store.create(&path).await.unwrap();
+        let mut tail = PageBufferTail::new(1024);
+        writer.write_all(&[1]).await.unwrap();
+        assert_eq!(tail.pending_bytes(1), 0);
+
+        assert!(tail.defer(0, &[2; 65]));
+        assert_eq!(tail.pending_bytes(1), 63 + 128);
+        tail.flush(&mut writer).await.unwrap();
+        let position = writer.tell().await.unwrap() as u64;
+        assert_eq!(position, 192);
+        assert_eq!(tail.pending_bytes(position), 0);
+
+        writer.write_all(&[3]).await.unwrap();
+        assert_eq!(tail.pending_bytes(193), 0);
+        tail.flush(&mut writer).await.unwrap();
+        assert_eq!(writer.tell().await.unwrap(), 193);
+    }
 
     #[tokio::test]
     async fn page_encoder_failure_drains_remaining_work() {

@@ -204,6 +204,10 @@ impl Writer {
         self.sink.tell().await
     }
 
+    pub(crate) fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        self.sink.pending_encoded_bytes(position)
+    }
+
     /// Return the field-id to physical-column mapping selected by v2.3.
     pub fn field_id_to_column_indices(&self) -> &[(u32, u32)] {
         self.encoding.field_id_to_column_indices()
@@ -316,14 +320,37 @@ mod tests {
             writer = writer.with_page_metadata_spill(store.clone(), Path::from("pages.spill"));
         }
         let global = Bytes::from_static(b"user global buffer");
+        assert_eq!(writer.pending_encoded_bytes(0), 0);
+        writer
+            .write_batch(&batch.slice(0, ROWS_PER_PAGE))
+            .await
+            .unwrap();
+        let global_position = writer.tell().await.unwrap();
+        let pending_before_global = writer.pending_encoded_bytes(global_position);
+        assert!(pending_before_global > 0);
         assert_eq!(writer.add_global_buffer(global.clone()).await.unwrap(), 1);
-        for row in (0..rows).step_by(ROWS_PER_PAGE) {
-            writer
-                .write_batch(&batch.slice(row, ROWS_PER_PAGE))
-                .await
-                .unwrap();
-        }
+        let after_global = writer.tell().await.unwrap();
+        assert_eq!(after_global, global_position + PAGE_BUFFER_ALIGNMENT as u64);
+        assert_eq!(
+            writer.pending_encoded_bytes(after_global),
+            pending_before_global
+        );
+        writer
+            .write_batch(&batch.slice(ROWS_PER_PAGE, ROWS_PER_PAGE))
+            .await
+            .unwrap();
+
+        // The external buffer starts at the physical cursor. Its short payload
+        // leaves the writer unaligned when the deferred page buffers are flushed.
+        let external = b"external bytes";
+        let external_position = writer.tell().await.unwrap();
+        assert_eq!(
+            writer.write_external_buffer(external).await.unwrap(),
+            (external_position, external.len() as u64)
+        );
         let data_end = writer.tell().await.unwrap();
+        assert_eq!(data_end, external_position + external.len() as u64);
+        let pending_bytes = writer.pending_encoded_bytes(data_end);
         writer.finish().await.unwrap();
 
         let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
@@ -331,6 +358,11 @@ mod tests {
             .open_file(&path, &CachedFileSize::unknown())
             .await
             .unwrap();
+        let external_data = file
+            .submit_single(external_position..data_end, 0)
+            .await
+            .unwrap();
+        assert_eq!(external_data.as_ref(), external);
         let reader = FileReader::try_open(
             file,
             None,
@@ -342,8 +374,9 @@ mod tests {
         .unwrap();
         let metadata = reader.metadata();
         assert_eq!(metadata.version(), ConcreteFileVersion::V2_3);
+        assert_eq!(metadata.file_buffers[1].position, global_position);
         assert_eq!(reader.read_global_buffer(1).await.unwrap(), global);
-        let mut tail_position = data_end;
+        let mut tail_position = data_end.next_multiple_of(PAGE_BUFFER_ALIGNMENT as u64);
         for (column_index, column) in metadata.column_infos.iter().enumerate() {
             assert_eq!(column.page_infos.len(), 2);
             for (page_index, page) in column.page_infos.iter().enumerate() {
@@ -387,6 +420,7 @@ mod tests {
             }
         }
         assert_eq!(tail_position, metadata.file_buffers[0].position);
+        assert_eq!(data_end + pending_bytes, tail_position);
 
         let take = vec![
             2_u32,

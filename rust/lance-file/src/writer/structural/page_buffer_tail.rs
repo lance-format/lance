@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use lance_core::{Error, Result, utils::bit::pad_bytes};
+use lance_core::{Error, Result, utils::bit::pad_bytes_u64};
 use lance_io::traits::Writer as ObjectWriter;
 use tokio::io::AsyncWriteExt;
 
@@ -24,7 +24,7 @@ struct DeferredPageBuffer {
 
 pub(super) struct PageBufferTail {
     byte_budget: usize,
-    aligned_bytes: usize,
+    pending_aligned_bytes: usize,
     buffers: Vec<DeferredPageBuffer>,
 }
 
@@ -32,7 +32,7 @@ impl PageBufferTail {
     pub(super) fn new(byte_budget: usize) -> Self {
         Self {
             byte_budget,
-            aligned_bytes: 0,
+            pending_aligned_bytes: 0,
             buffers: Vec::new(),
         }
     }
@@ -41,10 +41,10 @@ impl PageBufferTail {
         if bytes.is_empty() || bytes.len() > MAX_DEFERRED_BUFFER_SIZE {
             return false;
         }
-        let aligned_bytes =
-            self.aligned_bytes + bytes.len().next_multiple_of(PAGE_BUFFER_ALIGNMENT);
-        let entry_capacity =
-            self.byte_budget.saturating_sub(aligned_bytes) / size_of::<DeferredPageBuffer>();
+        let pending_aligned_bytes =
+            self.pending_aligned_bytes + bytes.len().next_multiple_of(PAGE_BUFFER_ALIGNMENT);
+        let entry_capacity = self.byte_budget.saturating_sub(pending_aligned_bytes)
+            / size_of::<DeferredPageBuffer>();
         if self.buffers.len() >= entry_capacity || self.buffers.capacity() > entry_capacity {
             return false;
         }
@@ -59,22 +59,33 @@ impl PageBufferTail {
             bytes: Box::from(bytes),
             position: None,
         });
-        self.aligned_bytes = aligned_bytes;
+        self.pending_aligned_bytes = pending_aligned_bytes;
         true
     }
 
+    pub(super) fn pending_bytes(&self, position: u64) -> u64 {
+        if self.pending_aligned_bytes == 0 {
+            return 0;
+        }
+        self.pending_aligned_bytes as u64
+            + pad_bytes_u64::<{ PAGE_BUFFER_ALIGNMENT as u64 }>(position)
+    }
+
     pub(super) async fn flush(&mut self, writer: &mut Box<dyn ObjectWriter>) -> Result<()> {
-        if self.buffers.is_empty() {
+        if self.pending_aligned_bytes == 0 {
             return Ok(());
         }
         self.buffers
             .sort_unstable_by_key(|buffer| (buffer.column_index, buffer.write_order));
-        let padding = pad_bytes::<PAGE_BUFFER_ALIGNMENT>(writer.tell().await?);
-        writer.write_all(&PAD_BUFFER[..padding]).await?;
+        let padding =
+            pad_bytes_u64::<{ PAGE_BUFFER_ALIGNMENT as u64 }>(writer.tell().await? as u64);
+        writer.write_all(&PAD_BUFFER[..padding as usize]).await?;
         for buffer in &mut self.buffers {
             if buffer.position.is_none() {
                 let position = writer.tell().await? as u64;
                 StructuralFileSink::write_aligned_buffer_to(writer, &buffer.bytes).await?;
+                self.pending_aligned_bytes -=
+                    buffer.bytes.len().next_multiple_of(PAGE_BUFFER_ALIGNMENT);
                 buffer.position = Some(position);
                 buffer.bytes = Box::default();
             }
