@@ -653,9 +653,9 @@ mod tests {
         let fs = FsFixture::default();
         let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
         let mut writer = create_writer(
-            version,
             object_writer,
             lance_schema,
+            version,
             FileWriterOptions::default(),
         )
         .unwrap();
