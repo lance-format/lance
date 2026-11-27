@@ -58,23 +58,24 @@ impl DecompressionStrategy for PlanarDecompressionStrategy<'_> {
         description: &CompressiveEncoding,
         strategy: &dyn DecompressionStrategy,
     ) -> Result<Box<dyn MiniBlockDecompressor>> {
+        // General mini-block compression covers a leaf buffer, not a list's
+        // validity buffers. Walk wrappers before delegating to the base factory.
+        let mut inner = description.compression.as_ref();
+        while let Some(Compression::General(general)) = inner {
+            inner = general
+                .values
+                .as_deref()
+                .and_then(|values| values.compression.as_ref());
+            if matches!(inner, Some(Compression::FixedSizeList(_))) {
+                return Err(Error::invalid_input(
+                    "General mini-block compression must be inside the FSL layers",
+                ));
+            }
+        }
         match description.compression.as_ref() {
             Some(Compression::FixedSizeList(list)) => Ok(Box::new(
                 FixedSizeListMiniBlockDecompressor::try_new(list, self.base)?,
             )),
-            Some(Compression::General(general))
-                if matches!(
-                    general
-                        .values
-                        .as_deref()
-                        .and_then(|values| values.compression.as_ref()),
-                    Some(Compression::FixedSizeList(_))
-                ) =>
-            {
-                Err(Error::invalid_input(
-                    "General mini-block compression must be inside the FSL layers",
-                ))
-            }
             _ => self
                 .base
                 .create_miniblock_decompressor(description, strategy),
@@ -89,6 +90,9 @@ impl DecompressionStrategy for PlanarDecompressionStrategy<'_> {
             Some(Compression::FixedSizeList(list)) => {
                 create_fixed_size_list_per_value_decompressor(list)
             }
+            Some(Compression::General(_)) => Err(Error::invalid_input(
+                "Outer General compression requires variable zipped addressing",
+            )),
             _ => self.base.create_fixed_per_value_decompressor(description),
         }
     }
