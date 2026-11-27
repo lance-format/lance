@@ -1359,8 +1359,8 @@ impl PrimitiveStructuralEncoder {
             }
 
             let description = EncodingUtils::miniblock_layout(
-                compressed_rep.map(|cr| cr.compression),
-                compressed_def.map(|cd| cd.compression),
+                levels.repetition.map(|rep| rep.compression),
+                levels.definition.map(|def| def.compression),
                 value_encoding,
                 rep_index_depth,
                 serialized.num_buffers,
@@ -1378,8 +1378,8 @@ impl PrimitiveStructuralEncoder {
             })
         } else {
             let description = EncodingUtils::miniblock_layout(
-                compressed_rep.map(|cr| cr.compression),
-                compressed_def.map(|cd| cd.compression),
+                levels.repetition.map(|rep| rep.compression),
+                levels.definition.map(|def| def.compression),
                 value_encoding,
                 rep_index_depth,
                 serialized.num_buffers,
