@@ -7,6 +7,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
+use lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT;
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
 use prost::Message;
@@ -21,7 +22,7 @@ pub(crate) use field_types::ExpectedTypes;
 pub use field_types::FieldTypeMismatch;
 
 /// Page buffers in current Lance files are aligned to 64 bytes.
-pub(crate) const PAGE_BUFFER_ALIGNMENT: usize = 64;
+pub(crate) const PAGE_BUFFER_ALIGNMENT: usize = DEFAULT_PAGE_BUFFER_ALIGNMENT as usize;
 pub(crate) const ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES: &str = "LANCE_FILE_WRITER_MAX_PAGE_BYTES";
 
 /// Summary of a completed Lance file write.

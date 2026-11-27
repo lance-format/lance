@@ -24,6 +24,9 @@ use std::ops::Range;
 
 use arrow_buffer::bit_util;
 use lance_core::cache::{Context, DeepSizeOf};
+use lance_core::{Error, Result};
+
+use crate::encodings::physical::try_vec_with_capacity;
 
 /// Cumulative (prefix-sum) array of length `num_chunks + 1` (entry `0` is `0`,
 /// the last entry is the grand total).  Stored as `u32` when the total fits,
@@ -434,6 +437,78 @@ pub fn parse_nested_rep(rep_bytes: &[u8], stride: usize) -> (PrefixSums, Box<[u8
         PrefixSums::from_prefix(row_starts),
         has_trailer_bits.into_boxed_slice(),
     )
+}
+
+/// Builds the compact row mapping for a packed index using the declared page row count.
+pub(super) fn build_packed_nested_rep(
+    entries: impl ExactSizeIterator<Item = Result<(u32, bool)>>,
+    page_rows: u64,
+) -> Result<(PrefixSums, Box<[u8]>)> {
+    fn accumulate<T: TryFrom<u64>>(
+        entries: impl ExactSizeIterator<Item = Result<(u32, bool)>>,
+        page_rows: u64,
+        trailer_bits: &mut [u8],
+    ) -> Result<Vec<T>> {
+        let capacity = (entries.len() as u64).checked_add(1).ok_or_else(|| {
+            Error::corrupt_file_named("miniblock repetition index", "row start count overflows")
+        })?;
+        let mut row_starts = try_vec_with_capacity(capacity, "Mini-block row starts")?;
+        let mut total = 0_u64;
+        let mut has_preamble = false;
+        for (chunk, entry) in entries.enumerate() {
+            let (ends, has_trailer) = entry?;
+            let invalid_mapping = || {
+                Error::corrupt_file_named(
+                    "miniblock repetition index",
+                    format!(
+                        "invalid row mapping for chunk {chunk}: ends={ends}, preamble={has_preamble}, trailer={has_trailer}, first_row={total}"
+                    ),
+                )
+            };
+            let starts = (u64::from(ends) + u64::from(has_trailer))
+                .checked_sub(u64::from(has_preamble))
+                .ok_or_else(invalid_mapping)?;
+            if starts == 0 && !has_preamble {
+                return Err(invalid_mapping());
+            }
+            let next_row = total
+                .checked_add(starts)
+                .filter(|&row| row <= page_rows)
+                .ok_or_else(invalid_mapping)?;
+            row_starts.push(T::try_from(total).map_err(|_| invalid_mapping())?);
+            total = next_row;
+            if has_trailer {
+                bit_util::set_bit(trailer_bits, chunk);
+            }
+            has_preamble = has_trailer;
+        }
+        if total != page_rows || has_preamble {
+            return Err(Error::corrupt_file_named(
+                "miniblock repetition index",
+                format!(
+                    "expected {page_rows} rows with no final trailer, got {total} rows and final trailer={has_preamble}"
+                ),
+            ));
+        }
+        row_starts.push(T::try_from(total).map_err(|_| {
+            Error::corrupt_file_named(
+                "miniblock repetition index",
+                "row count exceeds index width",
+            )
+        })?);
+        Ok(row_starts)
+    }
+
+    let bitmap_len = entries.len().div_ceil(8);
+    let mut trailer_bits = try_vec_with_capacity(bitmap_len as u64, "Mini-block trailer bitmap")?;
+    trailer_bits.resize(bitmap_len, 0);
+    // Choose the width before decoding so the reader never builds another row array to narrow it.
+    let row_starts = if u32::try_from(page_rows).is_ok() {
+        PrefixSums::U32(accumulate(entries, page_rows, &mut trailer_bits)?)
+    } else {
+        PrefixSums::U64(accumulate(entries, page_rows, &mut trailer_bits)?)
+    };
+    Ok((row_starts, trailer_bits.into_boxed_slice()))
 }
 
 #[cfg(test)]

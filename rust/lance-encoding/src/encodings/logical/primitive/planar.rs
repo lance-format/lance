@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use super::repetition_index::compress_repetition_index;
 use super::structural_encoder::{
     ComplexNullEncoding, ConstantPrimitiveEncoding, DensePageEncoding, DictionaryEncodingPolicy,
     MiniblockChunkSize, PrimitiveEncodeAttempt, PrimitiveEncodeContext, PrimitivePageData,
@@ -17,7 +18,7 @@ use crate::constants::{
     STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
 };
 use crate::decoder::{PageEncoding, PageInfo};
-use crate::format::planar::from_dense_execution;
+use crate::format::{pb23, planar::from_dense_execution};
 use crate::repdef::NormalizedStructuralPlan;
 use arrow_array::{Array, ArrayRef, cast::AsArray};
 use lance_arrow::DataTypeExt;
@@ -321,7 +322,26 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 "Dense encoder returned unexpected metadata",
             ));
         };
-        encoded.description = PageEncoding::Planar(from_dense_execution(layout)?);
+        let mut layout = from_dense_execution(layout)?;
+        if let Some(pb23::value_plane::Codec::Chunked(values)) = layout
+            .values
+            .as_mut()
+            .and_then(|values| values.codec.as_mut())
+            && let Some(levels) = values.levels.as_mut()
+            && levels.repetition_index_depth != 0
+        {
+            let buffer_index = 2 + usize::from(values.dictionary.is_some());
+            let index = encoded.data.get_mut(buffer_index).ok_or_else(|| {
+                Error::internal("Dense mini-block writer omitted its repetition index")
+            })?;
+            if let Some((buffer, codec)) =
+                compress_repetition_index(index, levels.repetition_index_depth)?
+            {
+                *index = buffer;
+                levels.repetition_index = Some(codec);
+            }
+        }
+        encoded.description = PageEncoding::Planar(layout);
         Ok(PrimitiveEncodeAttempt::Encoded(encoded))
     }
 }

@@ -383,6 +383,12 @@ impl StructuralPrimitiveFieldScheduler {
                     mini_block,
                     decompressors,
                 )?;
+                if let PageEncoding::Planar(planar) = &page_info.encoding
+                    && let Some(encoding) = planar.dense_repetition_index()
+                {
+                    scheduler =
+                        scheduler.with_repetition_index_encoding(encoding, page_info.num_rows)?;
+                }
                 scheduler.structural_projection = list_read_mode.map(|mode| StructuralProjection {
                     mode,
                     data_type: target_field.data_type(),

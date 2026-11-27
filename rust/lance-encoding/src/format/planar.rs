@@ -21,6 +21,14 @@ impl pb23::PlanarLayout {
         }
     }
 
+    pub(crate) fn dense_repetition_index(&self) -> Option<&pb23::CompressiveEncoding> {
+        let pb23::value_plane::Codec::Chunked(chunked) = self.values.as_ref()?.codec.as_ref()?
+        else {
+            return None;
+        };
+        chunked.levels.as_ref()?.repetition_index.as_ref()
+    }
+
     /// Build the execution description for dense mini-block, zipped, or constant values.
     /// Sparse structure is scheduled independently of its value engine.
     pub fn dense_execution_layout(&self) -> Result<metadata::PageLayout> {
@@ -55,6 +63,29 @@ impl pb23::PlanarLayout {
                     .levels
                     .as_ref()
                     .ok_or_else(|| missing("dense chunk levels"))?;
+                if levels.repetition_index.is_some() {
+                    let list_depth = dense
+                        .layers
+                        .iter()
+                        .filter(|&&layer| {
+                            super::EncodingUtils::try_repdef_layer_to_def_interp(layer)
+                                .is_ok_and(|layer| layer.is_list())
+                        })
+                        .count();
+                    let depth = levels.repetition_index_depth;
+                    if levels.repetition.is_none()
+                        || depth == 0
+                        || depth > u32::from(u16::MAX)
+                        || depth as usize > list_depth
+                    {
+                        return Err(Error::corrupt_file_named(
+                            "miniblock repetition index",
+                            format!(
+                                "packed index requires a repetition stream and a valid index depth, got depth={depth} for {list_depth} list layers"
+                            ),
+                        ));
+                    }
+                }
                 Layout::MiniBlockLayout(metadata::MiniBlockLayout {
                     rep_compression: levels.repetition.clone(),
                     def_compression: levels.definition.clone(),
