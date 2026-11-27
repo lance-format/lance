@@ -134,7 +134,7 @@ impl FilteredReadStream {
             if fragment.reached_soft_limit() {
                 return Ok::<_, Error>(futures::stream::empty().boxed());
             }
-            let unit_reservation = admission.reserve_unit(&mut unit).await;
+            let unit_reservation = admission.reserve_unit(&mut unit).await?;
             // The limit may have been reached while the unit waited.
             if fragment.reached_soft_limit() {
                 return Ok(futures::stream::empty().boxed());
@@ -221,7 +221,7 @@ impl FilteredReadStream {
                 rows += fragment_rows;
                 estimate = estimate.try_add(fragment_estimate)?;
             }
-            let unit_reservation = admission.reserve(rows, estimate).await;
+            let unit_reservation = admission.reserve(rows, estimate).await?;
             let reads = futures::future::try_join_all(
                 fragments
                     .iter()
@@ -248,7 +248,7 @@ impl FilteredReadStream {
                 drop(probe);
                 return Ok::<_, Error>(futures::stream::iter(Vec::new()).flatten());
             }
-            let unit_reservation = admission.reserve_with_probe(rows, estimate, probe).await;
+            let unit_reservation = admission.reserve_with_probe(rows, estimate, probe).await?;
             let reads = futures::future::try_join_all(
                 fragments
                     .iter()

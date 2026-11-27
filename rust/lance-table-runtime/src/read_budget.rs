@@ -24,7 +24,13 @@ use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
-use lance_core::{Error, Result};
+use lance_core::{
+    Error, Result,
+    utils::memory::{MemoryLease, MemoryReserver},
+};
+use lance_datafusion::resources::{
+    DataFusionMemoryReserver, flat_batch_allowance, flat_batch_retained_bytes, retain_batch_owner,
+};
 use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_io::read_budget::{Admission, BudgetReader, Reservation};
 
@@ -527,8 +533,17 @@ impl Drop for GateProbe {
 
 /// One scan's use of the read memory budget. A clone is the same reader;
 /// another independently consumed stream takes a [`Self::sibling`].
+/// The operation's DataFusion pool and the batch shape it accounts.
+#[derive(Clone)]
+struct AccountedScan {
+    pool: Arc<DataFusionMemoryReserver>,
+    schema: arrow_schema::SchemaRef,
+    batch_size: usize,
+}
+
 #[derive(Clone)]
 pub struct ScanBudget {
+    resources: Option<AccountedScan>,
     reader: BudgetReader,
     whole_read: bool,
     decoded_widths: Option<Arc<DecodedColumnWidths>>,
@@ -541,6 +556,7 @@ pub struct ScanBudget {
 impl ScanBudget {
     pub fn new(reader: BudgetReader, wait_time: WaitTime) -> Self {
         Self {
+            resources: None,
             reader,
             whole_read: false,
             decoded_widths: None,
@@ -560,10 +576,39 @@ impl ScanBudget {
         }
     }
 
+    /// Account decoded backing in the operation's hard DataFusion pool.
+    pub fn with_resources(
+        mut self,
+        pool: Arc<DataFusionMemoryReserver>,
+        schema: arrow_schema::SchemaRef,
+        batch_size: usize,
+    ) -> Result<Self> {
+        flat_batch_allowance(&schema, 0)?;
+        if batch_size == 0 {
+            return Err(Error::invalid_input(
+                "accounted scan batch_size must be greater than zero",
+            ));
+        }
+        self.resources = Some(AccountedScan {
+            pool,
+            schema,
+            batch_size,
+        });
+        Ok(self)
+    }
+
+    /// The operation's hard pool, when this scan accounts decoded backing.
+    pub fn memory_reserver(&self) -> Option<Arc<dyn MemoryReserver>> {
+        self.resources
+            .as_ref()
+            .map(|resources| resources.pool.clone() as _)
+    }
+
     /// The scan's budget for another independently consumed stream, such as a
     /// partition. It shares what the scan learns about decoded sizes.
     pub fn sibling(&self) -> Self {
         Self {
+            resources: self.resources.clone(),
             reader: self.reader.sibling(),
             whole_read: self.whole_read,
             decoded_widths: self.decoded_widths.clone(),
@@ -696,12 +741,12 @@ impl UnitAdmission {
         self,
         rows: u64,
         estimates: impl Into<ReadEstimates>,
-    ) -> Arc<UnitReservation> {
+    ) -> Result<Arc<UnitReservation>> {
         self.reserve_with_probe(rows, estimates, None).await
     }
 
     /// Reserves `unit`, which may be the unit its reader's gate let through.
-    pub async fn reserve_unit(self, unit: &mut ReadUnit) -> Arc<UnitReservation> {
+    pub async fn reserve_unit(self, unit: &mut ReadUnit) -> Result<Arc<UnitReservation>> {
         self.reserve_with_probe(unit.rows(), unit.estimates(), unit.probe.take())
             .await
     }
@@ -711,7 +756,7 @@ impl UnitAdmission {
         rows: u64,
         estimates: impl Into<ReadEstimates>,
         mut probe: Option<GateProbe>,
-    ) -> Arc<UnitReservation> {
+    ) -> Result<Arc<UnitReservation>> {
         let scan = self.scan;
         let estimates = estimates.into();
         let baseline = estimates.baseline;
@@ -738,7 +783,31 @@ impl UnitAdmission {
                 })
                 .await
         };
-        Arc::new(UnitReservation {
+        let hard_backing = scan
+            .resources
+            .as_ref()
+            .map(|resources| {
+                let rows = usize::try_from(rows)
+                    .map_err(|_| Error::invalid_input("scan row count exceeds usize"))?;
+                if rows > resources.batch_size {
+                    return Err(Error::internal(format!(
+                        "accounted unit rows {rows} exceed batch_size {}",
+                        resources.batch_size
+                    )));
+                }
+                let allowance = flat_batch_allowance(&resources.schema, rows)?
+                    .checked_add(512)
+                    .ok_or_else(|| {
+                        Error::invalid_input("scan decoded backing allowance overflow")
+                    })?;
+                resources
+                    .pool
+                    .reserve_lease("strict scan decoded backing", allowance)
+                    .map(|lease| Arc::new(Mutex::new(lease)))
+            })
+            .transpose()?;
+        Ok(Arc::new(UnitReservation {
+            hard_backing,
             reservation,
             scan,
             estimate: baseline,
@@ -764,6 +833,7 @@ impl UnitAdmission {
 /// requests as they are submitted, before their data arrives, and grows its
 /// reservation to cover them.
 pub struct UnitReservation {
+    hard_backing: Option<Arc<Mutex<Box<dyn MemoryLease>>>>,
     reservation: Reservation,
     scan: ScanBudget,
     estimate: ReadEstimate,
@@ -808,6 +878,26 @@ impl UnitReservation {
         // raise the page share after it was read.
         let loaded = self.loaded.lock().unwrap();
         self.reservation.split_off(bytes, loaded.reserved_pages)
+    }
+
+    /// Attach the unit's pre-admitted backing owner to the decoded batch so
+    /// the hard pool charge follows the batch through its last slice.
+    pub fn retain_output(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        let Some(owner) = &self.hard_backing else {
+            return Ok(batch);
+        };
+        if u64::try_from(batch.num_rows()).ok() != Some(self.rows) {
+            return Err(Error::internal(format!(
+                "accounted unit of {} rows decoded a batch of {} rows",
+                self.rows,
+                batch.num_rows()
+            )));
+        }
+        owner
+            .lock()
+            .map_err(|_| Error::internal("scan backing lease poisoned"))?
+            .try_shrink(flat_batch_retained_bytes(&batch)?)?;
+        retain_batch_owner(batch, owner.clone())
     }
 
     /// A reader for the blob payloads of the unit's batches, which are

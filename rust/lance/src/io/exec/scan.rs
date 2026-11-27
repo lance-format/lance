@@ -188,7 +188,7 @@ fn budgeted_fragment_batches(
             let admission = scan_budget.admission();
             let read = async move {
                 let (reader, has_scan_range, mut unit) = unit?;
-                let unit_reservation = admission.reserve_unit(&mut unit).await;
+                let unit_reservation = admission.reserve_unit(&mut unit).await?;
                 // The unit records its requests so its reservation covers
                 // what it loads.
                 let reader = reader.with_io_stats(unit_reservation.clone());

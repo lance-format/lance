@@ -726,6 +726,12 @@ impl FilteredReadStream {
     ) -> Result<Self> {
         let scan_scheduler =
             scan_scheduler.unwrap_or_else(|| Self::make_scan_scheduler(&dataset, &options));
+        let scan_scheduler =
+            if let Some(pool) = scan_budget.as_ref().and_then(ScanBudget::memory_reserver) {
+                scan_scheduler.with_memory_reserver(pool)?
+            } else {
+                scan_scheduler
+            };
         let base_schedulers =
             base_schedulers.unwrap_or_else(|| Self::make_base_schedulers(&dataset, &options));
         let threading_mode = options.threading_mode;
@@ -3189,6 +3195,19 @@ impl FilteredReadExec {
         );
 
         let stream = futures::stream::once(async move {
+            let resources =
+                lance_datafusion::resources::DataFusionMemoryReserver::from_context(&context)?;
+            if resources.is_some()
+                && (!single_partition
+                    || index_input.is_some()
+                    || options.full_filter.is_some()
+                    || options.refine_filter.is_some())
+            {
+                return Err(Error::not_supported(
+                    "accounted scans require a single-partition read without filters or index input",
+                )
+                .into());
+            }
             let mut running_stream = running_stream_lock.lock().await;
             let inner = if let Some(running_stream) = &*running_stream {
                 running_stream.get_stream(&metrics, partition)
@@ -3212,6 +3231,23 @@ impl FilteredReadExec {
                     )
                     .with_decoded_column_widths(decoded_column_widths)
                 });
+                let scan_budget = match (scan_budget, resources) {
+                    (Some(budget), Some(resources)) => {
+                        let schema = Arc::new(options.projection.to_arrow_schema());
+                        let batch_size = options.batch_size.map_or_else(
+                            || context.session_config().batch_size(),
+                            |rows| rows as usize,
+                        );
+                        Some(budget.with_resources(resources, schema, batch_size)?)
+                    }
+                    (budget, None) => budget,
+                    (None, Some(_)) => {
+                        return Err(Error::invalid_input(
+                            "accounted scan context requires a session read memory budget",
+                        )
+                        .into());
+                    }
+                };
                 let new_running_stream = FilteredReadStream::try_new(
                     dataset,
                     options,

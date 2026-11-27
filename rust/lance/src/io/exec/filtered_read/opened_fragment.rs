@@ -191,6 +191,7 @@ impl OpenedFragmentRead {
                 let fragment_counted = fragment_counted.clone();
                 let range_tracker = range_tracker.clone();
                 let measured_unit = unit_reservation.clone();
+                let output_budget = unit_reservation.clone();
                 let batch_fut = batch_fut
                     .inspect_ok(move |batch| {
                         if let Some(unit_reservation) = &measured_unit {
@@ -208,6 +209,12 @@ impl OpenedFragmentRead {
                                 range_tracker.incremental_ranges_scanned(num_rows);
                             global_metrics.ranges_scanned.add(additional_ranges);
                         }
+                    })
+                    .and_then(move |batch| {
+                        std::future::ready(match output_budget {
+                            Some(budget) => budget.retain_output(batch),
+                            None => Ok(batch),
+                        })
                     })
                     .boxed();
                 let batch_fut = if let Some(selected) = selected_offsets.clone() {
