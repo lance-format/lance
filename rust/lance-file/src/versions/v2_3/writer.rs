@@ -264,13 +264,13 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::resident(false, PAGE_BUFFER_TAIL_BUDGET)]
-    #[case::spilled(true, PAGE_BUFFER_TAIL_BUDGET)]
-    #[case::budget_exhausted(true, 128)]
+    #[case::resident(false, None)]
+    #[case::spilled(true, None)]
+    #[case::budget_exhausted(true, Some(128))]
     #[tokio::test]
     async fn clusters_chunked_page_initialization_buffers(
         #[case] spill: bool,
-        #[case] byte_budget: usize,
+        #[case] tail_budget_override: Option<usize>,
     ) {
         const ROWS_PER_PAGE: usize = 128;
         let rows = 2 * ROWS_PER_PAGE;
@@ -315,7 +315,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        writer.sink = writer.sink.with_page_buffer_tail(byte_budget);
+        if let Some(byte_budget) = tail_budget_override {
+            writer.sink = writer.sink.with_page_buffer_tail(byte_budget);
+        }
         if spill {
             writer = writer.with_page_metadata_spill(store.clone(), Path::from("pages.spill"));
         }
@@ -391,16 +393,21 @@ mod tests {
                     (0, Codec::Chunked(chunked)) => {
                         assert!(chunked.levels.as_ref().unwrap().repetition_index_depth > 0);
                         assert_eq!(page.buffer_offsets_and_sizes.len(), 3);
+                        assert!(page.buffer_offsets_and_sizes[2].1 > 0);
                     }
                     (1, Codec::Chunked(chunked)) => assert!(chunked.levels.is_none()),
-                    (2, Codec::Chunked(chunked)) => assert!(chunked.dictionary.is_some()),
+                    (2, Codec::Chunked(chunked)) => {
+                        assert!(chunked.dictionary.is_some());
+                        assert_eq!(page.buffer_offsets_and_sizes.len(), 3);
+                        assert!(page.buffer_offsets_and_sizes[2].1 > 0);
+                    }
                     (3, Codec::Zipped(_)) => (),
                     _ => panic!("unexpected codec for column {column_index}"),
                 }
                 for (buffer_index, &(position, size)) in
                     page.buffer_offsets_and_sizes.iter().enumerate()
                 {
-                    let clustered = if byte_budget == PAGE_BUFFER_TAIL_BUDGET {
+                    let clustered = if tail_budget_override.is_none() {
                         (column_index < 3 && buffer_index == 0)
                             || (column_index == 0 && buffer_index == 2)
                     } else {
