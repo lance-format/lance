@@ -14,10 +14,12 @@ use lance_core::{
     utils::bit::pad_bytes,
 };
 use lance_encoding::{
+    decoder::PageEncoding,
     encoder::{
         BatchEncoder, EncodeTask, EncodedBatch, EncodedPage, EncodingOptions, FieldEncoder,
         OutOfLineBuffers,
     },
+    format::pb23::value_plane::Codec,
     repdef::RepDefBuilder,
 };
 use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
@@ -36,6 +38,10 @@ use crate::{
         PAGE_BUFFER_ALIGNMENT,
     },
 };
+
+mod page_buffer_tail;
+
+use page_buffer_tail::{DEFERRED_BUFFER_OFFSET, PageBufferTail};
 
 const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
 
@@ -153,6 +159,7 @@ pub struct StructuralFileSink {
     num_columns: u32,
     global_buffers: Vec<(u64, u64)>,
     page_spill: Option<PageSpillState>,
+    page_buffer_tail: Option<PageBufferTail>,
 }
 
 impl StructuralFileSink {
@@ -163,7 +170,13 @@ impl StructuralFileSink {
             num_columns: 0,
             global_buffers: Vec::new(),
             page_spill: None,
+            page_buffer_tail: None,
         }
+    }
+
+    pub(crate) fn with_page_buffer_tail(mut self, byte_budget: usize) -> Self {
+        self.page_buffer_tail = Some(PageBufferTail::new(byte_budget));
+        self
     }
 
     pub fn with_page_metadata_spill(&mut self, object_store: Arc<ObjectStore>, path: Path) {
@@ -203,13 +216,45 @@ impl StructuralFileSink {
     }
 
     pub async fn write_page(&mut self, encoded_page: EncodedPage) -> Result<()> {
+        let chunked = match &encoded_page.description {
+            PageEncoding::Planar(layout) => match layout
+                .values
+                .as_ref()
+                .and_then(|plane| plane.codec.as_ref())
+            {
+                Some(Codec::Chunked(chunked)) => Some(chunked),
+                _ => None,
+            },
+            _ => None,
+        };
+        // Chunked values start with metadata and data. Dense lists may put
+        // a repetition index after the optional dictionary. Sparse structure
+        // buffers follow the values plane and have no repetition index.
+        let repetition_index = chunked
+            .filter(|chunked| {
+                chunked
+                    .levels
+                    .as_ref()
+                    .is_some_and(|levels| levels.repetition_index_depth != 0)
+            })
+            .map(|chunked| 2 + usize::from(chunked.dictionary.is_some()));
         let buffers = encoded_page.data;
         let mut buffer_offsets = Vec::with_capacity(buffers.len());
         let mut buffer_sizes = Vec::with_capacity(buffers.len());
-        for buffer in buffers {
-            buffer_offsets.push(self.tell().await?);
+        for (buffer_index, buffer) in buffers.into_iter().enumerate() {
             buffer_sizes.push(buffer.len() as u64);
-            self.write_aligned_buffer(&buffer).await?;
+            if chunked.is_some()
+                && (buffer_index == 0 || Some(buffer_index) == repetition_index)
+                && self
+                    .page_buffer_tail
+                    .as_mut()
+                    .is_some_and(|tail| tail.defer(encoded_page.column_idx, &buffer))
+            {
+                buffer_offsets.push(DEFERRED_BUFFER_OFFSET);
+            } else {
+                buffer_offsets.push(self.tell().await?);
+                self.write_aligned_buffer(&buffer).await?;
+            }
         }
         let encoded_encoding = crate::writer::encode_page_encoding(&encoded_page.description)?;
         let page = pbfile::column_metadata::Page {
@@ -296,6 +341,13 @@ impl StructuralFileSink {
         Ok(self.global_buffers.len() as u32)
     }
 
+    pub(crate) async fn flush_page_buffer_tail(&mut self) -> Result<()> {
+        if let Some(tail) = &mut self.page_buffer_tail {
+            tail.flush(&mut self.writer).await?;
+        }
+        Ok(())
+    }
+
     pub async fn write_global_buffers(
         &mut self,
         descriptor: pb::FileDescriptor,
@@ -347,8 +399,12 @@ impl StructuralFileSink {
                 }
                 metadata.pages = pages;
             }
+            if let Some(tail) = &self.page_buffer_tail {
+                tail.relocate(column_index as u32, &mut metadata.pages)?;
+            }
             metadata_positions.push(self.write_column_metadata(metadata).await?);
         }
+        self.page_buffer_tail = None;
         Ok(metadata_positions)
     }
 
