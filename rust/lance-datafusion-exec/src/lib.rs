@@ -16,3 +16,6 @@ pub mod exec;
 pub mod expr;
 pub mod udf;
 pub mod utils;
+
+#[doc(hidden)]
+pub mod resources;

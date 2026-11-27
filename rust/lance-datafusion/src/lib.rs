@@ -35,3 +35,6 @@ pub mod substrait;
 mod timestamp_coercion;
 pub mod udf;
 pub use lance_datafusion_exec::utils;
+
+#[doc(hidden)]
+pub use lance_datafusion_exec::resources;
