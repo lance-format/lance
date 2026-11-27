@@ -128,9 +128,10 @@ fn validate_compressive_encoding(
                 .create_miniblock_decompressor(encoding, &DefaultDecompressionStrategy::default())
                 .map(|_| ())
         }
-        Some(Compression::IntegerBitpacking(_)) => Err(Error::not_supported_source(
-            "This runtime does not support integer bitpacking".into(),
-        )),
+        Some(Compression::IntegerBitpacking(_)) => Err(Error::invalid_input(format!(
+            "Integer bitpacking requires direct chunked values and cannot appear in {} positions",
+            position.name(),
+        ))),
         Some(Compression::AxisDelta(_)) => {
             if position != EncodingPosition::PerValue {
                 return Err(Error::invalid_input(format!(
@@ -235,6 +236,29 @@ fn validate_sparse_structure(layout: &pb23::SparseStructure) -> Result<()> {
     Ok(())
 }
 
+fn validate_chunked_compression(
+    encoding: &metadata::CompressiveEncoding,
+    num_buffers: u64,
+    has_dictionary: bool,
+) -> Result<()> {
+    use metadata::compressive_encoding::Compression;
+
+    if matches!(
+        &encoding.compression,
+        Some(Compression::IntegerBitpacking(_))
+    ) {
+        if num_buffers != 1 || has_dictionary {
+            return Err(Error::invalid_input(format!(
+                "Integer bitpacking requires one value buffer and no dictionary, found {num_buffers} buffers (dictionary: {has_dictionary})",
+            )));
+        }
+        let strategy = DefaultDecompressionStrategy::default();
+        strategy.create_miniblock_decompressor(encoding, &strategy)?;
+        return Ok(());
+    }
+    validate_compressive_encoding(encoding, EncodingPosition::MiniBlock)
+}
+
 fn validate_page_layout(layout: &metadata::PageLayout) -> Result<()> {
     use metadata::page_layout::Layout;
 
@@ -251,9 +275,10 @@ fn validate_page_layout(layout: &metadata::PageLayout) -> Result<()> {
             if let Some(def) = miniblock.def_compression.as_ref() {
                 validate_compressive_encoding(def, EncodingPosition::BufferBackedBlock)?;
             }
-            validate_compressive_encoding(
+            validate_chunked_compression(
                 required(miniblock.value_compression.as_ref(), "miniblock values")?,
-                EncodingPosition::MiniBlock,
+                miniblock.num_buffers,
+                miniblock.dictionary.is_some() || miniblock.num_dictionary_items != 0,
             )?;
             if let Some(dictionary) = miniblock.dictionary.as_ref() {
                 validate_compressive_encoding(dictionary, EncodingPosition::BufferBackedBlock)?;
@@ -288,9 +313,10 @@ fn validate_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
         use pb23::value_plane::Codec;
         match layout.values.as_ref().and_then(|v| v.codec.as_ref()) {
             Some(Codec::Chunked(v)) => {
-                validate_compressive_encoding(
+                validate_chunked_compression(
                     required(v.compression.as_ref(), "chunked values")?,
-                    EncodingPosition::MiniBlock,
+                    v.num_buffers,
+                    v.dictionary.is_some() || v.num_dictionary_items != 0,
                 )?;
                 if let Some(dictionary) = &v.dictionary {
                     validate_compressive_encoding(dictionary, EncodingPosition::BufferBackedBlock)?;
@@ -443,6 +469,44 @@ mod grammar_tests {
                 data: None,
             })),
         }
+    }
+
+    #[test]
+    fn integer_bitpacking_requires_direct_chunked_values() {
+        let encoding = |bits_per_value| CompressiveEncoding {
+            compression: Some(Compression::IntegerBitpacking(pb23::IntegerBitpacking {
+                bits_per_value,
+            })),
+        };
+        let values = encoding(64);
+        validate_chunked_compression(&values, 1, false).unwrap();
+        for (buffers, dictionary) in [(0, false), (2, false), (1, true)] {
+            let error = validate_chunked_compression(&values, buffers, dictionary).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("one value buffer and no dictionary")
+            );
+        }
+        for bits in [0, 1, 128] {
+            let error = validate_chunked_compression(&encoding(bits), 1, false).unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }));
+            assert!(error.to_string().contains("invalid physical width"));
+        }
+        for position in [
+            EncodingPosition::OptionalPayloadBlock,
+            EncodingPosition::BufferBackedBlock,
+            EncodingPosition::PerValue,
+        ] {
+            let error = validate_compressive_encoding(&values, position).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(position.name()));
+        }
+        let nested = lance_encoding::format::EncodingUtils::fsl(2, false, values);
+        let error = validate_chunked_compression(&nested, 1, false).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("requires direct chunked values"));
     }
 
     #[rstest::rstest]

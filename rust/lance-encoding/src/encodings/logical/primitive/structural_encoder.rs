@@ -41,7 +41,7 @@ use crate::encoder::{
 };
 use crate::encodings::logical::primitive::fullzip::{PerValueCompressor, PerValueDataBlock};
 use crate::encodings::logical::primitive::miniblock::{
-    MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext,
+    MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockLevelSizes,
 };
 use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
 use crate::format::metadata::CompressiveEncoding;
@@ -229,6 +229,38 @@ struct CompressedLevels {
     data: Vec<CompressedLevelsChunk>,
     compression: CompressiveEncoding,
     rep_index: Option<LanceBuffer>,
+}
+
+impl CompressedLevels {
+    fn aligned_chunk_bytes(&self) -> u64 {
+        self.data
+            .iter()
+            .map(|chunk| chunk.data.len().next_multiple_of(MINIBLOCK_ALIGNMENT) as u64)
+            .sum()
+    }
+}
+
+struct MiniBlockLevels {
+    repetition: Option<CompressedLevels>,
+    definition: Option<CompressedLevels>,
+}
+
+impl MiniBlockLevels {
+    fn sizes(&self) -> MiniBlockLevelSizes {
+        MiniBlockLevelSizes {
+            chunk_bytes: self
+                .repetition
+                .iter()
+                .chain(self.definition.iter())
+                .map(CompressedLevels::aligned_chunk_bytes)
+                .sum(),
+            repetition_index_bytes: self
+                .repetition
+                .as_ref()
+                .and_then(|rep| rep.rep_index.as_ref())
+                .map_or(0, |index| index.len() as u64),
+        }
+    }
 }
 
 struct SerializedMiniBlockPage {
@@ -647,20 +679,42 @@ impl PrimitiveStructuralEncoder {
         })
     }
 
+    fn compress_miniblock_levels(
+        repdef: &SerializedRepDefs,
+        compression_strategy: &dyn CompressionStrategy,
+        counts: impl ExactSizeIterator<Item = u64> + Clone,
+    ) -> Result<MiniBlockLevels> {
+        let max_rep = repdef.def_meaning.iter().filter(|l| l.is_list()).count() as u16;
+        let repetition = repdef
+            .rep_slicer()
+            .map(|slicer| {
+                Self::compress_levels(slicer, compression_strategy, counts.clone(), max_rep)
+            })
+            .transpose()?;
+        let definition = repdef
+            .def_slicer()
+            .map(|slicer| Self::compress_levels(slicer, compression_strategy, counts, 0))
+            .transpose()?;
+        Ok(MiniBlockLevels {
+            repetition,
+            definition,
+        })
+    }
+
     /// Compresses a buffer of levels into chunks
     ///
     /// If these are repetition levels then we also calculate the repetition index here (that
     /// is the third return value)
     fn compress_levels(
         mut levels: RepDefSlicer<'_>,
-        num_elements: u64,
         compression_strategy: &dyn CompressionStrategy,
-        chunks: &[MiniBlockChunk],
+        counts: impl ExactSizeIterator<Item = u64>,
         // This will be 0 if we are compressing def levels
         max_rep: u16,
     ) -> Result<CompressedLevels> {
+        let num_chunks = counts.len();
         let mut rep_index = if max_rep > 0 {
-            Vec::with_capacity(chunks.len())
+            Vec::with_capacity(num_chunks * 2)
         } else {
             vec![]
         };
@@ -684,13 +738,11 @@ impl PrimitiveStructuralEncoder {
             compression_strategy.create_block_compressor(&levels_field, &levels_block)?;
         let mut compressor_desc = None;
         // Compress blocks of levels (sized according to the chunks)
-        let mut level_chunks = Vec::with_capacity(chunks.len());
-        let mut values_counter = 0;
-        for (chunk_idx, chunk) in chunks.iter().enumerate() {
-            let chunk_num_values = chunk.num_values(values_counter, num_elements);
+        let mut level_chunks = Vec::with_capacity(num_chunks);
+        for (chunk_idx, chunk_num_values) in counts.enumerate() {
             debug_assert!(chunk_num_values > 0);
-            values_counter += chunk_num_values;
-            let chunk_levels = if chunk_idx < chunks.len() - 1 {
+            let is_final_chunk = chunk_idx + 1 == num_chunks;
+            let chunk_levels = if !is_final_chunk {
                 levels.slice_next(chunk_num_values as usize)
             } else {
                 levels.slice_rest()
@@ -712,7 +764,7 @@ impl PrimitiveStructuralEncoder {
                 // We skip 1 here because a max_rep at spot 0 doesn't count as a finished list (we
                 // will count it in the previous chunk)
                 let mut num_rows = rep_values.iter().skip(1).filter(|v| **v == max_rep).count();
-                let num_leftovers = if chunk_idx < chunks.len() - 1 {
+                let num_leftovers = if !is_final_chunk {
                     rep_values
                         .iter()
                         .rev()
@@ -737,7 +789,7 @@ impl PrimitiveStructuralEncoder {
                     }
                 }
 
-                if chunk_idx == chunks.len() - 1 {
+                if is_final_chunk {
                     // The final list
                     num_rows += 1;
                 }
@@ -1160,41 +1212,57 @@ impl PrimitiveStructuralEncoder {
         let support_large_chunk = miniblock_chunk_size == MiniblockChunkSize::U32;
         let compression_context =
             MiniBlockCompressionContext::new(common_chunk_buffers, support_large_chunk, true);
-        let (compressed_data, value_encoding) = compressor.compress(compression_context, data)?;
+        let mut sized_levels = Vec::<(u64, MiniBlockLevels)>::new();
+        let (compressed_data, value_encoding) = if common_chunk_buffers == 0 {
+            compressor.compress(compression_context, data)?
+        } else {
+            compressor.compress_with_level_sizes(compression_context, data, &mut |stride| {
+                let stride = num_items.min(stride);
+                if let Some((_, levels)) = sized_levels.iter().find(|(count, _)| *count == stride) {
+                    return Ok(levels.sizes());
+                }
+                let counts = (0..num_items.div_ceil(stride) as usize)
+                    .map(|i| stride.min(num_items - (i as u64 * stride)));
+                let levels =
+                    Self::compress_miniblock_levels(&repdef, compression_strategy, counts)?;
+                let sizes = levels.sizes();
+                sized_levels.push((stride, levels));
+                Ok(sizes)
+            })?
+        };
 
-        let max_rep = repdef.def_meaning.iter().filter(|l| l.is_list()).count() as u16;
-
-        let mut compressed_rep = repdef
-            .rep_slicer()
-            .map(|rep_slicer| {
-                Self::compress_levels(
-                    rep_slicer,
-                    num_items,
-                    compression_strategy,
-                    &compressed_data.chunks,
-                    max_rep,
-                )
-            })
-            .transpose()?;
+        // Reuse the structural streams if the compressor compared this partition.
+        let chunks = compressed_data.chunks.as_slice();
+        let nonfinal = &chunks[..chunks.len().saturating_sub(1)];
+        let stride = nonfinal
+            .first()
+            .map_or(num_items, |first| 1 << first.log_num_values);
+        let uniform = nonfinal
+            .iter()
+            .all(|chunk| 1 << chunk.log_num_values == stride);
+        let cached = sized_levels
+            .into_iter()
+            .find_map(|(count, levels)| (uniform && count == stride).then_some(levels));
+        let MiniBlockLevels {
+            repetition: mut compressed_rep,
+            definition: mut compressed_def,
+        } = if let Some(levels) = cached {
+            levels
+        } else {
+            let mut values_before = 0;
+            let counts = chunks.iter().map(move |chunk| {
+                let count = chunk.num_values(values_before, num_items);
+                values_before += count;
+                count
+            });
+            Self::compress_miniblock_levels(&repdef, compression_strategy, counts)?
+        };
 
         let (rep_index, rep_index_depth) =
             match compressed_rep.as_mut().and_then(|cr| cr.rep_index.as_mut()) {
                 Some(rep_index) => (Some(rep_index.clone()), 1),
                 None => (None, 0),
             };
-
-        let mut compressed_def = repdef
-            .def_slicer()
-            .map(|def_slicer| {
-                Self::compress_levels(
-                    def_slicer,
-                    num_items,
-                    compression_strategy,
-                    &compressed_data.chunks,
-                    /*max_rep=*/ 0,
-                )
-            })
-            .transpose()?;
 
         // TODO: Parquet sparsely encodes values here.  We could do the same but
         // then we won't have log2 values per chunk.  This means more metadata

@@ -17,6 +17,8 @@ use crate::constants::{
     STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
 };
 use crate::decoder::{PageEncoding, PageInfo};
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::integer_bitpacking::validate_leaf_type;
 use crate::format::planar::from_dense_execution;
 use crate::repdef::NormalizedStructuralPlan;
 use arrow_array::{Array, ArrayRef, cast::AsArray};
@@ -353,6 +355,8 @@ pub(super) fn validate_page(
                 .compression
                 .as_ref()
                 .ok_or_else(|| Error::invalid_input("Planar chunked compression is missing"))?;
+            #[cfg(feature = "bitpacking")]
+            validate_leaf_type(compression, &field.data_type())?;
             let decoder =
                 decompressors.create_miniblock_decompressor(compression, decompressors)?;
             if v.num_buffers != decoder.num_buffers() as u64 {

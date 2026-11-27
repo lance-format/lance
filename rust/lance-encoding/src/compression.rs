@@ -20,6 +20,10 @@ use crate::encodings::physical::axis_delta::AxisDeltaDecompressor;
 pub use crate::encodings::physical::axis_delta::try_tensor_per_value;
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::bitpacking::{InlineBitpacking, OutOfLineBitpacking};
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::integer_bitpacking::{
+    IntegerMiniBlockCompressor, IntegerMiniBlockDecompressor, physical_width,
+};
 #[cfg(feature = "pcodec")]
 use crate::encodings::physical::pcodec::{PcodecMiniBlockDecompressor, PcodecMiniBlockEncoder};
 use crate::{
@@ -834,6 +838,27 @@ pub fn try_bitpacking_miniblock(data: &DataBlock) -> Option<Box<dyn MiniBlockCom
     try_bitpack_for_mini_block(data)
 }
 
+/// Consider unstable Lance 2.3 integer bitpacking in place of the default
+/// Flat or InlineBitpacking mini-block compressor. Explicit compression
+/// settings keep the selected compressor.
+pub fn with_integer_bitpacking_miniblock(
+    _field: &Field,
+    _data: &DataBlock,
+    _params: &CompressionFieldParams,
+    fallback: Box<dyn MiniBlockCompressor>,
+) -> Box<dyn MiniBlockCompressor> {
+    #[cfg(feature = "bitpacking")]
+    if _params.compression.is_none()
+        && _params.compression_level.is_none()
+        && _params.rle_threshold.is_none()
+        && let DataBlock::FixedWidth(data) = _data
+        && physical_width(&_field.data_type()).map(u64::from) == Some(data.bits_per_value)
+    {
+        return Box::new(IntegerMiniBlockCompressor { fallback });
+    }
+    fallback
+}
+
 /// Store fixed-width miniblock values without a value codec.
 pub fn try_raw_fixed_width_miniblock(data: &DataBlock) -> Option<Box<dyn MiniBlockCompressor>> {
     matches!(data, DataBlock::FixedWidth(_)).then(|| Box::new(ValueEncoder::default()) as _)
@@ -1514,6 +1539,14 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
             }
             #[cfg(not(feature = "bitpacking"))]
             Compression::InlineBitpacking(_) => Err(Error::not_supported_source(
+                "this runtime was not built with bitpacking support".into(),
+            )),
+            #[cfg(feature = "bitpacking")]
+            Compression::IntegerBitpacking(description) => Ok(Box::new(
+                IntegerMiniBlockDecompressor::new(description.bits_per_value)?,
+            )),
+            #[cfg(not(feature = "bitpacking"))]
+            Compression::IntegerBitpacking(_) => Err(Error::not_supported_source(
                 "this runtime was not built with bitpacking support".into(),
             )),
             Compression::Variable(variable) => Ok(Box::new(

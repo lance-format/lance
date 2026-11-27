@@ -16,7 +16,7 @@ use lance_encoding::{
         try_general_block, try_pcodec_miniblock, try_raw_block, try_raw_fixed_size_list_miniblock,
         try_raw_fixed_width_miniblock, try_raw_per_value, try_uncompressed_fixed_width_miniblock,
         try_variable_rle_block, try_variable_width_miniblock_with_generic_offsets,
-        try_variable_width_per_value,
+        try_variable_width_per_value, with_integer_bitpacking_miniblock,
     },
     compression_config::{CompressionFieldParams, CompressionParams},
     data::DataBlock,
@@ -94,10 +94,10 @@ impl CompressionStrategy for Strategy {
                 compressor
             } else if let Some(compressor) = try_child_rle_miniblock(data, &params) {
                 compressor
-            } else if let Some(compressor) = try_bitpacking_miniblock(data) {
-                compressor
-            } else if let Some(compressor) = try_raw_fixed_width_miniblock(data) {
-                compressor
+            } else if let Some(fallback) =
+                try_bitpacking_miniblock(data).or_else(|| try_raw_fixed_width_miniblock(data))
+            {
+                with_integer_bitpacking_miniblock(field, data, &params, fallback)
             } else if let Some(compressor) =
                 try_variable_width_miniblock_with_generic_offsets(field, data, &params)?
             {
