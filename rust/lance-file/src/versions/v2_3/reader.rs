@@ -525,6 +525,7 @@ mod grammar_tests {
     ]), [false, false, false, false, true])]
     #[case::range(EncodingUtils::range(32, 0, 1), [true, false, false, false, false])]
     #[case::monotonic_delta(EncodingUtils::delta(32, 0, flat(32)), [true, false, false, false, false])]
+    #[case::monotonic_delta_range(EncodingUtils::delta(32, 0, EncodingUtils::range(32, 0, 1)), [true, false, false, false, false])]
     #[case::axis_delta(axis_delta(), [false, false, false, true, false])]
     #[case::missing(CompressiveEncoding::default(), [false; 5])]
     fn codec_roots_match_decoder_contracts(
@@ -638,6 +639,10 @@ mod grammar_tests {
     #[case::buffer_monotonic_delta(
         EncodingPosition::BufferBackedBlock,
         general(EncodingUtils::delta(32, 0, flat(32)))
+    )]
+    #[case::buffer_fsl_range(
+        EncodingPosition::BufferBackedBlock,
+        EncodingUtils::fsl(1, false, EncodingUtils::range(32, 0, 1))
     )]
     #[case::miniblock_fsst(EncodingPosition::MiniBlock, EncodingUtils::fsst(flat(32), vec![1]))]
     #[case::miniblock_split(
