@@ -22,9 +22,10 @@ pub use lance_encoding::decoder::FilterExpression;
 use lance_encoding::{
     EncodingsIo,
     decoder::{
-        ColumnInfo, DecoderConfig, DecoderPlugins, ListReadMode, PageEncoding, PageInfo,
-        ReadBatchTask, RequestedRows, ReusableStructuralScheduler, SchedulerDecoderConfig,
-        StructuralPageSchedulerPool, byte_view_schema, schedule_and_decode_blocking,
+        ColumnInfo, DecodeResources, DecoderConfig, DecoderPlugins, ListReadMode, PageEncoding,
+        PageInfo, ReadBatchTask, RequestedRows, ReusableStructuralScheduler,
+        SchedulerDecoderConfig, StructuralPageSchedulerPool, byte_view_schema,
+        schedule_and_decode_blocking,
     },
     encoder::EncodedBatch,
 };
@@ -2447,6 +2448,18 @@ impl DecodeEngine {
         batch_size: u32,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
+        self.read_plan_tasks_with_resources(plan, params, batch_size, filter, None)
+            .await
+    }
+
+    async fn read_plan_tasks_with_resources(
+        &self,
+        plan: &CachedProjectionPlan,
+        params: ReadBatchParams,
+        batch_size: u32,
+        filter: FilterExpression,
+        resources: Option<DecodeResources>,
+    ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
         let tasks = if let Some(scheduler) = &plan.scheduler {
             let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
             let filter = if matches!(params, ReadBatchParams::Indices(_)) {
@@ -2455,12 +2468,13 @@ impl DecodeEngine {
                 filter
             };
             scheduler
-                .schedule_and_decode(
+                .schedule_and_decode_with_resources(
                     requested_rows,
                     filter,
                     batch_size,
                     self.options.batch_size_bytes,
                     self.scheduler.clone(),
+                    resources,
                 )
                 .await
         } else {
@@ -2470,6 +2484,7 @@ impl DecodeEngine {
                 plan.prepared.clone(),
                 plan.read_len,
                 filter,
+                resources,
             )
             .await
         }
@@ -2699,6 +2714,7 @@ impl DecodeEngine {
         batch_size: u32,
         prepared: PreparedProjection,
         filter: FilterExpression,
+        resources: Option<DecodeResources>,
     ) -> Result<BoxStream<'static, ReadBatchTask>> {
         FileReader::do_read_ranges(
             prepared.column_infos,
@@ -2712,6 +2728,7 @@ impl DecodeEngine {
             self.options.decoder_config.clone(),
             self.options.batch_size_bytes,
             self.v20_codec_pool_budget,
+            resources,
         )
         .await
     }
@@ -2723,6 +2740,7 @@ impl DecodeEngine {
         prepared: PreparedProjection,
         read_len: u64,
         filter: FilterExpression,
+        resources: Option<DecodeResources>,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
         let verify_bound = |params: &ReadBatchParams, bound: u64, inclusive: bool| {
             if bound > read_len || (bound == read_len && inclusive) {
@@ -2733,6 +2751,11 @@ impl DecodeEngine {
                 Ok(())
             }
         };
+        if resources.is_some() && !matches!(params, ReadBatchParams::Ranges(_)) {
+            return Err(Error::not_supported(
+                "accounted decoding requires a range list",
+            ));
+        }
         match &params {
             ReadBatchParams::Indices(indices) => {
                 for idx in indices {
@@ -2766,7 +2789,7 @@ impl DecodeEngine {
                     verify_bound(&params, range.end, false)?;
                     ranges_u64.push(range.start..range.end);
                 }
-                self.read_ranges(ranges_u64, batch_size, prepared, filter)
+                self.read_ranges(ranges_u64, batch_size, prepared, filter, resources)
                     .await
             }
             ReadBatchParams::RangeFrom(range) => {
@@ -2788,6 +2811,10 @@ impl DecodeEngine {
 }
 
 impl ProjectedFileReader {
+    pub(crate) fn base_projection(&self) -> &ReaderProjection {
+        &self.core.base_projection
+    }
+
     /// Returns a clone of this reader using a different scheduler.
     pub fn with_scheduler(&self, scheduler: Arc<dyn EncodingsIo>) -> Self {
         Self {
@@ -3330,6 +3357,20 @@ impl ProjectedFileReader {
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
+        self.read_tasks_with_resources(params, batch_size, projection, filter, None)
+            .await
+    }
+
+    /// Read a structural range list with an optional pre-admitted backing owner.
+    #[doc(hidden)]
+    pub async fn read_tasks_with_resources(
+        &self,
+        params: ReadBatchParams,
+        batch_size: u32,
+        projection: Option<ReaderProjection>,
+        filter: FilterExpression,
+        resources: Option<DecodeResources>,
+    ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
         Box::pin(async move {
             let expand_blobs = matches!(
                 &self.core.metadata_provider,
@@ -3337,7 +3378,7 @@ impl ProjectedFileReader {
             );
             let plan = self.core.resolve_plan(projection, expand_blobs).await?;
             self.core
-                .read_plan_tasks(&plan, params, batch_size, filter)
+                .read_plan_tasks_with_resources(&plan, params, batch_size, filter, resources)
                 .await
         })
         .await
