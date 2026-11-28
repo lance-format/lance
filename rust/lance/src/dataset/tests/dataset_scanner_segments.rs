@@ -9,13 +9,15 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt64Type};
 use arrow_array::{Array, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, RecordBatch};
 use lance_arrow::FixedSizeListArrayExt;
+use lance_core::cache::CacheSnapshotMode;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
-use lance_index::scalar::FullTextSearchQuery;
+use lance_index::scalar::btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeParameters};
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::query::PhraseQuery;
+use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery, ScalarIndexParams};
 use lance_index::vector::DIST_COL;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
@@ -347,6 +349,135 @@ async fn test_full_snapshot_prefilter_execution_metrics(
     ] {
         let value = summary.all_times.get(name).copied().unwrap_or_default();
         assert_eq!(value > 0, filtered, "{name}: {value}");
+    }
+}
+
+#[tokio::test]
+async fn test_ann_btree_prefilter_caches_repeated_result() {
+    const ROWS_PER_PAGE: u64 = 8;
+    let mut dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "vec",
+            array::cycle_vec(array::step::<Float32Type>(), 2.into()),
+        )
+        .into_ram_dataset_with_params(
+            FragmentCount::from(2),
+            FragmentRowCount::from(520),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 520,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree).with_params(
+        &serde_json::to_value(BTreeParameters {
+            zone_size: Some(ROWS_PER_PAGE),
+            range_id: None,
+        })
+        .unwrap(),
+    );
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_btree".to_owned()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    let btree = dataset.load_indices_by_name("id_btree").await.unwrap();
+    assert_eq!(btree.len(), 1);
+    assert_eq!(btree[0].index_version, BTREE_ROW_ADDR_DOMAIN_VERSION as i32);
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, MetricType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let session = dataset.session();
+    let query = Float32Array::from(vec![14.0, 15.0]);
+    let mut previous_output = None;
+    let mut previous_page_lookups = 0;
+    // Visit the same 129-page range three times: observe, admit, reuse.
+    for (hits, misses, entries) in [(0, 1, 0), (0, 2, 1), (1, 2, 1)] {
+        let mut scan = dataset.scan();
+        scan.project(&["id"]).unwrap();
+        scan.filter("id >= 8").unwrap();
+        scan.prefilter(true)
+            .nearest("vec", &query, 10)
+            .unwrap()
+            .nprobes(1)
+            .with_row_id();
+        if misses == 1 {
+            let plan = scan.explain_plan(false).await.unwrap();
+            assert!(
+                plan.contains("ANNIvf") && plan.contains("ScalarIndexQuery"),
+                "{plan}"
+            );
+        }
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values(),
+            &(8..18).collect::<Vec<_>>()
+        );
+        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+        let distance_bits = batch[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .values()
+            .iter()
+            .map(|distance| distance.to_bits())
+            .collect::<Vec<_>>();
+        let output = (row_ids, distance_bits);
+        if let Some(previous) = &previous_output {
+            assert_eq!(&output, previous);
+        }
+        previous_output = Some(output);
+
+        let by_type = session
+            .cache_diagnostics_by_type(CacheSnapshotMode::Refreshed)
+            .await
+            .index
+            .by_type
+            .unwrap();
+        let result = by_type
+            .activity
+            .iter()
+            .find(|item| item.type_name == "BTreeQueryResult")
+            .expect("the predicate must reach result-cache lookup");
+        assert_eq!(
+            (result.activity.hits, result.activity.misses),
+            (hits, misses)
+        );
+        let result_entries = by_type
+            .occupancy
+            .unwrap()
+            .types
+            .iter()
+            .find(|item| item.type_name == "BTreeQueryResult")
+            .map_or(0, |item| item.num_entries);
+        assert_eq!(result_entries, entries);
+
+        let page = by_type
+            .activity
+            .iter()
+            .find(|item| item.type_name == "BTreePage")
+            .unwrap();
+        let page_lookups = page.activity.hits + page.activity.misses;
+        if hits == 0 {
+            assert!(page_lookups - previous_page_lookups >= 128);
+        } else {
+            assert_eq!(page_lookups, previous_page_lookups);
+        }
+        previous_page_lookups = page_lookups;
     }
 }
 

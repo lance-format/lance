@@ -9691,6 +9691,7 @@ mod tests {
             .expect("index should be served from the cache");
         let from_cache = from_cache.as_any().downcast_ref::<BTreeIndex>().unwrap();
         assert!(Arc::ptr_eq(&from_cache.page_lookup, &index.page_lookup));
+        assert!(Arc::ptr_eq(&from_cache.result_cache, &index.result_cache));
         assert_eq!(from_cache.data_type, arrow_schema::DataType::Int32);
     }
 
