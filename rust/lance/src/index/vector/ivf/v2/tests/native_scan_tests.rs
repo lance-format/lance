@@ -671,6 +671,72 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
     }
 }
 
+#[tokio::test]
+async fn eager_rq_filtered_scores_follow_stable_ids_after_compaction() {
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = native_fixture_with_stable_ids(dir.as_str(), true).await;
+    assert!(dataset.manifest().uses_stable_row_ids());
+    let predicate = "i % 3 != 1";
+    let allowed = super::row_ids_matching(&dataset, predicate).await;
+    let expected_live =
+        super::row_ids_matching(&dataset, "i % 3 != 1 AND i % 5 != 0 AND i % 11 != 2").await;
+    dataset.delete("i % 5 = 0").await.unwrap();
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(dataset.fragments().len(), 1);
+    dataset.delete("i % 11 = 2").await.unwrap();
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(
+        super::row_ids_matching(&dataset, predicate).await,
+        expected_live
+    );
+    let indices = dataset.load_indices().await.unwrap();
+    let index = dataset
+        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+
+    // Score every indexed row before intersecting with the table scan. This
+    // reference neither builds an offset mask nor uses a heap threshold.
+    let query = lazy_test_query(
+        batch["vector"].as_fixed_size_list().value(2),
+        batch.num_rows(),
+        4,
+    );
+    let universe = search_global(&index, &query, Arc::new(NoFilter))
+        .await
+        .unwrap();
+    let mask = Arc::new(RowAddrMask::AllowList(allowed.into_iter().collect()));
+    let filter = DatasetPreFilter::new_with_filter_future(
+        Arc::new(dataset),
+        &indices,
+        Some(async move { Ok(mask) }.boxed()),
+    );
+    let actual = search_global(&index, &query, Arc::new(filter))
+        .await
+        .unwrap();
+    // A global heap batch has no output ordering. Rank by score and use row
+    // ID to break ties, retaining every score bit for comparison.
+    let ranked = |batch: &RecordBatch| {
+        let (ids, scores) = result_bits(batch);
+        ids.into_iter()
+            .zip(scores)
+            .sorted_unstable_by(|(id_a, a), (id_b, b)| {
+                f32::from_bits(*a)
+                    .total_cmp(&f32::from_bits(*b))
+                    .then(id_a.cmp(id_b))
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = ranked(&universe)
+        .into_iter()
+        .filter(|(id, _)| expected_live.contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), expected_live.len());
+    assert_eq!(ranked(&actual), expected);
+}
+
 #[derive(Debug, Clone, Copy)]
 enum FragmentReuseFilter {
     Unfiltered,

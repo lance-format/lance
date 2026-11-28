@@ -234,6 +234,37 @@ pub trait DistCalculator {
         accumulate_distances_into_heap(k, lower_bound, upper_bound, row_id, mask, res, dists);
     }
 
+    /// Score the offsets that the partition prefilter selected. Keeping the
+    /// offsets separate from their row IDs lets block scorers skip ineligible
+    /// lanes before fetching IDs or updating a shared heap.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_selected_topk_with_scratch(
+        &self,
+        k: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        offsets: &[u32],
+        row_id: impl Fn(u32) -> u64,
+        res: &mut BinaryHeap<OrderedNode<u64>>,
+        dists: &mut Vec<f32>,
+        u16_scratch: &mut Vec<u16>,
+        u8_scratch: &mut Vec<u8>,
+        u32_scratch: &mut Vec<u32>,
+    ) {
+        self.accumulate_filtered_topk_with_scratch(
+            k,
+            lower_bound,
+            upper_bound,
+            offsets.iter().map(|&offset| (offset, row_id(offset))),
+            |_| true,
+            res,
+            dists,
+            u16_scratch,
+            u8_scratch,
+            u32_scratch,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn accumulate_filtered_topk_with_scratch(
         &self,
