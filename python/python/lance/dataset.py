@@ -5294,9 +5294,23 @@ class LanceDataset(pa.dataset.Dataset):
         refreshes this object to it. It is a no-op when the dataset already uses
         stable row IDs.
 
-        The migration is rejected while the dataset has secondary indices; drop
-        them first and recreate them afterwards. It also fails if a concurrent
-        write commits during the migration, so quiesce writers first.
+        Before calling it:
+
+        - Stop all index builds and index commits and keep them stopped until the
+          migration finishes; drop every secondary index and recreate it
+          afterwards. A build started on the old snapshot could otherwise commit
+          later with stale row addresses.
+        - Quiesce data writers. The migration is one atomic commit that is not
+          retried on a conflict; retry it yourself.
+        - If the current manifest has no writer version, first commit a no-op
+          ``delete("false")`` with this version of Lance and reopen the latest
+          version, so physical row counts are recomputed.
+
+        After migration, re-read ``_rowid`` from the dataset instead of reusing
+        IDs saved earlier: they were not stable and may differ.
+
+        See the `stable row ID migration protocol
+        <https://lance.org/format/table/row_id_lineage/#enabling-stable-row-ids>`_.
 
         Raises
         ------

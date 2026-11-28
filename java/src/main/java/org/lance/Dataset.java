@@ -822,9 +822,24 @@ public class Dataset implements Closeable {
    * this method does. It commits a new version and refreshes this dataset to it. It does nothing
    * when the dataset already uses stable row IDs.
    *
-   * <p>The migration is rejected while the dataset has secondary indices; drop them first and
-   * recreate them afterwards. It also fails if a concurrent write commits during the migration, so
-   * quiesce writers first.
+   * <p>Before calling it:
+   *
+   * <ul>
+   *   <li>Stop all index builds and index commits and keep them stopped until the migration
+   *       finishes; drop every secondary index and recreate it afterwards. A build started on the
+   *       old snapshot could otherwise commit later with stale row addresses.
+   *   <li>Quiesce data writers. The migration is one atomic commit that is not retried on a
+   *       conflict; retry it yourself.
+   *   <li>If the current manifest has no writer version, first commit a no-op {@code
+   *       delete("false")} with this version of Lance and reopen the latest version, so physical
+   *       row counts are recomputed.
+   * </ul>
+   *
+   * <p>After migration, re-read {@code _rowid} from the dataset instead of reusing IDs saved
+   * earlier: they were not stable and may differ.
+   *
+   * <p>See the stable row ID migration protocol at
+   * https://lance.org/format/table/row_id_lineage/#enabling-stable-row-ids.
    */
   public void migrateToStableRowIds() {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
