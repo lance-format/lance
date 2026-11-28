@@ -42,7 +42,7 @@ def main():
             oracle = live[np.argsort(np.square(vec[live].astype(np.float64) - 1).sum(1))[:5]]
             for toggle in ("0", "1"):
                 env = dict(os.environ, LANCE_EXPERIMENT_RESIDENT_EMPTY=toggle,
-                           LANCE_RQ_RESIDENT_COLUMNS="true")
+                           LANCE_RQ_RESIDENT_COLUMNS="on")
                 result = subprocess.check_output([sys.executable, __file__, str(p)], env=env)
                 assert json.loads(result) == oracle.tolist(), (stable, toggle, result, oracle)
             print(f"stable={stable} equals exact top five after deletes")
