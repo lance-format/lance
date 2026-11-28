@@ -3563,20 +3563,26 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             .load_partition_attached(partition_id, false, ResidentAttach::Copy, metrics)
             .await?;
         let store = &partition.storage;
-        let schema = store.schema();
-        let (schema, batches) = if with_vector {
-            let batches = store
-                .to_batches()?
-                .map(|batch| Ok(batch.project_by_schema(schema)?))
-                .collect();
-            (schema.clone(), batches)
+        let schema = if with_vector {
+            store.schema().clone()
         } else {
+            let schema = store.schema();
+            Arc::new(schema.project(&[schema.index_of(ROW_ID)?])?)
+        };
+        let batches = if !with_vector
+            && S::name() == HNSW::name()
+            && Q::quantization_type() == QuantizationType::Rabit
+        {
             // Export only row IDs. Serializing the vector store would repack
             // row-major RaBitQ graph signs just to discard them.
-            let schema = Arc::new(schema.project(&[schema.index_of(ROW_ID)?])?);
             let row_ids = UInt64Array::from(store.row_ids().copied().collect::<Vec<_>>());
             let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(row_ids)])?;
-            (schema, vec![Ok(batch)])
+            vec![Ok(batch)]
+        } else {
+            store
+                .to_batches()?
+                .map(|batch| Ok(batch.project_by_schema(&schema)?))
+                .collect()
         };
 
         let stream = RecordBatchStreamAdapter::new(schema, stream::iter(batches));

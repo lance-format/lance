@@ -87,5 +87,8 @@ async fn hnsw_rabit_partition_row_ids_match_full_export() {
     assert_eq!(ids.len(), 1);
     assert_eq!(ids[0].num_columns(), 1);
     assert_eq!(ids[0].num_rows(), 96);
-    assert_eq!(ids[0][ROW_ID], full[0][ROW_ID]);
+    assert_eq!(
+        ids[0][ROW_ID].as_primitive::<UInt64Type>(),
+        full[0][ROW_ID].as_primitive::<UInt64Type>()
+    );
 }
