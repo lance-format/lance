@@ -1,0 +1,60 @@
+name: Filtered RaBitQ parity
+on:
+  push:
+    branches: [yang/rq-track-a-validation-1129]
+permissions:
+  contents: read
+jobs:
+  characterize:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-8x
+            arch: x86_64
+            digest: ca95f28c77711845c0455839792ca3f3070bdf007979ab75bf7e10c03b07fe3f
+          - runner: ubuntu-24.04-arm64-8x
+            arch: aarch64
+            digest: 92e5554096a9b0c083aaf3d461262d31e3f7a0aa3d38ed2972c62c2b9a953c41
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: df9cc47cb27c9798a089948904c7687860964487
+      - name: Install repository-pinned Rust components
+        run: rustup component add rustfmt clippy
+      - name: Apply upstream x86 test flags
+        if: runner.arch == 'X64'
+        run: echo 'RUSTFLAGS=-D warnings' >> "$GITHUB_ENV"
+      - name: Configure pinned mbx shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fLsS https://github.com/jdx/mr-boxington/releases/download/v1.29.1/mbx-${{ matrix.arch }}-unknown-linux-gnu.tar.gz -o /tmp/mbx.tar.gz
+          echo '${{ matrix.digest }}  /tmp/mbx.tar.gz' | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/mbx.tar.gz -C "$HOME/.local/bin" mbx
+          "$HOME/.local/bin/mbx" setup --yes
+          echo "$HOME/.local/share/mbx/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Verify source and Cargo environment
+        run: |
+          test "$(git rev-parse HEAD)" = df9cc47cb27c9798a089948904c7687860964487
+          test "$(command -v cargo)" = "$HOME/.local/share/mbx/bin/cargo"
+          cargo --version
+          rustc --version
+      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Check filtered and dense scoring
+        run: |
+          cargo test --locked --profile ci -p lance-index --features lance-io/huggingface,lance-io/default --lib vector::bq::
+          cargo test --locked --profile ci -p lance-index --features lance-io/huggingface,lance-io/default --lib vector::flat::index::
+      - name: Verify remapping with masks after deletions
+        run: |
+          cargo test --locked --profile ci -p lance --lib test_native_strategy_scoring_through_fragment_reuse
+          cargo test --locked --profile ci -p lance --lib eager_rq_filtered_scores_follow_stable_ids_after_compaction
