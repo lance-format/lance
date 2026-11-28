@@ -623,10 +623,7 @@ fn json_extract_typed_udf(
         vec![DataType::LargeBinary, DataType::Utf8],
         return_type,
         Volatility::Immutable,
-        Arc::new(move |args: &[ColumnarValue]| {
-            let arrays = common::columnar_to_arrays(args);
-            Ok(ColumnarValue::Array(extract(&arrays)?))
-        }),
+        Arc::new(move |args: &[ColumnarValue]| common::invoke_columnar(args, extract)),
     )
 }
 
@@ -1369,6 +1366,79 @@ mod tests {
         for i in cases.len()..cases.len() + 2 {
             assert!(strings.is_null(i) && ints.is_null(i) && floats.is_null(i) && bools.is_null(i));
         }
+        Ok(())
+    }
+
+    fn invoke_udf(
+        udf: &ScalarUDF,
+        args: Vec<ColumnarValue>,
+        number_rows: usize,
+    ) -> Result<ColumnarValue> {
+        let arg_fields = args
+            .iter()
+            .map(|arg| Arc::new(arrow_schema::Field::new("arg", arg.data_type(), true)))
+            .collect();
+        udf.invoke_with_args(datafusion_expr::ScalarFunctionArgs {
+            args,
+            arg_fields,
+            number_rows,
+            return_field: Arc::new(arrow_schema::Field::new(
+                "result",
+                udf.return_type(&[DataType::LargeBinary, DataType::Utf8])?,
+                true,
+            )),
+            config_options: Arc::new(Default::default()),
+        })
+    }
+
+    #[rstest::rstest]
+    #[case::string(json_extract_string_udf(), DataType::Utf8)]
+    #[case::int(json_extract_int_udf(), DataType::Int64)]
+    #[case::float(json_extract_float_udf(), DataType::Float64)]
+    #[case::bool(json_extract_bool_udf(), DataType::Boolean)]
+    fn test_json_extract_typed_udfs_columnar_shapes(
+        #[case] udf: ScalarUDF,
+        #[case] expected_type: DataType,
+    ) -> Result<()> {
+        let doc = create_test_jsonb(r#"{"a":1,"b":2,"c":3}"#);
+        let scalar_doc = || ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(doc.clone())));
+
+        // A scalar document with a path column yields one value per path.
+        let paths = ColumnarValue::Array(Arc::new(StringArray::from(vec!["$.a", "$.b", "$.c"])));
+        let ColumnarValue::Array(result) = invoke_udf(&udf, vec![scalar_doc(), paths], 3)? else {
+            panic!("expected array")
+        };
+        assert_eq!(result.len(), 3);
+        assert_eq!(result.data_type(), &expected_type);
+
+        // Two scalar arguments yield a scalar of the declared type.
+        let path = ColumnarValue::Scalar(ScalarValue::Utf8(Some("$.a".into())));
+        let ColumnarValue::Scalar(result) = invoke_udf(&udf, vec![scalar_doc(), path], 1)? else {
+            panic!("expected scalar")
+        };
+        assert_eq!(result.data_type(), expected_type);
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_extract_int_scalar_document_changing_paths() -> Result<()> {
+        let doc = create_test_jsonb(r#"{"a":1,"b":2,"c":3}"#);
+        let paths = ColumnarValue::Array(Arc::new(StringArray::from(vec!["$.a", "$.b", "$.c"])));
+        let ColumnarValue::Array(result) = invoke_udf(
+            &json_extract_int_udf(),
+            vec![
+                ColumnarValue::Scalar(ScalarValue::LargeBinary(Some(doc))),
+                paths,
+            ],
+            3,
+        )?
+        else {
+            panic!("expected array")
+        };
+        assert_eq!(
+            result.as_any().downcast_ref::<Int64Array>().unwrap(),
+            &Int64Array::from(vec![1, 2, 3])
+        );
         Ok(())
     }
 
