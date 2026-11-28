@@ -1363,12 +1363,7 @@ public class Dataset implements Closeable {
   }
 
   private Dataset initializeIndependentDataset(Dataset result) {
-    if (allocatorOwners != null || allocator == null) {
-      result.allocator = new RootAllocator(Long.MAX_VALUE);
-      result.allocatorOwners = new AtomicInteger(1);
-    } else {
-      result.shareAllocator(this);
-    }
+    result.initializeDerivedAllocator(this, true);
     result.initializeSession();
     return result;
   }
