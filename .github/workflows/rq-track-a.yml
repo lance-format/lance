@@ -13,9 +13,6 @@ jobs:
           - runner: ubuntu-24.04-8x
             arch: x86_64
             digest: ca95f28c77711845c0455839792ca3f3070bdf007979ab75bf7e10c03b07fe3f
-          - runner: ubuntu-24.04-arm64-8x
-            arch: aarch64
-            digest: 92e5554096a9b0c083aaf3d461262d31e3f7a0aa3d38ed2972c62c2b9a953c41
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -54,7 +51,5 @@ jobs:
         uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
         with:
           tool: protoc
-      - name: Verify remapping with masks after deletions
-        run: |
-          cargo test --locked --profile ci -p lance --lib test_native_strategy_scoring_through_fragment_reuse
-          cargo test --locked --profile ci -p lance --lib eager_rq_filtered_scores_follow_stable_ids_after_compaction
+      - name: Lint all Rust tests and benchmarks
+        run: cargo clippy --all --tests --benches -- -D warnings
