@@ -4,7 +4,10 @@
 //! Feature flags
 
 use crate::format::{IndexMetadata, Manifest};
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{
+    Error, Result,
+    datatypes::{Schema, first_decimal32_or_decimal64_field},
+};
 
 /// Fragments may contain deletion files, which record the tombstones of
 /// soft-deleted rows.
@@ -170,11 +173,10 @@ pub const FLAG_DELETION_FILE_PATHS: u64 = 1 << 21;
 /// `supported_flags_when`, so it refuses to write a table that sets it.
 pub const FLAG_BTREE_KEY_LAYOUT: u64 = 1 << 22;
 /// The schema contains, or a snapshot this one derives from contained, a
-/// `decimal:32` or `decimal:64` field, or a `fixed_size_list` of them. Both
-/// feature words must carry it.
-///
-/// Reserved ahead of its implementation. This build masks the bit out in
-/// `supported_flags_when`, so it refuses to read or write a table that sets it.
+/// `decimal:32` or `decimal:64` field, or a `fixed_size_list` of them. Released
+/// builds cannot parse these logical types, and this bit makes them refuse the
+/// table instead of failing on the schema or appending rows that leave the
+/// fields null. Paired and sticky.
 pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// The first bit that is unknown as a feature flag
 pub const FLAG_UNKNOWN: u64 = 1 << 24;
@@ -212,7 +214,8 @@ const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
     | FLAG_MANAGED_BLOBS
-    | FLAG_ZONE_WRITE_SEEDS;
+    | FLAG_ZONE_WRITE_SEEDS
+    | FLAG_DECIMAL32_AND_DECIMAL64;
 pub(crate) const STICKY_READER_FLAGS: u64 = STICKY_PAIRED_FLAGS;
 pub(crate) const STICKY_WRITER_FLAGS: u64 =
     STICKY_PAIRED_FLAGS | FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS;
@@ -480,6 +483,11 @@ pub fn apply_feature_flags(
     }
     manifest.writer_feature_flags |= deletion_file_paths_writer;
 
+    if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
+        manifest.reader_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
+        manifest.writer_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
+    }
+
     // If any fragment has row ids, they must all have row ids.
     let has_row_ids = manifest
         .fragments
@@ -727,7 +735,6 @@ fn supported_flags_when(
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
-    mark_supported(&mut supported, FLAG_DECIMAL32_AND_DECIMAL64, false);
     supported
 }
 
@@ -1030,32 +1037,6 @@ mod tests {
     }
 
     #[test]
-    fn test_decimal32_and_decimal64_flag_is_reserved() {
-        assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert!(!can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
-        assert!(!can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
-        let mut manifest = empty_manifest();
-        manifest.reader_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
-        manifest.writer_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
-        let error = ensure_can_read_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-        let error = ensure_can_write_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-
-        for (reader, writer) in [
-            (FLAG_DECIMAL32_AND_DECIMAL64, 0),
-            (0, FLAG_DECIMAL32_AND_DECIMAL64),
-        ] {
-            let mut manifest = empty_manifest();
-            manifest.reader_feature_flags = reader;
-            manifest.writer_feature_flags = writer;
-            let error = validate_paired_feature_flags(&manifest).unwrap_err();
-            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
-            assert!(error.to_string().contains("Decimal32/Decimal64"), "{error}");
-        }
-    }
-
-    #[test]
     fn test_btree_key_layout_flag_fences_writes_without_blocking_reads() {
         let mut manifest = empty_manifest();
         manifest.writer_feature_flags = FLAG_BTREE_KEY_LAYOUT;
@@ -1160,6 +1141,48 @@ mod tests {
         inherit_sticky_feature_flags(&mut destination, &manifest).unwrap();
         assert_eq!(destination.reader_feature_flags, FLAG_ZONE_WRITE_SEEDS);
         assert_eq!(destination.writer_feature_flags, FLAG_ZONE_WRITE_SEEDS);
+    }
+
+    #[test]
+    fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
+        assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
+        assert_eq!(FLAG_UNKNOWN, 1 << 24);
+        assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
+        assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
+
+        let mut manifest = empty_manifest();
+        manifest.reader_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
+        manifest.writer_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
+        apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert_eq!(manifest.reader_feature_flags, FLAG_DECIMAL32_AND_DECIMAL64);
+        assert_eq!(manifest.writer_feature_flags, FLAG_DECIMAL32_AND_DECIMAL64);
+        let mut destination = empty_manifest();
+        inherit_sticky_feature_flags(&mut destination, &manifest).unwrap();
+        assert_eq!(
+            destination.reader_feature_flags,
+            FLAG_DECIMAL32_AND_DECIMAL64
+        );
+        assert_eq!(
+            destination.writer_feature_flags,
+            FLAG_DECIMAL32_AND_DECIMAL64
+        );
+
+        for (reader, writer) in [(true, false), (false, true)] {
+            let mut manifest = empty_manifest();
+            manifest.reader_feature_flags = if reader {
+                FLAG_DECIMAL32_AND_DECIMAL64
+            } else {
+                0
+            };
+            manifest.writer_feature_flags = if writer {
+                FLAG_DECIMAL32_AND_DECIMAL64
+            } else {
+                0
+            };
+            let error = validate_paired_feature_flags(&manifest).unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }));
+            assert!(error.to_string().contains("Decimal32/Decimal64"), "{error}");
+        }
     }
 
     #[test]
