@@ -184,7 +184,13 @@ impl OpenedFragmentRead {
         let fragment_stream = unit_reader
             .as_ref()
             .unwrap_or(&self.reader)
-            .read_ranges(ranges.into(), self.batch_size)
+            .read_ranges_with_resources(
+                ranges.into(),
+                self.batch_size,
+                unit_reservation
+                    .as_ref()
+                    .and_then(UnitReservation::decode_resources),
+            )
             .await?
             .map(move |batch_fut: ReadBatchFut| {
                 let global_metrics = global_metrics.clone();

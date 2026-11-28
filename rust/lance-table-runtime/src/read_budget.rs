@@ -31,6 +31,7 @@ use lance_core::{
 use lance_datafusion::resources::{
     DataFusionMemoryReserver, flat_batch_allowance, flat_batch_retained_bytes, retain_batch_owner,
 };
+use lance_encoding::decoder::DecodeResources;
 use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_io::read_budget::{Admission, BudgetReader, Reservation};
 
@@ -800,10 +801,13 @@ impl UnitAdmission {
                     .ok_or_else(|| {
                         Error::invalid_input("scan decoded backing allowance overflow")
                     })?;
-                resources
+                let lease = resources
                     .pool
-                    .reserve_lease("strict scan decoded backing", allowance)
-                    .map(|lease| Arc::new(Mutex::new(lease)))
+                    .reserve_lease("strict scan decoded backing", allowance)?;
+                Ok(DecodedBacking {
+                    pool: resources.pool.clone(),
+                    lease: Arc::new(Mutex::new(lease)),
+                })
             })
             .transpose()?;
         Ok(Arc::new(UnitReservation {
@@ -823,6 +827,11 @@ impl UnitAdmission {
     }
 }
 
+struct DecodedBacking {
+    pool: Arc<DataFusionMemoryReserver>,
+    lease: Arc<Mutex<Box<dyn MemoryLease>>>,
+}
+
 /// The memory reserved for decoding one unit: its pages and decoded data,
 /// released once the unit is decoded. Its output batches move their share
 /// out with [`UnitReservation::charge_output`] and keep it until emitted.
@@ -833,7 +842,7 @@ impl UnitAdmission {
 /// requests as they are submitted, before their data arrives, and grows its
 /// reservation to cover them.
 pub struct UnitReservation {
-    hard_backing: Option<Arc<Mutex<Box<dyn MemoryLease>>>>,
+    hard_backing: Option<DecodedBacking>,
     reservation: Reservation,
     scan: ScanBudget,
     estimate: ReadEstimate,
@@ -880,10 +889,18 @@ impl UnitReservation {
         self.reservation.split_off(bytes, loaded.reserved_pages)
     }
 
+    /// The operation pool and an owner that keeps the unit's backing charge
+    /// alive through a detached native decode task.
+    pub fn decode_resources(&self) -> Option<DecodeResources> {
+        self.hard_backing.as_ref().map(|backing| {
+            DecodeResources::new(backing.pool.clone(), backing.lease.clone())
+        })
+    }
+
     /// Attach the unit's pre-admitted backing owner to the decoded batch so
     /// the hard pool charge follows the batch through its last slice.
     pub fn retain_output(&self, batch: RecordBatch) -> Result<RecordBatch> {
-        let Some(owner) = &self.hard_backing else {
+        let Some(backing) = &self.hard_backing else {
             return Ok(batch);
         };
         if u64::try_from(batch.num_rows()).ok() != Some(self.rows) {
@@ -893,11 +910,12 @@ impl UnitReservation {
                 batch.num_rows()
             )));
         }
-        owner
+        backing
+            .lease
             .lock()
             .map_err(|_| Error::internal("scan backing lease poisoned"))?
             .try_shrink(flat_batch_retained_bytes(&batch)?)?;
-        retain_batch_owner(batch, owner.clone())
+        retain_batch_owner(batch, backing.lease.clone())
     }
 
     /// A reader for the blob payloads of the unit's batches, which are
