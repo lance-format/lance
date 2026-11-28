@@ -20,7 +20,7 @@ use lance_core::datatypes::{
 };
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
-use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding};
+use lance_encoding::decoder::{ColumnInfo, DecodeResources, FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
 use lance_file::reader::{ProjectedFileReader, ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
@@ -283,6 +283,7 @@ impl Reader {
         params: ReadBatchParams,
         batch_size: u32,
         output_schema: Arc<Schema>,
+        resources: Option<DecodeResources>,
     ) -> Result<ReadBatchTaskStream> {
         let physical_schema = legacy_blob_read_schema(&output_schema, &self.legacy_blobs);
         let has_legacy_blobs = matches!(&physical_schema, Cow::Owned(_));
@@ -300,11 +301,12 @@ impl Reader {
             Some((widths.clone(), range.start))
         });
         Ok(reader
-            .read_tasks(
+            .read_tasks_with_resources(
                 params,
                 batch_size,
                 Some(projection),
                 FilterExpression::no_filter(),
+                resources,
             )
             .await?
             .map(move |task| {
@@ -398,6 +400,7 @@ impl GenericFileReader for Reader {
             ReadBatchParams::Range(range.start as usize..range.end as usize),
             batch_size,
             projection,
+            None,
         )
         .boxed()
     }
@@ -413,6 +416,24 @@ impl GenericFileReader for Reader {
             ReadBatchParams::Ranges(ranges),
             batch_size,
             projection,
+            None,
+        )
+        .boxed()
+    }
+
+    fn read_ranges_tasks_with_resources(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        batch_size: u32,
+        projection: Arc<Schema>,
+        resources: DecodeResources,
+    ) -> BoxFuture<'_, Result<ReadBatchTaskStream>> {
+        self.read_tasks(
+            &self.reader,
+            ReadBatchParams::Ranges(ranges),
+            batch_size,
+            projection,
+            Some(resources),
         )
         .boxed()
     }
@@ -427,6 +448,7 @@ impl GenericFileReader for Reader {
             ReadBatchParams::RangeFull,
             batch_size,
             projection,
+            None,
         )
         .boxed()
     }
@@ -455,6 +477,7 @@ impl GenericFileReader for Reader {
                 ReadBatchParams::Indices(indices),
                 batch_size,
                 projection,
+                None,
             )
             .await
         }

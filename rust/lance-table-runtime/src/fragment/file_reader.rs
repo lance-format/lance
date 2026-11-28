@@ -22,7 +22,7 @@ use lance_core::{
     Error, Result,
     datatypes::{BlobHandling, Schema},
 };
-use lance_encoding::decoder::DecoderPlugins;
+use lance_encoding::decoder::{DecodeResources, DecoderPlugins};
 use lance_file::reader::{
     CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate, ReadEstimates,
 };
@@ -63,6 +63,20 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
         batch_size: u32,
         projection: Arc<lance_core::datatypes::Schema>,
     ) -> BoxFuture<'_, Result<ReadBatchTaskStream>>;
+    /// Read structural ranges while carrying pre-admitted backing through decode.
+    #[doc(hidden)]
+    fn read_ranges_tasks_with_resources(
+        &self,
+        _ranges: Arc<[Range<u64>]>,
+        _batch_size: u32,
+        _projection: Arc<Schema>,
+        _resources: DecodeResources,
+    ) -> BoxFuture<'_, Result<ReadBatchTaskStream>> {
+        futures::future::ready(Err(Error::not_supported(
+            "this file reader does not support accounted decoding",
+        )))
+        .boxed()
+    }
     /// Reads all rows from the file, returning as a stream of tasks
     fn read_all_tasks(
         &self,

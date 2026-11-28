@@ -19,6 +19,7 @@ use lance_core::{
     Error, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD,
     ROW_LAST_UPDATED_AT_VERSION_FIELD, Result,
 };
+use lance_encoding::decoder::DecodeResources;
 use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
@@ -1106,6 +1107,18 @@ impl FragmentReader {
         ranges: Arc<[Range<u64>]>,
         batch_size: u32,
     ) -> Result<ReadBatchFutStream> {
+        self.read_ranges_with_resources(ranges, batch_size, None)
+            .await
+    }
+
+    /// Read physical ranges, carrying an optional backing owner through file decoding.
+    #[doc(hidden)]
+    pub async fn read_ranges_with_resources(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        batch_size: u32,
+        resources: Option<DecodeResources>,
+    ) -> Result<ReadBatchFutStream> {
         if batch_size == 0 {
             return Err(Error::invalid_input(
                 "batch_size must be greater than zero".to_string(),
@@ -1148,9 +1161,17 @@ impl FragmentReader {
             //
             // Run all readers' scheduling concurrently so the per-file
             // `initialize` I/Os overlap.
-            let read_futs = base_reads.into_iter().map(|(reader, projection)| {
-                reader.read_ranges_tasks(ranges.clone(), batch_size, projection)
-            });
+            let read_futs = base_reads
+                .into_iter()
+                .map(|(reader, projection)| match &resources {
+                    Some(resources) => reader.read_ranges_tasks_with_resources(
+                        ranges.clone(),
+                        batch_size,
+                        projection,
+                        resources.clone(),
+                    ),
+                    None => reader.read_ranges_tasks(ranges.clone(), batch_size, projection),
+                });
             let read_streams = futures::future::try_join_all(read_futs).await?;
             // Merge the streams, this merges the generated batches
             lance_table::utils::stream::merge_streams(read_streams)
