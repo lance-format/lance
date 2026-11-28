@@ -6,11 +6,11 @@ description: Connect Lance to query engines, ML frameworks, databases, and catal
 # Integrations
 
 Because Lance is built on Apache Arrow and exposes
-a stable Rust core with Python and Java bindings, it can be consumed from query engines, ML frameworks, databases,
+a stable Rust core with Python, Java, C/C++, and Go bindings, it can be consumed from query engines, ML frameworks, databases,
 and catalog systems without copying or converting data.
 
 This page lists the integrations maintained by the Lance community. Some live in this repository as first-party
-Rust/Python APIs; others are maintained as dedicated subprojects under the [lance-format](https://github.com/lance-format)
+Rust, Python, and Java APIs; others are maintained as dedicated subprojects under the [lance-format](https://github.com/lance-format)
 GitHub organization.
 
 ## Query Engines and SQL
@@ -18,7 +18,7 @@ GitHub organization.
 | Integration | Description | Source |
 |---|---|---|
 | [Apache DataFusion](datafusion.md) | Register Lance datasets as DataFusion tables and run SQL with predicate/projection pushdown. Available in both Rust and Python. | Built-in |
-| [Apache Spark](../guide/spark/index.md) | Read and write Lance datasets from Spark SQL and DataFrames. | [lance-format/lance-spark](https://github.com/lance-format/lance-spark) |
+| [Apache Spark](spark/index.md) | Read and write Lance datasets from Spark SQL and DataFrames. | [lance-format/lance-spark](https://github.com/lance-format/lance-spark) |
 | [Apache Doris](https://doris.apache.org/docs/4.x/lakehouse/catalogs/lance-catalog/) | Query Lance datasets with Doris SQL through filesystem and REST catalogs, with predicate pushdown and vector search. Read-only. | [apache/doris](https://github.com/apache/doris) |
 | [DuckDB](duckdb/index.md) | Query Lance datasets directly from DuckDB. | [lance-format/lance-duckdb](https://github.com/lance-format/lance-duckdb) |
 | [Trino](trino/index.md) | Federate Lance into Trino alongside other connectors. | [lance-format/lance-trino](https://github.com/lance-format/lance-trino) |
@@ -45,6 +45,13 @@ GitHub organization.
 |---|---|---|
 | [Lance Namespace](../format/namespace/index.md) | Specification and codegen SDKs (Rust, Python, Java) for catalog-backed Lance tables. | [lance-format/lance-namespace](https://github.com/lance-format/lance-namespace) |
 | [Catalog implementations](../format/namespace/supported-catalogs/index.md) | Reference implementations for Apache Hive, Apache Polaris, Apache Gravitino, Unity Catalog, AWS Glue, and others. | [lance-format/lance-namespace-impls](https://github.com/lance-format/lance-namespace-impls) |
+
+## Language Bindings
+
+| Binding | Description | Source |
+|---|---|---|
+| [C / C++](https://lance-format.github.io/lance-c/) | C11 ABI and header-only C++20 RAII bindings over the Lance Rust core. | [lance-format/lance-c](https://github.com/lance-format/lance-c) |
+| [Go](https://pkg.go.dev/github.com/lance-format/lance-go) | Pure-Go (`CGO_ENABLED=0`) bindings for Lance built on `lance-c`. | [lance-format/lance-go](https://github.com/lance-format/lance-go) |
 
 ## Other Ecosystem Projects
 

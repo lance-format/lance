@@ -32,7 +32,7 @@ pub(crate) use corpus::SharedFtsScorer;
 pub use corpus::{FtsCorpusBinding, SharedFtsScorerExec};
 pub use document::FtsDocumentExec;
 pub use flat_combined_fields::{FlatCombinedFieldsExec, FlatStatsCoverage, FlatStatsScope};
-pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec};
+pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentBinding};
 pub use match_query::MatchQueryExec;
 pub use phrase::PhraseQueryExec;
 pub use selection::{FTS_SEGMENT_BIND_DURATION_METRIC, FtsIndexMetrics};
@@ -258,11 +258,37 @@ mod tests {
         )
     }
 
+    fn reconstruct_hybrid(
+        exec: &HybridCompoundQueryExec,
+        residual: Arc<dyn ExecutionPlan>,
+    ) -> DataFusionResult<HybridCompoundQueryExec> {
+        let rebuilt = HybridCompoundQueryExec::new(
+            exec.dataset().clone(),
+            exec.query().clone(),
+            exec.params().clone(),
+            exec.column().to_owned(),
+            exec.segments().to_vec(),
+            residual,
+        );
+        match exec.indexed_input() {
+            Some((input, scorer)) => rebuilt.with_indexed_input(
+                input.clone(),
+                Arc::new(MemBM25Scorer::new(
+                    scorer.total_tokens,
+                    scorer.num_docs,
+                    scorer.token_docs.clone(),
+                )),
+            ),
+            None => Ok(rebuilt),
+        }
+    }
+
     #[rstest::rstest]
     #[tokio::test]
     async fn test_hybrid_indexed_input_matches_native(
         #[values("quick", "fresh")] term: &str,
         #[values(1, 4)] limit: usize,
+        #[values(false, true)] is_reconstructed: bool,
     ) {
         let (hybrid, scorer, indexed) = create_hybrid_indexed_input_fixture(term, limit).await;
         let expected = hybrid
@@ -296,6 +322,13 @@ mod tests {
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )
             .unwrap();
+        let rewritten = if is_reconstructed {
+            let exec = rewritten.downcast_ref::<HybridCompoundQueryExec>().unwrap();
+            Arc::new(reconstruct_hybrid(exec, exec.residual_input().clone()).unwrap())
+                as Arc<dyn ExecutionPlan>
+        } else {
+            rewritten
+        };
         let actual = rewritten
             .execute(0, Arc::new(TaskContext::default()))
             .unwrap()
@@ -356,6 +389,7 @@ mod tests {
     async fn test_hybrid_indexed_input_rejects_invalid_results(
         #[case] null_score: bool,
         #[case] message: &str,
+        #[values(false, true)] is_reconstructed: bool,
     ) {
         let (hybrid, scorer, _) = create_hybrid_indexed_input_fixture("quick", 3).await;
         let scores = if null_score {
@@ -386,6 +420,13 @@ mod tests {
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )
             .unwrap();
+        let rewritten = if is_reconstructed {
+            let exec = rewritten.downcast_ref::<HybridCompoundQueryExec>().unwrap();
+            Arc::new(reconstruct_hybrid(exec, exec.residual_input().clone()).unwrap())
+                as Arc<dyn ExecutionPlan>
+        } else {
+            rewritten
+        };
         let error = rewritten
             .execute(0, Arc::new(TaskContext::default()))
             .unwrap()
@@ -394,6 +435,105 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, DataFusionError::Execution(_)));
         assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_hybrid_composition_state_preserves_corpus(
+        #[values(false, true)] has_indexed_input: bool,
+    ) {
+        let (fixture, _, _) = create_hybrid_indexed_input_fixture("quick", 4).await;
+        let query: FtsQuery = BooleanQuery::new([
+            (
+                Occur::Should,
+                MatchQuery::new("quick".into())
+                    .with_column(Some("text".into()))
+                    .with_fuzziness(Some(0))
+                    .into(),
+            ),
+            (
+                Occur::Should,
+                MatchQuery::new("fresh".into())
+                    .with_column(Some("text".into()))
+                    .with_fuzziness(Some(0))
+                    .into(),
+            ),
+        ])
+        .into();
+        let metrics = IndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let indices = open_fts_segments(fixture.dataset(), "text", fixture.segments(), &metrics)
+            .await
+            .unwrap();
+        let tokens = Tokens::new(
+            vec!["quick".into(), "fresh".into()],
+            indices[0].tokenizer().doc_type(),
+        );
+        let committed = Arc::new(
+            build_global_bm25_scorer(&indices, &tokens, fixture.params(), None)
+                .await
+                .unwrap(),
+        );
+        let selected = vec![fixture.segments()[1].clone()];
+        let indexed: Arc<dyn ExecutionPlan> = Arc::new(
+            CompoundQueryExec::new_with_segments(
+                fixture.dataset().clone(),
+                query.clone(),
+                fixture.params().clone(),
+                PreFilterSource::None,
+                selected.clone(),
+            )
+            .with_base_scorer(committed.clone()),
+        );
+        let residual = |dataset: Arc<Dataset>| async move {
+            let mut scan = dataset.scan();
+            scan.project(&["text"])
+                .unwrap()
+                .with_row_id()
+                .with_fragments(vec![dataset.fragments().last().unwrap().clone()]);
+            scan.create_plan().await.unwrap()
+        };
+        let mut original = HybridCompoundQueryExec::new(
+            fixture.dataset().clone(),
+            query.clone(),
+            fixture.params().clone(),
+            "text".into(),
+            selected.clone(),
+            residual(fixture.dataset().clone()).await,
+        );
+        if has_indexed_input {
+            original = original.with_indexed_input(indexed, committed).unwrap();
+        }
+        let restored =
+            reconstruct_hybrid(&original, residual(fixture.dataset().clone()).await).unwrap();
+        assert_eq!(restored.indexed_input().is_some(), has_indexed_input);
+        let actual = execute_results(&restored).await.unwrap();
+        assert_eq!(actual, execute_results(&original).await.unwrap());
+        assert_eq!(actual.len(), 4);
+
+        if has_indexed_input {
+            // The worker searches one segment, but its supplied scorer describes
+            // every committed segment. Dropping the pair changes real scores.
+            let local = HybridCompoundQueryExec::new(
+                fixture.dataset().clone(),
+                query,
+                fixture.params().clone(),
+                "text".into(),
+                selected,
+                residual(fixture.dataset().clone()).await,
+            );
+            let mut local = execute_results(&local).await.unwrap();
+            let mut actual = actual;
+            local.sort_by_key(|row| row.0);
+            actual.sort_by_key(|row| row.0);
+            assert_eq!(
+                local.iter().map(|row| row.0).collect::<Vec<_>>(),
+                actual.iter().map(|row| row.0).collect::<Vec<_>>()
+            );
+            assert_ne!(
+                actual, local,
+                "a supplied corpus scorer must not become worker-local statistics"
+            );
+        }
     }
 
     fn tokenized_query_index_params() -> InvertedIndexParams {
@@ -737,6 +877,73 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, DataFusionError::Internal(_)));
         assert!(error.to_string().contains("requires one input"));
+    }
+
+    /// Re-cutting both legs of a corpus owner widens its output and keeps the
+    /// scorer binding the owner checks at execution.
+    #[tokio::test]
+    async fn test_corpus_legs_with_limit_keep_shared_scorer() {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+
+        let dataset = indexed_match_dataset().await;
+        let query = MatchQuery::new("alpha beta".to_string())
+            .with_column(Some("text".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let params = FtsSearchParams::default().with_limit(Some(1));
+        let residual = memory_input(
+            record_batch!(
+                ("text", Utf8, vec!["alpha"; 4]),
+                (ROW_ID, UInt64, (100..104).collect::<Vec<u64>>())
+            )
+            .unwrap(),
+        );
+        let shared = Arc::new(SharedFtsScorer::new());
+        let indexed = Arc::new(
+            MatchQueryExec::new(
+                dataset.clone(),
+                query.clone(),
+                params.clone(),
+                PreFilterSource::None,
+            )
+            .unwrap()
+            .with_shared_scorer(shared.clone()),
+        );
+        let flat = Arc::new(
+            FlatMatchQueryExec::new(dataset, query, params, residual)
+                .unwrap()
+                .with_shared_scorer(shared.clone()),
+        );
+        let union = UnionExec::try_new(vec![indexed, flat]).unwrap();
+        let owner: Arc<dyn ExecutionPlan> = Arc::new(SharedFtsScorerExec::new(
+            Arc::new(CoalescePartitionsExec::new(union)),
+            shared,
+        ));
+        // The flat leg emits every match and leaves the cut to the consumer, so
+        // only the indexed leg's limit shows: one indexed row plus four residual.
+        assert_eq!(execute_results(owner.as_ref()).await.unwrap().len(), 5);
+
+        let widened = owner
+            .transform_up(|plan| {
+                if let Some(m) = plan.downcast_ref::<MatchQueryExec>() {
+                    return Ok(Transformed::yes(
+                        Arc::new(m.with_limit(10)) as Arc<dyn ExecutionPlan>
+                    ));
+                }
+                if let Some(m) = plan.downcast_ref::<FlatMatchQueryExec>() {
+                    let widened_flat = m.with_limit(10);
+                    assert!(widened_flat.has_shared_scorer());
+                    assert_eq!(widened_flat.params().limit, Some(10));
+                    return Ok(Transformed::yes(
+                        Arc::new(widened_flat) as Arc<dyn ExecutionPlan>
+                    ));
+                }
+                Ok(Transformed::no(plan))
+            })
+            .unwrap()
+            .data;
+        // Both indexed rows match `alpha beta` once the indexed leg widens.
+        assert_eq!(execute_results(widened.as_ref()).await.unwrap().len(), 6);
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -1353,6 +1560,7 @@ mod tests {
         );
         assert!(
             addresses.iter().all(|&address| dataset
+                .table_state
                 .fragment_bitmap
                 .contains(RowAddress::from(address).fragment_id())),
             "FTS must not return retired row addresses"
@@ -1475,16 +1683,14 @@ mod tests {
             ..Default::default()
         };
         let task = CompactionTask {
-            task: TaskData {
-                fragments: dataset
+            task: TaskData::rewrite_fragments(
+                dataset
                     .fragments()
                     .iter()
                     .filter(|f| f.id < 101 || f.id >= 259)
                     .cloned()
                     .collect(),
-                output_clustering_id: None,
-                output_metadata: Default::default(),
-            },
+            ),
             read_version: dataset.version().version,
             options: options.clone(),
         };
@@ -1500,8 +1706,8 @@ mod tests {
         .await
         .unwrap();
         let stored = read_manifest_indexes(
-            &dataset.object_store,
-            &dataset.manifest_location,
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
         .await
@@ -1541,8 +1747,8 @@ mod tests {
             .unwrap();
         dataset = build_snapshot;
         let raw = read_manifest_indexes(
-            &dataset.object_store,
-            &dataset.manifest_location,
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
         .await
@@ -1585,8 +1791,8 @@ mod tests {
         // postings. Warm the index while the original FRI mapping still exists.
         dataset.delete("false").await.unwrap();
         let stored = read_manifest_indexes(
-            &dataset.object_store,
-            &dataset.manifest_location,
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
         .await
