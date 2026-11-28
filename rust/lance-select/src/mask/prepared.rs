@@ -93,12 +93,19 @@ impl PreparedRowAddrMask {
             return None;
         }
 
-        // Reject all-Full/empty masks before consuming the caller's lazy counts,
-        // but do not enumerate serialized sizes until the usable budget is known.
-        let has_partial = map.inner.values().any(
-            |selection| matches!(selection, RowAddrSelection::Partial(bits) if !bits.is_empty()),
-        );
-        has_partial.then_some((map, first_key, slots))
+        // Reject all-Full/empty masks and check for a gap at the start of the
+        // first nonempty bitmap before consuming counts or scheduling work.
+        let first_partial = map.inner.values().find_map(|selection| match selection {
+            RowAddrSelection::Partial(bits) if !bits.is_empty() => Some(bits),
+            _ => None,
+        })?;
+        let mut offsets = first_partial.iter();
+        if let (Some(first), Some(second)) = (offsets.next(), offsets.next())
+            && second - first > 1
+        {
+            return None;
+        }
+        Some((map, first_key, slots))
     }
 
     /// Prepare exact interval certificates once for a shared immutable query mask.
@@ -380,6 +387,7 @@ mod tests {
             RowAddrMask::from_allowed(full),
             RowAddrMask::from_allowed((0..8).map(|key| row(key, 0)).collect()),
             RowAddrMask::from_allowed((0..32).map(|key| row(key * 1000, 0)).collect()),
+            ranges(0, 32).also_block([row(0, 1)].into_iter().collect()),
         ] {
             let counts = std::iter::from_fn(|| -> Option<usize> {
                 panic!("unsupported shape must not visit metadata")
