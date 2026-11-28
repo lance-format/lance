@@ -1665,6 +1665,38 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .transpose()
     }
 
+    // Only inspect ready masks. On a miss, the scheduler retains its normal
+    // overlap between filter production and partition preparation.
+    fn resident_partition_is_excluded(
+        &self,
+        partition_id: usize,
+        filter: &dyn PreFilter,
+    ) -> Result<bool> {
+        static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var("LANCE_EXPERIMENT_RESIDENT_EMPTY").as_deref() == Ok("1")
+        });
+        if !*ENABLED || filter.is_empty() || filter.deletions_only() {
+            return Ok(false);
+        }
+        let Some(ids) = self.storage.resident_partition_row_ids(partition_id) else {
+            return Ok(false);
+        };
+        // The experiment concerns nonempty storage partitions only.
+        if ids.is_empty() || ids.len() > 32_768 {
+            return Ok(false);
+        }
+        let Some(ready) = filter.wait_for_ready().now_or_never() else {
+            return Ok(false);
+        };
+        ready?;
+        let mask = filter.mask();
+        let excluded = !ids.iter().any(|&id| mask.selected(id));
+        if excluded {
+            tracing::debug!(partition_id, rows = ids.len(), "resident partition excluded");
+        }
+        Ok(excluded)
+    }
+
     async fn cache_partition_rows(
         index_cache: &WeakLanceCache,
         partition_id: usize,
@@ -3189,6 +3221,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         pre_filter: Arc<dyn PreFilter>,
         metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
+        if self.resident_partition_is_excluded(partition_id, pre_filter.as_ref())? {
+            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
+        }
         let (part_entry, pre_filter) = {
             // Match split preparation without counting CPU queueing or search.
             let _prepare_timer = IndexTimer::new(metrics, IndexTiming::PartitionPrepare);
@@ -3975,6 +4010,32 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> BatchPartition
     }
 }
 
+/// Retains an excluded probe's place in the ordered controller stream.
+struct ExcludedPartition;
+
+impl PreparedPartition for ExcludedPartition {
+    fn size_bytes(&self) -> usize {
+        0
+    }
+
+    fn search(
+        self: Box<Self>,
+        _metrics: &dyn MetricsCollector,
+        _scratch: &mut QueryScratch,
+    ) -> Result<RecordBatch> {
+        Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()))
+    }
+
+    fn accumulate_topk(
+        self: Box<Self>,
+        _heap: &mut BinaryHeap<OrderedNode<u64>>,
+        _scratch: &mut QueryScratch,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
 impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource for IVFIndex<S, Q> {
     fn prepare_scored_partition(
         self: Arc<Self>,
@@ -3987,6 +4048,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource 
         wait_for_prefilter: bool,
     ) -> BoxFuture<'static, Result<Box<dyn PreparedPartition>>> {
         async move {
+            if self.resident_partition_is_excluded(partition_id, pre_filter.as_ref())? {
+                return Ok(Box::new(ExcludedPartition) as Box<dyn PreparedPartition>);
+            }
             let prepared = self
                 .prepare_partition(
                     partition_id,

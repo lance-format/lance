@@ -520,6 +520,18 @@ impl ResidentColumns {
             .await;
     }
 
+    /// Borrow already loaded row IDs. This lookup neither initializes the
+    /// resident store nor saves a per-partition copy.
+    pub(crate) fn row_ids(&self, range: Range<usize>) -> Option<&[u64]> {
+        let store = self.slot.store.get()?;
+        let values = &store.column(lance_core::ROW_ID)?.values;
+        let ids = values.as_any().downcast_ref::<UInt64Array>()?;
+        if ids.null_count() != 0 {
+            return None;
+        }
+        ids.values().get(range)
+    }
+
     /// Bytes of values the store holds, `None` until it has loaded. Equals
     /// [`resident_columns_bytes`] of its file.
     pub fn loaded_bytes(&self) -> Option<u64> {

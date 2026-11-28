@@ -1670,6 +1670,19 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         self.resident_columns_enabled
     }
 
+    /// Row IDs used by the partition's scorer, if they are already available
+    /// without reading, allocation or address translation.
+    pub fn resident_partition_row_ids(&self, partition: usize) -> Option<&[u64]> {
+        if !self.resident_columns_enabled
+            || self.batch_remapper.is_some()
+            || self.frag_reuse_index.is_some()
+            || partition >= self.ivf.num_partitions()
+        {
+            return None;
+        }
+        self.resident_columns.row_ids(self.ivf.row_range(partition))
+    }
+
     /// Load the resident store through this storage's handle, admitted to
     /// the index cache the handle is bound to, unless it is
     /// loaded already: an index loads its store when it opens, so that no
