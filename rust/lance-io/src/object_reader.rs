@@ -3,7 +3,9 @@
 
 use std::fs::File;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use crate::local::join_local_io;
 #[cfg(windows)]
@@ -88,6 +90,7 @@ pub struct CloudObjectReader {
     io_parallelism: usize,
     download_retry_count: usize,
     observe_transport: bool,
+    measured_gap: Option<Arc<AtomicU64>>,
 }
 
 impl DeepSizeOf for CloudObjectReader {
@@ -114,6 +117,7 @@ impl CloudObjectReader {
             io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
             download_retry_count,
             observe_transport: true,
+            measured_gap: None,
         })
     }
 
@@ -129,7 +133,14 @@ impl CloudObjectReader {
     }
 
     pub(crate) fn with_transport_stats(mut self, observe_transport: bool) -> Self {
+        static ADAPTIVE: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var("LANCE_ADAPTIVE_COALESCING")
+                .is_ok_and(|value| lance_core::utils::parse::str_is_truthy(value.trim()))
+        });
         self.observe_transport = observe_transport;
+        if observe_transport && *ADAPTIVE && self.block_size == 64 << 10 {
+            self.measured_gap = Some(Arc::new(AtomicU64::new(self.block_size as u64)));
+        }
         self
     }
 
@@ -151,6 +162,7 @@ impl CloudObjectReader {
             },
         });
         let download_retry_count = self.download_retry_count;
+        let measured_gap = self.measured_gap.clone();
         Box::pin(async move {
             do_get_with_outer_retry::<object_store::Error>(
                 download_retry_count,
@@ -158,6 +170,7 @@ impl CloudObjectReader {
                 None,
                 move || format!("range {}..{}", range.start, range.end),
                 stats,
+                measured_gap.as_deref(),
             )
             .await
         })
@@ -180,6 +193,7 @@ impl CloudObjectReader {
                 None,
                 || "read_all".to_string(),
                 stats,
+                None,
             )
             .await
         })
@@ -218,6 +232,20 @@ async fn do_with_retry_observed<'a, O>(
     }
 }
 
+/// Smooth the number of bytes transferable while waiting for response headers.
+fn observe_range_timing(gap: &AtomicU64, headers: Duration, body: Duration, bytes: usize) {
+    if body.is_zero() || bytes == 0 {
+        return;
+    }
+    // Small response bodies may already be buffered by the HTTP client.
+    // Bound noisy samples before they enter the moving average.
+    let sample =
+        (headers.as_nanos().saturating_mul(bytes as u128) / body.as_nanos()).min(1 << 20) as u64;
+    let _ = gap.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+        Some((3 * previous + sample) / 4)
+    });
+}
+
 // We have a separate retry loop here.  This is because object_store does not
 // attempt retries on downloads that fail during streaming of the response body.
 //
@@ -230,14 +258,17 @@ async fn do_get_with_outer_retry<E: From<object_store::Error> + From<Error>>(
     expected_size: Option<usize>,
     desc: impl Fn() -> String,
     stats: Option<Arc<dyn IoStatsRecorder>>,
+    measured_gap: Option<&AtomicU64>,
 ) -> std::result::Result<Bytes, E> {
     let mut retries = download_retry_count;
     loop {
+        let started = measured_gap.map(|_| Instant::now());
         let get_request_clone = get_request.clone();
         let get_result =
             do_with_retry_observed(move || get_request_clone.get_range(), stats.as_ref())
                 .await
                 .map_err(E::from)?;
+        let headers_at = started.map(|_| Instant::now());
         if let Some(size) = expected_size {
             // Reject stale lengths before consuming or allocating for the body.
             // A partial response cannot establish the complete object's length.
@@ -265,7 +296,20 @@ async fn do_get_with_outer_retry<E: From<object_store::Error> + From<Error>>(
             stats.record_cloud_reader_attempt(body_bytes, body.is_err());
         }
         match body {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => {
+                if retries == download_retry_count
+                    && let (Some(gap), Some(started), Some(headers_at)) =
+                        (measured_gap, started, headers_at)
+                {
+                    observe_range_timing(
+                        gap,
+                        headers_at - started,
+                        headers_at.elapsed(),
+                        bytes.len(),
+                    );
+                }
+                return Ok(bytes);
+            }
             Err(err) => {
                 if retries == 0 {
                     log::warn!(
@@ -365,6 +409,12 @@ impl Reader for CloudObjectReader {
 
     fn block_size(&self) -> usize {
         self.block_size
+    }
+
+    fn measured_coalescing_gap(&self) -> Option<u64> {
+        self.measured_gap
+            .as_ref()
+            .map(|gap| gap.load(Ordering::Relaxed))
     }
 
     fn io_parallelism(&self) -> usize {
@@ -551,6 +601,7 @@ impl SmallReader {
                 request,
                 Some(expected_size),
                 || "read_all".to_string(),
+                None,
                 None,
             )
             .await
@@ -895,6 +946,25 @@ mod tests {
     use super::*;
     use crate::traits::{WriteExt, Writer};
     use crate::utils::tracking_store::{IoStats, IoTrackingStore};
+
+    #[test]
+    fn gap_tracks_response_latency_and_transfer_rate() {
+        let gap = AtomicU64::new(64 << 10);
+        observe_range_timing(
+            &gap,
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+            128 << 10,
+        );
+        assert_eq!(gap.load(Ordering::Relaxed), 112 << 10);
+        observe_range_timing(
+            &gap,
+            Duration::from_millis(1),
+            Duration::from_millis(64),
+            64 << 10,
+        );
+        assert!(gap.load(Ordering::Relaxed) < 112 << 10);
+    }
 
     /// Injects request failures, response metadata, and partial streaming bodies.
     #[derive(Debug)]

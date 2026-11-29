@@ -438,6 +438,13 @@ ceiling applies per bucket and store configuration in each process, so several
 processes can send more than one controller's ceiling to a shared prefix.
 See [the AWS S3 announcement](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/).
 
+For experiments with cloud range reads, set `LANCE_ADAPTIVE_COALESCING=1`.
+Readers using the default 64 KiB block size estimate the bytes transferable
+during a request's header wait from successful range reads of the same file.
+The scheduler widens a gap only when the next range supplies enough useful
+bytes and the combined read still fits in one I/O. A per-file block size
+override takes precedence. The setting is read once per process.
+
 ## Fragment Sizing
 
 A Lance table is a collection of fragments tracked by a manifest. How you size those fragments

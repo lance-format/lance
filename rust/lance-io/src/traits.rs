@@ -162,6 +162,12 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// Suggest optimal I/O size per storage device.
     fn block_size(&self) -> usize;
 
+    /// Estimated range-read gap worth transferring to save one storage request.
+    /// Readers with no transport measurements use the configured block size.
+    fn measured_coalescing_gap(&self) -> Option<u64> {
+        None
+    }
+
     /// Suggest optimal I/O parallelism per storage device.
     fn io_parallelism(&self) -> usize;
 

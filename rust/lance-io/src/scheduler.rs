@@ -1217,11 +1217,10 @@ impl ScanScheduler {
             .object_store
             .open_with_size(path, file_size_bytes as usize)
             .await?;
-        let block_size = self.object_store.block_size() as u64;
         let max_iop_size = self.object_store.max_iop_size();
         Ok(FileScheduler {
             reader: reader.into(),
-            block_size,
+            block_size_override: None,
             root: self.clone(),
             base_priority,
             max_iop_size,
@@ -1255,7 +1254,7 @@ impl ScanScheduler {
     pub fn open_reader(self: &Arc<Self>, reader: Arc<dyn Reader>) -> FileScheduler {
         FileScheduler {
             reader,
-            block_size: self.object_store.block_size() as u64,
+            block_size_override: None,
             root: self.clone(),
             base_priority: 0,
             max_iop_size: self.object_store.max_iop_size(),
@@ -1523,7 +1522,7 @@ impl Drop for ScanScheduler {
 pub struct FileScheduler {
     reader: Arc<dyn Reader>,
     root: Arc<ScanScheduler>,
-    block_size: u64,
+    block_size_override: Option<u64>,
     base_priority: u64,
     max_iop_size: u64,
     bypass_backpressure: bool,
@@ -1583,10 +1582,29 @@ impl FileScheduler {
         let mut merged_requests = Vec::with_capacity(request.len());
 
         if !request.is_empty() {
+            let block_size = self
+                .block_size_override
+                .unwrap_or(self.root.object_store.block_size() as u64);
+            let measured = self
+                .block_size_override
+                .is_none()
+                .then(|| self.reader.measured_coalescing_gap())
+                .flatten();
             let mut curr_interval = request[0].clone();
 
             for req in request.iter().skip(1) {
-                if is_close_together(&curr_interval, req, self.block_size) {
+                // Newly widened gaps must save a request without fetching more
+                // padding than the next payload or growing beyond a single IOP.
+                let gap = measured.map_or(block_size, |estimate| {
+                    if estimate <= block_size {
+                        return estimate;
+                    }
+                    if req.end.saturating_sub(curr_interval.start) > self.max_iop_size {
+                        return block_size;
+                    }
+                    block_size.max(estimate.min(req.end.saturating_sub(req.start)))
+                });
+                if is_close_together(&curr_interval, req, gap) {
                     curr_interval.end = curr_interval.end.max(req.end);
                 } else {
                     merged_requests.push(curr_interval);
@@ -1693,7 +1711,7 @@ impl FileScheduler {
         Self {
             reader: self.reader.clone(),
             root: self.root.clone(),
-            block_size: self.block_size,
+            block_size_override: self.block_size_override,
             max_iop_size: self.max_iop_size,
             base_priority: priority,
             bypass_backpressure: self.bypass_backpressure,
@@ -1756,7 +1774,7 @@ impl FileScheduler {
     /// which pays off where every request is a round trip to remote storage.
     pub fn with_block_size(&self, block_size: u64) -> Self {
         Self {
-            block_size,
+            block_size_override: Some(block_size),
             ..self.clone()
         }
     }
@@ -2416,6 +2434,10 @@ mod tests {
             0
         }
 
+        fn measured_coalescing_gap(&self) -> Option<u64> {
+            Some(16 << 10)
+        }
+
         fn io_parallelism(&self) -> usize {
             2
         }
@@ -2459,6 +2481,38 @@ mod tests {
             *self.logical.lock().unwrap() = logical_ranges.to_vec();
             *self.physical.lock().unwrap() = physical_ranges.to_vec();
         }
+    }
+
+    #[tokio::test]
+    async fn adaptive_gap_merges_dense_payloads_and_honors_explicit_gap() {
+        let scheduler = ScanScheduler::new(
+            Arc::new(ObjectStore::memory()),
+            SchedulerConfig::default_for_testing(),
+        );
+        let reader = Arc::new(TransportSelectingReader {
+            path: Path::from("measured"),
+            ordinary_reads: Arc::new(AtomicU64::new(0)),
+            observed_reads: Arc::new(AtomicU64::new(0)),
+        });
+        let stats = Arc::new(RangeTransformStats::default());
+        let file = scheduler.open_reader(reader).with_io_stats(stats.clone());
+        // Both gaps are 8 KiB, but only the middle range has enough useful
+        // bytes to justify the extra transfer.
+        let ranges = vec![0..1024, 9216..25600, 33792..33856];
+        let bytes = file.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(
+            bytes.iter().map(Bytes::len).collect::<Vec<_>>(),
+            vec![1024, 16384, 64]
+        );
+        assert_eq!(
+            *stats.physical.lock().unwrap(),
+            vec![0..25600, 33792..33856]
+        );
+        file.with_block_size(0)
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(*stats.physical.lock().unwrap(), ranges);
     }
 
     #[tokio::test]
