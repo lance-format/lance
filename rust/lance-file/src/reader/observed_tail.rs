@@ -2,9 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use lance_encoding::format::metadata::{
-    RepDefLayer, compressive_encoding::Compression, page_layout::Layout,
-};
+use lance_encoding::encodings::logical::primitive::MiniBlockScheduler;
 
 // Ranges are checked against this one completed read. A missing byte always
 // makes the proof unavailable; this helper has no Reader or scheduler to use.
@@ -90,34 +88,6 @@ impl FileReader {
         .ok()?;
         let mut count = 0_usize;
         for page in info.page_infos.iter() {
-            let PageEncoding::Structural(encoding) = &page.encoding else {
-                return None;
-            };
-            let Some(Layout::MiniBlockLayout(layout)) = &encoding.layout else {
-                return None;
-            };
-            let Some(Compression::Variable(variable)) =
-                layout.value_compression.as_ref()?.compression.as_ref()
-            else {
-                return None;
-            };
-            let Some(Compression::Flat(offsets)) = variable.offsets.as_ref()?.compression.as_ref()
-            else {
-                return None;
-            };
-            if layout.rep_compression.is_some()
-                || layout.def_compression.is_some()
-                || layout.dictionary.is_some()
-                || layout.num_buffers != 1
-                || layout.num_items != page.num_rows
-                || layout.repetition_index_depth != 0
-                || layout.layers != [RepDefLayer::RepdefAllValidItem as i32]
-                || offsets.bits_per_value != 32
-                || offsets.data.is_some()
-                || variable.values.is_some()
-            {
-                return None;
-            }
             let &[(mi, mn), (di, dn)] = page.buffer_offsets_and_sizes.as_ref() else {
                 return None;
             };
@@ -133,7 +103,7 @@ impl FileReader {
             if count > rows {
                 return None;
             }
-            match check_offsets(&index, &data, page_rows, layout.has_large_chunk, limit) {
+            match MiniBlockScheduler::binary_widths_from_buffers(page, index, data, limit) {
                 Some(true) => {}
                 other => return other,
             }
@@ -142,91 +112,26 @@ impl FileReader {
     }
 }
 
-// Flat32 stores all offsets relative to the start of its single value buffer.
-// Decode the supported subset of the MiniBlock grammar in-place. Never retain
-// the underlying suffix or construct a value array.
-fn check_offsets(
-    index: &[u8],
-    data: &[u8],
-    rows: usize,
-    large: bool,
-    limit: usize,
-) -> Option<bool> {
-    let word_size = if large { 4 } else { 2 };
-    if index.is_empty() || !index.len().is_multiple_of(word_size) {
-        return None;
-    }
-    let le = |bytes: &[u8]| match bytes {
-        [a, b] => Some(u16::from_le_bytes([*a, *b]) as usize),
-        [a, b, c, d] => Some(u32::from_le_bytes([*a, *b, *c, *d]) as usize),
-        _ => None,
-    };
-    let mut remaining = rows;
-    let mut chunks = data;
-    let mut words = index.chunks_exact(word_size).peekable();
-    while let Some(word) = words.next() {
-        let word = le(word)?;
-        let log = word & 15;
-        let num_values = if words.peek().is_some() {
-            if log == 0 {
-                return None;
-            }
-            1usize << log
-        } else {
-            if log != 0 && 1usize << log != remaining {
-                return None;
-            }
-            remaining
-        };
-        if num_values == 0 {
-            return None;
-        }
-        remaining = remaining.checked_sub(num_values)?;
-        let chunk_bytes = ((word >> 4) + 1).checked_mul(8)?;
-        let (chunk, rest) = chunks.split_at_checked(chunk_bytes)?;
-        chunks = rest;
-        let payload_len = le(chunk.get(2..2 + word_size)?)?;
-        let payload = chunk.get(8..8usize.checked_add(payload_len)?)?;
-        let offset_len = num_values.checked_add(1)?.checked_mul(4)?;
-        let (offsets, _) = payload.get(..offset_len)?.as_chunks::<4>();
-        let (first, offsets) = offsets.split_first()?;
-        let mut prev = u32::from_le_bytes(*first) as usize;
-        if prev != offset_len {
-            return None;
-        }
-        for bytes in offsets {
-            let next = u32::from_le_bytes(*bytes) as usize;
-            if next > payload.len() {
-                return None;
-            }
-            if next.checked_sub(prev)? > limit {
-                return Some(false);
-            }
-            prev = next;
-        }
-        if payload.len() - prev >= 8 {
-            return None;
-        }
-    }
-    (remaining == 0 && chunks.is_empty()).then_some(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[rstest::rstest]
+    #[case::short("miniblock", false)]
+    #[case::one_long("miniblock", true)]
+    #[case::unsupported("fullzip", false)]
     #[tokio::test]
     async fn observed_width_agrees_with_decoded_strings(
         #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)]
         version: ConcreteFileVersion,
-        #[values("miniblock", "fullzip")] layout: &str,
+        #[case] layout: &str,
+        #[case] has_long_value: bool,
     ) {
         use crate::{
-            testing::{FsFixture, test_cache, write_lance_file},
+            testing::{FsFixture, test_cache},
             writer::FileWriterOptions,
         };
-        use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, StringArray};
+        use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
         use arrow_schema::{DataType, Field as ArrowField};
         use futures::TryStreamExt;
         use lance_encoding::constants::{COMPRESSION_META_KEY, STRUCTURAL_ENCODING_META_KEY};
@@ -242,22 +147,41 @@ mod tests {
             (STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned()),
             (COMPRESSION_META_KEY.to_owned(), "none".to_owned()),
         ]));
-        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("bucket", DataType::Int32, false),
+            field,
+        ]));
         let mut values: Vec<String> = (0..2000).map(|i| format!("row-{i:08}")).collect();
-        // All ordinary values fit exactly at 12 bytes. Only the final value
-        // exceeds that bound, in a different chunk from the first row.
-        values.last_mut().unwrap().push('x');
-        let strings = StringArray::from_iter_values(&values);
-        let input =
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(strings) as ArrayRef]).unwrap();
-        let written = write_lance_file(
-            RecordBatchIterator::new([Ok(input)], schema),
-            &fs,
+        if has_long_value {
+            values.last_mut().unwrap().push('x');
+        }
+        let input = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..2000)),
+                Arc::new(Int32Array::from_iter_values((0..2000).map(|id| id % 100))),
+                Arc::new(StringArray::from_iter_values(&values)),
+            ],
+        )
+        .unwrap();
+        let writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let mut writer = versions::create_writer(
             version,
+            writer,
+            Schema::try_from(schema.as_ref()).unwrap(),
             FileWriterOptions::default(),
         )
-        .await;
-        let (field_id, column) = written.field_id_mapping[0];
+        .unwrap();
+        // Other data precedes this projection, so the reader captures a real
+        // suffix even when all three projected columns are very compact.
+        writer
+            .add_global_buffer(Bytes::from(vec![0; 64 * 1024]))
+            .await
+            .unwrap();
+        writer.write_batch(&input).await.unwrap();
+        let (field_id, column) = writer.field_id_to_column_indices()[2];
+        writer.finish().await.unwrap();
 
         let seen = Arc::new(OnceLock::new());
         let observed = seen.clone();
@@ -284,6 +208,8 @@ mod tests {
         .await
         .unwrap();
         let (file_len, tail) = seen.get().expect("ordinary file open must read its footer");
+        assert_eq!(tail.len(), 64 * 1024);
+        assert!(*file_len > tail.len() as u64);
         let batches: Vec<_> = reader
             .read_stream(
                 ReadBatchParams::RangeFull,
@@ -300,7 +226,7 @@ mod tests {
             .iter()
             .flat_map(|batch| {
                 batch
-                    .column(0)
+                    .column(2)
                     .as_any()
                     .downcast_ref::<StringArray>()
                     .unwrap()
@@ -319,6 +245,10 @@ mod tests {
                 limit,
             )
         };
+        // A consumer can group the whole three-column take only with a positive
+        // width certificate. Partial and unsupported observations keep rank order.
+        let group_take = check(tail, 12) == Some(true);
+        assert_eq!(group_take, layout == "miniblock" && !has_long_value);
         for limit in limits {
             let expected =
                 (layout == "miniblock").then(|| decoded.iter().all(|value| value.len() <= limit));
@@ -328,6 +258,10 @@ mod tests {
             // Keep the real footer and column metadata, but remove one byte
             // required to verify the first page.
             let page = &reader.metadata().column_infos[column as usize].page_infos[0];
+            assert!(
+                page.buffer_offsets_and_sizes[0].1 > 4,
+                "expected multiple mini-block chunks"
+            );
             let first_buffer = page
                 .buffer_offsets_and_sizes
                 .iter()
@@ -338,23 +272,5 @@ mod tests {
             let incomplete = tail.slice((first_buffer - captured_start + 1) as usize..);
             assert_eq!(check(&incomplete, 13), None);
         }
-    }
-
-    #[test]
-    fn complete_raw_offsets_are_required() {
-        // One small final chunk, two rows of twelve bytes each.
-        let mut data = vec![0; 48];
-        data[2..4].copy_from_slice(&36_u16.to_le_bytes());
-        for (i, offset) in [12_u32, 24, 36].into_iter().enumerate() {
-            data[8 + 4 * i..12 + 4 * i].copy_from_slice(&offset.to_le_bytes());
-        }
-        let index = 0x51_u16.to_le_bytes();
-        assert_eq!(check_offsets(&index, &data, 2, false, 12), Some(true));
-        assert_eq!(check_offsets(&index, &data[..40], 2, false, 12), None);
-        assert_eq!(check_offsets(&[], &data, 2, false, 12), None);
-        data[12] = 25;
-        assert_eq!(check_offsets(&index, &data, 2, false, 12), Some(false));
-        data[12] = 11;
-        assert_eq!(check_offsets(&index, &data, 2, false, 12), None);
     }
 }
