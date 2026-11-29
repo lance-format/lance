@@ -350,6 +350,29 @@ impl CountFromMaskExec {
             Some(input) => Some(Self::load_prefilter(input, context.clone()).await?),
         };
 
+        let count = Self::count_rows(dataset, prefilter, restrict_to_fragments).await?;
+        // Every aggregate is the same non-distinct COUNT shape — emit the
+        // count once per output column.
+        let arrays: Vec<Arc<dyn Array>> = (0..aggregate_funcs_len)
+            .map(|_| Arc::new(Int64Array::from(vec![count])) as Arc<dyn Array>)
+            .collect();
+        Ok(RecordBatch::try_new(schema, arrays)?)
+    }
+
+    async fn count_rows(
+        dataset: Arc<Dataset>,
+        prefilter: Option<RowAddrMask>,
+        restrict_to_fragments: Option<RoaringBitmap>,
+    ) -> Result<i64> {
+        // An empty allow list stays empty under fragment restrictions and deletions.
+        // Stop at the first selected fragment instead of summing a nonempty mask.
+        if let Some(RowAddrMask::AllowList(rows)) = &prefilter
+            && rows.iter().all(|(_, fragment)| {
+                matches!(fragment, RowAddrSelection::Partial(offsets) if offsets.is_empty())
+            })
+        {
+            return Ok(0);
+        }
         // Anchor the deletion mask against either every dataset fragment or
         // the caller-supplied restricted subset.
         let dataset_fragments: RoaringBitmap =
@@ -362,10 +385,10 @@ impl CountFromMaskExec {
         // Under stable row ids the deletion mask and `stable_id_universe` are in
         // stable-id space, but `prefilter` (a `ScalarIndexExec`-produced mask) is
         // always row-address domain on the wire, so it needs converting first.
-        let count = if dataset.manifest.uses_stable_row_ids() {
+        if dataset.manifest.uses_stable_row_ids() {
             match prefilter {
                 // No prefilter: just the live row count, from metadata.
-                None => Self::count_live_rows(&dataset, &fragments_covered).await?,
+                None => Self::count_live_rows(&dataset, &fragments_covered).await,
                 Some(prefilter) => {
                     // Restrict to the covered fragments' physical addresses before
                     // the reverse (address -> id) conversion, which is a per-fragment
@@ -387,7 +410,7 @@ impl CountFromMaskExec {
                     };
                     let universe = Self::stable_id_universe(&dataset, fragments_covered).await?;
                     let combined = Self::combine_masks(universe, Some(prefilter), None);
-                    Self::count_from_mask(&combined, dataset.as_ref())?
+                    Self::count_from_mask(&combined, dataset.as_ref())
                 }
             }
         } else {
@@ -399,15 +422,8 @@ impl CountFromMaskExec {
                     None => None,
                 };
             let combined = Self::combine_masks(fragments_allow, prefilter, deletion_mask);
-            Self::count_from_mask(&combined, dataset.as_ref())?
-        };
-
-        // Every aggregate is the same non-distinct COUNT shape — emit the
-        // count once per output column.
-        let arrays: Vec<Arc<dyn Array>> = (0..aggregate_funcs_len)
-            .map(|_| Arc::new(Int64Array::from(vec![count])) as Arc<dyn Array>)
-            .collect();
-        Ok(RecordBatch::try_new(schema, arrays)?)
+            Self::count_from_mask(&combined, dataset.as_ref())
+        }
     }
 }
 
