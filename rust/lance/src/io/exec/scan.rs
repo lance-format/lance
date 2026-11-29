@@ -123,10 +123,10 @@ fn budgeted_fragment_batches(
     readahead: usize,
     force_row_address: bool,
     scan_budget: ScanBudget,
+    keep_batch_size: bool,
 ) -> BoxStream<'static, Result<FragmentBatchStream>> {
     let chunk_size = scan_budget.chunk_size();
     let batch_size = config.batch_size as u32;
-    let keep_batch_size = config.keep_batch_size;
     stream::iter(file_fragments.into_iter().enumerate())
         .map(move |(priority, file_fragment)| {
             let chunk_size = chunk_size.clone();
@@ -306,6 +306,7 @@ impl LanceStream {
         offsets: Option<Range<u64>>,
         projection: Arc<Schema>,
         config: LanceScanConfig,
+        keep_batch_size: bool,
         read_budget: Option<BudgetReader>,
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
@@ -319,6 +320,7 @@ impl LanceStream {
             offsets,
             projection,
             config,
+            keep_batch_size,
             read_budget,
             metrics,
             partition,
@@ -333,6 +335,7 @@ impl LanceStream {
         offsets: Option<Range<u64>>,
         projection: Arc<Schema>,
         config: LanceScanConfig,
+        keep_batch_size: bool,
         read_budget: Option<BudgetReader>,
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
@@ -467,6 +470,7 @@ impl LanceStream {
                     budget_reader,
                     metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
                 ),
+                keep_batch_size,
             )
         } else {
             stream::iter(file_fragments.into_iter().enumerate())
@@ -753,9 +757,6 @@ pub struct LanceScanConfig {
     /// Upper bound on frag_parallelism and CPU decode concurrency. Set from
     /// DataFusion's `target_partitions` session config in `LanceScanExec::execute`.
     pub parallelism_cap: Option<usize>,
-    /// Keep `batch_size` under a read memory limit; see
-    /// [`crate::dataset::scanner::Scanner::keep_batch_size`].
-    pub keep_batch_size: bool,
 }
 
 // This is mostly for testing purposes, end users are unlikely to create this
@@ -776,7 +777,6 @@ impl Default for LanceScanConfig {
             ordered_output: false,
             file_reader_options: None,
             parallelism_cap: None,
-            keep_batch_size: false,
         }
     }
 }
@@ -800,6 +800,7 @@ pub struct LanceScanExec {
     properties: Arc<PlanProperties>,
     config: LanceScanConfig,
     fragment_id_column: Option<FragmentIdColumn>,
+    keep_batch_size: bool,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -862,10 +863,16 @@ impl LanceScanExec {
             properties: self.properties.clone(),
             config: self.config.clone(),
             fragment_id_column: self.fragment_id_column.clone(),
+            keep_batch_size: self.keep_batch_size,
             // Shared: the rewritten node stands in for this one, so execution
             // must report through the metrics handle the caller already holds.
             metrics: self.metrics.clone(),
         }
+    }
+
+    pub(crate) fn with_keep_batch_size(mut self, keep_batch_size: bool) -> Self {
+        self.keep_batch_size = keep_batch_size;
+        self
     }
 
     pub fn new(
@@ -934,6 +941,7 @@ impl LanceScanExec {
             properties,
             config,
             fragment_id_column,
+            keep_batch_size: false,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -1019,6 +1027,7 @@ impl ExecutionPlan for LanceScanExec {
         let metrics = self.metrics.clone();
         let fragment_id_column = self.fragment_id_column.clone();
 
+        let keep_batch_size = self.keep_batch_size;
         let lance_fut_stream = stream::once(async move {
             LanceStream::try_new(
                 dataset,
@@ -1026,6 +1035,7 @@ impl ExecutionPlan for LanceScanExec {
                 range,
                 projection,
                 config,
+                keep_batch_size,
                 read_budget,
                 &metrics,
                 partition,
@@ -1702,7 +1712,10 @@ mod tests {
             build().schema().fields().iter().map(|f| f.as_ref()),
         )
         .await;
-        let informed = build().with_measured_widths(&measured);
+        let informed = build()
+            .with_keep_batch_size(true)
+            .with_measured_widths(&measured);
+        assert!(informed.keep_batch_size);
         let stats = StatisticsContext::new()
             .compute(&informed, &StatisticsArgs::new())
             .unwrap();
