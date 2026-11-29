@@ -24,7 +24,6 @@ use crate::refs::Ref::{Tag, Version, VersionNumber};
 use lance_core::{Error, Result};
 use serde::de::DeserializeOwned;
 use std::cmp::Ordering;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Formatter;
@@ -180,7 +179,8 @@ impl Tags<'_> {
             .object_store()
             .list_with_delimiter(Some(&base_path))
             .await?;
-        let mut tags = HashMap::with_capacity(files.objects.len());
+        let mut records = Vec::with_capacity(files.objects.len());
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
         for file in files.objects {
             let Some(stem) = file
                 .location
@@ -189,16 +189,21 @@ impl Tags<'_> {
             else {
                 continue;
             };
-            let tag = listed_tag_name(stem)?;
-            let Entry::Vacant(entry) = tags.entry(tag) else {
-                return Err(Error::InvalidRef {
-                    message: format!(
-                        "Multiple files for the same tag in '{base_path}': '{stem}.json'"
-                    ),
-                });
-            };
-            entry.insert(file.location);
+            let name = listed_tag_name(stem)?;
+            *name_counts.entry(name.clone()).or_default() += 1;
+            records.push((stem.to_owned(), name, file.location));
         }
+
+        // Datasets written before the logical name was recovered can hold several records
+        // that decode to one name. Dropping any of them would hide a tagged version from
+        // cleanup, so those records keep the stored name they were listed under.
+        let tags = records
+            .into_iter()
+            .map(|(stem, name, location)| {
+                let key = if name_counts[&name] == 1 { name } else { stem };
+                (key, location)
+            })
+            .collect_vec();
 
         futures::stream::iter(tags)
             .map(|(name, path)| async move {

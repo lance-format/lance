@@ -40,7 +40,10 @@ use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
 use mock_instant::thread_local::MockClock;
 use tokio::sync::Barrier;
 
-use crate::dataset::refs::{Refs, base_branches_contents_path, branch_contents_path, tag_path};
+use crate::dataset::refs::{
+    Refs, base_branches_contents_path, base_tags_path, branch_contents_path, tag_path,
+};
+use crate::dataset::version_retention::ProtectedVersions;
 use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure, copy_test_data_to_tmp};
 use futures::StreamExt as _;
 use futures::TryStreamExt;
@@ -930,6 +933,66 @@ async fn test_tag(
         dataset = dataset.checkout_version("tag1").await.unwrap();
         assert_eq!(dataset.manifest.version, version);
     }
+}
+
+/// Datasets written before tag names were recovered on listing can hold two records that decode
+/// to one name. Listing must keep both, so cleanup still protects both tagged versions.
+#[tokio::test]
+async fn test_list_tags_keeps_records_with_the_same_decoded_name() {
+    let test_uri = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "i",
+        DataType::UInt32,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(UInt32Array::from_iter_values(0..10))],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
+        &test_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    dataset.tags().create("release", 1).await.unwrap();
+
+    let template = dataset.tags().get("release").await.unwrap();
+    let tags_dir = base_tags_path(&dataset.branch_location().path);
+    let object_store = dataset.object_store(None).await.unwrap();
+    for (file, version) in [("é.json", 1), ("%C3%A9.json", 2)] {
+        let mut record = template.clone();
+        record.version = version;
+        object_store
+            .put(
+                &tags_dir.clone().join(file),
+                &serde_json::to_vec(&record).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let listed = dataset.tags().list().await.unwrap();
+    assert_eq!(listed.len(), 3, "listed: {listed:?}");
+    assert_eq!(listed["release"].version, 1);
+    let ordered = dataset.tags().list_tags_ordered(None).await.unwrap();
+    assert_eq!(ordered.len(), 3);
+    assert!(ordered.iter().any(|(name, _)| name == "release"));
+
+    let protected = ProtectedVersions::resolve(&dataset).await.unwrap();
+    assert!(protected.tagged.contains(&1) && protected.tagged.contains(&2));
 }
 
 #[tokio::test]
