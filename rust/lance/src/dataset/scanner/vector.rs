@@ -1071,7 +1071,8 @@ impl Scanner {
         flat_inputs.push(knn_node);
         let unioned = UnionExec::try_new(flat_inputs)?;
         if keep_quantized_distances {
-            Self::sorted_top_k(unioned, q.k)
+            let parallel = unioned.properties().partitioning.partition_count() > 1;
+            Self::sorted_top_k(unioned, q.k, parallel)
         } else {
             self.flat_knn(unioned, &q).await
         }
@@ -1263,10 +1264,16 @@ impl Scanner {
             flat_dist
         };
 
-        Self::sorted_top_k(knn_plan, q.k)
+        // The distance operator requires one input partition. Its pre-optimization
+        // partition count can still reflect all children of the residual union.
+        Self::sorted_top_k(knn_plan, q.k, false)
     }
 
-    fn sorted_top_k(input: Arc<dyn ExecutionPlan>, k: usize) -> Result<Arc<dyn ExecutionPlan>> {
+    fn sorted_top_k(
+        input: Arc<dyn ExecutionPlan>,
+        k: usize,
+        parallel: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let options = SortOptions {
             descending: false,
             nulls_first: false,
@@ -1282,7 +1289,6 @@ impl Scanner {
             },
         ]
         .into();
-        let parallel = input.properties().partitioning.partition_count() > 1;
         let sorted = Arc::new(
             SortExec::new(ordering.clone(), input)
                 .with_preserve_partitioning(parallel)

@@ -377,11 +377,11 @@ public class Query {
      * maximum. For L2, cosine and dot with k up to 100000, efforts 0.1, 0.25 and 0.5 target 80%,
      * 90% and 95% mean partition-routing recall, respectively. These are empirical targets, not
      * guaranteed end-to-end Recall@k. Intermediate budgets interpolate geometrically between these
-     * anchors. Larger k extrapolates the float-metric probe budgets. Later expansion to find
-     * enough candidates is unchanged. This is independent of approximation mode, HNSW ef and
-     * refinement, and is not a recall guarantee. Any explicit effort, including 0.5, ignores fixed
-     * nprobes regardless of setter order. Explicit minimum and maximum bounds remain effective.
-     * Effort validation occurs in the Rust core when the query is executed.
+     * anchors. Larger k extrapolates the float-metric probe budgets. Later expansion to find enough
+     * candidates is unchanged. This is independent of approximation mode, HNSW ef and refinement,
+     * and is not a recall guarantee. Any explicit effort, including 0.5, ignores fixed nprobes
+     * regardless of setter order. Explicit minimum and maximum bounds remain effective. Effort
+     * validation occurs in the Rust core when the query is executed.
      *
      * <p>Example: {@code new
      * Query.Builder().setColumn("vector").setKey(vector).setSearchEffort(0.75).build()}.
