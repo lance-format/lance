@@ -439,7 +439,7 @@ pub fn merge_insert_indexed_take(
 }
 
 /// Whether the file reader supports structural byte-sized decoding.
-pub(crate) fn supports_byte_bounded_decode(version: ConcreteFileVersion) -> bool {
+pub fn supports_byte_bounded_decode(version: ConcreteFileVersion) -> bool {
     match version {
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => false,
         ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => true,
