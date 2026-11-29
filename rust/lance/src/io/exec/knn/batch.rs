@@ -39,25 +39,6 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::{Error, Result};
 
-/// Build a batch (multi-query) indexed vector search plan.
-///
-/// `query.key` must hold all `query_count` query vectors concatenated.
-pub fn new_knn_batch_exec(
-    dataset: Arc<Dataset>,
-    indices: &[IndexMetadata],
-    query: &Query,
-    query_count: usize,
-    prefilter_source: PreFilterSource,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    Ok(Arc::new(ANNIvfBatchExec::try_new(
-        dataset,
-        indices.to_vec(),
-        query.clone(),
-        query_count,
-        prefilter_source,
-    )?))
-}
-
 /// [ExecutionPlan] for batch (multi-query) IVF vector search.
 ///
 /// Where the single-query path uses [`super::ANNIvfPartitionExec`] +

@@ -16,7 +16,9 @@ use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
+};
 use futures::TryStreamExt;
 use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
 use lance_core::cache::{CacheActivity, CacheSnapshotMode, LanceCache};
@@ -1992,7 +1994,12 @@ async fn test_batch_knn_indexed_exposes_plan_inputs(#[case] filter: Option<&str>
     assert!(rebuild().with_requested_k(3).is_err());
     let explicit = Arc::new(rebuild().with_requested_k(1).unwrap());
     let children = explicit.children().into_iter().cloned().collect();
-    let replaced = explicit.with_new_children(children).unwrap();
+    let replaced = explicit
+        .replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .unwrap();
     let replaced = replaced.downcast_ref::<ANNIvfBatchExec>().unwrap();
     assert_eq!(replaced.query().k, 2);
     assert_eq!(replaced.requested_k(), Some(1));

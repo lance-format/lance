@@ -93,7 +93,7 @@ mod batch_probe;
 mod refine;
 pub mod warp;
 
-pub use batch::{ANNIvfBatchExec, new_knn_batch_exec};
+pub use batch::ANNIvfBatchExec;
 pub use refine::BatchRefineExec;
 
 use adaptive_probe::AutoProbePolicy;
