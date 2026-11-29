@@ -503,6 +503,8 @@ impl QuickCacheBackend {
             removals.finish(&self.metrics, Some((*key, submission_id)));
         }
         drop(displaced);
+        // Retain the payload until publication unlocks, even if admission rejects it.
+        drop(item);
     }
 
     async fn get_or_insert_tagged<'a>(
@@ -910,7 +912,7 @@ mod tests {
         };
         let (first, late) = std::thread::scope(|scope| {
             // This request passed its initial tier lookup and has yet to join Quick.
-            let late = scope.spawn(&read);
+            let late = scope.spawn(read);
             let (_, missed, resume) = backend.pause_next_miss.as_ref().unwrap();
             missed.wait();
             let first = read();
@@ -918,9 +920,12 @@ mod tests {
             (first, late.join().unwrap())
         });
         let count = owners.load(Ordering::Relaxed);
-        eprintln!("capacity={capacity} already_active={already_active} loader_owners={count}");
         let retained = capacity > 0;
-        assert_eq!(count, if retained { 1 } else { 2 });
+        assert_eq!(
+            count,
+            if retained { 1 } else { 2 },
+            "capacity={capacity} already_active={already_active}"
+        );
         assert!(!first.1);
         assert_eq!(late.1, retained);
         assert_eq!(Arc::ptr_eq(&first.0, &late.0), retained);
@@ -964,13 +969,13 @@ mod tests {
             .unwrap()
         };
         std::thread::scope(|scope| {
-            let first = scope.spawn(&load);
+            let first = scope.spawn(load);
             let (_, ready, resume) = backend.handoff_pause.as_ref().unwrap();
             ready.wait();
             assert!(!backend.cache.store(&key).contains_key(&key));
             let (armed, joined) = backend.announce_guard.as_ref().unwrap();
             armed.store(true, Ordering::Release);
-            let late = scope.spawn(&load);
+            let late = scope.spawn(load);
             joined.wait();
             resume.wait();
             let a = first.join().unwrap();
