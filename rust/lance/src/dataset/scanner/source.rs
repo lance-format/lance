@@ -1185,7 +1185,6 @@ impl Scanner {
             ordered_output: options.ordered,
             file_reader_options: self.resolved_file_reader_options(),
             parallelism_cap: None,
-            keep_batch_size: self.keep_batch_size,
         };
         let fragment_id_column = if options.with_make_deletions_null {
             self.fragment_id_column
@@ -1194,14 +1193,17 @@ impl Scanner {
         } else {
             None
         };
-        Arc::new(LanceScanExec::new_with_fragment_id(
-            self.dataset.clone(),
-            fragments,
-            range,
-            projection,
-            config,
-            fragment_id_column,
-        ))
+        Arc::new(
+            LanceScanExec::new_with_fragment_id(
+                self.dataset.clone(),
+                fragments,
+                range,
+                projection,
+                config,
+                fragment_id_column,
+            )
+            .with_keep_batch_size(self.keep_batch_size),
+        )
     }
 
     fn pushdown_scan(
