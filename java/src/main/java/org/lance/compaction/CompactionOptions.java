@@ -427,9 +427,9 @@ public class CompactionOptions implements Serializable {
     /**
      * Sets the total budget in bytes for buffering column data in each output file writer during
      * re-encoding. The budget is divided evenly among cache-owning field encoders, including nested
-     * fields. Unset uses the Rust file writer default. Must be non-negative;
-     * zero is allowed. Does not affect binary copy or input scanner buffers. Values are checked by
-     * the native layer, following the file writer's validation rules.
+     * fields. Unset uses the Rust file writer default. Must be non-negative; zero is allowed. Does
+     * not affect binary copy or input scanner buffers. Values are checked by the native layer,
+     * following the file writer's validation rules.
      *
      * <p>Example: {@code CompactionOptions.builder().withDataCacheBytes(4L * 1024 * 1024).build()}.
      */
