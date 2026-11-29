@@ -19,7 +19,8 @@
 //! search within each partition.
 //! Explicit maximum bounds limit adaptive probing without disabling it.
 //! Beyond the last calibrated k, probe counts follow the growth of the final
-//! two calibrated caps. A countable prefilter adjusts the extrapolated demand.
+//! two calibrated caps. Within the final calibration interval, a countable
+//! filter scales additional demand by its segment-local pass rate.
 //! Hamming retains its own heuristic and ignores these overrides.
 //! Dot uses the magnitude of the best centroid inner product to scale its gap,
 //! rather than the signed `1 - dot` distance. Corpus and query norms are preserved.
@@ -37,6 +38,8 @@ use lance_index::vector::{Query, VectorIndex};
 use lance_linalg::distance::DistanceType;
 
 const LAST_CALIBRATED_K: usize = 100_000;
+// The top two calibration endpoints define the measured growth in the cap.
+const PREVIOUS_CALIBRATED_K: usize = 10_000;
 const MARGIN_ENV: &str = "LANCE_AUTO_PROBE_MARGIN";
 const MIN_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MIN_INITIAL_NPROBES";
 const MAX_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MAX_INITIAL_NPROBES";
@@ -56,7 +59,7 @@ impl AutoProbePolicy {
         prefilter: &dyn PreFilter,
         segment_prefilter: &dyn PreFilter,
     ) -> DataFusionResult<Self> {
-        if query.k > LAST_CALIBRATED_K
+        if query.k > PREVIOUS_CALIBRATED_K
             && query.maximum_nprobes != Some(query.minimum_nprobes)
             && index.metric_type() != DistanceType::Hamming
             && !prefilter.is_empty()
@@ -156,13 +159,16 @@ impl AutoProbePolicy {
     }
 }
 
-/// Scale only the demand beyond the measured endpoint by the segment's inverse pass rate.
+/// In the final learned interval, estimate how many unfiltered rows are needed
+/// for the additional eligible results. Starting at the lower endpoint lets
+/// the extrapolated budget grow continuously as filtered k crosses the upper one.
 fn extrapolated_demand(k: usize, index_rows: u64, segment_allowed: Option<u64>) -> usize {
     match segment_allowed {
-        Some(rows) if rows > 0 && rows < index_rows => LAST_CALIBRATED_K.saturating_add(
-            ((k.saturating_sub(LAST_CALIBRATED_K)) as f64 * index_rows as f64 / rows as f64).ceil()
-                as usize,
-        ),
+        Some(rows) if rows > 0 && rows < index_rows && k > PREVIOUS_CALIBRATED_K => {
+            let additional = (k - PREVIOUS_CALIBRATED_K) as u128 * u128::from(index_rows);
+            let demand = additional.div_ceil(u128::from(rows)) + PREVIOUS_CALIBRATED_K as u128;
+            usize::try_from(demand).unwrap_or(usize::MAX)
+        }
         _ => k,
     }
 }
@@ -377,7 +383,7 @@ impl AutoProbeConfig {
             101..=200 => 3,
             201..=500 => 4,
             501..=1000 => 5,
-            1001..=10_000 => 6,
+            1001..=PREVIOUS_CALIBRATED_K => 6,
             _ => 7,
         };
         // Profiles depend only on metric and k; every index uses the same values.
@@ -729,6 +735,21 @@ mod tests {
         q.maximum_nprobes = Some(31);
         selective.apply(&mut q, &[1.0; 32], metric);
         assert_eq!(q.minimum_nprobes, 31);
+    }
+
+    #[test]
+    fn filtered_demand_is_continuous_at_the_last_calibration_point() {
+        let demand = |k| extrapolated_demand(k, 10_000_000, Some(1_000_000));
+        assert_eq!(demand(10_000), 10_000);
+        assert_eq!(demand(10_001), 10_010);
+        assert_eq!(demand(99_999), 909_990);
+        assert_eq!(demand(100_000), 910_000);
+        assert_eq!(demand(100_001), 910_010);
+        assert_eq!(extrapolated_demand(100_001, 10, Some(10)), 100_001);
+        assert_eq!(
+            extrapolated_demand(usize::MAX, u64::MAX, Some(1)),
+            usize::MAX
+        );
     }
 
     #[rstest]

@@ -6152,13 +6152,21 @@ mod tests {
 
     struct FixedPreFilter(Arc<RowAddrMask>);
 
+    #[rstest]
+    #[case(10_000, 10_000)]
+    #[case(99_999, 1_809_980)]
+    #[case(100_001, 1_810_020)]
+    #[case(200_000, 3_810_000)]
     #[tokio::test]
-    async fn large_k_uses_segment_density_and_global_completion() {
+    async fn large_k_uses_segment_density_and_global_completion(
+        #[case] k: usize,
+        #[case] expected_demand: usize,
+    ) {
         let (index, ..) = prepared_index_multi(vec![(0..400_000).collect()]);
         let filter =
             |count: u64| FixedPreFilter(Arc::new(RowAddrMask::from_allowed((0..count).collect())));
         let mut query = base_query();
-        query.k = 200_000;
+        query.k = k;
         let expected = |demand| {
             let mut profile_query = query.clone();
             profile_query.k = demand;
@@ -6172,9 +6180,9 @@ mod tests {
         let policy = AutoProbePolicy::from_env(&query, index.as_ref(), &filter(300_000), &segment)
             .await
             .unwrap();
-        // At a 5% pass rate, each additional match needs 20 scanned rows.
-        assert_eq!(policy, expected(100_000 + 100_000 * 20));
-        let policy = AutoProbePolicy::from_env(&query, index.as_ref(), &filter(200_000), &segment)
+        // In the final learned interval, each additional match needs 20 scanned rows.
+        assert_eq!(policy, expected(expected_demand));
+        let policy = AutoProbePolicy::from_env(&query, index.as_ref(), &filter(k as u64), &segment)
             .await
             .unwrap();
         assert_eq!(policy, expected(query.k));
