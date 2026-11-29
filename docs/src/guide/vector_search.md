@@ -270,9 +270,8 @@ Measure these settings on representative queries before choosing one.
 
 Effort is continuous in `[0, 1]`; budgets interpolate between the listed anchors.
 Zero starts at the caller minimum, with at least one available partition.
-Above `k=100000`, L2, cosine and dot extrapolate from their final probe profiles.
-A countable prefilter can increase this initial budget. Recall targets have not
-been calibrated for these larger queries or for Hamming. An explicit effort overrides `nprobes`; explicit
+Hamming and larger `k` keep their existing effort interpolation without calibrated
+recall targets. An explicit effort overrides `nprobes`; explicit
 `minimum_nprobes` and `maximum_nprobes` still apply. Filters can trigger more
 probing to obtain `k` rows, so the initial budget is not a total-work limit.
 

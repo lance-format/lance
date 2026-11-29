@@ -141,14 +141,11 @@ pub(super) async fn plan_batch_probes(
     query: Query,
     query_count: usize,
     dim: usize,
-    prefilter: &dyn PreFilter,
-    segment_prefilter: &dyn PreFilter,
 ) -> DataFusionResult<Vec<QueryProbePlan>> {
     // The policy depends on k, the probe bounds, search effort and the metric,
     // which every query of the batch shares, not on the vector. It reads
     // environment overrides, so it is selected here rather than on the CPU pool.
-    let policy =
-        AutoProbePolicy::from_env(&query, index.as_ref(), prefilter, segment_prefilter).await?;
+    let policy = AutoProbePolicy::from_env(&query, index.as_ref())?;
     spawn_cpu(move || -> DataFusionResult<Vec<QueryProbePlan>> {
         let metric = index.metric_type();
         let mut plans = Vec::with_capacity(query_count);

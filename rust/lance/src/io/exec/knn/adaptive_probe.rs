@@ -13,14 +13,12 @@
 //! The caller minimum takes precedence over the learned cap, while the caller
 //! maximum and available candidate count limit the final initial budget.
 //! Explicit fixed nprobes bypasses both the heuristic and these overrides.
-//! Queries using L2, cosine, or dot use these profiles across IVF
+//! Queries using L2, cosine, or dot with k <= 100000 use these profiles across IVF
 //! index types, vector types, and refinement factors. The policy selects partitions
 //! from centroid distances independently of query values, quantization, or the
 //! search within each partition.
 //! Explicit maximum bounds limit adaptive probing without disabling it.
-//! Beyond the last calibrated k, probe counts follow the growth of the final
-//! two calibrated caps. A countable prefilter adjusts the extrapolated demand.
-//! Hamming retains its own heuristic and ignores these overrides.
+//! Larger k and Hamming retain their existing heuristic and ignore these overrides.
 //! Dot uses the magnitude of the best centroid inner product to scale its gap,
 //! rather than the signed `1 - dot` distance. Corpus and query norms are preserved.
 //! No extra index statistics or file-format changes are needed.
@@ -32,11 +30,9 @@
 use std::env;
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use lance_index::prefilter::PreFilter;
 use lance_index::vector::{Query, VectorIndex};
 use lance_linalg::distance::DistanceType;
 
-const LAST_CALIBRATED_K: usize = 100_000;
 const MARGIN_ENV: &str = "LANCE_AUTO_PROBE_MARGIN";
 const MIN_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MIN_INITIAL_NPROBES";
 const MAX_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MAX_INITIAL_NPROBES";
@@ -50,35 +46,7 @@ pub(super) enum AutoProbePolicy {
 }
 
 impl AutoProbePolicy {
-    pub(super) async fn from_env(
-        query: &Query,
-        index: &dyn VectorIndex,
-        prefilter: &dyn PreFilter,
-        segment_prefilter: &dyn PreFilter,
-    ) -> DataFusionResult<Self> {
-        if query.k > LAST_CALIBRATED_K
-            && query.maximum_nprobes != Some(query.minimum_nprobes)
-            && index.metric_type() != DistanceType::Hamming
-            && !prefilter.is_empty()
-        {
-            prefilter.wait_for_ready().await?;
-            if prefilter
-                .mask()
-                .max_len()
-                .is_none_or(|rows| rows > query.k as u64)
-            {
-                // Late search can emit a small global mask directly. Otherwise
-                // estimate the pass rate in the same segment as the row count.
-                segment_prefilter.wait_for_ready().await?;
-                let mut profile_query = query.clone();
-                profile_query.k = extrapolated_demand(
-                    query.k,
-                    index.num_rows(),
-                    segment_prefilter.mask().max_len(),
-                );
-                return Self::select_with_config(&profile_query, index, AutoProbeConfig::from_env);
-            }
-        }
+    pub(super) fn from_env(query: &Query, index: &dyn VectorIndex) -> DataFusionResult<Self> {
         Self::select_with_config(query, index, AutoProbeConfig::from_env)
     }
 
@@ -94,7 +62,8 @@ impl AutoProbePolicy {
         if !matches!(
             index.metric_type(),
             DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot
-        ) {
+        ) || query.k > 100_000
+        {
             return Ok(Self::Legacy);
         }
         Ok(read_config(query, index.metric_type())?.map_or(Self::Fixed, Self::Adaptive))
@@ -153,17 +122,6 @@ impl AutoProbePolicy {
         } else {
             interpolate_budget(effort, (0.5, auto), (1.0, upper))
         };
-    }
-}
-
-/// Scale only the demand beyond the measured endpoint by the segment's inverse pass rate.
-fn extrapolated_demand(k: usize, index_rows: u64, segment_allowed: Option<u64>) -> usize {
-    match segment_allowed {
-        Some(rows) if rows > 0 && rows < index_rows => LAST_CALIBRATED_K.saturating_add(
-            ((k.saturating_sub(LAST_CALIBRATED_K)) as f64 * index_rows as f64 / rows as f64).ceil()
-                as usize,
-        ),
-        _ => k,
     }
 }
 
@@ -263,7 +221,7 @@ fn effort_scales(k: usize, metric: DistanceType) -> Option<(f64, f64)> {
         ],
         DistanceType::Hamming => return None,
     };
-    match K.binary_search(&k.min(LAST_CALIBRATED_K)) {
+    match K.binary_search(&k) {
         Ok(position) => Some(scales[position]),
         Err(upper) if upper > 0 && upper < K.len() => {
             let lower = upper - 1;
@@ -384,39 +342,32 @@ impl AutoProbeConfig {
         // Larger-k buckets are calibrated at their upper endpoints on separate
         // queries from the native evaluation (benchmarks/auto-ivf-large-k).
         // Each bucket uses its measured upper-endpoint profile; measurements do
-        // not establish recall guarantees for every intermediate or extrapolated k.
-        let (default_margin, default_minimum, caps) = match metric {
+        // not establish recall guarantees for every intermediate k. The policy
+        // gate retains legacy probing above the largest calibrated endpoint.
+        let (default_margin, default_minimum, cap) = match metric {
             DistanceType::L2 => (
                 [0.2175, 0.265, 0.33, 0.375, 0.3725, 0.4175, 0.57, 0.75][bucket],
                 [5, 6, 11, 15, 22, 29, 98, 463][bucket],
-                [19, 24, 38, 56, 81, 93, 238, 704],
+                [19, 24, 38, 56, 81, 93, 238, 704][bucket],
             ),
             DistanceType::Cosine => (
                 [0.235, 0.2875, 0.38, 0.415, 0.45, 0.47, 0.6475, 0.58][bucket],
                 [3, 8, 7, 18, 28, 34, 104, 738][bucket],
-                [50, 77, 106, 156, 192, 248, 447, 958],
+                [50, 77, 106, 156, 192, 248, 447, 958][bucket],
             ),
             // Calibrated on unnormalized Wiki-Cohere and DPR vectors. An initial
             // cap controls overscanning without limiting later filtered search.
             DistanceType::Dot => (
                 [0.14, 0.055, 0.0625, 0.0675, 0.07, 0.0725, 0.0825, 0.21][bucket],
                 [56, 144, 200, 211, 244, 279, 517, 1009][bucket],
-                [112, 432, 768, 833, 971, 1092, 1824, 2528],
+                [112, 432, 768, 833, 971, 1092, 1824, 2528][bucket],
             ),
             _ => return Ok(Some(Self::default())),
         };
-        // Continue the observed cap growth over the last decade in k. Use the
-        // same multiplier for both bounds so the learned interval stays valid.
-        let scale = if query.k > LAST_CALIBRATED_K {
-            let exponent = (caps[7] as f64 / caps[6] as f64).log10();
-            (query.k as f64 / LAST_CALIBRATED_K as f64).powf(exponent)
-        } else {
-            1.0
-        };
         let config = Self {
-            min_initial_nprobes: (default_minimum as f64 * scale).ceil() as usize,
+            min_initial_nprobes: default_minimum,
             margin: default_margin,
-            max_initial_nprobes: Some((caps[bucket] as f64 * scale).ceil() as usize),
+            max_initial_nprobes: Some(cap),
         };
         config.with_overrides(margin, minimum, maximum).map(Some)
     }
@@ -689,46 +640,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_hamming_effort_preserves_interpolation() {
-        let mut query = query();
-        query.search_effort = 0.25;
-        AutoProbePolicy::Legacy.apply(&mut query, &[1.0; 64], DistanceType::Hamming);
-        assert_eq!(query.minimum_nprobes, 8);
-    }
-
     #[rstest]
-    fn test_large_k_extrapolation(
-        #[values(DistanceType::L2, DistanceType::Cosine, DistanceType::Dot)] metric: DistanceType,
+    #[case::hamming(DistanceType::Hamming, 10)]
+    #[case::large_k(DistanceType::L2, 100_001)]
+    fn test_uncalibrated_effort_preserves_interpolation(
+        #[case] metric: DistanceType,
+        #[case] k: usize,
     ) {
-        let config = |k| {
-            let mut q = query();
-            q.k = k;
-            AutoProbeConfig::parse(&q, metric, None, None, None)
-                .unwrap()
-                .unwrap()
-        };
-        let anchor = config(100_000);
-        let next = config(100_001);
-        assert_eq!(next.min_initial_nprobes, anchor.min_initial_nprobes + 1);
-        assert_eq!(next.margin, anchor.margin);
-        let k = 241_500;
-        assert_eq!(extrapolated_demand(k, 100_000_000, None), k);
-        assert_eq!(extrapolated_demand(k, 100_000_000, Some(0)), k);
-        // Each segment has the same 10% pass rate. The smaller segment alone
-        // cannot fill k, but the global mask is too large to return directly.
-        assert_eq!(
-            extrapolated_demand(k, 2_000_000, Some(200_000)),
-            extrapolated_demand(k, 8_000_000, Some(800_000))
-        );
-        let selective = config(extrapolated_demand(k, 100_000_000, Some(5_000_000)));
-        assert!(config(k).min_initial_nprobes > next.min_initial_nprobes);
-        assert!(selective.min_initial_nprobes > config(k).min_initial_nprobes);
-        let mut q = query();
-        q.k = k;
-        q.maximum_nprobes = Some(31);
-        selective.apply(&mut q, &[1.0; 32], metric);
-        assert_eq!(q.minimum_nprobes, 31);
+        let mut query = query();
+        query.k = k;
+        query.search_effort = 0.25;
+        AutoProbePolicy::Legacy.apply(&mut query, &[1.0; 64], metric);
+        assert_eq!(query.minimum_nprobes, 8);
+        assert_eq!(query.maximum_nprobes, None);
     }
 
     #[rstest]
