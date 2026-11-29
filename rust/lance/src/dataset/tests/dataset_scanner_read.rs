@@ -922,6 +922,63 @@ async fn automatic_byte_batches_follow_the_projected_width() {
     assert_eq!(rows, [3, 3, 2]);
 }
 
+#[tokio::test]
+async fn dictionary_projection_uses_the_width_of_its_other_columns() {
+    let tags = structural_list_test_values("dictionary");
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef,
+        ),
+        ("tag", tags.clone()),
+        (
+            "wide",
+            Arc::new(FixedSizeBinaryArray::try_from_iter((0u8..6).map(|i| vec![i; 4096])).unwrap())
+                as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let schema = batch.schema();
+    let dir = TempStrDir::default();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (projection, filter, explicit, expected) in [
+        (vec!["id", "tag"], false, None, None),
+        (vec!["tag", "wide"], false, None, Some(16 << 20)),
+        (vec!["tag", "wide"], true, None, None),
+        (vec!["id", "tag"], false, Some(1024), Some(1024)),
+    ] {
+        let mut scanner = ds.scan();
+        scanner.project(&projection).unwrap();
+        if filter {
+            scanner.filter("id >= 0").unwrap();
+        }
+        if let Some(bytes) = explicit {
+            scanner.batch_size_bytes(bytes);
+        }
+        let plan = scanner.create_plan().await.unwrap();
+        assert_eq!(
+            find_filtered_read(plan.as_ref())
+                .unwrap()
+                .options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|opts| opts.batch_size_bytes),
+            expected
+        );
+        let result = scanner.try_into_batch().await.unwrap();
+        assert_eq!(result["tag"].as_ref(), tags.as_ref());
+    }
+}
+
 #[rstest]
 #[case::structural(LanceFileVersion::V2_1)]
 #[case::v2_0(LanceFileVersion::V2_0)]

@@ -46,7 +46,7 @@ use crate::dataset::{Dataset, versions};
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
 use crate::io::exec::knn::QUERY_INDEX_COL;
-use crate::io::exec::utils::{estimated_bytes_per_row, schema_fixes_width};
+use crate::io::exec::utils::{estimated_batching_bytes_per_row, schema_fixes_width};
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
@@ -1524,9 +1524,8 @@ impl Scanner {
         {
             return None;
         }
-        let row_width =
-            estimated_bytes_per_row(&schema, self.dataset.schema(), &Default::default());
-        // A materialized blob or unmeasured dictionary has no reliable width.
+        let row_width = estimated_batching_bytes_per_row(&schema, self.dataset.schema());
+        // A materialized blob has no reliable width.
         let rows = self.get_batch_size() as f64;
         row_width
             .is_none_or(|width| width * rows > TARGET_BYTES as f64)
