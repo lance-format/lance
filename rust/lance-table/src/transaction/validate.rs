@@ -1201,16 +1201,13 @@ fn changed_decoding_key(before: &Field, after: &Field) -> Option<String> {
 /// schema can still be committing a file in the old layout, and nothing here
 /// sees it until after the update lands.
 ///
-/// `is_reencoded` exempts a field whose stored data the same operation
-/// rewrote in full, as a same-id re-encode does with
+/// That holds for a same-id re-encode too. Rewriting a field's base files with
 /// [`TombstoneFieldData`](super::action::TombstoneFieldData) and
-/// [`AddDataFile`](super::action::AddDataFile): its files then carry the new
-/// layout. It is only asked about fields whose decoding changed.
-pub(super) fn check_field_decoding_unchanged(
-    before: &Schema,
-    after: &Schema,
-    is_reencoded: impl Fn(&Field) -> bool,
-) -> Result<()> {
+/// [`AddDataFile`](super::action::AddDataFile) leaves its overlays in the old
+/// layout, and a writer staged against the old schema can still commit after
+/// it. A re-encode stays supported as long as it keeps these markers; an
+/// operation that changes them is refused whatever else it does.
+pub(super) fn check_field_decoding_unchanged(before: &Schema, after: &Schema) -> Result<()> {
     let before_by_id = before
         .fields_pre_order()
         .map(|field| (field.id, field))
@@ -1219,9 +1216,7 @@ pub(super) fn check_field_decoding_unchanged(
         let Some(previous) = before_by_id.get(&field.id) else {
             continue;
         };
-        if let Some(marker) = changed_decoding_key(previous, field)
-            && !is_reencoded(field)
-        {
+        if let Some(marker) = changed_decoding_key(previous, field) {
             return Err(Error::invalid_input(format!(
                 "Cannot update the metadata of field '{}': changing its {marker} would \
                  change how the field's data decodes, so existing data would read back \

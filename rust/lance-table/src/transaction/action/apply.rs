@@ -368,7 +368,6 @@ impl<'a> ApplyState<'a> {
             config: dataset_config,
             table_metadata,
             zone_write_seeds_version_written,
-            tombstoned_fields,
             updates_field_metadata,
             ..
         } = self;
@@ -405,9 +404,7 @@ impl<'a> ApplyState<'a> {
         // error. Against the current manifest, so a field that was empty when
         // the edit began but that a concurrent append filled is still covered.
         let decoding_check = if updates_field_metadata {
-            check_field_decoding_unchanged(&current_manifest.schema, &schema, |field| {
-                is_reencoded(field, &tombstoned_fields, &fragments, current_manifest)
-            })
+            check_field_decoding_unchanged(&current_manifest.schema, &schema)
         } else {
             Ok(())
         };
@@ -1577,43 +1574,6 @@ fn duplicate_token_err(space: &str, token: u32) -> Error {
         "local {space} token {token} is minted more than once in this operation; tokens must be \
          distinct within an operation"
     ))
-}
-
-/// Whether this operation rewrote all the stored data of `field` and its
-/// descendants, as a same-id re-encode does: it re-bound at least one of them
-/// to a file it added after a [`TombstoneFieldData`](super::TombstoneFieldData),
-/// and no file that was in `current_manifest` still holds any of them. Such
-/// files are written with the field's new metadata, so changing how it decodes
-/// leaves nothing in the old layout.
-fn is_reencoded(
-    field: &Field,
-    tombstoned_fields: &HashMap<(u64, i32), TombstonedField>,
-    fragments: &[Fragment],
-    current_manifest: &Manifest,
-) -> bool {
-    let mut ids = HashSet::new();
-    let mut pending = vec![field];
-    while let Some(next) = pending.pop() {
-        ids.insert(next.id);
-        pending.extend(next.children.iter());
-    }
-    let is_rebound = tombstoned_fields
-        .iter()
-        .any(|((_, field_id), tombstoned)| tombstoned.rebound && ids.contains(field_id));
-    if !is_rebound {
-        return false;
-    }
-    let committed_files = current_manifest
-        .fragments
-        .iter()
-        .flat_map(|fragment| fragment.files.iter().map(|file| file.path.as_str()))
-        .collect::<HashSet<_>>();
-    fragments.iter().all(|fragment| {
-        fragment.files.iter().all(|file| {
-            !committed_files.contains(file.path.as_str())
-                || !file.fields.iter().any(|field_id| ids.contains(field_id))
-        })
-    })
 }
 
 #[cfg(test)]

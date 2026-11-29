@@ -834,35 +834,51 @@ mod tests {
         ]
     }
 
-    /// A same-id re-encode that rewrites every file holding the field may
-    /// change how it decodes in the same operation: no data is left in the old
-    /// layout.
+    /// A same-id re-encode does not make a decoding change safe: it keeps the
+    /// field's overlays in the old layout, and a writer staged against the old
+    /// schema can still commit an old-layout file after it.
     #[test]
-    fn test_config_update_may_change_the_decoding_of_a_field_it_reencodes() {
+    fn test_config_update_rejects_a_decoding_change_even_with_a_full_reencode() {
         let manifest = manifest_with_two_backed_fragments();
         let mut actions = Vec::new();
         actions.extend(reencode_field_zero(0));
         actions.extend(reencode_field_zero(1));
         actions.push(mark_blob(FieldRef::Committed(0)));
 
-        let next = apply(&manifest, actions).unwrap();
-
-        assert!(next.schema.field_by_id(0).unwrap().is_blob());
-    }
-
-    /// A re-encode that leaves a committed file holding the field keeps the
-    /// guard: that file is still in the old layout.
-    #[test]
-    fn test_config_update_rejects_a_decoding_change_after_a_partial_reencode() {
-        let manifest = manifest_with_two_backed_fragments();
-        let mut actions = Vec::new();
-        actions.extend(reencode_field_zero(0));
-        actions.push(mark_blob(FieldRef::Committed(0)));
-
         let error = apply(&manifest, actions).unwrap_err();
 
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(error.to_string().contains(BLOB_META_KEY), "{error}");
+    }
+
+    /// A re-encode that keeps the decoding markers still commits, together
+    /// with field metadata edits that leave them alone.
+    #[test]
+    fn test_a_reencode_keeping_the_decoding_commits_with_other_field_metadata_edits() {
+        let manifest = manifest_with_two_backed_fragments();
+        let mut actions = Vec::new();
+        actions.extend(reencode_field_zero(0));
+        actions.extend(reencode_field_zero(1));
+        actions.push(Action::ConfigUpdate(ConfigUpdate {
+            field_metadata: vec![FieldMetadataUpdate {
+                field: FieldRef::Committed(0),
+                updates: merge(&[("description", Some("re-encoded"))]),
+            }],
+            ..Default::default()
+        }));
+
+        let next = apply(&manifest, actions).unwrap();
+
+        let field = next.schema.field_by_id(0).unwrap();
+        assert_eq!(field.metadata.get("description").unwrap(), "re-encoded");
+        assert!(!field.is_blob());
+        assert!(
+            next.fragments
+                .iter()
+                .all(|fragment| fragment.files[0].path.starts_with("data/reencoded-")),
+            "{:?}",
+            next.fragments
+        );
     }
 
     /// A field minted in the same operation takes its layout from its first

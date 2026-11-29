@@ -2061,8 +2061,7 @@ impl Transaction {
                     }
                 }
                 if let Some(before) = &schema_before_field_updates {
-                    decoding_check =
-                        check_field_decoding_unchanged(before, &manifest.schema, |_| false);
+                    decoding_check = check_field_decoding_unchanged(before, &manifest.schema);
                 }
                 let primary_key_after: Vec<i32> = manifest
                     .schema
