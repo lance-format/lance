@@ -430,12 +430,18 @@ one-second success window. Setting the max rate to `0` removes the client-side
 ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
 and store parameters share each category's budget within a process.
 
-The 20000 requests/s ceiling and 600 requests/s additive increment apply to the built-in Amazon S3 client for
-general purpose buckets using the default AWS endpoint. S3 Express, custom S3
-endpoints, OpenDAL, GCS, and Azure use the 10000 requests/s default ceiling.
-AWS reports at least 11000 GET/HEAD requests/s per partitioned prefix. The Lance
-ceiling applies per bucket and store configuration in each process, so several
-processes can send more than one controller's ceiling to a shared prefix.
+For GET and HEAD on general purpose buckets using the built-in S3 client and
+the default AWS endpoint, the read rate grows by 600 requests/s per successful
+window, up to 20,000 requests/s. S3 Express, custom endpoints, OpenDAL, GCS,
+and Azure use the general defaults of 300 and 10,000 requests/s.
+
+AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix.
+Each process has its own controller for a given bucket and store configuration.
+Several processes reading the same prefix can therefore exceed a single
+controller's ceiling. To use the previous read settings, set
+`lance_aimd_read_additive_increment=300` and `lance_aimd_read_max_rate=11000`
+in the storage options. SDK retries can issue additional HTTP attempts under
+the same READ permit.
 See [the AWS S3 announcement](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/).
 
 ## Fragment Sizing
