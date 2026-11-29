@@ -41,7 +41,10 @@ def test_dataset_cache_capacity_defaults_and_explicit_legacy_values(tmp_path: Pa
 
     explicit = {"index_cache_size_bytes": 6 << 30, "metadata_cache_size_bytes": 1 << 30}
     assert capacities(lance.Session(**explicit)) == (6 << 30, 1 << 30)
-    assert capacities(lance.dataset(tmp_path, **explicit).session()) == (6 << 30, 1 << 30)
+    assert capacities(lance.dataset(tmp_path, **explicit).session()) == (
+        6 << 30,
+        1 << 30,
+    )
 
 
 def test_share_session(tmp_path: Path):

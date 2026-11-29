@@ -845,17 +845,14 @@ mod tests {
         }
     }
 
-    async fn assert_fitting_working_set_is_resident(session: &Session, gibibytes: &[usize]) {
-        for (index, gibibytes) in gibibytes.iter().copied().enumerate() {
+    async fn assert_fitting_working_set_is_resident(session: &Session, weights: &[usize]) {
+        for (index, weight) in weights.iter().copied().enumerate() {
             session
                 .index_cache
-                .insert_with_key(
-                    &WeightedKey(index as u64),
-                    Arc::new(DeclaredWeight(gibibytes << 30)),
-                )
+                .insert_with_key(&WeightedKey(index as u64), Arc::new(DeclaredWeight(weight)))
                 .await;
         }
-        for index in 0..gibibytes.len() {
+        for index in 0..weights.len() {
             assert!(
                 session
                     .index_cache
@@ -887,14 +884,14 @@ mod tests {
         );
 
         let session = Session::new(8 << 30, 0, Default::default());
-        assert_fitting_working_set_is_resident(&session, &[3, 2, 2]).await;
+        assert_fitting_working_set_is_resident(&session, &[3 << 30, 2 << 30, 2 << 30]).await;
 
         let session = Session::with_cache_backends(
             CacheSpec::Size(8 << 30),
             CacheSpec::Size(0),
             Default::default(),
         );
-        assert_fitting_working_set_is_resident(&session, &[3, 2, 2]).await;
+        assert_fitting_working_set_is_resident(&session, &[3 << 30, 2 << 30, 2 << 30]).await;
 
         let session = Session::with_cache_backends(
             CacheSpec::Default,
@@ -905,6 +902,9 @@ mod tests {
             session.index_cache.capacity_bytes(),
             Some(default_index_cache_size_bytes())
         );
+        // Exercise the original 2:1:1 partition distribution on smaller CI cgroups too.
+        let unit = default_index_cache_size_bytes() / 6;
+        assert_fitting_working_set_is_resident(&session, &[2 * unit, unit, unit]).await;
 
         let session = Session::default();
         let shared_session = session.clone();
