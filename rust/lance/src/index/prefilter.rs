@@ -117,18 +117,21 @@ impl QueryMembershipPreFilter {
 #[async_trait]
 impl PreFilter for QueryMembershipPreFilter {
     async fn wait_for_ready(&self) -> Result<()> {
-        self.inner.wait_for_ready().await?;
         let preparation = self
             .preparation()
-            .get_or_init(|| async {
+            .get_or_try_init(|| async {
+                // The cell belongs to this exact final-mask owner. Probes
+                // share its readiness, even when preparation is declined.
+                self.inner.wait_for_ready().await?;
                 // No await between starting and publishing the shared task: a
                 // cancelled first waiter must not start another CPU proof.
-                MembershipPreparation::start(PreparedRowAddrMask::prepare(
+                let proof = PreparedRowAddrMask::prepare(
                     self.inner.mask(),
                     std::iter::once_with(|| (self.partition_row_counts)()).flatten(),
-                ))
+                );
+                Ok::<_, crate::Error>(MembershipPreparation::start(proof))
             })
-            .await;
+            .await?;
         preparation.wait_ready().await;
         Ok(())
     }
@@ -880,6 +883,55 @@ mod test {
             owner.upgrade().is_none(),
             "the query task must not retain its Dataset owner"
         );
+    }
+
+    #[tokio::test]
+    async fn query_membership_concurrent_waiters_share_declined_readiness() {
+        struct CountingFilter {
+            ready_calls: AtomicUsize,
+            mask: Arc<RowAddrMask>,
+        }
+
+        #[async_trait]
+        impl PreFilter for CountingFilter {
+            async fn wait_for_ready(&self) -> Result<()> {
+                self.ready_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(())
+            }
+
+            fn is_empty(&self) -> bool {
+                false
+            }
+
+            fn mask(&self) -> Arc<RowAddrMask> {
+                self.mask.clone()
+            }
+
+            fn is_mask_equivalent(&self) -> bool {
+                true
+            }
+
+            fn filter_row_ids<'a>(&self, rows: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+                self.mask.selected_indices(rows)
+            }
+        }
+
+        let inner = Arc::new(CountingFilter {
+            ready_calls: AtomicUsize::new(0),
+            mask: Arc::new(query_mask().also_block([1].into_iter().collect())),
+        });
+        let filter = DatasetPreFilter::with_restricted_membership(inner.clone(), || {
+            panic!("a gap must decline preparation before reading partition counts")
+        });
+        let results = futures::future::join_all((0..32).map(|_| filter.wait_for_ready())).await;
+        for result in results {
+            result.unwrap();
+        }
+        assert_eq!(inner.ready_calls.load(Ordering::SeqCst), 1);
+        assert!(filter.prepared_mask().is_none());
+        let rows = [0, 1, 2];
+        assert_eq!(filter.filter_row_ids(Box::new(rows.iter())), [0, 2]);
     }
 
     #[tokio::test]
