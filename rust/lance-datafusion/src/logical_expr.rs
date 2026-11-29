@@ -116,10 +116,10 @@ fn simplify_constant(expr: Expr) -> Option<ScalarValue> {
 
 /// The exact value of `+`, `-`, `*`, `/`, `%`, `<<` and `>>` on integer
 /// literals, or `None` for any other operator or operand, a division by zero,
-/// or a value beyond `i128`. A shift count is masked to 0..=63, as the 64-bit
-/// literal types mask it, while the shifted value stays exact.
+/// or a value beyond `i128`. A shift count of any width is masked to 0..=63,
+/// as the 64-bit literal types mask it, while the shifted value stays exact.
 fn exact_integer(expr: &Expr) -> Option<i128> {
-    let shift = |by: i128| i64::try_from(by).ok().map(|by| (by & 63) as u32);
+    let shift = |by: i128| (by & 63) as u32;
     match expr {
         Expr::Literal(value, _) => match value {
             ScalarValue::Int8(Some(v)) => Some((*v).into()),
@@ -140,8 +140,8 @@ fn exact_integer(expr: &Expr) -> Option<i128> {
                 Operator::Multiply => left.checked_mul(right),
                 Operator::Divide => left.checked_div(right),
                 Operator::Modulo => left.checked_rem(right),
-                Operator::BitwiseShiftLeft => left.checked_mul(1 << shift(right)?),
-                Operator::BitwiseShiftRight => Some(left >> shift(right)?),
+                Operator::BitwiseShiftLeft => left.checked_mul(1 << shift(right)),
+                Operator::BitwiseShiftRight => Some(left >> shift(right)),
                 _ => None,
             }
         }
@@ -891,6 +891,22 @@ mod tests {
     #[case::masked_right_shift("w >= (1 << 63) >> 64", [Some(false), Some(false), Some(false), Some(true), None])]
     #[case::masked_right_shift_by_65("w >= (1 << 63) >> 65", [Some(false), Some(false), Some(true), Some(true), None])]
     #[case::masked_left_shift("w = 1 << 64", [Some(false), Some(true), Some(false), Some(false), None])]
+    #[case::wide_right_shift_count(
+        "w >= (1 << 63) >> (1 << 63)",
+        [Some(false), Some(false), Some(false), Some(true), None]
+    )]
+    #[case::wide_left_shift_count(
+        "w >= (1 << 63) << (1 << 63)",
+        [Some(false), Some(false), Some(false), Some(true), None]
+    )]
+    #[case::wide_shift_count_plus_one(
+        "w >= (1 << 63) >> ((1 << 63) + 1)",
+        [Some(false), Some(false), Some(true), Some(true), None]
+    )]
+    #[case::wide_shift_count_literal(
+        "w >= (1 << 63) >> 9223372036854775808",
+        [Some(false), Some(false), Some(false), Some(true), None]
+    )]
     #[case::remainder(
         "w = (1 << 63) % 9223372036854775807",
         [Some(false), Some(true), Some(false), Some(false), None]
