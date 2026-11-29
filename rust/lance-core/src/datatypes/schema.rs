@@ -1530,7 +1530,12 @@ impl Projection {
                 }
                 ROW_CREATED_AT_VERSION => projection.with_row_created_at_version = true,
                 name => {
-                    if projection.base_schema().field(name).is_none() {
+                    if !projection
+                        .base_schema()
+                        .fields
+                        .iter()
+                        .any(|f| f.name == name)
+                    {
                         return Err(Error::invalid_input(format!(
                             "Column '{name}' not found in schema"
                         )));
@@ -2950,6 +2955,20 @@ mod tests {
         .expect("Schema operations must accept literal top-level field names");
 
         assert_eq!(ArrowSchema::from(&actual), arrow_schema);
+    }
+
+    #[test]
+    fn test_projection_from_schema_preserves_literal_names() {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int64, false),
+            ArrowField::new("`a`", DataType::Int32, false),
+            ArrowField::new("a`b", DataType::Utf8, false),
+            ArrowField::new("`_rowaddr`", DataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let projection = Projection::from_schema(Arc::new(schema.clone()), &schema).unwrap();
+        assert_eq!(projection.to_arrow_schema(), arrow_schema);
+        assert!(!projection.with_row_addr);
     }
 
     #[test]

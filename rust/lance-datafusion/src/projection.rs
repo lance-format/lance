@@ -783,6 +783,7 @@ mod tests {
     #[case::plain("plain")]
     #[case::embedded_backtick("a`b")]
     #[case::quoted_name("`a`")]
+    #[case::quoted_system_name("`_rowaddr`")]
     fn test_from_schema_preserves_literal_names(#[case] name: &str) {
         let arrow_schema = ArrowSchema::new(vec![
             ArrowField::new("a", DataType::Int32, false),
@@ -792,6 +793,7 @@ mod tests {
         let plan = ProjectionPlan::from_schema(Arc::new(schema.clone()), &schema).unwrap();
 
         assert_eq!(plan.physical_projection.to_arrow_schema(), arrow_schema);
+        assert!(!plan.physical_projection.with_row_addr);
         assert_eq!(plan.output_schema().unwrap().as_ref(), &arrow_schema);
     }
 
