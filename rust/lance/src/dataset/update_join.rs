@@ -4,6 +4,7 @@
 //! Bounded-memory implementation of fragment column updates.
 
 mod late_materialize;
+pub(super) mod skip_null;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -49,12 +50,13 @@ use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
 use super::fragment::{FileFragment, FragmentUpdateColumnsResult};
-use super::hash_joiner::{HashJoiner, null_mask, skip_null_indices, updated_rows};
+use super::hash_joiner::HashJoiner;
 use super::utils::SchemaAdapter;
 use super::{UpdateJoinOptions, UpdateJoinStrategy, WriteParams, blob};
 use late_materialize::{
     enumerate_stream, materialize_payloads, project_stream, unique_column_name,
 };
+use skip_null::{null_mask, skip_null_indices, updated_rows};
 
 /// Row count used by scans, DataFusion operators, and the physical updater.
 const EXECUTION_BATCH_SIZE: usize = 256;
