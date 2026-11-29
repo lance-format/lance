@@ -142,6 +142,46 @@ fn compact_prewarm_batches(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
     exact_batch(&schema, &batches, true)
 }
 
+/// Score dense windows in place and compact sparse selections into a bounded
+/// batch. The callback sees only the selected offsets, in their input order.
+pub(super) fn visit_selected_vectors<T: Copy>(
+    values: &[T],
+    dim: usize,
+    base: u32,
+    offsets: &[u32],
+    mut score: impl FnMut(&[T], &mut [f32]),
+    mut visit: impl FnMut(u32, f32),
+) {
+    const ROWS: usize = 64;
+    // Keep sparse copies local even for wide embeddings.
+    let batch_len = (64 * 1024 / (dim * size_of::<T>())).clamp(1, ROWS);
+    let mut gathered = Vec::new();
+    let mut scores = [0.0; ROWS * 2];
+    for ids in offsets.chunks(batch_len) {
+        let min = *ids.iter().min().unwrap();
+        let max = *ids.iter().max().unwrap();
+        let span = (max - min) as usize + 1;
+        if span <= ids.len() + ids.len() / 4 {
+            let start = (min - base) as usize * dim;
+            score(&values[start..start + span * dim], &mut scores[..span]);
+            for &id in ids {
+                visit(id, scores[(id - min) as usize]);
+            }
+        } else {
+            gathered.clear();
+            gathered.reserve(ids.len() * dim);
+            for &id in ids {
+                let start = (id - base) as usize * dim;
+                gathered.extend_from_slice(&values[start..start + dim]);
+            }
+            score(&gathered, &mut scores[..ids.len()]);
+            for (&id, &distance) in ids.iter().zip(&scores) {
+                visit(id, distance);
+            }
+        }
+    }
+}
+
 /// <section class="warning">
 ///  Internal API
 ///
@@ -164,6 +204,19 @@ pub trait DistCalculator {
         _u32_scratch: &mut Vec<u32>,
     ) {
         *dists = self.distance_all(k_hint);
+    }
+
+    /// Visit each selected partition offset in input order, using the scoring
+    /// semantics of `distance`. Only selected rows can reach the caller's heap.
+    /// Return false without visiting any row when the calculator uses the
+    /// scalar or a heap-specific filtered path.
+    fn try_visit_selected_distances(
+        &self,
+        _offsets: &[u32],
+        _scratch: &mut Vec<f32>,
+        _visit: impl FnMut(u32, f32),
+    ) -> bool {
+        false
     }
 
     fn prefetch(&self, _id: u32) {}
@@ -256,6 +309,25 @@ pub trait DistCalculator {
         u8_scratch: &mut Vec<u8>,
         u32_scratch: &mut Vec<u32>,
     ) {
+        if k == 0 {
+            return;
+        }
+        let lower = OrderedFloat(lower_bound.unwrap_or(f32::MIN));
+        let upper = OrderedFloat(upper_bound.unwrap_or(f32::MAX));
+        if self.try_visit_selected_distances(offsets, dists, |id, distance| {
+            let distance = OrderedFloat(distance);
+            if distance < lower || distance >= upper {
+                return;
+            }
+            if res.len() < k {
+                res.push(OrderedNode::new(row_id(id), distance));
+            } else if res.peek().is_some_and(|worst| worst.dist > distance) {
+                res.pop();
+                res.push(OrderedNode::new(row_id(id), distance));
+            }
+        }) {
+            return;
+        }
         self.accumulate_filtered_topk_with_scratch(
             k,
             lower_bound,
