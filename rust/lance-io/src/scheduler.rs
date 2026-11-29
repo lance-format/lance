@@ -14,7 +14,7 @@ use std::num::{NonZero, NonZeroU32};
 use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 use tokio::sync::Notify;
 
@@ -1040,9 +1040,16 @@ impl Drop for Response {
     }
 }
 
-/// Bytes [`SchedulerConfig::max_bandwidth`] allows per I/O thread, sized to hold one
-/// storage page of the largest size we write.
+/// One large storage page for callers explicitly sizing per-slot buffers.
 const MAX_BANDWIDTH_BYTES_PER_IO_THREAD: u64 = 32 * 1024 * 1024;
+
+fn automatic_io_buffer_bytes(memory_limit: Option<u64>) -> u64 {
+    // Leave room for concurrent reads, decode buffers, and caches. The lower
+    // bound admits a large page and the upper bound preserves the cloud scan
+    // window on machines with at least 64 GiB available to the process.
+    let mib = 1 << 20;
+    memory_limit.map_or(256 * mib, |limit| (limit / 32).clamp(32 * mib, 2048 * mib))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
@@ -1076,15 +1083,22 @@ impl SchedulerConfig {
         }
     }
 
-    /// Configuration that should generally maximize bandwidth (not trying to save RAM
-    /// at all).  We assume a max page size of 32MiB and then allow 32MiB per I/O thread
-    pub fn max_bandwidth(store: &ObjectStore) -> Self {
-        Self::new(Self::max_bandwidth_bytes(store.io_parallelism()))
+    /// Automatic read-ahead budget in bytes for one scheduler. The cgroup limit
+    /// is sampled on first use; raising request concurrency does not reserve RAM.
+    pub fn default_io_buffer_bytes() -> u64 {
+        static BUDGET: LazyLock<u64> = LazyLock::new(|| {
+            automatic_io_buffer_bytes(lance_core::memory::cgroup_memory_limit_bytes())
+        });
+        *BUDGET
     }
 
-    /// The byte budget [`Self::max_bandwidth`] would give a store with this I/O parallelism,
-    /// for callers that must reason about it without holding the store — to divide it between
-    /// several schedulers, say.
+    /// Select the process default read-ahead budget.
+    pub fn max_bandwidth(_store: &ObjectStore) -> Self {
+        Self::new(Self::default_io_buffer_bytes())
+    }
+
+    /// An explicit per-slot budget allowing a large storage page per request.
+    /// Kept for callers that select both a slot count and its associated budget.
     pub fn max_bandwidth_bytes(io_parallelism: usize) -> u64 {
         MAX_BANDWIDTH_BYTES_PER_IO_THREAD
             .saturating_mul(io_parallelism.max(1) as u64)
@@ -1173,6 +1187,11 @@ impl ScanScheduler {
         // their handles are dropped.
         register_component(Component::IoScheduler, &scheduler, Self::reserved_bytes);
         scheduler
+    }
+
+    /// Configured read-ahead budget in bytes, with zero disabling backpressure.
+    pub fn io_buffer_size(&self) -> u64 {
+        self.io_buffer_size
     }
 
     /// Bytes this scheduler admitted for reading that its callers have not
@@ -3716,6 +3735,15 @@ mod tests {
             .expect("two reads should reach the barrier")
             .unwrap();
         assert_eq!(max_in_flight.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn automatic_io_budget_respects_container_memory() {
+        let mib = 1 << 20;
+        assert_eq!(automatic_io_buffer_bytes(None), 256 * mib);
+        assert_eq!(automatic_io_buffer_bytes(Some(256 * mib)), 32 * mib);
+        assert_eq!(automatic_io_buffer_bytes(Some(16 * 1024 * mib)), 512 * mib);
+        assert_eq!(automatic_io_buffer_bytes(Some(u64::MAX)), 2 * 1024 * mib);
     }
 
     #[tokio::test]

@@ -38,6 +38,8 @@ use lance_table::format::Fragment;
 use log::debug;
 use tracing::Instrument;
 
+use lance_table_runtime::fragment::read_defaults::fragment_readahead_for_budget;
+
 use crate::dataset::Dataset;
 use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader};
 use crate::dataset::scanner::{
@@ -223,20 +225,10 @@ impl LanceStream {
             projection.clone()
         };
         let io_parallelism = dataset.table_state.object_store.io_parallelism();
-        // First, use the value specified by the user in the call
-        // Second, use the default from the environment variable, if specified
-        // Finally, use a default based on the io_parallelism
-        //
-        // Opening a fragment is pretty cheap so we can open a lot of them at once
-        // Scheduling a fragment is also pretty cheap
-        // The scheduler backpressure will control fragment priority and total data
-        //
-        // As a result, we don't really need to worry too much about fragment readahead.  We also want this
-        // to be pretty high.  While we are reading one set of fragments we should be scheduling the next set
-        // this should help ensure that we don't have breaks in I/O
         let frag_parallelism = config
             .fragment_readahead
-            .unwrap_or((*DEFAULT_FRAGMENT_READAHEAD).unwrap_or(io_parallelism * 2))
+            .or(*DEFAULT_FRAGMENT_READAHEAD)
+            .unwrap_or_else(|| fragment_readahead_for_budget(config.io_buffer_size))
             // fragment_readhead=0 doesn't make sense so we just bump it to 1
             .max(1);
         debug!(

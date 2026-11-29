@@ -2795,17 +2795,13 @@ impl BTreeIndex {
         // Every source stream below is built before any is consumed, and `data_stream`
         // schedules a whole-file read eagerly. Each segment carries its own store, so without
         // rescoping the merge holds one full byte budget per source, none of it visible to
-        // the memory pool. Count and parallelism come from the sources actually read:
-        // `segments[0]` may be one of the skipped ones, and segments under different base
-        // paths carry different parallelism.
-        let (num_sources, io_parallelism) = segments
+        // the memory pool. Divide one scheduler's budget among live sources.
+        let num_sources = old_data_filters
             .iter()
-            .zip(old_data_filters)
-            .filter(|(_, filter)| !filter_keeps_nothing(filter))
-            .fold((0_u64, 0_usize), |(count, parallelism), (segment, _)| {
-                (count + 1, parallelism.max(segment.store.io_parallelism()))
-            });
-        let source_io_buffer_size = merge_io_buffer_size(io_parallelism, num_sources);
+            .filter(|filter| !filter_keeps_nothing(filter))
+            .count() as u64;
+        let source_io_buffer_size =
+            merge_io_buffer_size(SchedulerConfig::default_io_buffer_bytes(), num_sources);
 
         let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(segments.len() + 1);
         for (segment, old_data_filter) in segments.iter().zip(old_data_filters) {
@@ -2894,11 +2890,8 @@ fn filter_row_ids(
 /// One merge source's share of the byte budget a single scan would have been given.
 ///
 /// The aggregate is `max(one scan's budget, num_sources * MERGE_MIN_BYTES_PER_SOURCE)`, so
-/// the division conserves one scan's budget only while `num_sources <= io_parallelism` — 8
-/// sources on local storage, 64 on cloud. Past that the floor binds, the aggregate grows
-/// with the source count, and a caller wanting a fixed total must merge in passes.
-fn merge_io_buffer_size(io_parallelism: usize, num_sources: u64) -> u64 {
-    let total = SchedulerConfig::max_bandwidth_bytes(io_parallelism);
+/// the division conserves one scan's budget until the per-source floor binds.
+fn merge_io_buffer_size(total: u64, num_sources: u64) -> u64 {
     (total / num_sources.max(1)).max(MERGE_MIN_BYTES_PER_SOURCE)
 }
 
@@ -9416,7 +9409,8 @@ mod tests {
         .await
         .unwrap();
 
-        let share = super::merge_io_buffer_size(ObjectStore::local().io_parallelism(), 2);
+        let share =
+            super::merge_io_buffer_size(super::SchedulerConfig::default_io_buffer_bytes(), 2);
         assert_eq!(
             [
                 recorders[0].seen(),
@@ -9431,36 +9425,17 @@ mod tests {
 
     #[test]
     fn test_merge_io_buffer_size_divides_one_scans_budget() {
-        use super::{MERGE_MIN_BYTES_PER_SOURCE as FLOOR, SchedulerConfig, merge_io_buffer_size};
+        use super::{MERGE_MIN_BYTES_PER_SOURCE as FLOOR, merge_io_buffer_size};
 
-        // One source gets what a single scan would have had.
-        let one_scan = SchedulerConfig::max_bandwidth_bytes(64);
-        assert_eq!(merge_io_buffer_size(64, 1), one_scan);
-
-        // Several sources divide that budget rather than each taking it whole.
-        for sources in [2, 4, 8, 16, 32, 64] {
-            assert_eq!(
-                merge_io_buffer_size(64, sources) * sources,
-                one_scan,
-                "{sources} sources should still total one scan's budget"
-            );
+        let one_scan = 8 * FLOOR;
+        assert_eq!(merge_io_buffer_size(one_scan, 1), one_scan);
+        assert_eq!(merge_io_buffer_size(one_scan, 0), one_scan);
+        for sources in [2, 4, 8] {
+            assert_eq!(merge_io_buffer_size(one_scan, sources) * sources, one_scan);
         }
-
-        // Conservation holds only while sources <= io_parallelism, and local storage has a
-        // parallelism of 8, so the floor binds there from the 9th source.
-        let one_local_scan = SchedulerConfig::max_bandwidth_bytes(8);
-        assert_eq!(merge_io_buffer_size(8, 8) * 8, one_local_scan);
-        assert_eq!(merge_io_buffer_size(8, 9), FLOOR);
-        assert_eq!(merge_io_buffer_size(8, 9) * 9, one_local_scan + FLOOR);
-
-        // Past that each source keeps one storage page and the aggregate grows.
-        assert_eq!(merge_io_buffer_size(64, 128), FLOOR);
-        assert_eq!(merge_io_buffer_size(64, 1024), FLOOR);
-
-        // Degenerate inputs neither divide by zero nor hand out a zero budget, which the
-        // scheduler reads as "no backpressure" rather than "the smallest budget".
+        assert_eq!(merge_io_buffer_size(one_scan, 9), FLOOR);
+        assert_eq!(merge_io_buffer_size(one_scan, 1024), FLOOR);
         assert_eq!(merge_io_buffer_size(0, 0), FLOOR);
-        assert_eq!(merge_io_buffer_size(8, 0), FLOOR * 8);
     }
 
     #[tokio::test]

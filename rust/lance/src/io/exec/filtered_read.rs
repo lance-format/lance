@@ -67,6 +67,7 @@ use lance_select::{
 use lance_table::format::Fragment;
 use lance_table::rowids::RowIdSequence;
 use lance_table::utils::stream::ReadBatchFut;
+use lance_table_runtime::fragment::read_defaults::fragment_readahead_for_budget;
 use lance_table_runtime::{Table, rowids::load_row_id_sequence};
 use roaring::RoaringBitmap;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -618,7 +619,8 @@ impl FilteredReadStream {
         let object_store = dataset.table_state.object_store.clone();
         let fragment_readahead = options
             .fragment_readahead
-            .unwrap_or_else(|| (*DEFAULT_FRAGMENT_READAHEAD).unwrap_or(io_parallelism * 2))
+            .or(*DEFAULT_FRAGMENT_READAHEAD)
+            .unwrap_or_else(|| fragment_readahead_for_budget(scan_scheduler.io_buffer_size()))
             .max(1);
 
         let fragment_descriptors = options
@@ -2161,10 +2163,8 @@ impl FilteredReadOptions {
 
     /// Controls how many fragments to read ahead.
     ///
-    /// If not set, the default will be 2 * the I/O parallelism.  Generally, reading ahead
-    /// in fragments is very cheap.  We will accumulate more I/O requests but these are very tiny.
-    /// This has no significant impact on the RAM cost of the scan.  Backpressure is handled by the
-    /// scheduler.
+    /// Defaults to `LANCE_DEFAULT_FRAGMENT_READAHEAD`, then a window sized from
+    /// the scan's I/O byte budget.
     pub fn with_fragment_readahead(mut self, fragment_readahead: usize) -> Self {
         self.fragment_readahead = Some(fragment_readahead);
         self

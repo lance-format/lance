@@ -6,6 +6,7 @@
 use std::sync::LazyLock;
 
 use lance_core::{Error, Result};
+use lance_io::scheduler::SchedulerConfig;
 
 /// Rows per output batch when neither the scan options nor
 /// `LANCE_DEFAULT_BATCH_SIZE` specify one.
@@ -64,17 +65,20 @@ pub static DEFAULT_FRAGMENT_READAHEAD: LazyLock<Option<usize>> = LazyLock::new(|
     )
 });
 
-// We want to support ~256 concurrent reads to maximize throughput on cloud storage systems
-// Our typical page size is 8MiB (though not all reads are this large yet due to offset buffers, validity buffers, etc.)
-// So we want to support 256 * 8MiB ~= 2GiB of queued reads
-const DEFAULT_IO_BUFFER_SIZE_VALUE: u64 = 2 * 1024 * 1024 * 1024;
+/// Size the default fragment window from the scan's read-ahead budget. Allow
+/// one fragment per 16 MiB (the default maximum physical I/O size). An
+/// unlimited byte budget uses the process default for this separate window.
+pub fn fragment_readahead_for_budget(io_buffer_size: u64) -> usize {
+    let bytes = if io_buffer_size == 0 {
+        SchedulerConfig::default_io_buffer_bytes()
+    } else {
+        io_buffer_size
+    };
+    (bytes / (16 << 20)).clamp(1, 128) as usize
+}
 
 pub static DEFAULT_IO_BUFFER_SIZE: LazyLock<u64> = LazyLock::new(|| {
-    parse_env_var(
-        "LANCE_DEFAULT_IO_BUFFER_SIZE",
-        &DEFAULT_IO_BUFFER_SIZE_VALUE.to_string(),
-    )
-    .unwrap_or(DEFAULT_IO_BUFFER_SIZE_VALUE)
+    get_default_io_buffer_size_override().unwrap_or_else(SchedulerConfig::default_io_buffer_bytes)
 });
 
 /// The user-set value of `LANCE_DEFAULT_IO_BUFFER_SIZE`, or `None` if the env var
@@ -83,8 +87,21 @@ pub static DEFAULT_IO_BUFFER_SIZE: LazyLock<u64> = LazyLock::new(|| {
 /// precedence over that default. Re-reads the env var on each call so tests can
 /// mutate it.
 pub fn get_default_io_buffer_size_override() -> Option<u64> {
-    parse_env_var(
-        "LANCE_DEFAULT_IO_BUFFER_SIZE",
-        &DEFAULT_IO_BUFFER_SIZE_VALUE.to_string(),
-    )
+    parse_env_var("LANCE_DEFAULT_IO_BUFFER_SIZE", "automatic")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragment_window_tracks_budget() {
+        assert_eq!(fragment_readahead_for_budget(1), 1);
+        assert_eq!(fragment_readahead_for_budget(256 << 20), 16);
+        assert_eq!(fragment_readahead_for_budget(u64::MAX), 128);
+        assert_eq!(
+            fragment_readahead_for_budget(0),
+            fragment_readahead_for_budget(SchedulerConfig::default_io_buffer_bytes())
+        );
+    }
 }

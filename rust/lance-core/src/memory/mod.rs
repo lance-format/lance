@@ -56,3 +56,19 @@ pub use telemetry::{
     METRIC_OPERATION_PEAK, METRIC_RSS, METRIC_RSS_PEAK, METRIC_STAGE_PEAK, PEAK_BOUNDS,
     describe_metrics, histogram_bounds, refresh_metrics,
 };
+
+/// The tightest finite cgroup memory limit of this process and its ancestors
+/// in bytes. Returns `None` when unlimited, unavailable, or outside Linux.
+///
+/// Each call reads cgroupfs, so callers sizing process defaults should reuse
+/// the result across operations.
+pub fn cgroup_memory_limit_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        cgroup::read_cgroup_memory()?.limit_bytes
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
