@@ -433,6 +433,7 @@ pub(super) async fn late_search(
     deltas: &[BatchDelta],
     dim: usize,
     k: usize,
+    candidate_k: usize,
     pre_filter: Arc<DatasetPreFilter>,
     candidates: &mut [TopHits],
     metrics: &AnnIndexMetrics,
@@ -576,14 +577,15 @@ pub(super) async fn late_search(
                     .min(max_wave);
             }
         }
-        // Consume each query's partitions round-robin across deltas, stopping at the
-        // budget exactly like the sequential search checks it before each partition.
+        // With refinement, consume each participating delta's already-scored partition
+        // at the current rank before checking the stop budget. Otherwise metadata order
+        // determines which segment contributes candidates for exact reranking.
         for (query_index, mut streams) in per_query.into_iter().enumerate() {
             let mut is_progress = true;
             while is_progress && found[query_index] < budget {
                 is_progress = false;
                 for (d, stream) in &mut streams {
-                    if found[query_index] >= budget {
+                    if candidate_k == k && found[query_index] >= budget {
                         break;
                     }
                     if let Some(batch) = stream.next() {
@@ -796,6 +798,7 @@ mod tests {
             &[first, second],
             1,
             2,
+            2,
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
@@ -826,6 +829,7 @@ mod tests {
         let mut candidates: Vec<_> = (0..query_count).map(|_| TopHits::new(1)).collect();
         late_search(
             &[delta],
+            1,
             1,
             1,
             pre_filter,
@@ -867,6 +871,7 @@ mod tests {
         let mut candidates: Vec<_> = (0..query_count).map(|_| TopHits::new(1)).collect();
         late_search(
             &deltas,
+            1,
             1,
             1,
             pre_filter,
@@ -951,6 +956,7 @@ mod tests {
             &[first, second],
             1,
             2,
+            2,
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
@@ -1001,6 +1007,7 @@ mod tests {
                 &[delta],
                 1,
                 2,
+                8,
                 prefilter,
                 &mut hits,
                 prepared_metrics().as_ref(),
@@ -1045,6 +1052,48 @@ mod tests {
         assert_eq!(searched.lock().unwrap().len(), width);
     }
 
+    #[rstest]
+    #[case::original_order(false)]
+    #[case::reversed_order(true)]
+    #[tokio::test]
+    async fn test_refinement_keeps_sibling_partitions_at_the_stop_rank(#[case] reverse: bool) {
+        let prefilter = empty_prefilter().await;
+        // Either segment fills the one missing row. Exact refinement needs the
+        // strongest candidates from both segments at this rank.
+        let (first, first_searched) = delta(
+            vec![vec![], vec![20, 21, 22], vec![3]],
+            1,
+            prefilter.clone(),
+        );
+        let (second, second_searched) = delta(
+            vec![vec![], vec![10, 11, 12], vec![4]],
+            1,
+            prefilter.clone(),
+        );
+        let mut deltas = [first, second];
+        if reverse {
+            deltas.reverse();
+        }
+        let mut hits = vec![top_hits(4, &[(0.0, 99)])];
+        late_search(
+            &deltas,
+            1,
+            2,
+            4,
+            prefilter,
+            &mut hits,
+            prepared_metrics().as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sorted_hits(&hits[0]),
+            [(0.0, 99), (1.0, 10), (1.0, 20), (1.5, 11)]
+        );
+        assert_eq!(*first_searched.lock().unwrap(), vec![1]);
+        assert_eq!(*second_searched.lock().unwrap(), vec![1]);
+    }
+
     #[tokio::test]
     async fn test_late_search_discards_rows_after_the_cut() {
         let pre_filter = empty_prefilter().await;
@@ -1060,6 +1109,7 @@ mod tests {
         late_search(
             &[delta],
             1,
+            4,
             4,
             pre_filter,
             &mut candidates,
@@ -1085,6 +1135,7 @@ mod tests {
         let mut candidates = vec![TopHits::new(1)];
         late_search(
             &[first, second],
+            1,
             1,
             1,
             pre_filter,
@@ -1123,6 +1174,7 @@ mod tests {
             &[first, second],
             1,
             4,
+            4,
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
@@ -1145,6 +1197,7 @@ mod tests {
         let mut candidates = vec![TopHits::new(1)];
         late_search(
             &[delta],
+            1,
             1,
             1,
             pre_filter,

@@ -413,6 +413,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     &deltas,
                     dim,
                     requested_k,
+                    query.k,
                     pre_filter,
                     &mut candidates,
                     &metrics,
