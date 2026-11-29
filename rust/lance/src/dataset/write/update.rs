@@ -569,6 +569,7 @@ impl UpdateJob {
                             resolver,
                             &updated_blob_batch,
                             &selected_rows,
+                            None,
                         )
                         .await?;
                     }

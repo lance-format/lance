@@ -49,7 +49,7 @@ use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
 use super::fragment::{FileFragment, FragmentUpdateColumnsResult};
-use super::hash_joiner::{HashJoiner, null_mask, skip_null_indices};
+use super::hash_joiner::{HashJoiner, null_mask, skip_null_indices, updated_rows};
 use super::utils::SchemaAdapter;
 use super::{UpdateJoinOptions, UpdateJoinStrategy, WriteParams, blob};
 use late_materialize::{
@@ -445,9 +445,26 @@ impl BlobUpdateContext {
         }
     }
 
-    async fn validate_updates(&self, batch: &RecordBatch, matched_rows: &[bool]) -> Result<()> {
+    /// Validates the blob references supplied by the update stream.
+    ///
+    /// `updated_rows_each_column` narrows `matched_rows` per column when nulls are skipped: a
+    /// matched row keeps its stored reference where the incoming cell is null, and that reference
+    /// must not be validated as a replacement. `None` means every matched row is updated in every
+    /// column.
+    async fn validate_updates(
+        &self,
+        batch: &RecordBatch,
+        matched_rows: &[bool],
+        updated_rows_each_column: Option<&[Option<Vec<bool>>]>,
+    ) -> Result<()> {
         if let Some(resolver) = self.external_base_resolver.as_deref() {
-            blob::validate_external_blob_references(resolver, batch, matched_rows).await?;
+            blob::validate_external_blob_references(
+                resolver,
+                batch,
+                matched_rows,
+                updated_rows_each_column,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -816,11 +833,15 @@ async fn run_hash_update(
                 }
             }
         }
-        let updated_batch = joiner
+        let (updated_batch, updated_rows_each_column) = joiner
             .collect_with_fallback(&batch, index_column, fragment.dataset())
             .await?;
         blob_context
-            .validate_updates(&updated_batch, &matched_rows)
+            .validate_updates(
+                &updated_batch,
+                &matched_rows,
+                updated_rows_each_column.as_deref(),
+            )
             .await?;
         updater.update(updated_batch).await?;
     }
@@ -1038,7 +1059,7 @@ async fn run_external_update(
 
     while let Some(batch) = updater.next().await? {
         let batch = blob_context.transform_input(fragment, batch).await?;
-        let (updated_batch, matched_rows) = patch_cursor
+        let (updated_batch, matched_rows, updated_rows_each_column) = patch_cursor
             .merge_batch(&batch, &mut matched_offsets)
             .await?;
         for (field, column) in updated_batch
@@ -1050,7 +1071,11 @@ async fn run_external_update(
             HashJoiner::check_lance_support_null(field.name(), column, fragment.dataset())?;
         }
         blob_context
-            .validate_updates(&updated_batch, &matched_rows)
+            .validate_updates(
+                &updated_batch,
+                &matched_rows,
+                updated_rows_each_column.as_deref(),
+            )
             .await?;
         updater.update(updated_batch).await?;
     }
@@ -1364,7 +1389,7 @@ impl SortedPatchCursor {
         &mut self,
         original: &RecordBatch,
         matched_offsets: &mut RoaringBitmap,
-    ) -> Result<(RecordBatch, Vec<bool>)> {
+    ) -> Result<(RecordBatch, Vec<bool>, Option<Vec<Option<Vec<bool>>>>)> {
         let original_addresses = original
             .column_by_name(ROW_ADDR)
             .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
@@ -1468,12 +1493,14 @@ impl SortedPatchCursor {
             }
         }
 
-        let merged = if self.skip_null {
-            interleave_skipping_nulls(&source_batches, &indices)?
+        let (merged, updated_rows_each_column) = if self.skip_null {
+            let (merged, updated_rows_each_column) =
+                interleave_skipping_nulls(&source_batches, &indices)?;
+            (merged, Some(updated_rows_each_column))
         } else {
-            interleave_batches(&source_batches, &indices)?
+            (interleave_batches(&source_batches, &indices)?, None)
         };
-        Ok((merged, matched_rows))
+        Ok((merged, matched_rows, updated_rows_each_column))
     }
 
     fn ensure_exhausted(&self) -> Result<()> {
@@ -1498,12 +1525,16 @@ impl SortedPatchCursor {
 
 /// Interleaves `batches` like [`interleave_batches`], but takes a row of `batches[0]` (the
 /// original values) wherever the selected value of another batch is null.
+///
+/// Also returns the rows updated in each column: the rows whose value came from another batch,
+/// or `None` for a column without nulls to skip (every matched row is updated).
 fn interleave_skipping_nulls(
     batches: &[RecordBatch],
     indices: &[(usize, usize)],
-) -> Result<RecordBatch> {
+) -> Result<(RecordBatch, Vec<Option<Vec<bool>>>)> {
     const ORIGINAL_INDEX: usize = 0;
-    let columns = (0..batches[ORIGINAL_INDEX].num_columns())
+    let (columns, updated_rows_each_column): (Vec<_>, Vec<_>) = (0..batches[ORIGINAL_INDEX]
+        .num_columns())
         .map(|column_i| {
             let arrays = batches
                 .iter()
@@ -1518,19 +1549,19 @@ fn interleave_skipping_nulls(
                         .flatten()
                 })
                 .collect::<Vec<_>>();
-            let column = if null_masks.iter().any(Option::is_some) {
+            if null_masks.iter().any(Option::is_some) {
                 let column_indices = skip_null_indices(indices, ORIGINAL_INDEX, &null_masks);
-                interleave(&arrays, &column_indices)?
+                let updated = updated_rows(&column_indices, ORIGINAL_INDEX);
+                Ok((interleave(&arrays, &column_indices)?, Some(updated)))
             } else {
-                interleave(&arrays, indices)?
-            };
-            Ok(column)
+                Ok((interleave(&arrays, indices)?, None))
+            }
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RecordBatch::try_new(
-        batches[ORIGINAL_INDEX].schema(),
-        columns,
-    )?)
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let batch = RecordBatch::try_new(batches[ORIGINAL_INDEX].schema(), columns)?;
+    Ok((batch, updated_rows_each_column))
 }
 
 fn fragment_id(fragment: &FileFragment) -> Result<u32> {
@@ -1945,11 +1976,11 @@ mod tests {
         )
         .unwrap();
         let mut matched = RoaringBitmap::new();
-        let (first, first_matched) = cursor
+        let (first, first_matched, _) = cursor
             .merge_batch(&first_original, &mut matched)
             .await
             .unwrap();
-        let (second, second_matched) = cursor
+        let (second, second_matched, _) = cursor
             .merge_batch(&second_original, &mut matched)
             .await
             .unwrap();
@@ -2542,6 +2573,143 @@ mod tests {
             )
         };
         assert_eq!(batch["point"].as_ref(), expected_point.as_ref());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_skip_null_validates_only_updated_blob_references(
+        #[values(false, true)] is_external: bool,
+    ) {
+        let test_dir = TempStrDir::default();
+        let external_dir = TempStrDir::default();
+        let outside_uri = |name: &str| {
+            let path = std::path::Path::new(external_dir.as_ref()).join(name);
+            std::fs::write(&path, name.as_bytes()).unwrap();
+            format!("file://{}", path.display())
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("value", DataType::Int32, true),
+            blob_field("payload", true),
+        ]));
+        // Row 0 references a file outside the registered bases, admitted when it was written.
+        let mut original_blobs = BlobArrayBuilder::new(2);
+        original_blobs.push_uri(outside_uri("admitted")).unwrap();
+        original_blobs.push_bytes(b"inline").unwrap();
+        let input = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(Int32Array::from(vec![0, 1])),
+                original_blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(input)], schema.clone()),
+            test_dir.as_ref(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                allow_external_blob_outside_bases: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let update_options = || UpdateColumnsOptions {
+            skip_null: true,
+            ..if is_external {
+                options(0, usize::MAX)
+            } else {
+                options(usize::MAX, usize::MAX)
+            }
+        };
+
+        // A scalar change with a null blob keeps the admitted reference without validating it.
+        let mut retained_blobs = BlobArrayBuilder::new(1);
+        retained_blobs.push_null().unwrap();
+        let retain = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0])),
+                Arc::new(Int32Array::from(vec![10])),
+                retained_blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut fragment = dataset.get_fragment(0).unwrap();
+        let result = update_columns_with_options(
+            &mut fragment,
+            reader(schema.clone(), vec![Ok(retain)]),
+            "key",
+            "key",
+            update_options(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.matched_offsets.iter().collect::<Vec<_>>(), vec![0]);
+        let dataset = Dataset::commit(
+            test_dir.as_ref(),
+            crate::dataset::transaction::Operation::Update {
+                removed_fragment_ids: vec![],
+                updated_fragments: vec![result.fragment],
+                new_fragments: vec![],
+                fields_modified: result.fields_modified,
+                compacted_sstables: vec![],
+                fields_for_preserving_frag_bitmap: vec![],
+                update_mode: Some(crate::dataset::transaction::UpdateMode::RewriteColumns),
+                inserted_rows_filter: None,
+                mem_wal_dir_id: None,
+                updated_fragment_offsets: None,
+            },
+            Some(dataset.version().version),
+            None,
+            None,
+            Default::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        let mut scanner = dataset.scan();
+        scanner.blob_handling(BlobHandling::AllBinary);
+        let batch = scanner.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch.column_by_name("value").unwrap().as_ref(),
+            &Int32Array::from(vec![10, 1])
+        );
+        let payload = batch.column_by_name("payload").unwrap().as_binary::<i64>();
+        assert_eq!(payload.value(0), b"admitted");
+        assert_eq!(payload.value(1), b"inline");
+
+        // A newly supplied reference outside the registered bases is still rejected.
+        let mut replacement_blobs = BlobArrayBuilder::new(1);
+        replacement_blobs
+            .push_uri(outside_uri("replacement"))
+            .unwrap();
+        let replace = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0])),
+                Arc::new(Int32Array::from(vec![20])),
+                replacement_blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut fragment = dataset.get_fragment(0).unwrap();
+        let err = update_columns_with_options(
+            &mut fragment,
+            reader(schema, vec![Ok(replace)]),
+            "key",
+            "key",
+            update_options(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is outside registered external bases"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

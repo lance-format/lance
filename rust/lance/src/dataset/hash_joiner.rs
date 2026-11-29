@@ -65,6 +65,15 @@ pub(super) fn skip_null_indices(
         .collect()
 }
 
+/// Returns, per output row, whether `indices` selects a source other than the fallback, i.e.
+/// whether the row is updated.
+pub(super) fn updated_rows(indices: &[(usize, usize)], fallback_index: usize) -> Vec<bool> {
+    indices
+        .iter()
+        .map(|&(source_i, _)| source_i != fallback_index)
+        .collect()
+}
+
 fn column_to_rows(column: ArrayRef) -> Result<Rows> {
     let row_converter = RowConverter::new(vec![SortField::new(column.data_type().clone())])?;
     let rows = row_converter.convert_columns(&[column])?;
@@ -313,13 +322,17 @@ impl HashJoiner {
     /// With [`Self::with_skip_null`], a matched row whose right-hand value is null also keeps
     /// the left value.
     ///
+    /// Also returns the rows updated in each column. `None` means every matched row is updated
+    /// in every column. Otherwise there is one entry per column: `Some(rows)` marks the rows that
+    /// take a right-hand value, and `None` means the column updates every matched row.
+    ///
     /// Will run in parallel over columns using all available cores.
     pub(super) async fn collect_with_fallback(
         &self,
         left_batch: &RecordBatch,
         index_column: ArrayRef,
         dataset: &Dataset,
-    ) -> Result<RecordBatch> {
+    ) -> Result<(RecordBatch, Option<Vec<Option<Vec<bool>>>>)> {
         if index_column.data_type() != &self.index_type {
             return Err(Error::invalid_input(format!(
                 "Index column type mismatch: expected {}, got {}",
@@ -366,17 +379,20 @@ impl HashJoiner {
                             skip_null_indices(&indices, left_batch_index, &null_masks)
                         });
                         let array_refs = arrays.iter().map(|x| x.as_ref()).collect::<Vec<_>>();
-                        interleave(
+                        let array = interleave(
                             array_refs.as_ref(),
                             column_indices.as_deref().unwrap_or(&indices),
                         )
-                        .map_err(|err| Error::invalid_input(format!("HashJoiner: {}", err)))
+                        .map_err(|err| Error::invalid_input(format!("HashJoiner: {}", err)))?;
+                        let column_updated_rows = column_indices
+                            .map(|column_indices| updated_rows(&column_indices, left_batch_index));
+                        Ok((array, column_updated_rows))
                     })
                     .await;
                     match task_result {
-                        Ok(Ok(array)) => {
+                        Ok(Ok((array, column_updated_rows))) => {
                             Self::check_lance_support_null(&column_name, &array, dataset)?;
-                            Ok(array)
+                            Ok((array, column_updated_rows))
                         }
                         Ok(Err(err)) => Err(err),
                         Err(err) => Err(Error::invalid_input(format!("HashJoiner: {}", err))),
@@ -386,7 +402,15 @@ impl HashJoiner {
             .buffered(get_num_compute_intensive_cpus())
             .try_collect::<Vec<_>>()
             .await?;
-        Ok(RecordBatch::try_new(self.batches[0].schema(), columns)?)
+        let (columns, updated_rows_each_column): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+        let updated_rows_each_column = updated_rows_each_column
+            .iter()
+            .any(Option::is_some)
+            .then_some(updated_rows_each_column);
+        Ok((
+            RecordBatch::try_new(self.batches[0].schema(), columns)?,
+            updated_rows_each_column,
+        ))
     }
 
     /// Returns `true` for each row where [collect_with_fallback] would take values from the

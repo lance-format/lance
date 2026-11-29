@@ -718,6 +718,7 @@ impl FullSchemaMergeInsertExec {
                                     &resolver,
                                     &source_blob_batch,
                                     &vec![true; batch.num_rows()],
+                                    None,
                                 )
                                 .await
                                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
