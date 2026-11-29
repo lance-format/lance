@@ -74,10 +74,12 @@ pub use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts}
 use lance_datafusion::substrait::parse_substrait;
 
 use lance_table_runtime::fragment::read_defaults::parse_env_var;
-pub(crate) use lance_table_runtime::fragment::read_defaults::validate_batch_size;
 pub use lance_table_runtime::fragment::read_defaults::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, DEFAULT_IO_BUFFER_SIZE,
     LEGACY_DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size, get_default_io_buffer_size_override,
+};
+pub(crate) use lance_table_runtime::fragment::read_defaults::{
+    default_io_buffer_size, validate_batch_size,
 };
 
 const DEFAULT_XTR_OVERFETCH_VALUE: u32 = 10;

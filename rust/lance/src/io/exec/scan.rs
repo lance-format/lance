@@ -43,8 +43,8 @@ use lance_table_runtime::fragment::read_defaults::fragment_readahead_for_budget;
 use crate::dataset::Dataset;
 use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader};
 use crate::dataset::scanner::{
-    BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, DEFAULT_IO_BUFFER_SIZE,
-    LEGACY_DEFAULT_FRAGMENT_READAHEAD,
+    BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, LEGACY_DEFAULT_FRAGMENT_READAHEAD,
+    default_io_buffer_size,
 };
 use crate::datatypes::Schema;
 
@@ -615,7 +615,7 @@ impl Default for LanceScanConfig {
             batch_size: BATCH_SIZE_FALLBACK,
             batch_readahead: get_num_compute_intensive_cpus(),
             fragment_readahead: None,
-            io_buffer_size: *DEFAULT_IO_BUFFER_SIZE,
+            io_buffer_size: default_io_buffer_size(),
             materialization_readahead_bytes: None,
             with_row_id: false,
             with_row_address: false,

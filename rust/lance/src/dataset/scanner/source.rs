@@ -57,7 +57,7 @@ use crate::io::exec::{
 use crate::{Error, Result};
 
 use super::{
-    DEFAULT_IO_BUFFER_SIZE, LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner,
+    LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner, default_io_buffer_size,
     validate_batch_size,
 };
 
@@ -1121,7 +1121,7 @@ impl Scanner {
     }
 
     fn get_io_buffer_size(&self) -> u64 {
-        self.io_buffer_size.unwrap_or(*DEFAULT_IO_BUFFER_SIZE)
+        self.io_buffer_size.unwrap_or_else(default_io_buffer_size)
     }
 
     /// Create an Execution plan with a scan node

@@ -308,7 +308,8 @@ largely determined by the `io_buffer_size` and the `batch_size` variables.
 
 A scheduler sizes its default read-ahead budget independently of the I/O thread count. On Linux, the default
 is 1/32 of the process's finite cgroup memory limit, between 32 MiB and 2 GiB. When the limit is unavailable,
-the default is 256 MiB. Concurrent schedulers each receive a budget. Use `io_buffer_size` or
+the default is 256 MiB. New schedulers reuse the last limit observation for up to one second. An existing
+scheduler keeps the budget it received at construction. Concurrent schedulers each receive a budget. Use `io_buffer_size` or
 `LANCE_DEFAULT_IO_BUFFER_SIZE` to set a scan's read-ahead budget explicitly.
 
 Scans will also decode data (and run any filtering or compute) in parallel on CPU threads. The amount of data

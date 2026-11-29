@@ -1051,6 +1051,32 @@ fn automatic_io_buffer_bytes(memory_limit: Option<u64>) -> u64 {
     memory_limit.map_or(256 * mib, |limit| (limit / 32).clamp(32 * mib, 2048 * mib))
 }
 
+// A new scheduler reuses a recent observation. Read operations use the
+// budget stored in their scheduler and never consult the sampler.
+const BUDGET_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Default)]
+struct AutomaticIoBudget(Mutex<Option<(Instant, u64)>>);
+
+impl AutomaticIoBudget {
+    fn get(
+        &self,
+        clock: impl FnOnce() -> Instant,
+        read_limit: impl FnOnce() -> Option<u64>,
+    ) -> u64 {
+        let mut sample = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = clock();
+        if let Some((sampled_at, bytes)) = *sample
+            && now.duration_since(sampled_at) < BUDGET_SAMPLE_INTERVAL
+        {
+            return bytes;
+        }
+        let bytes = automatic_io_buffer_bytes(read_limit());
+        *sample = Some((now, bytes));
+        bytes
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
     /// the # of bytes that can be buffered but not yet requested.
@@ -1083,13 +1109,11 @@ impl SchedulerConfig {
         }
     }
 
-    /// Automatic read-ahead budget in bytes for one scheduler. The cgroup limit
-    /// is sampled on first use; raising request concurrency does not reserve RAM.
+    /// Automatic read-ahead budget for a new scheduler. Calls within one
+    /// second reuse the most recent observation of the process's cgroup limit.
     pub fn default_io_buffer_bytes() -> u64 {
-        static BUDGET: LazyLock<u64> = LazyLock::new(|| {
-            automatic_io_buffer_bytes(lance_core::memory::cgroup_memory_limit_bytes())
-        });
-        *BUDGET
+        static BUDGET: LazyLock<AutomaticIoBudget> = LazyLock::new(AutomaticIoBudget::default);
+        BUDGET.get(Instant::now, lance_core::memory::cgroup_memory_limit_bytes)
     }
 
     /// Select the process default read-ahead budget.
@@ -1842,6 +1866,60 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn resampled_io_budget_tracks_limit_changes() {
+        let origin = Instant::now();
+        let sampler = AutomaticIoBudget::default();
+        let mib = 1 << 20;
+        let mut count = 0;
+        for (ms, limit, expected, samples) in [
+            (0, None, 256, 1),
+            (999, Some(4096 * mib), 256, 1),
+            (1000, Some(4096 * mib), 128, 2),
+            (2000, Some(2048 * mib), 64, 3),
+            (3000, Some(8192 * mib), 256, 4),
+            (4000, None, 256, 5),
+        ] {
+            let bytes = sampler.get(
+                || origin + Duration::from_millis(ms),
+                || {
+                    count += 1;
+                    limit
+                },
+            );
+            assert_eq!((bytes, count), (expected * mib, samples));
+        }
+    }
+
+    #[test]
+    fn resampled_io_budget_shares_one_refresh() {
+        let origin = Instant::now();
+        let sampler = AutomaticIoBudget::default();
+        let before = SchedulerConfig::new(sampler.get(|| origin, || Some(4 << 30)));
+        let start = std::sync::Barrier::new(16);
+        let probes = AtomicU64::new(0);
+        let poll_time = origin + BUDGET_SAMPLE_INTERVAL;
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    start.wait();
+                    let bytes = sampler.get(
+                        || poll_time,
+                        || {
+                            probes.fetch_add(1, Ordering::Relaxed);
+                            Some(2 << 30)
+                        },
+                    );
+                    assert_eq!(SchedulerConfig::new(bytes).io_buffer_size_bytes, 64 << 20);
+                });
+            }
+        });
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert_eq!(before.io_buffer_size_bytes, 128 << 20);
+        assert_eq!(SchedulerConfig::new(0).io_buffer_size_bytes, 0);
+        assert_eq!(SchedulerConfig::new(123).io_buffer_size_bytes, 123);
+    }
 
     fn make_task(priority: u128, bypass_backpressure: bool) -> IoTask {
         IoTask {
