@@ -472,6 +472,8 @@ fn rebuild(
         return project(input, kept);
     }
     if let Some(filter) = node.downcast_ref::<FilterExec>() {
+        // Predicates such as arrow_metadata read field metadata from their input.
+        let input = with_field_metadata(input, &filter.input().schema())?;
         let predicate = reassign_expr_columns(filter.predicate().clone(), &input.schema())
             .map_err(|e| e.to_string())?;
         let rebuilt = FilterExec::try_new(predicate, input)
@@ -801,10 +803,34 @@ mod tests {
             [("key", "wide"), ("wide", "payload"), ("other", "other")],
         )
         .unwrap();
+        let fields = Fields::from(
+            input
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| {
+                    if field.name() == "other" {
+                        Arc::new(
+                            field
+                                .as_ref()
+                                .clone()
+                                .with_metadata([("scope".into(), "query".into())].into()),
+                        )
+                    } else {
+                        field.clone()
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        let input = select_columns(input, &fields).unwrap();
         let schema: DFSchema = input.schema().as_ref().clone().try_into().unwrap();
-        let state = SessionContext::new().state();
-        let predicate = state
-            .create_physical_expr(logical_col("other").gt(lit(35)), &schema)
+        let predicate = SessionContext::new()
+            .create_physical_expr(
+                logical_col("other")
+                    .gt(lit(35))
+                    .and(arrow_metadata(vec![logical_col("other"), lit("scope")]).eq(lit("query"))),
+                &schema,
+            )
             .unwrap();
         let input = Arc::new(FilterExec::try_new(predicate, input).unwrap());
         let input = select(input, &["payload", "wide"]);
@@ -820,7 +846,9 @@ mod tests {
         let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
         assert_eq!(reads(&rewritten), [["key", "other", ROW_ID]]);
         assert_eq!(rewritten.schema(), plan.schema());
-        assert_eq!(run(rewritten).await, run(plan).await);
+        let expected = run(plan).await;
+        assert_eq!(expected.num_rows(), 3);
+        assert_eq!(run(rewritten).await, expected);
     }
 
     /// A take in the chain is the scanner's own late materialization of the
