@@ -1565,8 +1565,7 @@ impl DeepSizeOf for HnswGraph {
     }
 }
 
-/// Default beam floor for a million-node partition or a query resolved before
-/// its partition size is known. Smaller graphs can use a narrower beam.
+/// Default beam floor when the graph has at least this many nodes.
 pub const DEFAULT_MIN_EF: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
@@ -1636,10 +1635,14 @@ impl IvfSubIndex for HNSW {
         _query_key: &ArrayRef,
         dist_q_c: f32,
     ) -> Self::QueryParams {
-        // The historical 256 was calibrated on million-row single-partition graphs
-        // (GIST1M / SIFT1M). Scale it with traversal depth below that size.
-        let log_rows = usize::BITS - self.len().saturating_sub(1).leading_zeros();
-        let beam_floor = (DEFAULT_MIN_EF * log_rows.min(20) as usize).div_ceil(20);
+        // A graph beam can contain at most one candidate per node. For one-bit
+        // reranking, ef also controls the shortlist on the storage scan path,
+        // which can include rows beyond the graph.
+        let beam_floor = if query.rq_graph_scoring == RqGraphScoring::OneBitRerank {
+            DEFAULT_MIN_EF
+        } else {
+            DEFAULT_MIN_EF.min(self.len())
+        };
         Self::QueryParams::from_query(query, dist_q_c, beam_floor)
     }
 
@@ -1901,13 +1904,13 @@ impl IvfSubIndex for HNSW {
                 prefilter_bitset.insert(index as u32);
             }
             let remained = prefilter_bitset.count_ones();
-            // A flat scan pays one distance per passing vector. The graph
-            // expands a beam of ef nodes at level zero and descends greedily
-            // through O(log_M N) upper layers, each with O(M) neighbors.
+            // Upper layers visit neighborhoods on descent. At level zero,
+            // neighboring nodes often share edges, especially within a tenant
+            // cluster. Charge once per beam slot plus the descent estimate.
+            let upper_levels = self.max_level().saturating_sub(1) as usize;
             let graph_work = params
                 .ef
-                .saturating_add(self.max_level().saturating_sub(1) as usize)
-                .saturating_mul(self.inner.params.m);
+                .saturating_add(upper_levels.saturating_mul(self.inner.params.m));
             // A dispersed mask with pass rate p also takes about ef / p graph
             // visits to fill the beam. Basic scores rejected nodes and ACORN
             // examines their neighborhoods. The flat scan scores each set bit
@@ -3753,7 +3756,8 @@ mod tests {
 
     #[rstest]
     #[case::small_beam(1024, 2, 4, false)]
-    #[case::wide_beam(1024, 2, 100, true)]
+    #[case::wide_beam(1024, 2, 300, true)]
+    #[case::nearby_matches(16384, 5, 256, false)]
     #[case::sparse_mask(8192, 64, 4, true)]
     #[case::sparse_basic_mask_on_larger_partition(32768, 64, 4, true)]
     #[case::basic_graph_above_sparse_cutoff(2048, 8, 4, false)]
@@ -4384,15 +4388,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::partition_default(None, None, 128)]
-    #[case::refine_factor_dominates(None, Some(100), 1500)]
-    #[case::explicit_ef(Some(31), None, 31)]
+    #[case::partition_default(8192, None, None, DEFAULT_MIN_EF)]
+    #[case::small_graph(128, None, None, 128)]
+    #[case::refine_factor_dominates(1024, None, Some(100), 1500)]
+    #[case::explicit_ef(8192, Some(31), None, 31)]
     fn resolve_ef_for_loaded_partition(
+        #[case] rows: u32,
         #[case] ef: Option<usize>,
         #[case] refine: Option<u32>,
         #[case] expected: usize,
     ) {
-        let index = line_graph(1024, 1024);
+        let index = line_graph(rows, rows);
         let query = query_with(10, ef, refine);
         let params = index.partition_query_params(&query, &query.key, 0.0);
         assert_eq!(params.ef, expected);

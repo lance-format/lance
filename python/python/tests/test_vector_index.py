@@ -5072,7 +5072,7 @@ def test_scanner_hnsw_uses_loaded_partition_beam(tmp_path):
     import sys
 
     path = tmp_path / "hnsw.lance"
-    values = np.random.default_rng(42).standard_normal((512, 8)).astype("float32")
+    values = np.random.default_rng(42).standard_normal((128, 8)).astype("float32")
     vectors = pa.FixedSizeListArray.from_arrays(values.ravel(), 8)
     ds = lance.write_dataset(
         pa.table({"id": range(len(values)), "vector": vectors}), path
@@ -5095,7 +5095,7 @@ ds = lance.dataset(sys.argv[1])
 trace_to_chrome(file=sys.argv[2])
 nearest = {"column": "vector", "q": [0.0] * 8, "k": 10, "nprobes": 1}
 for options in ({}, {"ef": 32, "search_effort": 1.0}):
-    scan = ds.scanner(nearest={**nearest, **options}, filter="id < 256", prefilter=True)
+    scan = ds.scanner(nearest={**nearest, **options}, filter="id < 64", prefilter=True)
     assert scan.to_table().num_rows == 10
 """,
             str(path),
@@ -5111,9 +5111,9 @@ for options in ({}, {"ef": 32, "search_effort": 1.0}):
         and event.get("name") == "search"
         and event.get("ph") == "b"
     ]
-    # A 512-row partition has nine bits of depth. Explicit ef wins at any effort.
+    # The default beam can hold all 128 graph nodes. Explicit ef wins at any effort.
     beams = [int(re.search(r"\bef: (\d+)", params)[1]) for params in searches]
-    assert beams == [116, 32]
+    assert beams == [128, 32]
 
 
 def test_hnsw_sparse_filter_bounds_distance_work(tmp_path):
