@@ -1001,6 +1001,29 @@ struct RawQueryTopkContext<'a> {
     query_upper_bound: f32,
 }
 
+/// Consume selected offsets in storage order, returning one eligibility word
+/// for the current group. A full contiguous group only needs its last offset
+/// checked because the caller proved the offsets strictly increasing.
+fn take_eligible_lanes(offsets: &mut &[u32], group: usize) -> u16 {
+    let end = (group + 1) * PRUNE_LANES;
+    if offsets
+        .get(PRUNE_LANES - 1)
+        .is_some_and(|&id| (id as usize) < end)
+    {
+        *offsets = &offsets[PRUNE_LANES..];
+        return u16::MAX;
+    }
+    let mut lanes = 0;
+    while let Some((&id, rest)) = offsets.split_first() {
+        if id as usize >= end {
+            break;
+        }
+        lanes |= 1 << (id as usize % PRUNE_LANES);
+        *offsets = rest;
+    }
+    lanes
+}
+
 /// Pick the query slice the ex-dot kernels consume: the rotated query itself
 /// when the dim is block-aligned, otherwise a zero-padded copy.
 fn kernel_query<'a>(rotated_query: &'a [f32], padded: &'a [f32]) -> &'a [f32] {
@@ -1768,6 +1791,7 @@ impl<'a> RabitDistCalculator<'a> {
         k: usize,
         lower_bound: Option<f32>,
         upper_bound: Option<f32>,
+        mut eligible_lanes: impl FnMut(usize) -> u16,
         row_id: impl Fn(u32) -> Option<u64>,
         res: &mut BinaryHeap<OrderedNode<u64>>,
         dists: &mut Vec<f32>,
@@ -1816,7 +1840,11 @@ impl<'a> RabitDistCalculator<'a> {
         for (group, (dist16, scale16, add16, error16)) in
             izip!(dist_groups, scale_groups, add_groups, error_groups).enumerate()
         {
-            counters.candidates += PRUNE_LANES;
+            let eligible = eligible_lanes(group);
+            if eligible == 0 {
+                continue;
+            }
+            counters.candidates += eligible.count_ones() as usize;
             // The heap threshold only ever tightens, so this group-start
             // snapshot can only over-select survivors (which the per-row
             // processing below re-checks against live values), never prune a
@@ -1833,9 +1861,14 @@ impl<'a> RabitDistCalculator<'a> {
                 ctx.query_upper_bound,
                 heap_threshold,
             );
+            let (pruned_upper_bound, pruned_heap) = if eligible == u16::MAX {
+                (pruned_upper_bound, pruned_heap)
+            } else {
+                (eligible & pruned_upper_bound, eligible & pruned_heap)
+            };
             counters.pruned_upper_bound += pruned_upper_bound.count_ones() as usize;
             counters.pruned_heap += pruned_heap.count_ones() as usize;
-            let mut survivors = !(pruned_upper_bound | pruned_heap);
+            let mut survivors = eligible & !(pruned_upper_bound | pruned_heap);
             while survivors != 0 {
                 let lane = survivors.trailing_zeros() as usize;
                 survivors &= survivors - 1;
@@ -1855,7 +1888,11 @@ impl<'a> RabitDistCalculator<'a> {
         }
 
         let tail_start = ctx.n - dist_tail.len();
+        let tail_lanes = eligible_lanes(dist_groups.len());
         for (offset, binary_ip) in dist_tail.iter().copied().enumerate() {
+            if tail_lanes & (1 << offset) == 0 {
+                continue;
+            }
             let id = tail_start + offset;
             counters.candidates += 1;
             self.accumulate_raw_query_multi_bit_row(
@@ -2345,12 +2382,99 @@ impl DistCalculator for RabitDistCalculator<'_> {
             k,
             lower_bound,
             upper_bound,
+            |_| u16::MAX,
             eligible_row,
             res,
             dists,
             quantized_dists,
             quantized_dists_table,
             hacc_quantized_dists,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_selected_topk_with_scratch(
+        &self,
+        k: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        offsets: &[u32],
+        row_id: impl Fn(u32) -> u64,
+        res: &mut BinaryHeap<OrderedNode<u64>>,
+        dists: &mut Vec<f32>,
+        u16_scratch: &mut Vec<u16>,
+        u8_scratch: &mut Vec<u8>,
+        u32_scratch: &mut Vec<u32>,
+    ) {
+        if k == 0 {
+            return;
+        }
+        let n = self.codes.len() / rabit_binary_code_bytes(self.dim);
+        let bypass = self.raw_query_lower_bound_gating_disabled_reason();
+        if offsets.is_empty() {
+            if let Some(reason) = bypass {
+                record_rabit_prune_bypass(reason);
+            } else if n != 0 {
+                record_rabit_prune_stats(&RabitPruneCounters::default());
+            }
+            return;
+        }
+        if bypass.is_none()
+            && offsets.len() > n / PRUNE_LANES
+            && offsets.last().is_some_and(|&last| (last as usize) < n)
+            && offsets.is_sorted_by(|a, b| a < b)
+        {
+            // These unique offsets are the exact visibility result in this
+            // partition, including deletions and ownership. Equal cardinality
+            // proves all-pass without a second lookup of the partition IDs.
+            if offsets.len() == n {
+                self.accumulate_topk_with_scratch(
+                    k,
+                    lower_bound,
+                    upper_bound,
+                    row_id,
+                    res,
+                    dists,
+                    u16_scratch,
+                    u8_scratch,
+                    u32_scratch,
+                );
+                return;
+            }
+            // At the same selectivity, clustered matches can fill SIMD groups
+            // while scattered matches leave only one or two lanes per group.
+            let occupied_groups = 1 + offsets
+                .windows(2)
+                .filter(|pair| pair[0] / PRUNE_LANES as u32 != pair[1] / PRUNE_LANES as u32)
+                .count();
+            if offsets.len() / occupied_groups >= 4 {
+                let mut remaining = offsets;
+                self.accumulate_raw_query_multi_bit_topk_dense_with_scratch(
+                    k,
+                    lower_bound,
+                    upper_bound,
+                    |group| take_eligible_lanes(&mut remaining, group),
+                    |offset| Some(row_id(offset)),
+                    res,
+                    dists,
+                    u16_scratch,
+                    u8_scratch,
+                    u32_scratch,
+                );
+                return;
+            }
+        }
+        self.accumulate_filtered_topk_with_scratch(
+            k,
+            lower_bound,
+            upper_bound,
+            offsets.iter().map(|&offset| (offset, row_id(offset))),
+            |_| true,
+            res,
+            dists,
+            u16_scratch,
+            u8_scratch,
+            u32_scratch,
         );
     }
 
@@ -3332,6 +3456,7 @@ mod tests {
     use crate::vector::hnsw::HNSW;
     use crate::vector::hnsw::builder::{HnswBuildParams, HnswQueryParams};
     use crate::vector::quantizer::{Quantization, QuantizerStorage};
+    use crate::vector::storage::QueryScratch;
     use crate::vector::transform::Transformer;
     use crate::vector::v3::subindex::IvfSubIndex;
     use crate::vector::{CENTROID_DIST_COLUMN, DIST_COL, PART_ID_COLUMN, RqGraphScoring};
@@ -4985,6 +5110,89 @@ mod tests {
                             "n={n} selected={selected:?} k={k} mode={approx_mode:?} planes={sign_planes}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    fn test_selected_topk_matches_scalar(
+        #[values(ApproxMode::Normal, ApproxMode::Accurate)] mode: ApproxMode,
+    ) {
+        const ROWS: usize = 117;
+        let mut rng = SmallRng::seed_from_u64(962);
+        let distances = (0..ROWS)
+            .map(|i| ((i * 17) % 23) as f32)
+            .collect::<Vec<_>>();
+        let mut data = CraftedTopkData::new(&distances, &[0.0; ROWS], vec![0.0; ROWS], &mut rng);
+        // NaN bounds must fall through to exact scoring on either side of a
+        // SIMD boundary. NaN exact scores keep the scalar heap's ordering.
+        data.add_factors[15] = f32::NAN;
+        data.add_factors[16] = f32::NAN;
+        data.ex_add_factors[17] = f32::NAN;
+        let calc = data.calculator(mode);
+        // Offsets, including those of reused/deleted rows, are in storage
+        // order. Returned IDs can be non-monotonic and above the u32 range.
+        let row_id = |offset: u32| u64::from(offset.reverse_bits()) + (1 << 36);
+        let all = (0..ROWS as u32).collect::<Vec<_>>();
+        let mut duplicate = all.clone();
+        duplicate[1] = 0;
+        let mut reordered = all.clone();
+        reordered.swap(0, 1);
+        for selected in [
+            vec![],
+            (0..ROWS as u32).step_by(16).collect(),
+            (0..ROWS as u32).step_by(6).collect(),
+            // Alternating mixed, full, empty and mixed groups plus a partial tail.
+            all.iter()
+                .copied()
+                .filter(|i| match (i / 16) % 4 {
+                    0 => i % 3 != 0,
+                    1 => true,
+                    2 => false,
+                    _ => i % 2 == 0,
+                })
+                .collect(),
+            duplicate,
+            reordered,
+            all,
+        ] {
+            for k in [1, 7, ROWS + 1] {
+                for (lower, upper) in [(None, None), (Some(2.0), Some(16.0))] {
+                    let seed = BinaryHeap::from([OrderedNode::new(99, OrderedFloat(13.0))]);
+                    let mut scalar = seed.clone();
+                    let mut actual = seed;
+                    let mut scratch = QueryScratch::new();
+                    take_captured_prune_counters();
+                    calc.accumulate_filtered_topk_with_scratch(
+                        k,
+                        lower,
+                        upper,
+                        selected.iter().map(|&id| (id, row_id(id))),
+                        |_| true,
+                        &mut scalar,
+                        &mut scratch.distances,
+                        &mut scratch.u16,
+                        &mut scratch.u8,
+                        &mut scratch.u32,
+                    );
+                    let scalar_counters = take_captured_prune_counters();
+                    calc.accumulate_selected_topk_with_scratch(
+                        k,
+                        lower,
+                        upper,
+                        &selected,
+                        row_id,
+                        &mut actual,
+                        &mut scratch.distances,
+                        &mut scratch.u16,
+                        &mut scratch.u8,
+                        &mut scratch.u32,
+                    );
+                    assert_eq!(canonical_heap_rows(actual), canonical_heap_rows(scalar));
+                    let counters = take_captured_prune_counters();
+                    assert_eq!(counters, scalar_counters);
+                    assert_eq!(counters[0].candidates, selected.len());
                 }
             }
         }

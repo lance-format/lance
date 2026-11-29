@@ -25,7 +25,6 @@ use futures::{
     stream::{self},
 };
 use lance_arrow::SchemaExt;
-use lance_core::datatypes::{LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION};
 use lance_core::{Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD, Result};
 use lance_datafusion::logical_expr::{coerce_filter_type_to_boolean, resolve_expr};
 use roaring::RoaringTreemap;
@@ -35,51 +34,17 @@ use std::sync::{Arc, Mutex};
 // These tables have the same schema and so filter expressions need to differentiate.  To do that
 // we wrap the left side and the right side in a struct and make a single "combined schema"
 fn combined_schema(source: &Schema, target: &Schema) -> Schema {
-    // The fields become nullable children of a struct, which a primary key may
-    // not be, so the primary-key markers are dropped; the planner otherwise
-    // rejects the schema when it converts it to a Lance schema.
     let nullable = |schema: &Schema| -> Fields {
         schema
             .fields
             .iter()
-            .map(|f| {
-                let mut metadata = f.metadata().clone();
-                metadata.remove(LANCE_UNENFORCED_PRIMARY_KEY);
-                metadata.remove(LANCE_UNENFORCED_PRIMARY_KEY_POSITION);
-                f.as_ref()
-                    .clone()
-                    .with_nullable(true)
-                    .with_metadata(metadata)
-            })
+            .map(|f| f.as_ref().clone().with_nullable(true))
             .collect()
     };
     Schema::new(vec![
         Field::new("source", DataType::Struct(nullable(source)), false),
         Field::new("target", DataType::Struct(nullable(target)), false),
     ])
-}
-
-/// `schema` without primary-key markers on any field, including struct children.
-fn without_primary_key_markers(schema: &Schema) -> Schema {
-    fn strip(field: &Field) -> Field {
-        let mut metadata = field.metadata().clone();
-        metadata.remove(LANCE_UNENFORCED_PRIMARY_KEY);
-        metadata.remove(LANCE_UNENFORCED_PRIMARY_KEY_POSITION);
-        let data_type = match field.data_type() {
-            DataType::Struct(children) => {
-                DataType::Struct(children.iter().map(|c| strip(c)).collect())
-            }
-            other => other.clone(),
-        };
-        field
-            .clone()
-            .with_data_type(data_type)
-            .with_metadata(metadata)
-    }
-    Schema::new_with_metadata(
-        schema.fields.iter().map(|f| strip(f)).collect::<Fields>(),
-        schema.metadata.clone(),
-    )
 }
 
 // This takes a double-wide table (e.g. the result of the outer join below) and takes the left
@@ -655,14 +620,14 @@ impl MergerCondition {
     ) -> Result<Option<Self>> {
         let expr = match &params.when_matched {
             WhenMatched::UpdateIf(condition) => {
-                // The full dataset schema is only used to parse the condition, and a
-                // primary key nested in a struct the source omits must not make the
-                // conversion below reject the schema.
-                let combined = combined_schema(
-                    &without_primary_key_markers(source),
-                    &without_primary_key_markers(&Schema::from(dataset_schema)),
-                );
-                let combined_lance = lance_core::datatypes::Schema::try_from(&combined)?;
+                // The full dataset schema is only used to parse the condition. The
+                // outer join makes every field nullable, which a primary key does not
+                // allow, so primary keys are not validated here.
+                let combined = combined_schema(source, &Schema::from(dataset_schema));
+                let combined_lance =
+                    lance_core::datatypes::Schema::try_from_arrow_without_primary_key_validation(
+                        &combined,
+                    )?;
                 let expr = Planner::new(Arc::new(combined))
                     .parse_filter_with_schema(condition, &combined_lance)?;
                 // Parsing resolves literal types against the struct fields, which
