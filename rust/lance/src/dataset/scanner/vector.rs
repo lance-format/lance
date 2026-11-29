@@ -54,8 +54,8 @@ use crate::index::vector::utils::{
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
 use crate::io::exec::knn::{
-    BatchRefineExec, KnnBatchParams, MultivectorScoringExec, QUERY_INDEX_COL,
-    knn_empty_result_schema, new_knn_batch_exec, new_knn_exec, new_knn_exec_with_refinement_cache,
+    ANNIvfBatchExec, BatchRefineExec, KnnBatchParams, MultivectorScoringExec, QUERY_INDEX_COL,
+    knn_empty_result_schema, new_knn_exec, new_knn_exec_with_refinement_cache,
 };
 use crate::io::exec::scalar_index::ScalarIndexExec;
 use crate::io::exec::{
@@ -597,11 +597,11 @@ impl Scanner {
     }
 
     /// Whether a batch (multi-query) vector search can use the shared-scan
-    /// indexed fast path ([`new_knn_batch_exec`]) instead of running one indexed
+    /// indexed fast path ([`ANNIvfBatchExec`]) instead of running one indexed
     /// search per query vector.
     ///
     /// Requires all of:
-    /// - no quantized refinement step; adaptive exact refinement uses factor one;
+    /// - no quantized refinement step;
     /// - a positive `minimum_nprobes`;
     /// - every segment an IVF index with a flat-style sub-index (i.e. not HNSW);
     /// - every target fragment covered by the *selected* `index_segments` (or
@@ -610,9 +610,9 @@ impl Scanner {
     /// Both fixed and adaptive nprobes are supported: the batch node applies the
     /// same initial probe budget and sequential late-search cut. Across deltas
     /// it consumes results round-robin, while single-query search follows their
-    /// nondeterministic completion order. Explicit parallel adaptive probing
-    /// falls back because it can search beyond the sequential cut. Adaptive RQ
-    /// also falls back until its scalar and batch scoring paths agree.
+    /// nondeterministic completion order. Opted-in parallel queries share early
+    /// search and use the single-query late executor. Adaptive RQ falls back
+    /// until its scalar and batch scoring paths agree.
     async fn batch_index_search_supported(
         &self,
         index_name: &str,
@@ -631,18 +631,13 @@ impl Scanner {
         if q.minimum_nprobes == 0 {
             return Ok(false);
         }
-        // Parallel late search can admit more partitions before observing the
-        // shared stop count. Preserve that behavior for callers that requested it.
-        if q.maximum_nprobes != Some(q.minimum_nprobes)
-            && (q.query_parallelism == -1 || q.query_parallelism > 1)
-        {
-            return Ok(false);
-        }
-        // The batch plan exposes the candidate count as query.k to consumers.
-        // Adaptive refinement with overfetch needs both that count and the
-        // original k to stop probing. A factor of one uses k for both.
-        if q.refine_factor.is_some_and(|factor| factor > 1)
+        // Consumers of older plans use query.k for both candidate width and
+        // completeness, and their distributed waves apply a sequential cut.
+        if !self.adaptive_batch_probe_contract
             && q.maximum_nprobes != Some(q.minimum_nprobes)
+            && (q.query_parallelism == -1
+                || q.query_parallelism > 1
+                || q.refine_factor.is_some_and(|factor| factor > 1))
         {
             return Ok(false);
         }
@@ -782,13 +777,19 @@ impl Scanner {
             let prefilter_source = self
                 .ann_prefilter_source(filter_plan, index_segments)
                 .await?;
-            let input = new_knn_batch_exec(
+            let adaptive = q.maximum_nprobes != Some(q.minimum_nprobes);
+            let input = ANNIvfBatchExec::try_new(
                 self.dataset.clone(),
-                index_segments,
-                &batch_query,
+                index_segments.to_vec(),
+                batch_query,
                 self.nearest_query_count,
                 prefilter_source,
             )?;
+            let input = Arc::new(if adaptive && self.adaptive_batch_probe_contract {
+                input.with_requested_k(q.k)?
+            } else {
+                input
+            });
             return if q.refine_factor.is_some() {
                 let mut refine_query = q.clone();
                 refine_query.metric_type = Some(index_metric);

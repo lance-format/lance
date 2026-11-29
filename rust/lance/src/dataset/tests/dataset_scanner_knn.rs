@@ -1977,6 +1977,25 @@ async fn test_batch_knn_indexed_exposes_plan_inputs(#[case] filter: Option<&str>
     let query = batch_exec.query();
     assert_eq!(query.column, "vec");
     assert_eq!(query.k, 2);
+    assert_eq!(batch_exec.requested_k(), None);
+    let rebuild = || {
+        ANNIvfBatchExec::try_new(
+            batch_exec.dataset().clone(),
+            batch_exec.indices().to_vec(),
+            query.clone(),
+            batch_exec.query_count(),
+            batch_exec.prefilter_source().clone(),
+        )
+        .unwrap()
+    };
+    assert!(rebuild().with_requested_k(0).is_err());
+    assert!(rebuild().with_requested_k(3).is_err());
+    let explicit = Arc::new(rebuild().with_requested_k(1).unwrap());
+    let children = explicit.children().into_iter().cloned().collect();
+    let replaced = explicit.with_new_children(children).unwrap();
+    let replaced = replaced.downcast_ref::<ANNIvfBatchExec>().unwrap();
+    assert_eq!(replaced.query().k, 2);
+    assert_eq!(replaced.requested_k(), Some(1));
     assert_eq!(query.minimum_nprobes, 2);
     assert_eq!(query.maximum_nprobes, Some(2));
     assert_eq!(query.metric_type, Some(DistanceType::L2));

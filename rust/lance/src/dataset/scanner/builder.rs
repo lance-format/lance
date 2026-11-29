@@ -85,6 +85,7 @@ impl Scanner {
             quantized_refine_factor: None,
             warp_imputation_rank: None,
             nearest_query_count: 1,
+            adaptive_batch_probe_contract: false,
             is_batch_nearest: false,
             use_stats: true,
             ordered: true,
@@ -1112,6 +1113,15 @@ impl Scanner {
             q.use_index = true;
         }
         self.fast_search = true;
+        self
+    }
+
+    /// Opt into shared adaptive batch probes for exact refinement and explicit
+    /// partition parallelism. Distributed callers should enable this only when
+    /// their plan optimizers and workers preserve the requested result count
+    /// and support the same late-search semantics as the local executor.
+    pub fn use_adaptive_batch_probe_contract(&mut self, enabled: bool) -> &mut Self {
+        self.adaptive_batch_probe_contract = enabled;
         self
     }
 

@@ -413,6 +413,75 @@ async fn test_batch_knn_adaptive_query_parallelism(
     }
 }
 
+/// Refinement keeps the candidate width for scoring. The original k controls
+/// adaptive probing, including when the forwarded partition streams are parallel.
+#[rstest]
+#[case::sequential(1)]
+#[case::parallel(2)]
+#[tokio::test]
+async fn test_opt_in_adaptive_batch_refinement(#[case] parallelism: i32) {
+    let dataset = adaptive_batch_dataset("IVF_SQ", false, MetricType::L2).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 5;
+    let filter = Some("i % 37 = 0");
+    let mut batch_scan = dataset.scan();
+    configure_adaptive_scan(&mut batch_scan, &queries, k, filter, Some(8), true);
+    batch_scan.refine(4).query_parallelism(parallelism);
+    assert!(
+        !batch_scan
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ANNIvfBatch")
+    );
+    batch_scan.use_adaptive_batch_probe_contract(true);
+    assert!(
+        batch_scan
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ANNIvfBatch")
+    );
+    let batch = batch_scan.try_into_batch().await.unwrap();
+    for (index, values) in query_values.chunks_exact(ADAPTIVE_DIM).enumerate() {
+        let query = Float32Array::from(values.to_vec());
+        let mut single = dataset.scan();
+        configure_adaptive_scan(&mut single, &query, k, filter, Some(8), true);
+        single.refine(4).query_parallelism(parallelism);
+        let expected = single.try_into_batch().await.unwrap();
+        let actual = rows_for_query(&batch, index);
+        assert_eq!(actual.num_rows(), expected.num_rows());
+        if parallelism == 1 {
+            assert_eq!(
+                actual["i"].as_primitive::<Int32Type>().values(),
+                expected["i"].as_primitive::<Int32Type>().values()
+            );
+            assert_eq!(
+                actual[DIST_COL].as_primitive::<Float32Type>().values(),
+                expected[DIST_COL].as_primitive::<Float32Type>().values()
+            );
+        } else {
+            // Scalar concurrent completion can admit a different final partition
+            // on each run. Verify the original row count, predicate and reranking.
+            let rows = actual["i"].as_primitive::<Int32Type>().values();
+            assert_eq!(rows.iter().collect::<HashSet<_>>().len(), rows.len());
+            assert!(rows.iter().all(|i| i % 37 == 0));
+            assert!(
+                actual[DIST_COL]
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .windows(2)
+                    .all(|pair| pair[0] <= pair[1])
+            );
+        }
+    }
+}
+
 /// Across delta segments the late search shares each query's found count,
 /// so every query still reaches k rows without duplicates.
 #[rstest]

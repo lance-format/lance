@@ -1720,11 +1720,16 @@ struct ANNIvfEarlySearchResults {
 
 impl ANNIvfEarlySearchResults {
     fn new(deltas_remaining: usize, k: usize) -> Self {
+        Self::from_early_ids(deltas_remaining, k, Vec::with_capacity(k))
+    }
+
+    fn from_early_ids(deltas: usize, k: usize, ids: Vec<u64>) -> Self {
+        debug_assert!(ids.len() <= k);
         Self {
             k,
-            initial_ids: Mutex::new(Vec::with_capacity(k)),
+            initial_ids: Mutex::new(ids),
             num_results_found: AtomicUsize::new(0),
-            deltas_remaining: AtomicUsize::new(deltas_remaining),
+            deltas_remaining: AtomicUsize::new(deltas),
             all_deltas_done: Notify::new(),
             took_no_rows_shortcut: AtomicBool::new(false),
         }
@@ -2158,7 +2163,7 @@ impl ANNIvfSubIndexExec {
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
     ) -> DataFusionResult<RecordBatch> {
-        let batch = if let (Some(cache), Some(_)) = (&result_cache, quantized_refine_factor) {
+        if let (Some(cache), Some(_)) = (&result_cache, quantized_refine_factor) {
             let key = QuantizedRefinementKey {
                 identity: cache.identity,
                 partition_id: part_id,
@@ -2180,21 +2185,19 @@ impl ANNIvfSubIndexExec {
                     QuantizedRefinementResult::copy_from(&batch)
                 })
                 .await?;
-            result.0.clone()
+            Ok(result.0.clone())
         } else {
             Self::compute_partition(
                 index,
                 query,
                 part_id,
                 pre_filter,
-                metrics.clone(),
+                metrics,
                 seg_mask,
                 quantized_refine_factor,
             )
-            .await?
-        };
-        metrics.baseline_metrics.record_output(batch.num_rows());
-        Ok(batch)
+            .await
+        }
     }
 
     async fn compute_partition(
@@ -2307,7 +2310,6 @@ impl ANNIvfSubIndexExec {
                 if record_partition_per_batch {
                     metrics.partitions_searched.add(1);
                 }
-                metrics.baseline_metrics.record_output(batch.num_rows());
                 if record_initial {
                     state.record_batch(&batch);
                 }
@@ -2357,7 +2359,7 @@ impl ANNIvfSubIndexExec {
                 return futures::stream::empty().boxed();
             }
 
-            if found_so_far >= query.k {
+            if found_so_far >= state.k {
                 // We found enough results, no need for late search
                 return futures::stream::empty().boxed();
             }
@@ -2371,7 +2373,7 @@ impl ANNIvfSubIndexExec {
             // We know the prefilter should be ready at this point so we shouldn't
             // need to call wait_for_ready
             let prefilter_mask = global_prefilter.mask();
-            let budget = LateSearchBudget::new(&prefilter_mask, query.k);
+            let budget = LateSearchBudget::new(&prefilter_mask, state.k);
 
             if budget.emits_unseen_rows(found_so_far)
                 // Quantized refinement must score every returned row and apply its
@@ -2835,6 +2837,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             quantized_refine_factor,
                             result_cache.clone(),
                         );
+                        let output_metrics = metrics.clone();
                         let late_search = Self::late_search(
                             raw_index.clone(),
                             query,
@@ -2849,7 +2852,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             quantized_refine_factor,
                             result_cache,
                         );
-                        DataFusionResult::Ok(early_search.chain(late_search).boxed())
+                        DataFusionResult::Ok(early_search.chain(late_search)
+                            .inspect_ok(move |batch| {
+                                output_metrics.baseline_metrics.record_output(batch.num_rows());
+                            }).boxed())
                     }
                 })
                 // Must use flatten_unordered to avoid deadlock.

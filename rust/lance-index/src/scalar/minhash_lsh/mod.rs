@@ -778,7 +778,7 @@ impl TopHits {
     }
 
     /// The hits held so far, in no particular order.
-    pub fn iter(&self) -> impl Iterator<Item = &MinHashHit> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &MinHashHit> {
         self.heap.iter()
     }
 

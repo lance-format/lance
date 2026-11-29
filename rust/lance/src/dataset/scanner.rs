@@ -499,6 +499,7 @@ pub struct Scanner {
     /// WARP's `t'`; `None` scales it with the indexed corpus.
     warp_imputation_rank: Option<usize>,
     nearest_query_count: usize,
+    adaptive_batch_probe_contract: bool,
     /// True when the query shape represents a batch of single-vector queries
     /// (list-like query on a fixed-size vector column, or multiple concatenated vectors).
     is_batch_nearest: bool,

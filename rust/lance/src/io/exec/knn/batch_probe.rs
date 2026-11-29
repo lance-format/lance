@@ -33,6 +33,7 @@ use std::sync::Arc;
 use arrow::datatypes::{Float32Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, UInt32Array, cast::AsArray};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use futures::{StreamExt, TryStreamExt};
 use lance_core::ROW_ID;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_index::metrics::MetricsCollector;
@@ -44,7 +45,10 @@ use lance_select::RowAddrMask;
 use roaring::RoaringBitmap;
 
 use super::adaptive_probe::AutoProbePolicy;
-use super::{AnnIndexMetrics, LateSearchBudget, restrict_to_segment, segment_owns_rows};
+use super::{
+    ANNIvfEarlySearchResults, ANNIvfSubIndexExec, AnnIndexMetrics, LateSearchBudget,
+    restrict_to_segment, segment_owns_rows,
+};
 use crate::index::prefilter::DatasetPreFilter;
 
 /// One query's probe plan against one index delta.
@@ -103,14 +107,9 @@ impl BatchDelta {
     /// Adaptive rankings cover every partition, so releasing them between early
     /// scans keeps the batch from holding a full ranking for every query of every
     /// delta until the early-search barrier.
-    pub(super) fn retain_late_work(
-        &mut self,
-        candidates: &[TopHits],
-        k: usize,
-        budget: usize,
-    ) -> bool {
+    pub(super) fn retain_late_work(&mut self, candidates: &[TopHits], budget: usize) -> bool {
         for (plan, hits) in self.plans.iter_mut().zip(candidates) {
-            let found = k - hits.missing();
+            let found = hits.iter().len();
             if !plan.partitions.is_empty() && (found >= budget || !plan.has_late_range()) {
                 plan.release();
             }
@@ -364,6 +363,65 @@ impl LateSearchProgress {
     }
 }
 
+/// Continue only unfinished queries using the same bounded per-partition stream
+/// as a parallel single query. Each query's participating deltas share one stop
+/// counter and can return all work admitted before the counter reaches k.
+pub(super) async fn parallel_late_search(
+    deltas: &[BatchDelta],
+    dim: usize,
+    requested_k: usize,
+    prefilter: Arc<DatasetPreFilter>,
+    candidates: &mut [TopHits],
+    metrics: Arc<AnnIndexMetrics>,
+    target_partitions: Option<usize>,
+) -> DataFusionResult<()> {
+    for (query_index, hits) in candidates.iter_mut().enumerate() {
+        let joining: Vec<_> = deltas
+            .iter()
+            .filter(|delta| delta.joins_late_search(query_index))
+            .collect();
+        if joining.is_empty() || hits.iter().len() >= requested_k {
+            continue;
+        }
+        let state = Arc::new(ANNIvfEarlySearchResults::from_early_ids(
+            joining.len(),
+            requested_k,
+            hits.iter().map(|hit| hit.row_id).collect(),
+        ));
+        let mut streams = futures::stream::SelectAll::new();
+        for delta in joining {
+            let plan = &delta.plans[query_index];
+            let query = Query {
+                key: delta.query.key.slice(query_index * dim, dim),
+                minimum_nprobes: plan.early_end,
+                maximum_nprobes: Some(plan.late_end),
+                ..delta.query.clone()
+            };
+            streams.push(
+                ANNIvfSubIndexExec::late_search(
+                    delta.index.clone(),
+                    query,
+                    plan.partitions.clone(),
+                    plan.q_c_dists.clone(),
+                    delta.pre_filter.clone(),
+                    prefilter.clone(),
+                    metrics.clone(),
+                    state.clone(),
+                    target_partitions,
+                    delta.seg_mask.clone(),
+                    None,
+                    None,
+                )
+                .boxed(),
+            );
+        }
+        while let Some(batch) = streams.try_next().await? {
+            append_candidates(&batch, hits)?;
+        }
+    }
+    Ok(())
+}
+
 /// Adaptive completion after the early search of every delta.
 ///
 /// `candidates[i]` holds query `i`'s best early-search rows from all deltas and
@@ -398,8 +456,8 @@ pub(super) async fn late_search(
     let stop = LateSearchBudget::new(&prefilter_mask, k);
     let budget = stop.stop_at();
 
-    // Rows found so far, counted like the single-query `initial_ids` (capped at k).
-    let mut found: Vec<usize> = candidates.iter().map(|c| k - c.missing()).collect();
+    // A refined query can retain more candidates than its completion target.
+    let mut found: Vec<usize> = candidates.iter().map(|c| c.iter().len()).collect();
     let mut is_active: Vec<bool> = Vec::with_capacity(query_count);
     for query_index in 0..query_count {
         if !needs_late[query_index] || found[query_index] >= k {
@@ -633,7 +691,7 @@ mod tests {
             let partitions = Arc::downgrade(&delta.plans[0].partitions);
             let distances = Arc::downgrade(&delta.plans[0].q_c_dists);
             let candidates = vec![TopHits::new(1), TopHits::new(1)];
-            if delta.retain_late_work(&candidates, 1, 1) {
+            if delta.retain_late_work(&candidates, 1) {
                 retained.push(delta);
             } else {
                 drop(delta);
@@ -665,12 +723,12 @@ mod tests {
             .collect();
         // Query 0 already holds k = 1 candidate; query 1 still needs late search.
         let mut candidates = vec![top_hits(1, &[(0.0, 7)]), TopHits::new(1)];
-        assert!(delta.retain_late_work(&candidates, 1, 1));
+        assert!(delta.retain_late_work(&candidates, 1));
         assert!(rankings[0].upgrade().is_none());
         assert!(rankings[1].upgrade().is_some());
         // A later delta's early rows complete query 1 as well.
         candidates[1] = top_hits(1, &[(0.5, 8)]);
-        assert!(!delta.retain_late_work(&candidates, 1, 1));
+        assert!(!delta.retain_late_work(&candidates, 1));
         assert!(rankings[1].upgrade().is_none());
     }
 
@@ -691,7 +749,7 @@ mod tests {
             .collect();
         // k = 2, but the prefilter allows a single row: query 0 already holds it.
         let candidates = vec![top_hits(2, &[(0.0, 7)]), TopHits::new(2)];
-        assert!(delta.retain_late_work(&candidates, 2, 1));
+        assert!(delta.retain_late_work(&candidates, 1));
         assert!(rankings[0].upgrade().is_none());
         assert!(rankings[1].upgrade().is_some());
     }
@@ -706,7 +764,7 @@ mod tests {
         let (mut delta, _) = delta(vec![vec![]; 3], 2, pre_filter);
         let candidates = vec![TopHits::new(1), TopHits::new(1)];
         assert!(!delta.joins_late_search(0));
-        assert!(!delta.retain_late_work(&candidates, 1, 1));
+        assert!(!delta.retain_late_work(&candidates, 1));
     }
 
     /// A query's late search must not depend on the rest of the batch. Here the
@@ -906,6 +964,85 @@ mod tests {
         assert_eq!(rows, expected_rows);
         assert_eq!(*first_searched.lock().unwrap(), vec![1]);
         assert_eq!(*second_searched.lock().unwrap(), vec![1]);
+    }
+
+    #[rstest]
+    #[case::sequential(false)]
+    #[case::parallel(true)]
+    #[tokio::test]
+    async fn test_probe_completion_and_candidate_width(#[case] parallel: bool) {
+        let prefilter = empty_prefilter().await;
+        let (mut delta, searched) = delta(
+            vec![vec![], vec![20, 21, 22], vec![99]],
+            2,
+            prefilter.clone(),
+        );
+        delta.query.k = 8;
+        delta.query.query_parallelism = if parallel { 2 } else { 1 };
+        let early = [(0.0, 10), (0.25, 11), (0.5, 12)];
+        let mut hits = vec![top_hits(8, &early), top_hits(8, &[(0.0, 15)])];
+        assert!(delta.retain_late_work(&hits, 2));
+        assert!(!delta.joins_late_search(0));
+        if parallel {
+            // A session cap of one gives a deterministic cutoff on every host.
+            parallel_late_search(
+                &[delta],
+                1,
+                2,
+                prefilter,
+                &mut hits,
+                prepared_metrics(),
+                Some(1),
+            )
+            .await
+            .unwrap();
+        } else {
+            late_search(
+                &[delta],
+                1,
+                2,
+                prefilter,
+                &mut hits,
+                prepared_metrics().as_ref(),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(sorted_hits(&hits[0]), early);
+        assert_eq!(
+            sorted_hits(&hits[1]),
+            [(0.0, 15), (1.0, 20), (1.5, 21), (2.0, 22)]
+        );
+        assert_eq!(*searched.lock().unwrap(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn test_parallel_batch_keeps_previously_admitted_partitions() {
+        let prefilter = empty_prefilter().await;
+        let (mut delta, searched) = delta(
+            vec![vec![], vec![10], vec![20], vec![30]],
+            1,
+            prefilter.clone(),
+        );
+        delta.query.k = 4;
+        delta.query.query_parallelism = 2;
+        let width =
+            super::super::effective_query_parallelism(&delta.query, delta.index.as_ref(), Some(2));
+        let mut hits = vec![top_hits(4, &[])];
+        parallel_late_search(
+            &[delta],
+            1,
+            1,
+            prefilter,
+            &mut hits,
+            prepared_metrics(),
+            Some(2),
+        )
+        .await
+        .unwrap();
+        let expected = [(1.0, 10), (2.0, 20)];
+        assert_eq!(sorted_hits(&hits[0]).as_slice(), &expected[..width]);
+        assert_eq!(searched.lock().unwrap().len(), width);
     }
 
     #[tokio::test]

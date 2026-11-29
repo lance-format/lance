@@ -31,8 +31,8 @@ use lance_table::format::IndexMetadata;
 use super::super::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
 use super::{
     AnnIndexMetrics, LateSearchBudget, batch_probe, check_segment_contract,
-    knn_empty_result_schema, normalize_batch_query_for_index, prefilter_for_segment,
-    segment_ownership_mask,
+    explicit_target_partitions, knn_empty_result_schema, normalize_batch_query_for_index,
+    prefilter_for_segment, segment_ownership_mask,
 };
 use crate::dataset::Dataset;
 use crate::index::loading::DatasetIndexInternalExt;
@@ -79,7 +79,7 @@ pub fn new_knn_batch_exec(
 ///
 /// Probing follows the single-query adaptive rules (initial budget from
 /// `AutoProbePolicy`, then late search up to `maximum_nprobes` for queries that
-/// found fewer than `k` rows) while sharing partition loads across queries; see
+/// found fewer than the requested number of rows) while sharing partition loads across queries; see
 /// the `batch_probe` module. With fixed nprobes the late search never runs.
 #[derive(Debug)]
 pub struct ANNIvfBatchExec {
@@ -87,6 +87,7 @@ pub struct ANNIvfBatchExec {
     indices: Vec<IndexMetadata>,
     /// Vector query whose `key` holds all `query_count` vectors concatenated.
     query: Query,
+    requested_k: Option<usize>,
     query_count: usize,
     prefilter_source: PreFilterSource,
     properties: Arc<PlanProperties>,
@@ -121,6 +122,7 @@ impl ANNIvfBatchExec {
         Ok(Self {
             dataset,
             indices,
+            requested_k: None,
             query,
             query_count,
             prefilter_source,
@@ -129,7 +131,30 @@ impl ANNIvfBatchExec {
         })
     }
 
-    /// Returns a reference to the vector query. Its `key` holds all
+    /// Set the requested row count for adaptive probing. The query passed to
+    /// `try_new` carries the candidate width including any overfetch. The caller
+    /// has already expanded the width and removed the refine factor.
+    ///
+    /// An explicit count also opts in to native parallel continuation when the
+    /// query requests partition parallelism. Optimizers and codecs must preserve
+    /// the presence of this option, including when both widths are equal.
+    pub fn with_requested_k(mut self, requested_k: usize) -> Result<Self> {
+        if requested_k == 0 || requested_k > self.query.k || self.query.refine_factor.is_some() {
+            return Err(Error::invalid_input(format!(
+                "expected a positive requested k no greater than the candidate count {} and a normalized refine factor, got k={requested_k}, refine_factor={:?}",
+                self.query.k, self.query.refine_factor
+            )));
+        }
+        self.requested_k = Some(requested_k);
+        Ok(self)
+    }
+
+    /// Explicit probe-completion target. Older plans omit it and use `query().k`.
+    pub fn requested_k(&self) -> Option<usize> {
+        self.requested_k
+    }
+
+    /// Returns the candidate query with its original candidate width. Its `key` holds all
     /// [`Self::query_count`] vectors concatenated.
     pub fn query(&self) -> &Query {
         &self.query
@@ -242,6 +267,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
             dataset: self.dataset.clone(),
             indices: self.indices.clone(),
             query: self.query.clone(),
+            requested_k: self.requested_k,
             query_count: self.query_count,
             prefilter_source,
             properties: self.properties.clone(),
@@ -259,6 +285,10 @@ impl ExecutionPlan for ANNIvfBatchExec {
         let column = self.query.column.clone();
         let indices = self.indices.clone();
         let query = self.query.clone();
+        let requested_k = self.requested_k.unwrap_or(query.k);
+        let use_parallel_late = self.requested_k.is_some()
+            && (query.query_parallelism == -1 || query.query_parallelism > 1);
+        let target_partitions = explicit_target_partitions(context.session_config());
         let query_count = self.query_count;
         let metrics = Arc::new(AnnIndexMetrics::new(&self.metrics, partition));
         let metrics_clone = metrics.clone();
@@ -336,9 +366,13 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     query_count,
                     dim,
                 )?;
+                let probe_query = Query {
+                    k: requested_k,
+                    ..normalized.clone()
+                };
                 let plans = batch_probe::plan_batch_probes(
                     index.clone(),
-                    normalized.clone(),
+                    probe_query,
                     query_count,
                     dim,
                     pre_filter.as_ref(),
@@ -372,7 +406,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     pre_filter: segment_pre_filter,
                     seg_mask,
                 };
-                if delta.retain_late_work(&candidates, query.k, query.k) {
+                if delta.retain_late_work(&candidates, requested_k) {
                     deltas.push(delta);
                 }
             }
@@ -380,19 +414,32 @@ impl ExecutionPlan for ANNIvfBatchExec {
             // retained for, and once the prefilter is ready a query that already
             // holds every row it can match needs no ranking either.
             pre_filter.wait_for_ready().await?;
-            let budget = LateSearchBudget::new(&pre_filter.mask(), query.k).stop_at();
-            deltas.retain_mut(|delta| delta.retain_late_work(&candidates, query.k, budget));
-            batch_probe::late_search(
-                &deltas,
-                dim,
-                query.k,
-                pre_filter.clone(),
-                &mut candidates,
-                &metrics,
-            )
-            .await?;
+            let budget = LateSearchBudget::new(&pre_filter.mask(), requested_k).stop_at();
+            deltas.retain_mut(|delta| delta.retain_late_work(&candidates, budget));
+            if use_parallel_late {
+                batch_probe::parallel_late_search(
+                    &deltas,
+                    dim,
+                    requested_k,
+                    pre_filter,
+                    &mut candidates,
+                    metrics.clone(),
+                    target_partitions,
+                )
+                .await?;
+            } else {
+                batch_probe::late_search(
+                    &deltas,
+                    dim,
+                    requested_k,
+                    pre_filter,
+                    &mut candidates,
+                    &metrics,
+                )
+                .await?;
+            }
             // Per-query top-k merge across deltas, tagged with query_index.
-            let capacity = candidates.iter().map(|hits| query.k - hits.missing()).sum();
+            let capacity = candidates.iter().map(|hits| hits.iter().len()).sum();
             let mut query_index_builder = Int32Builder::with_capacity(capacity);
             let mut distance_builder = Float32Builder::with_capacity(capacity);
             let mut row_id_builder = UInt64Builder::with_capacity(capacity);
