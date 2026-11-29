@@ -100,15 +100,6 @@ impl Stores {
         self.store(key).remove(key)
     }
 
-    // A large guarded load can briefly release its oversized placeholder before
-    // publishing at the borrowed capacity. Synchronize new loaders across that
-    // interval. Ordinary resident hits never enter this path.
-    pub(super) fn published_while_joining(&self, key: &InternalCacheKey) -> Option<QuickEntry> {
-        let shares = self.shares.as_ref()?;
-        let _admission = shares.lock().unwrap_or_else(|e| e.into_inner());
-        self.store(key).get(key)
-    }
-
     pub(super) fn admit(
         &self,
         key: &InternalCacheKey,
