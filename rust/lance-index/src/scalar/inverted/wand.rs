@@ -18,6 +18,7 @@ use crate::metrics::MetricsCollector;
 
 use super::PostingList;
 use super::builder::{BLOCK_SIZE, ScoredDoc};
+use super::encoding::MAX_POSTING_BLOCK_SIZE;
 use super::index::dequantize_doc_length;
 use super::query::{FtsSearchParams, Operator};
 use super::scorer::Scorer;
