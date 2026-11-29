@@ -22,13 +22,14 @@ use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, expressions};
 use datafusion::scalar::ScalarValue;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_physical_expr::expressions::{Column, Literal};
-use datafusion_physical_expr::{Partitioning, PhysicalExpr, create_physical_expr};
+use datafusion_physical_expr::{LexOrdering, Partitioning, PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_core::ROW_ID;
@@ -600,7 +601,7 @@ impl Scanner {
     /// search per query vector.
     ///
     /// Requires all of:
-    /// - no quantized refine step; exact refinement requires fixed nprobes;
+    /// - no quantized refinement step; adaptive exact refinement uses factor one;
     /// - a positive `minimum_nprobes`;
     /// - every segment an IVF index with a flat-style sub-index (i.e. not HNSW);
     /// - every target fragment covered by the *selected* `index_segments` (or
@@ -637,9 +638,12 @@ impl Scanner {
         {
             return Ok(false);
         }
-        // Batched refinement shares candidate reads across the batch for fixed
-        // nprobes. Keep exact refinement with adaptive nprobes on the per-query path.
-        if q.refine_factor.is_some() && q.maximum_nprobes != Some(q.minimum_nprobes) {
+        // The batch plan exposes the candidate count as query.k to consumers.
+        // Adaptive refinement with overfetch needs both that count and the
+        // original k to stop probing. A factor of one uses k for both.
+        if q.refine_factor.is_some_and(|factor| factor > 1)
+            && q.maximum_nprobes != Some(q.minimum_nprobes)
+        {
             return Ok(false);
         }
         // The per-query path threads a caller-supplied external row-address mask
@@ -938,37 +942,64 @@ impl Scanner {
             knn_node = self.take(knn_node, vector_projection)?;
         }
 
-        let mut columns = vec![q.column.clone()];
-        if let Some(expr) = filter_plan.full_expr.as_ref() {
-            let filter_columns = Planner::column_names_in_expr(expr);
-            columns.extend(filter_columns);
-        }
-
         // Collect flat-path plans; union order matches original (flat before ANN) so test snapshots
         // and downstream plan analyses remain stable.
         let mut flat_inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
 
         // Flat KNN for unindexed (new-data) fragments.
         if has_fallback {
-            let vector_scan_projection = Arc::new(self.dataset.schema().project(&columns)?);
-            // Note: we could try and use the scalar indices here to reduce the scope of this scan
-            // but the most common case is that fragments newer than the vector index are also
-            // newer than the scalar indices.
-            let mut scan_node = self.scan_fragments(
-                ScanOptions {
-                    with_row_id: true,
-                    // We are re-ordering anyways, so no need to get data in a deterministic order.
-                    ordered: false,
-                    ..Default::default()
-                },
-                vector_scan_projection,
-                Arc::new(fallback_fragments),
-                // Can't pushdown limit/offset in an ANN search
-                None,
-            );
-            if let Some(expr) = filter_plan.full_expr.as_ref() {
-                scan_node = Arc::new(LanceFilterExec::try_new(expr.clone(), scan_node)?);
-            }
+            let fragments = Arc::new(fallback_fragments);
+            let has_scalar_coverage = if let Some(expr) = &filter_plan.index_query {
+                let covered = self.fragments_covered_by_index_query(expr).await?;
+                fragments
+                    .iter()
+                    .any(|fragment| covered.contains(fragment.id as u32))
+            } else {
+                false
+            };
+            let projection = self
+                .dataset
+                .empty_projection()
+                .with_row_id()
+                .union_column(&q.column, OnMissing::Error)?;
+            let scan_node = if has_scalar_coverage {
+                self.filtered_read(
+                    filter_plan,
+                    projection,
+                    false,
+                    Some(fragments),
+                    None,
+                    true,
+                    None,
+                )
+                .await?
+                .plan
+            } else {
+                // Fresh appends often have neither scalar nor vector coverage.
+                // Avoid evaluating the index again when it cannot prune this arm.
+                let projection = if let Some(expr) = &filter_plan.full_expr {
+                    projection
+                        .union_columns(Planner::column_names_in_expr(expr), OnMissing::Error)?
+                } else {
+                    projection
+                };
+                let scan = self.scan_fragments(
+                    ScanOptions {
+                        with_row_id: true,
+                        ordered: false,
+                        ..Default::default()
+                    },
+                    Arc::new(projection.to_bare_schema()),
+                    fragments,
+                    None,
+                );
+                if let Some(expr) = &filter_plan.full_expr {
+                    Arc::new(LanceFilterExec::try_new(expr.clone(), scan)?)
+                        as Arc<dyn ExecutionPlan>
+                } else {
+                    scan
+                }
+            };
             // Appended fragments are not covered by the index, so the external
             // row-address mask must be applied to them here.
             let scan_node = match self.external_row_mask.clone() {
@@ -1039,33 +1070,8 @@ impl Scanner {
         // Union: flat paths first (matching original order), then ANN results.
         flat_inputs.push(knn_node);
         let unioned = UnionExec::try_new(flat_inputs)?;
-        let unioned: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
-            unioned,
-            datafusion::physical_plan::Partitioning::RoundRobinBatch(1),
-        )?);
         if keep_quantized_distances {
-            let sort = SortExec::new(
-                [
-                    PhysicalSortExpr {
-                        expr: expressions::col(DIST_COL, unioned.schema().as_ref())?,
-                        options: SortOptions {
-                            descending: false,
-                            nulls_first: false,
-                        },
-                    },
-                    PhysicalSortExpr {
-                        expr: expressions::col(ROW_ID, unioned.schema().as_ref())?,
-                        options: SortOptions {
-                            descending: false,
-                            nulls_first: false,
-                        },
-                    },
-                ]
-                .into(),
-                unioned,
-            )
-            .with_fetch(Some(q.k));
-            Self::flat_knn_not_null_filter(Arc::new(sort))
+            Self::sorted_top_k(unioned, q.k)
         } else {
             self.flat_knn(unioned, &q).await
         }
@@ -1257,30 +1263,37 @@ impl Scanner {
             flat_dist
         };
 
-        // Use DataFusion's [SortExec] for Top-K search
-        let sort = SortExec::new(
-            [
-                PhysicalSortExpr {
-                    expr: expressions::col(DIST_COL, knn_plan.schema().as_ref())?,
-                    options: SortOptions {
-                        descending: false,
-                        nulls_first: false,
-                    },
-                },
-                PhysicalSortExpr {
-                    expr: expressions::col(ROW_ID, knn_plan.schema().as_ref())?,
-                    options: SortOptions {
-                        descending: false,
-                        nulls_first: false,
-                    },
-                },
-            ]
-            .into(),
-            knn_plan,
-        )
-        .with_fetch(Some(q.k));
+        Self::sorted_top_k(knn_plan, q.k)
+    }
 
-        Self::flat_knn_not_null_filter(Arc::new(sort))
+    fn sorted_top_k(input: Arc<dyn ExecutionPlan>, k: usize) -> Result<Arc<dyn ExecutionPlan>> {
+        let options = SortOptions {
+            descending: false,
+            nulls_first: false,
+        };
+        let ordering: LexOrdering = [
+            PhysicalSortExpr {
+                expr: expressions::col(DIST_COL, input.schema().as_ref())?,
+                options,
+            },
+            PhysicalSortExpr {
+                expr: expressions::col(ROW_ID, input.schema().as_ref())?,
+                options,
+            },
+        ]
+        .into();
+        let parallel = input.properties().partitioning.partition_count() > 1;
+        let sorted = Arc::new(
+            SortExec::new(ordering.clone(), input)
+                .with_preserve_partitioning(parallel)
+                .with_fetch(Some(k)),
+        );
+        let sorted: Arc<dyn ExecutionPlan> = if parallel {
+            Arc::new(SortPreservingMergeExec::new(ordering, sorted).with_fetch(Some(k)))
+        } else {
+            sorted
+        };
+        Self::flat_knn_not_null_filter(sorted)
     }
 
     fn flat_knn_not_null_filter(

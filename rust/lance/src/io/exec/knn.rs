@@ -2798,7 +2798,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             QuantizedRefinementCache::for_segment(&ds, index_metadata, &query, options).await?
                         } else { None };
                         query = normalize_query_for_index(raw_index.as_ref(), query)?;
-                        let policy = AutoProbePolicy::from_env(&query, raw_index.as_ref())?;
+                        let policy = AutoProbePolicy::from_env(&query, raw_index.as_ref(), pre_filter.as_ref()).await?;
                         policy.apply(&mut query, q_c_dists.values(), raw_index.metric_type());
                         let result_cache = result_cache.zip(quantized_refine_factor).map(|(mut cache, factor)| {
                             cache.identity = QuantizedRefinementKey::query_identity(
@@ -4397,7 +4397,7 @@ mod tests {
     #[case::fixed_dot("fixed_dot", false)]
     #[case::bounded_dot("bounded_dot", true)]
     #[case::bounded_cosine("bounded_cosine", true)]
-    #[case::uncalibrated_dot("uncalibrated_dot", false)]
+    #[case::extrapolated_dot("extrapolated_dot", true)]
     #[case::hamming("hamming", false)]
     #[case::float16_query("f16", true)]
     #[case::float64_query("query_f64", true)]
@@ -4412,7 +4412,7 @@ mod tests {
     #[case::legacy("legacy", true)]
     #[case::bounded("bounded", true)]
     #[case::fixed("fixed", false)]
-    #[case::uncalibrated("uncalibrated", false)]
+    #[case::extrapolated("extrapolated", true)]
     #[case::refine("refine", true)]
     fn test_auto_policy_gates_before_reading_experimental_config(
         #[case] scenario: &str,
@@ -4420,7 +4420,7 @@ mod tests {
         #[values(1, 100, 101, 200, 500, 1000, 1001, 10_000, 10_001, 100_000)] k: usize,
     ) {
         let mut query = base_query();
-        query.k = if matches!(scenario, "uncalibrated" | "uncalibrated_dot") {
+        query.k = if matches!(scenario, "extrapolated" | "extrapolated_dot") {
             100_001
         } else {
             k
@@ -4447,7 +4447,7 @@ mod tests {
         let index = PreparedThreadCapturingIndex {
             metric: match scenario {
                 "cosine" | "bounded_cosine" => DistanceType::Cosine,
-                "dot" | "fixed_dot" | "bounded_dot" | "uncalibrated_dot" => DistanceType::Dot,
+                "dot" | "fixed_dot" | "bounded_dot" | "extrapolated_dot" => DistanceType::Dot,
                 "hamming" => DistanceType::Hamming,
                 _ => DistanceType::L2,
             },
@@ -4521,9 +4521,10 @@ mod tests {
         // Two query vectors of dim 1 concatenated into one key.
         let mut query = base_query();
         query.key = Arc::new(Float32Array::from(vec![0.0f32, 1.0f32]));
-        let plans = batch_probe::plan_batch_probes(index, query, 2, 1)
-            .await
-            .unwrap();
+        let plans =
+            batch_probe::plan_batch_probes(index, query, 2, 1, empty_prefilter().await.as_ref())
+                .await
+                .unwrap();
         assert_eq!(plans.len(), 2, "one probe plan per query");
 
         let thread_name = thread_name.lock().unwrap().clone().unwrap();

@@ -1331,6 +1331,8 @@ async fn test_batch_refined_knn_scales_cosine_range_for_ann_stage() {
 #[case::cosine(2, true, MetricType::Cosine, "none")]
 #[case::dot(2, true, MetricType::Dot, "none")]
 #[case::adaptive(2, false, MetricType::L2, "none")]
+#[case::adaptive_factor_one(1, false, MetricType::L2, "none")]
+#[case::adaptive_prefilter(1, false, MetricType::L2, "prefilter")]
 #[case::prefilter(2, true, MetricType::L2, "prefilter")]
 #[case::postfilter(2, true, MetricType::L2, "postfilter")]
 #[case::empty(2, true, MetricType::L2, "empty")]
@@ -1373,8 +1375,9 @@ async fn test_batch_knn_indexed_refine(
         _ => {}
     }
     let plan = scan.explain_plan(false).await.unwrap();
-    assert_eq!(plan.contains("BatchRefine"), fixed_probes, "{plan}");
-    assert_eq!(plan.contains("ANNIvfBatch"), fixed_probes, "{plan}");
+    let shared = fixed_probes || factor == 1;
+    assert_eq!(plan.contains("BatchRefine"), shared, "{plan}");
+    assert_eq!(plan.contains("ANNIvfBatch"), shared, "{plan}");
     let batch = scan.try_into_batch().await.unwrap();
     assert_query_index_field(&batch);
     for query_index in 0..2 {
@@ -2068,6 +2071,39 @@ async fn test_can_project_distance() {
 
     assert_eq!(batch.num_rows(), 5);
     assert_eq!(batch.num_columns(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_residual_partial_scalar_coverage(#[values(false, true)] stable_ids: bool) {
+    let mut ds = TestVectorDataset::new(LanceFileVersion::Stable, stable_ids)
+        .await
+        .unwrap();
+    ds.make_vector_index().await.unwrap();
+    ds.append_new_data().await.unwrap();
+    ds.make_scalar_index().await.unwrap();
+    ds.append_data_with_range(420, 430).await.unwrap();
+    ds.dataset.delete("i = 403").await.unwrap();
+
+    let mut scan = ds.dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 10)
+        .unwrap()
+        .nprobes(2)
+        .refine(1)
+        .filter("i IN (1, 402, 403, 421, 422) AND s != 's-422'")
+        .unwrap()
+        .prefilter(true)
+        .project(&["i"])
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    // Both the ANN prefilter and the scalar-covered part of the residual
+    // evaluate the index. The second appended fragment has no scalar index.
+    assert!(plan.matches("ScalarIndexQuery").count() >= 2, "{plan}");
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["i"].as_primitive::<Int32Type>().values(),
+        &[421, 402, 1]
+    );
 }
 
 #[rstest]
