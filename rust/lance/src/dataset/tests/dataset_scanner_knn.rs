@@ -1360,9 +1360,16 @@ async fn test_batch_knn_indexed_refine(
     if fixed_probes {
         scan.nprobes(2);
     }
+    // Vectors repeat every 80 rows. Across the wrap, the adaptive case has
+    // seven near vectors and five far ones, all distinct, for a top ten.
+    let filter = if !fixed_probes && scenario == "prefilter" {
+        "i BETWEEN 155 AND 166"
+    } else {
+        "i > 100"
+    };
     match scenario {
         "prefilter" | "postfilter" => {
-            scan.filter("i > 100")
+            scan.filter(filter)
                 .unwrap()
                 .prefilter(scenario == "prefilter");
         }
@@ -1392,7 +1399,7 @@ async fn test_batch_knn_indexed_refine(
         match scenario {
             "prefilter" | "postfilter" => {
                 single
-                    .filter("i > 100")
+                    .filter(filter)
                     .unwrap()
                     .prefilter(scenario == "prefilter");
             }
@@ -1415,6 +1422,11 @@ async fn test_batch_knn_indexed_refine(
         assert_eq!(actual["i"].as_ref(), single["i"].as_ref());
         assert_eq!(actual["vec"].as_ref(), single["vec"].as_ref());
         assert_eq!(actual[DIST_COL].as_ref(), single[DIST_COL].as_ref());
+        if !fixed_probes && scenario == "prefilter" {
+            let mut ids = actual["i"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, [155, 156, 157, 160, 161, 162, 163, 164, 165, 166]);
+        }
         if scenario != "none" {
             continue;
         }
