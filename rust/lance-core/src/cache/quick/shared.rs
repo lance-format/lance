@@ -5,10 +5,19 @@ use std::sync::{Arc, Mutex};
 
 use super::{
     BackendCounters, ESTIMATED_AVG_ENTRY_BYTES, EntryLifecycle, EntryWeighter, InternalCacheKey,
-    QuickEntry,
+    QuickEntry, RemovalSummary,
 };
 
 pub(super) type Store = quick_cache::sync::Cache<
+    InternalCacheKey,
+    QuickEntry,
+    EntryWeighter,
+    quick_cache::DefaultHashBuilder,
+    EntryLifecycle,
+>;
+
+pub(super) type LoadGuard<'a> = quick_cache::sync::PlaceholderGuard<
+    'a,
     InternalCacheKey,
     QuickEntry,
     EntryWeighter,
@@ -21,6 +30,7 @@ pub(super) type Store = quick_cache::sync::Cache<
 pub(super) struct Stores {
     stores: Box<[Store]>,
     shares: Option<Mutex<Vec<u64>>>,
+    resized: Option<Arc<Mutex<Vec<QuickEntry>>>>,
 }
 
 impl Stores {
@@ -35,6 +45,7 @@ impl Stores {
             .map(|i| (capacity / count + usize::from(i < capacity % count)) as u64)
             .collect();
         let inner_shards = if shared { 1 } else { shards };
+        let resized = shared.then(|| Arc::new(Mutex::new(Vec::new())));
         let stores = shares
             .iter()
             .map(|&share| {
@@ -58,12 +69,16 @@ impl Stores {
                         .expect("weight and item capacities are configured"),
                     EntryWeighter,
                     Default::default(),
-                    EntryLifecycle(metrics.clone()),
+                    EntryLifecycle {
+                        metrics: metrics.clone(),
+                        resized: resized.clone(),
+                    },
                 )
             })
             .collect();
         Self {
             stores,
+            resized,
             shares: shared.then(|| Mutex::new(shares)),
         }
     }
@@ -77,25 +92,70 @@ impl Stores {
         &self.stores[self.index(key)]
     }
 
-    pub(super) fn admit<T>(
+    pub(super) fn remove(&self, key: &InternalCacheKey) -> Option<(InternalCacheKey, QuickEntry)> {
+        let _admission = self
+            .shares
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+        self.store(key).remove(key)
+    }
+
+    // A large guarded load can briefly release its oversized placeholder before
+    // publishing at the borrowed capacity. Synchronize new loaders across that
+    // interval. Ordinary resident hits never enter this path.
+    pub(super) fn published_while_joining(&self, key: &InternalCacheKey) -> Option<QuickEntry> {
+        let shares = self.shares.as_ref()?;
+        let _admission = shares.lock().unwrap_or_else(|e| e.into_inner());
+        self.store(key).get(key)
+    }
+
+    pub(super) fn admit(
         &self,
         key: &InternalCacheKey,
-        weight: u64,
-        insert: impl FnOnce() -> T,
-    ) -> T {
+        item: QuickEntry,
+        mut guard: Option<LoadGuard<'_>>,
+    ) -> Result<RemovalSummary, QuickEntry> {
+        let store = self.store(key);
+        let publish = |item, guard: Option<LoadGuard<'_>>| match guard {
+            Some(guard) => guard.insert_with_lifecycle(item),
+            None => Ok(store.insert_with_lifecycle(*key, item)),
+        };
         let Some(shares) = &self.shares else {
-            return insert();
+            return publish(item, guard);
         };
         let mut shares = shares.lock().unwrap_or_else(|e| e.into_inner());
+        let weight = quick_cache::Weighter::weight(&EntryWeighter, key, &item);
         let target = self.index(key);
-        let store = &self.stores[target];
-        let available = shares[target] - store.weight();
+        let resident = store.weight();
+        let available = shares[target] - resident;
+        let mut reclaimed = false;
+        // Quick adds a candidate to the live weight before eviction. A
+        // synthetic declared size can exceed what its u64 accumulator can
+        // represent even though the returned payload is small.
+        if resident.checked_add(weight).is_none() {
+            return Ok(RemovalSummary {
+                count: 1,
+                bytes: u128::from(weight),
+                first: None,
+                retained: Vec::new(),
+            });
+        }
         if weight > available {
             let old = store.peek(key).map_or(0, |v| {
                 quick_cache::Weighter::weight(&EntryWeighter, key, &v)
             });
             let needed = weight.saturating_sub(available + old);
             if needed > 0 && weight <= shares.iter().sum::<u64>() {
+                if weight > shares[target]
+                    && let Some(owner) = guard.take()
+                {
+                    // Quick checks placeholder identity before checking weight.
+                    // Here the candidate is too heavy for this store. A live
+                    // guard delivers it to waiters and releases the placeholder
+                    // without retaining it. A superseded guard returns Err
+                    // before we reclaim any other shard's residents.
+                    owner.insert_with_lifecycle(item.clone())?;
+                }
                 // First use idle capacity. A fitting working set is admitted
                 // regardless of its distribution, including after replacements.
                 let mut borrowed = 0;
@@ -125,6 +185,7 @@ impl Stores {
                         shares[donor] -= take;
                         self.stores[donor].set_capacity(shares[donor].max(1));
                         borrowed += take;
+                        reclaimed = true;
                     }
                 }
                 if borrowed > 0 {
@@ -133,10 +194,22 @@ impl Stores {
                 }
             }
         }
-        insert()
+        let mut result = publish(item, guard);
+        if reclaimed && let Ok(summary) = &mut result {
+            // An occupied donor is touched only after a successful guard
+            // check. All remaining publications are direct writes.
+            self.take_resized(&mut summary.retained);
+        }
+        result
     }
 
-    pub(super) fn set_capacity(&self, capacity: u64) {
+    fn take_resized(&self, keep: &mut Vec<QuickEntry>) {
+        if let Some(resized) = &self.resized {
+            keep.append(&mut resized.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+
+    pub(super) fn set_capacity(&self, capacity: u64, keep: &mut Vec<QuickEntry>) {
         let Some(shares) = &self.shares else {
             self.stores[0].set_capacity(capacity);
             return;
@@ -157,14 +230,21 @@ impl Stores {
             remaining -= *share;
             store.set_capacity((*share).max(1));
         }
+        self.take_resized(keep);
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (InternalCacheKey, QuickEntry)> + '_ {
         self.stores.iter().flat_map(|s| s.iter())
     }
 
-    pub(super) fn clear(&self) {
+    pub(super) fn clear(&self, keep: &mut Vec<QuickEntry>) {
+        let _admission = self
+            .shares
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
         for store in &self.stores {
+            keep.extend(store.drain().map(|(_, entry)| entry));
+            // drain removes residents. clear also invalidates loader placeholders.
             store.clear();
         }
     }
@@ -174,7 +254,10 @@ impl Stores {
     }
 
     pub(super) fn weight(&self) -> u64 {
-        self.stores.iter().map(|s| s.weight()).sum()
+        self.stores
+            .iter()
+            .map(|s| s.weight())
+            .fold(0, u64::saturating_add)
     }
 
     #[cfg(test)]
@@ -191,5 +274,53 @@ impl Stores {
     /// The stores using shared admission each have one internal shard.
     pub(super) fn max_entry_bytes(&self, capacity: usize) -> u64 {
         (capacity / self.stores[0].num_shards()) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Weak,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+    use crate::cache::{CacheBackend, QuickCacheBackend};
+
+    #[tokio::test]
+    async fn donor_payload_is_dropped_after_admission_and_shard_unlock() {
+        struct Probe {
+            backend: Weak<QuickCacheBackend>,
+            dropped: Arc<AtomicBool>,
+            donor: InternalCacheKey,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let backend = self.backend.upgrade().unwrap();
+                assert!(backend.cache.shares.as_ref().unwrap().try_lock().is_ok());
+                assert_eq!(
+                    backend
+                        .cache
+                        .store(&self.donor)
+                        .try_contains_key(&self.donor),
+                    Ok(false)
+                );
+                self.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let backend = Arc::new(QuickCacheBackend::build(1024, 2, true));
+        let donor = InternalCacheKey::from_bytes([1; 16]);
+        let target = InternalCacheKey::from_bytes([0; 16]);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = Probe {
+            backend: Arc::downgrade(&backend),
+            dropped: dropped.clone(),
+            donor,
+        };
+        backend.insert(&donor, Arc::new(probe), 480, None).await;
+        backend.insert(&target, Arc::new(1u64), 900, None).await;
+        assert!(dropped.load(Ordering::Relaxed));
+        assert!(backend.peek_resident(&target).await);
     }
 }
