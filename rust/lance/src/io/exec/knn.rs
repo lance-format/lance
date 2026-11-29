@@ -2798,7 +2798,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             QuantizedRefinementCache::for_segment(&ds, index_metadata, &query, options).await?
                         } else { None };
                         query = normalize_query_for_index(raw_index.as_ref(), query)?;
-                        let policy = AutoProbePolicy::from_env(&query, raw_index.as_ref(), pre_filter.as_ref()).await?;
+                        let policy = AutoProbePolicy::from_env(&query, raw_index.as_ref(), pre_filter.as_ref(), segment_pre_filter.as_ref()).await?;
                         policy.apply(&mut query, q_c_dists.values(), raw_index.metric_type());
                         let result_cache = result_cache.zip(quantized_refine_factor).map(|(mut cache, factor)| {
                             cache.identity = QuantizedRefinementKey::query_identity(
@@ -4521,10 +4521,17 @@ mod tests {
         // Two query vectors of dim 1 concatenated into one key.
         let mut query = base_query();
         query.key = Arc::new(Float32Array::from(vec![0.0f32, 1.0f32]));
-        let plans =
-            batch_probe::plan_batch_probes(index, query, 2, 1, empty_prefilter().await.as_ref())
-                .await
-                .unwrap();
+        let prefilter = empty_prefilter().await;
+        let plans = batch_probe::plan_batch_probes(
+            index,
+            query,
+            2,
+            1,
+            prefilter.as_ref(),
+            prefilter.as_ref(),
+        )
+        .await
+        .unwrap();
         assert_eq!(plans.len(), 2, "one probe plan per query");
 
         let thread_name = thread_name.lock().unwrap().clone().unwrap();
@@ -6144,6 +6151,34 @@ mod tests {
     }
 
     struct FixedPreFilter(Arc<RowAddrMask>);
+
+    #[tokio::test]
+    async fn large_k_uses_segment_density_and_global_completion() {
+        let (index, ..) = prepared_index_multi(vec![(0..400_000).collect()]);
+        let filter =
+            |count: u64| FixedPreFilter(Arc::new(RowAddrMask::from_allowed((0..count).collect())));
+        let mut query = base_query();
+        query.k = 200_000;
+        let expected = |demand| {
+            let mut profile_query = query.clone();
+            profile_query.k = demand;
+            AutoProbePolicy::Adaptive(
+                AutoProbeConfig::from_env(&profile_query, DistanceType::L2)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let segment = filter(20_000);
+        let policy = AutoProbePolicy::from_env(&query, index.as_ref(), &filter(300_000), &segment)
+            .await
+            .unwrap();
+        // At a 5% pass rate, each additional match needs 20 scanned rows.
+        assert_eq!(policy, expected(100_000 + 100_000 * 20));
+        let policy = AutoProbePolicy::from_env(&query, index.as_ref(), &filter(200_000), &segment)
+            .await
+            .unwrap();
+        assert_eq!(policy, expected(query.k));
+    }
 
     #[async_trait::async_trait]
     impl PreFilter for FixedPreFilter {

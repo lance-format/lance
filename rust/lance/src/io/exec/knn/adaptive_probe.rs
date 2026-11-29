@@ -54,6 +54,7 @@ impl AutoProbePolicy {
         query: &Query,
         index: &dyn VectorIndex,
         prefilter: &dyn PreFilter,
+        segment_prefilter: &dyn PreFilter,
     ) -> DataFusionResult<Self> {
         if query.k > LAST_CALIBRATED_K
             && query.maximum_nprobes != Some(query.minimum_nprobes)
@@ -61,13 +62,22 @@ impl AutoProbePolicy {
             && !prefilter.is_empty()
         {
             prefilter.wait_for_ready().await?;
-            // The mask covers all searched segments. Its count bounds the
-            // allowed rows in this index from above, so this can underestimate
-            // the extra probes needed in one segment. Late search still runs.
-            let mut profile_query = query.clone();
-            profile_query.k =
-                extrapolated_demand(query.k, index.num_rows(), prefilter.mask().max_len());
-            return Self::select_with_config(&profile_query, index, AutoProbeConfig::from_env);
+            if prefilter
+                .mask()
+                .max_len()
+                .is_none_or(|rows| rows > query.k as u64)
+            {
+                // Late search can emit a small global mask directly. Otherwise
+                // estimate the pass rate in the same segment as the row count.
+                segment_prefilter.wait_for_ready().await?;
+                let mut profile_query = query.clone();
+                profile_query.k = extrapolated_demand(
+                    query.k,
+                    index.num_rows(),
+                    segment_prefilter.mask().max_len(),
+                );
+                return Self::select_with_config(&profile_query, index, AutoProbeConfig::from_env);
+            }
         }
         Self::select_with_config(query, index, AutoProbeConfig::from_env)
     }
@@ -146,12 +156,10 @@ impl AutoProbePolicy {
     }
 }
 
-/// Scale only the demand beyond the measured endpoint by the inverse pass
-/// rate. When the mask can emit all its rows via late search's shortcut there
-/// is no need to inflate the initial budget.
-fn extrapolated_demand(k: usize, index_rows: u64, allowed: Option<u64>) -> usize {
-    match allowed {
-        Some(rows) if rows > k as u64 && rows < index_rows => LAST_CALIBRATED_K.saturating_add(
+/// Scale only the demand beyond the measured endpoint by the segment's inverse pass rate.
+fn extrapolated_demand(k: usize, index_rows: u64, segment_allowed: Option<u64>) -> usize {
+    match segment_allowed {
+        Some(rows) if rows > 0 && rows < index_rows => LAST_CALIBRATED_K.saturating_add(
             ((k.saturating_sub(LAST_CALIBRATED_K)) as f64 * index_rows as f64 / rows as f64).ceil()
                 as usize,
         ),
@@ -706,7 +714,13 @@ mod tests {
         assert_eq!(next.margin, anchor.margin);
         let k = 241_500;
         assert_eq!(extrapolated_demand(k, 100_000_000, None), k);
-        assert_eq!(extrapolated_demand(k, 100_000_000, Some(80_000)), k);
+        assert_eq!(extrapolated_demand(k, 100_000_000, Some(0)), k);
+        // Each segment has the same 10% pass rate. The smaller segment alone
+        // cannot fill k, but the global mask is too large to return directly.
+        assert_eq!(
+            extrapolated_demand(k, 2_000_000, Some(200_000)),
+            extrapolated_demand(k, 8_000_000, Some(800_000))
+        );
         let selective = config(extrapolated_demand(k, 100_000_000, Some(5_000_000)));
         assert!(config(k).min_initial_nprobes > next.min_initial_nprobes);
         assert!(selective.min_initial_nprobes > config(k).min_initial_nprobes);

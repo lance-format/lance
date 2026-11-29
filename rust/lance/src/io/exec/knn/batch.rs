@@ -342,6 +342,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     query_count,
                     dim,
                     pre_filter.as_ref(),
+                    segment_pre_filter.as_ref(),
                 )
                 .await?;
                 let (early_partitions, early_dists): (Vec<_>, Vec<_>) =
