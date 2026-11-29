@@ -40,6 +40,7 @@ use lance_linalg::distance::DistanceType;
 const LAST_CALIBRATED_K: usize = 100_000;
 // The top two calibration endpoints define the measured growth in the cap.
 const PREVIOUS_CALIBRATED_K: usize = 10_000;
+const L2_PREVIOUS_CAP: usize = 238;
 const MARGIN_ENV: &str = "LANCE_AUTO_PROBE_MARGIN";
 const MIN_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MIN_INITIAL_NPROBES";
 const MAX_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MAX_INITIAL_NPROBES";
@@ -50,6 +51,7 @@ pub(super) enum AutoProbePolicy {
     Fixed,
     Legacy,
     Adaptive(AutoProbeConfig),
+    DeletionsL2(AutoProbeConfig),
 }
 
 impl AutoProbePolicy {
@@ -79,7 +81,20 @@ impl AutoProbePolicy {
                     index.num_rows(),
                     segment_prefilter.mask().max_len(),
                 );
-                return Self::select_with_config(&profile_query, index, AutoProbeConfig::from_env);
+                let policy =
+                    Self::select_with_config(&profile_query, index, AutoProbeConfig::from_env)?;
+                // Approach the previous L2 centroid radius for a deletions-only
+                // mask. The density-based policy may still require more probes.
+                if prefilter.deletions_only()
+                    && index.metric_type() == DistanceType::L2
+                    && let Self::Adaptive(config) = policy
+                    && [MARGIN_ENV, MIN_INITIAL_NPROBES_ENV, MAX_INITIAL_NPROBES_ENV]
+                        .iter()
+                        .all(|key| env::var_os(key).is_none())
+                {
+                    return Ok(Self::DeletionsL2(config));
+                }
+                return Ok(policy);
             }
         }
         Self::select_with_config(query, index, AutoProbeConfig::from_env)
@@ -109,6 +124,21 @@ impl AutoProbePolicy {
             Self::Fixed => {}
             Self::Legacy => apply_legacy_probes(query, distances),
             Self::Adaptive(config) => config.apply(query, distances, metric),
+            Self::DeletionsL2(config) => {
+                config.apply(query, distances, metric);
+                let endpoint = legacy_prefix(query.k, distances);
+                let floor = if query.k >= LAST_CALIBRATED_K || endpoint <= L2_PREVIOUS_CAP {
+                    endpoint
+                } else {
+                    let progress = (query.k as f64 / PREVIOUS_CALIBRATED_K as f64).log10();
+                    interpolate_budget(progress, (0.0, L2_PREVIOUS_CAP), (1.0, endpoint))
+                };
+                query.minimum_nprobes = query
+                    .minimum_nprobes
+                    .max(floor)
+                    .min(query.maximum_nprobes.unwrap_or(distances.len()))
+                    .min(distances.len());
+            }
         }
         // Preserve the original budget exactly, including legacy rounding and
         // clipping behavior, when the new option is omitted or set to default.
@@ -135,7 +165,7 @@ impl AutoProbePolicy {
             // Keep the existing metric/k-dependent shape and calibrate only the
             // fraction of its budget. Ordered anchors make probing monotone for
             // each query, including queries clipped by explicit caller bounds.
-            let scales = if matches!(self, Self::Adaptive(_)) {
+            let scales = if matches!(self, Self::Adaptive(_) | Self::DeletionsL2(_)) {
                 effort_scales(query.k, metric)
             } else {
                 None
@@ -295,17 +325,20 @@ pub(super) fn interpolate_budget(effort: f64, start: (f64, usize), end: (f64, us
 
 /// Preserve the pre-experiment f32 heuristic, including signed distances and
 /// overflow behavior. Available partitions are clipped by the search operators.
-fn apply_legacy_probes(query: &mut Query, distances: &[f32]) {
-    let selected = distances.first().map_or(0, |nearest| {
-        let factor = match query.k {
+fn legacy_prefix(k: usize, distances: &[f32]) -> usize {
+    distances.first().map_or(0, |nearest| {
+        let factor = match k {
             ..=1 => 0.6,
             2..=10 => 7.0,
             _ => 81.0,
         };
         let threshold = *nearest * factor;
         distances.partition_point(|distance| *distance <= threshold)
-    });
-    query.minimum_nprobes = query.minimum_nprobes.max(selected);
+    })
+}
+
+fn apply_legacy_probes(query: &mut Query, distances: &[f32]) {
+    query.minimum_nprobes = query.minimum_nprobes.max(legacy_prefix(query.k, distances));
     if let Some(maximum) = query.maximum_nprobes {
         query.minimum_nprobes = query.minimum_nprobes.min(maximum);
     }
@@ -395,7 +428,7 @@ impl AutoProbeConfig {
             DistanceType::L2 => (
                 [0.2175, 0.265, 0.33, 0.375, 0.3725, 0.4175, 0.57, 0.75][bucket],
                 [5, 6, 11, 15, 22, 29, 98, 463][bucket],
-                [19, 24, 38, 56, 81, 93, 238, 704],
+                [19, 24, 38, 56, 81, 93, L2_PREVIOUS_CAP, 704],
             ),
             DistanceType::Cosine => (
                 [0.235, 0.2875, 0.38, 0.415, 0.45, 0.47, 0.6475, 0.58][bucket],
@@ -735,6 +768,38 @@ mod tests {
         q.maximum_nprobes = Some(31);
         selective.apply(&mut q, &[1.0; 32], metric);
         assert_eq!(q.minimum_nprobes, 31);
+    }
+
+    #[rstest]
+    #[case(10_001, None, 0.5, 463)]
+    #[case(99_999, None, 0.5, 1_024)]
+    #[case(100_000, None, 0.5, 1_024)]
+    #[case(100_001, None, 0.5, 1_024)]
+    #[case(241_500, Some(800), 0.5, 800)]
+    #[case(100_001, Some(800), 0.0, 3)]
+    fn deletion_l2_approaches_the_observed_prefix_within_caller_bounds(
+        #[case] k: usize,
+        #[case] maximum: Option<usize>,
+        #[case] effort: f64,
+        #[case] expected: usize,
+    ) {
+        let mut q = query();
+        q.k = k;
+        q.minimum_nprobes = 3;
+        q.maximum_nprobes = maximum;
+        q.search_effort = effort;
+        let config = AutoProbeConfig::parse(&q, DistanceType::L2, None, None, None)
+            .unwrap()
+            .unwrap();
+        // The first 1,024 centroids are within the previous 81x radius.
+        // Only the first centroid falls inside the calibrated 75% margin.
+        let mut distances = vec![80.0; 1_024];
+        distances[0] = 1.0;
+        distances.extend([82.0; 128]);
+        AutoProbePolicy::DeletionsL2(config).apply(&mut q, &distances, DistanceType::L2);
+        assert_eq!(q.minimum_nprobes, expected);
+        assert_eq!(q.maximum_nprobes, maximum);
+        assert_eq!(q.k, k);
     }
 
     #[test]
