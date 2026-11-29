@@ -509,12 +509,12 @@ impl IvfSubIndex for FlatIndex {
                     .selected_offsets_into(row_ids, &mut scratch.u32);
             }
             let selected = std::mem::take(&mut scratch.u32);
-            dist_calc.accumulate_filtered_topk_with_scratch(
+            dist_calc.accumulate_selected_topk_with_scratch(
                 k,
                 params.lower_bound,
                 params.upper_bound,
-                selected.iter().map(|&id| (id, storage.row_id(id))),
-                |_| true,
+                &selected,
+                |id| storage.row_id(id),
                 res,
                 &mut scratch.distances,
                 &mut scratch.u16,
