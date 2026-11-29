@@ -19,13 +19,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::metrics::Time;
-use lance_core::{
-    Error, Result,
-    utils::memory::{MemoryLease, MemoryReserver},
-};
+use lance_core::{Error, Result, utils::memory::MemoryReserver};
 use lance_datafusion::resources::{
-    DataFusionMemoryReserver, flat_batch_allowance, flat_batch_retained_bytes, retain_batch_owner,
+    DataFusionMemoryReserver, flat_batch_allowance, retain_batch_backing,
 };
 use lance_encoding::decoder::DecodeResources;
 use lance_file::reader::ReadEstimate;
@@ -351,10 +349,10 @@ impl ChunkAdmission {
                     })?;
                 let lease = resources
                     .pool
-                    .reserve_lease("strict scan decoded backing", allowance)?;
+                    .reserve_backing("strict scan decoded backing", allowance)?;
                 Ok(DecodedBacking {
                     pool: resources.pool,
-                    lease: Arc::new(Mutex::new(lease)),
+                    lease: Mutex::new(Some(lease)),
                 })
             })
             .transpose()?;
@@ -371,7 +369,7 @@ impl ChunkAdmission {
 
 struct DecodedBacking {
     pool: Arc<DataFusionMemoryReserver>,
-    lease: Arc<Mutex<Box<dyn MemoryLease>>>,
+    lease: Mutex<Option<MemoryReservation>>,
 }
 
 /// The memory reserved for decoding one chunk: its pages and decoded data,
@@ -406,12 +404,13 @@ impl ChunkBudget {
                 batch.num_rows()
             )));
         }
-        backing
+        let lease = backing
             .lease
             .lock()
             .map_err(|_| Error::internal("scan backing lease poisoned"))?
-            .try_shrink(flat_batch_retained_bytes(&batch)?)?;
-        retain_batch_owner(batch, backing.lease.clone())
+            .take()
+            .ok_or_else(|| Error::internal("scan backing lease was already transferred"))?;
+        retain_batch_backing(lease, batch)
     }
 
     /// Charges an output batch of the chunk until the batch is dropped, taken
