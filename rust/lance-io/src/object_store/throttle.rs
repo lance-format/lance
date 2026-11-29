@@ -52,12 +52,10 @@ use tracing::{debug, warn};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
-use crate::object_store::ObjectStoreParams;
 use crate::object_store::copy_diagnostics::{CopyOperationEvent, record_current};
-
-/// Match ObjectStore's documented delete concurrency to bound in-flight operations
-/// and token reservations for stores without HTTP-level admission.
-const DELETE_CONCURRENCY: usize = 10;
+use crate::object_store::{
+    DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, configured_io_parallelism,
+};
 
 /// Check whether an `object_store::Error` represents a throttle response
 /// (HTTP 429 / 503) from a cloud object store.
@@ -429,8 +427,17 @@ impl OperationThrottle {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = OSResult<T>>,
     {
+        self.acquire_token().await;
+        self.run_after_token(f).await
+    }
+
+    /// The first attempt already holds a token. Each retry acquires its own.
+    async fn run_after_token<T, F, Fut>(&self, f: F) -> OSResult<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = OSResult<T>>,
+    {
         for attempt in 0..=self.max_retries {
-            self.acquire_token().await;
             let result = f().await;
             let outcome = match &result {
                 Ok(_) => RequestOutcome::Success,
@@ -466,6 +473,7 @@ impl OperationThrottle {
                     let duration = std::time::Duration::from_millis(backoff_ms);
                     record_current(|| CopyOperationEvent::Backoff { duration });
                     tokio::time::sleep(duration).await;
+                    self.acquire_token().await;
                     continue;
                 }
                 _ => return result,
@@ -1350,19 +1358,31 @@ impl ObjectStore for AimdThrottledStore {
 
         // Generic stores do not expose their request boundaries. Delete paths
         // individually so each operation waits for a token before it starts.
+        // Admit one path at a time so a cancelled stream does not reserve a
+        // window's worth of tokens for requests that have never started.
         let target = Arc::clone(&self.target);
+        let admission = Arc::clone(&self.delete);
         let delete = Arc::clone(&self.delete);
         locations
+            .then(move |location| {
+                let admission = Arc::clone(&admission);
+                async move {
+                    if location.is_ok() {
+                        admission.acquire_token().await;
+                    }
+                    location
+                }
+            })
             .map(move |location| {
                 let target = Arc::clone(&target);
                 let delete = Arc::clone(&delete);
                 async move {
                     let location = location?;
-                    delete.throttled(|| target.delete(&location)).await?;
+                    delete.run_after_token(|| target.delete(&location)).await?;
                     Ok(location)
                 }
             })
-            .buffered(DELETE_CONCURRENCY)
+            .buffered(configured_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM))
             .boxed()
     }
 
@@ -2263,6 +2283,42 @@ mod tests {
             .controller
             .record_outcome(RequestOutcome::Success);
         assert_eq!(throttled.delete.controller.current_rate(), 50.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generic_delete_waits_for_a_token_before_consuming_the_next_path() {
+        use futures::{FutureExt, stream};
+        let target = Arc::new(InMemory::new());
+        let next_path = Path::from("next");
+        target
+            .put(&next_path, PutPayload::from_static(b"next"))
+            .await
+            .unwrap();
+        let store = AimdThrottledStore::new(
+            target,
+            AimdThrottleConfig::default()
+                .with_burst_capacity(0)
+                .with_delete_aimd(AimdConfig::default().with_initial_rate(1.0)),
+        )
+        .unwrap();
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let count = consumed.clone();
+        let paths = stream::iter(0..128)
+            .map(move |index| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(Path::from(index.to_string()))
+            })
+            .boxed();
+        let mut deleted = store.delete_stream(paths);
+        assert!(deleted.next().now_or_never().is_none());
+        assert_eq!(consumed.load(Ordering::Relaxed), 1);
+        drop(deleted);
+
+        let mut next = store.delete_stream(stream::iter([Ok(next_path.clone())]).boxed());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), next.next())
+            .await
+            .expect("cancelled deletes delayed the next stream");
+        assert_eq!(result.unwrap().unwrap(), next_path);
     }
 
     #[tokio::test(start_paused = true)]

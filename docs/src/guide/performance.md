@@ -430,6 +430,11 @@ one-second success window. Setting the max rate to `0` removes the client-side
 ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
 and store parameters share each category's budget within a process.
 
+For stores using per-object DELETE, `LANCE_IO_THREADS` sets the maximum number
+of in-flight operations per delete stream (64 by default). Each path waits for
+a token from the shared delete bucket before its request can start. Native
+bulk DELETE uses a token per physical HTTP request.
+
 The 11000 requests/s read ceiling applies to the built-in Amazon S3 client for
 general purpose buckets using the default AWS endpoint. S3 Express, custom S3
 endpoints, OpenDAL, GCS, and Azure use the 10000 requests/s default ceiling.
