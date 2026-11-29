@@ -1116,6 +1116,7 @@ async fn fast_plane_search_matches_native_scores(
             None,
         ));
         let batches = index
+            .clone()
             .search_partitions(
                 query.clone(),
                 Arc::new(parts.clone()),
