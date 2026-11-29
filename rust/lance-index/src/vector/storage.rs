@@ -5,15 +5,20 @@
 
 mod prewarm;
 
+use crate::vector::bq::builder::RabitQuantizer;
 use crate::vector::bq::ex_dot::blocked_ex_code_bytes;
 use crate::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
 use crate::vector::bq::planes::{EntryColumns, PlaneBatch, PlaneKey, plane_columns};
 use crate::vector::bq::resident::{
     ResidentColumnStore, ResidentLoadTrigger, ResidentRows, is_resident,
 };
-use crate::vector::bq::row_addresses::{TranslatedRowAddresses, TranslatedRowAddressesKey};
+use crate::vector::bq::row_addresses::{
+    SignTombstonesKey, TranslatedRowAddresses, TranslatedRowAddressesKey,
+};
 use crate::vector::bq::scan_stats;
-use crate::vector::bq::storage::{RABIT_BLOCKED_EX_CODE_COLUMN, RabitQueryEstimator};
+use crate::vector::bq::storage::{
+    RABIT_BLOCKED_EX_CODE_COLUMN, RabitQuantizationStorage, RabitQueryEstimator,
+};
 use crate::vector::bq::transform::ERROR_FACTORS_COLUMN;
 use crate::vector::quantizer::QuantizerStorage;
 use arrow::compute::concat_batches;
@@ -1482,6 +1487,35 @@ impl<Q: Quantization> DeepSizeOf for IvfQuantizationStorage<Q> {
         self.quantizer.deep_size_of_children(context)
             + self.metadata.deep_size_of_children(context)
             + self.ivf.deep_size_of_children(context)
+    }
+}
+
+impl IvfQuantizationStorage<RabitQuantizer> {
+    /// Load a Fast sign view only if physical and compacted offsets agree.
+    pub async fn load_fast_sign_stage(
+        &self,
+        part_id: usize,
+        cache: &WeakLanceCache,
+        io_stats: Option<IoStats>,
+    ) -> Result<Option<RabitQuantizationStorage>> {
+        let mut sign = self.load_sign_stage(part_id, cache, io_stats).await?;
+        let has_tombstones = || sign.row_ids().any(|&id| id == RowAddress::TOMBSTONE_ROW);
+        let dropped = match &self.row_address_cache {
+            Some(scoped) => {
+                *scoped
+                    .get_or_insert_with_key(SignTombstonesKey(part_id), || async {
+                        Ok(has_tombstones())
+                    })
+                    .await?
+            }
+            None => has_tombstones(),
+        };
+        if dropped {
+            return Ok(None);
+        }
+        // The eager scorer has the same SIMD tail when every row is live.
+        sign.sign_rows_may_have_tombstones = false;
+        Ok(Some(sign))
     }
 }
 
