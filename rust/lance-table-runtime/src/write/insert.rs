@@ -209,6 +209,12 @@ impl<'a> InsertBuilder<'a> {
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file);
 
+        // Only a new dataset is activated here. An existing one may have older
+        // writers, which is why it opts in through the explicit migration.
+        if context.params.enable_non_reusable_field_ids && context.dest.table().is_none() {
+            commit_builder = commit_builder.with_non_reusable_field_id_migration_activation();
+        }
+
         if let Some(params) = context.params.store_params.as_ref() {
             commit_builder = commit_builder.with_store_params(params.clone());
         }

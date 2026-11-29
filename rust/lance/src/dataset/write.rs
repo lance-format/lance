@@ -536,6 +536,66 @@ mod tests {
         assert!(!params.skip_auto_cleanup);
     }
 
+    /// The option activates non-reusable field IDs only on the dataset it
+    /// creates. An existing dataset keeps its setting, since it may have older
+    /// writers and opts in through the explicit migration.
+    #[rstest::rstest]
+    #[case::create(None, true)]
+    #[case::append_to_existing(Some(WriteMode::Append), false)]
+    #[case::overwrite_existing(Some(WriteMode::Overwrite), false)]
+    #[tokio::test]
+    async fn test_enable_non_reusable_field_ids_applies_to_new_datasets(
+        #[case] write_to_existing: Option<WriteMode>,
+        #[case] expect_active: bool,
+    ) {
+        use crate::dataset::NewColumnTransform;
+        use lance_table::feature_flags::FLAG_NON_REUSABLE_FIELD_IDS;
+
+        let tmp = TempStrDir::default();
+        let uri = tmp.as_str();
+        let data = || {
+            gen_batch()
+                .col("id", array::step::<arrow_array::types::Int32Type>())
+                .into_reader_rows(RowCount::from(3), BatchCount::from(1))
+        };
+        let with_flag = |mode| WriteParams {
+            mode,
+            enable_non_reusable_field_ids: true,
+            ..Default::default()
+        };
+
+        let mut dataset = match write_to_existing {
+            None => Dataset::write(data(), uri, Some(with_flag(WriteMode::Create)))
+                .await
+                .unwrap(),
+            Some(mode) => {
+                Dataset::write(data(), uri, None).await.unwrap();
+                Dataset::write(data(), uri, Some(with_flag(mode)))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            dataset.manifest.uses_non_reusable_field_ids(),
+            expect_active
+        );
+        assert_eq!(
+            dataset.manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS != 0,
+            expect_active
+        );
+
+        // Add a column, drop it, then add another: only an active dataset
+        // keeps the dropped column's ID out of reuse.
+        let add =
+            |name: &str| NewColumnTransform::SqlExpressions(vec![(name.into(), "id * 2".into())]);
+        dataset.add_columns(add("b"), None, None).await.unwrap();
+        dataset.drop_columns(&["b"]).await.unwrap();
+        dataset.add_columns(add("c"), None, None).await.unwrap();
+        let reopened = Dataset::open(uri).await.unwrap();
+        let c = reopened.schema().field("c").unwrap();
+        assert_eq!(c.id, if expect_active { 2 } else { 1 });
+    }
+
     #[tokio::test]
     async fn test_disable_transaction_file_applies_to_its_commit_only() {
         use crate::dataset::transaction::Operation;
