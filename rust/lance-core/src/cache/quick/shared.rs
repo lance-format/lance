@@ -136,7 +136,11 @@ impl Stores {
                 quick_cache::Weighter::weight(&EntryWeighter, key, &v)
             });
             let needed = weight.saturating_sub(available + old);
-            if needed > 0 && weight <= shares.iter().sum::<u64>() {
+            if needed == 0 {
+                return publish(item, guard);
+            }
+            let capacity = shares.iter().sum::<u64>();
+            if weight <= capacity {
                 if weight > shares[target]
                     && let Some(owner) = guard.take()
                 {
@@ -167,15 +171,19 @@ impl Stores {
                 // residents only for an object that cannot fit even by itself.
                 let shortfall = weight.saturating_sub(shares[target] + borrowed);
                 if shortfall > 0 {
-                    // Shrinking a store evicts whole entries. Prefer a donor that
-                    // can cover the shortfall by displacing a single resident.
-                    // Otherwise collect from the ring as for a full-budget entry.
-                    let first = (1..shares.len())
-                        .find(|offset| {
-                            let donor = (target + offset) % shares.len();
-                            shares[donor] >= shortfall && self.stores[donor].len() == 1
-                        })
-                        .unwrap_or(1);
+                    // Ordinary entries can fit in an equal share. Reclaim their
+                    // occupied bytes in ring order without inspecting donor entries.
+                    // For larger entries a singleton can avoid multiple evictions.
+                    let first = if weight > capacity.div_ceil(shares.len() as u64) {
+                        (1..shares.len())
+                            .find(|offset| {
+                                let donor = (target + offset) % shares.len();
+                                shares[donor] >= shortfall && self.stores[donor].len() == 1
+                            })
+                            .unwrap_or(1)
+                    } else {
+                        1
+                    };
                     for offset in first..shares.len() {
                         let donor = (target + offset) % shares.len();
                         let remaining = weight - (shares[target] + borrowed);
@@ -331,6 +339,34 @@ mod tests {
             );
         }
         assert_eq!(backend.size_bytes().await, 992);
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary_after_grow(512, 256, false)]
+    #[case::equal_share_after_grow(512, 257, false)]
+    #[case::above_equal_share_after_shrink(2048, 258, true)]
+    #[tokio::test]
+    async fn occupied_donor_choice_tracks_the_resized_budget(
+        #[case] initial: usize,
+        #[case] incoming: usize,
+        #[case] keep_small: bool,
+    ) {
+        let backend = QuickCacheBackend::build(initial, 4, true);
+        backend.set_capacity(1025);
+        // The last shard has the odd byte and borrows the target's 256.
+        // Its single entry can cover the entire incoming weight; the next
+        // donor in ring order instead holds two half-share entries.
+        for (byte, weight) in [(3, 513), (1, 128), (5, 128), (2, 256)] {
+            insert_weight(&backend, byte, weight).await;
+        }
+        insert_weight(&backend, 0, incoming).await;
+        for byte in [1, 5] {
+            let key = InternalCacheKey::from_bytes([byte; 16]);
+            assert_eq!(backend.peek_resident(&key).await, keep_small);
+        }
+        let large = InternalCacheKey::from_bytes([3; 16]);
+        assert_eq!(backend.peek_resident(&large).await, !keep_small);
+        assert!(backend.size_bytes().await <= 1025);
     }
 
     #[tokio::test]
