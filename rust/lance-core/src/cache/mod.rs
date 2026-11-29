@@ -1317,6 +1317,15 @@ impl WeakLanceCache {
 
     /// Whether all serving tiers support non-promoting reads; a dropped cache
     /// has no backend that can provide this capability.
+    ///
+    /// ```
+    /// use lance_core::cache::{LanceCache, WeakLanceCache};
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let weak = WeakLanceCache::from(&cache);
+    /// assert_eq!(weak.supports_non_promoting_reads(), cache.supports_non_promoting_reads());
+    /// drop(cache);
+    /// assert!(!weak.supports_non_promoting_reads());
+    /// ```
     pub fn supports_non_promoting_reads(&self) -> bool {
         self.upgrade()
             .is_some_and(|cache| cache.supports_non_promoting_reads())
