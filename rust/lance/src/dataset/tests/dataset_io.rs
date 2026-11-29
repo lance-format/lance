@@ -2757,8 +2757,21 @@ async fn test_deep_clone(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CloneCopyBehavior {
+    Default,
+    Complete,
+    Error,
+    Truncated,
+}
+
+#[rstest::rstest]
+#[case::default(CloneCopyBehavior::Default)]
+#[case::custom(CloneCopyBehavior::Complete)]
+#[case::copy_error(CloneCopyBehavior::Error)]
+#[case::truncated(CloneCopyBehavior::Truncated)]
 #[tokio::test]
-async fn test_deep_clone_copies_blob_v2_sidecars() {
+async fn test_deep_clone_copies_blob_v2_sidecars(#[case] behavior: CloneCopyBehavior) {
     let test_dir = TempStdDir::default();
     let source_dir = test_dir.join("blob_source");
     let clone_dir = test_dir.join("blob_clone");
@@ -2817,12 +2830,68 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
     )
     .await;
 
-    let cloned = Arc::new(
+    let copied_paths = Arc::new(AtomicUsize::new(0));
+    let cloned = if matches!(behavior, CloneCopyBehavior::Default) {
         source
             .deep_clone(clone_dir.to_str().unwrap(), source.version().version, None)
             .await
-            .unwrap(),
-    );
+    } else {
+        let copied_paths = copied_paths.clone();
+        source
+            .deep_clone_with_copy(
+                clone_dir.to_str().unwrap(),
+                source.version().version,
+                None,
+                move |source, source_path, target, target_path| {
+                    let copied_paths = copied_paths.clone();
+                    async move {
+                        match behavior {
+                            CloneCopyBehavior::Error => {
+                                return Err(Error::io("injected copy failure"));
+                            }
+                            CloneCopyBehavior::Truncated => {
+                                target
+                                    .inner
+                                    .put(&target_path, Bytes::from_static(b"x").into())
+                                    .await?;
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                        let path = source_path.as_ref();
+                        let classes = usize::from(path.contains("/data/"))
+                            | (usize::from(path.contains("/_blobs/")) << 1)
+                            | (usize::from(path.contains("/_indices/")) << 2);
+                        copied_paths.fetch_or(classes, Ordering::Relaxed);
+                        source
+                            .copy_bulk(&source_path, &target, &target_path)
+                            .await?;
+                        Ok(())
+                    }
+                },
+            )
+            .await
+    };
+    if matches!(
+        behavior,
+        CloneCopyBehavior::Error | CloneCopyBehavior::Truncated
+    ) {
+        let error = cloned.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error:?}");
+        let expected = if matches!(behavior, CloneCopyBehavior::Error) {
+            "injected copy failure"
+        } else {
+            "copied file size mismatch"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(!clone_dir.join("_versions").exists());
+        assert_eq!(source.count_rows(None).await.unwrap(), 2);
+        return;
+    }
+    if matches!(behavior, CloneCopyBehavior::Complete) {
+        assert_eq!(copied_paths.load(Ordering::Relaxed), 7);
+    }
+    let cloned = Arc::new(cloned.unwrap());
     let cloned_indices = cloned.load_indices().await.unwrap();
     assert_eq!(cloned_indices.len(), 1);
     assert_eq!(cloned_indices[0].name, "id_idx");
@@ -2835,6 +2904,11 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
         .await,
         source_index_file_count
     );
+
+    drop(cloned);
+    drop(source);
+    std::fs::remove_dir_all(&source_dir).unwrap();
+    let cloned = Arc::new(Dataset::open(clone_dir.to_str().unwrap()).await.unwrap());
 
     let cloned_blobs = cloned.take_blobs_by_indices(&[0, 1], "blob").await.unwrap();
     for (blob, expected) in cloned_blobs.into_iter().zip(expected_blobs) {

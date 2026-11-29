@@ -54,6 +54,7 @@ use rowids::get_row_id_index;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
+use std::future::Future;
 use std::num::NonZero;
 use std::ops::Range;
 use std::pin::Pin;
@@ -3424,8 +3425,57 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
-        use futures::StreamExt;
+        self.deep_clone_with_copy(
+            target_path,
+            version,
+            store_params,
+            |source, source_path, target, target_path| async move {
+                source
+                    .copy_bulk(&source_path, &target, &target_path)
+                    .await
+                    .map(|_| ())
+            },
+        )
+        .await
+    }
 
+    /// Deep-clone a version using a custom copier for each referenced file.
+    ///
+    /// The callback receives the source and destination stores and their absolute
+    /// object paths. It must materialize the complete source file at the destination
+    /// and return an error if copying fails. File sizes are checked before Lance
+    /// commits the clone metadata. Version selection, file discovery, target
+    /// validation and bounded copy concurrency follow [`Self::deep_clone`].
+    ///
+    /// This supports transports such as provider-native copies between stores
+    /// whose normal copy operation only works within one client.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(source: &mut Dataset) -> Result<()> {
+    /// source.deep_clone_with_copy(
+    ///     "memory://custom-clone",
+    ///     source.version().version,
+    ///     None,
+    ///     |source, source_path, target, target_path| async move {
+    ///         source.copy_bulk(&source_path, &target, &target_path).await?;
+    ///         Ok(())
+    ///     },
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn deep_clone_with_copy<F, Fut>(
+        &mut self,
+        target_path: &str,
+        version: impl Into<refs::Ref>,
+        store_params: Option<ObjectStoreParams>,
+        copy_file: F,
+    ) -> Result<Self>
+    where
+        F: Fn(Arc<ObjectStore>, Path, Arc<ObjectStore>, Path) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<()>> + Send,
+    {
         // Resolve source dataset and its manifest using checkout_version
         let src_ds = self.checkout_version(version).await?;
         ensure_can_write_manifest(&src_ds.manifest)?;
@@ -3491,10 +3541,23 @@ impl Dataset {
                 let target_store = Arc::clone(&target_store);
                 let src_path = build_absolute_path(relative_path, base);
                 let target_path = build_absolute_path(relative_path, &target_base);
+                let copy_file = &copy_file;
                 async move {
-                    source_store
-                        .copy_bulk(&src_path, &target_store, &target_path)
-                        .await?;
+                    let source_size = source_store.size(&src_path).await?;
+                    copy_file(
+                        source_store,
+                        src_path.clone(),
+                        target_store.clone(),
+                        target_path.clone(),
+                    )
+                    .await?;
+                    let target_size = target_store.size(&target_path).await?;
+                    if target_size != source_size {
+                        return Err(Error::io(format!(
+                            "deep clone copied file size mismatch from {src_path} to \
+                             {target_path}: source_size={source_size}, target_size={target_size}"
+                        )));
+                    }
                     Result::Ok(())
                 }
             })
