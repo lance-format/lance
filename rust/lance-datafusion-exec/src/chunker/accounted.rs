@@ -8,13 +8,13 @@ use arrow_schema::SchemaRef;
 use futures::{FutureExt, future::BoxFuture};
 use lance_core::{
     Error, Result,
-    utils::{memory::MemoryReserver, tokio::MemoryOwned},
+    utils::{memory::MemoryReserver, tokio::cpu_task_with_resources},
 };
 
-use crate::resources::{flat_batch_allowance, flat_batch_retained_bytes, retain_batch_owner};
+use crate::resources::{DataFusionMemoryReserver, flat_batch_allowance, retain_batch_backing};
 
 pub(super) struct StrictBatchResources {
-    pub(super) pool: Arc<dyn MemoryReserver>,
+    pub(super) pool: Arc<DataFusionMemoryReserver>,
     pub(super) directory: Option<Box<dyn Send + Sync>>,
     pub(super) concat: Option<BoxFuture<'static, Result<RecordBatch>>>,
     pub(super) _stream_control: Box<dyn Send + Sync>,
@@ -36,43 +36,40 @@ impl StrictBatchResources {
             .checked_mul(4 * size_of::<usize>())
             .and_then(|n| n.checked_add(256))
             .ok_or_else(|| Error::invalid_input("strict batch concat workspace overflow"))?;
+        let lease = self
+            .pool
+            .reserve_backing("strict batch concat backing", backing)?;
         // Small copies stay on the caller; dispatch larger ones to the CPU pool.
         if backing < 128 * 1024 {
-            let allowance = backing
-                .checked_add(temporary)
-                .ok_or_else(|| Error::invalid_input("strict batch concat allowance overflow"))?;
-            let output = MemoryOwned::try_new(
-                self.pool.as_ref(),
-                "strict batch concat backing",
-                allowance,
-                || Ok(arrow::compute::concat_batches(&schema, &batches)?),
-            )?;
-            drop(batches);
-            drop(directory);
-            return finish_concat(output).map(Some);
+            let workspace = self
+                .pool
+                .reserve("strict batch concat workspace", temporary)?;
+            let batch = arrow::compute::concat_batches(&schema, &batches)?;
+            drop((batches, directory, workspace));
+            return retain_batch_backing(lease, batch).map(Some);
         }
-        let output = MemoryOwned::<Option<RecordBatch>>::try_new(
-            self.pool.as_ref(),
-            "strict batch concat backing",
-            backing,
-            || Ok(None),
-        )?;
+
+        let lease = Arc::new(lease);
         let inputs = Arc::new((batches, directory));
-        let cpu_inputs = inputs.clone();
-        let task = output.into_cpu_task(
+        let owners = Arc::new((inputs.clone(), lease.clone()));
+        let task = cpu_task_with_resources(
             self.pool.clone(),
             "strict batch concat",
             temporary,
-            inputs,
-            move |_| Ok(arrow::compute::concat_batches(&schema, &cpu_inputs.0)?),
+            owners,
+            move || Ok(arrow::compute::concat_batches(&schema, &inputs.0)?),
         )?;
-        self.concat = Some(async move { finish_concat(task.await?) }.boxed());
+        self.concat = Some(
+            async move {
+                let (batch, workspace) = task.await?.into_parts();
+                drop(workspace);
+                let lease = Arc::into_inner(lease).ok_or_else(|| {
+                    Error::internal("completed concat still has backing reservation owners")
+                })?;
+                retain_batch_backing(lease, batch)
+            }
+            .boxed(),
+        );
         Ok(None)
     }
-}
-
-fn finish_concat(mut output: MemoryOwned<RecordBatch>) -> Result<RecordBatch> {
-    output.try_shrink_workspace(flat_batch_retained_bytes(output.value())?)?;
-    let (batch, owner) = output.into_parts();
-    retain_batch_owner(batch, Arc::new(owner))
 }
