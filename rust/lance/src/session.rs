@@ -407,29 +407,42 @@ impl Session {
             .and_then(|session| session.downcast_ref())
     }
 
-    /// Bounds the memory that data reads of this session's datasets hold to
-    /// `limit_bytes`. The index and metadata caches are bounded by their own
-    /// capacities and are not counted.
+    /// Enable soft read admission for datasets sharing this session. It
+    /// applies to the budgeted paths in `FilteredReadExec` (including
+    /// row-stream reads) and `LanceScanExec`. Direct `Dataset::take` calls
+    /// and the independently configured index and metadata caches are outside
+    /// this policy.
     ///
-    /// Each read reserves the bytes it is about to load and waits while read
-    /// ahead would exceed the limit. A read that holds nothing still proceeds
-    /// when its next unit does not fit, one query at a time, so the limit can
-    /// be exceeded by what that query needs at once. [`Dataset::take`] is
-    /// charged without waiting, since its caller may hold a paused scan.
+    /// Reads reserve their next chunk and wait if read-ahead would exceed the
+    /// limit. A reader holding no reservation can overdraw when its next chunk
+    /// would take total reservations over the limit. Only one query can hold
+    /// the overdraft at a time, and its readers share it.
     ///
-    /// [`Dataset::take`]: crate::Dataset::take
+    /// Experimental strict-batch accounting separately enforces the execution
+    /// pool's hard limit on accounted local reads and retained batch backing.
+    /// That guarantee excludes decoder workspace, general sorting, and full
+    /// index builds.
+    ///
+    /// ```
+    /// use lance::session::Session;
+    ///
+    /// let session = Session::default().with_read_memory_limit(64 * 1024 * 1024);
+    /// assert!(session.read_budget().is_some());
+    /// ```
     pub fn with_read_memory_limit(self, limit_bytes: u64) -> Self {
         self.with_read_memory_budget(ReadMemoryBudget::new(limit_bytes))
     }
 
-    /// [`Self::with_read_memory_limit`] with a budget configured beyond its
-    /// limit, such as its chunk size.
+    /// Enable the read admission described by [`Self::with_read_memory_limit`]
+    /// with an explicitly configured budget, such as a custom chunk size.
     pub fn with_read_memory_budget(mut self, budget: ReadMemoryBudget) -> Self {
         self.read_budget = Some(Arc::new(budget));
         self
     }
 
-    /// The budget bounding the memory of this session's reads, if any.
+    /// The configured soft admission budget shared by this session's datasets,
+    /// if enabled with [`Self::with_read_memory_limit`] or
+    /// [`Self::with_read_memory_budget`].
     pub fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
         self.read_budget.as_ref()
     }
