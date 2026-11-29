@@ -9,7 +9,7 @@ use datafusion::execution::context::SessionContext;
 
 use lance_core::cache::{
     CacheBackend, CacheDiagnostics, CacheMetricsKind, CacheSnapshotMode, LanceCache,
-    QuickCacheBackend, QuickCacheShardPolicy,
+    QuickCacheBackend,
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -27,10 +27,6 @@ use crate::session::index_caches::GlobalIndexCache;
 use lance_table_runtime::TableSession;
 
 use self::index_extension::IndexExtension;
-
-/// Automatic index caches favor one shared budget because they commonly hold
-/// a small number of large, unequal partition entries.
-const AUTOMATIC_INDEX_CACHE_SHARD_POLICY: QuickCacheShardPolicy = QuickCacheShardPolicy::Single;
 
 pub(crate) use lance_table_runtime::caches;
 pub mod index_caches;
@@ -161,7 +157,7 @@ impl Session {
     /// Parameters:
     ///
     /// - ***index_cache_size***: the weighted-entry budget of the index cache,
-    ///   backed by a single-shard [`QuickCacheBackend`]. The budget is shared
+    ///   backed by a sharded [`QuickCacheBackend`]. The budget is shared
     ///   by all indices in the session and is not a process RSS limit.
     /// - ***metadata_cache_size***: the size of the metadata cache, backed by
     ///   [`QuickCacheBackend`].
@@ -405,13 +401,13 @@ impl Session {
         let index_cache = Self::build_cache(
             index_cache,
             default_index_cache_size_bytes(),
-            AUTOMATIC_INDEX_CACHE_SHARD_POLICY,
+            QuickCacheBackend::with_shared_capacity,
             CacheMetricsKind::Index,
         );
         let metadata_cache = Self::build_cache(
             metadata_cache,
             default_metadata_cache_size_bytes(),
-            QuickCacheShardPolicy::Recommended,
+            QuickCacheBackend::with_capacity,
             CacheMetricsKind::Metadata,
         );
         let index_cache = GlobalIndexCache(index_cache);
@@ -435,31 +431,15 @@ impl Session {
     fn build_cache(
         spec: CacheSpec,
         default_size: usize,
-        shard_policy: QuickCacheShardPolicy,
+        make_backend: fn(usize) -> QuickCacheBackend,
         cache_kind: CacheMetricsKind,
     ) -> LanceCache {
-        match spec {
-            CacheSpec::Default => {
-                Self::build_automatic_quick_cache(default_size, shard_policy, cache_kind)
-            }
-            CacheSpec::Size(size) => {
-                Self::build_automatic_quick_cache(size, shard_policy, cache_kind)
-            }
-            CacheSpec::Backend(backend) => {
-                LanceCache::with_backend_and_metrics_kind(backend, cache_kind)
-            }
-        }
-    }
-
-    fn build_automatic_quick_cache(
-        capacity: usize,
-        shard_policy: QuickCacheShardPolicy,
-        cache_kind: CacheMetricsKind,
-    ) -> LanceCache {
-        LanceCache::with_backend_and_metrics_kind(
-            Arc::new(QuickCacheBackend::with_shard_policy(capacity, shard_policy)),
-            cache_kind,
-        )
+        let backend: Arc<dyn CacheBackend> = match spec {
+            CacheSpec::Default => Arc::new(make_backend(default_size)),
+            CacheSpec::Size(size) => Arc::new(make_backend(size)),
+            CacheSpec::Backend(backend) => backend,
+        };
+        LanceCache::with_backend_and_metrics_kind(backend, cache_kind)
     }
 
     /// Register a new index extension.
@@ -878,11 +858,6 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_index_caches_use_one_shared_weight_budget() {
-        assert_eq!(
-            AUTOMATIC_INDEX_CACHE_SHARD_POLICY,
-            QuickCacheShardPolicy::Single
-        );
-
         let session = Session::new(8 << 30, 0, Default::default());
         assert_fitting_working_set_is_resident(&session, &[3 << 30, 2 << 30, 2 << 30]).await;
 

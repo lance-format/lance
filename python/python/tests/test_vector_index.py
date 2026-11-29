@@ -5064,3 +5064,92 @@ def test_fts_filter_vector_search(tmp_path):
 
     with pytest.raises(ValueError):
         scanner.to_table()
+
+
+def test_scanner_hnsw_uses_loaded_partition_beam(tmp_path):
+    import re
+    import subprocess
+    import sys
+
+    path = tmp_path / "hnsw.lance"
+    values = np.random.default_rng(42).standard_normal((128, 8)).astype("float32")
+    vectors = pa.FixedSizeListArray.from_arrays(values.ravel(), 8)
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(values)), "vector": vectors}), path
+    )
+    ds.create_index("vector", "IVF_HNSW_SQ", num_partitions=1)
+    ds.create_scalar_index("id", "BTREE")
+
+    # Trace the resolved native beam. Results alone can be identical at both beams.
+    trace = tmp_path / "trace.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import lance
+from lance.tracing import trace_to_chrome
+
+ds = lance.dataset(sys.argv[1])
+trace_to_chrome(file=sys.argv[2])
+nearest = {"column": "vector", "q": [0.0] * 8, "k": 10, "nprobes": 1}
+for options in ({}, {"ef": 32, "search_effort": 1.0}):
+    scan = ds.scanner(nearest={**nearest, **options}, filter="id < 64", prefilter=True)
+    assert scan.to_table().num_rows == 10
+""",
+            str(path),
+            str(trace),
+        ],
+        check=True,
+        env={**os.environ, "LANCE_TRACING": "debug"},
+    )
+    searches = [
+        event["args"]["params"]
+        for event in json.loads(trace.read_text())
+        if event.get("cat") == "lance_index::vector::hnsw::builder"
+        and event.get("name") == "search"
+        and event.get("ph") == "b"
+    ]
+    # The default beam can hold all 128 graph nodes. Explicit ef wins at any effort.
+    beams = [int(re.search(r"\bef: (\d+)", params)[1]) for params in searches]
+    assert beams == [128, 32]
+
+
+def test_hnsw_sparse_filter_bounds_distance_work(tmp_path):
+    ids = np.arange(4096)
+    values = np.repeat(ids.astype("float32"), 8)
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": ids,
+                "keep": ids % 32 == 0,
+                "vector": pa.FixedSizeListArray.from_arrays(values, 8),
+            }
+        ),
+        tmp_path / "sparse-hnsw.lance",
+    )
+    ds.create_index("vector", "IVF_HNSW_SQ", num_partitions=1, m=4)
+    ds.delete("id = 0")
+    passing = np.count_nonzero((ids % 32 == 0) & (ids != 0))
+
+    for mode in ("normal", "fast"):
+        stats = []
+        scan = ds.scanner(
+            columns=["id"],
+            nearest={
+                "column": "vector",
+                "q": [0.0] * 8,
+                "k": 4,
+                "ef": 8,
+                "nprobes": 1,
+                "approx_mode": mode,
+            },
+            filter="keep",
+            prefilter=True,
+            scan_stats_callback=stats.append,
+        )
+        assert scan.to_table()["id"].to_pylist() == [32, 64, 96, 128]
+        assert stats[0].all_counts["partitions_searched"] == 1
+        # The index scores the passing SQ codes and can also score its centroid.
+        assert passing <= stats[0].index_comparisons <= passing + 1

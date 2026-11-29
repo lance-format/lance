@@ -413,9 +413,9 @@ uppercase environment variable. The categories are `read` (GET and HEAD), `write
 | ------------------ | ------------------------------- | ------------------------------- | ------- |
 | Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000    |
 | Min rate           | `lance_aimd_min_rate`           | `LANCE_AIMD_MIN_RATE`           | 1       |
-| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (11000 for native S3 reads) |
+| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (20000 for native S3 reads) |
 | Decrease factor    | `lance_aimd_decrease_factor`    | `LANCE_AIMD_DECREASE_FACTOR`    | 0.5     |
-| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300     |
+| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300 (600 for native S3 reads) |
 
 Burst capacity and retry settings are shared across categories. Each takes its
 generic storage option first, then its uppercase environment variable, then its default.
@@ -432,12 +432,18 @@ one-second success window. Setting the max rate to `0` removes the client-side
 ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
 and store parameters share each category's budget within a process.
 
-The 11000 requests/s read ceiling applies to the built-in Amazon S3 client for
-general purpose buckets using the default AWS endpoint. S3 Express, custom S3
-endpoints, OpenDAL, GCS, and Azure use the 10000 requests/s default ceiling.
-AWS reports at least 11000 GET/HEAD requests/s per partitioned prefix. The Lance
-ceiling applies per bucket and store configuration in each process, so several
-processes can send more than one controller's ceiling to a shared prefix.
+For GET and HEAD on general purpose buckets using the built-in S3 client and
+the default AWS endpoint, the read rate grows by 600 requests/s per successful
+window, up to 20,000 requests/s. S3 Express, custom endpoints, OpenDAL, GCS,
+and Azure use the general defaults of 300 and 10,000 requests/s.
+
+AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix.
+Each process has its own controller for a given bucket and store configuration.
+Several processes reading the same prefix can therefore exceed a single
+controller's ceiling. To use the previous read settings, set
+`lance_aimd_read_additive_increment=300` and `lance_aimd_read_max_rate=11000`
+in the storage options. SDK retries can issue additional HTTP attempts under
+the same READ permit.
 See [the AWS S3 announcement](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/).
 
 ## Fragment Sizing

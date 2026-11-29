@@ -3228,7 +3228,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             let local_metrics = LocalMetricsCollector::default();
             local_metrics.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
             let search_timer = IndexTimer::new(&local_metrics, IndexTiming::Search);
-            let param = (&query).into();
+            let param = part_entry
+                .index
+                .partition_query_params(&query, &query.key, query.dist_q_c);
             let refine_factor = query.refine_factor.unwrap_or(1) as usize;
             let k = query.k * refine_factor;
             let rotated_partition_centroid =
@@ -3868,7 +3870,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PreparedPartitionSearc
             self.partition_centroid.as_ref(),
             self.query.key.clone(),
         )?;
-        let param = S::query_params(self.query.as_ref(), &query_key, self.dist_q_c);
+        let param = self.part_entry.index.partition_query_params(
+            self.query.as_ref(),
+            &query_key,
+            self.dist_q_c,
+        );
         let k = self.query.k * self.query.refine_factor.unwrap_or(1) as usize;
         score(
             &self.part_entry,
