@@ -755,6 +755,134 @@ mod tests {
         assert_eq!(count, 30);
     }
 
+    #[tokio::test]
+    async fn count_stable_addresses_after_rewrite() {
+        use crate::dataset::{
+            WriteParams,
+            optimize::{CompactionOptions, compact_files},
+        };
+
+        let tmp = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_dataset_with_params(
+                tmp.as_str(),
+                FragmentCount::from(4),
+                FragmentRowCount::from(10),
+                Some(WriteParams {
+                    max_rows_per_file: 10,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        dataset.delete("ordered IN (0, 10, 20, 30)").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 128,
+                materialize_deletions_threshold: 0.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        let physical_id = dataset.fragments()[0].id as u32;
+        assert!(physical_id >= 4);
+        dataset.delete("ordered IN (3, 23)").await.unwrap();
+        let dataset = Arc::new(dataset);
+        // Physical fragment 0 no longer owns any rows. The BTree predates compaction.
+        for (bound, scope, expected) in [(7, Some(physical_id), 5), (7, Some(0), 0), (40, None, 34)]
+        {
+            let query = ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "ordered".into(),
+                index_name: "ordered_idx".into(),
+                index_type: "BTree".into(),
+                query: Arc::new(SargableQuery::Range(
+                    Bound::Unbounded,
+                    Bound::Excluded(ScalarValue::UInt64(Some(bound))),
+                )),
+                needs_recheck: false,
+                fragment_bitmap: None,
+            });
+            let input =
+                ScalarIndexExec::new(dataset.clone(), query, IndexExprResultWireFormat::default());
+            let plan = CountFromMaskExec::try_new_restricted(
+                dataset.clone(),
+                vec![count_star_expr(&input_schema())],
+                Some(Arc::new(input)),
+                scope.map(|id| [id].into_iter().collect()),
+            )
+            .unwrap();
+            assert_eq!(run(plan).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn count_selected_fragment_deletion_errors() {
+        let fixture = make_fixture().await;
+        let mut dataset = (*fixture.dataset).clone();
+        dataset.delete("ordered IN (3, 13, 23, 33)").await.unwrap();
+        let root = std::path::Path::new(fixture._tmp.as_str());
+        for file in std::fs::read_dir(root.join("_deletions")).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        let cold = Arc::new(Dataset::open(fixture._tmp.as_str()).await.unwrap());
+        let mut rows = RowAddrTreeMap::new();
+        rows.insert_bitmap(0, [1, 3].into_iter().collect());
+        let result =
+            CountFromMaskExec::count_rows(cold, Some(RowAddrMask::from_allowed(rows)), None).await;
+        assert!(
+            result.is_err(),
+            "must propagate the missing selected deletion object"
+        );
+    }
+
+    // An external driver supplies a historical file snapshot and captures the
+    // underlying HTTP ranges independently of the scanner. Run once per cold query.
+    #[tokio::test]
+    #[ignore = "requires the pinned 128-fragment historical fixture"]
+    async fn historical_filtered_count() {
+        use crate::dataset::builder::DatasetBuilder;
+        let uri = std::env::var("LANCE_COUNT_DIAGNOSTIC_URI").unwrap();
+        let bound: i64 = std::env::var("LANCE_COUNT_DIAGNOSTIC_BOUND")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let dataset = DatasetBuilder::from_uri(&uri)
+            .with_version(3)
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(dataset.fragments().len(), 128);
+        assert!(
+            dataset
+                .fragments()
+                .iter()
+                .all(|f| f.deletion_file.is_some())
+        );
+        let count = dataset
+            .count_rows(Some(format!("id < {bound}")))
+            .await
+            .unwrap();
+        let expected = (0..8192i64).filter(|id| *id < bound && id % 7 != 3).count();
+        assert_eq!(count, expected);
+        eprintln!("OBSERVED_COUNT bound={bound} count={count}");
+    }
+
     #[rstest::rstest]
     #[case::address_all(false, false)]
     #[case::address_restricted(false, true)]
