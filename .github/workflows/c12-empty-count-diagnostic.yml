@@ -1,0 +1,50 @@
+name: C12 empty count source comparison
+on:
+  push:
+    branches: [experiment/b6-c12-empty-count-ci]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-8x
+    timeout-minutes: 100
+    env:
+      CC: clang
+      CXX: clang++
+      CARGO_TERM_COLOR: never
+      BASE_SOURCE: 00ea2778c71f24c7b6f65b5a7a8ddb53489c3fb3
+      FIX_SOURCE: 1fad7885b299e367393eb3d5bed9487b0aad4fc3
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
+        with:
+          shared-key: c12-empty-count-diagnostic
+          save-if: false
+      - name: Compare the unmodified count and exact-empty prototype
+        run: |
+          set -euo pipefail
+          git checkout --detach "$BASE_SOURCE"
+          git rev-parse HEAD
+          set +e
+          cargo test --profile ci --locked -p lance --lib 'io::exec::count_from_mask::tests::' -- --test-threads=1 > "$RUNNER_TEMP/base-count.log" 2>&1
+          status=$?
+          set -e
+          tail -n 90 "$RUNNER_TEMP/base-count.log"
+          git checkout --detach "$FIX_SOURCE"
+          git rev-parse HEAD
+          cargo test --profile ci --locked -p lance --lib 'io::exec::count_from_mask::tests::' -- --test-threads=1 | tee "$RUNNER_TEMP/fix-count.log"
+          test "$status" = 101
+          python3 - <<'PY'
+          import os,re
+          from pathlib import Path
+          s=(Path(os.environ['RUNNER_TEMP'])/'base-count.log').read_text()
+          values=re.findall(r'deletion reads for the validated empty mask\s+left: (\d+)\s+right: 0',s)
+          print("baseline deletion read counts:",values)
+          assert len(values)==4 and all(int(x)>0 for x in values)
+          fixed=(Path(os.environ['RUNNER_TEMP'])/'fix-count.log').read_text()
+          assert '0 failed' in fixed and len(re.findall(r'exact_empty_count_skips_deletion_reads::[^\n]* \.\.\. ok',fixed))==4
+          PY
