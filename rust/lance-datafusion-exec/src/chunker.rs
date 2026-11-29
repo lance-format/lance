@@ -14,7 +14,9 @@ use lance_core::error::DataFusionResult;
 use lance_core::{Error, Result, utils::memory::MemoryReserver};
 use lance_io::stream::chunker;
 
-use crate::resources::{flat_batch_allowance, retain_batch_owner};
+use crate::resources::{
+    DataFusionMemoryReserver, flat_batch_view_allowance, retain_batch_view_control,
+};
 
 mod accounted;
 
@@ -151,7 +153,10 @@ impl<S: Stream<Item = DataFusionResult<RecordBatch>> + Unpin> StrictBatchSizeStr
 
     /// Use the operation pool for input directory storage and copies. Input
     /// backing must already be owned by an upstream producer in this mode.
-    pub(crate) fn with_memory_reserver(mut self, pool: Arc<dyn MemoryReserver>) -> Result<Self> {
+    pub(crate) fn with_memory_reserver(
+        mut self,
+        pool: Arc<DataFusionMemoryReserver>,
+    ) -> Result<Self> {
         let bytes = size_of::<Self>()
             .checked_add(256)
             .ok_or_else(|| Error::invalid_input("strict batch stream size overflow"))?;
@@ -209,26 +214,26 @@ impl<S: Stream<Item = DataFusionResult<RecordBatch>> + Unpin> StrictBatchSizeStr
         if batch.num_rows() <= num_rows {
             Ok(batch)
         } else {
-            let owner = self
+            let control = self
                 .resources
                 .as_ref()
                 .map(|resources| {
-                    let bytes = flat_batch_allowance(batch.schema_ref(), 0)?
-                        .checked_mul(2)
-                        .ok_or_else(|| {
-                            Error::invalid_input("strict batch slice allowance overflow")
-                        })?;
-                    let control = resources
+                    let view_bytes = flat_batch_view_allowance(batch.schema_ref())?;
+                    let total = view_bytes.checked_mul(2).ok_or_else(|| {
+                        Error::invalid_input("strict batch slice allowance overflow")
+                    })?;
+                    let reservation = resources
                         .pool
-                        .reserve("strict batch slice control", bytes)?;
-                    Ok::<Arc<dyn std::any::Any + Send + Sync>, Error>(Arc::new(control))
+                        .reserve_backing("strict batch slice control", total)?;
+                    let prefix = reservation.split(view_bytes);
+                    Ok::<_, Error>((prefix, reservation))
                 })
                 .transpose()?;
             let mut prefix = batch.slice(0, num_rows);
             let mut suffix = batch.slice(num_rows, batch.num_rows() - num_rows);
-            if let Some(owner) = owner {
-                prefix = retain_batch_owner(prefix, owner.clone())?;
-                suffix = retain_batch_owner(suffix, owner)?;
+            if let Some((prefix_control, suffix_control)) = control {
+                prefix = retain_batch_view_control(prefix_control, prefix)?;
+                suffix = retain_batch_view_control(suffix_control, suffix)?;
             }
             self.buffered.push_front(suffix);
             Ok(prefix)
@@ -477,10 +482,11 @@ mod tests {
         let adapter = DataFusionMemoryReserver::from_context(&context)
             .unwrap()
             .unwrap();
-        let charge = adapter.reserve("test input backing", 1024).unwrap();
-        let baseline = pool.reserved();
         let backing = record_batch!(("value", Int32, [1, 2, 3, 4])).unwrap();
-        let backing = retain_batch_owner(backing, Arc::new(charge)).unwrap();
+        let payload = backing.column(0).to_data().buffers()[0].capacity();
+        let charge = adapter.reserve_backing("test input backing", 2304).unwrap();
+        let backing = crate::resources::retain_batch_backing(charge, backing).unwrap();
+        let baseline = pool.reserved() - payload - 512;
         let empty = backing.slice(0, 0);
         if refuse_concat {
             let inputs = [Ok(empty), Ok(backing.slice(0, 2)), Ok(backing.slice(1, 2))];
@@ -493,7 +499,7 @@ mod tests {
                 error.to_string().contains("strict batch concat backing"),
                 "{error}"
             );
-            assert_eq!(pool.reserved(), baseline - 1024);
+            assert_eq!(pool.reserved(), baseline);
         } else {
             let inputs = [Ok(empty), Ok(backing)];
             let mut outputs = StrictBatchSizeStream::new(futures::stream::iter(inputs), 3)
@@ -502,11 +508,13 @@ mod tests {
             let first = outputs.try_next().await.unwrap().unwrap();
             let last = outputs.try_next().await.unwrap().unwrap();
             assert!(outputs.try_next().await.unwrap().is_none());
-            drop((outputs, first));
-            assert_eq!(pool.reserved(), baseline + 2 * (128 + 1024));
+            drop(outputs);
+            assert_eq!(pool.reserved(), baseline + payload + 3 * 512);
+            drop(first);
+            assert_eq!(pool.reserved(), baseline + payload + 2 * 512);
             assert_eq!(last.num_rows(), 1);
             drop(last);
-            assert_eq!(pool.reserved(), baseline - 1024);
+            assert_eq!(pool.reserved(), baseline);
         }
         drop(context);
         assert_eq!(pool.reserved(), 0);
@@ -528,8 +536,12 @@ mod tests {
         let tasks = adapter.task_group().unwrap();
         let baseline = pool.reserved();
         let input = record_batch!(("value", Int32, vec![1; 32 * 1024])).unwrap();
-        let charge = adapter.reserve("test input backing", 128 * 1024).unwrap();
-        let input = retain_batch_owner(input, Arc::new(charge)).unwrap();
+        let allowance =
+            crate::resources::flat_batch_allowance(input.schema_ref(), input.num_rows()).unwrap();
+        let charge = adapter
+            .reserve_backing("test input backing", allowance)
+            .unwrap();
+        let input = crate::resources::retain_batch_backing(charge, input).unwrap();
         let mut stream = StrictBatchSizeStream::new(
             futures::stream::iter([Ok(input.clone()), Ok(input)]),
             48 * 1024,

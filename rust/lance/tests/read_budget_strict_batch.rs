@@ -7,9 +7,13 @@ use std::{
     time::Duration,
 };
 
-use arrow_array::{Int32Array, RecordBatch, cast::AsArray, types::Int32Type};
+use arrow_array::{
+    ArrayRef, Int32Array, Int64Array, RecordBatch,
+    cast::AsArray,
+    types::{Int32Type, Int64Type},
+};
 use datafusion::{
-    common::Result as DataFusionResult,
+    common::{DataFusionError, Result as DataFusionResult},
     execution::{
         TaskContext,
         memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation},
@@ -114,11 +118,25 @@ fn value(row: usize) -> Option<i32> {
     (!row.is_multiple_of(257)).then_some(row as i32)
 }
 
-async fn fixture(directory: &TempStrDir) -> (Dataset, Arc<Session>) {
+fn wide_value(row: usize) -> Option<i64> {
+    value(row).map(|value| i64::from(value) << 33)
+}
+
+async fn fixture(
+    directory: &TempStrDir,
+    fragment_rows: usize,
+    with_wide_column: bool,
+) -> (Dataset, Arc<Session>) {
     let batches = (0..2)
         .map(|fragment| {
-            let column = Int32Array::from_iter((fragment * ROWS..(fragment + 1) * ROWS).map(value));
-            Ok(RecordBatch::try_from_iter([("id", Arc::new(column) as _)]).unwrap())
+            let rows = fragment * fragment_rows..(fragment + 1) * fragment_rows;
+            let column = Int32Array::from_iter(rows.clone().map(value));
+            let mut columns = vec![("id", Arc::new(column) as ArrayRef)];
+            if with_wide_column {
+                let wide = Int64Array::from_iter(rows.map(wide_value));
+                columns.push(("wide", Arc::new(wide)));
+            }
+            Ok(RecordBatch::try_from_iter(columns).unwrap())
         })
         .collect::<Vec<_>>();
     let schema = batches[0].as_ref().unwrap().schema();
@@ -126,7 +144,7 @@ async fn fixture(directory: &TempStrDir) -> (Dataset, Arc<Session>) {
         arrow_array::RecordBatchIterator::new(batches, schema),
         directory.as_str(),
         Some(WriteParams {
-            max_rows_per_file: ROWS,
+            max_rows_per_file: fragment_rows,
             data_storage_version: Some(LanceFileVersion::V2_2),
             ..Default::default()
         }),
@@ -186,7 +204,7 @@ fn verify(batch: &RecordBatch, start: usize, rows: usize) {
 async fn strict_batch_read_overdraft_obeys_hard_pool_and_retries_after_release() {
     const CAP: usize = 256 * 1024;
     let directory = TempStrDir::default();
-    let (dataset, session) = fixture(&directory).await;
+    let (dataset, session) = fixture(&directory, ROWS, false).await;
     let policy = session.read_budget().unwrap();
     let pool = Arc::new(RecordingPool::new(CAP));
     let context = context(pool.clone());
@@ -263,7 +281,7 @@ async fn strict_batch_read_overdraft_obeys_hard_pool_and_retries_after_release()
 #[tokio::test]
 async fn strict_batch_last_slice_retains_one_backing(#[case] concat: bool) {
     let directory = TempStrDir::default();
-    let (dataset, session) = fixture(&directory).await;
+    let (dataset, session) = fixture(&directory, ROWS, false).await;
     let pool = Arc::new(RecordingPool::new(4 * 1024 * 1024));
     let context = context(pool.clone());
     let tasks = DataFusionMemoryReserver::from_context(&context)
@@ -289,20 +307,9 @@ async fn strict_batch_last_slice_retains_one_backing(#[case] concat: bool) {
     drop((output, plan, context, dataset, session));
     tasks.wait().await;
 
-    let activity = pool.activity.lock().unwrap();
-    let control = activity
-        .admissions
-        .iter()
-        .filter(|event| event.stage == "inline allocation control")
-        .map(|event| event.requested)
-        .collect::<Vec<_>>();
-    assert_eq!(control.len(), usize::from(concat));
-    // The two Arrow buffers are aligned and both row counts are multiples of
-    // 512, so neither buffer needs alignment padding. This expectation does
-    // not use the pool balance or an observed backing admission.
-    let expected =
-        rows * size_of::<i32>() + rows.div_ceil(8) + 1024 + control.iter().sum::<usize>();
-    drop(activity);
+    // The values and validity buffers are already aligned for these row counts.
+    // Each live buffer also retains one 512-byte wrapper charge.
+    let expected = rows * size_of::<i32>() + rows.div_ceil(8) + 2 * 512;
     assert_eq!(pool.reserved(), expected);
     assert!(first_slice["id"].is_null(0));
     drop(first_slice);
@@ -312,10 +319,83 @@ async fn strict_batch_last_slice_retains_one_backing(#[case] concat: bool) {
     assert_eq!(pool.reserved(), 0);
 }
 
+#[rstest]
+#[case::forwarded(ROWS, ROWS, Some(0))]
+#[case::inline_concat(4096, 6144, None)]
+#[case::dispatched_concat(ROWS, ROWS + ROWS / 2, None)]
+#[tokio::test]
+async fn strict_batch_freed_sibling_capacity_can_be_reused(
+    #[case] fragment_rows: usize,
+    #[case] rows: usize,
+    #[case] fragment: Option<usize>,
+) {
+    const CAP: usize = 4 * 1024 * 1024;
+    const WRAPPER: usize = 512;
+    let directory = TempStrDir::default();
+    let (dataset, session) = fixture(&directory, fragment_rows, true).await;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(CAP));
+    let context = context(pool.clone());
+    let tasks = DataFusionMemoryReserver::from_context(&context)
+        .unwrap()
+        .unwrap()
+        .task_group()
+        .unwrap();
+    let pipeline = plan(&dataset, rows, fragment).await;
+    let mut output = pipeline.execute(0, context.clone()).unwrap();
+    let batch = output.try_next().await.unwrap().unwrap();
+    assert_eq!(batch.num_rows(), rows);
+    let narrow = batch["id"].slice(255, 4);
+    let wide = batch["wide"].slice(255, 4);
+    assert!(
+        narrow
+            .as_primitive::<Int32Type>()
+            .iter()
+            .eq((255..259).map(value))
+    );
+    assert!(
+        wide.as_primitive::<Int64Type>()
+            .iter()
+            .eq((255..259).map(wide_value))
+    );
+    drop(batch);
+    if fragment.is_none() {
+        let suffix = output.try_next().await.unwrap().unwrap();
+        verify(&suffix, rows, 2 * fragment_rows - rows);
+    }
+    assert!(output.try_next().await.unwrap().is_none());
+    drop((output, pipeline, context, dataset, session));
+    tasks.wait().await;
+
+    // All these row counts align both fixture buffers to 64 bytes. Each
+    // nullable column contributes one values wrapper and one bitmap wrapper.
+    let bitmap = rows.div_ceil(8);
+    let narrow_bytes = rows * size_of::<i32>() + bitmap + 2 * WRAPPER;
+    let wide_payload = rows * size_of::<i64>() + bitmap;
+    let wide_bytes = wide_payload + 2 * WRAPPER;
+    let both = pool.reserved();
+    let blocker = MemoryConsumer::new("fill remaining scan pool").register(&pool);
+    blocker.try_grow(CAP - both).unwrap();
+    let reuse = MemoryConsumer::new("reuse freed column capacity").register(&pool);
+    let refusal = reuse.try_grow(wide_payload).unwrap_err();
+    assert!(matches!(refusal, DataFusionError::ResourcesExhausted(_)));
+    assert!(refusal.to_string().contains("reuse freed column capacity"));
+
+    drop(wide);
+    reuse.try_grow(wide_payload).unwrap_or_else(|error| {
+        panic!("freed sibling capacity should be available with the narrow slice alive: {error}")
+    });
+    assert_eq!(both, narrow_bytes + wide_bytes);
+    drop((reuse, blocker));
+    assert_eq!(pool.reserved(), narrow_bytes);
+    assert!(narrow.is_null(2));
+    drop(narrow);
+    assert_eq!(pool.reserved(), 0);
+}
+
 #[tokio::test]
 async fn strict_batch_scanner_creates_accounted_context() {
     let directory = TempStrDir::default();
-    let (dataset, session) = fixture(&directory).await;
+    let (dataset, session) = fixture(&directory, ROWS, false).await;
     let mut scanner = dataset.scan();
     scanner
         .batch_size(ROWS + 1)

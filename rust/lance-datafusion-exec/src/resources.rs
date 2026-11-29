@@ -6,7 +6,9 @@
 use arrow::array::{ArrayData, make_array};
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_schema::{DataType, Schema};
-use std::{panic::AssertUnwindSafe, sync::Arc};
+use std::{collections::HashMap, panic::AssertUnwindSafe, ptr::NonNull, sync::Arc};
+
+use arrow_array::RecordBatch;
 
 use datafusion_execution::{
     TaskContext,
@@ -59,6 +61,12 @@ impl DataFusionMemoryReserver {
         Ok(resources)
     }
 
+    /// Admit backing that will be split among the Arrow allocations it covers.
+    #[doc(hidden)]
+    pub fn reserve_backing(&self, stage: &str, bytes: usize) -> Result<MemoryReservation> {
+        Self::reservation(&self.pool, stage, bytes)
+    }
+
     fn reservation(
         pool: &Arc<dyn MemoryPool>,
         stage: &str,
@@ -101,105 +109,277 @@ impl MemoryReserver for DataFusionMemoryReserver {
     }
 }
 
-/// Maximum backing and owner storage for the supported flat layouts.
-pub fn flat_batch_allowance(schema: &Schema, rows: usize) -> Result<usize> {
-    if schema.fields().is_empty() {
-        return Err(Error::not_supported(
-            "accounted scan batches require at least one column",
-        ));
+// Covers the custom Arrow allocation, its owner and reservation handles, and
+// the retained share of the array metadata.
+const BUFFER_WRAPPER_BYTES: usize = 512;
+// Covers the temporary ArrayData, buffer lists, and allocation directory used
+// during handoff, as well as the construction of the resulting batch.
+const HANDOFF_BYTES_PER_COLUMN: usize = 1024;
+
+fn flat_width(field: &arrow_schema::Field) -> Result<usize> {
+    match field.data_type() {
+        DataType::Int32 => Ok(4),
+        DataType::Int64 => Ok(8),
+        data_type => Err(Error::not_supported(format!(
+            "accounted scan batches require Int32 or Int64, got {data_type} for {}",
+            field.name()
+        ))),
     }
-    schema.fields().iter().try_fold(0usize, |total, field| {
-        let width = match field.data_type() {
-            DataType::Int32 => 4,
-            DataType::Int64 => 8,
-            data_type => {
-                return Err(Error::not_supported(format!(
-                    "accounted scan batches require Int32 or Int64, got {data_type} for {}",
-                    field.name()
-                )));
-            }
-        };
-        // Arrow's primitive builder sizes values and validity for the entire
-        // output up front. Include two alignment paddings and the owner/array
-        // descriptors (including the temporary ArrayData during attachment).
+}
+
+/// Maximum backing, owner storage, and handoff workspace for flat integer batches.
+pub fn flat_batch_allowance(schema: &Schema, rows: usize) -> Result<usize> {
+    let control = flat_batch_view_allowance(schema)?;
+    schema.fields().iter().try_fold(control, |total, field| {
+        let width = flat_width(field)?;
         rows.checked_mul(width)
             .and_then(|n| n.checked_add(rows.div_ceil(8)))
-            .and_then(|n| n.checked_add(128 + 1024))
+            // Arrow can round both the values buffer and the validity bitmap up.
+            .and_then(|n| n.checked_add(128))
             .and_then(|n| n.checked_add(total))
             .ok_or_else(|| Error::invalid_input("accounted batch allowance overflow"))
     })
 }
 
-/// Arrow backing excludes sidecar storage, which is admitted separately for
-/// each column before it is associated with the allocation.
-pub fn flat_batch_retained_bytes(batch: &arrow_array::RecordBatch) -> Result<usize> {
-    batch.columns().iter().try_fold(0usize, |total, column| {
-        total
-            .checked_add(column.get_buffer_memory_size())
-            .and_then(|n| n.checked_add(1024))
-            .ok_or_else(|| Error::invalid_input("retained batch allowance overflow"))
-    })
+pub(crate) fn flat_batch_view_allowance(schema: &Schema) -> Result<usize> {
+    if schema.fields().is_empty() {
+        return Err(Error::not_supported(
+            "accounted scan batches require at least one column",
+        ));
+    }
+    for field in schema.fields() {
+        flat_width(field)?;
+    }
+    schema
+        .fields()
+        .len()
+        .checked_mul(2 * BUFFER_WRAPPER_BYTES + HANDOFF_BYTES_PER_COLUMN)
+        .ok_or_else(|| Error::invalid_input("accounted batch control allowance overflow"))
 }
 
-/// Retain one existing backing owner through every Arrow buffer and slice.
-/// The caller admits sidecar storage before calling this function. Int32 and
-/// Int64 arrays, including validity buffers, preserve their original backing.
+/// Transfer a pre-admitted reservation to the original backing allocations and
+/// wrapper control of a newly produced flat integer batch. Views of one Arrow
+/// allocation share its backing charge until the last view is dropped.
 #[doc(hidden)]
-pub fn retain_batch_owner(
-    batch: arrow_array::RecordBatch,
-    owner: Arc<dyn std::any::Any + Send + Sync>,
-) -> Result<arrow_array::RecordBatch> {
-    struct OwnedBuffer {
-        _buffer: Buffer,
-        _owner: AssertUnwindSafe<Arc<dyn std::any::Any + Send + Sync>>,
+pub fn retain_batch_backing(
+    reservation: MemoryReservation,
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
+    attach_batch_reservation(reservation, batch, true)
+}
+
+pub(crate) fn retain_batch_view_control(
+    reservation: MemoryReservation,
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
+    attach_batch_reservation(reservation, batch, false)
+}
+
+#[derive(Default)]
+struct Allocation {
+    capacity: usize,
+    lease: Option<Arc<MemoryReservation>>,
+}
+
+struct OwnedBuffer {
+    // The original buffer can release its Arrow allocation on drop.
+    _buffer: Buffer,
+    _backing: AssertUnwindSafe<Option<Arc<MemoryReservation>>>,
+    _control: AssertUnwindSafe<MemoryReservation>,
+}
+
+fn attach_batch_reservation(
+    reservation: MemoryReservation,
+    original: RecordBatch,
+    charge_backing: bool,
+) -> Result<RecordBatch> {
+    let view_allowance = flat_batch_view_allowance(original.schema_ref())?;
+    if view_allowance > reservation.size() {
+        return Err(Error::internal(format!(
+            "accounted batch control exceeds reservation: required={view_allowance}, reserved={}",
+            reservation.size()
+        )));
     }
-    fn wrap(buffer: &Buffer, owner: &Arc<dyn std::any::Any + Send + Sync>) -> Result<Buffer> {
-        let ptr = std::ptr::NonNull::new(buffer.as_ptr().cast_mut())
+    // Keep the allocation owners alive until the original arrays and all
+    // temporary views have been dropped, including on a failed handoff.
+    let mut allocations = HashMap::<usize, Allocation>::new();
+    let batch = original;
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| column.to_data())
+        .collect::<Vec<_>>();
+    let mut required = batch.num_columns() * HANDOFF_BYTES_PER_COLUMN;
+    for column in &columns {
+        if column.buffers().len() != 1 || !column.child_data().is_empty() {
+            return Err(Error::not_supported(format!(
+                "accounted batch has unsupported Arrow layout for {}",
+                column.data_type()
+            )));
+        }
+        for buffer in column_buffers(column) {
+            let mut charge = BUFFER_WRAPPER_BYTES;
+            if charge_backing && buffer.capacity() != 0 {
+                let key = buffer.data_ptr().as_ptr().addr();
+                let allocation = allocations.entry(key).or_default();
+                if allocation.capacity == 0 {
+                    allocation.capacity = buffer.capacity();
+                    charge = charge.checked_add(allocation.capacity).ok_or_else(|| {
+                        Error::invalid_input("accounted buffer allowance overflow")
+                    })?;
+                } else if allocation.capacity != buffer.capacity() {
+                    return Err(Error::internal(format!(
+                        "shared Arrow backing reports different capacities: {} and {}",
+                        allocation.capacity,
+                        buffer.capacity()
+                    )));
+                }
+            }
+            required = required.checked_add(charge).ok_or_else(|| {
+                Error::invalid_input("accounted batch retained allowance overflow")
+            })?;
+        }
+    }
+    if required > reservation.size() {
+        return Err(Error::internal(format!(
+            "accounted batch backing exceeds reservation: required={required}, reserved={}",
+            reservation.size()
+        )));
+    }
+    for allocation in allocations.values_mut() {
+        allocation.lease = Some(Arc::new(reservation.split(allocation.capacity)));
+    }
+    let wrap = |buffer: &Buffer| -> Result<Buffer> {
+        let ptr = NonNull::new(buffer.as_ptr().cast_mut())
             .ok_or_else(|| Error::internal("Arrow backing pointer is null"))?;
-        // SAFETY: the owner retains the immutable original buffer, including its
-        // allocation and offset, for the entire lifetime of this view.
+        let backing = if buffer.capacity() == 0 {
+            None
+        } else {
+            allocations
+                .get(&buffer.data_ptr().as_ptr().addr())
+                .and_then(|allocation| allocation.lease.clone())
+        };
+        // Use the valid bytes of this view. The original Buffer also retains
+        // any custom owner even when Arrow reports zero backing capacity.
+        // SAFETY: the owner keeps the immutable original buffer and offset alive.
         Ok(unsafe {
             Buffer::from_custom_allocation(
                 ptr,
                 buffer.len(),
                 Arc::new(OwnedBuffer {
                     _buffer: buffer.clone(),
-                    _owner: AssertUnwindSafe(owner.clone()),
+                    _backing: AssertUnwindSafe(backing),
+                    _control: AssertUnwindSafe(reservation.split(BUFFER_WRAPPER_BYTES)),
                 }),
             )
         })
-    }
-    fn data(value: ArrayData, owner: &Arc<dyn std::any::Any + Send + Sync>) -> Result<ArrayData> {
-        let buffers = value
-            .buffers()
-            .iter()
-            .map(|b| wrap(b, owner))
-            .collect::<Result<Vec<_>>>()?;
-        let nulls = value
-            .nulls()
-            .map(|nulls| {
-                wrap(nulls.inner().inner(), owner).map(|buffer| {
-                    let bitmap = BooleanBuffer::new(buffer, nulls.offset(), nulls.len());
-                    // SAFETY: this is the original bitmap and original slice.
-                    unsafe { NullBuffer::new_unchecked(bitmap, nulls.null_count()) }
+    };
+    let columns = columns
+        .into_iter()
+        .map(|data| {
+            let values = wrap(&data.buffers()[0])?;
+            let nulls = data
+                .nulls()
+                .map(|nulls| {
+                    wrap(nulls.inner().inner()).map(|buffer| {
+                        let bitmap = BooleanBuffer::new(buffer, nulls.offset(), nulls.len());
+                        // SAFETY: this is the original bitmap and original slice.
+                        unsafe { NullBuffer::new_unchecked(bitmap, nulls.null_count()) }
+                    })
                 })
-            })
-            .transpose()?;
-        Ok(value.into_builder().buffers(buffers).nulls(nulls).build()?)
-    }
-    flat_batch_allowance(batch.schema_ref(), 0)?;
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|array| data(array.to_data(), &owner).map(make_array))
+                .transpose()?;
+            Ok(make_array(
+                data.into_builder()
+                    .buffers(vec![values])
+                    .nulls(nulls)
+                    .build()?,
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
-    Ok(arrow_array::RecordBatch::try_new(batch.schema(), columns)?)
+    Ok(RecordBatch::try_new(batch.schema(), columns)?)
+}
+
+fn column_buffers(column: &ArrayData) -> impl Iterator<Item = &Buffer> {
+    column
+        .buffers()
+        .iter()
+        .chain(column.nulls().map(|nulls| nulls.inner().inner()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::buffer::ScalarBuffer;
+    use arrow_array::{Array, Int32Array};
     use datafusion_execution::memory_pool::GreedyMemoryPool;
+    #[test]
+    fn test_batch_reservation_shares_backing_across_offset_views() {
+        const CAP: usize = 16 * 1024;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(CAP));
+        let values = Buffer::from_iter(0..10_i32);
+        let validity = BooleanBuffer::collect_bool(10, |index| index % 3 != 0);
+        let payload = values.capacity() + validity.inner().capacity();
+        let array = Int32Array::new(
+            ScalarBuffer::new(values, 0, 10),
+            Some(NullBuffer::new(validity)),
+        );
+        let left = array.slice(1, 4);
+        let right = array.slice(4, 4);
+        let left_data = left.to_data();
+        let right_data = right.to_data();
+        assert_ne!(
+            left_data.buffers()[0].as_ptr(),
+            right_data.buffers()[0].as_ptr()
+        );
+        assert_eq!(
+            left_data.buffers()[0].data_ptr(),
+            right_data.buffers()[0].data_ptr()
+        );
+        assert_ne!(
+            left.nulls().unwrap().offset(),
+            right.nulls().unwrap().offset()
+        );
+        drop((array, left_data, right_data));
+        let batch = RecordBatch::try_from_iter([
+            ("left", Arc::new(left) as arrow_array::ArrayRef),
+            ("right", Arc::new(right) as arrow_array::ArrayRef),
+        ])
+        .unwrap();
+        let allowance = flat_batch_view_allowance(batch.schema_ref()).unwrap() + payload;
+        let lease =
+            DataFusionMemoryReserver::reservation(&pool, "aliased backing", allowance).unwrap();
+        let blocker =
+            DataFusionMemoryReserver::reservation(&pool, "block growth", CAP - allowance).unwrap();
+        let batch = retain_batch_backing(lease, batch).unwrap();
+        drop(blocker);
+
+        let left = batch.column(0).slice(1, 2);
+        let right = batch.column(1).slice(1, 2);
+        drop(batch);
+        assert_eq!(
+            left.as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(2), None]
+        );
+        assert_eq!(
+            right
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(5), None]
+        );
+        assert_eq!(pool.reserved(), payload + 4 * BUFFER_WRAPPER_BYTES);
+        drop(left);
+        assert_eq!(pool.reserved(), payload + 2 * BUFFER_WRAPPER_BYTES);
+        drop(right);
+        assert_eq!(pool.reserved(), 0);
+    }
+
     #[test]
     fn test_reserver_shares_the_task_context_pool() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1104));
