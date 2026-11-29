@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use super::update_join::skip_null::{null_mask, skip_null_indices, updated_rows};
+use super::update_join::skip_null::{interleave_column_skipping_nulls, null_mask};
 use crate::{Dataset, Error, Result};
 use arrow_array::ArrayRef;
 use arrow_array::{Array, RecordBatch, RecordBatchReader, new_null_array};
@@ -334,20 +334,14 @@ impl HashJoiner {
                 let indices = indices.clone();
                 async move {
                     let task_result = task::spawn_blocking(move || {
-                        // Selecting the left row in the indices materializes each column once,
-                        // instead of interleaving nulls and patching them afterwards.
-                        let column_indices = null_masks.map(|null_masks| {
-                            skip_null_indices(&indices, left_batch_index, &null_masks)
-                        });
                         let array_refs = arrays.iter().map(|x| x.as_ref()).collect::<Vec<_>>();
-                        let array = interleave(
-                            array_refs.as_ref(),
-                            column_indices.as_deref().unwrap_or(&indices),
+                        interleave_column_skipping_nulls(
+                            &array_refs,
+                            &indices,
+                            left_batch_index,
+                            null_masks.as_deref(),
                         )
-                        .map_err(|err| Error::invalid_input(format!("HashJoiner: {}", err)))?;
-                        let column_updated_rows = column_indices
-                            .map(|column_indices| updated_rows(&column_indices, left_batch_index));
-                        Ok((array, column_updated_rows))
+                        .map_err(|err| Error::invalid_input(format!("HashJoiner: {}", err)))
                     })
                     .await;
                     match task_result {

@@ -20,7 +20,6 @@ use arrow_schema::{
     SortOptions,
 };
 use arrow_select::filter::filter_record_batch;
-use arrow_select::interleave::interleave;
 use datafusion::common::{JoinType, NullEquality, config::ConfigNonZeroUsize};
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
@@ -56,7 +55,7 @@ use super::{UpdateJoinOptions, UpdateJoinStrategy, WriteParams, blob};
 use late_materialize::{
     enumerate_stream, materialize_payloads, project_stream, unique_column_name,
 };
-use skip_null::{null_mask, skip_null_indices, updated_rows};
+use skip_null::{interleave_skipping_nulls, null_mask};
 
 /// Row count used by scans, DataFusion operators, and the physical updater.
 const EXECUTION_BATCH_SIZE: usize = 256;
@@ -1523,47 +1522,6 @@ impl SortedPatchCursor {
         }
         Ok(())
     }
-}
-
-/// Interleaves `batches` like [`interleave_batches`], but takes a row of `batches[0]` (the
-/// original values) wherever the selected value of another batch is null.
-///
-/// Also returns the rows updated in each column: the rows whose value came from another batch,
-/// or `None` for a column without nulls to skip (every matched row is updated).
-fn interleave_skipping_nulls(
-    batches: &[RecordBatch],
-    indices: &[(usize, usize)],
-) -> Result<(RecordBatch, Vec<Option<Vec<bool>>>)> {
-    const ORIGINAL_INDEX: usize = 0;
-    let (columns, updated_rows_each_column): (Vec<_>, Vec<_>) = (0..batches[ORIGINAL_INDEX]
-        .num_columns())
-        .map(|column_i| {
-            let arrays = batches
-                .iter()
-                .map(|batch| batch.column(column_i).as_ref())
-                .collect::<Vec<_>>();
-            let null_masks = arrays
-                .iter()
-                .enumerate()
-                .map(|(batch_i, array)| {
-                    (batch_i != ORIGINAL_INDEX)
-                        .then(|| null_mask(*array))
-                        .flatten()
-                })
-                .collect::<Vec<_>>();
-            if null_masks.iter().any(Option::is_some) {
-                let column_indices = skip_null_indices(indices, ORIGINAL_INDEX, &null_masks);
-                let updated = updated_rows(&column_indices, ORIGINAL_INDEX);
-                Ok((interleave(&arrays, &column_indices)?, Some(updated)))
-            } else {
-                Ok((interleave(&arrays, indices)?, None))
-            }
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .unzip();
-    let batch = RecordBatch::try_new(batches[ORIGINAL_INDEX].schema(), columns)?;
-    Ok((batch, updated_rows_each_column))
 }
 
 fn fragment_id(fragment: &FileFragment) -> Result<u32> {
