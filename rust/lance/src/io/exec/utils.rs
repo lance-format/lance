@@ -1343,7 +1343,7 @@ fn arrow_overhead_bytes_per_row(field: &arrow_schema::Field) -> f64 {
 }
 
 /// Whether every leaf under `data_type` has a width the schema fixes.
-fn schema_fixes_width(data_type: &DataType) -> bool {
+pub(crate) fn schema_fixes_width(data_type: &DataType) -> bool {
     match data_type {
         DataType::Null | DataType::Boolean => true,
         DataType::Struct(fields) => fields.iter().all(|f| schema_fixes_width(f.data_type())),

@@ -31,7 +31,6 @@ use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::ExecutionStatsCallback;
 use lance_datafusion::projection::ProjectionPlan;
 use lance_file::reader::FileReaderOptions;
-use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::{
@@ -42,12 +41,12 @@ use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use uuid::Uuid;
 
-use crate::dataset::Dataset;
 use crate::dataset::fragment_slice::FragmentSlice;
+use crate::dataset::{Dataset, versions};
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
 use crate::io::exec::knn::QUERY_INDEX_COL;
-use crate::io::exec::utils::estimated_bytes_per_row;
+use crate::io::exec::utils::{estimated_bytes_per_row, schema_fixes_width};
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
@@ -1502,18 +1501,27 @@ impl Scanner {
         if self.strict_batch_size
             || self.batch_size.is_some()
             || get_default_batch_size().is_some()
-            || matches!(
+            || !versions::supports_byte_bounded_decode(
                 self.dataset
                     .manifest()
                     .data_storage_format
                     .lance_file_format(),
-                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
             )
         {
             return None;
         }
         let schema = self.projection_plan.physical_projection.to_arrow_schema();
         if schema.fields().is_empty() {
+            return None;
+        }
+        // A filtered scan may gather its projected values after reading the
+        // matching keys. Seeded variable widths cannot size those gathers.
+        if !self.filter.is_none()
+            && schema
+                .fields()
+                .iter()
+                .any(|field| !schema_fixes_width(field.data_type()))
+        {
             return None;
         }
         let row_width =

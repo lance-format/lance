@@ -806,6 +806,79 @@ async fn test_batch_size() {
     }
 }
 
+#[rstest]
+#[case::binary(false)]
+#[case::utf8(true)]
+#[tokio::test]
+async fn filtered_variable_projection_preserves_automatic_row_batches(#[case] utf8: bool) {
+    let text = "x".repeat(17 * 1024 * 1024);
+    let values = ["first", text.as_str(), "last", ""];
+    let payload: ArrayRef = if utf8 {
+        Arc::new(StringArray::from_iter_values(values))
+    } else {
+        Arc::new(BinaryArray::from_iter_values(values.map(str::as_bytes)))
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        (
+            "wide",
+            Arc::new(FixedSizeBinaryArray::try_from_iter((0u8..4).map(|i| vec![i; 4096])).unwrap())
+                as ArrayRef,
+        ),
+        ("payload", payload),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let schema = batch.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            max_rows_per_file: 2,
+            max_rows_per_group: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.delete("id = 3").await.unwrap();
+    let mut scanner = ds.scan();
+    scanner.filter("id % 2 = 1").unwrap();
+    scanner.materialization_style(
+        MaterializationStyle::all_early_except(&["payload"], ds.schema()).unwrap(),
+    );
+    for limit in [None, Some(1024 * 1024)] {
+        if let Some(limit) = limit {
+            scanner.batch_size_bytes(limit);
+        }
+        let plan = scanner.create_plan().await.unwrap();
+        assert_eq!(
+            find_filtered_read(plan.as_ref())
+                .unwrap()
+                .options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|opts| opts.batch_size_bytes),
+            limit
+        );
+        let result = scanner.try_into_batch().await.unwrap();
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(result["id"].as_primitive::<Int32Type>().value(0), 1);
+        if utf8 {
+            assert_eq!(result["payload"].as_string::<i32>().value(0), text);
+        } else {
+            assert_eq!(
+                result["payload"].as_binary::<i32>().value(0),
+                text.as_bytes()
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn automatic_byte_batches_follow_the_projected_width() {
     let dataset = gen_batch()
@@ -847,6 +920,74 @@ async fn automatic_byte_batches_follow_the_projected_width() {
         .await
         .unwrap();
     assert_eq!(rows, [3, 3, 2]);
+}
+
+#[rstest]
+#[case::structural(LanceFileVersion::V2_1)]
+#[case::v2_0(LanceFileVersion::V2_0)]
+#[tokio::test]
+async fn fixed_width_late_read_batches_keys_before_gathering(#[case] version: LanceFileVersion) {
+    const DIM: usize = 1024;
+    const ROWS: i32 = 6400;
+    const BUDGET: usize = 16 * 1024 * 1024;
+
+    let mut dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "wide",
+            array::cycle_vec(array::step::<Float32Type>(), Dimension::from(DIM as u32)),
+        )
+        .into_ram_dataset_with_params(
+            FragmentCount::from(2),
+            FragmentRowCount::from(3200),
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                max_rows_per_file: 3200,
+                max_rows_per_group: 3200,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    dataset.delete("id % 97 = 0").await.unwrap();
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id", "wide"])
+        .unwrap()
+        .filter("id % 7 != 0")
+        .unwrap()
+        .materialization_style(MaterializationStyle::AllLate);
+    if version == LanceFileVersion::V2_0 {
+        // V2.0 decoders ignore an explicit byte target. Keep their established
+        // post-gather splitting behavior for a batch between one and two targets.
+        scanner.batch_size_bytes(BUDGET as u64);
+    }
+    let plan = scanner.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("projection=[wide], source=stream(_rowid)"),
+        "{plan}"
+    );
+
+    let mut expected = (0..ROWS).filter(|id| id % 97 != 0 && id % 7 != 0);
+    let mut batches = scanner.try_into_stream().await.unwrap();
+    let mut max_bytes = 0;
+    while let Some(batch) = batches.try_next().await.unwrap() {
+        max_bytes = max_bytes.max(batch.num_rows() * (4 + DIM * 4));
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let wide = batch.column_by_name("wide").unwrap().as_fixed_size_list();
+        for (row, id) in ids.values().iter().copied().enumerate() {
+            assert_eq!(Some(id), expected.next());
+            let vector = wide.value(row);
+            let values = vector.as_primitive::<Float32Type>().values();
+            assert_eq!(values[0], (id as usize * DIM) as f32);
+            assert_eq!(values[DIM - 1], ((id as usize + 1) * DIM - 1) as f32);
+        }
+    }
+    assert!(expected.next().is_none());
+    assert_eq!(max_bytes <= BUDGET, version == LanceFileVersion::V2_1);
 }
 
 #[tokio::test]
