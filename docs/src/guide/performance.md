@@ -181,7 +181,9 @@ Notes:
 
 Lance uses an index cache to speed up queries. This caches vector and scalar indices in memory. The
 max size of this cache can be configured when creating a `LanceDataset` using the `index_cache_size_bytes`
-parameter. This cache is an LRU cached that is sized by bytes. The default size is 6 GiB.
+parameter. On first use, Lance reads the tightest finite Linux cgroup memory limit. Below 32 GiB,
+the default per-session index cache uses 6/32 of that limit and the metadata cache uses 1/32.
+Otherwise the defaults are 6 GiB and 1 GiB respectively. Explicit capacities override these defaults.
 Use `dataset.session().cache_diagnostics()` to inspect the index and metadata caches separately.
 `dataset.session().size_bytes()` remains available for the session's deep-size estimate.
 

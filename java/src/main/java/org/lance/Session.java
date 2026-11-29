@@ -70,11 +70,15 @@ public class Session implements Closeable {
     JniLoader.ensureLoaded();
   }
 
-  /** Default index cache size: 6 GiB */
+  /** Upper bound for the default index cache size in bytes. */
   public static final long DEFAULT_INDEX_CACHE_SIZE_BYTES = 6L * 1024 * 1024 * 1024;
 
-  /** Default metadata cache size: 1 GiB */
+  /** Upper bound for the default metadata cache size in bytes. */
   public static final long DEFAULT_METADATA_CACHE_SIZE_BYTES = 1L * 1024 * 1024 * 1024;
+
+  static native long defaultIndexCacheSizeBytes();
+
+  static native long defaultMetadataCacheSizeBytes();
 
   private long nativeSessionHandle;
 

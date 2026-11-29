@@ -19,7 +19,9 @@ use object_store::aws::AwsCredentialProvider;
 use object_store::{DynObjectStore, path::Path};
 use url::Url;
 
-use super::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE, ReadParams, WriteParams};
+use super::{
+    ReadParams, WriteParams, default_index_cache_size_bytes, default_metadata_cache_size_bytes,
+};
 use crate::{Dataset, Result, session::Session};
 
 /// Configure and open a dataset snapshot.
@@ -52,8 +54,8 @@ impl DatasetBuilder {
     fn from_table_builder(table: TableBuilder) -> Self {
         Self {
             table,
-            index_cache_size_bytes: DEFAULT_INDEX_CACHE_SIZE,
-            metadata_cache_size_bytes: DEFAULT_METADATA_CACHE_SIZE,
+            index_cache_size_bytes: default_index_cache_size_bytes(),
+            metadata_cache_size_bytes: default_metadata_cache_size_bytes(),
             index_cache_backend: None,
             session: None,
         }
@@ -124,7 +126,7 @@ impl DatasetBuilder {
     }
 
     /// Size of the metadata cache in bytes. This cache stores metadata in memory
-    /// for faster open table and scans. The default is 1 GiB.
+    /// for faster open table and scans. The default is up to 1 GiB, scaled to the cgroup memory limit.
     pub fn with_metadata_cache_size_bytes(mut self, cache_size: usize) -> Self {
         self.metadata_cache_size_bytes = cache_size;
         self

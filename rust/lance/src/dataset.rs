@@ -224,13 +224,17 @@ fn deep_clone_copy_parallelism(
     }
 }
 
-// We default to 6GB for the index cache, since indices are often large but
-// worth caching.
+/// Default index-cache ceiling; smaller cgroups receive a proportional budget.
 pub const DEFAULT_INDEX_CACHE_SIZE: usize = 6 * 1024 * 1024 * 1024;
-// Default to 1 GiB for the metadata cache. Column metadata can be like 40MB,
-// so this should be enough for a few hundred columns. Other metadata is much
-// smaller.
-pub use lance_table_runtime::session::DEFAULT_METADATA_CACHE_SIZE;
+pub use lance_table_runtime::session::{
+    DEFAULT_METADATA_CACHE_SIZE, default_metadata_cache_size_bytes,
+};
+
+/// Default per-session index cache budget in bytes. Preserve the 6:1 ratio
+/// between index and metadata capacities under a finite cgroup memory limit.
+pub fn default_index_cache_size_bytes() -> usize {
+    default_metadata_cache_size_bytes() * (DEFAULT_INDEX_CACHE_SIZE / DEFAULT_METADATA_CACHE_SIZE)
+}
 
 /// Lance Dataset
 ///
@@ -274,11 +278,11 @@ impl std::fmt::Debug for Dataset {
 #[derive(Clone, Debug)]
 pub struct ReadParams {
     /// Size of the index cache in bytes. This cache stores index data in memory
-    /// for faster lookups. The default is 6 GiB.
+    /// for faster lookups. The default is up to 6 GiB, scaled to the cgroup memory limit.
     pub index_cache_size_bytes: usize,
 
     /// Size of the metadata cache in bytes. This cache stores metadata in memory
-    /// for faster open table and scans. The default is 1 GiB.
+    /// for faster open table and scans. The default is up to 1 GiB, scaled to the cgroup memory limit.
     pub metadata_cache_size_bytes: usize,
 
     /// If present, dataset will use this shared [`Session`] instead creating a new one.
@@ -370,8 +374,8 @@ impl ReadParams {
 impl Default for ReadParams {
     fn default() -> Self {
         Self {
-            index_cache_size_bytes: DEFAULT_INDEX_CACHE_SIZE,
-            metadata_cache_size_bytes: DEFAULT_METADATA_CACHE_SIZE,
+            index_cache_size_bytes: default_index_cache_size_bytes(),
+            metadata_cache_size_bytes: default_metadata_cache_size_bytes(),
             session: None,
             store_options: None,
             commit_handler: None,
@@ -2057,10 +2061,10 @@ impl Dataset {
                 Some(Arc::new(Session::new(
                     config
                         .index_cache_size_bytes
-                        .unwrap_or(DEFAULT_INDEX_CACHE_SIZE),
+                        .unwrap_or_else(default_index_cache_size_bytes),
                     config
                         .metadata_cache_size_bytes
-                        .unwrap_or(DEFAULT_METADATA_CACHE_SIZE),
+                        .unwrap_or_else(default_metadata_cache_size_bytes),
                     ds.session.store_registry(),
                 )))
             }

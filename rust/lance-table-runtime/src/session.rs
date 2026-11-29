@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use lance_core::cache::{CacheMetricsKind, LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
 use lance_io::object_store::ObjectStoreRegistry;
@@ -171,14 +171,14 @@ impl Default for TableSession {
         Self::with_caches(
             LanceCache::with_backend_and_metrics_kind(
                 Arc::new(QuickCacheBackend::with_shard_policy(
-                    DEFAULT_INDEX_METADATA_CACHE_SIZE,
+                    DEFAULT_INDEX_METADATA_CACHE_SIZE.min(default_metadata_cache_size_bytes()),
                     QuickCacheShardPolicy::Single,
                 )),
                 CacheMetricsKind::Index,
             ),
             LanceCache::with_backend_and_metrics_kind(
                 Arc::new(QuickCacheBackend::with_shard_policy(
-                    DEFAULT_METADATA_CACHE_SIZE,
+                    default_metadata_cache_size_bytes(),
                     QuickCacheShardPolicy::Recommended,
                 )),
                 CacheMetricsKind::Metadata,
@@ -190,4 +190,32 @@ impl Default for TableSession {
 
 /// Default budget for manifest, transaction, and file metadata caching.
 pub const DEFAULT_METADATA_CACHE_SIZE: usize = 1024 * 1024 * 1024;
+
+/// Per-session default metadata budget in bytes. The first use samples the
+/// process cgroup limit. 32 GiB and larger groups retain the 1 GiB default.
+pub fn default_metadata_cache_size_bytes() -> usize {
+    static BYTES: LazyLock<usize> =
+        LazyLock::new(|| metadata_cache_budget(lance_core::memory::cgroup_memory_limit_bytes()));
+    *BYTES
+}
+
+fn metadata_cache_budget(limit: Option<u64>) -> usize {
+    let budget = limit.map_or(u64::MAX, |n| n / 32);
+    budget.min(DEFAULT_METADATA_CACHE_SIZE as u64) as usize
+}
+
 const DEFAULT_INDEX_METADATA_CACHE_SIZE: usize = 64 * 1024 * 1024;
+
+#[cfg(test)]
+mod cache_budget_tests {
+    use super::*;
+
+    #[test]
+    fn cache_budget_reserves_room_for_queries_and_loaders() {
+        assert_eq!(metadata_cache_budget(None), 1 << 30);
+        assert_eq!(metadata_cache_budget(Some(128 << 30)), 1 << 30);
+        assert_eq!(metadata_cache_budget(Some(32 << 30)), 1 << 30);
+        assert_eq!(metadata_cache_budget(Some(4 << 30)), 128 << 20);
+        assert_eq!(metadata_cache_budget(Some(0)), 0);
+    }
+}

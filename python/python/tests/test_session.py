@@ -25,6 +25,25 @@ def test_cache_size_bytes(
     assert after_scan_size > initial_size
 
 
+def test_dataset_cache_capacity_defaults_and_explicit_legacy_values(tmp_path: Path):
+    lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path)
+
+    def capacities(session):
+        report = session.cache_diagnostics()
+        return tuple(
+            report[tier]["backend"]["capacity_bytes"] for tier in ("index", "metadata")
+        )
+
+    default = capacities(lance.Session())
+    assert default[0] == 6 * default[1]
+    assert default[1] <= 1 << 30
+    assert capacities(lance.dataset(tmp_path).session()) == default
+
+    explicit = {"index_cache_size_bytes": 6 << 30, "metadata_cache_size_bytes": 1 << 30}
+    assert capacities(lance.Session(**explicit)) == (6 << 30, 1 << 30)
+    assert capacities(lance.dataset(tmp_path, **explicit).session()) == (6 << 30, 1 << 30)
+
+
 def test_share_session(tmp_path: Path):
     data = pa.table({"a": range(1000)})
     ds1 = lance.write_dataset(data, tmp_path, max_rows_per_file=250)

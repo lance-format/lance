@@ -21,7 +21,7 @@ pub use lance_index::vector::storage::{OriginLatencyClass, ResidentColumnsSettin
 
 use crate::index::vector::ivf::v2::rabit_scan::RabitScanFactory;
 
-use crate::dataset::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE};
+use crate::dataset::{default_index_cache_size_bytes, default_metadata_cache_size_bytes};
 use crate::session::caches::GlobalMetadataCache;
 use crate::session::index_caches::GlobalIndexCache;
 use lance_table_runtime::TableSession;
@@ -404,13 +404,13 @@ impl Session {
     ) -> Self {
         let index_cache = Self::build_cache(
             index_cache,
-            DEFAULT_INDEX_CACHE_SIZE,
+            default_index_cache_size_bytes(),
             AUTOMATIC_INDEX_CACHE_SHARD_POLICY,
             CacheMetricsKind::Index,
         );
         let metadata_cache = Self::build_cache(
             metadata_cache,
-            DEFAULT_METADATA_CACHE_SIZE,
+            default_metadata_cache_size_bytes(),
             QuickCacheShardPolicy::Recommended,
             CacheMetricsKind::Metadata,
         );
@@ -657,8 +657,8 @@ impl AsRef<TableSession> for Session {
 impl Default for Session {
     fn default() -> Self {
         Self::new(
-            DEFAULT_INDEX_CACHE_SIZE,
-            DEFAULT_METADATA_CACHE_SIZE,
+            default_index_cache_size_bytes(),
+            default_metadata_cache_size_bytes(),
             Arc::new(ObjectStoreRegistry::default()),
         )
     }
@@ -901,7 +901,10 @@ mod tests {
             CacheSpec::Size(0),
             Default::default(),
         );
-        assert_fitting_working_set_is_resident(&session, &[2, 1, 1]).await;
+        assert_eq!(
+            session.index_cache.capacity_bytes(),
+            Some(default_index_cache_size_bytes())
+        );
 
         let session = Session::default();
         let shared_session = session.clone();

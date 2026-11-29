@@ -27,8 +27,8 @@ public class ReadOptions {
   private final Optional<Long> version;
   private final Optional<Ref> ref;
   private final Optional<Integer> blockSize;
-  private final long indexCacheSizeBytes;
-  private final long metadataCacheSizeBytes;
+  private final Long indexCacheSizeBytes;
+  private final Long metadataCacheSizeBytes;
   private final Optional<ByteBuffer> serializedManifest;
   private final Map<String, String> storageOptions;
   private final Map<String, Map<String, String>> baseStoreParams;
@@ -64,11 +64,13 @@ public class ReadOptions {
   }
 
   public long getIndexCacheSizeBytes() {
-    return indexCacheSizeBytes;
+    return indexCacheSizeBytes != null ? indexCacheSizeBytes : Session.defaultIndexCacheSizeBytes();
   }
 
   public long getMetadataCacheSizeBytes() {
-    return metadataCacheSizeBytes;
+    return metadataCacheSizeBytes != null
+        ? metadataCacheSizeBytes
+        : Session.defaultMetadataCacheSizeBytes();
   }
 
   public Map<String, String> getStorageOptions() {
@@ -98,8 +100,8 @@ public class ReadOptions {
         .add("version", version.orElse(null))
         .add("ref", ref.orElse(null))
         .add("blockSize", blockSize.orElse(null))
-        .add("indexCacheSizeBytes", indexCacheSizeBytes)
-        .add("metadataCacheSizeBytes", metadataCacheSizeBytes)
+        .add("indexCacheSizeBytes", getIndexCacheSizeBytes())
+        .add("metadataCacheSizeBytes", getMetadataCacheSizeBytes())
         .add("storageOptions", storageOptions)
         .add(
             "serializedManifest",
@@ -112,8 +114,8 @@ public class ReadOptions {
     private Optional<Long> version = Optional.empty();
     private Optional<Ref> ref = Optional.empty();
     private Optional<Integer> blockSize = Optional.empty();
-    private long indexCacheSizeBytes = 6L * 1024 * 1024 * 1024; // Default to 6 GiB like Rust
-    private long metadataCacheSizeBytes = 1024L * 1024 * 1024; // Default to 1 GiB like Rust
+    private Long indexCacheSizeBytes;
+    private Long metadataCacheSizeBytes;
     private Map<String, String> storageOptions = new HashMap<>();
     private Map<String, Map<String, String>> baseStoreParams = new HashMap<>();
     private Optional<ByteBuffer> serializedManifest = Optional.empty();
@@ -186,7 +188,8 @@ public class ReadOptions {
 
     /**
      * Index cache size in bytes. Index cache is a LRU cache with TTL. This number specifies the
-     * size of the index cache in bytes. Default is 6 GiB.
+     * size of the index cache in bytes. Defaults to at most 6 GiB, scaled to the cgroup memory
+     * limit.
      *
      * @param indexCacheSizeBytes the index cache size in bytes
      * @return this builder
@@ -204,7 +207,8 @@ public class ReadOptions {
      * @param indexCacheSize the number of ~20 MB index entries to cache
      * @return this builder
      * @deprecated Use {@link #setIndexCacheSizeBytes(long)} to set the cache size in bytes
-     *     directly. When neither is set, the default cache size is 6 GiB.
+     *     directly. When neither is set, the default cache size is scaled to the cgroup memory
+     *     limit up to 6 GiB.
      */
     @Deprecated
     public Builder setIndexCacheSize(int indexCacheSize) {
@@ -215,7 +219,8 @@ public class ReadOptions {
 
     /**
      * Size of the metadata cache in bytes. This cache stores metadata in memory for faster open
-     * table and scans. If it is zero, metadata cache is disabled. Default is 1 GiB.
+     * table and scans. If it is zero, metadata cache is disabled. Defaults to at most 1 GiB, scaled
+     * to the cgroup memory limit.
      *
      * @param metadataCacheSizeBytes the metadata cache size in bytes
      * @return this builder

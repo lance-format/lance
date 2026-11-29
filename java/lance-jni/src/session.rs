@@ -21,6 +21,22 @@ use crate::block_on;
 use crate::error::{Error, Result};
 use crate::utils::to_rust_map;
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Session_defaultIndexCacheSizeBytes(
+    _env: JNIEnv,
+    _class: jni::objects::JClass,
+) -> jlong {
+    lance::dataset::default_index_cache_size_bytes() as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Session_defaultMetadataCacheSizeBytes(
+    _env: JNIEnv,
+    _class: jni::objects::JClass,
+) -> jlong {
+    lance::dataset::default_metadata_cache_size_bytes() as jlong
+}
+
 /// Creates a new Session and returns a handle to it.
 ///
 /// The handle is a raw pointer to a Box<Arc<LanceSession>>, which allows
