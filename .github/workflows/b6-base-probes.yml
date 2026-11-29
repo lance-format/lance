@@ -1,0 +1,25 @@
+name: B6 upstream probe budget integration
+on:
+  push:
+    branches: [diag/b6-base-probes-1035b40af]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04-8x
+    timeout-minutes: 75
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions-rust-lang/setup-rust-toolchain@a0b538fa0b742a6aa35d6e2c169b4bd06d225a98
+      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc,cargo-nextest
+      - name: Verify adaptive and fixed probing across calibrated workloads
+        run: |
+          cargo nextest run --cargo-profile ci --locked -p lance --lib \
+            -E 'test(knn::adaptive_probe) | test(auto_policy_gates_before_reading_experimental_config) | test(knn_residual_partial_scalar_coverage) | test(filtered_read::tests) | test(filtered_read_proto) | test(test_nprobes) | test(test_batch_knn)'
