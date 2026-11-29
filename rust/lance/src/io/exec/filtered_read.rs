@@ -1098,11 +1098,26 @@ impl FilteredReadStream {
                 // still evaluate the full predicate on their ordinary read.
                 let selected_offsets = if physical_filter.is_none() && ranges.len() > 1 {
                     vector_row_bytes.and_then(|row_bytes| {
+                        // Streaming a dispersed selection trades bytes for fewer seeks.
+                        // On object stores the gaps can dominate transfer time. Keep
+                        // their normal block coalescing, including files on other bases
+                        // whose store is resolved only when the fragment opens.
+                        let local_vectors = dataset.table_state.object_store.is_local()
+                            && fragment.files.iter().all(|file| {
+                                file.base_id.is_none()
+                                    || !file
+                                        .fields
+                                        .iter()
+                                        .any(|&id| projection.contains_field_id(id))
+                            });
+                        let local_window = fragment
+                            .physical_rows
+                            .filter(|_| local_vectors)
+                            .map(|rows| ((64 * 1024 / row_bytes) as u64, rows as u64));
                         Self::coalesce_vector_ranges(
                             &mut ranges,
                             (block_bytes / row_bytes) as u64,
-                            (64 * 1024 / row_bytes) as u64,
-                            fragment.physical_rows,
+                            local_window,
                         )
                     })
                 } else {
@@ -1139,8 +1154,7 @@ impl FilteredReadStream {
     fn coalesce_vector_ranges(
         ranges: &mut Vec<Range<u64>>,
         block_rows: u64,
-        sequential_window_rows: u64,
-        physical_rows: Option<usize>,
+        local_window: Option<(u64, u64)>,
     ) -> Option<Arc<RoaringBitmap>> {
         if block_rows == 0 {
             return None;
@@ -1150,20 +1164,20 @@ impl FilteredReadStream {
         // A dispersed selection can put a small read in every 64 KiB of vector
         // data. At that point streaming between the outer hits avoids a request
         // per run. Fragments with untouched windows keep their sparse reads.
-        let stream = sequential_window_rows > block_rows
-            && physical_rows.is_some_and(|rows| {
-                ranges
+        let stream = local_window.is_some_and(|(sequential_window_rows, rows)| {
+            sequential_window_rows > block_rows
+                && ranges
                     .first()
                     .is_some_and(|first| first.start < sequential_window_rows)
-                    && ranges.last().is_some_and(|last| {
-                        last.end.div_ceil(sequential_window_rows)
-                            == (rows as u64).div_ceil(sequential_window_rows)
-                    })
-                    && ranges.windows(2).all(|w| {
-                        w[1].start / sequential_window_rows
-                            <= (w[0].end - 1) / sequential_window_rows + 1
-                    })
-            });
+                && ranges.last().is_some_and(|last| {
+                    last.end.div_ceil(sequential_window_rows)
+                        == rows.div_ceil(sequential_window_rows)
+                })
+                && ranges.windows(2).all(|w| {
+                    w[1].start / sequential_window_rows
+                        <= (w[0].end - 1) / sequential_window_rows + 1
+                })
+        });
         let close =
             |end: u64, start: u64| stream || start / block_rows <= (end - 1) / block_rows + 2;
         if !ranges.windows(2).any(|w| close(w[0].end, w[1].start)) {
@@ -6258,13 +6272,12 @@ mod tests {
     #[test]
     fn vector_read_coalesces_nearby_matches_and_preserves_offsets() {
         let mut sparse = vec![0..1, 32..33, 1024..1026];
-        assert!(FilteredReadStream::coalesce_vector_ranges(&mut sparse, 8, 128, None).is_none());
+        assert!(FilteredReadStream::coalesce_vector_ranges(&mut sparse, 8, None).is_none());
         assert_eq!(sparse, [0..1, 32..33, 1024..1026]);
 
         let last = u64::from(u32::MAX);
         let mut clustered = vec![65..66, 2..3, 17..19, last..last + 1];
-        let selected =
-            FilteredReadStream::coalesce_vector_ranges(&mut clustered, 8, 128, None).unwrap();
+        let selected = FilteredReadStream::coalesce_vector_ranges(&mut clustered, 8, None).unwrap();
         assert_eq!(clustered, [2..19, 65..66, last..last + 1]);
         assert_eq!(
             selected.iter().collect::<Vec<_>>(),
@@ -6276,8 +6289,10 @@ mod tests {
     fn dispersed_vector_matches_stream_only_across_occupied_windows() {
         let distributed: Vec<_> = (10..640).step_by(100).map(|row| row..row + 1).collect();
         let mut ranges = distributed.clone();
+        assert!(FilteredReadStream::coalesce_vector_ranges(&mut ranges, 8, None).is_none());
+        assert_eq!(ranges, distributed);
         let selected =
-            FilteredReadStream::coalesce_vector_ranges(&mut ranges, 8, 128, Some(640)).unwrap();
+            FilteredReadStream::coalesce_vector_ranges(&mut ranges, 8, Some((128, 640))).unwrap();
         assert_eq!(ranges, [10..611]);
         assert_eq!(
             selected.iter().collect::<Vec<_>>(),
@@ -6287,12 +6302,13 @@ mod tests {
         // The same hits are clustered at the start of a larger fragment.
         let mut ranges = distributed.clone();
         assert!(
-            FilteredReadStream::coalesce_vector_ranges(&mut ranges, 8, 128, Some(65_536)).is_none()
+            FilteredReadStream::coalesce_vector_ranges(&mut ranges, 8, Some((128, 65_536)))
+                .is_none()
         );
         assert_eq!(ranges, distributed);
         let mut sparse = vec![0..1, 200..201, 635..636];
         assert!(
-            FilteredReadStream::coalesce_vector_ranges(&mut sparse, 8, 128, Some(640)).is_none()
+            FilteredReadStream::coalesce_vector_ranges(&mut sparse, 8, Some((128, 640))).is_none()
         );
     }
 
