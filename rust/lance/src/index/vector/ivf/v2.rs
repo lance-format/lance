@@ -3868,7 +3868,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PreparedPartitionSearc
             self.partition_centroid.as_ref(),
             self.query.key.clone(),
         )?;
-        let param = S::query_params(self.query.as_ref(), &query_key, self.dist_q_c);
+        let param = self.part_entry.index.partition_query_params(
+            self.query.as_ref(),
+            &query_key,
+            self.dist_q_c,
+        );
         let k = self.query.k * self.query.refine_factor.unwrap_or(1) as usize;
         score(
             &self.part_entry,
