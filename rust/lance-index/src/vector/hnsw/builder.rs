@@ -3560,7 +3560,9 @@ mod tests {
 
         // Dense mask (50% of rows), in both modes.
         let dense: Vec<u64> = rows
-            .chunks_exact(ROWS_PER_FRAGMENT)
+            .as_chunks::<ROWS_PER_FRAGMENT>()
+            .0
+            .iter()
             .flat_map(|fragment| fragment[..ROWS_PER_FRAGMENT / 2].iter().copied())
             .collect();
         for use_acorn in [false, true] {
