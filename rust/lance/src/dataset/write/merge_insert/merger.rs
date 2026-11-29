@@ -47,6 +47,29 @@ fn combined_schema(source: &Schema, target: &Schema) -> Schema {
     ])
 }
 
+/// The schema an "update if" SQL condition is parsed against: the
+/// [`combined_schema`] of `source` and `target`, plus each `target` column
+/// as a top-level field, so that an unqualified dataset column resolves with
+/// its type wherever it appears, including in function arguments, before
+/// [`bind_struct_columns`] binds it to the `target` struct. A column named
+/// `source` or `target` is left out, since that name refers to the struct.
+fn condition_parse_schema(source: &Schema, target: &Schema) -> Schema {
+    let combined = combined_schema(source, target);
+    let unqualified = target
+        .fields
+        .iter()
+        .filter(|f| f.name() != "source" && f.name() != "target")
+        .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)));
+    Schema::new(
+        combined
+            .fields
+            .iter()
+            .cloned()
+            .chain(unqualified)
+            .collect::<Fields>(),
+    )
+}
+
 // This takes a double-wide table (e.g. the result of the outer join below) and takes the left
 // half, puts it into a struct, then takes the right half, and puts that into a struct.  This
 // makes the table match the "combined schema" so we can apply an "update if" expression
@@ -608,11 +631,13 @@ impl MergerCondition {
     /// Plan the "update if" condition of `params`, if any, for a merge of
     /// `source` into a dataset of `dataset_schema`.
     ///
-    /// A SQL condition is parsed as before, against `source` and `target`
-    /// structs (the `target` struct holds every dataset column), so nested
-    /// fields, functions and lambdas over them resolve as fields of the
-    /// structs. Column references, and the qualified columns of a DataFusion
-    /// expression, are then bound to those structs by [`bind_struct_columns`].
+    /// A SQL condition is parsed against [`condition_parse_schema`]: `source`
+    /// and `target` structs (the `target` struct holds every dataset column),
+    /// so nested fields, functions and lambdas over them resolve as fields of
+    /// the structs, and each dataset column at the top level, so an
+    /// unqualified one resolves with its type. Column references, and the
+    /// qualified columns of a DataFusion expression, are then bound to the
+    /// structs by [`bind_struct_columns`].
     pub(super) fn try_new(
         params: &MergeInsertParams,
         dataset_schema: &lance_core::datatypes::Schema,
@@ -620,20 +645,19 @@ impl MergerCondition {
     ) -> Result<Option<Self>> {
         let expr = match &params.when_matched {
             WhenMatched::UpdateIf(condition) => {
-                // The full dataset schema is only used to parse the condition. The
-                // outer join makes every field nullable, which a primary key does not
-                // allow, so primary keys are not validated here.
-                let combined = combined_schema(source, &Schema::from(dataset_schema));
-                let combined_lance =
+                let parse_schema = condition_parse_schema(source, &Schema::from(dataset_schema));
+                // The outer join makes every field nullable, which a primary key
+                // does not allow, so primary keys are not validated here.
+                let parse_schema_lance =
                     lance_core::datatypes::Schema::try_from_arrow_without_primary_key_validation(
-                        &combined,
+                        &parse_schema,
                     )?;
-                let expr = Planner::new(Arc::new(combined))
-                    .parse_filter_with_schema(condition, &combined_lance)?;
-                // Parsing resolves literal types against the struct fields, which
-                // an unqualified column only becomes once bound; resolve again.
+                let expr = Planner::new(Arc::new(parse_schema))
+                    .parse_filter_with_schema(condition, &parse_schema_lance)?;
                 let expr = bind_struct_columns(expr, dataset_schema, source)?;
-                coerce_filter_type_to_boolean(resolve_expr(&expr, &combined_lance)?)
+                // Binding turns a column into a `target` field access, which is
+                // resolved again so that `target.x` written out and `x` coerce the same.
+                coerce_filter_type_to_boolean(resolve_expr(&expr, &parse_schema_lance)?)
             }
             WhenMatched::UpdateIfExpr(condition) => {
                 bind_struct_columns(condition.clone(), dataset_schema, source)?

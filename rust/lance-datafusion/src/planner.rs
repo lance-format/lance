@@ -4,7 +4,8 @@
 //! Exec plan planner
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::exec::{LanceExecutionOptions, get_session_context};
@@ -45,11 +46,11 @@ use datafusion::sql::sqlparser::ast::{
     AccessExpr, Array as SQLArray, BinaryOperator, CeilFloorKind, DataType as SQLDataType,
     DateTimeField, ExactNumberInfo, Expr as SQLExpr, Function, FunctionArg, FunctionArgExpr,
     FunctionArguments, Ident, ObjectNamePart, Subscript, TimezoneInfo, TypedString, UnaryOperator,
-    Value, ValueWithSpan,
+    Value, ValueWithSpan, visit_expressions,
 };
 use datafusion::{
-    common::Column,
-    logical_expr::{Between, BinaryExpr, Like, Operator},
+    common::{Column, TableReference},
+    logical_expr::{Between, BinaryExpr, Like, Operator, UNNAMED_TABLE},
     physical_plan::PhysicalExpr,
     prelude::Expr,
     scalar::ScalarValue,
@@ -740,6 +741,36 @@ impl Planner {
         }
     }
 
+    /// The schema a function is planned against when relations are enabled, so
+    /// that its arguments read columns as [`Self::column`] does: every field once
+    /// under each relation a compound identifier in `function` starts with, so
+    /// `relation.column` is that relation's column, and once under DataFusion's
+    /// unnamed table, which makes an unqualified name an unqualified column.
+    fn relation_qualified_schema(&self, function: &SQLExpr) -> Result<DFSchema> {
+        let mut relations = BTreeSet::new();
+        let _ = visit_expressions(function, |expr| {
+            if let SQLExpr::CompoundIdentifier(idents) = expr
+                && let [relation, _, ..] = idents.as_slice()
+            {
+                relations.insert(relation.value.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        let qualified_fields = std::iter::once(UNNAMED_TABLE.to_string())
+            .chain(relations)
+            .flat_map(|relation| {
+                self.schema
+                    .fields()
+                    .iter()
+                    .map(move |field| (Some(TableReference::bare(relation.clone())), field.clone()))
+            })
+            .collect();
+        Ok(DFSchema::new_with_metadata(
+            qualified_fields,
+            self.schema.metadata().clone(),
+        )?)
+    }
+
     fn parse_function(&self, function: SQLExpr) -> Result<Expr> {
         if let SQLExpr::Function(function) = &function
             && let Some(ObjectNamePart::Identifier(name)) = &function.name.0.first()
@@ -761,7 +792,11 @@ impl Planner {
         );
 
         let mut planner_context = PlannerContext::default();
-        let schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let schema = if self.enable_relations {
+            self.relation_qualified_schema(&function)?
+        } else {
+            DFSchema::try_from(self.schema.as_ref().clone())?
+        };
         sql_to_rel
             .sql_to_expr(function, &schema, &mut planner_context)
             .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))
@@ -2599,6 +2634,34 @@ mod tests {
         // With relations enabled, the first segment is a relation name.
         let expr = planner.parse_expr("`t`.`id`").unwrap();
         assert_eq!(expr, Expr::Column(Column::new(Some("t"), "id")));
+    }
+
+    /// With relations enabled, a function argument reads a column the way the
+    /// same column outside a function is read, qualified or not.
+    #[rstest]
+    #[case::qualified("target.a")]
+    #[case::other_relation("source.a")]
+    #[case::unqualified("a")]
+    #[case::nested("target.s.x")]
+    fn test_parse_function_args_with_relations(#[case] column: &str) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into()),
+                true,
+            ),
+        ]));
+        let planner = Planner::new(schema).with_enable_relations(true);
+        let expected = planner.parse_filter(&format!("{column} > 1")).unwrap();
+        let Expr::BinaryExpr(BinaryExpr { left: expected, .. }) = expected else {
+            panic!("{column} > 1 did not parse as a comparison");
+        };
+        let Expr::ScalarFunction(function) = planner.parse_expr(&format!("abs({column})")).unwrap()
+        else {
+            panic!("abs({column}) did not parse as a function");
+        };
+        assert_eq!(function.args, vec![*expected], "{column}");
     }
 
     #[test]

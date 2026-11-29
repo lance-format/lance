@@ -1149,3 +1149,137 @@ async fn test_indexed_partial_update_if_omits_nested_primary_key(
     b.sort();
     assert_eq!(b, ["B1", "B3"]);
 }
+
+/// Six rows `id` 0..6 with `a = id * 10`, `f = id / 10` as `Float32`,
+/// `c = "c{id}"` and `b = "b{id}"`, two rows per fragment, and a BTree index
+/// on `id`.
+async fn indexed_float_condition_dataset() -> Dataset {
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("a", DataType::Int64, true),
+            Field::new("f", DataType::Float32, true),
+            Field::new("c", DataType::Utf8, true),
+            Field::new("b", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..6)),
+            Arc::new(Int64Array::from_iter_values((0..6).map(|id| id * 10))),
+            Arc::new(arrow_array::Float32Array::from_iter_values(
+                (0..6).map(|id| id as f32 / 10.0),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..6).map(|id| format!("c{id}")),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..6).map(|id| format!("b{id}")),
+            )),
+        ],
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    ds
+}
+
+/// A condition on target columns the partial source omits selects the same
+/// rows with and without the index, as a filter on the dataset would. On the
+/// indexed join such a column is read through the `target` struct, so a
+/// membership list on a `Float32` column has to be coerced to the column type
+/// there too (0.3 as a double is not the stored 0.3f32), and a function
+/// argument has to resolve to the target column.
+#[rstest::rstest]
+#[case::in_list("f IN (0.3, 0.4)", &[3, 4])]
+#[case::qualified_in_list("target.f IN (0.3, 0.4)", &[3, 4])]
+#[case::not_in_list("f NOT IN (0.3, 0.4)", &[1, 2])]
+#[case::negated_in_list("NOT (f IN (0.3, 0.4))", &[1, 2])]
+#[case::in_list_with_null("f IN (0.3, NULL)", &[3])]
+#[case::between("f BETWEEN 0.3 AND 0.4", &[3, 4])]
+#[case::equality_or("f = 0.3 OR target.f = 0.4", &[3, 4])]
+#[case::integer_in_list("a IN (30, 40)", &[3, 4])]
+#[case::function("abs(a) > 25", &[3, 4])]
+#[case::qualified_function("abs(target.a) > 25", &[3, 4])]
+#[case::nested_function("abs(abs(a) - 100) < 75", &[3, 4])]
+#[case::function_in_list("upper(c) IN ('C3', 'C4')", &[3, 4])]
+#[case::function_with_source_column("concat(c, source.b) = 'c3B3'", &[3])]
+#[case::like("c LIKE 'c3%'", &[3])]
+#[case::is_not_null("f IS NOT NULL AND a > 25", &[3, 4])]
+#[case::cast("CAST(f AS DOUBLE) > 0.25", &[3, 4])]
+#[case::coalesce("coalesce(a, 0) > 25", &[3, 4])]
+#[tokio::test]
+async fn test_partial_update_if_on_omitted_columns_matches_with_and_without_index(
+    #[case] condition: &str,
+    #[case] updated: &[i64],
+    #[values(false, true)] use_index: bool,
+) {
+    let ds = indexed_float_condition_dataset().await;
+    let (ds, stats) = merge_on_id(
+        &ds,
+        partial_source(vec![1, 2, 3, 4, 9]),
+        condition,
+        false,
+        MergeInsertWriteMode::Auto,
+        use_index,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.num_updated_rows, updated.len() as u64);
+    let batch = ds.scan().try_into_batch().await.unwrap();
+    let ids = batch["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let b = batch["b"].as_string::<i32>();
+    let mut rows = (0..batch.num_rows())
+        .map(|i| (ids.value(i), b.value(i).to_string()))
+        .collect::<Vec<_>>();
+    rows.sort();
+    let expected = (0..6)
+        .map(|id| {
+            let prefix = if updated.contains(&id) { "B" } else { "b" };
+            (id, format!("{prefix}{id}"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows, expected);
+}
+
+/// An unqualified column that both the source and the target carry is
+/// ambiguous inside a function argument as it is outside one, and the error
+/// says how to qualify it.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_partial_update_if_ambiguous_column_in_function(
+    #[values("upper(b) = 'B3'", "b = 'B3'")] condition: &str,
+) {
+    let ds = indexed_float_condition_dataset().await;
+    let err = merge_on_id(
+        &ds,
+        partial_source(vec![1, 3]),
+        condition,
+        false,
+        MergeInsertWriteMode::Auto,
+        true,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("Write 'source.b' or 'target.b' instead"),
+        "{err}"
+    );
+}
