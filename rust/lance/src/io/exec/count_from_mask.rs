@@ -738,4 +738,202 @@ mod tests {
         let count = run(plan).await;
         assert_eq!(count, 30);
     }
+
+    #[rstest::rstest]
+    #[case::address_all(false, false)]
+    #[case::address_restricted(false, true)]
+    #[case::stable_all(true, false)]
+    #[case::stable_restricted(true, true)]
+    #[tokio::test]
+    async fn exact_empty_count_skips_deletion_reads(
+        #[case] stable: bool,
+        #[case] restricted: bool,
+    ) {
+        use crate::dataset::{ReadParams, WriteParams, builder::DatasetBuilder};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+        use lance_select::IndexExprResult;
+
+        let tmp = TempStrDir::default();
+        let path = tmp.as_str();
+        let prefix = if path.starts_with('/') { "" } else { "/" };
+        let uri = format!("file-object-store://{prefix}{path}");
+        let mut dataset = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_dataset_with_params(
+                &uri,
+                FragmentCount::from(4),
+                FragmentRowCount::from(10),
+                Some(WriteParams {
+                    max_rows_per_file: 10,
+                    enable_stable_row_ids: stable,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        dataset.delete("ordered IN (3, 13, 23, 33)").await.unwrap();
+        assert_eq!(
+            dataset
+                .fragments()
+                .iter()
+                .filter(|f| f.deletion_file.is_some())
+                .count(),
+            4
+        );
+
+        // Freeze the actual BTree miss, then reopen the dataset to measure only reads by the count.
+        let format = IndexExprResultWireFormat::default();
+        let scalar = ScalarIndexExec::new(
+            Arc::new(dataset),
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "ordered".into(),
+                index_name: "ordered_idx".into(),
+                index_type: "BTree".into(),
+                query: Arc::new(SargableQuery::Equals(ScalarValue::UInt64(Some(100)))),
+                needs_recheck: false,
+                fragment_bitmap: None,
+            }),
+            format,
+        );
+        let mut batches: Vec<_> = scalar
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let miss = batches.pop().unwrap();
+        let (exact, covered) = IndexExprResult::deserialize(&miss).unwrap();
+        assert!(exact.is_exact());
+        assert_eq!(exact.lower.max_len(), Some(0));
+
+        let address = |fragment: u64, offset: u64| (fragment << 32) | offset;
+        // One live row outside the restriction, and one deleted + one live row inside.
+        let sparse = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+            address(0, 1),
+            address(1, 3),
+            address(2, 4),
+        ]));
+        let serialize = |mask| {
+            IndexExprResult::exact(mask)
+                .serialize(&covered, format)
+                .unwrap()
+        };
+        let io = Arc::new(IOTracker::default());
+        let cold = Arc::new(
+            DatasetBuilder::from_uri(&uri)
+                .with_read_params(ReadParams {
+                    store_options: Some(ObjectStoreParams {
+                        object_store_wrapper: Some(io.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .load()
+                .await
+                .unwrap(),
+        );
+        let scope = restricted.then(|| [1, 2].into_iter().collect::<RoaringBitmap>());
+        let mut miss_reads = None;
+        for (input, expected) in [
+            (miss, 0),
+            (
+                serialize(RowAddrMask::all_rows()),
+                if restricted { 18 } else { 36 },
+            ),
+            (serialize(sparse), if restricted { 1 } else { 2 }),
+        ] {
+            let prefilter =
+                MemorySourceConfig::try_new_exec(&[vec![input]], format.schema().clone(), None)
+                    .unwrap();
+            let count = count_star_expr(&input_schema());
+            let plan = CountFromMaskExec::try_new_restricted(
+                cold.clone(),
+                vec![count.clone(), count],
+                Some(prefilter),
+                scope.clone(),
+            )
+            .unwrap();
+            io.incremental_stats();
+            let output: Vec<_> = plan
+                .execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            if expected == 0 {
+                miss_reads = Some(
+                    io.incremental_stats()
+                        .requests
+                        .into_iter()
+                        .filter(|r| r.path.as_ref().contains("/_deletions/"))
+                        .count(),
+                );
+            }
+            assert_eq!(output.len(), 1);
+            let batch = &output[0];
+            assert_eq!(batch.schema(), plan.schema());
+            assert_eq!((batch.num_rows(), batch.num_columns()), (1, 2));
+            for column in batch.columns() {
+                assert_eq!(
+                    column.as_any().downcast_ref::<Int64Array>().unwrap(),
+                    &Int64Array::from(vec![expected])
+                );
+            }
+        }
+        assert_eq!(
+            miss_reads.unwrap(),
+            0,
+            "deletion reads for the validated empty mask"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_empty_count_propagates_late_prefilter_error() {
+        use datafusion::error::DataFusionError;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use lance_datafusion::exec::OneShotExec;
+        use lance_select::IndexExprResult;
+        let fixture = make_fixture().await;
+        let format = IndexExprResultWireFormat::default();
+        let batch = IndexExprResult::exact(RowAddrMask::allow_nothing())
+            .serialize(&RoaringBitmap::new(), format)
+            .unwrap();
+        let input = OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([
+                Ok(batch),
+                Err(DataFusionError::Execution(
+                    "late scalar input failure".into(),
+                )),
+            ]),
+        )));
+        let plan = CountFromMaskExec::try_new(
+            fixture.dataset,
+            vec![count_star_expr(&input_schema())],
+            Some(Arc::new(input)),
+        )
+        .unwrap();
+        let err = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("late scalar input failure"),
+            "{err}"
+        );
+    }
 }
