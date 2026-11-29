@@ -5114,3 +5114,42 @@ for options in ({}, {"ef": 32, "search_effort": 1.0}):
     # A 512-row partition has nine bits of depth. Explicit ef wins at any effort.
     beams = [int(re.search(r"\bef: (\d+)", params)[1]) for params in searches]
     assert beams == [116, 32]
+
+
+def test_hnsw_sparse_filter_bounds_distance_work(tmp_path):
+    ids = np.arange(4096)
+    values = np.repeat(ids.astype("float32"), 8)
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": ids,
+                "keep": ids % 32 == 0,
+                "vector": pa.FixedSizeListArray.from_arrays(values, 8),
+            }
+        ),
+        tmp_path / "sparse-hnsw.lance",
+    )
+    ds.create_index("vector", "IVF_HNSW_SQ", num_partitions=1, m=4)
+    ds.delete("id = 0")
+    passing = np.count_nonzero((ids % 32 == 0) & (ids != 0))
+
+    for mode in ("normal", "fast"):
+        stats = []
+        scan = ds.scanner(
+            columns=["id"],
+            nearest={
+                "column": "vector",
+                "q": [0.0] * 8,
+                "k": 4,
+                "ef": 8,
+                "nprobes": 1,
+                "approx_mode": mode,
+            },
+            filter="keep",
+            prefilter=True,
+            scan_stats_callback=stats.append,
+        )
+        assert scan.to_table()["id"].to_pylist() == [32, 64, 96, 128]
+        assert stats[0].all_counts["partitions_searched"] == 1
+        # The index scores the passing SQ codes and can also score its centroid.
+        assert passing <= stats[0].index_comparisons <= passing + 1

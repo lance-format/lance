@@ -1908,11 +1908,20 @@ impl IvfSubIndex for HNSW {
                 .ef
                 .saturating_add(self.max_level().saturating_sub(1) as usize)
                 .saturating_mul(self.inner.params.m);
+            // A dispersed mask with pass rate p also takes about ef / p graph
+            // visits to fill the beam. Basic scores rejected nodes and ACORN
+            // examines their neighborhoods. The flat scan scores each set bit
+            // once in storage order. Compare without dividing by a tiny p.
+            let scan_cheaper_than_filling_beam =
+                (remained as u128).pow(2) <= params.ef as u128 * storage.len() as u128;
             if remained == storage.len() {
                 // mask passes every row: same as unfiltered
                 drop(prefilter_bitset);
                 self.search_basic(query, k, &params, None, storage)?
-            } else if remained <= graph_work || self.len() < storage.len() {
+            } else if remained <= graph_work
+                || scan_cheaper_than_filling_beam
+                || self.len() < storage.len()
+            {
                 // Only a storage scan can see matching rows beyond the graph.
                 self.flat_search(storage, query, k, prefilter_bitset, &params)
             } else if params.use_acorn {
@@ -3688,13 +3697,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case::small_beam(4, false)]
-    #[case::wide_beam(100, true)]
-    fn filtered_search_cost_depends_on_beam(#[case] ef: usize, #[case] exact_scan: bool) {
-        const ROWS: u32 = 1024;
-        let hnsw = line_graph(ROWS, ROWS);
+    #[case::small_beam(1024, 2, 4, false)]
+    #[case::wide_beam(1024, 2, 100, true)]
+    #[case::sparse_mask(8192, 64, 4, true)]
+    #[case::same_density_larger_partition(32768, 64, 4, false)]
+    fn filtered_search_cost_depends_on_beam_and_density(
+        #[case] rows: u32,
+        #[case] stride: usize,
+        #[case] ef: usize,
+        #[case] exact_scan: bool,
+    ) {
+        let hnsw = line_graph(rows, rows);
         let store = CountingStorage::new(scalar_storage(
-            (0..ROWS).map(|id| id as f32).collect(),
+            (0..rows).map(|id| id as f32).collect(),
             DistanceType::L2,
         ));
         let batch = hnsw
@@ -3703,15 +3718,16 @@ mod tests {
                 4,
                 (&query_with(4, Some(ef), None)).into(),
                 &store,
-                masked_prefilter((0..u64::from(ROWS)).step_by(2).collect()),
+                masked_prefilter((0..u64::from(rows)).step_by(stride).collect()),
                 &NoOpMetricsCollector,
             )
             .unwrap();
         let ids = batch[lance_core::ROW_ID]
             .as_primitive::<UInt64Type>()
             .values();
-        assert_eq!(ids.as_ref(), &[0, 2, 4, 6]);
-        let passing = ROWS as usize / 2;
+        let stride_id = stride as u64;
+        assert_eq!(ids.as_ref(), &[0, stride_id, 2 * stride_id, 3 * stride_id]);
+        let passing = (rows as usize).div_ceil(stride);
         let scored = store.take();
         if exact_scan {
             assert_eq!(scored, passing);
