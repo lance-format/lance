@@ -431,8 +431,10 @@ ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
 and store parameters share each category's budget within a process.
 
 For stores using per-object DELETE, `LANCE_IO_THREADS` sets the maximum number
-of in-flight operations per delete stream (64 by default). Each path waits for
-a token from the shared delete bucket before its request can start. Native
+of pending paths per delete stream (64 by default). Zero selects one. Values
+above 128 use 128, and invalid values use 64, with a warning. First attempts
+and retries wait for tokens from the shared delete bucket.
+Dropping a stream cancels pending admission. An already issued delete can take effect. Native
 bulk DELETE uses a token per physical HTTP request.
 
 The 11000 requests/s read ceiling applies to the built-in Amazon S3 client for

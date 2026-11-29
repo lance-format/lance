@@ -90,13 +90,6 @@ pub const DEFAULT_LOCAL_IO_PARALLELISM: usize = 8;
 // Cloud disks often need many many threads to saturate the network
 pub const DEFAULT_CLOUD_IO_PARALLELISM: usize = 64;
 
-fn configured_io_parallelism(default: usize) -> usize {
-    std::env::var("LANCE_IO_THREADS")
-        .map(|val| val.parse::<usize>().unwrap())
-        .unwrap_or(default)
-        .max(1)
-}
-
 /// State observed for one bulk copy. Streamed byte counts advance after the
 /// destination writer accepts a chunk, which may still be buffered locally.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1258,7 +1251,10 @@ impl ObjectStore {
     /// window of 0 makes those streams never poll their input — e.g. a metadata-only `count_rows`
     /// would hang rather than return.
     pub fn io_parallelism(&self) -> usize {
-        configured_io_parallelism(self.io_parallelism)
+        std::env::var("LANCE_IO_THREADS")
+            .map(|val| val.parse::<usize>().unwrap())
+            .unwrap_or(self.io_parallelism)
+            .max(1)
     }
 
     pub(crate) fn scheduler_error_mode(&self) -> SchedulerErrorMode {

@@ -53,9 +53,31 @@ use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedLis
 
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 use crate::object_store::copy_diagnostics::{CopyOperationEvent, record_current};
-use crate::object_store::{
-    DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, configured_io_parallelism,
-};
+use crate::object_store::{DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams};
+
+/// Per-stream limit on retained (possibly completed but not yet delivered) paths.
+const MAX_GENERIC_DELETE_WINDOW: usize = 128;
+
+fn generic_delete_window(setting: Option<&std::ffi::OsStr>) -> usize {
+    let Some(raw) = setting else {
+        return DEFAULT_CLOUD_IO_PARALLELISM;
+    };
+    match raw.to_str().and_then(|s| s.parse::<usize>().ok()) {
+        Some(n) if n <= MAX_GENERIC_DELETE_WINDOW => n.max(1),
+        Some(n) => {
+            warn!(
+                configured = n,
+                limit = MAX_GENERIC_DELETE_WINDOW,
+                "Limiting LANCE_IO_THREADS for generic DELETE"
+            );
+            MAX_GENERIC_DELETE_WINDOW
+        }
+        None => {
+            warn!(configured = ?raw, default = DEFAULT_CLOUD_IO_PARALLELISM, "Invalid LANCE_IO_THREADS for generic DELETE");
+            DEFAULT_CLOUD_IO_PARALLELISM
+        }
+    }
+}
 
 /// Check whether an `object_store::Error` represents a throttle response
 /// (HTTP 429 / 503) from a cloud object store.
@@ -358,6 +380,31 @@ impl OperationThrottle {
         record_current(|| CopyOperationEvent::PermitAcquired);
     }
 
+    /// Charge the token when an attempt can start. Sleeping outside the
+    /// bucket lock lets another stream progress while a consumer is paused,
+    /// and a cancelled waiter leaves no future reservation. Recheck the rate
+    /// at wakeup so a queued path respects a concurrent slowdown.
+    async fn acquire_generic_delete_token(&self) {
+        record_current(|| CopyOperationEvent::PermitWaiting);
+        loop {
+            let mut bucket = self.bucket.lock().await;
+            let now = tokio::time::Instant::now();
+            let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+            let available =
+                (bucket.tokens + elapsed * bucket.rate).min(self.burst_capacity.max(1.0));
+            if available >= 1.0 {
+                bucket.tokens = available - 1.0;
+                bucket.last_refill = now;
+                drop(bucket);
+                record_current(|| CopyOperationEvent::PermitAcquired);
+                return;
+            }
+            let wait = std::time::Duration::from_secs_f64((1.0 - available) / bucket.rate);
+            drop(bucket);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// Update the bucket's fill rate from the controller.
     async fn update_bucket_rate(&self, new_rate: f64) {
         let mut bucket = self.bucket.lock().await;
@@ -428,14 +475,20 @@ impl OperationThrottle {
         Fut: std::future::Future<Output = OSResult<T>>,
     {
         self.acquire_token().await;
-        self.run_after_token(f).await
+        self.run_after_token(f, || self.acquire_token()).await
     }
 
     /// The first attempt already holds a token. Each retry acquires its own.
-    async fn run_after_token<T, F, Fut>(&self, f: F) -> OSResult<T>
+    async fn run_after_token<T, F, Fut, Acquire, Permit>(
+        &self,
+        f: F,
+        acquire_retry: Acquire,
+    ) -> OSResult<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = OSResult<T>>,
+        Acquire: Fn() -> Permit,
+        Permit: std::future::Future<Output = ()>,
     {
         for attempt in 0..=self.max_retries {
             let result = f().await;
@@ -473,7 +526,7 @@ impl OperationThrottle {
                     let duration = std::time::Duration::from_millis(backoff_ms);
                     record_current(|| CopyOperationEvent::Backoff { duration });
                     tokio::time::sleep(duration).await;
-                    self.acquire_token().await;
+                    acquire_retry().await;
                     continue;
                 }
                 _ => return result,
@@ -1368,7 +1421,7 @@ impl ObjectStore for AimdThrottledStore {
                 let admission = Arc::clone(&admission);
                 async move {
                     if location.is_ok() {
-                        admission.acquire_token().await;
+                        admission.acquire_generic_delete_token().await;
                     }
                     location
                 }
@@ -1378,11 +1431,18 @@ impl ObjectStore for AimdThrottledStore {
                 let delete = Arc::clone(&delete);
                 async move {
                     let location = location?;
-                    delete.run_after_token(|| target.delete(&location)).await?;
+                    delete
+                        .run_after_token(
+                            || target.delete(&location),
+                            || delete.acquire_generic_delete_token(),
+                        )
+                        .await?;
                     Ok(location)
                 }
             })
-            .buffered(configured_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM))
+            .buffered(generic_delete_window(
+                std::env::var_os("LANCE_IO_THREADS").as_deref(),
+            ))
             .boxed()
     }
 
@@ -2285,6 +2345,94 @@ mod tests {
         assert_eq!(throttled.delete.controller.current_rate(), 50.0);
     }
 
+    #[test]
+    fn generic_delete_window_handles_extreme_and_invalid_inputs() {
+        let overflow = format!("{}0", usize::MAX);
+        for (input, expected) in [
+            (None, DEFAULT_CLOUD_IO_PARALLELISM),
+            (Some("bad"), DEFAULT_CLOUD_IO_PARALLELISM),
+            (Some(overflow.as_str()), DEFAULT_CLOUD_IO_PARALLELISM),
+            (Some("0"), 1),
+            (Some("10"), 10),
+            (Some("1024"), MAX_GENERIC_DELETE_WINDOW),
+        ] {
+            assert_eq!(
+                generic_delete_window(input.map(std::ffi::OsStr::new)),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_delete_stream_leaves_tokens_for_another_stream() {
+        use futures::{FutureExt, stream};
+
+        let target = Arc::new(InMemory::new());
+        let a = Path::from("paused");
+        let b = Path::from("active");
+        for path in [&a, &b] {
+            target
+                .put(path, PutPayload::from_static(b"fixture"))
+                .await
+                .unwrap();
+        }
+        let config = AimdThrottleConfig::default()
+            .with_burst_capacity(0)
+            .with_delete_aimd(AimdConfig::default().with_initial_rate(1.0));
+        let store = AimdThrottledStore::new(target.clone(), config).unwrap();
+        let mut paused = store.delete_stream(stream::iter([Ok(a.clone())]).boxed());
+        assert!(paused.next().now_or_never().is_none());
+        let mut active = store.delete_stream(stream::iter([Ok(b.clone())]).boxed());
+        assert!(active.next().now_or_never().is_none());
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(active.next().now_or_never().flatten().unwrap().unwrap(), b);
+        assert!(target.head(&a).await.is_ok());
+        drop(paused);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generic_delete_retry_reacquires_current_rate_and_cancels_during_backoff() {
+        use futures::{FutureExt, stream};
+        use std::time::Duration;
+        for cancel in [false, true] {
+            let target = Arc::new(RetryTestMockStore::new(1));
+            let config = AimdThrottleConfig {
+                max_retries: 1,
+                min_backoff_ms: 10,
+                max_backoff_ms: 10,
+                ..Default::default()
+            }
+            .with_burst_capacity(0)
+            .with_delete_aimd(AimdConfig::default().with_initial_rate(10.0));
+            let store = AimdThrottledStore::new(target.clone(), config).unwrap();
+            let location = Path::from("retry");
+            target
+                .inner
+                .put(&location, PutPayload::from_static(b"fixture"))
+                .await
+                .unwrap();
+            let mut delete = store.delete_stream(stream::iter([Ok(location.clone())]).boxed());
+            assert!(delete.next().now_or_never().is_none());
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert!(delete.next().now_or_never().is_none());
+            assert_eq!(*target.errors_remaining.lock().unwrap(), 0);
+            store.delete.update_bucket_rate(2.0).await;
+            if cancel {
+                drop(delete);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert!(target.inner.head(&location).await.is_ok());
+            } else {
+                tokio::time::advance(Duration::from_millis(100)).await;
+                assert!(delete.next().now_or_never().is_none());
+                tokio::time::advance(Duration::from_millis(400)).await;
+                assert_eq!(
+                    delete.next().now_or_never().flatten().unwrap().unwrap(),
+                    location
+                );
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn generic_delete_waits_for_a_token_before_consuming_the_next_path() {
         use futures::{FutureExt, stream};
@@ -2315,7 +2463,7 @@ mod tests {
         drop(deleted);
 
         let mut next = store.delete_stream(stream::iter([Ok(next_path.clone())]).boxed());
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), next.next())
+        let result = tokio::time::timeout(std::time::Duration::from_millis(1100), next.next())
             .await
             .expect("cancelled deletes delayed the next stream");
         assert_eq!(result.unwrap().unwrap(), next_path);
