@@ -61,8 +61,6 @@ use lance_select::{IndexExprResult, MaskDomain, NullableIndexExprResult, Nullabl
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
-const MAX_DEPTH: usize = 500;
-
 /// Most index searches that `a = b` / `a != b` between two predicates may
 /// expand to; see [`visit_predicate_equality`].
 const MAX_PREDICATE_EQUALITY_SEARCHES: usize = 64;
@@ -2514,15 +2512,6 @@ fn visit_is_null(
     }
 }
 
-fn visit_not(
-    expr: &Expr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    let node = visit_node(expr, index_info, depth + 1)?;
-    Ok(node.and_then(|node| node.maybe_not()))
-}
-
 fn visit_comparison(
     expr: &BinaryExpr,
     index_info: &dyn IndexInformationProvider,
@@ -2596,50 +2585,17 @@ fn maybe_range(
     parser.visit_between(&left_col, &low, &high)
 }
 
-fn visit_and(
+fn combine_and(
     expr: &BinaryExpr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    // Many scalar indices can efficiently handle a BETWEEN query as a single search and this
-    // can be much more efficient than two separate range queries.  As an optimization we check
-    // to see if this is a between query and, if so, we handle it as a single query
-    //
-    // Note: We can't rely on users writing the SQL BETWEEN operator because:
-    //   * Some users won't realize it's an option or a good idea
-    //   * Datafusion's simplifier will rewrite the BETWEEN operator into two separate range queries
-    if let Some(range_expr) = maybe_range(expr, index_info) {
-        return Ok(Some(range_expr));
-    }
-
-    let left = visit_node(&expr.left, index_info, depth + 1)?;
-    let right = visit_node(&expr.right, index_info, depth + 1)?;
-    Ok(match (left, right) {
+    left: Option<IndexedExpression>,
+    right: Option<IndexedExpression>,
+) -> Option<IndexedExpression> {
+    match (left, right) {
         (Some(left), Some(right)) => Some(left.and(right)),
         (Some(left), None) => Some(left.refine((*expr.right).clone())),
         (None, Some(right)) => Some(right.refine((*expr.left).clone())),
         (None, None) => None,
-    })
-}
-
-fn visit_or(
-    expr: &BinaryExpr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    let left = visit_node(&expr.left, index_info, depth + 1)?;
-    let right = visit_node(&expr.right, index_info, depth + 1)?;
-    Ok(match (left, right) {
-        (Some(left), Some(right)) => left.maybe_or(right, expr),
-        // If one side can use an index and the other side cannot then
-        // we must abandon the entire thing.  For example, consider the
-        // query "color == 'blue' or size > 10" where color is indexed but
-        // size is not.  It's entirely possible that size > 10 matches every
-        // row in our database.  There is nothing we can do except a full scan
-        (Some(_), None) => None,
-        (None, Some(_)) => None,
-        (None, None) => None,
-    })
+    }
 }
 
 /// `left = right` or `left != right` between two predicates, as
@@ -2653,34 +2609,24 @@ fn visit_or(
 /// past [`MAX_PREDICATE_EQUALITY_SEARCHES`] the comparison is left to the scan.
 fn visit_predicate_equality(
     expr: &BinaryExpr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    let (Some(left), Some(right)) = (
-        visit_node(&expr.left, index_info, depth + 1)?,
-        visit_node(&expr.right, index_info, depth + 1)?,
-    ) else {
-        return Ok(None);
-    };
-    let (Some(left_query), Some(right_query)) = (&left.scalar_query, &right.scalar_query) else {
-        return Ok(None);
-    };
+    left: IndexedExpression,
+    right: IndexedExpression,
+) -> Option<IndexedExpression> {
+    let (left_query, right_query) = (left.scalar_query.as_ref()?, right.scalar_query.as_ref()?);
     let searches = 2 * (left_query.search_count() + right_query.search_count());
     if searches > MAX_PREDICATE_EQUALITY_SEARCHES
         || !left_query.reports_null_rows()
         || !right_query.reports_null_rows()
     {
-        return Ok(None);
+        return None;
     }
-    let (Some(not_left), Some(not_right)) = (left.clone().maybe_not(), right.clone().maybe_not())
-    else {
-        return Ok(None);
-    };
-    Ok(if expr.op == Operator::Eq {
+    let not_left = left.clone().maybe_not()?;
+    let not_right = right.clone().maybe_not()?;
+    if expr.op == Operator::Eq {
         left.and(right).maybe_or(not_left.and(not_right), expr)
     } else {
         left.and(not_right).maybe_or(not_left.and(right), expr)
-    })
+    }
 }
 
 /// Returns the plain column whose NULL values make `predicate` evaluate to NULL.
@@ -2703,34 +2649,49 @@ fn null_where_column_is<'a>(
             .all(|literal| maybe_scalar(literal, &column_type).is_some_and(|v| !v.is_null()))
             .then_some(column)
     };
-    match predicate {
-        Expr::Column(_) => Some(predicate),
-        Expr::Not(inner) => null_where_column_is(inner, index_info),
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::And | Operator::Or,
-            right,
-        }) => {
-            let column = null_where_column_is(left, index_info)?;
-            (null_where_column_is(right, index_info)? == column).then_some(column)
+    let mut stack = vec![predicate];
+    let mut common_column = None;
+    while let Some(predicate) = stack.pop() {
+        let column = match predicate {
+            Expr::Column(_) => predicate,
+            Expr::Not(inner) => {
+                stack.push(inner);
+                continue;
+            }
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::And | Operator::Or,
+                right,
+            }) => {
+                stack.push(right);
+                stack.push(left);
+                continue;
+            }
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op:
+                    Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq,
+                right,
+            }) => against_literals(left, &[right])?,
+            Expr::Between(between) => {
+                against_literals(&between.expr, &[&between.low, &between.high])?
+            }
+            Expr::InList(in_list) => {
+                against_literals(&in_list.expr, &in_list.list.iter().collect::<Vec<_>>())?
+            }
+            _ => return None,
+        };
+        if common_column.is_some_and(|common| common != column) {
+            return None;
         }
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op:
-                Operator::Eq
-                | Operator::NotEq
-                | Operator::Lt
-                | Operator::LtEq
-                | Operator::Gt
-                | Operator::GtEq,
-            right,
-        }) => against_literals(left, &[right]),
-        Expr::Between(between) => against_literals(&between.expr, &[&between.low, &between.high]),
-        Expr::InList(in_list) => {
-            against_literals(&in_list.expr, &in_list.list.iter().collect::<Vec<_>>())
-        }
-        _ => None,
+        common_column = Some(column);
     }
+    common_column
 }
 
 /// `predicate IS TRUE`, or `predicate IS FALSE` when `value` is false, for a
@@ -2740,36 +2701,23 @@ fn null_where_column_is<'a>(
 /// That makes `IS TRUE` the predicate with the column's NULL rows excluded,
 /// which is what tells the two apart once negated: `NOT (x = 1)` drops NULL
 /// rows, `NOT ((x = 1) IS TRUE)` keeps them.
-fn visit_is_truth_value(
+fn finish_truth_value(
     predicate: &Expr,
+    column: &Expr,
     value: bool,
+    matches: IndexedExpression,
     index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    let Some(column) = null_where_column_is(predicate, index_info) else {
-        return Ok(None);
-    };
-    let Some((column, _, query_parser)) = maybe_indexed_column(column, index_info) else {
-        return Ok(None);
-    };
-    let matches = match predicate {
-        Expr::Column(_) => visit_is_bool(predicate, index_info, value),
-        _ if value => visit_node(predicate, index_info, depth + 1)?,
-        _ => visit_node(predicate, index_info, depth + 1)?.and_then(IndexedExpression::maybe_not),
-    };
-    let Some(matches) = matches else {
-        return Ok(None);
-    };
+) -> Option<IndexedExpression> {
+    let (column, _, query_parser) = maybe_indexed_column(column, index_info)?;
     let not_null = query_parser
         .visit_is_null(&column)
         .and_then(IndexedExpression::maybe_not);
-    Ok(Some(match not_null {
+    Some(match not_null {
         Some(not_null) => matches.and(not_null),
-        // Without an exact search for NULL rows the index can only narrow the
-        // rows down, and the predicate is rechecked on them.
+        // Without an exact NULL search, recheck the predicate on the candidates.
         None if value => matches.refine(predicate.clone().is_true()),
         None => matches.refine(predicate.clone().is_false()),
-    }))
+    })
 }
 
 /// `column IS [NOT] DISTINCT FROM literal`, as `column IS [NOT] NULL` for a NULL
@@ -2777,43 +2725,20 @@ fn visit_is_truth_value(
 fn visit_distinct_from(
     expr: &BinaryExpr,
     index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
+) -> Option<IndexedExpression> {
     let is_distinct = expr.op == Operator::IsDistinctFrom;
     if matches!(expr.right.as_ref(), Expr::Literal(value, _) if value.is_null()) {
-        return Ok(visit_is_null(&expr.left, index_info, is_distinct));
+        return visit_is_null(&expr.left, index_info, is_distinct);
     }
-    let equals = (*expr.left).clone().eq((*expr.right).clone());
-    let is_true = visit_is_truth_value(&equals, true, index_info, depth)?;
-    Ok(if is_distinct {
-        is_true.and_then(IndexedExpression::maybe_not)
+    let equals = BinaryExpr::new(expr.left.clone(), Operator::Eq, expr.right.clone());
+    let matches = visit_comparison(&equals, index_info)?;
+    let predicate = Expr::BinaryExpr(equals);
+    let column = null_where_column_is(&predicate, index_info)?;
+    let is_true = finish_truth_value(&predicate, column, true, matches, index_info)?;
+    if is_distinct {
+        is_true.maybe_not()
     } else {
-        is_true
-    })
-}
-
-fn visit_binary_expr(
-    expr: &BinaryExpr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    match &expr.op {
-        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
-            Ok(visit_comparison(expr, index_info))
-        }
-        Operator::Eq | Operator::NotEq => match visit_comparison(expr, index_info) {
-            Some(node) if expr.op == Operator::Eq => Ok(Some(node)),
-            // visit_comparison creates an Eq query which we negate
-            Some(node) => Ok(node.maybe_not()),
-            None => visit_predicate_equality(expr, index_info, depth),
-        },
-        Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => {
-            visit_distinct_from(expr, index_info, depth)
-        }
-        Operator::And => visit_and(expr, index_info, depth),
-        Operator::Or => visit_or(expr, index_info, depth),
-        Operator::RegexMatch | Operator::RegexIMatch => Ok(visit_regex_match(expr, index_info)),
-        _ => Ok(None),
+        Some(is_true)
     }
 }
 
@@ -2868,54 +2793,147 @@ fn visit_like_expr(
     query_parser.visit_like(&column, like, &pattern)
 }
 
-fn visit_node(
-    expr: &Expr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    if depth >= MAX_DEPTH {
-        return Err(Error::invalid_input(format!(
-            "the filter expression is too long, lance limit the max number of conditions to {}",
-            MAX_DEPTH
-        )));
+fn visit_node(expr: &Expr, index_info: &dyn IndexInformationProvider) -> Option<IndexedExpression> {
+    enum Step<'a> {
+        Visit(&'a Expr),
+        Binary(&'a BinaryExpr),
+        Not,
+        TruthValue {
+            predicate: &'a Expr,
+            column: &'a Expr,
+            value: bool,
+            negated: bool,
+        },
     }
-    match expr {
-        Expr::Between(between) => Ok(visit_between(between, index_info)),
-        Expr::Alias(alias) => visit_node(alias.expr.as_ref(), index_info, depth),
-        Expr::Column(_) => Ok(visit_column(expr, index_info)),
-        Expr::InList(in_list) => Ok(visit_in_list(in_list, index_info)),
-        Expr::IsFalse(expr) => visit_is_truth_value(expr, false, index_info, depth),
-        Expr::IsTrue(expr) => visit_is_truth_value(expr, true, index_info, depth),
-        Expr::IsNotFalse(expr) => Ok(visit_is_truth_value(expr, false, index_info, depth)?
-            .and_then(IndexedExpression::maybe_not)),
-        Expr::IsNotTrue(expr) => Ok(visit_is_truth_value(expr, true, index_info, depth)?
-            .and_then(IndexedExpression::maybe_not)),
-        Expr::IsNull(expr) => Ok(visit_is_null(expr.as_ref(), index_info, false)),
-        Expr::IsNotNull(expr) => {
-            // `regexp_match(col, pat)` returns a list and is coerced to
-            // `IsNotNull(regexp_match(...))` before it reaches here. Unwrap that
-            // so the regex acceleration applies; everything else is a genuine
-            // IS NOT NULL check.
-            if let Expr::ScalarFunction(scalar_fn) = expr.as_ref()
-                && scalar_fn.func.name() == "regexp_match"
-            {
-                return Ok(visit_scalar_fn(scalar_fn, index_info));
+
+    // Visit children left-to-right and combine their results on the way back up.
+    let mut stack = vec![Step::Visit(expr)];
+    let mut results: Vec<Option<IndexedExpression>> = Vec::new();
+    while let Some(step) = stack.pop() {
+        let result = match step {
+            Step::Binary(expr) => {
+                let right = results.pop()?;
+                let left = results.pop()?;
+                match expr.op {
+                    Operator::And => combine_and(expr, left, right),
+                    Operator::Or => left
+                        .zip(right)
+                        .and_then(|(left, right)| left.maybe_or(right, expr)),
+                    _ => left
+                        .zip(right)
+                        .and_then(|(left, right)| visit_predicate_equality(expr, left, right)),
+                }
             }
-            Ok(visit_is_null(expr.as_ref(), index_info, true))
-        }
-        Expr::Not(expr) => visit_not(expr.as_ref(), index_info, depth),
-        Expr::BinaryExpr(binary_expr) => visit_binary_expr(binary_expr, index_info, depth),
-        Expr::ScalarFunction(scalar_fn) => Ok(visit_scalar_fn(scalar_fn, index_info)),
-        Expr::Like(like) => {
-            if like.negated {
-                // NOT LIKE cannot be efficiently pruned with zone maps
-                Ok(None)
-            } else {
-                Ok(visit_like_expr(like, index_info))
-            }
-        }
-        _ => Ok(None),
+            Step::Not => results.pop()?.and_then(IndexedExpression::maybe_not),
+            Step::TruthValue {
+                predicate,
+                column,
+                value,
+                negated,
+            } => results.pop()?.and_then(|matches| {
+                let matches = if value { matches } else { matches.maybe_not()? };
+                let result = finish_truth_value(predicate, column, value, matches, index_info)?;
+                if negated {
+                    result.maybe_not()
+                } else {
+                    Some(result)
+                }
+            }),
+            Step::Visit(expr) => match expr {
+                Expr::Alias(alias) => {
+                    stack.push(Step::Visit(&alias.expr));
+                    continue;
+                }
+                Expr::Not(inner) => {
+                    stack.push(Step::Not);
+                    stack.push(Step::Visit(inner));
+                    continue;
+                }
+                Expr::BinaryExpr(binary) => {
+                    let direct = match binary.op {
+                        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
+                            Some(visit_comparison(binary, index_info))
+                        }
+                        Operator::Eq => visit_comparison(binary, index_info).map(Some),
+                        Operator::NotEq => {
+                            visit_comparison(binary, index_info).map(IndexedExpression::maybe_not)
+                        }
+                        Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => {
+                            Some(visit_distinct_from(binary, index_info))
+                        }
+                        Operator::And => maybe_range(binary, index_info).map(Some),
+                        Operator::Or => None,
+                        Operator::RegexMatch | Operator::RegexIMatch => {
+                            Some(visit_regex_match(binary, index_info))
+                        }
+                        _ => Some(None),
+                    };
+                    if let Some(direct) = direct {
+                        direct
+                    } else {
+                        stack.push(Step::Binary(binary));
+                        stack.push(Step::Visit(&binary.right));
+                        stack.push(Step::Visit(&binary.left));
+                        continue;
+                    }
+                }
+                Expr::IsTrue(predicate)
+                | Expr::IsFalse(predicate)
+                | Expr::IsNotTrue(predicate)
+                | Expr::IsNotFalse(predicate) => {
+                    let value = matches!(expr, Expr::IsTrue(_) | Expr::IsNotTrue(_));
+                    let negated = matches!(expr, Expr::IsNotTrue(_) | Expr::IsNotFalse(_));
+                    if let Some(column) = null_where_column_is(predicate, index_info) {
+                        if matches!(predicate.as_ref(), Expr::Column(_)) {
+                            visit_is_bool(predicate, index_info, value)
+                                .and_then(|matches| {
+                                    finish_truth_value(
+                                        predicate, column, value, matches, index_info,
+                                    )
+                                })
+                                .and_then(|matches| {
+                                    if negated {
+                                        matches.maybe_not()
+                                    } else {
+                                        Some(matches)
+                                    }
+                                })
+                        } else {
+                            stack.push(Step::TruthValue {
+                                predicate,
+                                column,
+                                value,
+                                negated,
+                            });
+                            stack.push(Step::Visit(predicate));
+                            continue;
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Expr::Between(between) => visit_between(between, index_info),
+                Expr::Column(_) => visit_column(expr, index_info),
+                Expr::InList(in_list) => visit_in_list(in_list, index_info),
+                Expr::IsNull(inner) => visit_is_null(inner, index_info, false),
+                Expr::IsNotNull(inner) => {
+                    // `regexp_match` returns a list and reaches here as an IS NOT NULL check.
+                    if let Expr::ScalarFunction(scalar_fn) = inner.as_ref()
+                        && scalar_fn.func.name() == "regexp_match"
+                    {
+                        visit_scalar_fn(scalar_fn, index_info)
+                    } else {
+                        visit_is_null(inner, index_info, true)
+                    }
+                }
+                Expr::ScalarFunction(scalar_fn) => visit_scalar_fn(scalar_fn, index_info),
+                Expr::Like(like) if !like.negated => visit_like_expr(like, index_info),
+                _ => None,
+            },
+        };
+        results.push(result);
     }
+    results.pop().flatten()
 }
 
 /// A trait to be used in `apply_scalar_indices` to inform the function which columns are indexeds
@@ -2955,7 +2973,7 @@ pub fn apply_scalar_indices(
 ) -> Result<IndexedExpression> {
     let mut result = match apply_index_planners(&expr, index_info)? {
         Some(planned) => planned,
-        None => visit_node(&expr, index_info, 0)?.unwrap_or(IndexedExpression::refine_only(expr)),
+        None => visit_node(&expr, index_info).unwrap_or(IndexedExpression::refine_only(expr)),
     };
     if let Some(query) = result.scalar_query.as_mut() {
         populate_fragment_bitmaps(query, index_info);
@@ -3018,7 +3036,7 @@ fn apply_index_planners(
     let Some(rest) = rest else {
         return Ok(Some(planned));
     };
-    let rest = visit_node(&rest, index_info, 0)?.unwrap_or(IndexedExpression::refine_only(rest));
+    let rest = visit_node(&rest, index_info).unwrap_or(IndexedExpression::refine_only(rest));
     Ok(Some(planned.and(rest)))
 }
 
@@ -3054,14 +3072,18 @@ fn populate_fragment_bitmaps(
     expr: &mut ScalarIndexExpr,
     index_info: &dyn IndexInformationProvider,
 ) {
-    match expr {
-        ScalarIndexExpr::Not(inner) => populate_fragment_bitmaps(inner, index_info),
-        ScalarIndexExpr::And(lhs, rhs) | ScalarIndexExpr::Or(lhs, rhs) => {
-            populate_fragment_bitmaps(lhs, index_info);
-            populate_fragment_bitmaps(rhs, index_info);
-        }
-        ScalarIndexExpr::Query(search) => {
-            search.fragment_bitmap = index_info.fragment_bitmap(&search.column, &search.index_name);
+    let mut stack = vec![expr];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            ScalarIndexExpr::Not(inner) => stack.push(inner),
+            ScalarIndexExpr::And(lhs, rhs) | ScalarIndexExpr::Or(lhs, rhs) => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ScalarIndexExpr::Query(search) => {
+                search.fragment_bitmap =
+                    index_info.fragment_bitmap(&search.column, &search.index_name);
+            }
         }
     }
 }
@@ -3694,6 +3716,42 @@ mod tests {
 
         assert_eq!(plan.index_query, wanted.scalar_query, "predicate: {expr}");
         assert!(plan.refine_expr.is_none(), "predicate: {expr}");
+    }
+
+    #[rstest]
+    #[case::indexed_or(true)]
+    #[case::mixed_or(false)]
+    fn plans_deep_or_with_large_in_list(#[case] is_fully_indexed: bool) {
+        let index_info = MockIndexInfoProvider::new(vec![(
+            "id",
+            ColInfo::new(
+                DataType::Int32,
+                Box::new(SargableQueryParser::new(
+                    "id_idx".into(),
+                    "BTree".into(),
+                    false,
+                )),
+            ),
+        )]);
+        let in_list = Expr::InList(InList::new(
+            Box::new(col("id")),
+            (0..700).map(lit).collect(),
+            false,
+        ));
+        let filter = (700..1400).fold(in_list, |expr, value| expr.or(col("id").eq(lit(value))));
+        let filter = if is_fully_indexed {
+            filter
+        } else {
+            filter.or(col("other").eq(lit(1)))
+        };
+        let plan = apply_scalar_indices(filter, &index_info).unwrap();
+        if is_fully_indexed {
+            assert_eq!(plan.scalar_query.unwrap().search_count(), 701);
+            assert!(plan.refine_expr.is_none());
+        } else {
+            assert!(plan.scalar_query.is_none());
+            assert!(plan.refine_expr.is_some());
+        }
     }
 
     #[test]
