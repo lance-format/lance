@@ -1914,12 +1914,17 @@ impl IvfSubIndex for HNSW {
             // once in storage order. Compare without dividing by a tiny p.
             let scan_cheaper_than_filling_beam =
                 (remained as u128).pow(2) <= params.ef as u128 * storage.len() as u128;
+            // Basic traversal can score an entire rejected cluster before it
+            // reaches the passing rows. Keep its sparse-mask scan safeguard
+            // even when the dispersed-mask estimate favors traversal.
+            let sparse_basic_mask = !params.use_acorn && remained < storage.len() / 10;
             if remained == storage.len() {
                 // mask passes every row: same as unfiltered
                 drop(prefilter_bitset);
                 self.search_basic(query, k, &params, None, storage)?
             } else if remained <= graph_work
                 || scan_cheaper_than_filling_beam
+                || sparse_basic_mask
                 || self.len() < storage.len()
             {
                 // Only a storage scan can see matching rows beyond the graph.
@@ -3696,11 +3701,62 @@ mod tests {
         assert_eq!(store.take(), K);
     }
 
+    #[test]
+    fn sparse_separated_cluster_bounds_basic_search_work() {
+        const ROWS: usize = 16_384;
+        const PASSING: usize = 1024;
+        const DIM: usize = 8;
+        const K: usize = 10;
+        let random = generate_random_array_with_seed::<Float32Type>(ROWS * DIM, [42; 32]);
+        let mut values = random.values().to_vec();
+        for value in &mut values[(ROWS - PASSING) * DIM..] {
+            *value += 100.0;
+        }
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32)
+                .unwrap();
+        let storage = FlatFloatStorage::new(vectors, DistanceType::L2);
+        let built = HNSW::index_vectors(&storage, HnswBuildParams::default()).unwrap();
+        let loaded = HNSW::load(built.to_batch().unwrap()).unwrap();
+        let query = query_with(K, Some(32), None);
+        let passes = |id: u32| id as usize >= ROWS - PASSING;
+        let exact_ids = brute_force_topk_masked(&storage, query.key.clone(), K, passes);
+        let storage = CountingStorage::new(storage);
+        let distances = storage.inner.dist_calculator(query.key.clone(), 0.0);
+        let exact_scores: Vec<_> = exact_ids.iter().map(|id| distances.distance(*id)).collect();
+        for graph in [&built, &loaded] {
+            let metrics = LocalMetricsCollector::default();
+            let batch = graph
+                .search(
+                    query.key.clone(),
+                    K,
+                    (&query).into(),
+                    &storage,
+                    masked_prefilter(((ROWS - PASSING) as u64..ROWS as u64).collect()),
+                    &metrics,
+                )
+                .unwrap();
+            let ids = batch[lance_core::ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values();
+            assert_eq!(ids.len(), K);
+            assert!(ids.iter().all(|id| passes(*id as u32)));
+            let scores: Vec<_> = ids
+                .iter()
+                .map(|id| distances.distance(*id as u32))
+                .collect();
+            assert_eq!(scores, exact_scores);
+            assert_eq!(storage.take(), PASSING);
+            assert_eq!(metrics.comparisons.load(Ordering::Relaxed), PASSING);
+        }
+    }
+
     #[rstest]
     #[case::small_beam(1024, 2, 4, false)]
     #[case::wide_beam(1024, 2, 100, true)]
     #[case::sparse_mask(8192, 64, 4, true)]
-    #[case::same_density_larger_partition(32768, 64, 4, false)]
+    #[case::sparse_basic_mask_on_larger_partition(32768, 64, 4, true)]
+    #[case::basic_graph_above_sparse_cutoff(2048, 8, 4, false)]
     fn filtered_search_cost_depends_on_beam_and_density(
         #[case] rows: u32,
         #[case] stride: usize,
