@@ -552,6 +552,18 @@ impl ZoneMapIndex {
     ) -> Result<bool> {
         use std::ops::Bound;
 
+        // Every value of a Null-typed column is NULL. This is inferred from
+        // the type rather than from `null_count`, which writers that read the
+        // physical null count of a `NullArray` stored as 0.
+        if self.data_type == DataType::Null {
+            return Ok(match query {
+                SargableQuery::IsNull() => true,
+                SargableQuery::Equals(target) => target.is_null(),
+                SargableQuery::IsIn(values) => values.iter().any(|v| v.is_null()),
+                _ => false,
+            });
+        }
+
         // For nested types we only track null_count; prune only when certain.
         if self.data_type.is_nested() {
             let all_null = zone.null_count as usize == zone.bound.length;
@@ -951,21 +963,6 @@ impl ZoneMapIndex {
         version: ZoneMapIndexVersion,
     ) -> Result<Self> {
         let (data_type, zones) = parse_zones(&data, version)?;
-        // As in `parse_zones`: every row a Null-typed zone covers is NULL,
-        // whatever bitmap an older writer stored. The bitmap becomes the
-        // zones' offset spans, deleted offsets included; the deletion mask
-        // filters those out of query results.
-        let null_rows = match null_rows {
-            Some(_) if data_type == DataType::Null => {
-                let mut rows = RowAddrTreeMap::new();
-                for zone in &zones {
-                    let start = (zone.bound.fragment_id << 32).saturating_add(zone.bound.start);
-                    rows.insert_range(start..start.saturating_add(zone.bound.length as u64));
-                }
-                Some(rows)
-            }
-            null_rows => null_rows,
-        };
         Ok(Self {
             zones,
             data_type,
@@ -1078,20 +1075,9 @@ fn parse_zones(
                 ScalarValue::try_from_array(max_col, i)?,
             )
         };
-        let length = zone_length.value(i);
-        // Every value of a Null-typed column is NULL. Writers that read the
-        // physical null count of a `NullArray` stored 0 here.
-        let null_count = if data_type == DataType::Null {
-            u32::try_from(length).map_err(|_| {
-                Error::corrupt_file_named(
-                    ZONEMAP_FILENAME,
-                    format!("ZoneMapIndex: zone {i} length {length} exceeds u32"),
-                )
-            })?
-        } else {
-            null_count_col.value(i)
-        };
+        let null_count = null_count_col.value(i);
         let nan_count = nan_count_col.value(i);
+        let length = zone_length.value(i);
         let negative_nan_count = match negative_nan_count_col {
             Some(col) => {
                 let negative = col.value(i);
@@ -1182,7 +1168,16 @@ impl ScalarIndex for ZoneMapIndex {
         let result = if let SargableQuery::IsNull() = query
             && let Some(null_rows) = &self.null_rows
         {
-            SearchResult::exact(null_rows.clone())
+            if self.data_type == DataType::Null {
+                // An older writer stored an empty bitmap for a Null-typed
+                // column. Every row a zone covers is NULL; offsets deleted
+                // before training are in the span too, and the deletion mask
+                // filters them out as it does rows deleted later.
+                let spans = search_zones(&self.zones, metrics, |_| Ok(true))?;
+                SearchResult::exact(spans.row_addrs().selected_rows().clone())
+            } else {
+                SearchResult::exact(null_rows.clone())
+            }
         } else {
             search_zones(&self.zones, metrics, |zone| {
                 self.evaluate_zone_against_query(zone, query)

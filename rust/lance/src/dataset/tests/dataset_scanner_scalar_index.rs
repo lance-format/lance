@@ -2980,3 +2980,106 @@ async fn test_zonemap_on_null_type_column_matches_unindexed_scan(
         .unwrap();
     check(&dataset, "compacted and optimized", true, store_null_bitmap).await;
 }
+
+/// A row deleted before a zone map is built on a
+/// Null-typed column leaves a gap in the first zone's offsets. That zone stores
+/// the number of rows it has as its null count, the stats API reports that
+/// count, and an append plus `optimize_indices` keeps it, while the indexed
+/// scans match the unindexed ones.
+#[rstest]
+#[tokio::test]
+async fn test_zonemap_on_null_type_column_keeps_null_count_of_gapped_zone(
+    #[values(false, true)] store_null_bitmap: bool,
+) {
+    use arrow_array::NullArray;
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("v", DataType::Null, true),
+    ]));
+    let make_batch = |ids: std::ops::Range<i32>| {
+        let len = ids.len();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(ids)),
+                Arc::new(NullArray::new(len)),
+            ],
+        )
+        .unwrap()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_batch(0..6))], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset.delete("id = 1").await.unwrap();
+    let params =
+        ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&serde_json::json!({
+            "rows_per_zone": 4,
+            "store_null_bitmap": store_null_bitmap,
+        }));
+    dataset
+        .create_index(
+            &["v"],
+            IndexType::ZoneMap,
+            Some("v_idx".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+
+    async fn first_zone(dataset: &Dataset) -> (u32, u64) {
+        let zones = dataset.statistics().zone_statistics("v_idx").await.unwrap();
+        let null_count = zones["null_count"].as_primitive::<UInt32Type>().value(0);
+        let length = zones["zone_length"].as_primitive::<UInt64Type>().value(0);
+        (null_count, length)
+    }
+
+    async fn check(dataset: &Dataset, stage: &str, expected_nulls: usize) {
+        for (filter, expected) in [
+            ("v IS NULL", expected_nulls),
+            ("v IS NOT NULL", 0),
+            ("NOT (v IS NULL)", 0),
+        ] {
+            let mut full_scan = dataset.scan();
+            full_scan.use_scalar_index(false).filter(filter).unwrap();
+            let full = full_scan.try_into_batch().await.unwrap();
+            let mut full_ids = full["id"].as_primitive::<Int32Type>().values().to_vec();
+            full_ids.sort_unstable();
+            assert_eq!(full_ids.len(), expected, "{stage}: full scan for {filter}");
+
+            let mut indexed_scan = dataset.scan();
+            indexed_scan.filter(filter).unwrap();
+            let indexed = indexed_scan.try_into_batch().await.unwrap();
+            let mut indexed_ids = indexed["id"].as_primitive::<Int32Type>().values().to_vec();
+            indexed_ids.sort_unstable();
+            assert_eq!(indexed_ids, full_ids, "{stage}: indexed scan for {filter}");
+            assert_eq!(
+                dataset.count_rows(Some(filter.to_string())).await.unwrap(),
+                expected,
+                "{stage}: count_rows for {filter}"
+            );
+        }
+    }
+
+    assert_eq!(first_zone(&dataset).await, (3, 4));
+    check(&dataset, "fresh", 5).await;
+
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(make_batch(6..9))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first_zone(&dataset).await, (3, 4));
+    check(&dataset, "optimized", 8).await;
+}

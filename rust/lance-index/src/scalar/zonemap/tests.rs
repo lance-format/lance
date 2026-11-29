@@ -2670,8 +2670,7 @@ async fn test_zone_map_seed_writer_round_trip() {
     assert_eq!(zones[1].bound.length, rows_per_zone as usize);
 }
 
-/// The `null_count` column and the null bitmap as the file stores them,
-/// before the load-time correction for Null-typed columns.
+/// The `null_count` column and the null bitmap as the file stores them.
 async fn stored_null_stats(store: &dyn IndexStore) -> (Vec<u32>, Option<RowAddrTreeMap>) {
     let index_file = store.open_index_file(ZONEMAP_FILENAME).await.unwrap();
     let batch = index_file
@@ -2769,14 +2768,40 @@ async fn test_train_null_type_counts_logical_nulls() {
     assert_eq!(result, SearchResult::exact(all_rows));
 }
 
+/// The `null_count` column of the zone statistics that `ZoneMapIndex`
+/// exposes, as `Dataset::statistics().zone_statistics()` returns it.
+fn public_null_counts(index: &ZoneMapIndex) -> Vec<u32> {
+    index
+        .zones_as_batch()
+        .unwrap()
+        .column_by_name("null_count")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt32Array>()
+        .unwrap()
+        .values()
+        .to_vec()
+}
+
+/// The rows each zone's offset span covers.
+fn zone_spans(spans: &[(u64, std::ops::Range<u64>)]) -> RowAddrTreeMap {
+    let mut rows = RowAddrTreeMap::new();
+    for (fragment_id, offsets) in spans {
+        rows.insert_range((fragment_id << 32) + offsets.start..(fragment_id << 32) + offsets.end);
+    }
+    rows
+}
+
 /// An index an older writer built on a Null-typed column stored a null count
-/// of 0 and an empty null bitmap. Loading it must still answer `IS NULL` with
-/// every row, without a rebuild, and an update must write correct statistics
-/// for the old zones as well as the new ones.
+/// of 0 and an empty null bitmap. Queries infer from the Null type that every
+/// row is NULL, without a rebuild, while the stored statistics keep their
+/// meaning: the stats API and an incremental update leave the old zones' counts
+/// as stored, and only the new zones get the counts training now writes.
 #[rstest::rstest]
 #[tokio::test]
-async fn test_load_null_type_index_with_stale_null_counts(
+async fn test_null_type_index_with_stale_null_counts(
     #[values(ZoneMapIndexVersion::V0, ZoneMapIndexVersion::V1)] version: ZoneMapIndexVersion,
+    #[values(false, true)] store_null_bitmap: bool,
 ) {
     let tmpdir = TempObjDir::default();
     let store = local_store(&tmpdir);
@@ -2792,40 +2817,43 @@ async fn test_load_null_type_index_with_stale_null_counts(
             length,
         },
     };
-    let mut builder =
-        super::ZoneMapIndexBuilder::try_new(ZoneMapIndexBuilderParams::new(4), DataType::Null)
-            .unwrap()
-            .with_version(version);
+    let params = ZoneMapIndexBuilderParams::new(4).with_null_bitmap(store_null_bitmap);
+    let mut builder = super::ZoneMapIndexBuilder::try_new(params, DataType::Null)
+        .unwrap()
+        .with_version(version);
     builder.maps = vec![
         stale_zone(0, 0, 4),
         stale_zone(0, 4, 2),
         stale_zone(3, 0, 3),
     ];
-    builder.null_rows = Some(RowAddrTreeMap::new());
+    builder.set_null_rows(Some(RowAddrTreeMap::new()));
     builder.write_index(store.as_ref()).await.unwrap();
 
     let index = ZoneMapIndex::load(store, None, &LanceCache::no_cache(), false, version)
         .await
         .unwrap();
-    assert_eq!(
-        index
-            .zones
-            .iter()
-            .map(|zone| zone.null_count)
-            .collect::<Vec<_>>(),
-        vec![4, 2, 3]
-    );
-    let mut all_rows = RowAddrTreeMap::new();
-    all_rows.insert_range(0..6);
-    all_rows.insert_range(3 << 32..(3 << 32) + 3);
+    assert_eq!(public_null_counts(&index), vec![0, 0, 0]);
+    let mut all_rows = zone_spans(&[(0, 0..6), (3, 0..3)]);
+    let expected = |rows: RowAddrTreeMap| {
+        if store_null_bitmap {
+            SearchResult::exact(rows)
+        } else {
+            SearchResult::at_most(rows)
+        }
+    };
     let result = index
         .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
         .await
         .unwrap();
-    assert_eq!(result, SearchResult::exact(all_rows.clone()));
+    assert_eq!(result, expected(all_rows.clone()));
+    for query in [
+        SargableQuery::Equals(ScalarValue::Null),
+        SargableQuery::IsIn(vec![ScalarValue::Null]),
+    ] {
+        let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        assert_eq!(result, SearchResult::at_most(all_rows.clone()), "{query:?}");
+    }
 
-    // An incremental update keeps the corrected old zones next to the new
-    // ones instead of rewriting the stale counts.
     let updated_dir = TempObjDir::default();
     let updated_store = local_store(&updated_dir);
     index
@@ -2836,11 +2864,118 @@ async fn test_load_null_type_index_with_stale_null_counts(
         )
         .await
         .unwrap();
-    all_rows.insert_range(5 << 32..(5 << 32) + 5);
+    let new_rows = zone_spans(&[(5, 0..5)]);
     assert_eq!(
         stored_null_stats(updated_store.as_ref()).await,
-        (vec![4, 2, 3, 4, 1], Some(all_rows))
+        (
+            vec![0, 0, 0, 4, 1],
+            store_null_bitmap.then(|| new_rows.clone())
+        )
     );
+    let updated = ZoneMapIndex::load(updated_store, None, &LanceCache::no_cache(), false, version)
+        .await
+        .unwrap();
+    assert_eq!(public_null_counts(&updated), vec![0, 0, 0, 4, 1]);
+    all_rows |= &new_rows;
+    let result = updated
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(result, expected(all_rows));
+}
+
+/// A zone over a Null-typed column whose offsets have a gap, as when a row was
+/// deleted before the index was built, spans more offsets than it has rows.
+/// Its null count is the number of rows, and that count stays the same in the
+/// file, in the stats API and through an incremental update.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_null_type_zone_with_offset_gap_keeps_its_null_count(
+    #[values(false, true)] store_null_bitmap: bool,
+) {
+    let tmpdir = TempObjDir::default();
+    let store = local_store(&tmpdir);
+    let schema = null_type_batch(0, 0..1).schema();
+    let gapped = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(arrow_array::NullArray::new(3)),
+            Arc::new(UInt64Array::from(vec![0, 2, 3])),
+        ],
+    )
+    .unwrap();
+    ZoneMapIndexPlugin::train_zonemap_index(
+        null_type_stream(vec![gapped, null_type_batch(1, 0..2)]),
+        store.as_ref(),
+        Some(ZoneMapIndexBuilderParams::new(4).with_null_bitmap(store_null_bitmap)),
+        &NoopIndexBuildProgress,
+    )
+    .await
+    .unwrap();
+    let mut null_rows = RowAddrTreeMap::from_iter([0, 2, 3]);
+    null_rows.insert_range(1 << 32..(1 << 32) + 2);
+    assert_eq!(
+        stored_null_stats(store.as_ref()).await,
+        (vec![3, 2], store_null_bitmap.then(|| null_rows.clone()))
+    );
+
+    let index = ZoneMapIndex::load(
+        store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(public_null_counts(&index), vec![3, 2]);
+    let lengths = index.zones_as_batch().unwrap();
+    let lengths = lengths
+        .column_by_name("zone_length")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(lengths, vec![4, 2]);
+    // Offset 1 is in the span; the deletion mask removes it from results.
+    let spans = zone_spans(&[(0, 0..4), (1, 0..2)]);
+    let result = index
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    if store_null_bitmap {
+        assert_eq!(result, SearchResult::exact(spans));
+    } else {
+        assert_eq!(result, SearchResult::at_most(spans));
+    }
+
+    let updated_dir = TempObjDir::default();
+    let updated_store = local_store(&updated_dir);
+    index
+        .update(
+            null_type_stream(vec![null_type_batch(2, 0..3)]),
+            updated_store.as_ref(),
+            None,
+        )
+        .await
+        .unwrap();
+    null_rows.insert_range(2 << 32..(2 << 32) + 3);
+    assert_eq!(
+        stored_null_stats(updated_store.as_ref()).await,
+        (vec![3, 2, 3], store_null_bitmap.then_some(null_rows))
+    );
+    let updated = ZoneMapIndex::load(
+        updated_store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(public_null_counts(&updated), vec![3, 2, 3]);
 }
 
 /// A `NullArray` has no validity buffer, so the seed must count its logical
