@@ -22,14 +22,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
+use datafusion::execution::memory_pool::MemoryReservation;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
-use lance_core::{
-    Error, Result,
-    utils::memory::{MemoryLease, MemoryReserver},
-};
+use lance_core::{Error, Result, utils::memory::MemoryReserver};
 use lance_datafusion::resources::{
-    DataFusionMemoryReserver, flat_batch_allowance, flat_batch_retained_bytes, retain_batch_owner,
+    DataFusionMemoryReserver, flat_batch_allowance, retain_batch_backing,
 };
 use lance_encoding::decoder::DecodeResources;
 use lance_file::reader::{ReadEstimate, ReadEstimates};
@@ -803,10 +801,10 @@ impl UnitAdmission {
                     })?;
                 let lease = resources
                     .pool
-                    .reserve_lease("strict scan decoded backing", allowance)?;
+                    .reserve_backing("strict scan decoded backing", allowance)?;
                 Ok(DecodedBacking {
                     pool: resources.pool.clone(),
-                    lease: Arc::new(Mutex::new(lease)),
+                    lease: Arc::new(Mutex::new(Some(lease))),
                 })
             })
             .transpose()?;
@@ -829,7 +827,7 @@ impl UnitAdmission {
 
 struct DecodedBacking {
     pool: Arc<DataFusionMemoryReserver>,
-    lease: Arc<Mutex<Box<dyn MemoryLease>>>,
+    lease: Arc<Mutex<Option<MemoryReservation>>>,
 }
 
 /// The memory reserved for decoding one unit: its pages and decoded data,
@@ -910,12 +908,13 @@ impl UnitReservation {
                 batch.num_rows()
             )));
         }
-        backing
+        let lease = backing
             .lease
             .lock()
             .map_err(|_| Error::internal("scan backing lease poisoned"))?
-            .try_shrink(flat_batch_retained_bytes(&batch)?)?;
-        retain_batch_owner(batch, backing.lease.clone())
+            .take()
+            .ok_or_else(|| Error::internal("scan backing lease was already transferred"))?;
+        retain_batch_backing(lease, batch)
     }
 
     /// A reader for the blob payloads of the unit's batches, which are
