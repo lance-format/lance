@@ -165,6 +165,20 @@ impl DataFile {
         }
     }
 
+    /// Whether `other` names the same physical file with the same layout.
+    ///
+    /// Compares identity fields only. `file_size_bytes` is a cache that scans
+    /// can populate in place, and `file_metadata_size_bytes` is an advisory
+    /// hint, so neither tells two descriptions of one file apart.
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.fields == other.fields
+            && self.column_indices == other.column_indices
+            && self.file_major_version == other.file_major_version
+            && self.file_minor_version == other.file_minor_version
+            && self.base_id == other.base_id
+    }
+
     pub fn new_legacy_from_fields(
         path: impl Into<String>,
         fields: Vec<i32>,
