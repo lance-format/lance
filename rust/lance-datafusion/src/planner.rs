@@ -741,14 +741,14 @@ impl Planner {
         }
     }
 
-    /// The schema a function is planned against when relations are enabled, so
-    /// that its arguments read columns as [`Self::column`] does: every field once
-    /// under each relation a compound identifier in `function` starts with, so
+    /// The schema DataFusion plans `expr` against when relations are enabled,
+    /// so that it reads columns as [`Self::column`] does: every field once
+    /// under each relation a compound identifier in `expr` starts with, so
     /// `relation.column` is that relation's column, and once under DataFusion's
     /// unnamed table, which makes an unqualified name an unqualified column.
-    fn relation_qualified_schema(&self, function: &SQLExpr) -> Result<DFSchema> {
+    fn relation_qualified_schema(&self, expr: &SQLExpr) -> Result<DFSchema> {
         let mut relations = BTreeSet::new();
-        let _ = visit_expressions(function, |expr| {
+        let _ = visit_expressions(expr, |expr| {
             if let SQLExpr::CompoundIdentifier(idents) = expr
                 && let [relation, _, ..] = idents.as_slice()
             {
@@ -1274,7 +1274,11 @@ impl Planner {
     pub(crate) fn rewrite_filter_lambdas(&self, filter: &mut SQLExpr) -> Result<()> {
         crate::udf::rewrite_element_lambdas(filter, |list| {
             let expr = self.parse_sql_expr(list)?;
-            let schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+            let schema = if self.enable_relations {
+                self.relation_qualified_schema(list)?
+            } else {
+                DFSchema::try_from(self.schema.as_ref().clone())?
+            };
             Ok(expr.get_type(&schema)?)
         })
     }

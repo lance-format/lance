@@ -909,13 +909,12 @@ fn struct_of_x(xs: Vec<i64>) -> ArrayRef {
     ))
 }
 
-/// Conditions over nested fields, inside function calls and in lambdas keep
-/// resolving on the indexed join, as they did before: `s` and `tags` are in
-/// the source, `a` is not. Rows 3 and 4 satisfy each condition; rows 1 and 2
-/// do not.
+/// Conditions over nested fields, inside function calls and in lambdas
+/// resolve with and without the index: `s` and `tags` are in the source, `a`
+/// is not. Rows 3 and 4 satisfy each condition; rows 1 and 2 do not.
 #[rstest::rstest]
 #[tokio::test]
-async fn test_indexed_update_if_nested_and_function_forms(
+async fn test_update_if_nested_and_function_forms(
     #[values(
         "target.s.x > 2",
         "coalesce(target.s.x, 0) > 2",
@@ -924,6 +923,7 @@ async fn test_indexed_update_if_nested_and_function_forms(
         "coalesce(target.a, 0) > 25"
     )]
     condition: &str,
+    #[values(false, true)] use_index: bool,
 ) {
     let target_tags = single_tag_lists(&["miss", "miss", "miss", "hit", "hit", "hit"]);
     let schema = Arc::new(Schema::new(vec![
@@ -975,6 +975,7 @@ async fn test_indexed_update_if_nested_and_function_forms(
         .unwrap()
         .when_matched(WhenMatched::update_if(&ds, condition).unwrap())
         .when_not_matched(WhenNotMatched::DoNothing)
+        .use_index(use_index)
         .try_build()
         .unwrap()
         .execute_reader(RecordBatchIterator::new([Ok(source)], source_schema))
