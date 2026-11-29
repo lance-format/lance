@@ -696,7 +696,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_row_id_index_is_not_shared_without_a_generation_token() {
+    async fn test_row_id_index_without_e_tag_is_cached() {
         let batch = sequence_batch(0..10);
         let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
         let write_params = WriteParams {
@@ -706,18 +706,10 @@ mod test {
         let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
             .await
             .unwrap();
-        // Without an e-tag the version-only key could alias a dataset recreated
-        // at the same URI, so the index must be built privately, never cached.
         dataset.table_state.manifest_location.e_tag = None;
-        let session = dataset.session();
-        let entries_before = session.index_cache_stats().await.num_entries;
         let first = get_row_id_index(&dataset).await.unwrap().unwrap();
         let second = get_row_id_index(&dataset).await.unwrap().unwrap();
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(
-            session.index_cache_stats().await.num_entries,
-            entries_before
-        );
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(
             second.get(9).unwrap(),
             Some(RowAddress::new_from_parts(0, 9))
@@ -1012,8 +1004,9 @@ mod test {
     /// dropped and recreated at the same URI restarts them at 0 while sharing the
     /// cache namespace of its predecessor (see #7645). The two generations must
     /// still be told apart.
+    #[rstest]
     #[tokio::test]
-    async fn test_row_ids_recreate_at_same_uri() {
+    async fn test_row_ids_recreate_at_same_uri(#[values(false, true)] has_e_tag: bool) {
         let temp_dir = lance_core::utils::tempfile::TempStrDir::default();
         let tmp_path = &temp_dir;
         // Shared so the cache stays warm across the drop, as it would for a host
@@ -1034,7 +1027,10 @@ mod test {
             }
         };
 
-        let dataset = write(0..100).await;
+        let mut dataset = write(0..100).await;
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let sequence = load_row_id_sequence(&dataset, &dataset.manifest.fragments[0])
             .await
             .unwrap();
@@ -1056,7 +1052,10 @@ mod test {
 
         // Shorter than the dataset it replaces, so a stale hit is observable: an
         // equal-length sequence would be byte-identical and harmless.
-        let dataset = write(0..60).await;
+        let mut dataset = write(0..60).await;
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         assert_eq!(dataset.manifest.fragments[0].id, 0);
 
         let sequence = load_row_id_sequence(&dataset, &dataset.manifest.fragments[0])

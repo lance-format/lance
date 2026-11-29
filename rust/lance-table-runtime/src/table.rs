@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -16,13 +17,14 @@ use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, StorageOptions, StorageOptionsAccessor, WrappingObjectStore,
 };
 use lance_table::feature_flags::ensure_can_read_manifest;
-use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
+use lance_table::format::{BasePath, DataFile, Fragment, Manifest, pb};
 use lance_table::io::{
     commit::{CommitHandler, ManifestLocation, VERSIONS_DIR},
     manifest::read_manifest,
 };
 use lance_table::transaction::Transaction;
 use object_store::path::Path;
+use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
@@ -71,6 +73,8 @@ pub struct TableState {
     pub uri: String,
     pub base: Path,
     pub manifest_location: ManifestLocation,
+    row_visibility_fingerprint: Arc<OnceLock<String>>,
+    is_manifest_view: bool,
     pub(crate) session: Arc<TableSession>,
     pub(crate) index_cache: LanceCache,
     // Keep the incarnation opened by this handle; the name may later be reused.
@@ -109,6 +113,8 @@ impl TableState {
             base,
             uri,
             manifest_location,
+            row_visibility_fingerprint: Default::default(),
+            is_manifest_view: false,
             session,
             index_cache,
             commit_handler,
@@ -138,6 +144,7 @@ impl TableState {
         self.update_fragment_and_base_state(current, &manifest);
         *current = manifest;
         self.manifest_location = manifest_location;
+        self.is_manifest_view = false;
     }
 
     fn update_fragment_and_base_state(&mut self, current: &Manifest, new: &Manifest) {
@@ -145,6 +152,58 @@ impl TableState {
             self.clear_base_object_stores();
         }
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
+        self.row_visibility_fingerprint = Default::default();
+    }
+
+    /// Scope caches for row visibility and stable row addresses to this snapshot.
+    ///
+    /// An e-tag identifies the published manifest. If the store did not return one
+    /// (or this is a derived view), use the manifest fields that determine the
+    /// row layout, deletion vectors, and stable row IDs.
+    pub fn row_visibility_cache<'a>(
+        &'a self,
+        manifest: &Manifest,
+        cache: &'a LanceCache,
+    ) -> (Cow<'a, LanceCache>, Option<&'a str>) {
+        if !self.is_manifest_view
+            && let Some(e_tag) = self.manifest_location.e_tag.as_deref()
+        {
+            return (Cow::Borrowed(cache), Some(e_tag));
+        }
+        let fingerprint = self.row_visibility_fingerprint.get_or_init(|| {
+            let mut hash = blake3::Hasher::new();
+            let mut write_bytes = |bytes: &[u8]| {
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            };
+            write_bytes(self.object_store.store_prefix.as_bytes());
+            write_bytes(self.base.as_ref().as_bytes());
+            write_bytes(&manifest.timestamp_nanos.to_le_bytes());
+            write_bytes(
+                manifest
+                    .transaction_file
+                    .as_deref()
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            write_bytes(&[u8::from(manifest.uses_stable_row_ids())]);
+            let mut bases = manifest.base_paths.iter().collect::<Vec<_>>();
+            bases.sort_unstable_by_key(|(id, _)| **id);
+            write_bytes(&(bases.len() as u64).to_le_bytes());
+            for (id, base) in bases {
+                write_bytes(&id.to_le_bytes());
+                write_bytes(base.path.as_bytes());
+                write_bytes(&[u8::from(base.is_dataset_root)]);
+            }
+            for fragment in manifest.fragments.iter() {
+                let mut fragment = pb::DataFragment::from(fragment);
+                // Arbitrary metadata is unordered and does not affect these caches.
+                fragment.metadata.clear();
+                write_bytes(&fragment.encode_to_vec());
+            }
+            format!("row-visibility:{}", hash.finalize().to_hex())
+        });
+        (Cow::Owned(cache.with_key_prefix(fingerprint)), None)
     }
 }
 
@@ -175,6 +234,7 @@ impl<'a> TableView<'a> {
     pub fn with_manifest_view(&self, manifest: Arc<Manifest>) -> Table {
         let mut state = self.state.clone();
         state.update_fragment_and_base_state(self.manifest, &manifest);
+        state.is_manifest_view = true;
         Table::from_parts(state, manifest, self.refs.clone())
     }
 
