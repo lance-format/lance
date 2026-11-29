@@ -165,18 +165,30 @@ impl Stores {
                 }
                 // At capacity, evict locally. Displace another shard's
                 // residents only for an object that cannot fit even by itself.
-                for offset in 1..shares.len() {
-                    let remaining = weight.saturating_sub(shares[target] + borrowed);
-                    if remaining == 0 {
-                        break;
-                    }
-                    let donor = (target + offset) % shares.len();
-                    let take = shares[donor].min(remaining);
-                    if take > 0 {
-                        shares[donor] -= take;
-                        self.stores[donor].set_capacity(shares[donor].max(1));
-                        borrowed += take;
-                        reclaimed = true;
+                let shortfall = weight.saturating_sub(shares[target] + borrowed);
+                if shortfall > 0 {
+                    // Shrinking a store evicts whole entries. Prefer a donor that
+                    // can cover the shortfall by displacing a single resident.
+                    // Otherwise collect from the ring as for a full-budget entry.
+                    let first = (1..shares.len())
+                        .find(|offset| {
+                            let donor = (target + offset) % shares.len();
+                            shares[donor] >= shortfall && self.stores[donor].len() == 1
+                        })
+                        .unwrap_or(1);
+                    for offset in first..shares.len() {
+                        let donor = (target + offset) % shares.len();
+                        let remaining = weight - (shares[target] + borrowed);
+                        let take = shares[donor].min(remaining);
+                        if take > 0 {
+                            shares[donor] -= take;
+                            self.stores[donor].set_capacity(shares[donor].max(1));
+                            borrowed += take;
+                            reclaimed = true;
+                        }
+                        if take == remaining {
+                            break;
+                        }
                     }
                 }
                 if borrowed > 0 {
@@ -277,6 +289,66 @@ mod tests {
 
     use super::*;
     use crate::cache::{CacheBackend, QuickCacheBackend};
+
+    async fn insert_weight(backend: &QuickCacheBackend, byte: u8, weight: usize) {
+        let key = InternalCacheKey::from_bytes([byte; 16]);
+        backend
+            .insert(&key, Arc::new(byte), weight - 16, None)
+            .await;
+        assert!(backend.peek_resident(&key).await);
+    }
+
+    #[tokio::test]
+    async fn large_admission_preserves_colliding_residents_when_one_donor_suffices() {
+        let backend = QuickCacheBackend::build(1024, 4, true);
+        for (byte, weight) in [(1, 128), (5, 128), (2, 256), (3, 256)] {
+            insert_weight(&backend, byte, weight).await;
+        }
+        insert_weight(&backend, 0, 500).await;
+        for byte in [0, 1, 5, 3] {
+            assert!(
+                backend
+                    .peek_resident(&InternalCacheKey::from_bytes([byte; 16]))
+                    .await
+            );
+        }
+        assert_eq!(backend.size_bytes().await, 1012);
+        assert_eq!(backend.num_entries().await, 4);
+    }
+
+    #[tokio::test]
+    async fn large_admission_can_skip_two_undersized_singletons() {
+        let backend = QuickCacheBackend::build(1024, 4, true);
+        for (byte, weight) in [(3, 384), (1, 256), (2, 256)] {
+            insert_weight(&backend, byte, weight).await;
+        }
+        insert_weight(&backend, 0, 480).await;
+        for byte in [1, 2] {
+            assert!(
+                backend
+                    .peek_resident(&InternalCacheKey::from_bytes([byte; 16]))
+                    .await
+            );
+        }
+        assert_eq!(backend.size_bytes().await, 992);
+    }
+
+    #[tokio::test]
+    async fn full_budget_entry_can_still_displace_multiple_donors_and_resize() {
+        let backend = QuickCacheBackend::build(1024, 4, true);
+        for byte in [1, 5, 2, 6, 3, 7] {
+            insert_weight(&backend, byte, 128).await;
+        }
+        insert_weight(&backend, 0, 1024).await;
+        assert_eq!(backend.size_bytes().await, 1024);
+        assert_eq!(backend.num_entries().await, 1);
+        backend.set_capacity(0);
+        assert_eq!(backend.num_entries().await, 0);
+        backend.set_capacity(1024);
+        insert_weight(&backend, 0, 1024).await;
+        insert_weight(&backend, 0, 96).await;
+        assert_eq!(backend.size_bytes().await, 96);
+    }
 
     #[tokio::test]
     async fn donor_payload_is_dropped_after_admission_and_shard_unlock() {
