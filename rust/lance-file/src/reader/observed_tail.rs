@@ -188,13 +188,14 @@ fn check_offsets(
         let payload_len = le(chunk.get(2..2 + word_size)?)?;
         let payload = chunk.get(8..8usize.checked_add(payload_len)?)?;
         let offset_len = num_values.checked_add(1)?.checked_mul(4)?;
-        let mut offsets = payload.get(..offset_len)?.chunks_exact(4);
-        let mut prev = le(offsets.next()?)?;
+        let (offsets, _) = payload.get(..offset_len)?.as_chunks::<4>();
+        let (first, offsets) = offsets.split_first()?;
+        let mut prev = u32::from_le_bytes(*first) as usize;
         if prev != offset_len {
             return None;
         }
         for bytes in offsets {
-            let next = le(bytes)?;
+            let next = u32::from_le_bytes(*bytes) as usize;
             if next > payload.len() {
                 return None;
             }
