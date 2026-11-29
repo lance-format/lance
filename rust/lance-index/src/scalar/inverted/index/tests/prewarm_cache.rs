@@ -36,6 +36,9 @@ impl CacheBackend for SerializedPostingCache {
     async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
         self.metadata.as_ref()?.get_resident(key).await
     }
+    fn supports_non_promoting_reads(&self) -> bool {
+        true
+    }
     async fn get_without_promotion(
         &self,
         key: &InternalCacheKey,
