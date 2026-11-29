@@ -88,6 +88,25 @@ struct DecodedFileNames {
     encode_for_read: bool,
 }
 
+/// Rewrite the listed files of `dir` to locations that reopen them.
+///
+/// PrefixStore may have removed only part of the displayed parent, and file reads use the
+/// directory that the caller passed to this store.
+fn restore_file_locations(result: &mut ListResult, dir: &Path) {
+    let Some(names) = result.extensions.remove::<DecodedFileNames>() else {
+        return;
+    };
+    for file in &mut result.objects {
+        if let Some(name) = file.location.parts().next_back() {
+            file.location = if names.encode_for_read {
+                dir.clone().join(name.as_ref())
+            } else {
+                dir.clone().join(name)
+            };
+        }
+    }
+}
+
 // Local disks tend to do fine with a few threads
 // Note: the number of threads here also impacts the number of files
 // we need to read in some situations.  So keeping this at 8 keeps the
@@ -2432,20 +2451,7 @@ impl ObjectStore {
     /// [`ListResult::objects`].
     pub async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let mut result = self.inner.list_with_delimiter(prefix).await?;
-        if let Some(names) = result.extensions.remove::<DecodedFileNames>() {
-            // PrefixStore may have removed only part of the displayed parent.
-            // File reads use the directory that the caller passed to this store.
-            let dir = prefix.cloned().unwrap_or_default();
-            for file in &mut result.objects {
-                if let Some(name) = file.location.parts().next_back() {
-                    file.location = if names.encode_for_read {
-                        dir.clone().join(name.as_ref())
-                    } else {
-                        dir.clone().join(name)
-                    };
-                }
-            }
-        }
+        restore_file_locations(&mut result, prefix.unwrap_or(&Path::default()));
         Ok(result)
     }
 

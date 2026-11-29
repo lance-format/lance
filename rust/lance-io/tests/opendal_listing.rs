@@ -13,7 +13,7 @@ use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use object_store::prefix::PrefixStore;
 use rstest::rstest;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -98,6 +98,77 @@ async fn test_mounted_page_resumes_after_directory_marker(
         assert_eq!(page.result.objects.len(), 1);
         assert_eq!(page.result.objects[0].location.filename(), Some(expected));
         assert!(page.result.common_prefixes.is_empty());
+        token = page.page_token;
+    }
+    assert!(token.is_none());
+}
+
+#[rstest]
+#[case::single(&["mount~1/part%23one"])]
+#[case::nested(&["mount~1", "part%23one"])]
+#[tokio::test]
+async fn test_mounted_pages_return_reopenable_locations(#[case] mounts: &[&str]) {
+    let server = MockServer::start().await;
+    let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+    for name in ["July%20report.json", "b.json"] {
+        xml.push_str(&format!(
+            "<Contents><Key>mount~1/part#one/{name}</Key>\
+             <LastModified>2026-07-01T00:00:00Z</LastModified><Size>1</Size></Contents>"
+        ));
+    }
+    xml.push_str("</ListBucketResult>");
+    Mock::given(method("GET"))
+        .and(query_param("prefix", "mount~1/part#one/"))
+        .and(query_param("delimiter", "/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(xml))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let files = [
+        ("July%20report.json", "July%2520report.json", "july"),
+        ("b.json", "b.json", "b"),
+    ];
+    for (_, encoded, body) in files {
+        Mock::given(method("GET"))
+            .and(path_regex(format!("/{}$", encoded.replace('.', "\\."))))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.as_bytes().to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let (store, _) = opendal_s3(&server).await;
+    let mut mounted = ObjectStore::memory();
+    mounted.inner = store.inner.clone();
+    for mount in mounts {
+        mounted.inner = Arc::new(PrefixStore::new(
+            mounted.inner,
+            Path::parse(*mount).unwrap(),
+        ));
+    }
+    let mut token = None;
+    for (name, _, body) in files {
+        let page = mounted
+            .read_dir_page(
+                Path::default(),
+                ReadDirOptions {
+                    page_token: token,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.result.objects.len(), 1);
+        let location = &page.result.objects[0].location;
+        assert_eq!(location, &Path::default().join(name));
+        let bytes = mounted
+            .inner
+            .get(location)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), body.as_bytes());
         token = page.page_token;
     }
     assert!(token.is_none());
