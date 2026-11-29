@@ -17,7 +17,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::object_store::ObjectStore;
-use lance_linalg::distance::{DistanceType, dot_u8::dot_u8_u64, l2_u8::l2_u8_u64};
+use lance_linalg::distance::{DistanceType, L2, dot_u8::dot_u8_u64, l2_u8::l2_u8_u64};
 use lance_table::format::SelfDescribingFileReader;
 use num_traits::AsPrimitive;
 use object_store::path::Path;
@@ -32,7 +32,10 @@ use crate::{
     vector::{
         SQ_CODE_COLUMN,
         quantizer::{QuantizerMetadata, QuantizerStorage},
-        storage::{DistCalculator, DistanceCalculatorOptions, QueryResidual, VectorStore},
+        storage::{
+            DistCalculator, DistanceCalculatorOptions, QueryResidual, VectorStore,
+            visit_selected_vectors,
+        },
         transform::Transformer,
     },
 };
@@ -217,10 +220,9 @@ impl ScalarQuantizationStorage {
     /// We did not check out of range in this call. But the out of range will
     /// panic once you access the data in the last [SQStorageChunk].
     fn chunk(&self, id: u32) -> (u32, &SQStorageChunk) {
-        match self.offsets.binary_search(&id) {
-            Ok(o) => (self.offsets[o], &self.chunks[o]),
-            Err(o) => (self.offsets[o - 1], &self.chunks[o - 1]),
-        }
+        // Empty chunks share their starting offset with the next chunk.
+        let index = self.offsets.partition_point(|&start| start <= id) - 1;
+        (self.offsets[index], &self.chunks[index])
     }
 
     pub async fn load(
@@ -624,6 +626,43 @@ impl<'a> SQDistCalculator<'a> {
         }
     }
 
+    fn score_batch(&self, codes: &[u8], dim: usize, scores: &mut [f32]) {
+        let Some(query) = &self.query_dot else {
+            u8::l2_pair_batch_into(self.query_sq_code.as_slice(), codes, dim, scores);
+            for score in scores {
+                *score *= self.scale;
+            }
+            return;
+        };
+        if let SQDotQuery::Values { values, sum } = query {
+            // Keep independent rows in separate lanes so vectorization retains
+            // the per-row accumulation order of dot_distance.
+            const LANES: usize = 4;
+            let query = values.as_slice();
+            let bias = self.lower_bound * *sum;
+            let (groups, tail) = scores.as_chunks_mut::<LANES>();
+            let (body, rest) = codes.split_at(groups.len() * LANES * dim);
+            for (rows, group) in body.chunks_exact(LANES * dim).zip(groups) {
+                let mut sums = [-0.0; LANES];
+                for (d, &q) in query.iter().take(dim).enumerate() {
+                    for lane in 0..LANES {
+                        sums[lane] += rows[lane * dim + d] as f32 * q;
+                    }
+                }
+                for (out, dot) in group.iter_mut().zip(sums) {
+                    *out = 1.0 - (bias + self.value_scale * dot);
+                }
+            }
+            for (row, out) in rest.chunks_exact(dim).zip(tail) {
+                *out = self.dot_distance(row);
+            }
+        } else {
+            for (row, out) in codes.chunks_exact(dim).zip(scores) {
+                *out = self.dot_distance(row);
+            }
+        }
+    }
+
     fn dot_distance(&self, sq_code: &[u8]) -> f32 {
         let query = self
             .query_dot
@@ -670,34 +709,43 @@ impl DistCalculator for SQDistCalculator<'_> {
         }
     }
 
-    fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
-        let query_sq_code = self.query_sq_code.as_slice();
-        match self.storage.distance_type {
-            DistanceType::L2 | DistanceType::Cosine => self
-                .storage
-                .chunks
+    fn try_visit_selected_distances(
+        &self,
+        mut offsets: &[u32],
+        _scratch: &mut Vec<f32>,
+        mut visit: impl FnMut(u32, f32),
+    ) -> bool {
+        while let Some(&first) = offsets.first() {
+            let (base, chunk) = self.storage.chunk(first);
+            let end = base as usize + chunk.len();
+            let count = offsets
                 .iter()
-                .flat_map(|c| {
-                    c.sq_codes
-                        .values()
-                        .chunks_exact(c.dim())
-                        .map(|sq_codes| l2_u8_u64(sq_codes, query_sq_code) as f32)
-                })
-                .map(|dist| dist * self.scale)
-                .collect(),
-            DistanceType::Dot => self
-                .storage
-                .chunks
-                .iter()
-                .flat_map(|c| {
-                    c.sq_codes
-                        .values()
-                        .chunks_exact(c.dim())
-                        .map(|sq_codes| self.dot_distance(sq_codes))
-                })
-                .collect(),
-            _ => panic!("We should not reach here: sq distance can only be L2 or Dot"),
+                .take_while(|&&id| id >= base && (id as usize) < end)
+                .count();
+            let (selected, next) = offsets.split_at(count);
+            let dim = chunk.dim();
+            visit_selected_vectors(
+                chunk.sq_codes.values(),
+                dim,
+                base,
+                selected,
+                |codes, scores| self.score_batch(codes, dim, scores),
+                &mut visit,
+            );
+            offsets = next;
         }
+        true
+    }
+
+    fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
+        let mut scores = vec![0.0; self.storage.len()];
+        let mut remaining = scores.as_mut_slice();
+        for chunk in &self.storage.chunks {
+            let (out, tail) = remaining.split_at_mut(chunk.len());
+            self.score_batch(chunk.sq_codes.values(), chunk.dim(), out);
+            remaining = tail;
+        }
+        scores
     }
 
     #[allow(unused_variables)]
@@ -783,6 +831,47 @@ mod tests {
             ),
         ]));
         RecordBatch::try_new(schema, vec![Arc::new(row_ids), Arc::new(code_arr)]).unwrap()
+    }
+
+    #[rstest::rstest]
+    fn selected_distances_match_pairs_across_chunks(
+        #[values(DistanceType::L2, DistanceType::Cosine, DistanceType::Dot)] metric: DistanceType,
+    ) {
+        let storage = ScalarQuantizationStorage::try_new(
+            8,
+            metric,
+            -1.4..2.1,
+            [
+                create_record_batch(900..980),
+                create_record_batch(0..0),
+                create_record_batch(200..530),
+            ],
+            None,
+        )
+        .unwrap();
+        let query = Arc::new(Float32Array::from_iter_values(
+            (0..64).map(|i| (i as f32 * 0.37).sin()),
+        ));
+        let calc = storage.dist_calculator(query, 0.0);
+        let mut ids: Vec<_> = (0..158).filter(|id| id % 11 != 3).collect();
+        ids.extend((160..405).step_by(3));
+        ids.extend([80, 79, 80, 409]);
+        let expected: Vec<_> = ids
+            .iter()
+            .map(|&id| (id, calc.distance(id).to_bits()))
+            .collect();
+        let mut actual = Vec::new();
+        assert!(
+            calc.try_visit_selected_distances(&ids, &mut Vec::new(), |id, score| actual
+                .push((id, score.to_bits())))
+        );
+        assert_eq!(actual, expected);
+        let all = calc.distance_all(8);
+        assert!(
+            expected
+                .iter()
+                .all(|&(id, score)| all[id as usize].to_bits() == score)
+        );
     }
 
     #[test]
