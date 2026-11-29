@@ -40,7 +40,7 @@ use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, MetricsSet, Time};
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future};
-use lance_arrow::RecordBatchExt;
+use lance_arrow::{DataTypeExt, RecordBatchExt};
 use lance_core::datatypes::{Field, OnMissing, Schema as LanceSchema, format_field_path_minimal};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::futures::FinallyStreamExt;
@@ -177,6 +177,8 @@ impl EvaluatedIndex {
 /// A fragment along with ranges of row offsets to read
 struct ScopedFragmentRead {
     fragment: Arc<FileFragment>,
+    // Physical offsets selected before coalescing reads across small holes.
+    selected_offsets: Option<Arc<RoaringBitmap>>,
     ranges: Vec<Range<u64>>,
     projection: Arc<Projection>,
     // `projection` plus the columns the filter needs
@@ -1055,6 +1057,8 @@ impl FilteredReadStream {
             }) as u32
         });
         let projection = Arc::new(options.projection.clone());
+        let vector_block_rows =
+            options.vector_rows_per_block(dataset.table_state.object_store.block_size());
         let mut scoped_fragments = Vec::new();
         let table = Arc::new(dataset.table_view().to_table());
         // Read projection and physical filter for each distinct filter, keyed by
@@ -1087,13 +1091,25 @@ impl FilteredReadStream {
                     }
                 };
 
+                let mut ranges = ranges.clone();
+                // A full predicate with no per-fragment recheck means the
+                // planned offsets already satisfy it. Uncovered fragments
+                // still evaluate the full predicate on their ordinary read.
+                let selected_offsets = if physical_filter.is_none() && ranges.len() > 1 {
+                    vector_block_rows
+                        .and_then(|rows| Self::coalesce_vector_ranges(&mut ranges, rows))
+                } else {
+                    None
+                };
+
                 scoped_fragments.push(ScopedFragmentRead {
                     fragment: Arc::new(FileFragment::from_table(
                         dataset.clone(),
                         table.clone(),
                         fragment.clone(),
                     )),
-                    ranges: ranges.clone(),
+                    ranges,
+                    selected_offsets,
                     projection: projection.clone(),
                     read_projection,
                     with_deleted_rows: options.with_deleted_rows,
@@ -1108,6 +1124,39 @@ impl FilteredReadStream {
         }
 
         Ok(scoped_fragments)
+    }
+
+    /// Merge ranges that touch the same or adjacent I/O blocks, or leave only
+    /// one untouched block between them. A contiguous read then costs at most
+    /// one extra block for each avoided seek. Distant sparse hits stay separate.
+    fn coalesce_vector_ranges(
+        ranges: &mut Vec<Range<u64>>,
+        block_rows: u64,
+    ) -> Option<Arc<RoaringBitmap>> {
+        if block_rows == 0 {
+            return None;
+        }
+        ranges.retain(|range| !range.is_empty());
+        ranges.sort_unstable_by_key(|range| range.start);
+        let close = |end: u64, start: u64| start / block_rows <= (end - 1) / block_rows + 2;
+        if !ranges.windows(2).any(|w| close(w[0].end, w[1].start)) {
+            return None;
+        }
+        let mut selected = RoaringBitmap::new();
+        let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+        for range in ranges.drain(..) {
+            // Inclusive upper bound also admits the last u32 physical offset.
+            selected.insert_range(range.start as u32..=(range.end - 1) as u32);
+            if let Some(last) = merged.last_mut()
+                && close(last.end, range.start)
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        *ranges = merged;
+        Some(Arc::new(selected))
     }
 
     /// Apply index to a fragment and apply skip/take to matched ranges if possible
@@ -1648,7 +1697,10 @@ impl FilteredReadStream {
             bare_read_schema
         };
         let mut frag_read_config = fragment_read_task.frag_read_config();
-        if has_blob_v2_binary {
+        let selected_offsets = fragment_read_task.selected_offsets.take();
+        let drop_row_addr =
+            !fragment_read_task.read_projection.with_row_addr && !has_blob_v2_binary;
+        if has_blob_v2_binary || selected_offsets.is_some() {
             frag_read_config = frag_read_config.with_row_address(true);
         }
         let mut fragment_reader = fragment_read_task
@@ -1700,6 +1752,27 @@ impl FilteredReadStream {
                         }
                     })
                     .boxed();
+                let batch_fut = if let Some(selected) = selected_offsets.clone() {
+                    batch_fut
+                        .and_then(move |batch| async move {
+                            let addresses = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+                            let mask = BooleanArray::from_iter(
+                                addresses
+                                    .iter()
+                                    .map(|addr| addr.map(|a| selected.contains(a as u32))),
+                            );
+                            let filtered =
+                                arrow_select::filter::filter_record_batch(&batch, &mask)?;
+                            if drop_row_addr {
+                                Ok(filtered.drop_column(ROW_ADDR)?)
+                            } else {
+                                Ok(filtered)
+                            }
+                        })
+                        .boxed()
+                } else {
+                    batch_fut
+                };
                 if materialize_blob_v2_binary {
                     let dataset = dataset.clone();
                     let output_read_schema = output_read_schema.clone();
@@ -1989,6 +2062,29 @@ pub struct FilteredReadOptions {
 }
 
 impl FilteredReadOptions {
+    /// Recognize fragment-scoped vector + row-id reads, including KNN residuals,
+    /// using the same options available on a remote executor.
+    fn vector_rows_per_block(&self, block_bytes: usize) -> Option<u64> {
+        if self.fragments.is_none()
+            || self.full_filter.is_none()
+            || self.with_deleted_rows
+            || !self.projection.with_row_id
+        {
+            return None;
+        }
+        let schema = self.projection.to_bare_schema();
+        let [field] = schema.fields.as_slice() else {
+            return None;
+        };
+        let data_type = field.data_type();
+        if !matches!(data_type, arrow_schema::DataType::FixedSizeList(_, _)) {
+            return None;
+        }
+        block_bytes
+            .checked_div(data_type.byte_width_opt()?)
+            .map(|n| n as u64)
+    }
+
     /// Create a basic full scan of the dataset
     ///
     /// This will read all data, without any filters, and will read all
@@ -6110,6 +6206,22 @@ mod tests {
             let col = batch.column(0).as_primitive::<UInt32Type>();
             assert_eq!(col.value(0), 7, "Expected a=7 but got a={}", col.value(0));
         }
+    }
+
+    #[test]
+    fn vector_read_coalesces_nearby_matches_and_preserves_offsets() {
+        let mut sparse = vec![0..1, 32..33, 1024..1026];
+        assert!(FilteredReadStream::coalesce_vector_ranges(&mut sparse, 8).is_none());
+        assert_eq!(sparse, [0..1, 32..33, 1024..1026]);
+
+        let last = u64::from(u32::MAX);
+        let mut clustered = vec![65..66, 2..3, 17..19, last..last + 1];
+        let selected = FilteredReadStream::coalesce_vector_ranges(&mut clustered, 8).unwrap();
+        assert_eq!(clustered, [2..19, 65..66, last..last + 1]);
+        assert_eq!(
+            selected.iter().collect::<Vec<_>>(),
+            [2, 17, 18, 65, u32::MAX]
+        );
     }
 
     #[test]

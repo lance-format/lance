@@ -2116,6 +2116,23 @@ async fn test_knn_residual_partial_scalar_coverage(#[values(false, true)] stable
         batch["i"].as_primitive::<Int32Type>().values(),
         &[421, 402, 1]
     );
+
+    // The first residual fragment has two live hits separated by nonmatches and
+    // a deletion. Read through the holes while preserving the scalar selection.
+    let mut scan = ds.dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 10)
+        .unwrap()
+        .nprobes(2)
+        .refine(1)
+        .filter("i IN (1, 402, 403, 407, 421, 422)")
+        .unwrap()
+        .prefilter(true)
+        .project(&["i"])
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut ids = batch["i"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 402, 407, 421, 422]);
 }
 
 #[rstest]
