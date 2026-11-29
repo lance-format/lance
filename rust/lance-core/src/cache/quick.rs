@@ -5,6 +5,8 @@
 //! A hit takes a shard read lock, clones the cached value, and marks it as
 //! accessed. There is no read-operation channel or inline eviction work.
 
+mod shared;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -100,13 +102,7 @@ impl quick_cache::Lifecycle<InternalCacheKey, QuickEntry> for EntryLifecycle {
 pub struct QuickCacheBackend {
     #[cfg(test)]
     priority_snapshot_pause: Option<(std::sync::Barrier, std::sync::Barrier)>,
-    cache: quick_cache::sync::Cache<
-        InternalCacheKey,
-        QuickEntry,
-        EntryWeighter,
-        quick_cache::DefaultHashBuilder,
-        EntryLifecycle,
-    >,
+    cache: shared::Stores,
     capacity: AtomicUsize,
     metrics: Arc<BackendCounters>,
     generation: AtomicU64,
@@ -179,7 +175,7 @@ impl QuickCacheBackend {
         {
             return Some(value.entry);
         }
-        self.cache.get(key).map(|v| v.entry)
+        self.cache.store(key).get(key).map(|v| v.entry)
     }
 
     /// Create a backend holding up to `capacity` bytes of weighted entries
@@ -217,23 +213,26 @@ impl QuickCacheBackend {
     }
 
     fn with_shards(capacity: usize, shards: usize) -> Self {
+        Self::build(capacity, shards, false)
+    }
+
+    /// Create a weighted index cache with independent lookup shards and a
+    /// shared admission budget. Large entries can borrow another shard's
+    /// idle share. A fitting working set can use the entire configured budget.
+    ///
+    /// ```
+    /// use lance_core::cache::QuickCacheBackend;
+    /// let cache = QuickCacheBackend::with_shared_capacity(8 << 30);
+    /// ```
+    pub fn with_shared_capacity(capacity: usize) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let shards = cpus.min(64).next_power_of_two();
+        Self::build(capacity, shards, true)
+    }
+
+    fn build(capacity: usize, shards: usize, shared: bool) -> Self {
         let metrics = Arc::new(BackendCounters::new(CacheBackendKind::Quick, true));
-        // Floor protects the shard count from quick_cache's items-per-shard
-        // heuristic; ceiling bounds pre-allocation.
-        let estimated_items = (capacity / ESTIMATED_AVG_ENTRY_BYTES).clamp(shards * 32, 1_000_000);
-        let options = quick_cache::OptionsBuilder::new()
-            .estimated_items_capacity(estimated_items)
-            .weight_capacity(capacity as u64)
-            .shards(shards)
-            .build()
-            // Only errors when weight/item capacity is missing; both are set.
-            .expect("quick_cache options");
-        let cache = quick_cache::sync::Cache::with_options(
-            options,
-            EntryWeighter,
-            Default::default(),
-            EntryLifecycle(metrics.clone()),
-        );
+        let cache = shared::Stores::new(capacity, shards, shared, &metrics);
         Self {
             #[cfg(test)]
             priority_snapshot_pause: None,
@@ -291,7 +290,7 @@ impl QuickCacheBackend {
         priority: u8,
         generation: u64,
     ) {
-        self.cache.remove(&key);
+        self.cache.store(&key).remove(&key);
         let (dropped, replaced) = {
             let mut entries = self.priority.lock().unwrap_or_else(|e| e.into_inner());
             if self.generation.load(Ordering::Acquire) != generation {
@@ -313,6 +312,7 @@ impl QuickCacheBackend {
                     // snapshot with a new value or single-flight placeholder.
                     if self
                         .cache
+                        .store(&key)
                         .remove_if(&key, |current| current.submission_id == value.submission_id)
                         .is_none()
                     {
@@ -411,7 +411,10 @@ impl QuickCacheBackend {
             );
             return;
         }
-        let removals = self.cache.insert_with_lifecycle(*key, item);
+        let weight = quick_cache::Weighter::weight(&EntryWeighter, key, &item);
+        let removals = self.cache.admit(key, weight, || {
+            self.cache.store(key).insert_with_lifecycle(*key, item)
+        });
         removals.finish(&self.metrics, Some((*key, submission_id)));
     }
 
@@ -433,7 +436,7 @@ impl QuickCacheBackend {
             return Ok((value.entry, true));
         }
         let generation = self.generation.load(Ordering::Acquire);
-        match self.cache.get_value_or_guard_async(key).await {
+        match self.cache.store(key).get_value_or_guard_async(key).await {
             Ok(value) => Ok((value.entry, true)),
             Err(guard) => {
                 let (entry, size_bytes) = loader.await?;
@@ -449,7 +452,11 @@ impl QuickCacheBackend {
                     submission_id,
                     type_name,
                 };
-                match guard.insert_with_lifecycle(item.clone()) {
+                let weight = quick_cache::Weighter::weight(&EntryWeighter, key, &item);
+                match self
+                    .cache
+                    .admit(key, weight, || guard.insert_with_lifecycle(item.clone()))
+                {
                     Ok(removals) => {
                         if priority > 0 || self.priority_active.load(Ordering::Acquire) {
                             self.admit_priority(*key, item, priority, generation);
@@ -522,22 +529,19 @@ impl CacheBackend for QuickCacheBackend {
     }
 
     async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
-        self.priority
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .or_else(|| self.cache.get(key))
-            .map(|r| r.entry)
+        self.get_entry(key, None)
     }
 
     /// Membership checks only: priority stamps and quick_cache's reference
     /// bits stay unchanged, so a probed entry is evicted as if never probed.
     async fn peek_resident(&self, key: &InternalCacheKey) -> bool {
-        self.priority
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(key)
-            || self.cache.contains_key(key)
+        (self.priority_active.load(Ordering::Acquire)
+            && self
+                .priority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(key))
+            || self.cache.store(key).contains_key(key)
     }
 
     async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
@@ -664,7 +668,10 @@ impl CacheBackend for QuickCacheBackend {
     }
 
     fn max_entry_bytes(&self) -> Option<u64> {
-        Some((self.capacity.load(Ordering::Acquire) / self.cache.num_shards()) as u64)
+        Some(
+            self.cache
+                .max_entry_bytes(self.capacity.load(Ordering::Acquire)),
+        )
     }
 
     fn set_capacity(&self, capacity: usize) -> crate::Result<()> {
@@ -931,7 +938,7 @@ mod tests {
         let victim = InternalCacheKey::from_bytes([9; 16]);
         let peeked = cold_victim_after(false).await;
         assert_eq!(peeked.peek_tier(&victim).await, CacheTier::Absent);
-        assert!(!peeked.cache.contains_key(&victim));
+        assert!(!peeked.cache.store(&victim).contains_key(&victim));
 
         // A real access sets the reference bit, so the same victim survives.
         let touched = cold_victim_after(true).await;
@@ -1002,7 +1009,7 @@ mod tests {
             let backend = QuickCacheBackend::with_capacity(capacity);
             assert_eq!(
                 backend.max_entry_bytes(),
-                Some((capacity / backend.cache.num_shards()) as u64)
+                Some((capacity / backend.num_shards()) as u64)
             );
         }
     }
@@ -1166,6 +1173,40 @@ mod tests {
             assert_eq!(cache.num_entries().await, expected_entries);
             assert!(cache.size_bytes().await <= TEST_CAPACITY);
         }
+    }
+
+    #[tokio::test]
+    async fn shared_capacity_keeps_skewed_partitions_and_respects_resize() {
+        let cache = QuickCacheBackend::build(1024, 4, true);
+        assert_eq!(cache.num_shards(), 4);
+        let colliding = keys_in_shard(&cache, 0, 3);
+        let other = keys_in_shard(&cache, 3, 1)[0];
+
+        // Three different objects in one lookup shard consume more than
+        // three quarters of the total budget. The fourth fills it exactly.
+        let loads = AtomicUsize::new(0);
+        for _ in 0..2 {
+            for (id, (key, bytes)) in colliding.iter().zip([400, 240, 112]).enumerate() {
+                load_declared_value(&cache, key, id, bytes, &loads).await;
+            }
+            load_declared_value(&cache, &other, 3, 208, &loads).await;
+        }
+        assert_eq!(loads.load(Ordering::Relaxed), 4);
+        assert_eq!(cache.size_bytes().await, 1024);
+
+        // Replacing the largest entry needs only its incremental weight.
+        cache
+            .insert(&colliding[0], Arc::new(7usize), 400, None)
+            .await;
+        assert_eq!(cache.num_entries().await, 4);
+        cache.set_capacity(0);
+        assert_eq!(cache.size_bytes().await, 0);
+        cache.set_capacity(1024);
+        cache.insert(&other, Arc::new(8usize), 1008, None).await;
+        assert!(cache.peek_resident(&other).await);
+        assert_eq!(cache.size_bytes().await, 1024);
+        cache.set_capacity(1023);
+        assert_eq!(cache.size_bytes().await, 0);
     }
 
     #[tokio::test]
@@ -1438,7 +1479,7 @@ mod tests {
             submission_id,
             type_name: None,
         };
-        backend.cache.insert(key, entry(1));
+        backend.cache.store(&key).insert(key, entry(1));
 
         std::thread::scope(|scope| {
             let transition = scope.spawn(|| {
@@ -1446,15 +1487,17 @@ mod tests {
             });
             let (snapshotted, resume) = backend.priority_snapshot_pause.as_ref().unwrap();
             snapshotted.wait();
-            backend.cache.remove(&key);
+            backend.cache.store(&key).remove(&key);
             let guard = if is_loading {
                 Some(
-                    futures::executor::block_on(backend.cache.get_value_or_guard_async(&key))
-                        .err()
-                        .unwrap(),
+                    futures::executor::block_on(
+                        backend.cache.store(&key).get_value_or_guard_async(&key),
+                    )
+                    .err()
+                    .unwrap(),
                 )
             } else {
-                backend.cache.insert(key, entry(3));
+                backend.cache.store(&key).insert(key, entry(3));
                 None
             };
             resume.wait();
