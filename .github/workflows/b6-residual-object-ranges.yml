@@ -1,0 +1,27 @@
+name: B6 residual object-store ranges
+on:
+  push:
+    branches: [diag/b6-residual-object-ranges-ci]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04-8x
+    timeout-minutes: 75
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: 41b67bdcca2db5c1c1932460579899f535a8f281
+      - uses: actions-rust-lang/setup-rust-toolchain@a0b538fa0b742a6aa35d6e2c169b4bd06d225a98
+      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc,cargo-nextest
+      - name: Verify object-store and local fragment range selection
+        run: |
+          cargo nextest run --cargo-profile ci --locked -p lance --lib \
+            -E 'test(vector_read_coalesces_nearby_matches_and_preserves_offsets) | test(dispersed_vector_matches_stream_only_across_occupied_windows) | test(vector_offset_selection_handles_contiguous_gapped_and_nullable_addresses) | test(scoped_fragments_share_one_scheduler_per_base)'
