@@ -31,6 +31,7 @@ use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::ExecutionStatsCallback;
 use lance_datafusion::projection::ProjectionPlan;
 use lance_file::reader::FileReaderOptions;
+use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::{
@@ -46,6 +47,7 @@ use crate::dataset::fragment_slice::FragmentSlice;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
 use crate::io::exec::knn::QUERY_INDEX_COL;
+use crate::io::exec::utils::estimated_bytes_per_row;
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
@@ -591,6 +593,9 @@ impl Scanner {
     }
 
     /// Set the target batch size in bytes.
+    ///
+    /// Without an explicit batching setting, V2.1+ scans target 16 MiB for
+    /// projections estimated to exceed that size at the default row count.
     ///
     /// When set, the scanner will produce batches whose total size in bytes
     /// is approximately this value. When a row-based `batch_size` is also set,
@@ -1490,6 +1495,36 @@ impl Scanner {
         self
     }
 
+    // Keep narrow scans on their row batching path. For wide projections, the
+    // byte target flows through decoding, split-column reads and late takes.
+    fn automatic_batch_size_bytes(&self) -> Option<u64> {
+        const TARGET_BYTES: u64 = 16 * 1024 * 1024;
+        if self.strict_batch_size
+            || self.batch_size.is_some()
+            || get_default_batch_size().is_some()
+            || matches!(
+                self.dataset
+                    .manifest()
+                    .data_storage_format
+                    .lance_file_format(),
+                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
+            )
+        {
+            return None;
+        }
+        let schema = self.projection_plan.physical_projection.to_arrow_schema();
+        if schema.fields().is_empty() {
+            return None;
+        }
+        let row_width =
+            estimated_bytes_per_row(&schema, self.dataset.schema(), &Default::default());
+        // A materialized blob or unmeasured dictionary has no reliable width.
+        let rows = self.get_batch_size() as f64;
+        row_width
+            .is_none_or(|width| width * rows > TARGET_BYTES as f64)
+            .then_some(TARGET_BYTES)
+    }
+
     /// Compute the resolved file reader options, merging the scanner's explicit
     /// `file_reader_options`, the dataset-level defaults, and the `batch_size_bytes`
     /// setting.
@@ -1501,17 +1536,16 @@ impl Scanner {
                 .as_deref()
                 .cloned()
         });
-        match (base, self.batch_size_bytes) {
-            (Some(mut opts), Some(bsb)) => {
-                opts.batch_size_bytes = Some(bsb);
-                Some(opts)
-            }
-            (Some(opts), None) => Some(opts),
-            (None, Some(bsb)) => Some(FileReaderOptions {
-                batch_size_bytes: Some(bsb),
-                ..Default::default()
-            }),
-            (None, None) => None,
+        let budget = self
+            .batch_size_bytes
+            .or_else(|| base.as_ref().and_then(|options| options.batch_size_bytes))
+            .or_else(|| self.automatic_batch_size_bytes());
+        if let Some(budget) = budget {
+            let mut options = base.unwrap_or_default();
+            options.batch_size_bytes = Some(budget);
+            Some(options)
+        } else {
+            base
         }
     }
 

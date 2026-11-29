@@ -807,6 +807,49 @@ async fn test_batch_size() {
 }
 
 #[tokio::test]
+async fn automatic_byte_batches_follow_the_projected_width() {
+    let dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "wide",
+            array::rand_vec::<Float32Type>(Dimension::from(1024)),
+        )
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(4))
+        .await
+        .unwrap();
+    let mut scanner = dataset.scan();
+    scanner.filter("id >= 0").unwrap();
+    for (column, expected) in [("wide", Some(16 * 1024 * 1024)), ("id", None)] {
+        scanner.project(&[column]).unwrap();
+        let plan = scanner.create_plan().await.unwrap();
+        assert_eq!(
+            find_filtered_read(plan.as_ref())
+                .unwrap()
+                .options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|options| options.batch_size_bytes),
+            expected,
+        );
+        assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 8);
+    }
+    scanner
+        .project(&["wide"])
+        .unwrap()
+        .batch_size(3)
+        .strict_batch_size(true);
+    let rows = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .map_ok(|batch| batch.num_rows())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(rows, [3, 3, 2]);
+}
+
+#[tokio::test]
 async fn test_batch_size_bytes_across_data_files() {
     let num_rows = 300;
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
