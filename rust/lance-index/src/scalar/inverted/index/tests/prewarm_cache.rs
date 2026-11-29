@@ -9,18 +9,41 @@ use lance_core::cache::{
     CacheBackend, CacheEntry, InternalCacheKey, MokaCacheBackend, QuickCacheBackend,
 };
 
-/// Keep only serialized values so a reopened reader cannot accidentally reuse
+/// Keep postings serialized so a reopened reader cannot accidentally reuse
 /// the original in-memory grouping state or posting objects.
 #[derive(Debug, Default)]
 struct SerializedPostingCache {
     entries: Mutex<HashMap<InternalCacheKey, (bytes::Bytes, usize)>>,
     write_barrier: Option<Arc<tokio::sync::Barrier>>,
     position_writes: std::sync::atomic::AtomicUsize,
+    metadata: Option<QuickCacheBackend>,
+    promotions: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
 impl CacheBackend for SerializedPostingCache {
     async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
+        if codec.is_none() {
+            return self.metadata.as_ref()?.get(key, None).await;
+        }
+        let bytes = self.entries.lock().await.get(key)?.0.clone();
+        if let Some(metadata) = &self.metadata {
+            self.promotions.fetch_add(1, Ordering::Relaxed);
+            metadata.clear().await;
+        }
+        codec?.deserialize(&bytes).hit()
+    }
+    async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
+        self.metadata.as_ref()?.get_resident(key).await
+    }
+    async fn get_without_promotion(
+        &self,
+        key: &InternalCacheKey,
+        codec: Option<CacheCodec>,
+    ) -> Option<CacheEntry> {
+        if codec.is_none() {
+            return self.get_resident(key).await;
+        }
         let bytes = self.entries.lock().await.get(key)?.0.clone();
         codec?.deserialize(&bytes).hit()
     }
@@ -40,9 +63,14 @@ impl CacheBackend for SerializedPostingCache {
             barrier.wait().await;
         }
         if let Some(codec) = codec {
+            if let Some(metadata) = &self.metadata {
+                metadata.clear().await;
+            }
             let mut bytes = Vec::new();
             codec.serialize(&entry, &mut bytes).unwrap();
             self.entries.lock().await.insert(*key, (bytes.into(), size));
+        } else if let Some(metadata) = &self.metadata {
+            metadata.insert(key, entry, size, None).await;
         }
     }
     async fn get_or_insert<'a>(
@@ -60,9 +88,16 @@ impl CacheBackend for SerializedPostingCache {
     }
     async fn clear(&self) {
         self.entries.lock().await.clear();
+        if let Some(metadata) = &self.metadata {
+            metadata.clear().await;
+        }
     }
     async fn num_entries(&self) -> usize {
         self.entries.lock().await.len()
+            + match &self.metadata {
+                Some(metadata) => metadata.num_entries().await,
+                None => 0,
+            }
     }
     async fn size_bytes(&self) -> usize {
         self.entries
@@ -70,7 +105,11 @@ impl CacheBackend for SerializedPostingCache {
             .await
             .values()
             .map(|(_, size)| size)
-            .sum()
+            .sum::<usize>()
+            + match &self.metadata {
+                Some(metadata) => metadata.size_bytes().await,
+                None => 0,
+            }
     }
 }
 
@@ -1167,6 +1206,87 @@ async fn test_prewarm_streams_in_chunks_with_positions(
             before.warm.loads_succeeded
         ),
         "residency diagnostics must not record load or warm activity"
+    );
+}
+
+#[rstest::rstest]
+#[case::postings(false)]
+#[case::positions(true)]
+#[tokio::test]
+async fn test_prewarm_restores_metadata_after_persistent_posting_pressure(
+    #[case] with_position: bool,
+) {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let params = InvertedIndexParams::default()
+        .with_position(with_position)
+        .format_version(InvertedListFormatVersion::V3);
+    let format = params.resolved_format_version();
+    for partition_id in 0..4_u64 {
+        let mut builder = InnerBuilder::new_with_format_version(
+            partition_id,
+            with_position,
+            TokenSetFormat::default(),
+            format,
+        );
+        builder.tokens.get_or_add(&format!("token_{partition_id}"));
+        let mut posting = PostingListBuilder::new_with_posting_tail_codec(
+            with_position,
+            format.posting_tail_codec(),
+        );
+        for doc_id in 0..64_u32 {
+            let positions = if with_position {
+                PositionRecorder::Position(vec![0].into())
+            } else {
+                PositionRecorder::Count(1)
+            };
+            posting.add(doc_id, positions);
+            builder.docs.append(partition_id * 1_000 + doc_id as u64, 1);
+        }
+        builder.posting_lists.push(posting);
+        builder.write(store.as_ref()).await.unwrap();
+    }
+    write_test_metadata(&store, (0..4).collect(), params).await;
+    let backend = Arc::new(SerializedPostingCache {
+        metadata: Some(QuickCacheBackend::with_capacity(64 * 1024)),
+        ..Default::default()
+    });
+    let cache = Arc::new(LanceCache::with_backend(backend.clone()));
+    let index = InvertedIndex::load(store, None, cache.as_ref())
+        .await
+        .unwrap();
+    let options = FtsPrewarmOptions {
+        with_position,
+        ..Default::default()
+    };
+    for attempt in 0..2 {
+        if attempt != 0 {
+            backend.metadata.as_ref().unwrap().clear().await;
+        }
+        let result = index.prewarm_with_options_result(&options).await.unwrap();
+        assert!(result.fully_resident);
+        assert!(index.partitions.iter().all(|part| part.docs.query_ready()));
+        let promotions = backend.promotions.load(Ordering::Relaxed);
+        assert!(
+            index
+                .prewarm_residency_result(with_position)
+                .await
+                .fully_resident
+        );
+        assert_eq!(backend.promotions.load(Ordering::Relaxed), promotions);
+        assert!(index.partitions.iter().all(|part| part.docs.query_ready()));
+        assert!(backend.metadata.as_ref().unwrap().size_bytes().await <= 64 * 1024);
+    }
+    backend.entries.lock().await.clear();
+    assert!(
+        !index
+            .prewarm_residency_result(with_position)
+            .await
+            .fully_resident
     );
 }
 
