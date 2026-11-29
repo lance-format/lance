@@ -531,18 +531,11 @@ fn bench_assign_row_ids(c: &mut Criterion) {
                             Some(dataset.manifest.as_ref()),
                             vec![],
                             "txn",
-                            &ManifestBuildConfig {
-                                auto_set_feature_flags: false,
-                                timestamp_nanos: 0,
-                                use_stable_row_ids: true,
-                                use_legacy_format: None,
-                                storage_format: None,
-                                disable_transaction_file: true,
-                                migration_next_row_id: None,
-                                activate_non_reusable_field_ids: false,
-                                clustering_definitions: None,
-                                spilled_row_lineage: Default::default(),
-                            },
+                            &ManifestBuildConfig::new()
+                                .with_auto_set_feature_flags(false)
+                                .with_timestamp_nanos(0)
+                                .with_use_stable_row_ids(true)
+                                .with_disable_transaction_file(true),
                         )
                         .unwrap();
                     std::hint::black_box(manifest);
