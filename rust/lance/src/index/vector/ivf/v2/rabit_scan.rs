@@ -338,11 +338,11 @@ impl RabitScanContext {
         let (index, sign) = tokio::try_join!(
             self.index.load_sub_index(partition_id, io.clone()),
             self.storage()
-                .load_sign_stage(partition_id, self.cache(), io),
+                .load_fast_sign_stage(partition_id, self.cache(), io),
         )?;
-        if sign.row_ids().any(|&id| id == RowAddress::TOMBSTONE_ROW) {
+        let Some(sign) = sign else {
             return Ok(None);
-        }
+        };
         let mut entry = PartitionEntry::new(index, sign);
         entry.cache_whole_partition = false;
         let entry = Arc::new(entry);

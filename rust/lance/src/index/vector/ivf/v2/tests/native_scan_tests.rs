@@ -465,6 +465,14 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
     let native = lazy_index(&original);
     let mut planes = Vec::new();
     for partition in 0..4 {
+        assert!(
+            native
+                .storage
+                .load_fast_sign_stage(partition, &native.raw_cache, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
         for plane in 0..2 {
             planes.push(
                 native
@@ -556,6 +564,18 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
                 .load_sign_stage(partition, &native.raw_cache, None)
                 .await
                 .unwrap();
+            let fast = native
+                .storage
+                .load_fast_sign_stage(partition, &native.raw_cache, None)
+                .await
+                .unwrap();
+            let eager_rows = native
+                .load_query_partition(partition, &NoOpMetricsCollector)
+                .await
+                .unwrap()
+                .storage
+                .len();
+            assert_eq!(fast.is_some(), eager_rows == sign.len());
             assert_eq!(sign.len(), planes[partition * 2].0.num_rows());
             assert_eq!(
                 sign.row_ids().next().map(std::ptr::from_ref),
