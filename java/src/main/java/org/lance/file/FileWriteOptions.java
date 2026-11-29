@@ -32,7 +32,8 @@ public class FileWriteOptions {
   /**
    * Returns the total column-data buffering budget.
    *
-   * <p>The budget is divided evenly across top-level columns. An empty value uses 8 MiB per column.
+   * <p>The V2.1+ writer divides this across cache-owning encoders. Its default is up to 8 MiB
+   * per encoder and 128 MiB per file writer.
    */
   public Optional<Long> getDataCacheBytes() {
     return dataCacheBytes;

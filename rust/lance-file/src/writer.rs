@@ -43,7 +43,8 @@ pub struct FileWriterOptions {
     ///
     /// This is an aggregate budget divided evenly across the cache-owning field
     /// encoders, including encoders nested inside structs, lists, and maps.
-    /// The default is 8 MiB per cache owner.
+    /// V2.1+ defaults to up to 8 MiB per cache owner and 128 MiB per file writer.
+    /// V2.0 defaults to 8 MiB per column.
     pub data_cache_bytes: Option<u64>,
     /// A best-effort maximum encoded page size.
     pub max_page_bytes: Option<u64>,

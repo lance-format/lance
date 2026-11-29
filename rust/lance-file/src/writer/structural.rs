@@ -43,6 +43,10 @@ const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
 // retained as a best-effort memory bound and is not a grammar decision.
 const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 
+// Wider schemas share this target across their encoders. Small schemas keep
+// the usual per-column page target to avoid delaying their first page.
+const DEFAULT_DATA_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
 // Total in-memory budget for serialized page metadata before spill.
 const DEFAULT_SPILL_BUFFER_LIMIT: usize = 256 * 1024;
 
@@ -424,17 +428,19 @@ impl EncodingPipeline {
     }
 
     pub fn encoding_options(&self, schema: &Schema) -> EncodingOptions {
-        let cache_bytes_per_column = if let Some(data_cache_bytes) = self.options.data_cache_bytes {
-            let cache_owners = schema
-                .fields
-                .iter()
-                .map(crate::reader::structural::physical_column_count)
-                .sum::<usize>()
-                .max(1);
-            data_cache_bytes / cache_owners as u64
-        } else {
-            8 * 1024 * 1024
-        };
+        let cache_owners = schema
+            .fields
+            .iter()
+            .map(crate::reader::structural::physical_column_count)
+            .sum::<usize>()
+            .max(1) as u64;
+        let cache_bytes_per_column = self.options.data_cache_bytes.map_or_else(
+            || {
+                let page_target = EncodingOptions::default().cache_bytes_per_column;
+                page_target.min(DEFAULT_DATA_CACHE_BYTES / cache_owners)
+            },
+            |budget| budget / cache_owners,
+        );
         let max_page_bytes = self.options.max_page_bytes.unwrap_or_else(|| {
             std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
                 .map(|value| {
@@ -1028,6 +1034,23 @@ mod tests {
             error.to_string().contains("`changed`"),
             "should name the offending child: {error}"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::narrow(2, 8 * 1024 * 1024)]
+    #[case::wide(256, 512 * 1024)]
+    fn default_cache_budget_counts_nested_encoders(#[case] children: usize, #[case] target: u64) {
+        let fields = (0..children)
+            .map(|i| ArrowField::new(format!("child{i}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        let schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "nested",
+            DataType::Struct(fields.into()),
+            true,
+        )]))
+        .unwrap();
+        let options = EncodingPipeline::new(FileWriterOptions::default()).encoding_options(&schema);
+        assert_eq!(options.cache_bytes_per_column, target);
     }
 
     #[test]

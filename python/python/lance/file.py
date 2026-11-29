@@ -589,8 +589,8 @@ class LanceFileWriter:
             is not specified and no data is written then the write will fail.
         data_cache_bytes: int
             Total bytes to buffer for column data before writing pages. The
-            budget is divided evenly across top-level columns. By default,
-            each column uses 8 MiB.
+            V2.1+ divides the budget across cache-owning encoders. Its default
+            is up to 8 MiB per encoder and 128 MiB per file writer.
         version: str
             The version of the file format to write.  If not specified then
             the latest stable version will be used.  Newer versions are more

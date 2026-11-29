@@ -351,8 +351,7 @@ pub struct CompactionOptions {
 
     /// How many bytes to use for buffering column data.
     ///
-    /// The budget is divided evenly across columns. The default is 8 MiB per
-    /// column.
+    /// The budget is divided across cache-owning encoders in each output file.
     /// See [`lance_file::writer::FileWriterOptions::data_cache_bytes`].
     pub data_cache_bytes: Option<u64>,
 }

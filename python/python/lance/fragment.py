@@ -1645,8 +1645,8 @@ def write_fragments(
         object stores.
     data_cache_bytes : int, optional
         Total bytes to buffer for column data before writing pages. The budget
-        is divided evenly across top-level columns. If not set, the current
-        file writer uses 8 MiB per column. Ignored for legacy V1 files.
+        is divided across cache-owning encoders. For V2.1+ the default is up to
+        8 MiB per encoder and 128 MiB per file writer. Ignored for legacy V1 files.
     max_page_bytes : int, optional
         Best-effort maximum page size in bytes. If not set, the current file
         writer uses its configured default. Ignored for legacy V1 files.
