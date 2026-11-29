@@ -369,6 +369,11 @@ impl CountFromMaskExec {
         let (metadata_count, fragments_covered) = if let Some(RowAddrMask::AllowList(rows)) =
             &prefilter
         {
+            // Historic manifests may contain duplicate physical IDs. Their count
+            // intersection chooses the last descriptor while find_fragment can
+            // choose the first. Keep the existing reader for these manifests.
+            let safe_metadata = dataset.manifest.writer_version.is_some()
+                && dataset.fragment_bitmap().len() == dataset.fragments().len() as u64;
             let mut metadata_count = 0;
             let mut remaining = RoaringBitmap::new();
             for (&id, selection) in rows.iter() {
@@ -384,7 +389,7 @@ impl CountFromMaskExec {
                 };
                 // Old manifests can have untrusted physical lengths. Retain the existing
                 // intersection when either the physical length or live count is unknown.
-                if dataset.manifest.writer_version.is_some()
+                if safe_metadata
                     && let Some(n) = fragment.physical_rows
                     && (matches!(selection, RowAddrSelection::Full)
                         || matches!(selection, RowAddrSelection::Partial(offsets)
@@ -895,6 +900,45 @@ mod tests {
         assert!(
             result.is_err(),
             "must propagate the missing selected deletion object"
+        );
+    }
+
+    #[tokio::test]
+    async fn count_legacy_duplicate_and_unknown_metadata() {
+        let fixture = make_fixture().await;
+        let mut dataset = (*fixture.dataset).clone();
+        let mut all_first = RowAddrTreeMap::new();
+        all_first.insert_fragment(0);
+        let rows = Some(RowAddrMask::from_allowed(all_first));
+
+        // The historic address intersection resolves duplicate IDs using the
+        // last descriptor. Use different lengths so a lookup of the first fails.
+        let mut duplicate = dataset.clone();
+        let manifest = Arc::make_mut(&mut duplicate.manifest);
+        let fragments = Arc::make_mut(&mut manifest.fragments);
+        let mut last = fragments[0].clone();
+        last.physical_rows = Some(4);
+        fragments.push(last);
+        assert_eq!(
+            CountFromMaskExec::count_rows(Arc::new(duplicate), rows.clone(), None)
+                .await
+                .unwrap(),
+            4
+        );
+
+        // No stored deletion count: even a Full input needs the actual vector.
+        dataset.delete("ordered = 3").await.unwrap();
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        Arc::make_mut(&mut manifest.fragments)[0]
+            .deletion_file
+            .as_mut()
+            .unwrap()
+            .num_deleted_rows = None;
+        assert_eq!(
+            CountFromMaskExec::count_rows(Arc::new(dataset), rows, None)
+                .await
+                .unwrap(),
+            9
         );
     }
 
