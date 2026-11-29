@@ -957,12 +957,12 @@ impl Scanner {
             } else {
                 false
             };
-            let projection = self
-                .dataset
-                .empty_projection()
-                .with_row_id()
-                .union_column(&q.column, OnMissing::Error)?;
             let scan_node = if has_scalar_coverage {
+                let projection = self
+                    .dataset
+                    .empty_projection()
+                    .with_row_id()
+                    .union_column(&q.column, OnMissing::Error)?;
                 self.filtered_read(
                     filter_plan,
                     projection,
@@ -977,19 +977,17 @@ impl Scanner {
             } else {
                 // Fresh appends often have neither scalar nor vector coverage.
                 // Avoid evaluating the index again when it cannot prune this arm.
-                let projection = if let Some(expr) = &filter_plan.full_expr {
-                    projection
-                        .union_columns(Planner::column_names_in_expr(expr), OnMissing::Error)?
-                } else {
-                    projection
-                };
+                let mut columns = vec![q.column.clone()];
+                if let Some(expr) = &filter_plan.full_expr {
+                    columns.extend(Planner::column_names_in_expr(expr));
+                }
                 let scan = self.scan_fragments(
                     ScanOptions {
                         with_row_id: true,
                         ordered: false,
                         ..Default::default()
                     },
-                    Arc::new(projection.to_bare_schema()),
+                    Arc::new(self.dataset.schema().project(&columns)?),
                     fragments,
                     None,
                 );
