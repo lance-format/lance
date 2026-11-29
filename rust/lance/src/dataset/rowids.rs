@@ -417,6 +417,7 @@ mod test {
     use lance_table::format::RowIdMeta;
     use lance_table::rowids::{read_row_ids, segment::U64Segment};
 
+    use rstest::rstest;
     use std::ops::Range;
 
     use crate::dataset::{
