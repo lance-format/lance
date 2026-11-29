@@ -1113,6 +1113,14 @@ up and maintaining additional infrastructure.
 
 ## Choosing a data file version
 
+When writing 2.2 files, Lance can try a bounded dictionary for scalar pages
+whose sample contains repeats but predicts too many distinct values. This can
+reduce the size of interleaved categorical and numeric columns. The writer
+limits each extra attempt to 16,384 entries and 512 KiB of distinct value data,
+with up to four simultaneous attempts per process. Set
+`LANCE_ENCODING_BOUNDED_DICT=0` in each writer process to skip these extra
+attempts. Existing files use the encoding selected when they were written.
+
 `data_storage_version` selects the format of newly written data files. For an
 existing V2 dataset, an operation can select `"2.0"`, `"2.1"`, `"2.2"`, or `"2.3"`
 without rewriting the other files. The dataset's `data_storage_version` property
