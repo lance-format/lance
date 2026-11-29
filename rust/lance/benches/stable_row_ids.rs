@@ -164,9 +164,10 @@ fn report_manifest(label: &str, stable_row_ids: bool, dataset: &Dataset) {
 
 fn report_manifest_delta(label: &str, before: u64, dataset: &Dataset) {
     let after = dataset.manifest_location().size.unwrap_or(0);
+    // Signed: a manifest can shrink, and saturating to zero would hide it.
+    let delta = after as i64 - before as i64;
     println!(
-        "{label}: manifest_bytes={before}->{after} delta={} inline_row_id_bytes={}",
-        after.saturating_sub(before),
+        "{label}: manifest_bytes={before}->{after} delta={delta:+} inline_row_id_bytes={}",
         inline_row_id_bytes(dataset)
     );
 }
@@ -211,12 +212,26 @@ fn bench_cold_index_load(c: &mut Criterion) {
             0,
         ));
         let first_id = rt.block_on(sample_row_ids(&dataset, 1))[0];
+        // An index that resolves nothing still returns `Ok(None)`, so check the
+        // lookup once outside the timed loop. A cold load that builds an empty
+        // or wrong index would otherwise benchmark successfully.
+        let warm = rt.block_on(open_cold(dir.as_str()));
+        let warm_index = rt.block_on(get_row_id_index(&warm)).unwrap().unwrap();
+        let expected = warm_index
+            .get(first_id)
+            .expect("lookup does not fail")
+            .expect("the sampled id is live in a freshly written table");
         let name = format!("fragments={fragments}/rows_per_fragment={rows_per_fragment}");
         group.bench_function(&name, |b| {
             b.to_async(&rt).iter(|| async {
                 let dataset = open_cold(dir.as_str()).await;
                 let index = get_row_id_index(&dataset).await.unwrap().unwrap();
-                std::hint::black_box(index.get(first_id).unwrap());
+                let found = index
+                    .get(first_id)
+                    .expect("lookup does not fail")
+                    .expect("a cold index resolves the same id as a warm one");
+                assert_eq!(found, expected, "cold and warm lookups must agree");
+                std::hint::black_box(found);
             });
         });
     }
@@ -242,10 +257,30 @@ fn bench_take(c: &mut Criterion) {
             0,
         ));
         let projection = ProjectionRequest::from_columns(["value"], dataset.schema());
-        for count in [1, 100, 10_000] {
-            let rows = rt.block_on(dataset.count_rows(None)).unwrap();
-            let count = count.min(rows);
+        // Clamping can collapse several requested sizes onto the same value on a
+        // small fixture, and two benchmarks cannot share one Criterion id.
+        let rows = rt.block_on(dataset.count_rows(None)).unwrap();
+        let mut sizes = [1_usize, 100, 10_000]
+            .into_iter()
+            .map(|count| count.min(rows))
+            .collect::<Vec<_>>();
+        sizes.dedup();
+        for count in sizes {
             let ids = rt.block_on(sample_row_ids(&dataset, count));
+            // Check the untimed result once: a take that silently drops or
+            // reorders rows would otherwise benchmark the wrong work.
+            let probe = rt
+                .block_on(dataset.take_rows(&ids, projection.clone()))
+                .unwrap();
+            assert_eq!(probe.num_rows(), ids.len(), "take row count");
+            let expected = rt
+                .block_on(dataset.take_rows(&ids[..1], projection.clone()))
+                .unwrap();
+            assert_eq!(
+                probe.column(0).slice(0, 1).as_ref(),
+                expected.column(0).as_ref(),
+                "take returns the requested row first"
+            );
             group.throughput(Throughput::Elements(count as u64));
             group.bench_with_input(
                 BenchmarkId::new(if stable_row_ids { "stable" } else { "address" }, count),

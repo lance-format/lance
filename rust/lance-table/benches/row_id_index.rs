@@ -243,8 +243,6 @@ fn bench_creation(c: &mut Criterion) {
         );
     }
 
-    let rows_per_fragment = num_rows() / 100;
-    let deletions_per_fragment = rows_per_fragment.div_ceil(4);
     // This case measures `decompose_segment_with_deletions`, the per-row path
     // `RowIdIndex::new` takes when a fragment's deletions live in its
     // `DeletionVector` rather than in its row id sequence. Two library
@@ -257,44 +255,51 @@ fn bench_creation(c: &mut Criterion) {
     //   `BITMAP_THRESDHOLD` (5,000) deletions. Their lookups cost differently,
     //   so a case that crosses the threshold measures a different workload.
     //
-    // Fail loudly instead of silently measuring another path.
-    assert!(
-        num_rows() <= 1 << 20,
-        "BuildIndexWithDeletionVector measures the merged deletion path, which \
-         the build only chooses while it reads at most {} rows; lower \
-         BENCH_NUM_ROWS from {} to stay within that budget",
-        1 << 20,
-        num_rows()
-    );
-    assert!(
-        deletions_per_fragment < 5_000,
-        "BuildIndexWithDeletionVector expects a Set-backed DeletionVector, but \
-         {} deletions per fragment reach the {} entry bitmap threshold; lower \
-         BENCH_NUM_ROWS",
-        deletions_per_fragment,
-        5_000
-    );
-    let sequences = make_frag_sequences(num_rows(), 100, 0.0);
-    let with_deletion_vector = sequences
-        .iter()
-        .map(|(fragment_id, sequence)| {
-            let deletion_vector = DeletionVector::from_iter(
-                (0..rows_per_fragment)
-                    .step_by(4)
-                    .map(|offset| offset as u32),
-            );
-            assert!(
-                matches!(deletion_vector, DeletionVector::Set(_)),
-                "expected a Set-backed DeletionVector, got {deletion_vector:?}"
-            );
-            FragmentRowIdIndex {
-                fragment_id: *fragment_id,
-                row_id_sequence: sequence.clone(),
-                deletion_vector: Arc::new(deletion_vector),
-            }
-        })
-        .collect::<Vec<_>>();
+    // The fixture is built inside the benchmark closure, not before it: only
+    // then does `criterion` apply its case filter, so a run that selects another
+    // case never pays for this setup and never trips these limits. Building it
+    // eagerly here would make e.g. the published 10-million-row
+    // `row_id_index_batch` command fail on an assertion for a case it did not
+    // select.
     group.bench_function("BuildIndexWithDeletionVector", |b| {
+        let rows_per_fragment = num_rows() / 100;
+        let deletions_per_fragment = rows_per_fragment.div_ceil(4);
+        assert!(
+            num_rows() <= 1 << 20,
+            "BuildIndexWithDeletionVector measures the merged deletion path, \
+             which the build only chooses while it reads at most {} rows; lower \
+             BENCH_NUM_ROWS from {} to stay within that budget",
+            1 << 20,
+            num_rows()
+        );
+        assert!(
+            deletions_per_fragment < 5_000,
+            "BuildIndexWithDeletionVector expects a Set-backed DeletionVector, \
+             but {} deletions per fragment reach the {} entry bitmap threshold; \
+             lower BENCH_NUM_ROWS",
+            deletions_per_fragment,
+            5_000
+        );
+        let sequences = make_frag_sequences(num_rows(), 100, 0.0);
+        let with_deletion_vector = sequences
+            .iter()
+            .map(|(fragment_id, sequence)| {
+                let deletion_vector = DeletionVector::from_iter(
+                    (0..rows_per_fragment)
+                        .step_by(4)
+                        .map(|offset| offset as u32),
+                );
+                assert!(
+                    matches!(deletion_vector, DeletionVector::Set(_)),
+                    "expected a Set-backed DeletionVector, got {deletion_vector:?}"
+                );
+                FragmentRowIdIndex {
+                    fragment_id: *fragment_id,
+                    row_id_sequence: sequence.clone(),
+                    deletion_vector: Arc::new(deletion_vector),
+                }
+            })
+            .collect::<Vec<_>>();
         b.iter(|| std::hint::black_box(RowIdIndex::new(&with_deletion_vector).unwrap()));
     });
 
@@ -422,17 +427,39 @@ fn bench_apply_row_id(c: &mut Criterion) {
         total_num_rows: num_rows() as u32,
     };
 
+    // The address arm returns row addresses as row ids, so its only failure
+    // mode is an internal error; surface it instead of benchmarking a no-op.
     group.bench_function("ApplyRowId", |b| {
         let batch = batch.clone();
         b.iter(|| {
-            let _ = apply_row_id_and_deletes(batch.clone(), 0, 0, &config);
+            apply_row_id_and_deletes(batch.clone(), 0, 0, &config).unwrap();
         });
     });
 
+    // The stable arm decodes ids from `row_id_sequence`. Check the result once
+    // outside the timed loop: a wrong or empty column would otherwise still
+    // "benchmark" successfully.
     group.bench_function("ApplyStableRowId", |b| {
         let batch = batch.clone();
+        let expected: Vec<u64> = (0..num_rows()).collect();
+        let materialized = apply_row_id_and_deletes(batch.clone(), 0, 0, &stable_config).unwrap();
+        let row_ids = materialized
+            .column_by_name("_rowid")
+            .expect("stable arm materializes _rowid")
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("_rowid is a u64 column");
+        assert_eq!(row_ids.len(), expected.len(), "_rowid column row count");
+        assert!(
+            row_ids
+                .values()
+                .iter()
+                .copied()
+                .eq(expected.iter().copied()),
+            "_rowid column must reproduce the sequence"
+        );
         b.iter(|| {
-            let _ = apply_row_id_and_deletes(batch.clone(), 0, 0, &stable_config);
+            apply_row_id_and_deletes(batch.clone(), 0, 0, &stable_config).unwrap();
         });
     });
 
@@ -444,19 +471,34 @@ fn bench_get_many(c: &mut Criterion) {
     let fragments = std::env::var("BENCH_GET_MANY_FRAGMENTS")
         .map(|s| s.parse::<usize>().unwrap())
         .unwrap_or(100)
-        .min(rows);
-    let rows_per_fragment = rows.div_ceil(fragments);
+        .clamp(1, rows);
+    // Split the row ids into `fragments` nonempty ranges. Computing a fixed
+    // `rows.div_ceil(fragments)` stride instead leaves a reversed, empty range
+    // near the end whenever `fragments` does not divide `rows`, which silently
+    // registers empty fragments in the index.
+    let base = rows / fragments;
+    let remainder = rows % fragments;
+    let mut start = 0usize;
+    let mut spans: Vec<(u32, usize, usize)> = Vec::with_capacity(fragments);
     let fragments: Vec<_> = (0..fragments)
         .map(|fragment_id| {
-            let start = fragment_id * rows_per_fragment;
-            let end = (start + rows_per_fragment).min(rows);
+            let len = base + usize::from(fragment_id < remainder);
+            let end = start + len;
+            let sequence = RowIdSequence::from(start as u64..end as u64);
+            spans.push((fragment_id as u32, start, len));
+            start = end;
             FragmentRowIdIndex {
                 fragment_id: fragment_id as u32,
-                row_id_sequence: Arc::new(RowIdSequence::from(start as u64..end as u64)),
+                row_id_sequence: Arc::new(sequence),
                 deletion_vector: Arc::new(DeletionVector::default()),
             }
         })
         .collect();
+    assert_eq!(start, rows, "fragment ranges must cover every row");
+    assert!(
+        spans.iter().all(|(_, _, len)| *len > 0),
+        "every fragment must hold at least one row"
+    );
     let index = RowIdIndex::new(&fragments).unwrap();
 
     let default_sizes = [1_usize, 1_000, 10_000, 100_000, 1_000_000];
@@ -517,12 +559,19 @@ fn bench_get_many(c: &mut Criterion) {
             for keys in &batches {
                 let resolved = index.get_many(keys).unwrap();
                 for (key, address) in keys.iter().zip(&resolved) {
+                    // Ranges are uneven when `fragments` does not divide `rows`,
+                    // so locate the owning fragment instead of dividing by a
+                    // single stride.
                     let physical = *key as usize;
-                    let fragment = physical / rows_per_fragment;
-                    let offset = physical % rows_per_fragment;
+                    let (fragment_id, start, _) = spans
+                        .iter()
+                        .copied()
+                        .find(|(_, start, len)| physical >= *start && physical < start + len)
+                        .expect("key is inside exactly one fragment range");
+                    let offset = physical - start;
                     assert_eq!(
                         *address,
-                        Some(RowAddress::new_from_parts(fragment as u32, offset as u32))
+                        Some(RowAddress::new_from_parts(fragment_id, offset as u32))
                     );
                 }
             }
