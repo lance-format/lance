@@ -5064,3 +5064,53 @@ def test_fts_filter_vector_search(tmp_path):
 
     with pytest.raises(ValueError):
         scanner.to_table()
+
+
+def test_scanner_hnsw_uses_loaded_partition_beam(tmp_path):
+    import re
+    import subprocess
+    import sys
+
+    path = tmp_path / "hnsw.lance"
+    values = np.random.default_rng(42).standard_normal((512, 8)).astype("float32")
+    vectors = pa.FixedSizeListArray.from_arrays(values.ravel(), 8)
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(values)), "vector": vectors}), path
+    )
+    ds.create_index("vector", "IVF_HNSW_SQ", num_partitions=1)
+    ds.create_scalar_index("id", "BTREE")
+
+    # Trace the resolved native beam. Results alone can be identical at both beams.
+    trace = tmp_path / "trace.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import lance
+from lance.tracing import trace_to_chrome
+
+ds = lance.dataset(sys.argv[1])
+trace_to_chrome(file=sys.argv[2])
+nearest = {"column": "vector", "q": [0.0] * 8, "k": 10, "nprobes": 1}
+for options in ({}, {"ef": 32, "search_effort": 1.0}):
+    scan = ds.scanner(nearest={**nearest, **options}, filter="id < 256", prefilter=True)
+    assert scan.to_table().num_rows == 10
+""",
+            str(path),
+            str(trace),
+        ],
+        check=True,
+        env={**os.environ, "LANCE_TRACING": "debug"},
+    )
+    searches = [
+        event["args"]["params"]
+        for event in json.loads(trace.read_text())
+        if event.get("cat") == "lance_index::vector::hnsw::builder"
+        and event.get("name") == "search"
+        and event.get("ph") == "b"
+    ]
+    # A 512-row partition has nine bits of depth. Explicit ef wins at any effort.
+    beams = [int(re.search(r"\bef: (\d+)", params)[1]) for params in searches]
+    assert beams == [116, 32]
