@@ -58,7 +58,7 @@ use lance_datafusion::utils::{
 use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::expression::FilterPlan;
 use lance_io::object_store::{
-    METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, ObjectStore, StoreCounter,
+    METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, ObjectStore, StoreCounter, uri_to_url,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::{
@@ -1060,6 +1060,17 @@ impl FilteredReadStream {
         let projection = Arc::new(options.projection.clone());
         let block_bytes = dataset.table_state.object_store.block_size();
         let vector_row_bytes = options.vector_row_bytes();
+        let primary_is_local = dataset.table_state.object_store.is_local();
+        let mut local_bases = HashSet::new();
+        if primary_is_local && vector_row_bytes.is_some() {
+            for (id, base) in &dataset.manifest().base_paths {
+                if uri_to_url(&base.path)
+                    .is_ok_and(|url| matches!(url.scheme(), "file" | "file+uring"))
+                {
+                    local_bases.insert(*id);
+                }
+            }
+        }
         let mut scoped_fragments = Vec::new();
         let table = Arc::new(dataset.table_view().to_table());
         // Read projection and physical filter for each distinct filter, keyed by
@@ -1100,11 +1111,11 @@ impl FilteredReadStream {
                     vector_row_bytes.and_then(|row_bytes| {
                         // Streaming a dispersed selection trades bytes for fewer seeks.
                         // On object stores the gaps can dominate transfer time. Keep
-                        // their normal block coalescing, including files on other bases
-                        // whose store is resolved only when the fragment opens.
-                        let local_vectors = dataset.table_state.object_store.is_local()
+                        // their normal block coalescing. A local shallow clone can
+                        // reference either local or remote vector files.
+                        let local_vectors = primary_is_local
                             && fragment.files.iter().all(|file| {
-                                file.base_id.is_none()
+                                file.base_id.is_none_or(|id| local_bases.contains(&id))
                                     || !file
                                         .fields
                                         .iter()
