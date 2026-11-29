@@ -2672,6 +2672,144 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_skip_null_validates_blob_references_per_column(
+        #[values(false, true)] is_external: bool,
+    ) {
+        let test_dir = TempStrDir::default();
+        let external_dir = TempStrDir::default();
+        let outside_uri = |name: &str| {
+            let path = std::path::Path::new(external_dir.as_ref()).join(name);
+            std::fs::write(&path, name.as_bytes()).unwrap();
+            format!("file://{}", path.display())
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            blob_field("a", true),
+            blob_field("b", true),
+        ]));
+        let blobs = |values: [Blob; 2]| {
+            let mut builder = BlobArrayBuilder::new(2);
+            for value in values {
+                match value {
+                    Blob::Null => builder.push_null().unwrap(),
+                    Blob::Bytes(bytes) => builder.push_bytes(bytes).unwrap(),
+                    Blob::Uri(uri) => builder.push_uri(uri).unwrap(),
+                }
+            }
+            builder.finish().unwrap()
+        };
+        // Every stored reference lies outside the registered bases, admitted when it was written.
+        let input = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                blobs([Blob::Uri(outside_uri("a0")), Blob::Uri(outside_uri("a1"))]),
+                blobs([Blob::Uri(outside_uri("b0")), Blob::Uri(outside_uri("b1"))]),
+            ],
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(input)], schema.clone()),
+            test_dir.as_ref(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                allow_external_blob_outside_bases: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let update = |a: [Blob; 2], b: [Blob; 2]| {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![0, 1])), blobs(a), blobs(b)],
+            )
+            .unwrap();
+            let mut fragment = dataset.get_fragment(0).unwrap();
+            let schema = schema.clone();
+            async move {
+                update_columns_with_options(
+                    &mut fragment,
+                    reader(schema, vec![Ok(batch)]),
+                    "key",
+                    "key",
+                    UpdateColumnsOptions {
+                        skip_null: true,
+                        ..if is_external {
+                            options(0, usize::MAX)
+                        } else {
+                            options(usize::MAX, usize::MAX)
+                        }
+                    },
+                )
+                .await
+            }
+        };
+
+        // Nulls alternate between the columns, so each column keeps a different stored reference.
+        let result = update(
+            [Blob::Null, Blob::Bytes(b"a1-new")],
+            [Blob::Bytes(b"b0-new"), Blob::Null],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.matched_offsets.iter().collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        let updated = Dataset::commit(
+            test_dir.as_ref(),
+            crate::dataset::transaction::Operation::Update {
+                removed_fragment_ids: vec![],
+                updated_fragments: vec![result.fragment],
+                new_fragments: vec![],
+                fields_modified: result.fields_modified,
+                compacted_sstables: vec![],
+                fields_for_preserving_frag_bitmap: vec![],
+                update_mode: Some(crate::dataset::transaction::UpdateMode::RewriteColumns),
+                inserted_rows_filter: None,
+                mem_wal_dir_id: None,
+                updated_fragment_offsets: None,
+            },
+            Some(dataset.version().version),
+            None,
+            None,
+            Default::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        let mut scanner = updated.scan();
+        scanner.blob_handling(BlobHandling::AllBinary);
+        let batch = scanner.try_into_batch().await.unwrap();
+        let a = batch.column_by_name("a").unwrap().as_binary::<i64>();
+        let b = batch.column_by_name("b").unwrap().as_binary::<i64>();
+        assert_eq!((a.value(0), a.value(1)), (&b"a0"[..], &b"a1-new"[..]));
+        assert_eq!((b.value(0), b.value(1)), (&b"b0-new"[..], &b"b1"[..]));
+
+        // In the same column, a retained reference passes while a new one outside the registered
+        // bases is still rejected.
+        let err = update(
+            [Blob::Null, Blob::Uri(outside_uri("a1-replacement"))],
+            [Blob::Bytes(b"b0-new"), Blob::Null],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is outside registered external bases"),
+            "{err}"
+        );
+    }
+
+    enum Blob {
+        Null,
+        Bytes(&'static [u8]),
+        Uri(String),
+    }
+
     #[tokio::test]
     async fn test_external_update_offsets_are_fragment_local() {
         let test_dir = TempStrDir::default();
