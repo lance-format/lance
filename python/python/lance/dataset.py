@@ -1501,6 +1501,16 @@ class LanceDataset(pa.dataset.Dataset):
             If True, completely replace all metadata for the specified fields.
             If False, incrementally update only the specified keys for each field.
 
+            A replace removes every key it does not restate, so restate the
+            annotations needed to decode or interpret the values a field
+            already holds: the packed markers (``packed``,
+            ``lance-encoding:packed``), the blob marker
+            (``lance-encoding:blob``), and extension-type metadata
+            (``ARROW:extension:name``, ``ARROW:extension:metadata``). A
+            replace that changes how stored data decodes is refused. Other
+            extension-type metadata is not checked, and dropping it makes
+            readers return the values as their storage type.
+
         Examples
         --------
         >>> import lance

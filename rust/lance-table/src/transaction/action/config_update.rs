@@ -68,6 +68,7 @@ impl ConfigUpdate {
         if self.field_metadata.is_empty() {
             return Ok(());
         }
+        state.note_field_metadata_update();
 
         // The unenforced primary and clustering keys are reserved schema
         // properties: each is immutable once set, and its reserved keys cannot
@@ -280,9 +281,11 @@ mod tests {
     use crate::feature_flags::{FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_VERSION_KEY};
     use crate::format::Manifest;
     use crate::transaction::action::test_support::{
-        added_field, apply, backed_manifest, footprint, unbacked_manifest,
+        added_field, apply, backed_manifest, footprint, one_column_file, unbacked_manifest,
     };
-    use crate::transaction::action::{Action, AddField, DropField};
+    use crate::transaction::action::{
+        Action, AddDataFile, AddField, DropField, Ref, TombstoneFieldData,
+    };
     use crate::transaction::update_map::UpdateMapEntry;
     use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME};
     use lance_core::datatypes::Schema;
@@ -801,6 +804,65 @@ mod tests {
             assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
             assert!(error.to_string().contains(BLOB_META_KEY), "{error}");
         }
+    }
+
+    /// `backed_manifest` with a second fragment whose file also holds field 0.
+    fn manifest_with_two_backed_fragments() -> Manifest {
+        let mut manifest = backed_manifest();
+        let mut second = manifest.fragments[0].clone();
+        second.id = 1;
+        second.files[0].path = "data/1.lance".to_string();
+        manifest.fragments = Arc::new(vec![manifest.fragments[0].clone(), second]);
+        manifest
+    }
+
+    /// Re-encode field 0 of `fragment`: tombstone it and bind it to a new file.
+    fn reencode_field_zero(fragment: u64) -> [Action; 2] {
+        [
+            Action::TombstoneFieldData(TombstoneFieldData {
+                fragment: Ref::Committed(fragment),
+                field_ids: vec![FieldRef::Committed(0)],
+                data_change: false,
+            }),
+            Action::AddDataFile(AddDataFile {
+                fragment: Ref::Committed(fragment),
+                file: one_column_file(&format!("data/reencoded-{fragment}.lance")),
+                field_ids: vec![FieldRef::Committed(0)],
+                data_change: false,
+                base: None,
+            }),
+        ]
+    }
+
+    /// A same-id re-encode that rewrites every file holding the field may
+    /// change how it decodes in the same operation: no data is left in the old
+    /// layout.
+    #[test]
+    fn test_config_update_may_change_the_decoding_of_a_field_it_reencodes() {
+        let manifest = manifest_with_two_backed_fragments();
+        let mut actions = Vec::new();
+        actions.extend(reencode_field_zero(0));
+        actions.extend(reencode_field_zero(1));
+        actions.push(mark_blob(FieldRef::Committed(0)));
+
+        let next = apply(&manifest, actions).unwrap();
+
+        assert!(next.schema.field_by_id(0).unwrap().is_blob());
+    }
+
+    /// A re-encode that leaves a committed file holding the field keeps the
+    /// guard: that file is still in the old layout.
+    #[test]
+    fn test_config_update_rejects_a_decoding_change_after_a_partial_reencode() {
+        let manifest = manifest_with_two_backed_fragments();
+        let mut actions = Vec::new();
+        actions.extend(reencode_field_zero(0));
+        actions.push(mark_blob(FieldRef::Committed(0)));
+
+        let error = apply(&manifest, actions).unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(BLOB_META_KEY), "{error}");
     }
 
     /// A field minted in the same operation takes its layout from its first

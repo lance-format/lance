@@ -13,6 +13,7 @@ use crate::transaction::action::Action;
 use crate::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
 use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_META_KEY};
 use lance_core::datatypes::{Field, Schema};
+use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use std::collections::{HashMap, HashSet};
@@ -1129,15 +1130,24 @@ fn shared_field_binding_changes(prior: &Field, new: &Field) -> Option<String> {
     }
 }
 
-/// Whether a nested field is packed into a single column, as each reader sees
-/// it. They disagree on the values that mark it: the Lance schema, which the
-/// 2.0 column mapping and the writers follow, accepts any truthy value, while
-/// the Arrow-level check the 2.1+ struct decoder uses accepts only `true`.
+/// Whether a nested field is packed into a single column, as each reader and
+/// writer sees it. They disagree on both the values and the keys that mark it:
+///
+/// - the Lance schema, which the 2.0 reader and the 2.1+ writer follow, takes
+///   either key with any truthy value;
+/// - the Arrow-level check the 2.1+ struct decoder uses takes either key with
+///   the value `true` only;
+/// - the 2.0 struct writer lets `packed` decide whenever it is present, and
+///   otherwise packs a struct that has `lance-encoding:packed` at all, even
+///   with the value `false`.
+///
+/// An edit has to keep every one of them, or a later append can lay the field
+/// out differently from what reads of it expect.
 ///
 /// Whether the field can be packed comes from its type rather than its
 /// children, so a struct that gains its first child or loses its last one
 /// keeps its markers. Leaves ignore them.
-fn packed_markers(field: &Field) -> (bool, bool) {
+fn packed_markers(field: &Field) -> (bool, bool, bool) {
     let logical_type = &field.logical_type;
     let is_nested = logical_type.is_struct()
         || logical_type.is_list()
@@ -1145,7 +1155,7 @@ fn packed_markers(field: &Field) -> (bool, bool) {
         || logical_type.is_fixed_size_list_struct()
         || logical_type.is_map();
     if !is_nested {
-        return (false, false);
+        return (false, false, false);
     }
     let marked_true = ["packed", "lance-encoding:packed"].iter().any(|key| {
         field
@@ -1153,7 +1163,13 @@ fn packed_markers(field: &Field) -> (bool, bool) {
             .get(*key)
             .is_some_and(|value| value.eq_ignore_ascii_case("true"))
     });
-    (field.is_packed_struct(), marked_true)
+    let packed_by_v2_0_writer = logical_type.is_struct()
+        && field
+            .metadata
+            .get("packed")
+            .map(|value| str_is_truthy(value))
+            .unwrap_or(field.metadata.contains_key("lance-encoding:packed"));
+    (field.is_packed_struct(), marked_true, packed_by_v2_0_writer)
 }
 
 /// The metadata through which `after` would decode its stored data
@@ -1184,12 +1200,28 @@ fn changed_decoding_key(before: &Field, after: &Field) -> Option<String> {
 /// refused for every existing field, stored or not: a writer that read the old
 /// schema can still be committing a file in the old layout, and nothing here
 /// sees it until after the update lands.
-pub(super) fn check_field_decoding_unchanged(before: &Schema, after: &Schema) -> Result<()> {
+///
+/// `is_reencoded` exempts a field whose stored data the same operation
+/// rewrote in full, as a same-id re-encode does with
+/// [`TombstoneFieldData`](super::action::TombstoneFieldData) and
+/// [`AddDataFile`](super::action::AddDataFile): its files then carry the new
+/// layout. It is only asked about fields whose decoding changed.
+pub(super) fn check_field_decoding_unchanged(
+    before: &Schema,
+    after: &Schema,
+    is_reencoded: impl Fn(&Field) -> bool,
+) -> Result<()> {
+    let before_by_id = before
+        .fields_pre_order()
+        .map(|field| (field.id, field))
+        .collect::<HashMap<_, _>>();
     for field in after.fields_pre_order() {
-        let Some(previous) = before.field_by_id(field.id) else {
+        let Some(previous) = before_by_id.get(&field.id) else {
             continue;
         };
-        if let Some(marker) = changed_decoding_key(previous, field) {
+        if let Some(marker) = changed_decoding_key(previous, field)
+            && !is_reencoded(field)
+        {
             return Err(Error::invalid_input(format!(
                 "Cannot update the metadata of field '{}': changing its {marker} would \
                  change how the field's data decodes, so existing data would read back \
@@ -2864,6 +2896,28 @@ mod tests {
     #[case::truthy_only(a_struct(), &[], &[("packed", "1")], Some("packed"))]
     #[case::true_to_truthy(a_struct(), &[("packed", "true")], &[("packed", "1")], Some("packed"))]
     #[case::mark_list_packed(a_list(), &[], &[("packed", "true")], Some("packed"))]
+    // The 2.0 struct writer packs a struct that has `lance-encoding:packed` at
+    // all, and lets `packed` decide whenever it is present.
+    #[case::encoding_key_false_added(
+        a_struct(),
+        &[],
+        &[("lance-encoding:packed", "false")],
+        Some("packed")
+    )]
+    #[case::legacy_key_false_added(
+        a_struct(),
+        &[("lance-encoding:packed", "true")],
+        &[("lance-encoding:packed", "true"), ("packed", "false")],
+        Some("packed")
+    )]
+    #[case::alias_to_legacy_key(
+        a_struct(),
+        &[("lance-encoding:packed", "true")],
+        &[("packed", "true")],
+        None
+    )]
+    // Lists are never packed by the 2.0 writer.
+    #[case::list_encoding_key_false(a_list(), &[], &[("lance-encoding:packed", "false")], None)]
     #[case::mark_blob(binary(), &[], &[(BLOB_META_KEY, "true")], Some(BLOB_META_KEY))]
     #[case::drop_blob(binary(), &[(BLOB_META_KEY, "true")], &[], Some(BLOB_META_KEY))]
     #[case::blob_value_ignored(

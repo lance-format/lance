@@ -240,6 +240,10 @@ pub(super) struct ApplyState<'a> {
     /// tombstoned.
     tombstoned_fields: HashMap<(u64, i32), TombstonedField>,
 
+    /// Whether a [`ConfigUpdate`](super::ConfigUpdate) changed field metadata,
+    /// the only way an operation can change how a committed field decodes.
+    updates_field_metadata: bool,
+
     /// Committed fragments whose values a data-changing action changed in
     /// place, which on a stable row id table leaves their row versions stale,
     /// and the committed fragments a
@@ -319,6 +323,7 @@ impl<'a> ApplyState<'a> {
             reserved_row_ids: 0,
             touched_index_names: BTreeSet::new(),
             tombstoned_fields: HashMap::new(),
+            updates_field_metadata: false,
             value_changed_fragments: BTreeSet::new(),
             restamped_fragments: BTreeSet::new(),
             removed_fragments: HashMap::new(),
@@ -363,6 +368,8 @@ impl<'a> ApplyState<'a> {
             config: dataset_config,
             table_metadata,
             zone_write_seeds_version_written,
+            tombstoned_fields,
+            updates_field_metadata,
             ..
         } = self;
 
@@ -395,8 +402,15 @@ impl<'a> ApplyState<'a> {
 
         // Compared before assembly, which may promote a blob to v2 on its own,
         // and raised after the blob nesting check, which has the more specific
-        // error.
-        let decoding_check = check_field_decoding_unchanged(&current_manifest.schema, &schema);
+        // error. Against the current manifest, so a field that was empty when
+        // the edit began but that a concurrent append filled is still covered.
+        let decoding_check = if updates_field_metadata {
+            check_field_decoding_unchanged(&current_manifest.schema, &schema, |field| {
+                is_reencoded(field, &tombstoned_fields, &fragments, current_manifest)
+            })
+        } else {
+            Ok(())
+        };
         let mut manifest = transaction.assemble_manifest(
             Some(current_manifest),
             schema,
@@ -593,6 +607,13 @@ impl<'a> ApplyState<'a> {
 
     pub(super) fn schema_mut(&mut self) -> &mut Schema {
         &mut self.schema
+    }
+
+    /// Record that a [`ConfigUpdate`](super::ConfigUpdate) changed field
+    /// metadata, so the commit checks that no committed field decodes
+    /// differently.
+    pub(super) fn note_field_metadata_update(&mut self) {
+        self.updates_field_metadata = true;
     }
 
     /// Check that a field may take `name` under `parent_id` (or at the top
@@ -1556,6 +1577,43 @@ fn duplicate_token_err(space: &str, token: u32) -> Error {
         "local {space} token {token} is minted more than once in this operation; tokens must be \
          distinct within an operation"
     ))
+}
+
+/// Whether this operation rewrote all the stored data of `field` and its
+/// descendants, as a same-id re-encode does: it re-bound at least one of them
+/// to a file it added after a [`TombstoneFieldData`](super::TombstoneFieldData),
+/// and no file that was in `current_manifest` still holds any of them. Such
+/// files are written with the field's new metadata, so changing how it decodes
+/// leaves nothing in the old layout.
+fn is_reencoded(
+    field: &Field,
+    tombstoned_fields: &HashMap<(u64, i32), TombstonedField>,
+    fragments: &[Fragment],
+    current_manifest: &Manifest,
+) -> bool {
+    let mut ids = HashSet::new();
+    let mut pending = vec![field];
+    while let Some(next) = pending.pop() {
+        ids.insert(next.id);
+        pending.extend(next.children.iter());
+    }
+    let is_rebound = tombstoned_fields
+        .iter()
+        .any(|((_, field_id), tombstoned)| tombstoned.rebound && ids.contains(field_id));
+    if !is_rebound {
+        return false;
+    }
+    let committed_files = current_manifest
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter().map(|file| file.path.as_str()))
+        .collect::<HashSet<_>>();
+    fragments.iter().all(|fragment| {
+        fragment.files.iter().all(|file| {
+            !committed_files.contains(file.path.as_str())
+                || !file.fields.iter().any(|field_id| ids.contains(field_id))
+        })
+    })
 }
 
 #[cfg(test)]
