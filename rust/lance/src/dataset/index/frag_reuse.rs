@@ -21,9 +21,7 @@ use lance_table::format::IndexMetadata;
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::retention::compute_v0_retention;
 #[cfg(test)]
-use lance_table::system_index::frag_reuse::retention::{
-    is_index_remap_caught_up, reuse_version_reaches,
-};
+use lance_table::system_index::frag_reuse::retention::is_index_remap_caught_up;
 use lance_table_runtime::frag_reuse::history::trimmable_versions;
 use lance_table_runtime::frag_reuse::{
     SUPERSEDED_PRUNE_PROPERTY, SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP,
@@ -478,6 +476,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files, remapping};
+    use crate::dataset::write::CommitBuilder;
     use crate::dataset::{WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::index::vector::details::vector_index_details_default;
@@ -506,7 +505,8 @@ pub(crate) mod tests {
         CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
         ManifestNamingScheme, ManifestWriter,
     };
-    use std::collections::HashMap;
+    use lance_table::transaction::action::{Action, CompositeOperation, TrimFragReuse, UserStep};
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -547,6 +547,44 @@ pub(crate) mod tests {
         }
     }
 
+    fn reference_version_reaches(versions: &[FragReuseVersion]) -> Vec<RoaringBitmap> {
+        let mut order: Vec<usize> = (0..versions.len()).collect();
+        order.sort_by_key(|&i| versions[i].dataset_version);
+
+        let mut reaches = vec![RoaringBitmap::new(); versions.len()];
+        for (rank, &input_idx) in order.iter().enumerate() {
+            let mut reachable = HashSet::new();
+            let mut bitmap = RoaringBitmap::new();
+            for group in &versions[input_idx].groups {
+                for old_frag in &group.old_frags {
+                    if let Ok(id) = u32::try_from(old_frag.id) {
+                        bitmap.insert(id);
+                    }
+                }
+                for new_frag in &group.new_frags {
+                    reachable.insert(new_frag.id);
+                    if let Ok(id) = u32::try_from(new_frag.id) {
+                        bitmap.insert(id);
+                    }
+                }
+            }
+            for &later_idx in &order[rank + 1..] {
+                for group in &versions[later_idx].groups {
+                    if group.old_frags.iter().any(|f| reachable.contains(&f.id)) {
+                        for new_frag in &group.new_frags {
+                            reachable.insert(new_frag.id);
+                            if let Ok(id) = u32::try_from(new_frag.id) {
+                                bitmap.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            reaches[input_idx] = bitmap;
+        }
+        reaches
+    }
+
     /// The catch-up determination must not pin the FRI on an index that is
     /// simply unrelated to the compaction, while still retaining versions that a
     /// covering-but-not-yet-remapped index needs.
@@ -554,7 +592,7 @@ pub(crate) mod tests {
     fn test_caught_up_uses_fragment_coverage_not_only_version() {
         // A reuse version at dataset_version 10 rewrote fragments [4, 5] -> [6].
         let version = reuse_version(10, &[4, 5], &[6]);
-        let reach = &reuse_version_reaches(std::slice::from_ref(&version))[0];
+        let reach = &reference_version_reaches(std::slice::from_ref(&version))[0];
 
         // Non-covering, stale version: touches none of the rewritten frags, so
         // caught up despite version 5 < 10 (the case the old gate got wrong).
@@ -591,7 +629,7 @@ pub(crate) mod tests {
     fn test_caught_up_uses_whole_reuse_chain() {
         let v1 = reuse_version(10, &[4, 5], &[6]); // 4,5 -> 6
         let v2 = reuse_version(11, &[6], &[7]); // 6 -> 7
-        let reaches = reuse_version_reaches(&[v1.clone(), v2]);
+        let reaches = reference_version_reaches(&[v1.clone(), v2]);
 
         // Stale index (version 5) covering only v2's new fragment [7]: reachable
         // from v1 through v2, so not caught up on v1.
@@ -606,7 +644,7 @@ pub(crate) mod tests {
     fn test_caught_up_is_judged_per_version() {
         let v1 = reuse_version(10, &[4, 5], &[6]); // 4,5 -> 6
         let v2 = reuse_version(20, &[8, 9], &[10]); // 8,9 -> 10 (disjoint)
-        let reaches = reuse_version_reaches(&[v1.clone(), v2.clone()]);
+        let reaches = reference_version_reaches(&[v1.clone(), v2.clone()]);
 
         let rebuilt_after_v1 = index_covering(15, &[6]);
         assert_true!(is_index_remap_caught_up(&v1, &rebuilt_after_v1, &reaches[0]).unwrap());
@@ -621,7 +659,7 @@ pub(crate) mod tests {
     fn test_caught_up_handles_fragment_removal() {
         // Reuse version 20 removed fragment [7] outright (no replacement).
         let version = reuse_version(20, &[7], &[]);
-        let reach = &reuse_version_reaches(std::slice::from_ref(&version))[0];
+        let reach = &reference_version_reaches(std::slice::from_ref(&version))[0];
 
         // Index emptied by the deletion (empty bitmap): caught up.
         assert_true!(is_index_remap_caught_up(&version, &index_covering(5, &[]), reach).unwrap());
@@ -685,7 +723,7 @@ pub(crate) mod tests {
             is_index_remap_caught_up(
                 &frag_reuse_details.versions[0],
                 scalar_index,
-                &reuse_version_reaches(&frag_reuse_details.versions)[0],
+                &reference_version_reaches(&frag_reuse_details.versions)[0],
             )
             .unwrap()
         );
@@ -700,7 +738,7 @@ pub(crate) mod tests {
             is_index_remap_caught_up(
                 &frag_reuse_details.versions[0],
                 scalar_index,
-                &reuse_version_reaches(&frag_reuse_details.versions)[0],
+                &reference_version_reaches(&frag_reuse_details.versions)[0],
             )
             .unwrap()
         );
@@ -1514,6 +1552,360 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_trim_frag_reuse_action_preserves_stable_v0_suffix() {
+        let test_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let batch1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..100))],
+        )
+        .unwrap();
+        let batch2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(100..200))],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch1), Ok(batch2)], schema.clone());
+        let mut dataset = Dataset::write(
+            reader,
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // First deferred compaction produces v0 FRI version v1; keep idx_a
+        // un-remapped so it still depends on v1.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Append disjoint fragments and compact only those into v0 FRI version v2.
+        let batch3 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(200..300))],
+        )
+        .unwrap();
+        let batch4 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(300..400))],
+        )
+        .unwrap();
+        let append_reader = RecordBatchIterator::new(vec![Ok(batch3), Ok(batch4)], schema);
+        dataset = Dataset::write(
+            append_reader,
+            test_dir.as_str(),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: 100,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let fri_before = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("v0 FRI entry must exist");
+        assert_eq!(fri_before.index_version, 0);
+        let details_before = load_frag_reuse_index_details(&dataset, &fri_before)
+            .await
+            .unwrap();
+        assert_eq!(details_before.versions.len(), 2);
+        let v1_frags: RoaringBitmap = details_before.versions[0]
+            .old_frag_ids()
+            .into_iter()
+            .chain(details_before.versions[0].new_frag_ids())
+            .map(|id| id as u32)
+            .collect();
+        let v2_frags: RoaringBitmap = details_before.versions[1]
+            .old_frag_ids()
+            .into_iter()
+            .chain(details_before.versions[1].new_frag_ids())
+            .map(|id| id as u32)
+            .collect();
+        assert!(v1_frags.is_disjoint(&v2_frags));
+
+        // Submit TrimFragReuse via composite action commit: stable-v0 suffix
+        // retention keeps both v1 and v2 instead of proposing to drop v2.
+        let read_version = dataset.version().version;
+        let trim_txn = Transaction::new(
+            read_version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "trim_frag_reuse",
+                vec![Action::TrimFragReuse(TrimFragReuse {})],
+            )])),
+            None,
+        );
+        let _trimmed = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_experimental_composite_operations(true)
+            .execute(trim_txn)
+            .await
+            .unwrap();
+
+        // Reopen cold and confirm both v0 versions remain and indexed queries
+        // match a full scan.
+        let reopened = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let fri_after = reopened
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("v0 FRI entry must remain");
+        assert_eq!(fri_after.index_version, 0);
+        let details_after = load_frag_reuse_index_details(&reopened, &fri_after)
+            .await
+            .unwrap();
+        assert_eq!(details_after.versions.len(), 2);
+
+        for predicate in ["i = 42", "i = 250", "i >= 50 AND i < 350"] {
+            let indexed = collect_i32_column(&reopened, "i", predicate, true, Some("idx_a")).await;
+            let scanned = collect_i32_column(&reopened, "i", predicate, false, None).await;
+            assert_eq!(indexed, scanned, "mismatch for predicate: {predicate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_trim_frag_reuse_action_trims_stable_v0_prefix_and_removes_empty_history() {
+        let test_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new("j", DataType::Int32, false),
+        ]));
+        let make_batch = |start: i32, end: i32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(start..end)),
+                    Arc::new(Int32Array::from_iter_values(start..end)),
+                ],
+            )
+            .unwrap()
+        };
+        let reader = RecordBatchIterator::new(
+            vec![Ok(make_batch(0, 100)), Ok(make_batch(100, 200))],
+            schema.clone(),
+        );
+        let mut dataset = Dataset::write(
+            reader,
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // First deferred compaction -> v0 FRI version v1; remap idx_a so v1 is trimmable.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        remapping::remap_column_index(&mut dataset, &["i"], Some("idx_a".into()))
+            .await
+            .unwrap();
+
+        // Append disjoint fragments and build idx_b on j after v1 (caught up with v1)
+        // before the second compaction (so idx_b still needs v2).
+        let append_reader = RecordBatchIterator::new(
+            vec![Ok(make_batch(200, 300)), Ok(make_batch(300, 400))],
+            schema,
+        );
+        dataset = Dataset::write(
+            append_reader,
+            test_dir.as_str(),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: 100,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["j"],
+                IndexType::Scalar,
+                Some("idx_b".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let fri_before = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("v0 FRI entry must exist");
+        assert_eq!(fri_before.index_version, 0);
+        let details_before = load_frag_reuse_index_details(&dataset, &fri_before)
+            .await
+            .unwrap();
+        assert_eq!(details_before.versions.len(), 2);
+        let v2_stamp = details_before.versions[1].dataset_version;
+
+        // TrimFragReuse trims the oldest prefix (v1) and keeps the suffix (v2).
+        let trim_txn = Transaction::new(
+            dataset.version().version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "trim_prefix",
+                vec![Action::TrimFragReuse(TrimFragReuse {})],
+            )])),
+            None,
+        );
+        dataset = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_experimental_composite_operations(true)
+            .execute(trim_txn)
+            .await
+            .unwrap();
+
+        let reopened = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let fri_mid = reopened
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("v2 must remain in v0 FRI");
+        assert_eq!(fri_mid.index_version, 0);
+        let details_mid = load_frag_reuse_index_details(&reopened, &fri_mid)
+            .await
+            .unwrap();
+        assert_eq!(details_mid.versions.len(), 1);
+        assert_eq!(details_mid.versions[0].dataset_version, v2_stamp);
+
+        for (col, idx, predicate) in [
+            ("i", "idx_a", "i = 42"),
+            ("i", "idx_a", "i >= 50 AND i < 350"),
+            ("j", "idx_b", "j = 250"),
+            ("j", "idx_b", "j >= 50 AND j < 350"),
+        ] {
+            let indexed = collect_i32_column(&reopened, col, predicate, true, Some(idx)).await;
+            let scanned = collect_i32_column(&reopened, col, predicate, false, None).await;
+            assert_eq!(indexed, scanned, "mismatch after prefix trim: {predicate}");
+        }
+
+        // Remap idx_b so no index needs v2; TrimFragReuse now removes the empty v0 entry.
+        remapping::remap_column_index(&mut dataset, &["j"], Some("idx_b".into()))
+            .await
+            .unwrap();
+        let trim_all_txn = Transaction::new(
+            dataset.version().version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "trim_all",
+                vec![Action::TrimFragReuse(TrimFragReuse {})],
+            )])),
+            None,
+        );
+        let _trimmed_all = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_experimental_composite_operations(true)
+            .execute(trim_all_txn)
+            .await
+            .unwrap();
+
+        let reopened_final = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        assert!(
+            reopened_final
+                .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap()
+                .is_none(),
+            "empty v0 FRI entry should be removed when all versions are trimmed"
+        );
+        for (col, idx, predicate) in [
+            ("i", "idx_a", "i = 42"),
+            ("j", "idx_b", "j = 250"),
+            ("j", "idx_b", "j >= 50 AND j < 350"),
+        ] {
+            let indexed =
+                collect_i32_column(&reopened_final, col, predicate, true, Some(idx)).await;
+            let scanned = collect_i32_column(&reopened_final, col, predicate, false, None).await;
+            assert_eq!(indexed, scanned, "mismatch after full trim: {predicate}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_v0_remapped_listing_cached_per_snapshot() {
         let test_dir = lance_core::utils::tempfile::TempStrDir::default();
         let mut dataset = lance_datagen::gen_batch()
@@ -1701,7 +2093,7 @@ pub(crate) mod tests {
                 is_index_remap_caught_up(
                     &frag_reuse_details.versions[0],
                     index,
-                    &reuse_version_reaches(&frag_reuse_details.versions)[0],
+                    &reference_version_reaches(&frag_reuse_details.versions)[0],
                 )
                 .unwrap(),
                 "index {col}_idx was not caught up after remap"

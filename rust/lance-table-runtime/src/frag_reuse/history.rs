@@ -27,7 +27,9 @@ use crate::Table;
 use crate::commit::load_all_indices;
 use lance_table::system_index::frag_reuse::retention::{
     ReuseVersionReachIndex, compute_v0_retention, index_postdates_rewrite,
+    stable_v0_trimmable_versions,
 };
+use lance_table::transaction::action::Action;
 use lance_table::transaction::{Operation, RewriteGroup};
 
 /// The snapshot a writer read, fixed before any rebase, so a refusal can tell
@@ -65,11 +67,12 @@ fn sole_v0_entry(indices: &[IndexMetadata]) -> std::result::Result<Option<&Index
 ///    exactly one, matching its source fragments, live source rows and published
 ///    destinations. Its stamp must be at least the preceding stamp and the
 ///    version of every index that may cover its source fragments.
-/// 3. Cleanup is a `CreateIndex` that replaces the FRI entry, and it may add or
-///    remove other indices too. It may remove an oldest prefix the writer read,
-///    retaining the entry and every later version unchanged. No index in the
-///    proposed manifest, including one the commit adds, may still need a removed
-///    version.
+/// 3. Cleanup is a `CreateIndex` that replaces the FRI entry (which may add or
+///    remove other indices too), or a `CompositeOperation` carrying
+///    `Action::TrimFragReuse`. It may remove an oldest prefix, retaining every
+///    later version unchanged (and `TrimFragReuse` may remove the entry once no
+///    version remains). No index in the proposed manifest, including one the
+///    commit adds, may still need a removed version.
 /// 4. Overwrite may replace history. Restore republishes the selected history,
 ///    but refuses history or index versions ahead of the new main-chain version.
 ///
@@ -126,7 +129,17 @@ pub async fn validate_frag_reuse_history(
 
     let (last_stamp, appended) = match (replaced, proposed) {
         (None, None) => return Ok(()),
-        (Some(_), None) => return Err(read.refuse(Loss::Removed, base).await),
+        (Some(replaced), None) => {
+            if has_trim_frag_reuse_action(operation) {
+                let recorded = load_frag_reuse_index_details(base, replaced).await?;
+                return validate_declarative_trim(
+                    &recorded.versions,
+                    recorded.versions.len(),
+                    proposed_indices,
+                );
+            }
+            return Err(read.refuse(Loss::Removed, base).await);
+        }
         (None, Some(proposed)) => {
             let published = load_proposed_history(base, proposed_manifest, proposed).await?;
             (None, published.versions.clone())
@@ -143,6 +156,11 @@ pub async fn validate_frag_reuse_history(
         (Some(replaced), Some(proposed)) => {
             let recorded = load_frag_reuse_index_details(base, replaced).await?;
             let published = load_proposed_history(base, proposed_manifest, proposed).await?;
+            if has_trim_frag_reuse_action(operation)
+                && let Some(trimmed) = trimmed_versions(&recorded.versions, &published.versions)?
+            {
+                return validate_declarative_trim(&recorded.versions, trimmed, proposed_indices);
+            }
             if let Operation::CreateIndex {
                 new_indices,
                 removed_indices,
@@ -273,6 +291,40 @@ async fn load_proposed_history(
         })
 }
 
+fn has_trim_frag_reuse_action(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::CompositeOperation(composite)
+            if composite
+                .iter_actions()
+                .any(|action| matches!(action, Action::TrimFragReuse(_)))
+    )
+}
+
+/// Validate an oldest-prefix trim produced declaratively by `Action::TrimFragReuse`
+/// against the manifest being committed: unlike a pre-built `CreateIndex` cleanup,
+/// `TrimFragReuse` re-runs on the latest base manifest at every attempt, so it
+/// only needs to confirm that no index in `proposed_indices` still requires any
+/// removed version.
+fn validate_declarative_trim(
+    recorded: &[FragReuseVersion],
+    trimmed: usize,
+    proposed_indices: &[IndexMetadata],
+) -> Result<()> {
+    let needing = first_needing_indices(recorded, trimmed, proposed_indices);
+    for (pos, version) in recorded[..trimmed].iter().enumerate() {
+        if let Some(index) = needing[pos] {
+            return Err(Error::invalid_input(format!(
+                "Cannot remove the fragment reuse version stamped {} on a table with stable \
+                 row ids: index '{}' ({}), built at version {}, may still hold row addresses it \
+                 moved. A cleanup removes only the oldest versions no index needs",
+                version.dataset_version, index.name, index.uuid, index.dataset_version
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a `CreateIndex` replaces the fragment reuse entry, removing one entry
 /// and publishing one in its place, whatever other indices it adds or removes.
 fn replaces_frag_reuse_entry(
@@ -368,33 +420,7 @@ fn first_needing_indices<'a>(
 /// versions stay a complete suffix of the history, so an address they map
 /// translates through every later move.
 pub fn trimmable_versions(versions: &[FragReuseVersion], indices: &[IndexMetadata]) -> usize {
-    if versions.is_empty() {
-        return 0;
-    }
-    let reach_index = ReuseVersionReachIndex::new(versions.iter());
-    let mut first_needed = versions.len();
-    for index in indices {
-        if is_system_index(index) {
-            continue;
-        }
-        let overlaps = index
-            .fragment_bitmap
-            .as_ref()
-            .map(|bitmap| reach_index.versions_overlapping_bitmap(bitmap));
-        if let Some(pos) = (0..first_needed).find(|&pos| {
-            index_needs_version(
-                &versions[pos],
-                index,
-                overlaps.as_ref().is_none_or(|hits| hits[pos]),
-            )
-        }) {
-            first_needed = pos;
-            if first_needed == 0 {
-                break;
-            }
-        }
-    }
-    first_needed
+    stable_v0_trimmable_versions(versions, indices)
 }
 
 fn find_version(
