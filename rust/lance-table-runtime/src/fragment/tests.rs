@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::types::{Int32Type, UInt64Type};
@@ -9,7 +10,9 @@ use arrow_select::concat::concat_batches;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::Schema;
 use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
-use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, Result};
+use lance_core::{
+    Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, Result,
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -21,6 +24,7 @@ use lance_table::io::deletion::write_deletion_file;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 use lance_table::utils::stream::ReadBatchFutStream;
 use object_store::path::Path;
+use rstest::rstest;
 
 use super::{FragReadConfig, resolve_actual_row_ids};
 use crate::Table;
@@ -84,6 +88,113 @@ async fn combine(stream: ReadBatchFutStream) -> Result<RecordBatch> {
 
 fn ids_in(batch: &RecordBatch) -> Vec<Option<i32>> {
     batch["id"].as_primitive::<Int32Type>().iter().collect()
+}
+
+#[rstest]
+#[case::reversed(vec![Range { start: 5, end: 3 }], false)]
+#[case::reversed_after_valid(vec![0..1, Range { start: 5, end: 3 }], false)]
+#[case::past_fragment_end(vec![5..7], false)]
+#[case::start_past_fragment_end(vec![Range { start: 7, end: 5 }], false)]
+#[case::empty_past_fragment_end(vec![7..7], false)]
+#[case::no_ranges(vec![], true)]
+#[case::empty_inside_fragment(vec![2..2], true)]
+#[case::empty_at_fragment_end(vec![6..6], true)]
+#[case::empty_between_ranges(vec![0..2, 2..2, 4..6], true)]
+#[case::physical_end_with_deletions(vec![4..6], true)]
+#[tokio::test]
+async fn read_ranges_validates_before_counting_rows(
+    #[case] ranges: Vec<Range<u64>>,
+    #[case] valid: bool,
+    #[values(false, true)] system_columns_only: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStore::local();
+    let base = Path::from_filesystem_path(dir.path()).unwrap();
+    let batch = record_batch!(("id", Int32, [0, 1, 2, 3, 4, 5])).unwrap();
+    let file = write_file(&store, &base, "first.lance", &batch, FILE_VERSION).await;
+    let second = batch.slice(0, 2);
+    let second_file = write_file(&store, &base, "second.lance", &second, FILE_VERSION).await;
+    let deletion_file = write_deletion_file(
+        &base,
+        0,
+        1,
+        &[1, 3].into_iter().collect::<DeletionVector>(),
+        &store,
+        0,
+    )
+    .await
+    .unwrap();
+    let mut manifest = Manifest::new(
+        Schema::try_from(batch.schema_ref().as_ref()).unwrap(),
+        Arc::new(vec![
+            Fragment {
+                files: vec![file],
+                physical_rows: Some(6),
+                deletion_file,
+                ..Fragment::new(0)
+            },
+            Fragment {
+                files: vec![second_file],
+                physical_rows: Some(2),
+                ..Fragment::new(1)
+            },
+        ]),
+        DataStorageFormat::new(FILE_VERSION),
+        Default::default(),
+    );
+    publish_manifest(&store, &base, &mut manifest).await;
+    let table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
+    let fragment = table.get_fragment(0).unwrap();
+    let projection = if system_columns_only {
+        Schema::default()
+    } else {
+        table.schema().clone()
+    };
+    let reader = fragment
+        .open(
+            &projection,
+            FragReadConfig::default().with_row_address(true),
+        )
+        .await
+        .unwrap();
+    let result = reader.read_ranges(ranges.clone().into(), 2).await;
+    if !valid {
+        let Err(error) = result else {
+            panic!("invalid ranges {ranges:?} were accepted");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("Invalid read params"), "{error}");
+        assert!(error.to_string().contains("fragment 0"), "{error}");
+        assert!(error.to_string().contains("6 addressable rows"), "{error}");
+        return;
+    }
+    let batches = result
+        .unwrap()
+        .buffered(2)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let expected = ranges
+        .iter()
+        .flat_map(|range| range.clone())
+        .filter(|offset| ![1, 3].contains(offset))
+        .collect::<Vec<_>>();
+    let mut actual = Vec::with_capacity(expected.len());
+    for batch in &batches {
+        assert_eq!(batch.num_columns(), if system_columns_only { 1 } else { 2 });
+        let addresses = batch[ROW_ADDR].as_primitive::<UInt64Type>().values();
+        actual.extend(addresses.iter().copied());
+        if !system_columns_only {
+            assert_eq!(
+                ids_in(batch),
+                addresses
+                    .iter()
+                    .map(|offset| Some(*offset as i32))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]

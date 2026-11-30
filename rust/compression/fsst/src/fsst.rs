@@ -64,7 +64,7 @@ fn fsst_unaligned_load_unchecked(v: *const u8) -> u64 {
     // uphold this:
     // - `compress_bulk` guards direct string loads with `in_curr + 8 <= end_curr`, and tail loads
     //   read from a 16-byte stack buffer at offset `< rem <= 7` (leaving `>= 9` readable bytes);
-    // - `build_symbol_table` guards loads with `word.len() > 7 && curr < word.len() - 7`;
+    // - `match_next_symbol_in_sample` guards loads with `word.len() > 7 && curr < word.len() - 7`;
     // - `find_longest_symbol_from_char_slice` copies into a stack `[u8; 8]` before loading;
     // - `FsstDecompressor::try_new` reads symbols from a `symbol_table` buffer already validated
     //   to be `FSST_SYMBOL_TABLE_SIZE` bytes.
@@ -838,6 +838,13 @@ fn build_symbol_table<T: OffsetSizeTrait>(
     Ok(st)
 }
 
+/// Encode one symbol using a finalized table and return the number of input bytes consumed.
+///
+/// # Safety
+///
+/// `in_ptr` must point to at least eight initialized, readable bytes. The output allocation
+/// must have two writable bytes starting at `*out_curr`, even for a single-byte code,
+/// because the encoder writes the escaped literal speculatively.
 #[inline(always)]
 unsafe fn compress_step(
     st: &SymbolTable,
@@ -923,7 +930,9 @@ fn compress_bulk<T: OffsetSizeTrait>(
             let mut t_curr = 0usize;
             let tail_ptr = tail.as_ptr();
             while t_curr < rem {
-                // SAFETY: `t_curr < rem <= 7`, so `tail_ptr.add(t_curr)` has at least 9 readable bytes in `tail`.
+                // SAFETY: `t_curr < rem <= 7` leaves at least eight readable bytes in `tail`.
+                // Each step consumes at least one input byte and writes at most two, so
+                // `needed_out` covers both output bytes here, including the speculative write.
                 unsafe {
                     t_curr += compress_step(st, tail_ptr.add(t_curr), out_ptr, &mut out_curr);
                 }
