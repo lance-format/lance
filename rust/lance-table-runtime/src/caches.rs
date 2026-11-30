@@ -191,8 +191,8 @@ pub struct RowAddrMaskKey<'a> {
     pub version: u64,
     /// A dataset dropped and recreated at the same URI restarts its version
     /// history at 1, so the manifest e-tag distinguishes mask entries from
-    /// different dataset generations. Callers without one must not share a
-    /// cached mask.
+    /// different dataset generations. Without an e-tag, scope the cache to
+    /// the manifest's row visibility fingerprint.
     pub e_tag: Option<&'a str>,
     /// `Some(hash)` when the mask is restricted to a fragment subset; `None`
     /// when it covers all fragments in the dataset. Two consumers that ask
@@ -359,8 +359,8 @@ pub struct RowIdIndexKey<'a> {
     /// history at 1, so a long-lived session's cache can otherwise return the
     /// previous incarnation's index for a version number the new incarnation
     /// now also holds. The e-tag disambiguates generations the same way
-    /// [`ManifestKey::e_tag`] does. Callers without one must not
-    /// share the cached index at all (see `get_row_id_index`).
+    /// [`ManifestKey::e_tag`] does. Without an e-tag, scope the cache to
+    /// the manifest's row visibility fingerprint.
     pub e_tag: Option<&'a str>,
 }
 
