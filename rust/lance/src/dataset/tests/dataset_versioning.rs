@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
 };
+use std::time::Duration;
 use std::vec;
 
 use crate::Dataset;
@@ -29,11 +30,12 @@ use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
 use mock_instant::thread_local::MockClock;
 use tokio::sync::Barrier;
 
-use crate::dataset::refs::branch_contents_path;
+use crate::dataset::refs::{Refs, branch_contents_path};
 use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure, copy_test_data_to_tmp};
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use lance_core::Error;
+use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
@@ -1304,6 +1306,328 @@ async fn test_concurrent_branch_creation_preserves_winner() {
     let contents = dataset.branches().get("race").await.unwrap();
     assert_eq!(contents.parent_version, successful_version);
     assert_eq!(contents.parent_branch, None);
+}
+
+// v14 exposes branch creation as a single call. Hold its clone transaction
+// until after deletion so the reservation is present and the branch directory is absent.
+async fn reserve_test_branch(
+    dataset: &Dataset,
+    name: &str,
+) -> impl Future<Output = Dataset> + use<> {
+    dataset.branches().create(name, 1, None).await.unwrap();
+    let contents = dataset.branches().get(name).await.unwrap();
+    let source = dataset.clone();
+    let name = name.to_owned();
+    async move {
+        assert_eq!(
+            source.branches().get(&name).await.unwrap().identifier,
+            contents.identifier
+        );
+        let location = source.branch_location().find_branch(Some(&name)).unwrap();
+        let op = Operation::Clone {
+            is_shallow: true,
+            ref_name: None,
+            ref_version: 1,
+            ref_path: source.uri().to_owned(),
+            branch_name: Some(name),
+        };
+        CommitBuilder::new(location.uri.as_str())
+            .with_object_store(source.object_store.clone())
+            .with_commit_handler(source.commit_handler.clone())
+            .with_exact_storage_format(source.manifest.data_storage_format.lance_file_format())
+            .execute(Transaction::new(1, op, None))
+            .await
+            .unwrap()
+    }
+}
+
+#[rstest]
+#[case::local(false)]
+#[case::file_object_store(true)]
+#[tokio::test]
+async fn test_delete_with_pending_reservation(#[case] use_object_store: bool) {
+    let dir = TempDir::default();
+    let uri = if use_object_store {
+        let prefix = if cfg!(windows) { "/" } else { "" };
+        format!("file-object-store://{prefix}{}", dir.path_str())
+    } else {
+        dir.path_str()
+    };
+    let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
+    let expected = root.scan().try_into_batch().await.unwrap();
+    let mut target = root.create_branch("a", 1, None).await.unwrap();
+    target.append(id_rows(10, 1), None).await.unwrap();
+    let reservation = reserve_test_branch(&root, "b").await;
+
+    root.delete_branch("a").await.unwrap();
+    let branches = root.list_branches().await.unwrap();
+    assert!(!branches.contains_key("a"));
+    assert!(branches.contains_key("b"));
+    let error = root.checkout_branch("a").await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::NotFound { .. } | Error::DatasetNotFound { .. }
+        ),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .replace('\\', "/")
+            .contains(target.base.as_ref()),
+        "{error}"
+    );
+    let replacement = root.create_branch("a", 1, None).await;
+    let completed = reservation.await;
+    assert_eq!(completed.scan().try_into_batch().await.unwrap(), expected);
+    let replacement = replacement.expect("successful deletion must free the name");
+    assert_eq!(replacement.versions().await.unwrap().len(), 1);
+    assert_eq!(replacement.scan().try_into_batch().await.unwrap(), expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_delete_with_pending_reservation_through_symlink() {
+    let dir = TempDir::default();
+    let mut root = Dataset::write(id_rows(0, 1), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let expected = root.scan().try_into_batch().await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let tree = dir.std_path().join("tree");
+    let destination = dir.std_path().join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    std::os::unix::fs::symlink(&destination, tree.join("a/gateway")).unwrap();
+    std::os::unix::fs::symlink("a/gateway", tree.join("route")).unwrap();
+    let reservation = reserve_test_branch(&root, "route/b").await;
+
+    let error = root.delete_branch("a").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("route/b"), "{error}");
+    assert!(root.list_branches().await.unwrap().contains_key("a"));
+    assert_eq!(
+        std::fs::canonicalize(tree.join("route")).unwrap(),
+        std::fs::canonicalize(&destination).unwrap()
+    );
+    let completed = reservation.await;
+    assert_eq!(completed.scan().try_into_batch().await.unwrap(), expected);
+    assert_eq!(
+        root.checkout_branch("a")
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap(),
+        expected
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::external(false)]
+#[case::nested(true)]
+#[tokio::test]
+async fn test_delete_with_pending_reservation_and_relocated_versions(#[case] within_branch: bool) {
+    let dir = TempDir::default();
+    let uri = format!("file-object-store://{}", dir.path_str());
+    let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
+    let expected = root.scan().try_into_batch().await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let versions = dir.std_path().join("tree/a/_versions");
+    let relocated = if within_branch {
+        dir.std_path().join("tree/a/nested")
+    } else {
+        dir.std_path().join("relocated_versions")
+    };
+    std::fs::rename(&versions, &relocated).unwrap();
+    std::os::unix::fs::symlink(&relocated, &versions).unwrap();
+    let reservation = reserve_test_branch(&root, "b").await;
+
+    let error = root.delete_branch("a").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("_versions"), "{error}");
+    assert_eq!(
+        root.checkout_branch("a")
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap(),
+        expected
+    );
+    std::fs::remove_file(&versions).unwrap();
+    std::fs::rename(relocated, versions).unwrap();
+    root.delete_branch("a").await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let completed = reservation.await;
+    assert_eq!(completed.scan().try_into_batch().await.unwrap(), expected);
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::main(false)]
+#[case::surviving_branch(true)]
+#[tokio::test]
+async fn test_delete_with_pending_reservation_and_unresolved_storage(
+    #[case] on_branch: bool,
+    #[values(false, true)] use_object_store: bool,
+) {
+    let dir = TempDir::default();
+    let uri = if use_object_store {
+        format!("file-object-store://{}", dir.path_str())
+    } else {
+        dir.path_str()
+    };
+    let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let data_dir = if on_branch {
+        let mut retained = root.create_branch("retained", 1, None).await.unwrap();
+        retained.append(id_rows(1, 1), None).await.unwrap();
+        dir.std_path().join("tree/retained/data")
+    } else {
+        dir.std_path().join("data")
+    };
+    let alias = data_dir.join("alias");
+    std::os::unix::fs::symlink("missing", &alias).unwrap();
+    let reservation = reserve_test_branch(&root, "b").await;
+
+    let error = root.delete_branch("a").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("retained storage"), "{error}");
+    assert_eq!(
+        root.checkout_branch("a")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        1
+    );
+    std::fs::remove_file(alias).unwrap();
+    root.delete_branch("a").await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let completed = reservation.await;
+    assert_eq!(completed.count_rows(None).await.unwrap(), 1);
+}
+
+#[rstest]
+#[case::local(false)]
+#[case::object_store(true)]
+#[tokio::test]
+async fn test_delete_preserves_branch_created_during_cleanup(
+    #[case] use_object_store: bool,
+    #[values(false, true)] after_cleanup_listing: bool,
+) {
+    let tempdir = TempDir::default();
+    let uri = if use_object_store {
+        let path_prefix = if cfg!(windows) { "/" } else { "" };
+        format!("file-object-store://{path_prefix}{}", tempdir.path_str())
+    } else {
+        tempdir.path_str()
+    };
+    let mut dataset = Dataset::write(
+        id_rows(0, 2),
+        &uri,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    dataset.create_branch("a", 1, None).await.unwrap();
+
+    let reservation = if after_cleanup_listing {
+        Some(reserve_test_branch(&dataset, "b").await)
+    } else {
+        None
+    };
+    let mut creator = dataset.clone();
+    let (start_tx, start_rx) = std::sync::mpsc::sync_channel(1);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    // The proxy hook is synchronous, so keep the other client on a separate
+    // runtime and OS thread rather than blocking the async or CPU pools.
+    let creator_thread = std::thread::spawn(move || {
+        start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let mut child = creator.create_branch("a/b", 1, None).await.unwrap();
+                child.append(id_rows(10, 2), None).await.unwrap();
+                assert_eq!(child.count_rows(None).await.unwrap(), 4);
+                done_tx.send(()).unwrap();
+            });
+    });
+
+    let target = branch_contents_path(&dataset.base, "a");
+    let pending_ref = branch_contents_path(&dataset.base, "b");
+    let unlink_started = AtomicBool::new(false);
+    let pending_reads = AtomicUsize::new(0);
+    let done_rx = Mutex::new(done_rx);
+    let has_created_child = AtomicBool::new(false);
+    let mut policy = ProxyObjectStorePolicy::new();
+    policy.set_before_policy(
+        "create_during_delete",
+        Arc::new(move |method, path| {
+            let start_creator = if method == "delete" && path == &target {
+                unlink_started.store(true, AtomicOrdering::SeqCst);
+                !after_cleanup_listing
+            } else if after_cleanup_listing
+                && unlink_started.load(AtomicOrdering::SeqCst)
+                && method == "get_opts"
+                && path == &pending_ref
+            {
+                // During listing v14 reads the ref's size and contents through the
+                // proxy on file-object-store. The next read is cleanup's existence check.
+                let listing_reads = if use_object_store { 2 } else { 0 };
+                pending_reads.fetch_add(1, AtomicOrdering::SeqCst) == listing_reads
+            } else {
+                false
+            };
+            if start_creator && !has_created_child.swap(true, AtomicOrdering::SeqCst) {
+                start_tx.send(()).unwrap();
+                done_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let mut store = dataset.object_store.as_ref().clone();
+    store.inner = Arc::new(ProxyObjectStore::new(
+        store.inner.clone(),
+        Arc::new(Mutex::new(policy)),
+    ));
+    dataset.refs = Refs::new(
+        Arc::new(store),
+        dataset.commit_handler.clone(),
+        dataset.branch_location(),
+    );
+
+    dataset.delete_branch("a").await.unwrap();
+    creator_thread.join().unwrap();
+    let branches = dataset.list_branches().await.unwrap();
+    assert_eq!(branches.len(), 1 + usize::from(after_cleanup_listing));
+    if let Some(reservation) = reservation {
+        let independent = reservation.await;
+        assert_eq!(independent.count_rows(None).await.unwrap(), 2);
+        dataset.create_branch("a", 1, None).await.unwrap();
+    }
+    assert!(branches.contains_key("a/b"));
+    let child = dataset.checkout_branch("a/b").await.unwrap();
+    let batch = child.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+        &[0, 1, 10, 11]
+    );
 }
 
 #[tokio::test]

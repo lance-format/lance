@@ -1596,6 +1596,117 @@ async fn test_delete_unknown_branch() {
     );
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+struct PauseClone {
+    reserved: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(unix)]
+impl lance_io::object_store::WrappingObjectStore for PauseClone {
+    fn wrap(&self, _: &str, store: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
+        if let Some(reserved) = self.reserved.lock().unwrap().take() {
+            reserved.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap();
+        }
+        store
+    }
+
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        lister: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        Some(lister)
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_delete_branch_retry_after_alias_conflict() {
+    let (namespace, _temp) = create_test_namespace().await;
+    create_scalar_table(&namespace, "users").await;
+    create_branch_with_commits(&namespace, "users", "dev", 1).await;
+    let mut main = open_dataset(&namespace, "users").await;
+    let tree = uri_to_url(main.uri())
+        .unwrap()
+        .to_file_path()
+        .unwrap()
+        .join("tree");
+    std::os::unix::fs::symlink("dev", tree.join("route")).unwrap();
+    // create_branch reserves the name before it opens the clone's destination store.
+    let (reserved, reached_reservation) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let store_params = ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(PauseClone {
+            reserved: std::sync::Mutex::new(Some(reserved)),
+            resume: std::sync::Mutex::new(paused),
+        })),
+        ..Default::default()
+    };
+    let handle = tokio::runtime::Handle::current();
+    let creator = tokio::task::spawn_blocking(move || {
+        handle.block_on(main.create_branch("route/child", 1, Some(store_params)))
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), reached_reservation)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = Some(vec!["users".into()]);
+    let request = DeleteTableBranchRequest {
+        id: id.clone(),
+        name: "dev".into(),
+        ..Default::default()
+    };
+
+    let error = namespace
+        .delete_table_branch(request.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(namespace_code(&error), Some(ErrorCode::InvalidInput));
+    assert!(error.to_string().contains("route/child"), "{error}");
+    let branch = DescribeTableVersionRequest {
+        id: id.clone(),
+        branch: Some("dev".into()),
+        ..Default::default()
+    };
+    let retained = namespace
+        .describe_table_version(branch.clone())
+        .await
+        .unwrap()
+        .version;
+    assert_eq!(retained.version, 2);
+    assert!(retained.manifest_path.contains("tree/dev"));
+
+    std::fs::remove_file(tree.join("route")).unwrap();
+    namespace.delete_table_branch(request).await.unwrap();
+    namespace
+        .create_table_branch(CreateTableBranchRequest {
+            id,
+            name: "dev".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        namespace
+            .describe_table_version(branch)
+            .await
+            .unwrap()
+            .version
+            .version,
+        1
+    );
+    resume.send(()).unwrap();
+    let child = creator.await.unwrap().unwrap();
+    assert_eq!(scan_id_column(&child).await, vec![1, 2, 3]);
+}
+
 #[tokio::test]
 async fn test_delete_referenced_branch_conflict() {
     let (namespace, _temp_dir, table_id) = create_tagged_test_table(2).await;
