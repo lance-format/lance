@@ -185,6 +185,32 @@ def _scanner_from_snapshot(
     return builder.to_scanner()
 
 
+def _without_pagination_and_ordering(scanner: Any) -> Any:
+    """Drop limit, offset, and ordering from an ordinary scan before counting.
+
+    They shape the output without changing which rows match, and the count
+    aggregate rejects them. Search scans keep them because limit can decide
+    how many results are ranked.
+    """
+    if type(scanner) is not LanceScanner or scanner._snapshot is None:
+        return scanner
+    snapshot = scanner._snapshot
+    output_options = ("_limit", "_offset", "_orderings")
+    search_options = (
+        "_nearest",
+        "_minhash_query",
+        "_full_text_query",
+        "_search_filter",
+    )
+    if all(snapshot.get(key) is None for key in output_options) or any(
+        snapshot.get(key) is not None for key in search_options
+    ):
+        return scanner
+    return _scanner_from_snapshot(
+        scanner._ds, {**snapshot, **dict.fromkeys(output_options)}
+    )
+
+
 def _is_null_blob_description(description: Any) -> bool:
     if description is None:
         return True
@@ -774,17 +800,6 @@ class ScannerBuilder:
             else:
                 setter(value)
         return self
-
-    def _has_search_query(self) -> bool:
-        return any(
-            query is not None
-            for query in (
-                self._nearest,
-                self._minhash_query,
-                self._full_text_query,
-                self._search_filter,
-            )
-        )
 
     def batch_size(self, batch_size: int) -> ScannerBuilder:
         """Set the maximum number of rows per batch.

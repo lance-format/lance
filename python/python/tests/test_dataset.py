@@ -1988,34 +1988,37 @@ def test_count_rows_pagination_with_fragment_scope(tmp_path):
     assert paginated.to_table()["id"].to_pylist() == [3]
 
 
-@pytest.mark.parametrize(
-    "defaults", [None, {"limit": 1}], ids=["plain", "default-limit"]
-)
-def test_count_rows_uses_overridden_scanner(tmp_path, defaults):
-    dataset = lance.write_dataset(
-        pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
-    )
+def test_count_rows_pagination_uses_bound_scanner(tmp_path):
+    small = lance.write_dataset(pa.table({"id": range(2)}), tmp_path / "small")
+    lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "large")
+    large = lance.dataset(tmp_path / "large", default_scan_options={"limit": 1})
+    large.scanner = small.scanner
+    assert large.count_rows(filter=pc.field("id") >= 0) == 2
 
-    class ScopedDataset(lance.LanceDataset):
+
+def test_count_rows_pagination_with_scanner_wrapper(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3)
+
+    class TailDataset(lance.LanceDataset):
         def scanner(self, **kwargs):
-            return dataset.scanner(fragments=dataset.get_fragments()[:1], **kwargs)
+            return super().scanner(fragments=self.get_fragments()[1:], **kwargs)
 
-    scoped = ScopedDataset(tmp_path, default_scan_options=defaults)
-    assert scoped.count_rows(filter=pc.field("id") >= 0) == 3
+    tail = TailDataset(tmp_path, default_scan_options={"limit": 1})
+    assert tail.count_rows(filter=pc.field("id") >= 0) == 3
+    assert tail.scanner().to_table()["id"].to_pylist() == [3]
 
 
-def test_count_rows_uses_class_scanner_override(tmp_path, monkeypatch):
-    dataset = lance.write_dataset(
-        pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
-    )
-    scoped = lance.dataset(tmp_path, default_scan_options={"limit": 1})
-    scanner = lance.LanceDataset.scanner
+def test_count_rows_keeps_pagination_for_saved_search(tmp_path):
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(range(8), pa.float32()), 2)
+    lance.write_dataset(pa.table({"id": range(4), "vector": vectors}), tmp_path)
+    search = {"nearest": {"column": "vector", "q": [0.0, 0.0], "k": 3}}
+    predicate = pc.field("id") >= 0
 
-    def scan_first_fragment(self, **kwargs):
-        return scanner(dataset, fragments=dataset.get_fragments()[:1], **kwargs)
-
-    monkeypatch.setattr(lance.LanceDataset, "scanner", scan_first_fragment)
-    assert scoped.count_rows(filter=pc.field("id") >= 0) == 3
+    searched = lance.dataset(tmp_path, default_scan_options=search)
+    assert searched.count_rows(filter=predicate) == 3
+    paginated = lance.dataset(tmp_path, default_scan_options={**search, "limit": 2})
+    with pytest.raises(ValueError, match="limit/offset with aggregate"):
+        paginated.count_rows(filter=predicate)
 
 
 @pytest.mark.parametrize(
