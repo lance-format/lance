@@ -74,7 +74,9 @@ pub struct IvfBuildParams {
     /// [`KMeansAlgorithm::Lloyd`], bounded by [`Self::max_iters`].
     ///
     /// [`KMeansAlgorithm::EMeans`] must be selected explicitly and supports
-    /// only L2 and cosine; other distances are rejected. Its nodes train for
+    /// only the L2 and cosine metrics. An index build with another metric
+    /// rejects it, even when supplied [`Self::centroids`] skip training. Its
+    /// nodes train for
     /// [`EMeansParams::epochs`](crate::vector::kmeans::emeans::EMeansParams::epochs)
     /// and ignore [`Self::max_iters`]. Training 256 or fewer partitions,
     /// streaming training and retraining from supplied [`Self::centroids`]

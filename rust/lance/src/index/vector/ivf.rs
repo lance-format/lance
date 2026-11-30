@@ -79,7 +79,7 @@ use lance_index::vector::hnsw::HnswMetadata;
 use lance_index::vector::hnsw::builder::HNSW_METADATA_KEY;
 use lance_index::vector::ivf::storage::IVF_METADATA_KEY;
 use lance_index::vector::ivf::storage::IvfModel;
-use lance_index::vector::kmeans::{KMeans, KMeansAlgorithm, KMeansParams};
+use lance_index::vector::kmeans::{KMeans, KMeansParams};
 use lance_index::vector::pq::storage::{
     PQ_METADATA_KEY, ProductQuantizationMetadata, ProductQuantizationStorage, transpose,
 };
@@ -1737,18 +1737,6 @@ pub(crate) enum SampleLoss {
     Skip,
 }
 
-/// e-means supports only L2, which cosine training reaches by normalizing.
-fn validate_kmeans_algorithm(params: &IvfBuildParams, metric_type: MetricType) -> Result<()> {
-    if matches!(params.kmeans_algorithm, KMeansAlgorithm::EMeans(_))
-        && !matches!(metric_type, MetricType::L2 | MetricType::Cosine)
-    {
-        return Err(Error::invalid_input(format!(
-            "IVF kmeans_algorithm e-means supports only the l2 and cosine metrics, got {metric_type}"
-        )));
-    }
-    Ok(())
-}
-
 /// [`build_ivf_model`] that measures the training loss only when
 /// `sample_loss` asks for it. Streaming training always reports its loss.
 #[allow(clippy::too_many_arguments)]
@@ -1763,6 +1751,11 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
     sample_loss: SampleLoss,
 ) -> Result<IvfModel> {
+    // Checked before supplied centroids skip training, so the request is
+    // rejected either way.
+    params
+        .kmeans_algorithm
+        .validate_metric(metric_type, "IVF")?;
     let num_partitions = params.num_partitions.unwrap();
     let centroids = params.centroids.clone();
     if let (Some(centroids), false) = (centroids.as_deref(), params.retrain) {
@@ -1776,7 +1769,6 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
         }
         return Ok(IvfModel::new(centroids.clone(), None));
     }
-    validate_kmeans_algorithm(params, metric_type)?;
     let sample_size_hint = num_partitions * params.sample_rate;
 
     if let Some(streaming_sample_rate) = params.streaming_sample_rate {
@@ -1944,7 +1936,9 @@ async fn train_ivf_model_from_sample_with_loss(
             metric_type
         )));
     }
-    validate_kmeans_algorithm(params, metric_type)?;
+    params
+        .kmeans_algorithm
+        .validate_metric(metric_type, "IVF")?;
     if let Some(centroids) = &params.centroids {
         if !params.retrain {
             return Err(Error::invalid_input(
@@ -5984,6 +5978,7 @@ async fn train_ivf_model(
 mod tests {
     use super::*;
     use lance_core::utils::row_addr_remap::RowAddrRemap;
+    use lance_index::vector::kmeans::KMeansAlgorithm;
 
     use std::collections::HashSet;
     use std::f32::consts::TAU;

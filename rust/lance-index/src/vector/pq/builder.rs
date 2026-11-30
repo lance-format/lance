@@ -52,7 +52,8 @@ pub struct PQBuildParams {
     /// [`Self::kmeans_redos`] restarts.
     ///
     /// [`KMeansAlgorithm::EMeans`] must be selected explicitly and supports
-    /// only L2 and cosine; other distances are rejected. It trains for
+    /// only the L2 and cosine metrics. An index build with another metric
+    /// rejects it, although that build trains PQ with L2. It trains for
     /// [`EMeansParams::epochs`] and ignores [`Self::max_iters`] and
     /// [`Self::kmeans_redos`]. Each sub-vector is seeded from
     /// [`EMeansParams::seed`] (0 when unset) plus its index, so a rebuild
@@ -163,13 +164,9 @@ impl PQBuildParams {
         );
 
         let num_centroids = self.num_centroids()?;
+        self.kmeans_algorithm.validate_metric(distance_type, "PQ")?;
         let emeans_params = match &self.kmeans_algorithm {
             KMeansAlgorithm::Lloyd => None,
-            KMeansAlgorithm::EMeans(_) if distance_type != DistanceType::L2 => {
-                return Err(Error::invalid_input(format!(
-                    "PQ kmeans_algorithm e-means supports only the l2 and cosine distances, got {distance_type}"
-                )));
-            }
             KMeansAlgorithm::EMeans(params) => Some(params),
         };
         let max_training_rows = self.try_sample_size()?;
@@ -676,9 +673,9 @@ mod tests {
         .build(&fsl, DistanceType::Dot)
         .unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("e-means supports only the l2 and cosine distances, got dot"),
+            error.to_string().contains(
+                "PQ kmeans_algorithm e-means supports only the l2 and cosine metrics, got dot"
+            ),
             "{error}"
         );
     }

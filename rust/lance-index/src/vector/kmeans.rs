@@ -81,6 +81,22 @@ pub enum KMeansAlgorithm {
     EMeans(EMeansParams),
 }
 
+impl KMeansAlgorithm {
+    /// Rejects e-means for an index metric other than L2 or cosine, which
+    /// training reaches by normalizing. `trainer` names the model being
+    /// trained in the error.
+    pub fn validate_metric(&self, metric: DistanceType, trainer: &str) -> Result<()> {
+        if matches!(self, Self::EMeans(_))
+            && !matches!(metric, DistanceType::L2 | DistanceType::Cosine)
+        {
+            return Err(Error::invalid_input(format!(
+                "{trainer} kmeans_algorithm e-means supports only the l2 and cosine metrics, got {metric}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// KMean initialization method.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KMeanInit {

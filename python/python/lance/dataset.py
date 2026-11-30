@@ -4303,7 +4303,8 @@ class LanceDataset(pa.dataset.Dataset):
         kmeans_algorithm : str, optional
             The clustering that trains IVF centroids and PQ codebooks:
             ``"lloyd"`` (the default) or ``"emeans"``. e-means supports only
-            ``l2`` and ``cosine``, and ignores ``max_iters``. IVF uses it at each
+            ``l2`` and ``cosine``; other metrics are rejected, even with
+            ``ivf_centroids``. It ignores ``max_iters``. IVF uses it at each
             node of hierarchical k-means, when more than 256 partitions are
             trained from a sample; streaming training and retraining from
             ``ivf_centroids`` always run Lloyd. PQ uses it for codebooks trained
