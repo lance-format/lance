@@ -62,6 +62,7 @@ use crate::datatypes::Schema;
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::FilteredReadThreadingMode;
+use crate::session::Session;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, ThrottledStoreWrapper};
 use crate::{Error, Result};
 
@@ -980,14 +981,20 @@ async fn dictionary_projection_uses_the_width_of_its_other_columns() {
 }
 
 #[rstest]
-#[case::structural(LanceFileVersion::V2_1)]
-#[case::v2_0(LanceFileVersion::V2_0)]
+#[case::structural(LanceFileVersion::V2_1, None)]
+#[case::structural_budgeted(LanceFileVersion::V2_1, Some(512 << 20))]
+#[case::v2_0(LanceFileVersion::V2_0, None)]
 #[tokio::test]
-async fn fixed_width_late_read_batches_keys_before_gathering(#[case] version: LanceFileVersion) {
+async fn fixed_width_late_read_batches_keys_before_gathering(
+    #[case] version: LanceFileVersion,
+    #[case] read_memory_limit: Option<u64>,
+) {
     const DIM: usize = 1024;
     const ROWS: i32 = 6400;
     const BUDGET: usize = 16 * 1024 * 1024;
 
+    let session =
+        read_memory_limit.map(|limit| Arc::new(Session::default().with_read_memory_limit(limit)));
     let mut dataset = gen_batch()
         .col("id", array::step::<Int32Type>())
         .col(
@@ -999,6 +1006,7 @@ async fn fixed_width_late_read_batches_keys_before_gathering(#[case] version: La
             FragmentRowCount::from(3200),
             Some(WriteParams {
                 data_storage_version: Some(version),
+                session: session.clone(),
                 max_rows_per_file: 3200,
                 max_rows_per_group: 3200,
                 ..Default::default()
@@ -1045,6 +1053,11 @@ async fn fixed_width_late_read_batches_keys_before_gathering(#[case] version: La
     }
     assert!(expected.next().is_none());
     assert_eq!(max_bytes <= BUDGET, version == LanceFileVersion::V2_1);
+    if let Some(session) = session {
+        let budget = session.read_budget().unwrap();
+        assert!(budget.stats().peak_reserved_bytes > 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
 }
 
 #[tokio::test]
