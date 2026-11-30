@@ -54,6 +54,28 @@ bitmap batch `output_rows` is not a logical candidate count. Search-specific
 comparisons retain their producer-specific meaning; no per-document FTS counters
 are added.
 
+### FTS covering projection
+
+Each `FtsCoveringExec` in `analyze_plan` reports one projected field across
+all partitions of that node. An indexed row can use a cached encoded file or
+a point read. An unindexed winner can require a table Take.
+
+| Measurement | Unit | Meaning |
+| --- | --- | --- |
+| `covering_file_fills`, `covering_file_fill_bytes` | files, encoded bytes | Successful full-file reads by the elected cache loader. Cache hits and concurrent waiters contribute zero. The byte count is the file length and excludes metadata requests. |
+| `covering_demand_rows`, `covering_take_rows` | rows | Rows returned by uncached index point reads and table Takes, respectively. Duplicate winning offsets are coalesced within each fragment and input batch. |
+| `covering_session_fill_peak_bytes` | bytes | Largest simultaneous session fill reservation observed when this node acquired a fill. Includes concurrent fills in the same session. A node that acquired none reports zero. |
+| `covering_output_peak_bytes` | bytes | Maximum simultaneous DataFusion reservations for this node's winner arrays and reordered output across its input batches. The consumer takes ownership of each emitted batch. |
+
+Session clones share the in-flight fill budget. Independent sessions configured
+with the same index cache backend share resident entries and evictions, but each
+session admits fills up to one eighth of the backend capacity. With two such
+sessions, simultaneous fill reservations can reach one quarter of that capacity
+if their DataFusion pools allow it. A fill uses one reservation against both
+limits. Shrinking the cache evicts entries while readers already using those
+buffers retain their references until their reads finish. Measure resident
+cache weight, DataFusion reservations and process RSS separately.
+
 ## Merge-insert analysis
 
 `MergeInsertJob::analyze_plan_report`, `analyze_plan_report_batches`, and

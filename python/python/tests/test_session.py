@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import re
 from pathlib import Path
 
 import lance
@@ -300,3 +301,48 @@ def test_fts_covering_cache_uses_encoded_fragment_bytes(tmp_path: Path):
     assert resident() is None
     assert ds.to_table(columns=["id"], full_text_query=query)["id"].to_pylist() == [0]
     assert resident() is None
+
+
+def test_fts_covering_analyze_plan_metrics(tmp_path: Path):
+    source = pa.table({"text": ["shared"], "id": ["indexed"]})
+    ds = lance.write_dataset(source, tmp_path)
+    ds.create_scalar_index("text", "FTS", covering_columns=["id"])
+    lance.write_dataset(
+        pa.table({"text": ["shared"], "id": ["tail"]}), tmp_path, mode="append"
+    )
+    session = lance.Session(index_cache_size_bytes=16 * 1024 * 1024)
+    ds = lance.dataset(tmp_path, session=session)
+
+    def analyze():
+        plan = ds.scanner(
+            columns=["id"],
+            full_text_query={"query": "shared", "columns": ["text"]},
+            limit=2,
+        ).analyze_plan()
+        node = next(line for line in plan.splitlines() if "FtsCoveringExec" in line)
+        return dict(re.findall(r"(covering_\w+)=([^,\]]+)", node))
+
+    cold = analyze()
+    assert cold["covering_file_fills"] == "1"
+    assert cold["covering_file_fill_bytes"] != "0"
+    assert cold["covering_session_fill_peak_bytes"] != "0"
+    assert cold["covering_output_peak_bytes"] != "0"
+    assert cold["covering_demand_rows"] == "0"
+    assert cold["covering_take_rows"] == "1"
+
+    warm = analyze()
+    assert warm["covering_file_fills"] == "0"
+    assert warm["covering_file_fill_bytes"] == "0"
+    assert warm["covering_session_fill_peak_bytes"] == "0"
+    assert warm["covering_output_peak_bytes"] != "0"
+    assert warm["covering_demand_rows"] == "0"
+    assert warm["covering_take_rows"] == "1"
+
+    session.set_index_cache_capacity(0)
+    demand = analyze()
+    assert demand["covering_file_fills"] == "0"
+    assert demand["covering_file_fill_bytes"] == "0"
+    assert demand["covering_session_fill_peak_bytes"] == "0"
+    assert demand["covering_output_peak_bytes"] != "0"
+    assert demand["covering_demand_rows"] == "1"
+    assert demand["covering_take_rows"] == "1"

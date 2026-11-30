@@ -18,6 +18,7 @@ use datafusion_physical_expr::EquivalenceProperties;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     execution_plan::{Boundedness, EmissionType},
+    metrics::{Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet},
     stream::RecordBatchStreamAdapter,
 };
 use futures::{StreamExt, TryStreamExt, stream};
@@ -356,6 +357,68 @@ impl CacheKey for PayloadKey {
     }
 }
 
+#[derive(Debug)]
+struct CoveringMetrics {
+    set: ExecutionPlanMetricsSet,
+    fills: Count,
+    fill_bytes: Count,
+    demand_rows: Count,
+    take_rows: Count,
+    session_fill_peak: Gauge,
+    output_peak: Gauge,
+    output_reserved: AtomicUsize,
+}
+
+impl Default for CoveringMetrics {
+    fn default() -> Self {
+        let set = ExecutionPlanMetricsSet::new();
+        Self {
+            fills: MetricBuilder::new(&set).global_counter("covering_file_fills"),
+            fill_bytes: MetricBuilder::new(&set).global_counter("covering_file_fill_bytes"),
+            demand_rows: MetricBuilder::new(&set).global_counter("covering_demand_rows"),
+            take_rows: MetricBuilder::new(&set).global_counter("covering_take_rows"),
+            session_fill_peak: MetricBuilder::new(&set)
+                .global_gauge("covering_session_fill_peak_bytes"),
+            output_peak: MetricBuilder::new(&set).global_gauge("covering_output_peak_bytes"),
+            output_reserved: AtomicUsize::default(),
+            set,
+        }
+    }
+}
+
+/// Sum live output reservations across all batches and partitions of this node.
+struct CoveringOutput<'a> {
+    reservation: MemoryReservation,
+    metrics: &'a CoveringMetrics,
+}
+
+impl<'a> CoveringOutput<'a> {
+    fn new(pool: &Arc<dyn MemoryPool>, metrics: &'a CoveringMetrics) -> Self {
+        Self {
+            reservation: MemoryConsumer::new("FtsCoveringOutput").register(pool),
+            metrics,
+        }
+    }
+
+    fn try_grow(&self, bytes: usize) -> Result<()> {
+        self.reservation.try_grow(bytes)?;
+        let prev = self
+            .metrics
+            .output_reserved
+            .fetch_add(bytes, Ordering::Relaxed);
+        self.metrics.output_peak.set_max(prev + bytes);
+        Ok(())
+    }
+}
+
+impl Drop for CoveringOutput<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .output_reserved
+            .fetch_sub(self.reservation.size(), Ordering::Relaxed);
+    }
+}
+
 /// Bound speculative encoded-file reads across concurrent scans and fields. A denied
 /// reservation always has a point-read path. Cache eviction accounts for resident values.
 struct CoveringFill {
@@ -371,6 +434,7 @@ impl CoveringFill {
         pool: &Arc<dyn MemoryPool>,
         cache: &LanceCache,
         size: usize,
+        metrics: &CoveringMetrics,
         read: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
         let fill = Self::try_reserve(
@@ -379,11 +443,17 @@ impl CoveringFill {
             size,
             cache.capacity_bytes().unwrap_or_default(),
             cache.max_entry_bytes().unwrap_or_default(),
+            &metrics.session_fill_peak,
         )
         .ok_or_else(|| Error::external(Box::new(FillDeclined)))?;
+        let fills = metrics.fills.clone();
+        let fill_bytes = metrics.fill_bytes.clone();
         lance_core::utils::tokio::spawn(async move {
             let _fill = fill;
-            read.await
+            let value = read.await?;
+            fills.add(1);
+            fill_bytes.add(size);
+            Ok(value)
         })
         .await
         .map_err(|e| Error::internal(format!("covering file loader failed: {e}")))?
@@ -395,6 +465,7 @@ impl CoveringFill {
         encoded_bytes: usize,
         cache_capacity: usize,
         max_entry_bytes: u64,
+        session_peak: &Gauge,
     ) -> Option<Self> {
         if encoded_bytes == 0 || encoded_bytes as u64 > max_entry_bytes {
             return None;
@@ -409,11 +480,12 @@ impl CoveringFill {
         }
         let reservation = MemoryConsumer::new("FtsCoveringExec").register(pool);
         reservation.try_grow(bytes).ok()?;
-        in_flight
+        let previous = in_flight
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes).filter(|total| *total <= limit)
             })
             .ok()?;
+        session_peak.set_max(previous + bytes);
         Some(Self {
             in_flight: in_flight.clone(),
             reservation,
@@ -451,6 +523,7 @@ impl Payload {
         fragment: u32,
         offsets: &[u32],
         pool: &Arc<dyn MemoryPool>,
+        metrics: &CoveringMetrics,
     ) -> Result<Option<ArrayRef>> {
         let Some((segment, file)) = self.files.get(&self.dataset, fragment, self.id) else {
             return Ok(None);
@@ -475,6 +548,7 @@ impl Payload {
                         pool,
                         cache,
                         size,
+                        metrics,
                         async move { store.buffer_index_file(&name, size).await },
                     )
                     .await
@@ -489,6 +563,7 @@ impl Payload {
                 Err(e) => return Err(e),
             }
         }
+        let demand = resident.is_none();
         let reader = match resident {
             Some(file) => file.reader(),
             None => {
@@ -519,9 +594,11 @@ impl Payload {
             .iter()
             .map(|&v| v as usize..v as usize + 1)
             .collect::<Vec<_>>();
-        Ok(Some(
-            reader.read_ranges(&ranges, None).await?.column(0).clone(),
-        ))
+        let batch = reader.read_ranges(&ranges, None).await?;
+        if demand {
+            metrics.demand_rows.add(batch.num_rows());
+        }
+        Ok(Some(batch.column(0).clone()))
     }
 
     async fn apply(
@@ -529,6 +606,7 @@ impl Payload {
         batch: RecordBatch,
         schema: Arc<Schema>,
         pool: &Arc<dyn MemoryPool>,
+        metrics: &CoveringMetrics,
     ) -> Result<RecordBatch> {
         let logical = batch
             .column_by_name(ROW_ID)
@@ -564,7 +642,7 @@ impl Payload {
         // Charge the winner arrays held while other fragments complete and the
         // subsequent reordered copies to the caller's pool. The consumer owns the
         // final batch once it leaves this operator, like ordinary Take.
-        let staging = MemoryConsumer::new("FtsCoveringOutput").register(pool);
+        let staging = CoveringOutput::new(pool, metrics);
         let staging = &staging;
         let materialized: Vec<_> =
             stream::iter(groups.into_iter().map(|(frag, mut rows)| async move {
@@ -586,7 +664,7 @@ impl Payload {
                     .collect::<Vec<_>>();
                 unique.dedup_by_key(|row| row.1);
                 let offsets = unique.iter().map(|row| row.1).collect::<Vec<_>>();
-                let stored = self.read(frag, &offsets, pool).await?;
+                let stored = self.read(frag, &offsets, pool, metrics).await?;
                 let values = if let Some(values) = stored {
                     values
                 } else {
@@ -595,11 +673,9 @@ impl Payload {
                         .dataset
                         .schema()
                         .project(&[self.field.name().as_str()])?;
-                    self.dataset
-                        .take_rows(&ids, projection)
-                        .await?
-                        .column(0)
-                        .clone()
+                    let batch = self.dataset.take_rows(&ids, projection).await?;
+                    metrics.take_rows.add(batch.num_rows());
+                    batch.column(0).clone()
                 };
                 if values.len() != unique.len() {
                     return Err(Error::internal(
@@ -659,7 +735,7 @@ fn winner_positions(
     rows: Vec<(usize, u64, u32)>,
     offsets: &[u32],
     values: &ArrayRef,
-    staging: &MemoryReservation,
+    staging: &CoveringOutput<'_>,
 ) -> Result<Vec<(usize, usize)>> {
     staging.try_grow(values.get_array_memory_size())?;
     let mut selected = Vec::with_capacity(rows.len());
@@ -721,6 +797,7 @@ pub(crate) struct FtsCoveringExec {
     input: Arc<dyn ExecutionPlan>,
     payload: Arc<Payload>,
     properties: Arc<PlanProperties>,
+    metrics: Arc<CoveringMetrics>,
 }
 
 impl FtsCoveringExec {
@@ -739,6 +816,7 @@ impl FtsCoveringExec {
             input,
             payload,
             properties,
+            metrics: Arc::default(),
         }
     }
 
@@ -832,6 +910,9 @@ impl ExecutionPlan for FtsCoveringExec {
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
     }
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.set.clone_inner())
+    }
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true]
     }
@@ -859,11 +940,13 @@ impl ExecutionPlan for FtsCoveringExec {
         let source = self.input.execute(partition, context)?;
         let schema = self.schema();
         let payload = self.payload.clone();
+        let metrics = self.metrics.clone();
         let stream = source.and_then(move |batch| {
             let payload = payload.clone();
+            let metrics = metrics.clone();
             let schema = schema.clone();
             let pool = pool.clone();
-            async move { Ok(payload.apply(batch, schema, &pool).await?) }
+            async move { Ok(payload.apply(batch, schema, &pool, &metrics).await?) }
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
@@ -879,7 +962,7 @@ mod covering_cache_tests {
 
     struct TestKey(&'static str);
     impl CacheKey for TestKey {
-        type ValueType = usize;
+        type ValueType = Vec<u8>;
         fn key(&self) -> Cow<'_, str> {
             Cow::Borrowed(self.0)
         }
@@ -894,11 +977,12 @@ mod covering_cache_tests {
         let cache = session.index_cache.for_dataset("fill_test");
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
         let counter = &session.fts_covering_fill_bytes;
+        let metrics = CoveringMetrics::default();
         let (resume, wait) = tokio::sync::oneshot::channel::<()>();
         let mut first = Box::pin(cache.get_or_insert_with_key(TestKey("one"), || {
-            CoveringFill::run(counter, &pool, &cache, 32, async move {
+            CoveringFill::run(counter, &pool, &cache, 32, &metrics, async move {
                 wait.await.unwrap();
-                Ok(42)
+                Ok(vec![42; 32])
             })
         }));
         assert!(futures::poll!(&mut first).is_pending());
@@ -910,18 +994,28 @@ mod covering_cache_tests {
         resume.send(()).unwrap();
         let (first, waiter) = futures::try_join!(first, waiter).unwrap();
         assert!(Arc::ptr_eq(&first, &waiter));
+        assert_eq!(metrics.fills.value(), 1);
+        assert_eq!(metrics.fill_bytes.value(), 32);
+        assert_eq!(metrics.session_fill_peak.value(), 64);
         assert_eq!(pool.reserved(), 0);
 
         let (resume, wait) = tokio::sync::oneshot::channel::<()>();
-        let mut loading = Box::pin(CoveringFill::run(counter, &pool, &cache, 32, async move {
-            wait.await.unwrap();
-            Ok(())
-        }));
+        let mut loading = Box::pin(CoveringFill::run(
+            counter,
+            &pool,
+            &cache,
+            32,
+            &metrics,
+            async move {
+                wait.await.unwrap();
+                Ok(())
+            },
+        ));
         assert!(futures::poll!(&mut loading).is_pending());
         session.set_index_cache_capacity(0).unwrap();
         drop(loading);
         assert_eq!(pool.reserved(), 64);
-        let denied = CoveringFill::run(counter, &pool, &cache, 32, async { Ok(()) })
+        let denied = CoveringFill::run(counter, &pool, &cache, 32, &metrics, async { Ok(()) })
             .await
             .unwrap_err();
         assert!(denied.external_source().unwrap().is::<FillDeclined>());
@@ -931,11 +1025,71 @@ mod covering_cache_tests {
         }
         session.set_index_cache_capacity(1024 * 1024).unwrap();
         assert_eq!(
-            CoveringFill::run(counter, &pool, &cache, 32, async { Ok(43) })
+            CoveringFill::run(counter, &pool, &cache, 32, &metrics, async { Ok(43) })
                 .await
                 .unwrap(),
             43
         );
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(metrics.fills.value(), 3);
+        assert_eq!(metrics.fill_bytes.value(), 96);
+    }
+
+    #[tokio::test]
+    async fn shared_backend_evicts_entries_while_sessions_own_independent_fills() {
+        use crate::session::Session;
+        use futures::FutureExt;
+        use lance_core::cache::QuickCacheBackend;
+
+        const CAPACITY: usize = 1 << 16;
+        const FILE_SIZE: usize = CAPACITY / 16;
+        let backend = Arc::new(QuickCacheBackend::with_shared_capacity(CAPACITY));
+        let make_session =
+            || Session::with_index_cache_backend(backend.clone(), 0, Default::default());
+        let a = make_session();
+        let b = make_session();
+        let cache_a = a.index_cache.for_dataset("shared");
+        let cache_b = b.index_cache.for_dataset("shared");
+        let key = TestKey("warm");
+        cache_a
+            .insert_with_key(&key, Arc::new(vec![37; FILE_SIZE]))
+            .await;
+        let held = cache_b.get_with_key(&key).await.unwrap();
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(CAPACITY));
+        let (resume, wait) = tokio::sync::oneshot::channel::<()>();
+        let wait = async move { wait.await.unwrap() }.shared();
+        let metrics_a = CoveringMetrics::default();
+        let metrics_b = CoveringMetrics::default();
+        let mut load_a = Box::pin(CoveringFill::run(
+            &a.fts_covering_fill_bytes,
+            &pool,
+            &cache_a,
+            FILE_SIZE,
+            &metrics_a,
+            wait.clone().map(Ok),
+        ));
+        let mut load_b = Box::pin(CoveringFill::run(
+            &b.fts_covering_fill_bytes,
+            &pool,
+            &cache_b,
+            FILE_SIZE,
+            &metrics_b,
+            wait.map(Ok),
+        ));
+        assert!(futures::poll!(&mut load_a).is_pending());
+        assert!(futures::poll!(&mut load_b).is_pending());
+        assert_eq!(metrics_a.session_fill_peak.value(), CAPACITY / 8);
+        assert_eq!(metrics_b.session_fill_peak.value(), CAPACITY / 8);
+        assert_eq!(pool.reserved(), CAPACITY / 4);
+
+        a.set_index_cache_capacity(0).unwrap();
+        assert!(cache_b.get_with_key(&key).await.is_none());
+        assert_eq!(held.len(), FILE_SIZE);
+        assert!(held.iter().all(|&byte| byte == 37));
+        assert_eq!(pool.reserved(), CAPACITY / 4);
+        resume.send(()).unwrap();
+        futures::try_join!(load_a, load_b).unwrap();
         assert_eq!(pool.reserved(), 0);
     }
 
@@ -950,22 +1104,30 @@ mod covering_cache_tests {
         let offsets = [7, 15];
         let limit = values.get_array_memory_size() + array_size(values.as_ref()).unwrap();
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
-        let staging = MemoryConsumer::new("test").register(&pool);
+        let metrics = CoveringMetrics::default();
+        let staging = CoveringOutput::new(&pool, &metrics);
         assert!(winner_positions(rows.clone(), &offsets, &values, &staging).is_err());
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit + 16_384));
-        let staging = MemoryConsumer::new("test").register(&pool);
-        let mut selection = winner_positions(rows, &offsets, &values, &staging).unwrap();
+        let other = CoveringOutput::new(&pool, &metrics);
+        let mut selection = winner_positions(rows, &offsets, &values, &other).unwrap();
         selection.sort_by_key(|row| row.0);
         assert_eq!(selection, [(0, 1), (1, 0), (2, 1)]);
         assert!(pool.reserved() >= limit + large.len());
+        let peak = staging.reservation.size() + other.reservation.size();
+        assert_eq!(metrics.output_peak.value(), peak);
+        drop(other);
+        drop(staging);
+        assert_eq!(metrics.output_reserved.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.output_peak.value(), peak);
     }
 
     #[test]
     fn concurrent_fills_respect_cache_and_query_budgets() {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+        let peak = Gauge::new();
         let reserve = |bytes, capacity, max_entry| {
-            CoveringFill::try_reserve(&in_flight, &pool, bytes, capacity, max_entry)
+            CoveringFill::try_reserve(&in_flight, &pool, bytes, capacity, max_entry, &peak)
         };
         // A 32-byte file read and owned copy reserve 64 bytes in both budgets.
         let first = reserve(32, 512, 32).unwrap();
