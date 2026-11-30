@@ -63,7 +63,7 @@ pub(super) fn do_flat_full_text_search(
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
 
     for batch in batches {
-        let row_id_array = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+        let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
         let doc_array = &batch[doc_col];
         for (doc, row_id) in iter_str_array(doc_array).zip(row_id_array.values()) {
             let Some(doc) = doc else {
@@ -91,7 +91,7 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
 
     for batch in batches {
-        let row_id_array = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+        let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
         let doc_array = batch[doc_col].as_list::<ListOffset>();
         match doc_array.value_type() {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
@@ -284,7 +284,7 @@ pub(super) fn tokenize_and_count(
                 // thread is invisible to the caller's poll timer otherwise).
                 let start = std::time::Instant::now();
                 let batch = batch?;
-                let row_id_array = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+                let row_id_array = batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
                 let input_doc_indices = (0..coordinate_rank)
                     .map(|rank| {
                         let column_name = doc_index_storage_column(rank);
@@ -590,7 +590,7 @@ pub(in super::super) async fn tokenize_and_blend_multi(
                 let start = std::time::Instant::now();
                 let batch = batch?;
                 let num_rows = batch.num_rows();
-                let row_id_array = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+                let row_id_array = batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
 
                 // Dense `(row, column)`-strided scratch, freed with the batch:
                 // whether a row is retained depends on all of its columns, so every
@@ -723,7 +723,8 @@ pub(in super::super) async fn collect_flat_stats_multi(
                 let start = std::time::Instant::now();
                 let batch = batch?;
                 let num_rows = batch.num_rows();
-                let row_id_array = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+                let row_id_array =
+                    batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
 
                 let mut all_tokens = vec![0u64; num_rows * num_columns];
                 let mut counts = vec![0u64; num_rows * num_columns * num_terms];
@@ -802,7 +803,8 @@ pub(in super::super) fn tokenize_blend_and_score_multi(
                 let start = std::time::Instant::now();
                 let batch = batch?;
                 let num_rows = batch.num_rows();
-                let row_id_array = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+                let row_id_array =
+                    batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
 
                 let mut all_tokens = vec![0u64; num_rows * num_columns];
                 let mut counts = vec![0u64; num_rows * num_columns * num_terms];
@@ -1055,7 +1057,7 @@ pub(super) fn flat_bm25_score(
     });
     let query_groups = query_position_groups(query_tokens, phrase_slop.is_some());
 
-    let mut row_ids_iter = counted_input[ROW_ADDR]
+    let mut row_ids_iter = counted_input[fts_identity_column_of(counted_input)]
         .as_primitive::<UInt64Type>()
         .values()
         .iter()
@@ -1135,7 +1137,13 @@ pub(super) fn flat_bm25_score(
         columns.push(Arc::new(builder.finish()) as ArrayRef);
     }
     columns.push(Arc::new(scores) as ArrayRef);
-    let batch = RecordBatch::try_new(fts_schema(document_granularity), columns)?;
+    let batch = RecordBatch::try_new(
+        fts_schema(
+            document_granularity,
+            fts_identity_domain_of(counted_input.schema_ref()),
+        ),
+        columns,
+    )?;
     Ok(batch)
 }
 
@@ -1345,6 +1353,9 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     MemBM25Scorer,
     Option<Arc<PreparedBm25Query>>,
 )> {
+    // This side scores the rows it was handed, so it emits the identity they
+    // carry; the indexed sibling it is unioned with agrees by construction.
+    let input_domain = fts_identity_domain_of(input.schema().as_ref());
     // 1. Canonical prepared-query replay (exact or fuzzy, e.g. distributed flat).
     if let Some(prepared) = fuzzy.prepared_query {
         let FlatBm25SearchOptions {
@@ -1355,7 +1366,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
             boost,
             phrase_slop,
         } = options;
-        let output_schema = fts_schema(document_granularity);
+        let output_schema = fts_schema(document_granularity, input_domain);
         let prepared_scorer = prepared.scorer().as_ref().clone();
         if prepared.tokens().is_empty()
             || (operator == Operator::And && !prepared.has_all_query_positions())
@@ -1450,7 +1461,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         boost,
         phrase_slop,
     } = options;
-    let output_schema = fts_schema(document_granularity);
+    let output_schema = fts_schema(document_granularity, input_domain);
     let pre_await_start = std::time::Instant::now();
     let source_tokens = try_collect_query_tokens(&query, &mut query_tokenizer)?;
     if source_tokens.is_empty() || fuzzy.max_expansions == 0 {
@@ -1541,7 +1552,8 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                 spawn_cpu(move || {
                     let start = std::time::Instant::now();
                     let batch = batch?;
-                    let row_id_array = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+                    let row_id_array =
+                        batch[fts_identity_column_of(&batch)].as_primitive::<UInt64Type>();
                     let input_doc_indices = (0..coordinate_rank)
                         .map(|rank| {
                             let column_name = doc_index_storage_column(rank);
@@ -1965,7 +1977,10 @@ pub async fn flat_bm25_search_stream_with_options_and_scorer(
         phrase_slop,
     } = options;
     let mut tokenizer = tokenizer;
-    let output_schema = fts_schema(document_granularity);
+    // This side scores the rows it was handed, so it emits the identity they
+    // carry; the indexed sibling it is unioned with agrees by construction.
+    let input_domain = fts_identity_domain_of(input.schema().as_ref());
+    let output_schema = fts_schema(document_granularity, input_domain);
 
     // Pre-await synchronous work: query tokenization + chunk-stream setup.
     let pre_await_start = std::time::Instant::now();

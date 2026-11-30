@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use lance_core::ROW_ADDR_FIELD;
+use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID};
 
 // Version 0: Arrow TokenSetFormat (legacy)
 // Version 1: Fst TokenSetFormat with per-doc compressed positions
@@ -91,17 +91,47 @@ pub static DOC_INDEX_FIELD: LazyLock<Field> = LazyLock::new(|| {
         false,
     )
 });
+/// The identity domain every node of one FTS plan carries.
+///
+/// A query's segments all agree on it -- a mixed index is refused when it is
+/// read -- so this is one decision per plan, taken from the segments and then
+/// threaded unchanged through every node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FtsIdentityDomain {
+    /// `_rowaddr`: the segments store physical row addresses, which they do from
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`](super::INVERTED_ROW_ADDR_DOMAIN_VERSION)
+    /// onward. The default for anything built today.
+    RowAddr,
+    /// `_rowid`: the segments predate that version and store the dataset's
+    /// logical row ids. Only reachable for an index carried across the upgrade
+    /// on a dataset with stable row ids; everywhere else the two coincide and
+    /// [`Self::RowAddr`] is used.
+    RowId,
+}
+
+impl FtsIdentityDomain {
+    /// The column an FTS node names its document identity with.
+    pub fn column(self) -> &'static str {
+        match self {
+            Self::RowAddr => ROW_ADDR,
+            Self::RowId => ROW_ID,
+        }
+    }
+
+    pub fn is_row_addr(self) -> bool {
+        matches!(self, Self::RowAddr)
+    }
+}
+
 /// The schema every FTS execution node emits.
 ///
-/// The document identity is `_rowaddr`, not `_rowid`: an FTS search ranks on the
-/// identifier its postings store, which from
-/// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`](super::INVERTED_ROW_ADDR_DOMAIN_VERSION)
-/// is a physical row address, and nothing between the postings and the take
-/// above the plan translates it. Naming it for its domain is what lets
-/// `TakeExec` read it by address instead of resolving it through the row-id
-/// index, and what keeps the plan's `(score DESC, identity ASC)` sort keyed on
-/// the same identifier top-k selection ranks by -- a tie then survives paging
-/// without the plan having to hold the whole tie group.
+/// The document identity is named for the domain the plan carries, and nothing
+/// between the postings and the take above the plan translates it. That is what
+/// lets `TakeExec` read an address-domain plan by address instead of resolving
+/// it through the row-id index, and what keeps the plan's `(score DESC,
+/// identity ASC)` sort keyed on the same identifier top-k selection ranks by --
+/// a tie then survives paging without the plan having to hold the whole tie
+/// group.
 pub static FTS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(Schema::new(vec![
         ROW_ADDR_FIELD.clone(),
@@ -115,12 +145,47 @@ pub static ELEMENT_FTS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
         SCORE_FIELD.clone(),
     ]))
 });
+/// [`FTS_SCHEMA`] for a plan over segments that predate the row-address domain.
+pub static ROW_ID_FTS_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| Arc::new(Schema::new(vec![ROW_ID_FIELD.clone(), SCORE_FIELD.clone()])));
+/// [`ELEMENT_FTS_SCHEMA`] for a plan over segments that predate the row-address
+/// domain.
+pub static ROW_ID_ELEMENT_FTS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+    Arc::new(Schema::new(vec![
+        ROW_ID_FIELD.clone(),
+        DOC_INDEX_FIELD.clone(),
+        SCORE_FIELD.clone(),
+    ]))
+});
 
-pub fn fts_schema(document_granularity: DocumentGranularity) -> SchemaRef {
-    if document_granularity.is_list_element() {
-        ELEMENT_FTS_SCHEMA.clone()
+/// The identity domain a batch or stream carries, for the flat path, which
+/// takes its domain from the rows it was handed rather than from a parameter:
+/// the scan that produced them already chose, and the indexed sibling it is
+/// unioned with must agree.
+pub fn fts_identity_domain_of(schema: &Schema) -> FtsIdentityDomain {
+    if schema.column_with_name(ROW_ADDR).is_some() {
+        FtsIdentityDomain::RowAddr
     } else {
-        FTS_SCHEMA.clone()
+        FtsIdentityDomain::RowId
+    }
+}
+
+/// [`fts_identity_domain_of`] for a batch. The flat path reads its identity
+/// per batch rather than from a parameter: a plan carries exactly one identity
+/// column, chosen by the scan that produced the rows.
+pub fn fts_identity_column_of(batch: &arrow_array::RecordBatch) -> &'static str {
+    fts_identity_domain_of(batch.schema_ref()).column()
+}
+
+pub fn fts_schema(
+    document_granularity: DocumentGranularity,
+    domain: FtsIdentityDomain,
+) -> SchemaRef {
+    match (document_granularity.is_list_element(), domain) {
+        (true, FtsIdentityDomain::RowAddr) => ELEMENT_FTS_SCHEMA.clone(),
+        (true, FtsIdentityDomain::RowId) => ROW_ID_ELEMENT_FTS_SCHEMA.clone(),
+        (false, FtsIdentityDomain::RowAddr) => FTS_SCHEMA.clone(),
+        (false, FtsIdentityDomain::RowId) => ROW_ID_FTS_SCHEMA.clone(),
     }
 }
 /// The bare identity schema of a generic [`ScalarIndex::search`] result, whose
