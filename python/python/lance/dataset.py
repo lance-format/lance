@@ -117,7 +117,6 @@ if TYPE_CHECKING:
     from . import mem_wal
     from ._dataset.index import Index, IndexInformation
     from .commit import CommitLock
-    from .fragment import FragmentMetadata
     from .lance.indices import IndexDescription
     from .progress import FragmentWriteProgress, IndexProgress
     from .types import ReaderLike
@@ -5881,150 +5880,31 @@ class LanceDataset(pa.dataset.Dataset):
         return self._ds.all_files()
 
 
-# LanceOperation is a namespace for operations that can be applied to a dataset.
-
-
-# Parallel writes (n_jobs >= 2) currently support only mode="overwrite".
-#
-# "create" and "append" are intentionally excluded: the parallel path writes
-# fragments and then commits them with a single LanceOperation.Overwrite. That
-# operation ("overwrite or create", no read_version) can reproduce neither the
-# atomic create-only guarantee the native writer enforces, nor append's
-# conflict-detection/retry semantics, so supporting those modes here would
-# silently weaken their concurrency guarantees.
-# TODO(#1980): extend parallel writes to create/append once the fragment-commit
-# path can preserve their transaction semantics (most likely a Rust-core impl,
-# which owns these semantics and could be shared across all bindings).
-_PARALLEL_WRITE_SUPPORTED_MODES = ("overwrite",)
-
-
-def _validate_n_jobs(n_jobs: Optional[int]) -> None:
-    """Validate the ``n_jobs`` argument of :func:`write_dataset`.
-
-    ``None`` and ``1`` are always accepted and select the existing sequential
-    write path. Any other value must be an ``int`` >= 1. ``bool`` is rejected
-    explicitly because ``True``/``False`` are almost always a mistake for a
-    worker count.
-    """
+def _validate_n_jobs(n_jobs: Optional[int]) -> int:
     if n_jobs is None:
-        return
+        return 1
     if isinstance(n_jobs, bool) or not isinstance(n_jobs, int):
         raise TypeError(
             f"n_jobs must be an int or None, got {type(n_jobs).__name__}: {n_jobs!r}"
         )
     if n_jobs < 1:
         raise ValueError(f"n_jobs must be >= 1, got {n_jobs}")
+    return n_jobs
 
 
 def _ensure_parallel_write_supported(
-    data_obj: ReaderLike,
-    mode: str,
-    *,
-    unsupported: List[tuple[str, bool]],
+    mode: str, unsupported: list[tuple[str, bool]]
 ) -> None:
-    """Reject requests that the parallel write path cannot faithfully honor.
-
-    Parallel writes (``n_jobs >= 2``) fan a single in-memory table out into
-    concurrent :func:`lance.fragment.write_fragments` calls followed by one
-    commit. That path only reproduces a subset of :func:`write_dataset`
-    behavior, so anything it cannot honor is rejected with a clear error rather
-    than being silently ignored or run sequentially.
-    """
-    if not isinstance(data_obj, pa.Table):
-        raise TypeError(
-            "n_jobs >= 2 is only supported for in-memory pyarrow.Table input, got "
-            f"{type(data_obj).__name__}. Convert the input to a pyarrow.Table, or "
-            "use the default n_jobs=1 for other input types."
-        )
-    if mode not in _PARALLEL_WRITE_SUPPORTED_MODES:
+    if mode != "overwrite":
         raise ValueError(
-            "n_jobs >= 2 currently only supports mode='overwrite' "
-            f"(create/append are not yet supported), got mode={mode!r}."
+            f"n_jobs >= 2 currently only supports mode='overwrite', got {mode!r}."
         )
     set_options = sorted(name for name, is_set in unsupported if is_set)
     if set_options:
         raise ValueError(
             "n_jobs >= 2 cannot be combined with the following option(s): "
-            f"{', '.join(set_options)}. Use the default n_jobs=1 to use them."
+            f"{', '.join(set_options)}. Use n_jobs=1 to use them."
         )
-
-
-def _write_dataset_parallel(
-    table: pa.Table,
-    uri: Union[str, Path, LanceDataset],
-    *,
-    n_jobs: int,
-    max_rows_per_file: int,
-    max_rows_per_group: int,
-    max_bytes_per_file: int,
-    data_storage_version: Optional[str],
-    storage_options: Optional[Dict[str, str]],
-    enable_v2_manifest_paths: bool,
-) -> LanceDataset:
-    """Write ``table`` with ``n_jobs`` parallel ``write_fragments`` calls and
-    commit the resulting fragments in a single ``LanceOperation.Overwrite``.
-
-    The caller guarantees ``table`` is a non-empty ``pyarrow.Table``,
-    ``n_jobs >= 2`` and ``mode == "overwrite"`` (the only mode parallel writes
-    currently support). Fragments are collected in partition order so the
-    committed layout is deterministic.
-
-    Failure semantics: if a worker fails, no commit is performed and the dataset
-    is never updated, but fragment files written by already-completed workers are
-    left uncommitted in storage. This matches the low-level
-    :func:`lance.fragment.write_fragments` API used for distributed writes.
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    from .fragment import write_fragments
-
-    if isinstance(uri, Path):
-        uri = os.fspath(uri)
-
-    num_rows = table.num_rows
-    # Ceil division so every row falls into exactly one contiguous partition.
-    partition_size = -(-num_rows // n_jobs)
-    partitions = []
-    offset = 0
-    while offset < num_rows:
-        length = min(partition_size, num_rows - offset)
-        partitions.append(table.slice(offset, length))
-        offset += length
-    # Effective worker count is capped at the number of non-empty partitions, so
-    # a small table with a large n_jobs never spawns idle or empty workers.
-    num_workers = len(partitions)
-
-    def _write_partition(partition: pa.Table) -> List[FragmentMetadata]:
-        return write_fragments(
-            partition,
-            uri,
-            mode="overwrite",
-            max_rows_per_file=max_rows_per_file,
-            max_rows_per_group=max_rows_per_group,
-            max_bytes_per_file=max_bytes_per_file,
-            data_storage_version=data_storage_version,
-            storage_options=storage_options,
-        )
-
-    with ThreadPoolExecutor(max_workers=num_workers) as executor:
-        # executor.map preserves input (partition) order and, when materialized,
-        # raises the first worker error before we reach the commit below — so a
-        # failed parallel write never produces a partial dataset version.
-        per_partition_fragments = list(executor.map(_write_partition, partitions))
-
-    fragments = [
-        fragment
-        for partition_fragments in per_partition_fragments
-        for fragment in partition_fragments
-    ]
-
-    operation = LanceOperation.Overwrite(table.schema, fragments)
-    return LanceDataset.commit(
-        uri,
-        operation,
-        storage_options=storage_options,
-        enable_v2_manifest_paths=enable_v2_manifest_paths,
-    )
 
 
 def write_dataset(
@@ -6098,22 +5978,13 @@ def write_dataset(
         defaults to 90 GB, since we have a hard limit of 100 GB per file on
         object stores.
     n_jobs: int, optional, default None
-        Number of parallel workers to use when writing a large in-memory
-        ``pyarrow.Table``. ``None`` (the default) and ``1`` use the existing
-        sequential write path unchanged. When ``n_jobs >= 2``, the table is
-        split into that many contiguous partitions that are written concurrently
-        with :func:`lance.fragment.write_fragments` and then committed in a
-        single ``LanceOperation.Overwrite`` transaction. The effective number of
-        workers is capped at the number of non-empty partitions. This is
-        currently only supported for in-memory ``pyarrow.Table`` input with
-        ``mode="overwrite"``; ``create`` and ``append`` are not yet supported for
-        ``n_jobs >= 2`` (the parallel commit cannot reproduce their concurrency
-        semantics — use the default ``n_jobs=1`` for those modes). Requesting
-        ``n_jobs >= 2`` with an unsupported input type, mode or option raises an
-        error. Parallel writes produce multiple fragments; the exact fragment
-        count is not part of the public API. If any worker fails, no commit is
-        performed (though fragment files from completed workers may be left
-        uncommitted in storage).
+        Maximum number of partitions written concurrently. Values greater than
+        one support an in-memory ``pyarrow.Table`` with ``mode="overwrite"``.
+        The table is split into nonempty contiguous partitions and committed
+        as a single version, using the same conflict detection as a sequential
+        overwrite. If a partition fails, no version is committed and uncommitted
+        fragment files may remain in storage. ``None`` and ``1`` use sequential
+        writing. Unsupported inputs, modes, and option combinations raise an error.
     data_cache_bytes : int, optional
         Total bytes to buffer for column data before writing pages. The budget
         is divided evenly across top-level columns. If not set, the current
@@ -6241,6 +6112,17 @@ def write_dataset(
         The table identifier when using a namespace (e.g., ["my_table"]).
         Must be provided together with `namespace_client`. Cannot be used with `uri`.
 
+    Examples
+    --------
+    >>> import tempfile
+    >>> import lance
+    >>> import pyarrow as pa
+    >>> with tempfile.TemporaryDirectory() as directory:
+    ...     table = pa.table({"id": [1, 2, 3, 4]})
+    ...     ds = lance.write_dataset(table, directory, mode="overwrite", n_jobs=2)
+    ...     ds.count_rows()
+    4
+
     Notes
     -----
     When using `namespace_client` and `table_id`:
@@ -6264,13 +6146,15 @@ def write_dataset(
             "Must specify either 'uri' or both 'namespace_client' and 'table_id'."
         )
 
-    _validate_n_jobs(n_jobs)
-    parallel_write = n_jobs is not None and n_jobs >= 2
-    if parallel_write:
-        # Validate the parallel request up front, before any namespace side
-        # effects (declare_table / describe_table) can occur.
+    n_jobs = _validate_n_jobs(n_jobs)
+    partition_readers: list[pa.RecordBatchReader] = []
+    if n_jobs > 1:
+        if not isinstance(data_obj, pa.Table):
+            raise TypeError(
+                "n_jobs >= 2 is only supported for in-memory pyarrow.Table input, "
+                f"got {type(data_obj).__name__}."
+            )
         _ensure_parallel_write_supported(
-            data_obj,
             mode,
             unsupported=[
                 ("schema", schema is not None),
@@ -6297,6 +6181,13 @@ def write_dataset(
                 ),
             ],
         )
+
+        if data_obj.num_rows > 1:
+            partition_size = -(-data_obj.num_rows // n_jobs)
+            partition_readers = [
+                data_obj.slice(offset, partition_size).to_reader()
+                for offset in range(0, data_obj.num_rows, partition_size)
+            ]
 
     # Handle namespace-based dataset writing
     if namespace_client is not None:
@@ -6368,23 +6259,9 @@ def write_dataset(
         else:
             data_storage_version = "stable"
 
-    if parallel_write and data_obj.num_rows > 0:
-        # An empty table cannot be split into non-empty partitions, so it falls
-        # through to the standard path below, which writes an empty dataset.
-        _validate_schema(data_obj.schema)
-        return _write_dataset_parallel(
-            data_obj,
-            uri,
-            n_jobs=n_jobs,
-            max_rows_per_file=max_rows_per_file,
-            max_rows_per_group=max_rows_per_group,
-            max_bytes_per_file=max_bytes_per_file,
-            data_storage_version=data_storage_version,
-            storage_options=storage_options,
-            enable_v2_manifest_paths=enable_v2_manifest_paths,
-        )
-
-    reader = _coerce_reader(data_obj, schema)
+    reader = (
+        partition_readers[0] if partition_readers else _coerce_reader(data_obj, schema)
+    )
     _validate_schema(reader.schema)
     # TODO add support for passing in LanceDataset and LanceScanner here
     base_store_params = LanceDataset._inherit_base_store_params(uri, base_store_params)
@@ -6440,7 +6317,12 @@ def write_dataset(
     elif not isinstance(uri, str):
         raise TypeError(f"dest must be a str, Path, or LanceDataset. Got {type(uri)}")
 
-    inner_ds = _write_dataset(reader, uri, params)
+    if partition_readers:
+        inner_ds = _write_dataset(
+            reader, uri, params, additional_readers=partition_readers[1:]
+        )
+    else:
+        inner_ds = _write_dataset(reader, uri, params)
 
     ds = LanceDataset.__new__(LanceDataset)
     ds._storage_options = storage_options

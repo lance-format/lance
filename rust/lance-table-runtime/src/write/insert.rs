@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchIterator};
+use futures::future::try_join_all;
 use humantime::format_duration;
 use lance_core::datatypes::{NullabilityComparison, Schema};
 use lance_core::utils::tracing::{DATASET_WRITING_EVENT, TRACE_DATASET_EVENTS};
@@ -163,7 +164,52 @@ impl<'a> InsertBuilder<'a> {
         stream: SendableRecordBatchStream,
         schema: Schema,
     ) -> Result<Table> {
-        let (transaction, context) = self.write_uncommitted_stream_impl(stream, schema).await?;
+        let (transaction, context) = self
+            .write_uncommitted_streams(stream, schema, Vec::new())
+            .await?;
+        self.do_commit(&context, transaction).await
+    }
+
+    /// Write contiguous partitions of one input in parallel and commit one overwrite.
+    /// All partitions use the same destination snapshot and schema.
+    #[doc(hidden)]
+    pub async fn execute_overwrite_partitions<S: StreamingWriteSource>(
+        &self,
+        first: S,
+        remaining: Vec<S>,
+    ) -> Result<Table> {
+        if !matches!(
+            self.params.map(|params| params.mode),
+            Some(WriteMode::Overwrite)
+        ) {
+            return Err(Error::invalid_input(
+                "Partitioned writes require overwrite mode",
+            ));
+        }
+        if self.preassigned_data_file_name.is_some() {
+            return Err(Error::invalid_input(
+                "Partitioned writes cannot share a fixed data file name",
+            ));
+        }
+        let arrow_schema = first.arrow_schema();
+        if remaining
+            .iter()
+            .any(|source| source.arrow_schema() != arrow_schema)
+        {
+            return Err(Error::invalid_input(
+                "All write partitions must have the same Arrow schema",
+            ));
+        }
+
+        // Infer the write schema once so every partition writes the same fields.
+        let (stream, schema) = first.into_stream_and_schema().await?;
+        let additional_streams = remaining
+            .into_iter()
+            .map(StreamingWriteSource::into_stream)
+            .collect();
+        let (transaction, context) = self
+            .write_uncommitted_streams(stream, schema, additional_streams)
+            .await?;
         self.do_commit(&context, transaction).await
     }
 
@@ -251,7 +297,8 @@ impl<'a> InsertBuilder<'a> {
         }
         let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
         let (stream, schema) = StreamingWriteSource::into_stream_and_schema(reader).await?;
-        self.write_uncommitted_stream_impl(stream, schema).await
+        self.write_uncommitted_streams(stream, schema, Vec::new())
+            .await
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -262,15 +309,19 @@ impl<'a> InsertBuilder<'a> {
         source: impl StreamingWriteSource,
     ) -> Result<Transaction> {
         let (stream, schema) = source.into_stream_and_schema().await?;
-        let (transaction, _) = self.write_uncommitted_stream_impl(stream, schema).await?;
+        let (transaction, _) = self
+            .write_uncommitted_streams(stream, schema, Vec::new())
+            .await?;
         Ok(transaction)
     }
 
-    async fn write_uncommitted_stream_impl(
+    async fn write_uncommitted_streams(
         &self,
         stream: SendableRecordBatchStream,
         schema: Schema,
+        additional_streams: Vec<SendableRecordBatchStream>,
     ) -> Result<(Transaction, WriteContext<'_>)> {
+        // Resolve the destination once for fragment staging and final publication.
         let mut context = Box::pin(self.resolve_context()).await?;
 
         info!(
@@ -297,24 +348,39 @@ impl<'a> InsertBuilder<'a> {
                 "a fixed data file name cannot be combined with target bases",
             ));
         }
-        let (written_fragments, written_schema) = Box::pin(write_fragments(
-            context.storage_version,
-            context.dest.table(),
-            context.object_store.clone(),
-            &context.base_path,
-            schema.clone(),
-            stream,
-            context.params.clone(),
-            FragmentWriteOptions {
-                target_bases_info: target_base_info,
-                preassigned_data_file_name: self.preassigned_data_file_name.clone(),
-                inherited_field_ids: self.inherited_field_ids,
-                disable_dictionary_split: self.disable_dictionary_split,
-                seed_hook: self.seed_hook.as_deref(),
-                ..Default::default()
-            },
-        ))
-        .await?;
+        let write_partition = |stream, target_bases_info| {
+            Box::pin(write_fragments(
+                context.storage_version,
+                context.dest.table(),
+                context.object_store.clone(),
+                &context.base_path,
+                schema.clone(),
+                stream,
+                context.params.clone(),
+                FragmentWriteOptions {
+                    target_bases_info,
+                    preassigned_data_file_name: self.preassigned_data_file_name.clone(),
+                    inherited_field_ids: self.inherited_field_ids,
+                    disable_dictionary_split: self.disable_dictionary_split,
+                    seed_hook: self.seed_hook.as_deref(),
+                    ..Default::default()
+                },
+            ))
+        };
+        let (written_fragments, written_schema) = if additional_streams.is_empty() {
+            write_partition(stream, target_base_info).await?
+        } else {
+            let remaining_writes = try_join_all(
+                additional_streams
+                    .into_iter()
+                    .map(|stream| write_partition(stream, target_base_info.clone())),
+            );
+            let ((mut fragments, written_schema), remaining) =
+                futures::try_join!(write_partition(stream, target_base_info), remaining_writes)?;
+            // Publish fragments in input order after every partition has finished.
+            fragments.extend(remaining.into_iter().flat_map(|(fragments, _)| fragments));
+            (fragments, written_schema)
+        };
 
         let transaction = Self::build_transaction(written_schema, written_fragments, &context)?;
 
