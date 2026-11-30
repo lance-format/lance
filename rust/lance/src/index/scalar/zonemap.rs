@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use itertools::Itertools;
-use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::zonemap::{
@@ -23,40 +23,23 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
-use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_sources};
+use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
 use crate::index::append::{SeedHarvester, fragment_reuse_affects_segments};
-use crate::index::frag_reuse::{OpenPurpose, ResolvedRemapping, open_row_id_remapping_with_plan};
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar::{TrainingRows, TrainingScanOptions, scan_training_data};
 use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
 
-/// Whether optimize must recover statistics from data instead of reusing zones.
-/// Remapping may split a zone without enough information to recover exact v1
-/// NULL/NaN counts. Rebuild before entering the native merger, even for one
-/// source, so adding merge support cannot turn a successful update into an error.
+/// Whether the format, build settings or a pending legacy remap require
+/// rebuilding the selected zones. A legacy remap may split a zone without
+/// enough information to recover exact v1 NULL/NaN counts.
 pub(in crate::index) async fn requires_rebuild(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
+    frag_reuse_index: Option<&CompactFragReuseIndex>,
 ) -> Result<bool> {
-    if let Some(reuse) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
-        && fragment_reuse_affects_segments(&reuse, segments.iter().copied())
+    if let Some(reuse) = frag_reuse_index
+        && fragment_reuse_affects_segments(reuse, segments.iter().copied())
     {
         return Ok(true);
-    }
-    for segment in segments {
-        if matches!(
-            open_row_id_remapping_with_plan(
-                dataset,
-                segment,
-                None,
-                OpenPurpose::Maintenance,
-                &NoOpMetricsCollector
-            )
-            .await?,
-            Some((_, ResolvedRemapping::V1Translate { .. }))
-        ) {
-            return Ok(true);
-        }
     }
     requires_rebuild_from_metadata(dataset, segments).await
 }
@@ -93,19 +76,10 @@ pub(in crate::index) async fn merge_segments(
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "ZoneMap", &segments)?;
+    let source_coverages = effective_coverage(dataset, merge.segments())?;
     let mut fragment_bitmap = RoaringBitmap::new();
-    let mut source_coverages = Vec::with_capacity(segments.len());
-    for segment in merge.segments() {
-        let effective = segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "CreateIndex: segment {} is missing fragment coverage",
-                    segment.uuid
-                ))
-            })?;
-        fragment_bitmap |= &effective;
-        source_coverages.push(effective);
+    for coverage in &source_coverages {
+        fragment_bitmap |= coverage;
     }
 
     let opened = open_dyn_sources(dataset, merge.field_path(), merge.segments(), staged).await?;
@@ -569,7 +543,6 @@ pub(in crate::index) async fn build_segment_with_seeds(
         progress,
     )
     .await?;
-    let refreshed: Vec<u64> = fragments.iter().map(|fragment| fragment.id).collect();
     progress
         .stage_start("write_zonemap_index", None, "files")
         .await?;
@@ -578,7 +551,7 @@ pub(in crate::index) async fn build_segment_with_seeds(
         data_type,
         reused,
         scanned,
-        &refreshed,
+        &[],
         store,
     )
     .await?;
@@ -586,60 +559,36 @@ pub(in crate::index) async fn build_segment_with_seeds(
     Ok(created)
 }
 
+pub(in crate::index) enum ZoneMapOptimizeSources<'a> {
+    /// Combine zones using each segment's live coverage.
+    Merge(&'a [&'a IndexMetadata]),
+    /// Append to a single segment whose stored zones still use the addresses
+    /// in its provenance. Query-time translation continues to use that history.
+    CarryTagged(&'a IndexMetadata),
+}
+
 /// Merge existing segments and append `unindexed` fragments in one segment write.
 /// Existing zones are combined in memory; new zones reuse seeds where available.
 /// Every source must be a ZoneMap index; a mismatched type is an error.
 pub(in crate::index) async fn open_and_merge_segments(
     dataset: &Dataset,
-    segments: &[&IndexMetadata],
+    sources: ZoneMapOptimizeSources<'_>,
     column: &str,
     unindexed: &[Fragment],
     criteria: &TrainingCriteria,
     harvest: bool,
     store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    let segments = match &sources {
+        ZoneMapOptimizeSources::Merge(segments) => *segments,
+        ZoneMapOptimizeSources::CarryTagged(segment) => std::slice::from_ref(segment),
+    };
     let reference = segments.first().ok_or_else(|| {
         Error::invalid_input("ZoneMap update requires at least one source segment")
     })?;
-    let mut indices = Vec::with_capacity(segments.len());
-    for segment in segments {
-        let index = super::open_scalar_index_with_plan(
-            dataset,
-            column,
-            segment,
-            None,
-            crate::index::frag_reuse::OpenPurpose::Maintenance,
-            &NoOpMetricsCollector,
-        )
-        .await?;
-        let coverage = segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "ZoneMap segment {} is missing fragment coverage",
-                    segment.uuid
-                ))
-            })?;
-        indices.push((index, coverage));
-    }
-    let sources = indices
-        .iter()
-        .zip(segments)
-        .map(|((index, coverage), segment)| {
-            index
-                .as_any()
-                .downcast_ref::<ZoneMapIndex>()
-                .map(|index| (index, coverage))
-                .ok_or_else(|| {
-                    Error::index(format!(
-                        "ZoneMap merge: expected ZoneMap segment {}, got {:?}",
-                        segment.uuid,
-                        index.index_type()
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let first = sources[0].0;
+    let opened = open_dyn_sources(dataset, column, segments, None).await?;
+    let indices = downcast_sources::<ZoneMapIndex>(&opened, segments, "ZoneMap")?;
+    let first = indices[0];
     let data_type = first.value_type();
     let harvester = if harvest {
         reference
@@ -652,7 +601,7 @@ pub(in crate::index) async fn open_and_merge_segments(
         dataset,
         column,
         first.rows_per_zone(),
-        sources.iter().all(|(source, _)| source.has_null_bitmap()),
+        indices.iter().all(|source| source.has_null_bitmap()),
         data_type,
         unindexed,
         harvester,
@@ -661,7 +610,24 @@ pub(in crate::index) async fn open_and_merge_segments(
     )
     .await?;
     let refreshed: Vec<u64> = unindexed.iter().map(|fragment| fragment.id).collect();
-    merge_zonemap_segments(&sources, reused, scanned, &refreshed, store).await
+    match sources {
+        ZoneMapOptimizeSources::Merge(segments) => {
+            let coverages = effective_coverage(dataset, segments)?;
+            let sources: Vec<_> = indices.into_iter().zip(&coverages).collect();
+            merge_zonemap_segments(&sources, reused, scanned, &refreshed, store).await
+        }
+        ZoneMapOptimizeSources::CarryTagged(_) => {
+            write_zonemap_segment(
+                ZoneMapSegmentBase::Update(first),
+                data_type,
+                reused,
+                scanned,
+                &refreshed,
+                store,
+            )
+            .await
+        }
+    }
 }
 
 /// Read the physical parameters the merger uses, without reading the zones.

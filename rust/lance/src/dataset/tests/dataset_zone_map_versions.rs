@@ -302,6 +302,17 @@ async fn test_v8_zonemap_segment_is_rebuilt_as_version_1(#[case] task_limit: Opt
     let equals_two = "value = arrow_cast(2.00, 'Decimal128(10, 2)')";
     assert_eq!(assert_query_agrees(&dataset, equals_two, true).await, [2]);
 
+    let version = dataset.version_id();
+    dataset
+        .optimize_indices(&OptimizeOptions::merge(1).max_rows_per_task(task_limit))
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset.version_id(),
+        version,
+        "a lone v0 segment needs no work"
+    );
+
     let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
     let ids = Int64Array::from(vec![100, 101, 102]);
     let values = Decimal128Array::from(vec![200i128, 900, 250])

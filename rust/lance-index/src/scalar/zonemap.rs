@@ -3614,18 +3614,12 @@ pub async fn build_zonemap_segment(
     .await
 }
 
-/// Write one ZoneMap segment from the target zones seeds supplied plus,
-/// optionally, a scan of the rows they did not: whole fragments and the
-/// uncovered intervals of partial ones. The scan is cut at the same physical
-/// boundaries (`physical_rows` gives each scanned fragment's row count, so
-/// the last zone's length is exact even with deleted trailing rows), and a
-/// zone fed by both seeds and the scan is folded into one record.
+/// Write one ZoneMap segment, combining pieces from seeds and scans that
+/// belong to the same target zone. If the base keeps exact null positions,
+/// both inputs must supply them for the nulls they describe.
 ///
-/// `refreshed_fragments` are the fragments this build summarizes; on an
-/// update, the base index's previous zones and null positions for them are
-/// superseded (a column replacement retires the values they described).
-/// When the base keeps exact null positions, `reused` must have been built
-/// with `need_null_positions` and the scan collects positions too.
+/// On update, `refreshed_fragments` identifies the old zones and null positions
+/// that the new statistics replace. A new segment has no old entries to replace.
 pub async fn write_zonemap_segment(
     base: ZoneMapSegmentBase<'_>,
     data_type: &DataType,

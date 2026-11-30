@@ -50,6 +50,7 @@ use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
+use crate::index::scalar::zonemap::ZoneMapOptimizeSources;
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
     load_fts_training_data, load_training_data, scan_training_data,
@@ -917,6 +918,19 @@ pub fn select_segments_to_merge<'a>(
     selected
 }
 
+/// Select sources for scalar optimize. `None` means there is no work: with
+/// no new fragments, a merge needs two sources. `Some` with no sources
+/// builds only the new fragments.
+pub(super) fn select_scalar_segments_to_optimize<'a>(
+    dataset: &Dataset,
+    segments: &[&'a IndexMetadata],
+    unindexed: &[Fragment],
+    options: &OptimizeOptions,
+) -> Option<Vec<&'a IndexMetadata>> {
+    let selected = select_segments_to_merge(dataset, segments, options);
+    (!unindexed.is_empty() || selected.len() > 1).then_some(selected)
+}
+
 /// Whether a scalar index can merge multiple segments without rescanning their data.
 fn has_segment_merge_primitive(index_type: IndexType) -> bool {
     match index_type {
@@ -956,12 +970,11 @@ async fn merge_scalar_indices<'a>(
         ));
     }
 
-    let mut selected_old_indices = select_segments_to_merge(dataset.as_ref(), old_indices, options);
-
-    // No new data + ≤1 old selected = rewriting one segment to itself.
-    if unindexed.is_empty() && selected_old_indices.len() <= 1 {
+    let Some(mut selected_old_indices) =
+        select_scalar_segments_to_optimize(&dataset, old_indices, unindexed, options)
+    else {
         return Ok(None);
-    }
+    };
 
     // Whether a segment's type moved to an address-domain format version, so
     // that it may predate that move: BTree, Bitmap, LabelList, NGram, RTree,
@@ -1145,7 +1158,13 @@ async fn merge_scalar_indices<'a>(
             .any(|segment| migrated_to_row_addrs(segment) && !segment.results_are_row_addrs());
 
     let zonemap_requires_rebuild = index_type == IndexType::ZoneMap
-        && super::scalar::zonemap::requires_rebuild(&dataset, &selected_old_indices).await?;
+        && ((tagged_coverage.is_some() && selected_old_indices.len() > 1)
+            || super::scalar::zonemap::requires_rebuild(
+                &dataset,
+                &selected_old_indices,
+                frag_reuse_index.as_deref(),
+            )
+            .await?);
 
     // LabelList must rebuild if a nullable source predates list-null support
     // or the sources disagree on their row identifier domain.
@@ -1258,10 +1277,15 @@ async fn merge_scalar_indices<'a>(
             // collects them) cover what they can, and the rest is scanned,
             // in one segment write. A type mismatch is an error, not a reason
             // to fall back to updating only the reference segment.
+            let sources = if tagged_coverage.is_some() {
+                ZoneMapOptimizeSources::CarryTagged(reference_idx)
+            } else {
+                ZoneMapOptimizeSources::Merge(&selected_old_indices)
+            };
             Some(
                 crate::index::scalar::zonemap::open_and_merge_segments(
                     dataset.as_ref(),
-                    &selected_old_indices,
+                    sources,
                     field_path,
                     unindexed,
                     &update_criteria.data_criteria,
@@ -1322,7 +1346,7 @@ async fn merge_scalar_indices<'a>(
 
             match index_type {
                 IndexType::BloomFilter if is_bloomfilter_mergeable => {
-                    let fragment_filters = crate::index::scalar::bloomfilter::effective_coverage(
+                    let fragment_filters = crate::index::scalar::segment_merge::effective_coverage(
                         dataset.as_ref(),
                         &selected_old_indices,
                     )?;
