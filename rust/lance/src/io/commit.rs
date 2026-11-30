@@ -44,7 +44,9 @@ pub(crate) use hooks::LanceCommitHook;
 pub use lance_table_runtime::namespace_manifest;
 pub(crate) use runtime::TransactionReadSource;
 pub use runtime::manifest_needs_migration;
-pub(crate) use runtime::{CommitTransactionOptions, detect_overlapping_fragments, fix_schema};
+pub(crate) use runtime::{
+    CommitTransactionOptions, ReclaimOnLoss, detect_overlapping_fragments, fix_schema,
+};
 #[cfg(test)]
 pub(crate) use runtime::{read_transaction_file, write_transaction_file};
 

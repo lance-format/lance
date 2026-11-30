@@ -716,11 +716,7 @@ impl RecordBatchExt for RecordBatch {
                 index
             )));
         }
-        fields[index] = Arc::new(Field::new(
-            new_name,
-            fields[index].data_type().clone(),
-            fields[index].is_nullable(),
-        ));
+        fields[index] = Arc::new(fields[index].as_ref().clone().with_name(new_name));
         Self::try_new(
             Arc::new(Schema::new_with_metadata(
                 fields,
@@ -3806,5 +3802,45 @@ mod tests {
             panic!("expected an error for non-binary array");
         };
         assert!(error.to_string().contains("Expecting a binary type"));
+    }
+
+    #[test]
+    fn test_rename_column_preserves_field_metadata() {
+        let field_metadata = HashMap::from([
+            (
+                ARROW_EXT_NAME_KEY.to_string(),
+                "example.extension".to_string(),
+            ),
+            (
+                ARROW_EXT_META_KEY.to_string(),
+                "extension metadata".to_string(),
+            ),
+        ]);
+        let schema_metadata =
+            HashMap::from([("schema-key".to_string(), "schema-value".to_string())]);
+        let batch = arrow_array::record_batch!(("old_name", Int32, [1, 2])).unwrap();
+        let field = batch
+            .schema()
+            .field(0)
+            .clone()
+            .with_nullable(false)
+            .with_metadata(field_metadata.clone());
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(
+                vec![field],
+                schema_metadata.clone(),
+            )),
+            batch.columns().to_vec(),
+        )
+        .unwrap();
+
+        let renamed = batch.rename_column(0, "new_name").unwrap();
+        let renamed_field = renamed.schema().field(0).clone();
+
+        assert_eq!(renamed_field.name(), "new_name");
+        assert_eq!(renamed_field.data_type(), &DataType::Int32);
+        assert!(!renamed_field.is_nullable());
+        assert_eq!(renamed_field.metadata(), &field_metadata);
+        assert_eq!(renamed.schema().metadata(), &schema_metadata);
     }
 }

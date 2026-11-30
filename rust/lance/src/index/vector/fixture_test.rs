@@ -284,6 +284,7 @@ mod test {
                     overlay_block: None,
                     final_mask: Mutex::new(OnceCell::new()),
                     lookup_mask: Default::default(),
+                    query_membership: tokio::sync::OnceCell::new(),
                 }),
                 &NoOpMetricsCollector,
             )

@@ -17,6 +17,9 @@ use lance_index::IndexType;
 use lance_io::object_store::ObjectStoreRegistry;
 use lance_io::spill::{LocalSpillStore, SpillStore};
 
+pub use lance_core::utils::request_planner::{
+    RequestPlannerConfig, RequestTimeModel, RequestTimeSegment,
+};
 pub use lance_index::vector::storage::{OriginLatencyClass, ResidentColumnsSetting};
 
 use crate::index::vector::ivf::v2::rabit_scan::RabitScanFactory;
@@ -100,6 +103,11 @@ pub struct Session {
     /// resident; see [`Self::with_index_resident_columns`].
     index_resident_columns: ResidentColumnsSetting,
 
+    /// How the IVF indexes this session opens plan the reads of the
+    /// partitions a search probes; see [`Self::with_ivf_request_planner`].
+    /// `None` reads each partition on its own.
+    ivf_request_planner: Option<RequestPlannerConfig>,
+
     /// Optional runtime strategy, rebound for each opened index.
     pub(crate) rabit_scan_factory: Option<Arc<dyn RabitScanFactory>>,
 
@@ -145,6 +153,7 @@ impl std::fmt::Debug for Session {
             )
             .field("index_origin_latency", &self.index_origin_latency)
             .field("index_resident_columns", &self.index_resident_columns)
+            .field("ivf_request_planner", &self.ivf_request_planner)
             .field("has_rabit_scan_factory", &self.rabit_scan_factory.is_some())
             .field("has_datafusion_session", &self.datafusion_session.is_some())
             .finish()
@@ -304,6 +313,43 @@ impl Session {
         self.index_resident_columns
     }
 
+    /// Plan the object-store reads of IVF searches with WaRP (see
+    /// [`lance_core::utils::request_planner`]). A search that scores every
+    /// partition it probes then reads all of the uncached ones in one request,
+    /// whose byte ranges the planner groups into range reads, instead of
+    /// reading each partition on its own. Results do not depend on it; only
+    /// the number and size of the reads change. `None` (the default) reads
+    /// each partition on its own.
+    ///
+    /// It applies to IVF indexes with a flat sub-index other than IVF_RQ
+    /// (e.g. IVF_PQ, IVF_SQ and IVF_FLAT), opened after it is set.
+    /// `LANCE_IVF_REQUEST_PLANNER` set to `off` or `warp` overrides it.
+    ///
+    /// Scoring waits until the planned read finishes, and that read holds all
+    /// of a search's uncached partitions in memory at once. Concurrent
+    /// searches that miss the same partitions each read them, where loading
+    /// partitions one at a time shares one in-flight read per partition.
+    ///
+    /// ```rust
+    /// # use lance::session::{RequestPlannerConfig, Session};
+    /// let session = Session::default().with_ivf_request_planner(Some(RequestPlannerConfig {
+    ///     parallelism: 16.0,
+    ///     ..Default::default()
+    /// }));
+    /// assert_eq!(session.ivf_request_planner().unwrap().parallelism, 16.0);
+    /// ```
+    pub fn with_ivf_request_planner(mut self, config: Option<RequestPlannerConfig>) -> Self {
+        self.ivf_request_planner = config;
+        self
+    }
+
+    /// The request planner configuration of the IVF indexes this session
+    /// opens, `None` when it reads each partition on its own; see
+    /// [`Self::with_ivf_request_planner`].
+    pub fn ivf_request_planner(&self) -> Option<&RequestPlannerConfig> {
+        self.ivf_request_planner.as_ref()
+    }
+
     /// Install a runtime scan strategy for native RaBitQ indices
     /// with current plane storage, including reconstruction from cached metadata.
     /// Without a factory, queries use Lance's built-in full scan.
@@ -423,6 +469,7 @@ impl Session {
             spill_store: Arc::new(LocalSpillStore::default()),
             index_origin_latency: None,
             index_resident_columns: ResidentColumnsSetting::Auto,
+            ivf_request_planner: None,
             rabit_scan_factory: None,
             datafusion_session: None,
         }
