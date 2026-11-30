@@ -8060,6 +8060,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_staged_consolidation_rejects_incompatible_posting_codec() -> Result<()> {
+        let root = TempDir::default();
+        let object_store = Arc::new(ObjectStore::local());
+        let store = Arc::new(LanceIndexStore::new(
+            object_store.clone(),
+            root.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let modern_text = (0..80)
+            .map(|i| format!("modern{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (fragment, version, text) in [
+            (0, InvertedListFormatVersion::V2, modern_text.as_str()),
+            (1, InvertedListFormatVersion::V1, "legacy"),
+        ] {
+            let fragment_mask = u64::from(RowAddress::new_from_parts(fragment, 0));
+            let batch = make_doc_batch(text, fragment_mask);
+            let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+            InvertedIndexBuilder::new_with_fragment_mask(
+                consolidation_params()
+                    .with_position(false)
+                    .num_workers(1)
+                    .format_version(version),
+                Some(fragment_mask),
+            )
+            .update(Box::pin(input), store.as_ref(), None)
+            .await?;
+        }
+        // Supply V2 metadata first. Consolidation visits the smaller V1 partition first.
+        let mut files = list_index_files(object_store.as_ref(), &root.obj_path()).await?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let err = finalize_staged_partitions(
+            object_store.as_ref(),
+            store,
+            None,
+            &files,
+            FinalizeOptions::default(),
+            noop_progress(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Index { .. }), "{err}");
+        assert!(
+            err.to_string()
+                .contains("incompatible posting tail codec Fixed32"),
+            "{err}"
+        );
+        assert!(
+            !object_store
+                .exists(&root.obj_path().join(METADATA_FILE))
+                .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_consolidate_group_splits_on_decoded_memory_guard() -> Result<()> {
         let corpus = consolidation_corpus(3, 5);
         let index_dir = TempDir::default();

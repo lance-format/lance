@@ -1670,6 +1670,15 @@ impl InvertedPartition {
             .clamp(1, MAX_LEGACY_POSITION_MERGE_CONCURRENCY);
         let block_size = self.inverted_list.block_size();
         validate_format_version_block_size(format_version, block_size)?;
+        // Each posting list retains its source codec when converted back to a builder.
+        let source_codec = self.inverted_list.posting_tail_codec();
+        let target_codec = format_version.posting_tail_codec();
+        if source_codec != target_codec {
+            return Err(Error::index(format!(
+                "cannot rewrite FTS partition {}: incompatible posting tail codec {source_codec:?}; target format {format_version:?} requires {target_codec:?}",
+                self.id
+            )));
+        }
         let mut builder = InnerBuilder::new_with_format_version_and_block_size(
             self.id,
             self.inverted_list.has_positions(),
