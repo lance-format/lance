@@ -166,11 +166,13 @@ message Manifest {
    *   retain version 1 seeds. Legacy seeds may coexist and must be decoded
    *   with their original semantics.
    * * 1 << 23: the schema contains, or a snapshot this one derives from
-   *   contained, a "decimal:32" or "decimal:64" field, which requires data
-   *   storage version 2.3. Both feature words carry the bit, set in every
-   *   commit whose schema has such a field and kept in derived snapshots,
-   *   including clone and restore. Readers and writers that do not implement
-   *   these logical types must refuse the dataset.
+   *   contained, a "decimal:32" or "decimal:64" field, or a fixed_size_list,
+   *   possibly nested, of them. Such a field requires data storage version
+   *   2.3 or later. Both feature words carry the bit, set in every commit
+   *   whose schema has such a field and kept in derived snapshots, including
+   *   clone and restore. Readers and writers that do not implement these
+   *   logical types must refuse the dataset. Reserved until readers and
+   *   writers implement these logical types.
    */
   uint64 reader_feature_flags = 9;
 

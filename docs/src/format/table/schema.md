@@ -63,21 +63,28 @@ Decimal types support arbitrary-precision numeric values. The format is: `decima
 
 - **Precision (P)**: Total number of digits (1-9 for Decimal32, 1-18 for Decimal64, 1-38 for Decimal128, up to 76 for Decimal256)
 - **Scale (S)**: Number of digits after the decimal point. For `decimal:32` and `decimal:64`,
-  0 ≤ S ≤ P. For `decimal:128` and `decimal:256`, S ≤ P and S may be negative, as in Arrow;
-  implementations must round-trip a negative scale of these widths.
+  0 ≤ S ≤ P, so an Arrow `Decimal32` or `Decimal64` with a negative scale has no Lance logical type
+  and writers reject it. For `decimal:128` and `decimal:256`, -128 ≤ S ≤ P; a negative scale is
+  allowed, as in Arrow, and implementations must round-trip it.
 
 #### Decimal32 and Decimal64
 
-`decimal:32` and `decimal:64` require format version 2.3 or later, for a field at any nesting depth:
+`decimal:32` and `decimal:64` require format version 2.3 or later. The rules below apply to any
+field, at any nesting depth, whose logical type is one of them or is a `fixed_size_list`, possibly
+nested, whose element type is one of them:
 
-- A Lance file whose schema contains such a field must use file version 2.3 or later.
-- A table whose schema contains such a field must have data storage version 2.3 or later and must
-  set `FLAG_DECIMAL32_AND_DECIMAL64` (`2^23`) in both `reader_feature_flags` and
-  `writer_feature_flags`; see [Feature Flags](versioning.md#feature-flags). A writer sets both bits
-  in every commit whose schema contains such a field. Both bits then remain set in every snapshot
-  derived from it, including clones, restores, and snapshots whose schema no longer contains such a
-  field. Data files written while the field existed may still record these logical types in their
-  own schemas.
+- A Lance file whose schema contains such a field, including an index file, must use file version
+  2.3 or later.
+- A table whose schema contains such a field must have data storage version
+  (`Manifest.data_format.version`) 2.3 or later and must set `FLAG_DECIMAL32_AND_DECIMAL64` (`2^23`)
+  in both `reader_feature_flags` and `writer_feature_flags`; see
+  [Feature Flags](versioning.md#feature-flags). A writer sets both bits in every commit whose schema
+  contains such a field. Once set, dropping the field, overwriting the table, or restoring an older
+  version does not clear them, and a clone of a version that sets them also sets them.
+
+Readers reject as invalid a `decimal:32` or `decimal:64` type whose precision or scale is out of
+range, a file below version 2.3 whose schema contains such a field, and a manifest whose schema
+contains such a field but has a data storage version below 2.3 or does not set both bits.
 
 Lance releases that predate these logical types cannot parse them. A data storage version of 2.3
 alone does not tell a client whether it can read the table, and older releases do not reject a
