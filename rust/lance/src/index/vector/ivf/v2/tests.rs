@@ -960,6 +960,21 @@ async fn open_rq_aux_reader(
     .unwrap()
 }
 
+/// The names of the columns a segment's auxiliary file was written with.
+async fn aux_file_columns(dataset: &Dataset, index_uuid: &str) -> Vec<String> {
+    let scheduler = ScanScheduler::new(
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::default_for_testing(),
+    );
+    let reader = open_rq_aux_reader(dataset, scheduler, index_uuid).await;
+    reader
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.name.clone())
+        .collect()
+}
+
 async fn get_rq_metadata(
     dataset: &Dataset,
     scheduler: Arc<ScanScheduler>,
@@ -9841,6 +9856,19 @@ async fn test_vector_index_stores_row_addresses_under_stable_row_ids() {
         .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
+    // The column is named for what it holds, so a reader that ignores
+    // `index_version` finds no `_rowid` rather than reading addresses as ids.
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(
+        columns.contains(&lance_core::ROW_ADDR.to_string()),
+        "the auxiliary file must name its identity column {}: {columns:?}",
+        lance_core::ROW_ADDR
+    );
+    assert!(
+        !columns.contains(&ROW_ID.to_string()),
+        "the auxiliary file must not also carry a {ROW_ID} column: {columns:?}"
+    );
+
     let mut stored = HashSet::new();
     for partition in 0..index.ivf_model().num_partitions() {
         for batch in index.partition_storage_batches(partition).await.unwrap() {
@@ -9908,6 +9936,14 @@ async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
         IndexType::IvfFlat.row_id_domain_version()
     );
     assert!(!segments[0].results_are_row_addrs());
+    // The older version and the older column name go together: a reader that
+    // understands the version understands the file it finds.
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(columns.contains(&ROW_ID.to_string()), "{columns:?}");
+    assert!(
+        !columns.contains(&lance_core::ROW_ADDR.to_string()),
+        "{columns:?}"
+    );
 }
 
 /// A query reads every segment of an index and merges their hits on the stored

@@ -53,12 +53,14 @@ The Lance vector index format has gone through 3 versions so far.
 This document currently only records version 3 which is the latest version.
 The specific version of the vector index is recorded in the `index_version` field of the generic [index metadata](../index.md#loading-an-index).
 
-`index_version` also tracks which row domain the auxiliary file's `_rowid`
-column holds. From `index_version` 4 onward, a segment stores the physical row
-address (`fragment_id << 32 | offset`) of each vector there; a segment
-persisted at `index_version` 3 or below stores the dataset's logical row id.
-A reader must not combine the two: merging never spans segments of differing
-domain, and neither does a search that merges several segments' hits.
+`index_version` also tracks the row domain of the auxiliary file's identity
+column, which is named for what it holds. From `index_version` 4 onward, a
+segment stores the physical row address (`fragment_id << 32 | offset`) of each
+vector in `_rowaddr`; a segment persisted at `index_version` 3 or below stores
+the dataset's logical row id in `_rowid`. Exactly one of the two columns is
+present. A reader must not combine the two domains: merging never spans
+segments that differ in it, and neither does a search that merges several
+segments' hits.
 
 `index_version` 1 through 3 distinguish vector subtypes rather than successive
 revisions of one format. A reader that predates a subtype cannot recognize it
@@ -259,28 +261,31 @@ on that ordering to identify them.
 
 No quantization applied - stores original vectors in their full precision:
 
-| Column   | Type                     | Nullable | Description                                                                                            |
-| -------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------ |
-| `_rowid` | uint64                   | true     | Row identifier (a physical row address from `index_version` 4 onward; a row id at 3 or below) |
-| `flat`   | list<float32>[dimension] | true     | Original vector values (list_size = vector dimension)                                                  |
+| Column     | Type                     | Nullable | Description                                           |
+| ---------- | ------------------------ | -------- | ----------------------------------------------------- |
+| `_rowid`   | uint64                   | true     | Row identifier (present when `index_version` <= 3)    |
+| `_rowaddr` | uint64                   | true     | Row address (present when `index_version` >= 4)       |
+| `flat`     | list<float32>[dimension] | true     | Original vector values (list_size = vector dimension) |
 
 ##### PQ
 
 Compresses vectors using product quantization for significant memory savings:
 
-| Column      | Type                                        | Nullable | Description                                                                                            |
-| ----------- | ------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------ |
-| `_rowid`    | uint64                                      | true     | Row identifier (a physical row address from `index_version` 4 onward; a row id at 3 or below) |
-| `__pq_code` | list<uint8>[num_sub_vectors * num_bits / 8] | true     | PQ codes, packed to `num_bits` per subvector                                                           |
+| Column      | Type                                        | Nullable | Description                                        |
+| ----------- | ------------------------------------------- | -------- | -------------------------------------------------- |
+| `_rowid`    | uint64                                      | true     | Row identifier (present when `index_version` <= 3) |
+| `_rowaddr`  | uint64                                      | true     | Row address (present when `index_version` >= 4)    |
+| `__pq_code` | list<uint8>[num_sub_vectors * num_bits / 8] | true     | PQ codes, packed to `num_bits` per subvector       |
 
 ##### SQ
 
 Compresses vectors using scalar quantization for moderate memory savings:
 
-| Column      | Type                   | Nullable | Description                                                                                            |
-| ----------- | ---------------------- | -------- | ------------------------------------------------------------------------------------------------------ |
-| `_rowid`    | uint64                 | true     | Row identifier (a physical row address from `index_version` 4 onward; a row id at 3 or below) |
-| `__sq_code` | list<uint8>[dimension] | true     | SQ codes (list_size = vector dimension)                                                                |
+| Column      | Type                   | Nullable | Description                                        |
+| ----------- | ---------------------- | -------- | -------------------------------------------------- |
+| `_rowid`    | uint64                 | true     | Row identifier (present when `index_version` <= 3) |
+| `_rowaddr`  | uint64                 | true     | Row address (present when `index_version` >= 4)    |
+| `__sq_code` | list<uint8>[dimension] | true     | SQ codes (list_size = vector dimension)            |
 
 ##### RQ
 
@@ -288,7 +293,8 @@ Compresses vectors using RabitQ with random rotation and binary quantization for
 
 | Column               | Type                                             | Nullable | Present when                | Description                                                     |
 | -------------------- | ------------------------------------------------ | -------- | --------------------------- | --------------------------------------------------------------- |
-| `_rowid`             | uint64                                           | true     | always                      | Row identifier (a physical row address from `index_version` 4 onward; a row id at 3 or below) |
+| `_rowid`             | uint64                                           | true     | `index_version` <= 3        | Row identifier                                                  |
+| `_rowaddr`           | uint64                                           | true     | `index_version` >= 4        | Row address (`fragment_id << 32 \| offset`)                      |
 | `_rabit_codes`       | list<uint8>[ceil(code_dim / 8)]                  | true     | always                      | Binary quantized codes (1 bit per dimension, packed into bytes) |
 | `__add_factors`      | float32                                          | true     | always                      | Additive correction factors for distance computation            |
 | `__scale_factors`    | float32                                          | true     | always                      | Scale correction factors for distance computation               |
@@ -428,7 +434,7 @@ PQ uses 16 num_sub_vectors (m=16) with 8 num_bits per subvector, and distance ty
 
 ```python
 pa.schema([
-    pa.field("_rowid", pa.uint64()),
+    pa.field("_rowaddr", pa.uint64()), # "_rowid" in a segment at index_version <= 3
     pa.field("__pq_code", pa.list_(pa.uint8(), list_size=16)), # num_sub_vectors * num_bits / 8 = 16 * 8 / 8
 ])
 ```
@@ -465,7 +471,7 @@ auxiliary schema also includes `__blocked_ex_codes`, `__add_factors_ex`, and `__
 
 ```python
 pa.schema([
-    pa.field("_rowid", pa.uint64()),
+    pa.field("_rowaddr", pa.uint64()), # "_rowid" in a segment at index_version <= 3
     pa.field("_rabit_codes", pa.list_(pa.uint8(), list_size=16)), # ceil(code_dim / 8) = ceil(128 / 8)
     pa.field("__add_factors", pa.float32()),
     pa.field("__scale_factors", pa.float32()),

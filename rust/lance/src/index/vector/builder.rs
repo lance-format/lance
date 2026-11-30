@@ -29,7 +29,7 @@ use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::datatypes::Schema;
 use lance_core::utils::tempfile::TempStdDir;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
-use lance_core::{Error, ROW_ID_FIELD, Result};
+use lance_core::{Error, ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions as file_versions;
@@ -515,6 +515,11 @@ impl BuiltPartition {
 struct MergeLayout {
     quantization_type: QuantizationType,
     /// Storage schema fields when the quantizer stores codes (not flat).
+    /// The identity field the auxiliary file is written with: `_rowaddr`
+    /// from [`VECTOR_ROW_ADDR_DOMAIN_VERSION`] onward, `_rowid` below it.
+    /// The build pipeline names it `_rowid` throughout, so each batch is
+    /// renamed on its way to the writer.
+    identity_field: Field,
     storage_fields: Vec<Field>,
     index_schema: Schema,
     sub_index_metadata_key: &'static str,
@@ -1422,9 +1427,32 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         merge_partitions(ivf, target, layout, build_stream).await
     }
 
+    /// Whether the segment this build writes is stamped from
+    /// [`VECTOR_ROW_ADDR_DOMAIN_VERSION`] onward, which is exactly when the
+    /// auxiliary file names its identity column `_rowaddr`.
+    ///
+    /// Without stable row ids a row id and a row address are the same number
+    /// and the segment keeps its subtype's `row_id_domain_version`, so the
+    /// column keeps the older name too and an older reader still understands
+    /// the file it reads.
+    fn writes_row_addr_identity(&self) -> bool {
+        self.dataset
+            .as_ref()
+            .is_some_and(|dataset| dataset.manifest.uses_stable_row_ids())
+            && self
+                .existing_indices
+                .first()
+                .is_none_or(ExistingIndex::stores_row_addrs)
+    }
+
     fn merge_layout(&self, quantizer: &Q) -> Result<MergeLayout> {
         let quantization_type = Q::quantization_type();
-        let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
+        let identity_field = if self.writes_row_addr_identity() {
+            ROW_ADDR_FIELD.as_ref().clone()
+        } else {
+            ROW_ID_FIELD.as_ref().clone()
+        };
+        let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
         storage_fields.extend(quantizer.extra_fields());
         let transposed = match quantization_type {
             QuantizationType::Product | QuantizationType::Rabit => self.transpose_codes,
@@ -1440,6 +1468,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         let extra_buffer = metadata.extra_metadata()?;
         Ok(MergeLayout {
             quantization_type,
+            identity_field,
             storage_fields,
             index_schema: S::schema().as_ref().try_into()?,
             sub_index_metadata_key: S::metadata_key(),
@@ -1914,6 +1943,7 @@ async fn merge_partitions(
     } = target;
     let MergeLayout {
         quantization_type,
+        identity_field,
         storage_fields,
         index_schema,
         sub_index_metadata_key,
@@ -1994,6 +2024,7 @@ async fn merge_partitions(
                 None => storage_ivf.add_partition(0),
                 Some(storage_batches) => {
                     for mut batch in storage_batches {
+                        batch = rename_identity_column(batch, &identity_field)?;
                         if is_pq
                             && !transpose_codes
                             && batch.num_rows() > 0
@@ -2080,7 +2111,7 @@ async fn merge_partitions(
             ));
         };
         let flat_schema = arrow_schema::Schema::new(vec![
-            ROW_ID_FIELD.as_ref().clone(),
+            identity_field.clone(),
             arrow_schema::Field::new(
                 lance_index::vector::flat::storage::FLAT_COLUMN,
                 DataType::FixedSizeList(
@@ -2182,6 +2213,31 @@ async fn merge_partitions(
 /// name). A stream that already uses `_rowid` is returned untouched. The
 /// domain the values are in is recorded by the segment's `index_version`, not
 /// by this name.
+/// Rename a storage batch's `_rowid` column to the name the auxiliary file
+/// gives it. A no-op when the file keeps the `_rowid` name.
+fn rename_identity_column(batch: RecordBatch, identity_field: &Field) -> Result<RecordBatch> {
+    if identity_field.name() == ROW_ID {
+        return Ok(batch);
+    }
+    let fields = batch
+        .schema()
+        .fields
+        .iter()
+        .map(|field| {
+            if field.name() == ROW_ID {
+                Arc::new(identity_field.clone())
+            } else {
+                field.clone()
+            }
+        })
+        .collect::<Fields>();
+    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata.clone(),
+    ));
+    Ok(RecordBatch::try_new(schema, batch.columns().to_vec())?)
+}
+
 pub(crate) fn rename_identity_column_to_row_id(
     stream: impl RecordBatchStream + Unpin + 'static,
 ) -> impl RecordBatchStream + Unpin + 'static {
