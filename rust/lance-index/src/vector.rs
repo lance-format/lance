@@ -212,8 +212,8 @@ pub struct Query {
 
     /// The number of candidates to reserve while searching.
     /// this is an optional parameter for HNSW related index types.
-    /// Unset defaults to `1.5 * k * refine_factor`, floored at
-    /// [`crate::vector::hnsw::builder::DEFAULT_MIN_EF`].
+    /// Unset defaults to `1.5 * k * refine_factor` with a partition-size
+    /// dependent floor, up to 256 for million-row graphs.
     pub ef: Option<usize>,
 
     /// If presented, apply a refine step.

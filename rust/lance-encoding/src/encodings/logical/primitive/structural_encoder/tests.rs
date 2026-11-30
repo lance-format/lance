@@ -950,6 +950,7 @@ fn test_planar_vector_dictionary_rejects_unhelpful_candidates(
             &field,
             DictionaryEncodingPolicy::Planar,
             rows as u64,
+            &mut None,
         )
         .unwrap()
         .is_none()
@@ -1207,6 +1208,7 @@ fn test_should_not_dictionary_encode_unsupported_bits() {
 #[rstest::rstest]
 #[case::legacy_u16(DictionaryEncodingPolicy::LegacyU16)]
 #[case::legacy_u32(DictionaryEncodingPolicy::LegacyU32)]
+#[case::bounded_u32(DictionaryEncodingPolicy::BoundedU32)]
 #[case::planar(DictionaryEncodingPolicy::Planar)]
 fn test_should_not_dictionary_encode_near_unique_sample(#[case] policy: DictionaryEncodingPolicy) {
     use crate::constants::DICT_SIZE_RATIO_META_KEY;
@@ -1262,6 +1264,110 @@ fn test_planar_dictionary_probe_preserves_budgets(#[case] divisor: u64, #[case] 
         "actual construction must abort at the unchanged budget"
     );
     assert!(dictionary_encode(&block, 4096, block.data_size() as usize, usize::MAX).is_some());
+}
+
+#[test]
+fn bounded_dictionary_rechecks_interleaved_values_with_original_limits() {
+    use crate::constants::DICT_MAX_SIZE_META_KEY;
+
+    let rows = 65_536;
+    let distinct = 997;
+    let data = create_test_fixed_data_block(rows, distinct, 64);
+    let metadata = HashMap::from([(DICT_DIVISOR_META_KEY.to_string(), "32".to_string())]);
+    let arrow = ArrowField::new("edge", DataType::Float64, false).with_metadata(metadata.clone());
+    let field = lance_core::datatypes::Field::try_from(&arrow).unwrap();
+    assert!(
+        PrimitiveStructuralEncoder::should_dictionary_encode(
+            &data,
+            &field,
+            DictionaryEncodingPolicy::LegacyU32
+        )
+        .is_none()
+    );
+    let mut permit = None;
+    let (indices, items) = PrimitiveStructuralEncoder::try_dictionary_encode(
+        &data,
+        &field,
+        DictionaryEncodingPolicy::BoundedU32,
+        rows,
+        &mut permit,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(permit.is_some());
+    assert_eq!(items.num_values(), distinct);
+    let (DataBlock::FixedWidth(indices), DataBlock::FixedWidth(items)) = (indices, items) else {
+        panic!("expected 2.2 scalar dictionary buffers")
+    };
+    let indices = indices.data.borrow_to_typed_slice::<i32>();
+    let items = items.data.borrow_to_typed_slice::<u64>();
+    assert_eq!(indices.len(), rows as usize);
+    for (row, &index) in indices.iter().enumerate() {
+        assert_eq!(items[index as usize], row as u64 % distinct);
+    }
+    drop(permit);
+
+    let mut metadata = metadata;
+    metadata.insert(
+        DICT_MAX_SIZE_META_KEY.to_string(),
+        ((distinct - 1) * 8).to_string(),
+    );
+    let arrow = arrow.with_metadata(metadata);
+    let field = lance_core::datatypes::Field::try_from(&arrow).unwrap();
+    let mut permit = None;
+    assert!(
+        PrimitiveStructuralEncoder::try_dictionary_encode(
+            &data,
+            &field,
+            DictionaryEncodingPolicy::BoundedU32,
+            rows,
+            &mut permit
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        permit.is_none(),
+        "unsuccessful construction must release its slot"
+    );
+}
+
+#[test]
+fn bounded_dictionary_aborts_on_deceptive_short_string_runs() {
+    let data = create_sorted_variable_width_block(200_002, 100_001);
+    let arrow = ArrowField::new("strings", DataType::Utf8, false);
+    let field = lance_core::datatypes::Field::try_from(&arrow).unwrap();
+    let budget = PrimitiveStructuralEncoder::should_dictionary_encode(
+        &data,
+        &field,
+        DictionaryEncodingPolicy::BoundedU32,
+    )
+    .expect("short repeated runs should reach the bounded probe");
+    assert!(budget.probe_permit.is_some());
+    assert_eq!(budget.max_dict_entries, 16_384);
+    assert_eq!(budget.max_dict_bytes, 512 * 1024);
+    assert!(
+        dictionary_encode(
+            &data,
+            budget.max_dict_entries,
+            budget.max_encoded_size,
+            budget.max_dict_bytes
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn bounded_dictionary_limits_simultaneous_builders_and_recovers_slots() {
+    use super::{DictProbePermit, MAX_ACTIVE_DICT_PROBES};
+    use std::sync::atomic::AtomicUsize;
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    let mut held: Vec<_> = (0..MAX_ACTIVE_DICT_PROBES)
+        .map(|_| DictProbePermit::acquire(&ACTIVE).unwrap())
+        .collect();
+    assert!(DictProbePermit::acquire(&ACTIVE).is_none());
+    held.pop();
+    assert!(DictProbePermit::acquire(&ACTIVE).is_some());
 }
 
 #[test]
