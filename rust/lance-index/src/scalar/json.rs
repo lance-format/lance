@@ -897,13 +897,15 @@ impl ScalarQueryParser for JsonQueryParser {
             path: self.path.clone(),
             serialized_predicate: Some(Box::new(predicate)),
         });
-        // A JSON null is the text "null" while a missing path is SQL NULL.
-        // Their shared null index key is safe for positive hits only. Recheck
-        // the original predicate and keep maybe_not from complementing it.
+        // Old Utf8 targets can store both a number and a string as the same
+        // key. Even an exact BTree hit must retain the serialized predicate
+        // as a row filter. It also prevents negating the candidate set: JSON
+        // null and a missing path share a null key but compare differently.
+        let refine_expr = search.query.to_expr(column.to_owned());
         search.needs_recheck = true;
         Some(IndexedExpression {
             scalar_query: Some(ScalarIndexExpr::Query(search)),
-            refine_expr: None,
+            refine_expr: Some(refine_expr),
         })
     }
 
