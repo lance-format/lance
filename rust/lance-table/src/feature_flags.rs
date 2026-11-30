@@ -3,6 +3,9 @@
 
 //! Feature flags
 
+use std::collections::HashMap;
+
+use crate::format::index_seed::ROWS_PER_ZONE_DEFAULT;
 use crate::format::{IndexMetadata, Manifest};
 use lance_core::{Error, Result, datatypes::Schema};
 
@@ -385,6 +388,69 @@ pub fn validate_zone_write_seeds_config(manifest: &Manifest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The dataset-level zone write seed setting, parsed from the dataset config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneWriteSeedsConfig {
+    /// Rows per seed zone for columns without a seeded ZoneMap index.
+    pub rows_per_zone: u64,
+    /// Whether those seeds record null positions.
+    pub store_null_bitmap: bool,
+}
+
+impl ZoneWriteSeedsConfig {
+    /// The setting in `config`, or `None` when it is disabled.
+    ///
+    /// Values are validated when they are set
+    /// ([`validate_zone_write_seeds_config`]), so this read is lenient: an
+    /// unparsable `enabled` disables the setting, an invalid `rows_per_zone`
+    /// falls back to [`ROWS_PER_ZONE_DEFAULT`] and an unparsable
+    /// `store_null_bitmap` records null positions, each with a warning. That
+    /// only matters for a manifest written by a build that did not validate
+    /// them.
+    pub fn from_config(config: &HashMap<String, String>) -> Option<Self> {
+        let enabled = config.get(ZONE_WRITE_SEEDS_ENABLED_KEY)?;
+        match enabled.parse::<bool>() {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(err) => {
+                log::warn!(
+                    "ignoring {ZONE_WRITE_SEEDS_ENABLED_KEY}={enabled:?} ({err}); zone write \
+                     seeds stay disabled"
+                );
+                return None;
+            }
+        }
+        let rows_per_zone = match config.get(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY) {
+            None => ROWS_PER_ZONE_DEFAULT,
+            Some(value) => match value.parse::<u64>() {
+                Ok(rows) if rows > 0 && rows <= u64::from(u32::MAX) => rows,
+                _ => {
+                    log::warn!(
+                        "ignoring {ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY}={value:?}: expected an \
+                         integer between 1 and {}; using {ROWS_PER_ZONE_DEFAULT}",
+                        u32::MAX
+                    );
+                    ROWS_PER_ZONE_DEFAULT
+                }
+            },
+        };
+        let store_null_bitmap = match config.get(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY) {
+            None => true,
+            Some(value) => value.parse::<bool>().unwrap_or_else(|err| {
+                log::warn!(
+                    "ignoring {ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY}={value:?} ({err}); zone \
+                     write seeds record null positions"
+                );
+                true
+            }),
+        };
+        Some(Self {
+            rows_per_zone,
+            store_null_bitmap,
+        })
+    }
 }
 
 /// Validate a change to [`ZONE_WRITE_SEEDS_VERSION_KEY`].
@@ -1246,6 +1312,65 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains(key), "{message}");
         assert!(message.contains(&format!("{value:?}")), "{message}");
+    }
+
+    #[rstest::rstest]
+    #[case::absent(&[], None)]
+    #[case::disabled(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, "false")], None)]
+    #[case::size_without_enabled(&[(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "16")], None)]
+    #[case::unparsable_enabled(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "yes"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "16")],
+        None
+    )]
+    #[case::default_size(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true")], Some((ROWS_PER_ZONE_DEFAULT, true)))]
+    #[case::explicit_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "16")],
+        Some((16, true))
+    )]
+    #[case::zero_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "0")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::negative_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "-4")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::unparsable_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "many")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::too_large_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "4294967296")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::null_bitmap(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "true")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::no_null_bitmap(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "false")],
+        Some((ROWS_PER_ZONE_DEFAULT, false))
+    )]
+    #[case::unparsable_null_bitmap(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "yes")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::null_bitmap_without_enabled(&[(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "true")], None)]
+    fn test_zone_write_seeds_config_from_config(
+        #[case] entries: &[(&str, &str)],
+        #[case] expected: Option<(u64, bool)>,
+    ) {
+        let config: HashMap<String, String> = entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        assert_eq!(
+            ZoneWriteSeedsConfig::from_config(&config),
+            expected.map(|(rows_per_zone, store_null_bitmap)| ZoneWriteSeedsConfig {
+                rows_per_zone,
+                store_null_bitmap,
+            })
+        );
     }
 
     #[test]

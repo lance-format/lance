@@ -175,16 +175,16 @@ pub async fn rewrite_files_binary_copy(
     // Seeds of the inputs feeding the current output file, in copy order.
     let mut seed_acc = OutputSeedAccumulator::default();
     let carry_v1_seeds = lance_table::feature_flags::write_v1_zone_write_seeds(&dataset.manifest);
-    let (index_rows_per_zone, unindexed_rows_per_zone) = match seed_hook {
-        Some(hook) => (
-            hook.index_rows_per_zone(dataset).await?,
-            hook.unindexed_rows_per_zone(dataset),
-        ),
-        None => (
-            Default::default(),
-            lance_table::format::index_seed::ROWS_PER_ZONE_DEFAULT,
-        ),
+    let index_rows_per_zone = match seed_hook {
+        Some(hook) => hook.index_rows_per_zone(dataset).await?,
+        None => Default::default(),
     };
+    let unindexed_rows_per_zone =
+        lance_table::feature_flags::ZoneWriteSeedsConfig::from_config(&dataset.manifest.config)
+            .map_or(
+                lance_table::format::index_seed::ROWS_PER_ZONE_DEFAULT,
+                |config| config.rows_per_zone,
+            );
 
     // Visit each fragment and all of its data files (a fragment may contain multiple files)
     for frag in fragments.iter() {

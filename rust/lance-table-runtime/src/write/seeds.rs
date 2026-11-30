@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use lance_core::{Result, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
-use lance_table::format::index_seed::{IndexSeedWriter, ROWS_PER_ZONE_DEFAULT};
+use lance_table::format::index_seed::IndexSeedWriter;
 
 use crate::Table;
 
@@ -29,16 +29,9 @@ pub trait WriteSeedHook: Send + Sync {
     ) -> Result<Vec<Box<dyn IndexSeedWriter>>>;
 
     /// Current ZoneMap zone sizes by top-level field ID for carrying seeds
-    /// through binary copy. Unspecified fields use
-    /// [`Self::unindexed_rows_per_zone`].
+    /// through binary copy. Unspecified fields use the format default.
     async fn index_rows_per_zone(&self, _table: &Table) -> Result<HashMap<i32, u64>> {
         Ok(HashMap::new())
-    }
-
-    /// Zone size declared for carried seeds of fields that
-    /// [`Self::index_rows_per_zone`] does not list.
-    fn unindexed_rows_per_zone(&self, _table: &Table) -> u64 {
-        ROWS_PER_ZONE_DEFAULT
     }
 }
 
