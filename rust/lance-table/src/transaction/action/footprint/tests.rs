@@ -1510,3 +1510,108 @@ fn bloom_insert(number_of_items: u64) -> Vec<Action> {
     ));
     actions
 }
+
+fn config_actions(key: &str) -> Vec<Action> {
+    vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+        UpdateMap {
+            update_entries: vec![UpdateMapEntry::from((key, Some("v")))],
+            replace: false,
+        },
+    ))]
+}
+
+/// One step per key, each writing that key.
+fn steps_writing(keys: &[&str]) -> Operation {
+    Operation::CompositeOperation(CompositeOperation::new(
+        keys.iter()
+            .map(|key| UserStep::new(format!("set {key}"), config_actions(key)))
+            .collect(),
+    ))
+}
+
+/// The conflict `ours` meets landing after `theirs`, both read at `table()`.
+fn conflict(ours: &Operation, theirs: &Operation) -> Conflict {
+    let read = table();
+    let committed = Transaction::new(read.version, theirs.clone(), None);
+    let latest = committed
+        .build_manifest(Some(&read), vec![], "tx.txn", &default_build_config())
+        .unwrap()
+        .0;
+    let window = Window::new(&read, &latest, vec![Footprint::of(&committed)]);
+    match Footprint::of(&Transaction::new(read.version, ours.clone(), None)).check(&window) {
+        Verdict::Conflict(conflict) => conflict,
+        Verdict::Compatible => panic!("{ours:?} lands after {theirs:?}"),
+    }
+}
+
+/// A conflict names the step of ours that touched what changed, and the
+/// committed transaction and step that changed it.
+#[test]
+fn test_a_conflict_is_attributed_to_steps_on_both_sides() {
+    let found = conflict(
+        &steps_writing(&["a", "b", "c"]),
+        &steps_writing(&["x", "b"]),
+    );
+
+    assert_eq!(found.steps, vec![1]);
+    assert_eq!(found.more_steps, 0);
+    assert_eq!(
+        found.cause,
+        ConflictCause::Changed(Part::MapEntry {
+            map: ConfigMap::Config,
+            key: "b".into(),
+        })
+    );
+    assert_eq!(
+        found.committed,
+        Some(Attribution {
+            index: 0,
+            step: Some(1),
+        })
+    );
+}
+
+/// A forbid that fires is attributed to the committed transaction whose
+/// facts trip it.
+#[test]
+fn test_a_collision_is_attributed_to_the_committed_transaction() {
+    let ours = Operation::CompositeOperation(CompositeOperation::new(vec![
+        UserStep::new("tag", config_actions("t")),
+        UserStep::new(
+            "require c",
+            vec![Action::AlterField(
+                AlterField::new(FieldRef::Committed(C)).with_nullable(false),
+            )],
+        ),
+    ]));
+
+    let found = conflict(&ours, &append());
+
+    assert_eq!(found.steps, vec![1]);
+    assert!(
+        matches!(
+            found.cause,
+            ConflictCause::Collision(Collision::ValuesWritten(C) | Collision::RowsInserted)
+        ),
+        "{:?}",
+        found.cause
+    );
+    assert_eq!(found.committed.map(|theirs| theirs.index), Some(0));
+}
+
+/// Up to three conflicting steps are named, the lowest first; the check
+/// stops looking once it has three.
+#[test]
+fn test_a_conflict_names_at_most_three_steps() {
+    let ours = steps_writing(&["a", "b", "c", "d", "e"]);
+
+    let found = conflict(&ours, &steps_writing(&["a", "b", "c", "d"]));
+
+    assert_eq!(found.steps.len(), 3, "{:?}", found.steps);
+    assert!(found.steps.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        found.steps.iter().all(|step| *step < 4),
+        "{:?}",
+        found.steps
+    );
+}
