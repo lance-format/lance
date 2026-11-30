@@ -306,13 +306,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_blob_copy_precedes_the_commit_timeout() {
-        let schema = Arc::new(ArrowSchema::new(vec![blob_field_with_options(
-            "blob",
-            false,
-            BlobFieldOptions::default()
-                .with_inline_size_threshold(0)
-                .with_dedicated_size_threshold(NonZeroUsize::new(1).unwrap()),
-        )]));
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![blob_field_with_options(
+                "blob",
+                false,
+                BlobFieldOptions::default()
+                    .with_inline_size_threshold(0)
+                    .with_dedicated_size_threshold(NonZeroUsize::new(1).unwrap()),
+            )],
+            HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())]),
+        ));
         let mut blobs = BlobArrayBuilder::new(1);
         blobs.push_bytes(b"clone payload").unwrap();
         let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
@@ -326,6 +329,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(source.manifest.has_managed_blobs());
         let copy_started = Arc::new(Notify::new());
         let notification = copy_started.clone();
         let mut policy = ProxyObjectStorePolicy::new();
