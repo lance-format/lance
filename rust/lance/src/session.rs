@@ -88,7 +88,7 @@ pub struct Session {
     /// datasets and indices.
     pub(crate) index_cache: GlobalIndexCache,
 
-    /// Speculative full-fragment decodes across all FTS queries sharing this session.
+    /// Speculative encoded-file reads across all FTS queries sharing this session.
     /// Resident payloads are charged separately to the existing index cache.
     pub(crate) fts_covering_fill_bytes: Arc<AtomicUsize>,
 

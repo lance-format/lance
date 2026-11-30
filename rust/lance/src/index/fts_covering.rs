@@ -5,7 +5,7 @@
 use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, UInt64Array};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{Field, Schema};
 use datafusion::{
     common::tree_node::TreeNodeRecursion,
     execution::{
@@ -22,15 +22,21 @@ use datafusion_physical_plan::{
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Projection;
-use lance_core::{ROW_ID, cache::CacheKey, utils::address::RowAddress};
+use lance_core::{
+    ROW_ID,
+    cache::{CacheKey, LanceCache},
+    utils::address::RowAddress,
+};
 use lance_index::scalar::{
-    FullTextSearchQuery, IndexFile, IndexStore, lance_format::LanceIndexStore,
+    FullTextSearchQuery, IndexFile, IndexStore,
+    lance_format::{BufferedIndexFile, LanceIndexStore},
 };
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
+use crate::io::exec::take::batch::array_size;
 use crate::{
     Dataset, Error, Result,
     dataset::{index::LanceIndexStoreExt, rowids::get_row_id_index},
@@ -38,7 +44,6 @@ use crate::{
 };
 
 const COVERING_FIELD_IDS: &str = "covering_field_ids";
-const COVERING_DECODED_BYTES: &str = "covering_decoded_bytes";
 const FILE_PREFIX: &str = "fts_covering_v1_";
 
 pub(crate) fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
@@ -300,11 +305,7 @@ pub(crate) async fn write_fields(
                 vec![Field::from(field)],
                 HashMap::from([(COVERING_FIELD_IDS.to_string(), field.id.to_string())]),
             ));
-            writers.push((
-                schema.clone(),
-                store.new_index_file(&name, schema).await?,
-                0_u64,
-            ));
+            writers.push((schema.clone(), store.new_index_file(&name, schema).await?));
             field_ids.push(field.id);
         }
         if writers.is_empty() {
@@ -321,11 +322,10 @@ pub(crate) async fn write_fields(
         let mut count = 0;
         while let Some(batch) = batches.try_next().await? {
             count += batch.num_rows();
-            for (schema, writer, bytes) in &mut writers {
+            for (schema, writer) in &mut writers {
                 let array = batch
                     .column_by_name(schema.field(0).name())
                     .ok_or_else(|| Error::internal("fragment scan omitted a covering field"))?;
-                *bytes = bytes.saturating_add(array.get_array_memory_size() as u64);
                 writer
                     .write_record_batch(RecordBatch::try_new(schema.clone(), vec![array.clone()])?)
                     .await?;
@@ -336,9 +336,8 @@ pub(crate) async fn write_fields(
                 "covering column count differs from physical fragment length",
             ));
         }
-        for (schema, mut writer, bytes) in writers {
-            let mut metadata = schema.metadata().clone();
-            metadata.insert(COVERING_DECODED_BYTES.to_string(), bytes.to_string());
+        for (schema, mut writer) in writers {
+            let metadata = schema.metadata().clone();
             files.push(writer.finish_with_metadata(metadata).await?);
         }
     }
@@ -348,37 +347,62 @@ pub(crate) async fn write_fields(
 struct PayloadKey(String);
 
 impl CacheKey for PayloadKey {
-    type ValueType = RecordBatch;
+    type ValueType = BufferedIndexFile;
     fn key(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.0)
     }
     fn type_name() -> &'static str {
-        "FtsCoveringColumnV1"
+        "FtsCoveringEncodedFile"
     }
 }
 
-/// Bound speculative full-column decodes across concurrent scans and fields. A denied
+/// Bound speculative encoded-file reads across concurrent scans and fields. A denied
 /// reservation always has a point-read path. Cache eviction accounts for resident values.
-struct CoveringFill<'a> {
-    in_flight: &'a AtomicUsize,
+struct CoveringFill {
+    in_flight: Arc<AtomicUsize>,
     reservation: MemoryReservation,
 }
 
-impl<'a> CoveringFill<'a> {
-    fn try_reserve(
-        in_flight: &'a AtomicUsize,
+impl CoveringFill {
+    /// Called only by the elected cache loader. The scheduled I/O owns its budget
+    /// even if the consumer cancels before an already-issued read completes.
+    async fn run<T: Send + 'static>(
+        in_flight: &Arc<AtomicUsize>,
         pool: &Arc<dyn MemoryPool>,
-        decoded_bytes: usize,
+        cache: &LanceCache,
+        size: usize,
+        read: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        let fill = Self::try_reserve(
+            in_flight,
+            pool,
+            size,
+            cache.capacity_bytes().unwrap_or_default(),
+            cache.max_entry_bytes().unwrap_or_default(),
+        )
+        .ok_or_else(|| Error::external(Box::new(FillDeclined)))?;
+        lance_core::utils::tokio::spawn(async move {
+            let _fill = fill;
+            read.await
+        })
+        .await
+        .map_err(|e| Error::internal(format!("covering file loader failed: {e}")))?
+    }
+
+    fn try_reserve(
+        in_flight: &Arc<AtomicUsize>,
+        pool: &Arc<dyn MemoryPool>,
+        encoded_bytes: usize,
         cache_capacity: usize,
         max_entry_bytes: u64,
     ) -> Option<Self> {
-        if decoded_bytes == 0 || decoded_bytes as u64 > max_entry_bytes {
+        if encoded_bytes == 0 || encoded_bytes as u64 > max_entry_bytes {
             return None;
         }
-        // Allow both the decoded batches and their assembly buffer during a load.
+        // Allow both the I/O response and its independently owned resident copy.
         // Limit temporary loads across the session to 1/8 of its current cache
         // budget. This also limits one fragment to 1/16 of that budget.
-        let bytes = decoded_bytes.checked_mul(2)?;
+        let bytes = encoded_bytes.checked_mul(2)?;
         let limit = cache_capacity / 8;
         if bytes > limit {
             return None;
@@ -391,18 +415,27 @@ impl<'a> CoveringFill<'a> {
             })
             .ok()?;
         Some(Self {
-            in_flight,
+            in_flight: in_flight.clone(),
             reservation,
         })
     }
 }
 
-impl Drop for CoveringFill<'_> {
+impl Drop for CoveringFill {
     fn drop(&mut self) {
         self.in_flight
             .fetch_sub(self.reservation.size(), Ordering::Relaxed);
     }
 }
+
+#[derive(Debug)]
+struct FillDeclined;
+impl fmt::Display for FillDeclined {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FTS covering file exceeds current fill budget")
+    }
+}
+impl std::error::Error for FillDeclined {}
 
 #[derive(Debug)]
 struct Payload {
@@ -419,30 +452,54 @@ impl Payload {
         offsets: &[u32],
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<Option<ArrayRef>> {
-        let Some((segment, name)) = self.files.get(&self.dataset, fragment, self.id) else {
+        let Some((segment, file)) = self.files.get(&self.dataset, fragment, self.id) else {
             return Ok(None);
         };
-        let key = PayloadKey(format!("{}/{name}", segment.uuid));
         let cache = &self.dataset.index_cache;
-        if let Some(batch) = cache.get_with_key(&key).await {
-            if batch.column(0).data_type() != self.field.data_type()
-                || offsets
-                    .last()
-                    .is_some_and(|&max| max as usize >= batch.num_rows())
-            {
-                return Ok(None);
+        let key = PayloadKey(format!("{}/{}", segment.uuid, file.path));
+        let mut resident = cache.get_with_key(&key).await;
+        if resident.is_none()
+            && let Ok(size) = usize::try_from(file.size_bytes)
+            && size > 0
+            && cache
+                .max_entry_bytes()
+                .is_some_and(|limit| file.size_bytes <= limit)
+        {
+            let result = cache
+                .get_or_insert_with_key(key, || async {
+                    let store =
+                        LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
+                    let name = file.path.clone();
+                    CoveringFill::run(
+                        &self.dataset.session.fts_covering_fill_bytes,
+                        pool,
+                        cache,
+                        size,
+                        async move { store.buffer_index_file(&name, size).await },
+                    )
+                    .await
+                })
+                .await;
+            match result {
+                Ok(file) => resident = Some(file),
+                Err(e)
+                    if e.external_source()
+                        .is_some_and(|source| source.is::<FillDeclined>()) => {}
+                Err(e) if e.is_not_found() => return Ok(None),
+                Err(e) => return Err(e),
             }
-            return Ok(Some(arrow_select::take::take(
-                batch.column(0).as_ref(),
-                &UInt32Array::from(offsets.to_vec()),
-                None,
-            )?));
         }
-        let store = LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
-        let reader = match store.open_index_file(name).await {
-            Ok(reader) => reader,
-            Err(err) if err.is_not_found() => return Ok(None),
-            Err(err) => return Err(err),
+        let reader = match resident {
+            Some(file) => file.reader(),
+            None => {
+                let store =
+                    LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
+                match store.open_index_file(&file.path).await {
+                    Ok(reader) => reader,
+                    Err(e) if e.is_not_found() => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
         };
         let schema = reader.schema();
         if offsets
@@ -458,68 +515,13 @@ impl Payload {
         {
             return Ok(None);
         }
-        // Stored bytes can be tiny for compressible strings. The writer records the
-        // decoded Arrow size before encoding. Without this hint read just the winners.
-        let estimated = schema
-            .metadata
-            .get(COVERING_DECODED_BYTES)
-            .and_then(|bytes| bytes.parse::<usize>().ok());
-        // Counting variable-width buffers is reliable for ordinary binary/string arrays.
-        // A nested or dictionary payload may expand during concatenation or decoding.
-        let flat = self.field.data_type().is_primitive()
-            || matches!(
-                self.field.data_type(),
-                DataType::Boolean
-                    | DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Binary
-                    | DataType::LargeBinary
-                    | DataType::FixedSizeBinary(_)
-            );
-        if flat
-            && let Some(bytes) = estimated
-            && let Some(max_entry) = cache.max_entry_bytes()
-            && let Some(capacity) = cache.capacity_bytes()
-            && let Some(_fill) = CoveringFill::try_reserve(
-                &self.dataset.session.fts_covering_fill_bytes,
-                pool,
-                bytes,
-                capacity,
-                max_entry,
-            )
-        {
-            let batch = cache
-                .get_or_insert_with_key(key, || async {
-                    reader.read_range(0..reader.num_rows(), None).await
-                })
-                .await?;
-            return Ok(Some(arrow_select::take::take(
-                batch.column(0).as_ref(),
-                &UInt32Array::from(offsets.to_vec()),
-                None,
-            )?));
-        }
-
-        let mut unique = offsets.to_vec();
-        unique.dedup();
-        let ranges = unique
+        let ranges = offsets
             .iter()
             .map(|&v| v as usize..v as usize + 1)
             .collect::<Vec<_>>();
-        let batch = reader.read_ranges(&ranges, None).await?;
-        let values = batch.column(0);
-        if unique.len() == offsets.len() {
-            return Ok(Some(values.clone()));
-        }
-        let positions = offsets
-            .iter()
-            .map(|v| unique.partition_point(|entry| entry < v) as u32)
-            .collect::<Vec<_>>();
-        Ok(Some(arrow_select::take::take(
-            values.as_ref(),
-            &UInt32Array::from(positions),
-            None,
-        )?))
+        Ok(Some(
+            reader.read_ranges(&ranges, None).await?.column(0).clone(),
+        ))
     }
 
     async fn apply(
@@ -559,6 +561,11 @@ impl Payload {
             .await?
             .io_parallelism()
             .max(1);
+        // Charge the winner arrays held while other fragments complete and the
+        // subsequent reordered copies to the caller's pool. The consumer owns the
+        // final batch once it leaves this operator, like ordinary Take.
+        let staging = MemoryConsumer::new("FtsCoveringOutput").register(pool);
+        let staging = &staging;
         let materialized: Vec<_> =
             stream::iter(groups.into_iter().map(|(frag, mut rows)| async move {
                 let Some(fragment) = self.dataset.get_fragment(frag as usize) else {
@@ -573,12 +580,17 @@ impl Payload {
                     }
                 }
                 rows.sort_unstable_by_key(|row| row.2);
-                let offsets = rows.iter().map(|row| row.2).collect::<Vec<_>>();
+                let mut unique = rows
+                    .iter()
+                    .map(|(_, id, offset)| (*id, *offset))
+                    .collect::<Vec<_>>();
+                unique.dedup_by_key(|row| row.1);
+                let offsets = unique.iter().map(|row| row.1).collect::<Vec<_>>();
                 let stored = self.read(frag, &offsets, pool).await?;
                 let values = if let Some(values) = stored {
                     values
                 } else {
-                    let ids = rows.iter().map(|row| row.1).collect::<Vec<_>>();
+                    let ids = unique.iter().map(|row| row.0).collect::<Vec<_>>();
                     let projection = self
                         .dataset
                         .schema()
@@ -589,12 +601,13 @@ impl Payload {
                         .column(0)
                         .clone()
                 };
-                if values.len() != rows.len() {
+                if values.len() != unique.len() {
                     return Err(Error::internal(
                         "FTS covering materialization lost a live row",
                     ));
                 }
-                Ok(Some((rows, values)))
+                let selected = winner_positions(rows, &offsets, &values, staging)?;
+                Ok(Some((selected, values)))
             }))
             .buffer_unordered(parallelism)
             .try_filter_map(|item| std::future::ready(Ok(item)))
@@ -607,8 +620,7 @@ impl Payload {
         for (group, (rows, _)) in materialized.iter().enumerate() {
             slots.extend(
                 rows.iter()
-                    .enumerate()
-                    .map(|(within, row)| (row.0, (group, within))),
+                    .map(|&(position, within)| (position, (group, within))),
             );
         }
         slots.sort_unstable_by_key(|row| row.0);
@@ -619,6 +631,10 @@ impl Payload {
         } else {
             let positions =
                 UInt32Array::from(slots.iter().map(|row| row.0 as u32).collect::<Vec<_>>());
+            // Masking may copy the input columns, including earlier covering fields.
+            for column in batch.columns() {
+                staging.try_grow(array_size(column.as_ref())?)?;
+            }
             batch
                 .columns()
                 .iter()
@@ -637,6 +653,36 @@ impl Payload {
     }
 }
 
+/// Reconstruct every winner in the original input, charging repeated variable-width values
+/// before interleave allocates the final output buffers.
+fn winner_positions(
+    rows: Vec<(usize, u64, u32)>,
+    offsets: &[u32],
+    values: &ArrayRef,
+    staging: &MemoryReservation,
+) -> Result<Vec<(usize, usize)>> {
+    staging.try_grow(values.get_array_memory_size())?;
+    let mut selected = Vec::with_capacity(rows.len());
+    let mut bytes = array_size(values.as_ref())?;
+    let mut within = 0;
+    for (i, (position, _, offset)) in rows.into_iter().enumerate() {
+        if i > 0 {
+            if offsets[within] == offset {
+                bytes = bytes
+                    .checked_add(array_size(values.slice(within, 1).as_ref())?)
+                    .ok_or_else(|| {
+                        Error::invalid_input("FTS covering result exceeds addressable memory")
+                    })?;
+            } else {
+                within += 1;
+            }
+        }
+        selected.push((position, within));
+    }
+    staging.try_grow(bytes)?;
+    Ok(selected)
+}
+
 /// Borrow immutable file inventories from the snapshot. Keeping only segment indices
 /// avoids a per-query allocation proportional to the number of fragments.
 #[derive(Debug)]
@@ -646,7 +692,12 @@ struct PayloadFiles {
 }
 
 impl PayloadFiles {
-    fn get(&self, dataset: &Dataset, fragment: u32, field: i32) -> Option<(&IndexMetadata, &str)> {
+    fn get(
+        &self,
+        dataset: &Dataset,
+        fragment: u32,
+        field: i32,
+    ) -> Option<(&IndexMetadata, &lance_table::format::IndexFile)> {
         let source = dataset.find_fragment(u64::from(fragment))?;
         let name = file_name(source, field)?;
         self.segments.iter().find_map(|&index| {
@@ -660,7 +711,7 @@ impl PayloadFiles {
                 Ok(position) => &files[position],
                 Err(_) => files.iter().find(|f| f.path == name)?,
             };
-            Some((segment, entry.path.as_str()))
+            Some((segment, entry))
         })
     }
 }
@@ -826,14 +877,97 @@ mod covering_cache_tests {
     use super::*;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
 
+    struct TestKey(&'static str);
+    impl CacheKey for TestKey {
+        type ValueType = usize;
+        fn key(&self) -> Cow<'_, str> {
+            Cow::Borrowed(self.0)
+        }
+        fn type_name() -> &'static str {
+            "CoveringFillTest"
+        }
+    }
+
+    #[tokio::test]
+    async fn singleflight_admits_only_the_loader_and_observes_resize() {
+        let session = crate::session::Session::default();
+        let cache = session.index_cache.for_dataset("fill_test");
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let counter = &session.fts_covering_fill_bytes;
+        let (resume, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut first = Box::pin(cache.get_or_insert_with_key(TestKey("one"), || {
+            CoveringFill::run(counter, &pool, &cache, 32, async move {
+                wait.await.unwrap();
+                Ok(42)
+            })
+        }));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut waiter = Box::pin(cache.get_or_insert_with_key(TestKey("one"), || async {
+            panic!("second loader ran");
+        }));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        assert_eq!(pool.reserved(), 64);
+        resume.send(()).unwrap();
+        let (first, waiter) = futures::try_join!(first, waiter).unwrap();
+        assert!(Arc::ptr_eq(&first, &waiter));
+        assert_eq!(pool.reserved(), 0);
+
+        let (resume, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut loading = Box::pin(CoveringFill::run(counter, &pool, &cache, 32, async move {
+            wait.await.unwrap();
+            Ok(())
+        }));
+        assert!(futures::poll!(&mut loading).is_pending());
+        session.set_index_cache_capacity(0).unwrap();
+        drop(loading);
+        assert_eq!(pool.reserved(), 64);
+        let denied = CoveringFill::run(counter, &pool, &cache, 32, async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(denied.external_source().unwrap().is::<FillDeclined>());
+        resume.send(()).unwrap();
+        while counter.load(Ordering::Relaxed) != 0 {
+            tokio::task::yield_now().await;
+        }
+        session.set_index_cache_capacity(1024 * 1024).unwrap();
+        assert_eq!(
+            CoveringFill::run(counter, &pool, &cache, 32, async { Ok(43) })
+                .await
+                .unwrap(),
+            43
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn restores_and_charges_repeated_winners() {
+        let large = "w".repeat(8_192);
+        let values: ArrayRef = Arc::new(arrow_array::StringArray::from(vec![
+            "first",
+            large.as_str(),
+        ]));
+        let rows = vec![(1, 7, 7), (2, 15, 15), (0, 15, 15)];
+        let offsets = [7, 15];
+        let limit = values.get_array_memory_size() + array_size(values.as_ref()).unwrap();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let staging = MemoryConsumer::new("test").register(&pool);
+        assert!(winner_positions(rows.clone(), &offsets, &values, &staging).is_err());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit + 16_384));
+        let staging = MemoryConsumer::new("test").register(&pool);
+        let mut selection = winner_positions(rows, &offsets, &values, &staging).unwrap();
+        selection.sort_by_key(|row| row.0);
+        assert_eq!(selection, [(0, 1), (1, 0), (2, 1)]);
+        assert!(pool.reserved() >= limit + large.len());
+    }
+
     #[test]
     fn concurrent_fills_respect_cache_and_query_budgets() {
-        let in_flight = AtomicUsize::new(0);
+        let in_flight = Arc::new(AtomicUsize::new(0));
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
         let reserve = |bytes, capacity, max_entry| {
             CoveringFill::try_reserve(&in_flight, &pool, bytes, capacity, max_entry)
         };
-        // A 32-byte decode and assembly reserve 64 bytes in both budgets.
+        // A 32-byte file read and owned copy reserve 64 bytes in both budgets.
         let first = reserve(32, 512, 32).unwrap();
         assert_eq!(in_flight.load(Ordering::Relaxed), 64);
         assert_eq!(pool.reserved(), 64);

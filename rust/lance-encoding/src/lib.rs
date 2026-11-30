@@ -154,8 +154,14 @@ impl BufferScheduler {
         Self { data }
     }
 
-    fn satisfy_request(&self, req: Range<u64>) -> Bytes {
-        self.data.slice(req.start as usize..req.end as usize)
+    fn satisfy_request(&self, req: Range<u64>) -> Result<Bytes> {
+        if req.start > req.end || req.end > self.data.len() as u64 {
+            return Err(lance_core::Error::io(format!(
+                "byte range {req:?} exceeds buffer of {} bytes",
+                self.data.len()
+            )));
+        }
+        Ok(self.data.slice(req.start as usize..req.end as usize))
     }
 }
 
@@ -165,10 +171,12 @@ impl EncodingsIo for BufferScheduler {
         ranges: Vec<Range<u64>>,
         _priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
-        std::future::ready(Ok(ranges
-            .into_iter()
-            .map(|range| self.satisfy_request(range))
-            .collect::<Vec<_>>()))
+        std::future::ready(
+            ranges
+                .into_iter()
+                .map(|range| self.satisfy_request(range))
+                .collect(),
+        )
         .boxed()
     }
 }

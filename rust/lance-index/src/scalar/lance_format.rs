@@ -97,6 +97,25 @@ impl DeepSizeOf for LanceIndexStore {
     }
 }
 
+/// Immutable encoded file and validated decoder metadata. Only selected rows are decoded.
+pub struct BufferedIndexFile {
+    reader: Arc<CurrentIndexReader>,
+    encoded_size: usize,
+}
+
+impl BufferedIndexFile {
+    pub fn reader(&self) -> Arc<dyn IndexReader> {
+        self.reader.clone()
+    }
+}
+
+impl DeepSizeOf for BufferedIndexFile {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.encoded_size
+            .saturating_add(self.reader.0.metadata().deep_size_of_children(context))
+    }
+}
+
 impl LanceIndexStore {
     /// Create a new index store at the given directory
     pub fn new(
@@ -147,6 +166,49 @@ impl LanceIndexStore {
     /// The base I/O priority all this store's requests are submitted at.
     pub fn io_priority(&self) -> u64 {
         self.io_priority
+    }
+
+    /// Read exactly the admitted file range into owned memory. The returned reader
+    /// has no object-store or session-cache reference and decodes only requested ranges.
+    pub async fn buffer_index_file(&self, name: &str, size: usize) -> Result<BufferedIndexFile> {
+        let path = self.index_file_path(name)?;
+        let file = self
+            .scheduler
+            .open_file_with_priority(&path, self.io_priority, &CachedFileSize::new(size as u64))
+            .await?;
+        let metadata = self
+            .metadata_cache
+            .get_or_insert_with_key(IndexFileMetadataKey { path: &path }, || {
+                CurrentFileReader::read_all_metadata(&file)
+            })
+            .await?;
+        if metadata.file_size() != size as u64 {
+            return Err(Error::corrupt_file(
+                path,
+                "index file length disagrees with metadata",
+            ));
+        }
+        let bytes = file.submit_single(0..size as u64, 0).await?;
+        if bytes.len() != size {
+            return Err(Error::corrupt_file(path, "incomplete encoded index file"));
+        }
+        // A storage backend can return a slice retaining a larger allocation.
+        // Own an exact-length buffer before charging it to the resident tier.
+        let bytes = Bytes::from(bytes.to_vec().into_boxed_slice());
+        let reader = CurrentFileReader::try_open_with_file_metadata(
+            Arc::new(lance_encoding::BufferScheduler::new(bytes)),
+            path,
+            None,
+            Arc::default(),
+            metadata,
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await?;
+        Ok(BufferedIndexFile {
+            reader: Arc::new(CurrentIndexReader(reader)),
+            encoded_size: size,
+        })
     }
 
     fn index_file_path(&self, name: &str) -> Result<Path> {
