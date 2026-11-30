@@ -12,7 +12,7 @@ use crate::transaction::action::apply::TOMBSTONED_FIELD;
 use lance_core::datatypes::{Field, LogicalType};
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// What changed between the manifest `since` and the latest one, and the
 /// footprints of the transactions committed in between.
@@ -252,8 +252,8 @@ impl Footprint {
     /// Why this transaction cannot land at the end of `window`, if it cannot.
     ///
     /// A compatible transaction has every part and forbid checked once, as it
-    /// must anyway. Only a conflicting one keeps looking past the first hit,
-    /// until it has [`Conflict::MAX_STEPS`] steps to name. A committed
+    /// must anyway; a conflicting one is checked no further, so every
+    /// conflicting step is counted at no extra cost. A committed
     /// transaction that cannot state what it touched is checked for last, so
     /// that a change the manifests do show explains the conflict instead.
     fn conflict_in(&self, window: &Window<'_>) -> Option<Conflict> {
@@ -273,55 +273,45 @@ impl Footprint {
             ));
         }
 
-        let mut steps: Vec<usize> = Vec::new();
-        let mut cause: Option<(ConflictCause, Option<Attribution>)> = None;
-        let full = |steps: &Vec<usize>| steps.len() >= Conflict::MAX_STEPS;
-
+        // Every part is checked whether or not it conflicts, as a compatible
+        // transaction must be, so counting every conflicting step costs nothing
+        // extra. Forbids of a step already counted are skipped once a cause is
+        // known.
+        let mut steps: BTreeSet<usize> = BTreeSet::new();
         let mut changed: Option<&Part> = None;
         for (part, step) in &self.parts {
             if window.changed(part) {
-                if !steps.contains(step) {
-                    steps.push(*step);
-                }
+                steps.insert(*step);
                 if changed.is_none_or(|plainest| part < plainest) {
                     changed = Some(part);
                 }
-                if full(&steps) {
-                    break;
-                }
             }
         }
-        if let Some(part) = changed {
-            cause = Some((ConflictCause::Changed(part.clone()), window.attribute(part)));
-        }
+        let mut cause =
+            changed.map(|part| (ConflictCause::Changed(part.clone()), window.attribute(part)));
 
-        'committed: for (index, theirs) in committed.iter().enumerate() {
+        for (index, theirs) in committed.iter().enumerate() {
             for (forbid, step) in &self.forbids {
-                if full(&steps) {
-                    break 'committed;
-                }
                 if cause.is_some() && steps.contains(step) {
                     continue;
                 }
                 if forbid.occurs_in(&theirs.did, &window.since.schema) {
-                    if !steps.contains(step) {
-                        steps.push(*step);
-                    }
-                    if cause.is_none() {
-                        cause = Some((
+                    steps.insert(*step);
+                    cause.get_or_insert_with(|| {
+                        (
                             ConflictCause::Collision(forbid.collision()),
                             Some(Attribution { index, step: None }),
-                        ));
-                    }
+                        )
+                    });
                 }
             }
         }
 
         if let Some((cause, committed)) = cause {
-            steps.sort_unstable();
+            let named = steps.len().min(Conflict::MAX_STEPS);
             return Some(Conflict {
-                steps,
-                more_steps: 0,
+                steps: steps.iter().copied().take(named).collect(),
+                more_steps: steps.len() - named,
                 cause,
                 committed,
             });

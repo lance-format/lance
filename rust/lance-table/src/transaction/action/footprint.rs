@@ -422,11 +422,9 @@ pub enum Verdict {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conflict {
     /// The pending transaction's steps that conflict, by index, lowest first.
-    /// At most [`Conflict::MAX_STEPS`]: the check stops looking once it has
-    /// that many.
+    /// At most [`Conflict::MAX_STEPS`].
     pub steps: Vec<usize>,
-    /// How many more steps conflict beyond `steps`, when that is known: for a
-    /// conflict with the whole transaction rather than with one part of it.
+    /// How many more steps conflict beyond `steps`.
     pub more_steps: usize,
     /// What collided. When several things did, the plainest.
     pub cause: ConflictCause,
