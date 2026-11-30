@@ -486,7 +486,7 @@ pa.schema(
             for field in carried_fields
         ],
     ],
-    metadata={"covering_field_ids": "<field id>,<field id>,..."},
+    metadata={"covering_field_ids": "<tree>,<tree>,..."},
 )
 ```
 
@@ -502,7 +502,7 @@ pa.schema(
             for field in carried_fields
         ],
     ],
-    metadata={"covering_field_ids": "<field id>,<field id>,..."},
+    metadata={"covering_field_ids": "<tree>,<tree>,..."},
 )
 ```
 
@@ -522,12 +522,22 @@ and `covering_field_ids` then lists them as in any other file.
   requires.
 - Row `i` of a carried column holds the field's value for the row that
   `ids[i]` identifies. A null value is a null in the table.
-- `covering_field_ids` lists the field id of each carried column in the order
-  of the columns in the schema, separated by single commas. Each id is a
-  signed 32-bit integer in canonical decimal form: `0`, or a digit from `1` to
-  `9` followed by any digits, with a leading `-` for a negative id. It has no
-  `+`, no leading zero, and no whitespace. The key is present exactly when the
-  file has at least one carried column.
+- `covering_field_ids` lists the field-ID tree of each carried column, in the
+  order of the columns in the schema, separated by single commas. The tree of
+  a field is its field id, followed, when the dataset schema has fields whose
+  `parent_id` is that id (see [Field IDs](../../table/schema.md#field-ids)),
+  by the trees of those child fields in parentheses, separated by single
+  commas, in the order of the fields in the dataset schema. For example, the
+  children of a struct, the `item` of a list or a large list, the `entries` of
+  a map with its `key` and `value`, and the `item` of a fixed-size list of
+  structs are child fields, and a fixed-size list of a primitive type and a
+  dictionary have none. Each id is the one that the dataset schema gives the
+  field when the writer writes the file. It is a signed 32-bit integer in
+  canonical decimal form: `0`, or a digit from `1` to `9` followed by any
+  digits, with a leading `-` for a negative id. The key has no `+`, no leading
+  zero, and no whitespace. A carried `x` with id 4 and a struct `s` with id 1,
+  whose children `a` and `b` have ids 2 and 3, give `4,1(2,3)`. The key is
+  present exactly when the file has at least one carried column.
 
 The file may hold fewer carried columns than `covering_fields` declares.
 
@@ -552,11 +562,16 @@ queries.
 
 Under the independent contract, a reader must treat every column of
 `page_data.lance` other than `values` and `ids` as a carried column. It must
-bind the carried column at position `i` among them to the field id at position
-`i` of `covering_field_ids`. It must bind by this physical order, not by the
-order of `covering_fields`. It must ignore the column name when it binds. It
-may serve a carried column only when the column's storage type equals the
-storage type of the bound field in the dataset schema. When it serves a carried
+bind the carried column at position `i` among them to the first field id of
+the tree at position `i` of `covering_field_ids`. It must bind by this physical
+order, not by the order of `covering_fields`. It must ignore the column name
+when it binds. It may serve a carried column only when the manifest sets
+`max_allocated_field_id` and sets `FLAG_NON_REUSABLE_FIELD_IDS` (`2^15`) in its
+writer feature flags, the column's storage type equals the storage type of the
+bound field in the dataset schema, and the column's tree equals the tree of the
+bound field in the current dataset schema, id for id and in the same order. It
+builds that tree as
+[Carried Page Layout](#carried-page-layout) describes. When it serves a carried
 column, it must serve the values under the current dataset field, with that
 field's current name, metadata, and extension type.
 
@@ -588,9 +603,12 @@ these is true:
 - The file has carried columns and no `covering_field_ids`, or has
   `covering_field_ids` and no carried columns.
 - `covering_field_ids` does not follow the form above, names an id twice, or
-  has a different number of ids than the file has carried columns.
+  has a different number of trees than the file has carried columns.
+- The manifest does not set `max_allocated_field_id`, or its writer feature
+  flags lack `FLAG_NON_REUSABLE_FIELD_IDS`.
 - A bound id is not in `covering_fields`, or is not a top-level field of the
-  dataset schema, or the column's storage type differs from the field's.
+  dataset schema, or the column's storage type or tree differs from the
+  field's.
 - A field that `covering_fields` declares is a blob field, or contains one, in
   the dataset schema.
 
@@ -648,10 +666,17 @@ describes, or not commit the segment. It must store carried columns only in
 
 A writer must give each carried column the name, the Arrow type, and the
 nullability that the field has in the dataset schema when the writer writes the
-file. It must not write a null for a value that it does not have. It must not
-store a [blob](../../table/schema.md#blob-type) field, or a field that contains
-one, as a carried column. It must not store a field named `values` or `ids` as
-a carried column.
+file. It must write the tree of each carried column from the same dataset
+schema. It must store carried columns only in a manifest that uses non-reusable
+field IDs: the manifest sets `FLAG_NON_REUSABLE_FIELD_IDS` (`2^15`) in its
+writer feature flags and sets `max_allocated_field_id` to at least the highest
+id in the trees that the writer writes (see
+[Field ID Assignment](../../table/schema.md#field-id-assignment)). It must not
+clear the bit or lower `max_allocated_field_id` in a manifest that keeps a
+carried column. It must not write a null for a value that it does not have. It
+must not store a [blob](../../table/schema.md#blob-type) field, or a field that
+contains one, as a carried column. It must not store a field named `values` or
+`ids` as a carried column.
 
 A writer that rewrites a segment must either keep each carried value in the row
 it belongs to, or withdraw the column. It must not keep a carried column whose
@@ -659,14 +684,16 @@ values it has not moved with their rows.
 
 - Index optimization must take the carried value of each row that it keeps
   from the source segment's column that binds to the same field, and the value
-  of each new row from the table version that it indexes. It must not write a
-  carried column unless it has a value for every row of the new page data file.
+  of each new row from the table version that it indexes. It must not take
+  values from a source column that the Carried Column Reader Rules would not
+  let a reader serve from the source segment. It must not write a carried
+  column unless it has a value for every row of the new page data file.
 - Remapping changes `ids` and must leave each carried value in its row.
   Remapping that removes a row must remove the row's carried values with it.
 - A writer must not fill one carried column from source columns that bind to
   different field ids, even when their names and types match.
 - A writer that withdraws a column must write the new page data file without it
-  and without its id in `covering_field_ids`. The field may stay in
+  and without its tree in `covering_field_ids`. The field may stay in
   `covering_fields`.
 
 ### Carried Column Rationale
@@ -678,7 +705,19 @@ pattern. A metadata or nullability change keeps the field id and rewrites no
 data (see [Schema Evolution](../../table/schema.md#schema-evolution)), so the
 stored values still equal what a take returns and the binding survives the
 change. A type change creates a replacement field with a new id, so a carried
-column of the old field never binds to it. Neither a carried column nor
+column of the old field never binds to it. A field id names a field, not the
+slot that the field holds inside its parent. Two children of one type can
+exchange names and return to the original order, and a child can be narrowed
+and widened back, which gives it a new id. Either change leaves the parent's
+id and storage type as they were but changes the tree, so the reader takes the
+column from the table. A field that has no data file, such as a struct child
+added with only nulls, could otherwise take back its id after a drop and leave
+the tree equal, because a writer without `max_allocated_field_id` may reuse an
+id that no field and no data file still references. With
+`FLAG_NON_REUSABLE_FIELD_IDS` set, a writer gives every new field an id above
+`max_allocated_field_id`, so a dropped id never returns. The reader needs only
+the page, the current schema, and the manifest's non-reusable field ID state
+for this check, whatever writer kept the segment. Neither a carried column nor
 `values` binds to a reused id, because
 [Removed and replaced fields](../index.md#removed-and-replaced-fields) removes
 the segment in the manifest that removes the field. Blob fields are not carried
@@ -696,4 +735,13 @@ independent contract, and an implementation that does not support that
 contract rejects the table (see
 [Current Feature Flags](../../table/versioning.md#current-feature-flags)).
 Serving keys from `values` changes no file, so it adds no index version and no
-feature flag.
+feature flag. The field-ID tree adds no new flag either. It relies on the
+existing writer-only `FLAG_NON_REUSABLE_FIELD_IDS` and `max_allocated_field_id`.
+Releases from v14.0.0-beta.9 on accept that bit and give new fields ids above
+`max_allocated_field_id`. Every earlier release also rejects
+`FLAG_INDEPENDENT_COVERING_FIELDS`, so the bit takes no write access from a
+release that can write a table with carried columns. A reader compares each
+tree with the current dataset schema and requires the bit, so a writer that
+keeps a segment through a change of a nested field cannot make a reader serve a
+stale value, even a writer that predates these rules, such as a release that
+accepts bit 13 but writes no carried columns.
