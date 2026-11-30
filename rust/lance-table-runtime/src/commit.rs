@@ -40,7 +40,7 @@ pub use publish::{
     write_transaction_file,
 };
 #[doc(hidden)]
-pub use transaction::{CommitTransactionOptions, commit_transaction};
+pub use transaction::{CommitTransactionOptions, ReclaimOnLoss, commit_transaction};
 #[doc(hidden)]
 pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
 
