@@ -366,6 +366,8 @@ pub(in crate::index::vector) enum RawVectorSource {
         dataset: Arc<crate::Dataset>,
         column: String,
         fragments: Option<Vec<u32>>,
+        /// See [`super::pipeline::scan_dataset_vectors`].
+        address_domain: bool,
         replay: Arc<tokio::sync::OnceCell<RawReplay>>,
     },
     Replay(RawReplay),
@@ -379,6 +381,7 @@ impl RawVectorSource {
                 dataset,
                 column,
                 fragments,
+                address_domain,
                 replay,
             } => {
                 // Multivector scans sample row widths to choose batch sizes.
@@ -390,6 +393,7 @@ impl RawVectorSource {
                             dataset,
                             column,
                             fragments.as_deref(),
+                            *address_domain,
                         )
                         .await?;
                         let budget = super::constrained_vector_batch_bytes()

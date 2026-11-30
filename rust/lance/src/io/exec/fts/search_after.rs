@@ -30,7 +30,7 @@ use lance_table::format::IndexMetadata;
 use crate::Dataset;
 use crate::dataset::rowids::get_row_id_index;
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 
 use super::MatchQueryExec;
 use super::segments::{
@@ -186,7 +186,7 @@ impl<'a> IndexedFtsSearch<'a> {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
         };
         let memory_pool = Some(Arc::clone(context.memory_pool()));
-        let mut pre_filter = build_prefilter_in_domain(
+        let mut pre_filter = build_prefilter(
             context,
             0,
             prefilter_source,
@@ -198,8 +198,7 @@ impl<'a> IndexedFtsSearch<'a> {
             },
             &metrics_set,
             address_domain,
-        )
-        .await?;
+        )?;
 
         let deleted_fragments =
             indices

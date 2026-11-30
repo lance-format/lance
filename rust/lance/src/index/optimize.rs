@@ -142,6 +142,7 @@ use super::vector::ivf::{
     IVFIndex as LegacyIvfIndex, VectorSegmentCompatibility, check_legacy_segment_readable,
     optimize_vector_indices, select_steady_state_rebalance, vector_segment_compatibility,
 };
+use super::vector::vector_index_version_for;
 use super::vector::{
     LogicalVectorIndex, VectorIndexParams, build_vector_model_segment, fresh_vector_segment_params,
 };
@@ -1311,7 +1312,9 @@ async fn train_model_segment(
             params,
             built.target_partition_size,
         ))),
-        index_version: params.index_type().version(),
+        // A freshly trained model segment is built from the dataset the way
+        // any new index is, so it is labelled the same way.
+        index_version: vector_index_version_for(dataset, params.index_type()) as i32,
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(built.files),

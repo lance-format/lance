@@ -219,6 +219,10 @@ impl Scanner {
                     match DatasetPreFilter::create_restricted_deletion_mask(
                         self.dataset.clone(),
                         owned.clone(),
+                        // This arm only runs without stable row ids, where a
+                        // row id and a row address are the same number.
+                        /*address_domain=*/
+                        false,
                     ) {
                         Some(mask) => mask.await?,
                         None => Arc::new(RowAddrMask::default()),

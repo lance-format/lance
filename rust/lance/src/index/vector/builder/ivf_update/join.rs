@@ -769,13 +769,14 @@ mod tests {
                 case,
                 SurvivorRows::UnknownCoverage | SurvivorRows::RepeatedOldRows
             ) {
-                ExistingIndex::unfiltered(index)
+                ExistingIndex::unfiltered(index, true)
             } else if matches!(case, SurvivorRows::CoveredRepeatedOldRows) {
                 ExistingIndex::with_coverage(
                     index,
                     dataset.clone(),
                     [0].into(),
                     RoaringBitmap::new(),
+                    true,
                 )
             } else {
                 ExistingIndex::from_dataset(
@@ -783,6 +784,7 @@ mod tests {
                     dataset.clone(),
                     [0].into(),
                     RoaringBitmap::new(),
+                    true,
                 )
             };
             source.old_data_filter().await?;

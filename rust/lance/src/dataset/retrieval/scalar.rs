@@ -114,12 +114,8 @@ pub async fn evaluate_scoped_exact_scalar_filter(
         MaskDomain::RowId => dataset.row_id_result_to_row_addrs(result).await?,
     };
     let filter = Box::pin(async move { Ok(Arc::new(result.drop_nulls().lower)) });
-    let prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
-        dataset.clone(),
-        scope,
-        Some(filter),
-        true,
-    );
+    let prefilter =
+        DatasetPreFilter::new_restricted_to_fragments(dataset.clone(), scope, Some(filter), true);
     prefilter.wait_for_ready().await?;
     Ok(ExactScalarEval::Exact {
         mask: prefilter.mask(),

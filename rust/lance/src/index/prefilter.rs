@@ -270,15 +270,7 @@ impl DatasetPreFilter {
         filter: Option<Box<dyn FilterLoader>>,
     ) -> Self {
         let filter = filter.map(|filter| filter.load().in_current_span().boxed());
-        Self::new_with_filter_future(dataset, indices, filter)
-    }
-
-    pub(crate) fn new_with_filter_future(
-        dataset: Arc<Dataset>,
-        indices: &[IndexMetadata],
-        filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
-    ) -> Self {
-        Self::new_with_filter_future_in_domain(dataset, indices, filter, false)
+        Self::new_with_filter_future(dataset, indices, filter, false)
     }
 
     /// Create a prefilter carrying only a query predicate (and optional overlay block),
@@ -299,24 +291,25 @@ impl DatasetPreFilter {
         }
     }
 
-    /// Like [`Self::new_with_filter_future`], but `force_address_domain` lets
-    /// the caller request a deletion mask keyed by physical row address even
-    /// on a stable-row-id dataset, instead of the stable-row-id allow-list
-    /// [`Self::new_with_filter_future`] would otherwise build.
+    /// `force_address_domain` lets the caller request a deletion mask keyed by
+    /// physical row address even on a stable-row-id dataset, instead of the
+    /// stable-row-id allow list this otherwise builds.
     ///
     /// Most consumers want the stable-row-id mask: it is what
     /// `ScalarIndexExec` et al. translate an address-domain index's own
     /// result into before intersecting (see `row_addr_result_to_row_ids`),
-    /// so the two agree. FTS instead pushes this mask straight into its
-    /// index's own search as a live [`PreFilter`], consulted per physical
-    /// posting before any row-id translation happens -- so for an
-    /// address-domain FTS segment (the only kind a fresh build produces; see
-    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION`) it needs the mask in that same
+    /// so the two agree. FTS and vector searches instead push this mask
+    /// straight into the index's own search as a live [`PreFilter`],
+    /// consulted against a physical posting or a partition's stored rows
+    /// before any row-id translation happens -- so for an address-domain
+    /// segment (the only kind a fresh build produces; see
+    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION` and
+    /// `VECTOR_ROW_ADDR_DOMAIN_VERSION`) they need the mask in that same
     /// domain, or a row whose stable id coincidentally collides with another
     /// row's physical address (or vice versa) is wrongly admitted or
     /// excluded. A legacy row-id-domain segment still wants the stable-row-id
     /// mask, which is exactly what its own stored values already are.
-    pub(crate) fn new_with_filter_future_in_domain(
+    pub(crate) fn new_with_filter_future(
         dataset: Arc<Dataset>,
         indices: &[IndexMetadata],
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
@@ -362,9 +355,10 @@ impl DatasetPreFilter {
     /// keeps the restriction in whichever id space the indices actually store,
     /// stable row ids or row addresses, which a fragment-address block list cannot
     /// do.
-    /// `force_address_domain`: see
-    /// [`Self::new_with_filter_future_in_domain`].
-    pub(crate) fn new_restricted_to_fragments_in_domain(
+    ///
+    /// `force_address_domain` has the same meaning as in
+    /// [`Self::new_with_filter_future`].
+    pub(crate) fn new_restricted_to_fragments(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
@@ -604,25 +598,18 @@ impl DatasetPreFilter {
 
     /// Like [`Self::create_deletion_mask`] but also restricts results to the given
     /// `fragments`, blocking any row from a fragment not in the set.
+    ///
+    /// `force_address_domain` has the same meaning as in
+    /// [`Self::new_with_filter_future`].
     pub fn create_restricted_deletion_mask(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
+        force_address_domain: bool,
     ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
-        Self::create_deletion_mask_impl(dataset, fragments, true, false)
+        Self::create_deletion_mask_impl(dataset, fragments, true, force_address_domain)
     }
 
-    /// [`Self::create_restricted_deletion_mask`] in the row-address domain, for
-    /// a caller matching the mask against physical addresses rather than row
-    /// ids -- the FTS flat arm, whose rows carry `_rowaddr`. Without stable row
-    /// ids the two domains coincide and this is the same mask.
-    pub fn create_restricted_deletion_mask_in_row_addr_domain(
-        dataset: Arc<Dataset>,
-        fragments: RoaringBitmap,
-    ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
-        Self::create_deletion_mask_impl(dataset, fragments, true, true)
-    }
-
-    /// `force_address_domain`: see [`Self::new_with_filter_future_in_domain`].
+    /// `force_address_domain`: see [`Self::new_with_filter_future`].
     fn create_deletion_mask_impl(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
@@ -1451,6 +1438,7 @@ mod test {
             DatasetPreFilter::create_restricted_deletion_mask(
                 datasets.no_deletions.clone(),
                 RoaringBitmap::from_iter(0..3),
+                false,
             )
             .is_none()
         );
@@ -1472,6 +1460,7 @@ mod test {
         let mask = DatasetPreFilter::create_restricted_deletion_mask(
             Arc::new(dataset),
             RoaringBitmap::from_iter(coverage),
+            false,
         )
         .expect("retired fragments still need filtering")
         .await
@@ -1508,7 +1497,7 @@ mod test {
             let block_mask = block_mask.clone();
             Some(async move { Ok(Arc::new(block_mask)) }.boxed())
         };
-        let mut prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
+        let mut prefilter = DatasetPreFilter::new_restricted_to_fragments(
             datasets.deletions_no_missing_frags,
             RoaringBitmap::from_iter(0..3),
             filter,
@@ -1715,11 +1704,14 @@ mod test {
                 .expect("deletion mask")
                 .await
                 .unwrap();
-        let full_restricted =
-            DatasetPreFilter::create_restricted_deletion_mask(dataset.clone(), all_fragments)
-                .expect("deletion mask")
-                .await
-                .unwrap();
+        let full_restricted = DatasetPreFilter::create_restricted_deletion_mask(
+            dataset.clone(),
+            all_fragments,
+            false,
+        )
+        .expect("deletion mask")
+        .await
+        .unwrap();
         assert!(!Arc::ptr_eq(&full_unrestricted, &cached[0]));
         assert!(!Arc::ptr_eq(&full_restricted, &cached[1]));
         assert!(full_unrestricted.selected(0));
@@ -1760,7 +1752,7 @@ mod test {
     #[tokio::test]
     async fn test_deletions_only_prefilter_shares_mask() {
         let datasets = test_datasets(false).await;
-        let prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
+        let prefilter = DatasetPreFilter::new_restricted_to_fragments(
             datasets.deletions_no_missing_frags.clone(),
             RoaringBitmap::from_iter(0..3),
             None,
@@ -1792,6 +1784,7 @@ mod test {
         let mask = DatasetPreFilter::create_restricted_deletion_mask(
             ds.clone(),
             RoaringBitmap::from_iter(0..3),
+            false,
         )
         .expect("full-bitmap mask present on stable-row-id dataset with deletions")
         .await
@@ -1804,6 +1797,7 @@ mod test {
         let mask = DatasetPreFilter::create_restricted_deletion_mask(
             ds.clone(),
             RoaringBitmap::from_iter(0..2),
+            false,
         )
         .expect("restricted mask present")
         .await
@@ -1814,11 +1808,14 @@ mod test {
         // Restricted to empty bitmap: every BTREE-returned address is filtered
         // out. Empty allow-list is the correct semantic ("no row's current home
         // is in the restriction").
-        let mask =
-            DatasetPreFilter::create_restricted_deletion_mask(ds.clone(), RoaringBitmap::new())
-                .expect("empty-restriction mask present")
-                .await
-                .unwrap();
+        let mask = DatasetPreFilter::create_restricted_deletion_mask(
+            ds.clone(),
+            RoaringBitmap::new(),
+            false,
+        )
+        .expect("empty-restriction mask present")
+        .await
+        .unwrap();
         assert_eq!(mask.allow_list().and_then(|x| x.len()), Some(0));
     }
 

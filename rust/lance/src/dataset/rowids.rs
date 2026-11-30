@@ -895,6 +895,10 @@ impl FragmentRowIdLookup {
     }
 }
 
+/// The translation from a stored physical row address to its row id, as
+/// [`live_row_addr_to_row_id_lookup`] builds it.
+pub(crate) type RowAddrToRowId = dyn Fn(u64) -> Option<u64> + Send + Sync;
+
 /// Builds a synchronous lookup, for the rows of `fragment_ids`, that a caller
 /// can use one address at a time (e.g. inside a scoring loop) instead of as a
 /// batch. This function itself is still async: it awaits loading every
