@@ -5982,9 +5982,10 @@ def write_dataset(
         one support an in-memory ``pyarrow.Table`` with ``mode="overwrite"``.
         The table is split into nonempty contiguous partitions and committed
         as a single version, using the same conflict detection as a sequential
-        overwrite. If a partition fails, no version is committed and uncommitted
-        fragment files may remain in storage. ``None`` and ``1`` use sequential
-        writing. Unsupported inputs, modes, and option combinations raise an error.
+        overwrite. A partition failure aborts the write before publication.
+        Lance attempts to remove the staged data files before returning the write
+        error. ``None`` and ``1`` use sequential writing. Unsupported inputs,
+        modes, and option combinations raise an error.
     data_cache_bytes : int, optional
         Total bytes to buffer for column data before writing pages. The budget
         is divided evenly across top-level columns. If not set, the current

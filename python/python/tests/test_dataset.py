@@ -12229,6 +12229,8 @@ def test_write_dataset_n_jobs_worker_failure_no_commit(
     previous = pa.table({"id": [99]})
     if existing:
         lance.write_dataset(previous, uri)
+    data_dir = uri / "data"
+    before = {path for path in data_dir.rglob("*") if path.is_file()}
 
     class FailingProgress(NoopFragmentWriteProgress):
         def __init__(self):
@@ -12245,6 +12247,7 @@ def test_write_dataset_n_jobs_worker_failure_no_commit(
     with pytest.raises(OSError, match="fragment write failed"):
         lance.write_dataset(_n_jobs_table(10), uri, mode="overwrite", n_jobs=2)
 
+    assert {path for path in data_dir.rglob("*") if path.is_file()} == before
     if existing:
         ds = lance.dataset(uri)
         assert ds.version == 1

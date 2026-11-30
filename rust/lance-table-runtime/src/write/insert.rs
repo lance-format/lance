@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchIterator};
-use futures::future::try_join_all;
+use futures::future::join_all;
 use humantime::format_duration;
 use lance_core::datatypes::{NullabilityComparison, Schema};
 use lance_core::utils::tracing::{DATASET_WRITING_EVENT, TRACE_DATASET_EVENTS};
@@ -30,7 +30,9 @@ use super::schema::{promote_legacy_blob_schema, schema_compare_options};
 use super::{
     FragmentWriteOptions, WriteMode, WriteParams, WriteProgressFn, WriteSeedHook, WriteStats,
 };
-use super::{validate_and_resolve_target_bases_with_primary, write_fragments};
+use super::{
+    cleanup_data_fragments, validate_and_resolve_target_bases_with_primary, write_fragments,
+};
 
 /// Insert or create a new dataset.
 ///
@@ -370,16 +372,42 @@ impl<'a> InsertBuilder<'a> {
         let (written_fragments, written_schema) = if additional_streams.is_empty() {
             write_partition(stream, target_base_info).await?
         } else {
-            let remaining_writes = try_join_all(
+            let remaining_writes = join_all(
                 additional_streams
                     .into_iter()
                     .map(|stream| write_partition(stream, target_base_info.clone())),
             );
-            let ((mut fragments, written_schema), remaining) =
-                futures::try_join!(write_partition(stream, target_base_info), remaining_writes)?;
-            // Publish fragments in input order after every partition has finished.
-            fragments.extend(remaining.into_iter().flat_map(|(fragments, _)| fragments));
-            (fragments, written_schema)
+            // Drain every partition so a failed write can clean up its successful siblings.
+            let (first, remaining) = futures::join!(
+                write_partition(stream, target_base_info.clone()),
+                remaining_writes,
+            );
+            let mut fragments = Vec::new();
+            let mut write_result = first.map(|(first_fragments, written_schema)| {
+                fragments = first_fragments;
+                written_schema
+            });
+            // join_all returns results in input order, regardless of completion order.
+            for result in remaining {
+                match result {
+                    Ok((partition_fragments, _)) => fragments.extend(partition_fragments),
+                    Err(error) if write_result.is_ok() => write_result = Err(error),
+                    Err(_) => {}
+                }
+            }
+            match write_result {
+                Ok(written_schema) => (fragments, written_schema),
+                Err(error) => {
+                    cleanup_data_fragments(
+                        &context.object_store,
+                        &context.base_path,
+                        target_base_info.as_deref(),
+                        &fragments,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            }
         };
 
         let transaction = Self::build_transaction(written_schema, written_fragments, &context)?;
