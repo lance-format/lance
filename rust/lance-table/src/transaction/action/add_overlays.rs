@@ -3,7 +3,7 @@
 
 //! Append overlay files to a fragment.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
 use super::{FieldRef, Footprint, Ref};
 use crate::format::overlay::DataOverlayFile;
@@ -61,15 +61,15 @@ impl AddOverlays {
         &self.overlays
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         // The same refusal the legacy DataOverlay meets on such a table: the
         // read path does not yet mask overlaid cells out of segments that
         // translate into the fragment.
         if state.carries_tagged_history() {
-            return Err(Error::not_supported(
+            return Err(ApplyError::Unsupported(Error::not_supported(
                 "AddOverlays is not supported on a table with a tagged fragment reuse history \
                  yet; trim the history or rebuild the indices that translate through it first",
-            ));
+            )));
         }
         let fragment_id = state.resolve_fragment(self.fragment)?;
         state.reject_data_change_to_rearranged(fragment_id, "AddOverlays")?;
@@ -81,7 +81,10 @@ impl AddOverlays {
         let mut covered = RoaringBitmap::new();
         for overlay in &self.overlays {
             for position in 0..overlay.data_file.fields.len() {
-                covered |= overlay.coverage_for_field(position)?.as_ref();
+                covered |= overlay
+                    .coverage_for_field(position)
+                    .map_err(ApplyError::Rejected)?
+                    .as_ref();
             }
         }
         // Only checkable when the fragment records its row count, which
@@ -89,7 +92,7 @@ impl AddOverlays {
         if let (Some(max_offset), Some(physical_rows)) = (covered.max(), fragment.physical_rows)
             && max_offset as usize >= physical_rows
         {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AddOverlays covers row offset {max_offset} of fragment {fragment_id}, which has \
                  {physical_rows} rows"
             )));
@@ -123,6 +126,7 @@ impl AddOverlays {
             1,
             spilled,
         )
+        .map_err(ApplyError::Unsupported)
     }
 
     /// An overlay supplies new cell values, so it changes what a reader sees.

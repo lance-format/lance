@@ -3,7 +3,7 @@
 
 //! Apply config and metadata updates.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::footprint::UnenforcedKey;
 use super::proto::required;
 use super::{ConfigMap, Coordinate, FieldRef, Footprint};
@@ -121,7 +121,7 @@ impl ConfigUpdate {
         &self.field_metadata
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         if let Some(updates) = &self.config {
             if updates
                 .update_entries
@@ -171,7 +171,7 @@ impl ConfigUpdate {
                 .schema_mut()
                 .field_by_id_mut(field_id)
                 .ok_or_else(|| {
-                    Error::invalid_input(format!(
+                    ApplyError::rejected(format!(
                         "ConfigUpdate names field {field_id}, which does not exist"
                     ))
                 })?;
@@ -289,17 +289,17 @@ fn reject_reserved_key_change(
     before: &[i32],
     after: &[i32],
     writes_reserved_key: bool,
-) -> Result<()> {
+) -> ApplyResult<()> {
     if !before.is_empty() {
         if writes_reserved_key || after != before {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "the unenforced {which} key is a reserved key and cannot be changed once set"
             )));
         }
     } else if writes_reserved_key && after.is_empty() {
         // A reserved key was written but installed no valid key, e.g. a
         // non-marker flag value or a non-numeric position.
-        return Err(Error::invalid_input(format!(
+        return Err(ApplyError::rejected(format!(
             "the unenforced {which} key is a reserved key and cannot be set to an invalid value"
         )));
     }
