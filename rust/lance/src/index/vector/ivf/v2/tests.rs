@@ -9527,6 +9527,23 @@ impl lance_core::cache::CacheBackend for PartitionBypassCacheBackend {
         ),
         <PartitionEntry<HNSW, RabitQuantizer> as CacheCodecImpl>::TYPE_ID
     )]
+#[case::ivf_hnsw_pq(
+        VectorIndexParams::with_ivf_hnsw_pq_params(
+            DistanceType::L2,
+            IvfBuildParams::new(4),
+            HnswBuildParams::default(),
+            PQBuildParams::default(),
+        ),
+        <PartitionEntry<HNSW, ProductQuantizer> as CacheCodecImpl>::TYPE_ID
+    )]
+#[case::ivf_hnsw_flat(
+        VectorIndexParams::ivf_hnsw(
+            DistanceType::L2,
+            IvfBuildParams::new(4),
+            HnswBuildParams::default(),
+        ),
+        <PartitionEntry<HNSW, FlatQuantizer> as CacheCodecImpl>::TYPE_ID
+    )]
 #[tokio::test]
 async fn test_prewarm_and_query_with_serializing_backend(
     #[case] params: VectorIndexParams,
