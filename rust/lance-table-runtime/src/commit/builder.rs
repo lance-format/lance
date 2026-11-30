@@ -99,6 +99,7 @@ impl<'a> From<&'a Path> for CommitDestination<'a> {
 #[derive(Clone)]
 pub struct CommitBuilder<'a> {
     dest: CommitDestination<'a>,
+    pub(crate) reclaim_on_loss: super::ReclaimOnLoss,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     use_stable_row_ids: Option<bool>,
     enable_v2_manifest_paths: bool,
@@ -131,6 +132,7 @@ impl<'a> CommitBuilder<'a> {
     pub fn new(dest: impl Into<CommitDestination<'a>>) -> Self {
         Self {
             dest: dest.into(),
+            reclaim_on_loss: Default::default(),
             index_hook: None,
             use_stable_row_ids: None,
             enable_v2_manifest_paths: true,
@@ -777,6 +779,7 @@ impl<'a> CommitBuilder<'a> {
                         manifest_naming_scheme,
                     )
                     .with_retry_timeout(self.retry_timeout)
+                    .with_reclaim_on_loss(self.reclaim_on_loss)
                     .with_affected_rows(self.affected_rows.as_ref())
                     .with_inserted_row_count(self.inserted_row_count)
                     .with_append_idempotency_key(append_idempotency_key),
