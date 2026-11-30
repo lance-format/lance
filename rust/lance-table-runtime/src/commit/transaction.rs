@@ -1023,41 +1023,24 @@ async fn commit_transaction_inner(
                 )?;
                 // Boxed whole, the failed build's error included, so nothing
                 // it holds sits in the commit future across the await.
-                let built = Box::pin(async {
-                    let built = match built {
-                        // Read version 0 names no version the set was built
-                        // against; the handle's version only stands in for one.
-                        Err(ApplyError::Rejected(error))
-                            if read_version != 0
-                                && dataset.manifest.version
-                                    != read_version_dataset.manifest.version =>
-                        {
-                            Err(classify_failed_apply(
-                                error,
-                                &read_version_dataset,
-                                submitted_transaction,
-                                &attempt_build_config,
-                                transaction_file,
-                                read_version_state,
-                                dataset.manifest.version,
-                                hooks.index,
-                            )
-                            .await)
-                        }
-                        built => built.map_err(Error::from),
-                    };
-                    // A retry writes its own transaction file.
-                    if built.is_err() {
-                        cleanup_transaction_file(
-                            object_store,
-                            &dataset.state.base,
-                            &current_transaction_file,
-                        )
-                        .await;
+                let built = match built {
+                    Err(ApplyError::Rejected(error))
+                        if dataset.manifest.version != read_version_dataset.manifest.version =>
+                    {
+                        Err(Box::pin(classify_failed_apply(
+                            error,
+                            &read_version_dataset,
+                            submitted_transaction,
+                            &attempt_build_config,
+                            transaction_file,
+                            read_version_state,
+                            dataset.manifest.version,
+                            hooks.index,
+                        ))
+                        .await)
                     }
-                    built
-                })
-                .await;
+                    built => built.map_err(Error::from),
+                };
                 let (manifest, mut indices) = built?;
                 finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
                 (manifest, indices)
