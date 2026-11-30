@@ -142,12 +142,9 @@ fn bench_inverted(c: &mut Criterion) {
             .unwrap();
     });
     let invert_index = rt
-        .block_on(InvertedIndex::load(
-            phrase_search_store,
-            None,
-            &LanceCache::no_cache(),
-            true,
-        ))
+        .block_on(async {
+            InvertedIndex::load(phrase_search_store, None, &LanceCache::no_cache()).await
+        })
         .unwrap();
 
     let params = FtsSearchParams::new().with_limit(Some(10));

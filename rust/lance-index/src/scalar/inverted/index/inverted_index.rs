@@ -46,6 +46,80 @@ pub struct InvertedIndex {
     pub(super) results_are_row_addresses: bool,
 }
 
+enum InvertedLoadRemapping {
+    RowId(Option<Arc<dyn RowIdRemapper>>),
+    Batch(Option<Arc<dyn BatchRowIdRemapper>>),
+}
+
+/// A pending [`InvertedIndex::load`]. Awaited directly in the common case; the
+/// builder exists only so the rare legacy load can name its domain.
+///
+/// The domain carried here is the one the *manifest* declares through
+/// `index_version`, which the segment's own `docs.lance` identity column is
+/// then checked against. Defaulting it to row addresses -- what every build
+/// from [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] onward writes -- leaves only the
+/// legacy segments spelling their domain out.
+#[must_use = "a load does nothing until it is awaited"]
+pub struct InvertedIndexLoad<'a> {
+    store: Arc<dyn IndexStore>,
+    remapping: InvertedLoadRemapping,
+    index_cache: &'a LanceCache,
+    results_are_row_addresses: bool,
+}
+
+impl InvertedIndexLoad<'_> {
+    /// Read `docs.lance`'s identity column as row ids rather than row
+    /// addresses, for a segment persisted before
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`].
+    pub fn in_legacy_row_id_domain(mut self) -> Self {
+        self.results_are_row_addresses = false;
+        self
+    }
+
+    /// Resolve the domain from the segment's `index_version` instead of
+    /// naming it: the row-id domain below [`INVERTED_ROW_ADDR_DOMAIN_VERSION`],
+    /// row addresses from it onward.
+    pub fn in_domain_of_version(self, index_version: u32) -> Self {
+        if index_version < INVERTED_ROW_ADDR_DOMAIN_VERSION {
+            self.in_legacy_row_id_domain()
+        } else {
+            self
+        }
+    }
+}
+
+impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
+    type Output = Result<Arc<InvertedIndex>>;
+    type IntoFuture = futures::future::BoxFuture<'a, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let Self {
+            store,
+            remapping,
+            index_cache,
+            results_are_row_addresses,
+        } = self;
+        match remapping {
+            InvertedLoadRemapping::RowId(frag_reuse_index) => {
+                Box::pin(InvertedIndex::load_in_domain(
+                    store,
+                    frag_reuse_index,
+                    index_cache,
+                    results_are_row_addresses,
+                ))
+            }
+            InvertedLoadRemapping::Batch(remapping) => {
+                Box::pin(InvertedIndex::load_with_remapping_in_domain(
+                    store,
+                    remapping,
+                    index_cache,
+                    results_are_row_addresses,
+                ))
+            }
+        }
+    }
+}
+
 impl Debug for InvertedIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InvertedIndex")
@@ -616,7 +690,27 @@ impl InvertedIndex {
         }
     }
 
-    pub async fn load(
+    /// Load a segment whose `docs.lance` identity column holds physical row
+    /// addresses -- what every build from [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]
+    /// onward writes.
+    ///
+    /// For a segment persisted before that version, whose identity column holds
+    /// row ids instead, chain [`InvertedIndexLoad::in_legacy_row_id_domain`]
+    /// before awaiting.
+    pub fn load(
+        store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        index_cache: &LanceCache,
+    ) -> InvertedIndexLoad<'_> {
+        InvertedIndexLoad {
+            store,
+            remapping: InvertedLoadRemapping::RowId(frag_reuse_index),
+            index_cache,
+            results_are_row_addresses: true,
+        }
+    }
+
+    async fn load_in_domain(
         store: Arc<dyn IndexStore>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
@@ -732,8 +826,22 @@ impl InvertedIndex {
     }
 
     /// Additive sibling of [`Self::load`] for mappings that require
-    /// asynchronous batch row-ID translation.
-    pub(crate) async fn load_with_remapping(
+    /// asynchronous batch row-ID translation. Carries the same domain default
+    /// and the same [`InvertedIndexLoad::in_legacy_row_id_domain`] opt-out.
+    pub(crate) fn load_with_remapping(
+        store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        index_cache: &LanceCache,
+    ) -> InvertedIndexLoad<'_> {
+        InvertedIndexLoad {
+            store,
+            remapping: InvertedLoadRemapping::Batch(remapping),
+            index_cache,
+            results_are_row_addresses: true,
+        }
+    }
+
+    async fn load_with_remapping_in_domain(
         store: Arc<dyn IndexStore>,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
