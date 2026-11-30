@@ -19,7 +19,7 @@ use arrow_array::types::{UInt8Type, UInt64Type};
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
 use futures::StreamExt as _;
 use lance_arrow::DataTypeExt;
-use lance_core::{Error, ROW_ID, ROW_ID_FIELD, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD, Result};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -355,6 +355,19 @@ fn init_writer_for_storage(
     Ok(())
 }
 
+/// The identity field a merged auxiliary file is written with: whichever one
+/// the shards it merges use (see
+/// [`file_identity_column`](crate::vector::storage::file_identity_column)).
+/// Every shard of one distributed build is written by that build, so they all
+/// agree.
+pub fn shard_identity_field(schema: &LanceSchema) -> Field {
+    if crate::vector::storage::file_identity_column(schema) == ROW_ADDR {
+        (*ROW_ADDR_FIELD).clone()
+    } else {
+        (*ROW_ID_FIELD).clone()
+    }
+}
+
 /// Create and initialize a unified writer for FLAT storage.
 pub async fn init_writer_for_flat(
     object_store: &lance_io::object_store::ObjectStore,
@@ -363,9 +376,10 @@ pub async fn init_writer_for_flat(
     item_type: &DataType,
     dt: DistanceType,
     format_version: ConcreteFileVersion,
+    identity_field: &Field,
 ) -> Result<FileWriter> {
     let arrow_schema = ArrowSchema::new(vec![
-        (*ROW_ID_FIELD).clone(),
+        identity_field.clone(),
         Field::new(
             crate::vector::flat::storage::FLAT_COLUMN,
             DataType::FixedSizeList(
@@ -397,6 +411,7 @@ pub async fn init_writer_for_pq(
     dt: DistanceType,
     pm: &ProductQuantizationMetadata,
     format_version: ConcreteFileVersion,
+    identity_field: &Field,
 ) -> Result<FileWriter> {
     let num_bytes = if pm.nbits == 4 {
         pm.num_sub_vectors / 2
@@ -404,7 +419,7 @@ pub async fn init_writer_for_pq(
         pm.num_sub_vectors
     };
     let arrow_schema = ArrowSchema::new(vec![
-        (*ROW_ID_FIELD).clone(),
+        identity_field.clone(),
         Field::new(
             PQ_CODE_COLUMN,
             DataType::FixedSizeList(
@@ -442,10 +457,11 @@ pub async fn init_writer_for_sq(
     dt: DistanceType,
     sq_meta: &ScalarQuantizationMetadata,
     format_version: ConcreteFileVersion,
+    identity_field: &Field,
 ) -> Result<FileWriter> {
     let d0 = sq_meta.dim;
     let arrow_schema = ArrowSchema::new(vec![
-        (*ROW_ID_FIELD).clone(),
+        identity_field.clone(),
         Field::new(
             SQ_CODE_COLUMN,
             DataType::FixedSizeList(
@@ -467,9 +483,12 @@ pub async fn init_writer_for_sq(
     Ok(w)
 }
 
-fn rq_output_schema(rq_meta: &RabitQuantizationMetadata) -> Result<ArrowSchema> {
+fn rq_output_schema(
+    rq_meta: &RabitQuantizationMetadata,
+    identity_field: &Field,
+) -> Result<ArrowSchema> {
     let mut fields = vec![
-        (*ROW_ID_FIELD).clone(),
+        identity_field.clone(),
         rabit_binary_code_field(rq_meta.rotated_dim()),
         ADD_FACTORS_FIELD.clone(),
         SCALE_FACTORS_FIELD.clone(),
@@ -492,8 +511,9 @@ pub async fn init_writer_for_rq(
     dt: DistanceType,
     rq_meta: &RabitQuantizationMetadata,
     format_version: ConcreteFileVersion,
+    identity_field: &Field,
 ) -> Result<FileWriter> {
-    let arrow_schema = rq_output_schema(rq_meta)?;
+    let arrow_schema = rq_output_schema(rq_meta, identity_field)?;
     let writer = object_store.create(aux_out).await?;
     let mut w = versions::create_writer(
         format_version,
@@ -1079,11 +1099,20 @@ fn filter_batch_to_owned_rows(
     batch: &RecordBatch,
     row_filter: &OldIndexDataFilter,
 ) -> Result<RecordBatch> {
+    // Named for its domain in the shard (see `file_identity_column`), and
+    // this filter names whichever one the shard carries.
     let row_ids = batch
-        .column_by_name(ROW_ID)
-        .ok_or_else(|| Error::index(format!("Column {ROW_ID} missing in auxiliary shard")))?
+        .column_by_name(ROW_ADDR)
+        .or_else(|| batch.column_by_name(ROW_ID))
+        .ok_or_else(|| {
+            Error::index(format!(
+                "Column {ROW_ADDR} or {ROW_ID} missing in auxiliary shard"
+            ))
+        })?
         .as_primitive_opt::<UInt64Type>()
-        .ok_or_else(|| Error::index(format!("Column {ROW_ID} is not UInt64 in auxiliary shard")))?;
+        .ok_or_else(|| {
+            Error::index("The auxiliary shard's identity column is not UInt64".to_string())
+        })?;
     let keep = row_filter.filter_row_ids(row_ids);
     Ok(arrow::compute::filter_record_batch(batch, &keep)?)
 }
@@ -1410,8 +1439,15 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     sq_meta = Some(sq_meta_parsed.clone());
                 }
                 if v2w_opt.is_none() {
-                    let w =
-                        init_writer_for_sq(object_store, &aux_out, dt, &sq_meta_parsed, fv).await?;
+                    let w = init_writer_for_sq(
+                        object_store,
+                        &aux_out,
+                        dt,
+                        &sq_meta_parsed,
+                        fv,
+                        &shard_identity_field(reader.schema()),
+                    )
+                    .await?;
                     v2w_opt = Some(w);
                 }
             }
@@ -1517,8 +1553,15 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     rq_meta = Some(rq_meta_parsed.clone());
                 }
                 if v2w_opt.is_none() {
-                    let w =
-                        init_writer_for_rq(object_store, &aux_out, dt, &rq_meta_parsed, fv).await?;
+                    let w = init_writer_for_rq(
+                        object_store,
+                        &aux_out,
+                        dt,
+                        &rq_meta_parsed,
+                        fv,
+                        &shard_identity_field(reader.schema()),
+                    )
+                    .await?;
                     v2w_opt = Some(w);
                 }
             }
@@ -1617,8 +1660,15 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 if v2w_opt.is_none() {
                     let mut pm_for_unified = pm.clone();
                     pm_for_unified.transposed = true;
-                    let w =
-                        init_writer_for_pq(object_store, &aux_out, dt, &pm_for_unified, fv).await?;
+                    let w = init_writer_for_pq(
+                        object_store,
+                        &aux_out,
+                        dt,
+                        &pm_for_unified,
+                        fv,
+                        &shard_identity_field(reader.schema()),
+                    )
+                    .await?;
                     v2w_opt = Some(w);
                 }
             }
@@ -1646,8 +1696,16 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     return Err(Error::index("Dimension mismatch across shards".to_string()));
                 }
                 if v2w_opt.is_none() {
-                    let w = init_writer_for_flat(object_store, &aux_out, d0, &item_type, dt, fv)
-                        .await?;
+                    let w = init_writer_for_flat(
+                        object_store,
+                        &aux_out,
+                        d0,
+                        &item_type,
+                        dt,
+                        fv,
+                        &shard_identity_field(reader.schema()),
+                    )
+                    .await?;
                     v2w_opt = Some(w);
                 }
             }
@@ -1679,8 +1737,16 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     return Err(Error::index("Dimension mismatch across shards".to_string()));
                 }
                 if v2w_opt.is_none() {
-                    let w = init_writer_for_flat(object_store, &aux_out, d0, &item_type, dt, fv)
-                        .await?;
+                    let w = init_writer_for_flat(
+                        object_store,
+                        &aux_out,
+                        d0,
+                        &item_type,
+                        dt,
+                        fv,
+                        &shard_identity_field(reader.schema()),
+                    )
+                    .await?;
                     v2w_opt = Some(w);
                 }
             }
@@ -1775,8 +1841,15 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 if v2w_opt.is_none() {
                     let mut pm_for_unified = pm.clone();
                     pm_for_unified.transposed = true;
-                    let w =
-                        init_writer_for_pq(object_store, &aux_out, dt, &pm_for_unified, fv).await?;
+                    let w = init_writer_for_pq(
+                        object_store,
+                        &aux_out,
+                        dt,
+                        &pm_for_unified,
+                        fv,
+                        &shard_identity_field(reader.schema()),
+                    )
+                    .await?;
                     v2w_opt = Some(w);
                 }
             }
@@ -1833,8 +1906,15 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     sq_meta = Some(sq_meta_parsed.clone());
                 }
                 if v2w_opt.is_none() {
-                    let w =
-                        init_writer_for_sq(object_store, &aux_out, dt, &sq_meta_parsed, fv).await?;
+                    let w = init_writer_for_sq(
+                        object_store,
+                        &aux_out,
+                        dt,
+                        &sq_meta_parsed,
+                        fv,
+                        &shard_identity_field(reader.schema()),
+                    )
+                    .await?;
                     v2w_opt = Some(w);
                 }
             }
@@ -1989,7 +2069,10 @@ async fn merge_partial_vector_auxiliary_files_with_config(
             let rq_meta_ref = rq_meta.as_ref().ok_or_else(|| {
                 Error::index("RQ metadata missing during partition merge".to_string())
             })?;
-            let rq_target_schema = Arc::new(rq_output_schema(rq_meta_ref)?);
+            let rq_target_schema = Arc::new(rq_output_schema(
+                rq_meta_ref,
+                &shard_identity_field(shard_infos[0].reader.schema()),
+            )?);
             let estimated_row_bytes = estimate_schema_row_bytes(&rq_target_schema).max(
                 shard_infos
                     .iter()
@@ -2772,6 +2855,7 @@ mod tests {
                 DistanceType::L2,
                 &metadata,
                 ConcreteFileVersion::V2_1,
+                &ROW_ID_FIELD,
             )
             .await
             .unwrap();
@@ -4217,6 +4301,7 @@ mod tests {
             DistanceType::L2,
             &pq_meta,
             ConcreteFileVersion::V2_1,
+            &ROW_ID_FIELD,
         )
         .await
         .unwrap();
@@ -4437,6 +4522,7 @@ mod tests {
             &arrow_schema::DataType::Float32,
             DistanceType::L2,
             ConcreteFileVersion::V2_1,
+            &ROW_ID_FIELD,
         )
         .await
         .unwrap();
