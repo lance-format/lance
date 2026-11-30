@@ -278,6 +278,8 @@ jobs:
       CXX: clang++
       # Treat warnings as errors to catch issues early
       RUSTFLAGS: "-D warnings"
+      # Hosted runners support io_uring, so its tests must run, not skip.
+      LANCE_TEST_REQUIRE_IO_URING: "1"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Setup rust toolchain
@@ -331,6 +333,9 @@ jobs:
   linux-arm:
     runs-on: ubuntu-24.04-arm64-8x
     timeout-minutes: 75
+    env:
+      # Hosted runners support io_uring, so its tests must run, not skip.
+      LANCE_TEST_REQUIRE_IO_URING: "1"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Setup rust toolchain

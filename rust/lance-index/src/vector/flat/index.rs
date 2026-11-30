@@ -133,6 +133,35 @@ impl FlatQueryParams {
     }
 }
 
+fn visit_filtered_rows(
+    storage: &impl VectorStore,
+    prefilter: &dyn PreFilter,
+    calculator: &impl DistCalculator,
+    params: &FlatQueryParams,
+    offsets: &mut Vec<u32>,
+    distances: &mut Vec<f32>,
+    mut visit: impl FnMut(u32, OrderedFloat),
+) {
+    select_partition_offsets(prefilter, storage, offsets);
+    let bounds = (params.lower_bound.is_some() || params.upper_bound.is_some()).then(|| {
+        (
+            OrderedFloat(params.lower_bound.unwrap_or(f32::MIN)),
+            OrderedFloat(params.upper_bound.unwrap_or(f32::MAX)),
+        )
+    });
+    let mut consider = |offset, score| {
+        let score = OrderedFloat(score);
+        if bounds.is_none_or(|(lower, upper)| score >= lower && score < upper) {
+            visit(offset, score);
+        }
+    };
+    if !calculator.try_visit_selected_distances(offsets, distances, &mut consider) {
+        for &offset in offsets.iter() {
+            consider(offset, calculator.distance(offset));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_candidates_with_scratch(
     query: ArrayRef,
@@ -200,32 +229,22 @@ fn search_candidates_with_scratch(
             }
         }
     } else {
-        select_partition_offsets(prefilter.as_ref(), storage, &mut scratch.u32);
-        if is_range_query {
-            let lower_bound = params.lower_bound.unwrap_or(f32::MIN).into();
-            let upper_bound = params.upper_bound.unwrap_or(f32::MAX).into();
-            for &offset in &scratch.u32 {
-                let distance = dist_calc.distance(offset).into();
-                if distance < lower_bound || distance >= upper_bound {
-                    continue;
-                }
+        visit_filtered_rows(
+            storage,
+            prefilter.as_ref(),
+            &dist_calc,
+            params,
+            &mut scratch.u32,
+            &mut scratch.distances,
+            |offset, distance| {
                 push_candidate_local(
                     &mut candidates,
                     candidate_limit,
                     (offset, storage.row_id(offset)),
                     distance,
-                );
-            }
-        } else {
-            for &offset in &scratch.u32 {
-                push_candidate_local(
-                    &mut candidates,
-                    candidate_limit,
-                    (offset, storage.row_id(offset)),
-                    dist_calc.distance(offset).into(),
-                );
-            }
-        }
+                )
+            },
+        );
     }
 
     Ok(candidates)
@@ -349,23 +368,17 @@ impl IvfSubIndex for FlatIndex {
                 }
             }
             false => {
-                select_partition_offsets(prefilter.as_ref(), storage, &mut scratch.u32);
-                if is_range_query {
-                    let lower_bound = params.lower_bound.unwrap_or(f32::MIN).into();
-                    let upper_bound = params.upper_bound.unwrap_or(f32::MAX).into();
-                    for &id in &scratch.u32 {
-                        let dist = dist_calc.distance(id).into();
-                        if dist < lower_bound || dist >= upper_bound {
-                            continue;
-                        }
-                        push_candidate_local(&mut res, k, storage.row_id(id), dist);
-                    }
-                } else {
-                    for &id in &scratch.u32 {
-                        let dist = dist_calc.distance(id).into();
-                        push_candidate_local(&mut res, k, storage.row_id(id), dist);
-                    }
-                }
+                visit_filtered_rows(
+                    storage,
+                    prefilter.as_ref(),
+                    &dist_calc,
+                    &params,
+                    &mut scratch.u32,
+                    &mut scratch.distances,
+                    |offset, distance| {
+                        push_candidate_local(&mut res, k, storage.row_id(offset), distance)
+                    },
+                );
             }
         };
 
@@ -863,13 +876,13 @@ mod tests {
         ));
         let view = Arc::new(PreparedRowAddrMask::try_new(mask.clone(), [rows.len()]).unwrap());
         assert!(view.is_dense_selection_eligible(storage.row_ids().size_hint().0));
-        let legacy: Arc<dyn PreFilter> = Arc::new(MaskPreFilter {
+        let legacy = Arc::new(MaskPreFilter {
             mask: mask.clone(),
             deletions_only: false,
             offset_calls: AtomicUsize::new(0),
             prepared: None,
         });
-        let prepared: Arc<dyn PreFilter> = Arc::new(MaskPreFilter {
+        let prepared = Arc::new(MaskPreFilter {
             mask: mask.clone(),
             deletions_only: false,
             offset_calls: AtomicUsize::new(0),
@@ -947,7 +960,7 @@ mod tests {
             16,
             &params(),
             &storage,
-            legacy,
+            legacy.clone(),
             &NoOpMetricsCollector,
             None,
             &mut QueryScratch::default(),
@@ -959,7 +972,7 @@ mod tests {
             16,
             &params(),
             &storage,
-            prepared,
+            prepared.clone(),
             &NoOpMetricsCollector,
             None,
             &mut QueryScratch::default(),
@@ -967,6 +980,8 @@ mod tests {
         .unwrap()
         .into_sorted_vec();
         assert_eq!(a, b);
+        assert_eq!(legacy.offset_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(prepared.offset_calls.load(Ordering::Relaxed), 0);
         assert_eq!(a.len(), 16);
         for candidate in b {
             let (offset, row_id) = candidate.id;
@@ -1110,6 +1125,101 @@ mod tests {
             .unwrap();
         assert_eq!(batch_results(candidates.batch), search_results);
         assert_eq!(filter.offset_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[rstest]
+    #[case::only_deletions(true)]
+    #[case::selected_offsets(false)]
+    fn filtered_range_preserves_row_ids_and_candidate_offsets(#[case] deletions_only: bool) {
+        let row_id = |i: u32| (7 << 32) + u64::from(319 - i);
+        let values = Float32Array::from_iter_values((0..320).map(|i| i as f32));
+        let vectors = FixedSizeListArray::try_new_from_values(values, 1).unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (FLAT_COLUMN, Arc::new(vectors) as ArrayRef),
+            (
+                lance_core::ROW_ID,
+                Arc::new(UInt64Array::from_iter_values((0..320).map(row_id))) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let storage = FlatFloatStorage::try_from_batch(
+            batch,
+            &FlatMetadata { dim: 1 },
+            DistanceType::L2,
+            None,
+        )
+        .unwrap();
+        // First half dense with holes, second half sparse. The range includes
+        // offset 6 exactly and excludes offset 303 exactly.
+        let selected = |i: u32| {
+            if i < 150 {
+                i % 11 != 2
+            } else {
+                i.is_multiple_of(3)
+            }
+        };
+        let blocked = (0..320).filter(|&i| !selected(i)).map(row_id).collect();
+        let filter = Arc::new(MaskPreFilter {
+            mask: Arc::new(RowAddrMask::from_block(blocked)),
+            deletions_only,
+            offset_calls: AtomicUsize::new(0),
+            prepared: None,
+        });
+        let params = || FlatQueryParams {
+            lower_bound: Some(36.0),
+            upper_bound: Some(303.0 * 303.0),
+            ..Default::default()
+        };
+        let query: ArrayRef = Arc::new(Float32Array::from(vec![0.0]));
+        let index = FlatIndex::default();
+        let mut expected: Vec<_> = (6..303)
+            .filter(|&i| selected(i))
+            .map(|i| (row_id(i), (i * i) as f32))
+            .collect();
+        expected.sort_by_key(|r| r.0);
+        let search = index
+            .search(
+                query.clone(),
+                320,
+                params(),
+                &storage,
+                filter.clone(),
+                &NoOpMetricsCollector,
+            )
+            .unwrap();
+        assert_eq!(batch_results(search), expected);
+        let mut heap = BinaryHeap::new();
+        index
+            .accumulate_topk(
+                query.clone(),
+                320,
+                params(),
+                &storage,
+                filter.clone(),
+                &mut heap,
+                &NoOpMetricsCollector,
+            )
+            .unwrap();
+        assert_eq!(heap_results(heap), expected);
+        let result = index
+            .search_with_candidates_with_scratch(
+                query,
+                320,
+                params(),
+                &storage,
+                filter,
+                &NoOpMetricsCollector,
+                5,
+                None,
+                &mut QueryScratch::new(),
+            )
+            .unwrap();
+        let ids = result.batch[lance_core::ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+        for (candidate, &id) in result.candidates.iter().zip(ids.values()) {
+            assert_eq!(candidate.partition_id, 5);
+            assert_eq!(row_id(candidate.offset_in_partition), id);
+        }
+        assert_eq!(batch_results(result.batch), expected);
     }
 
     /// Scanning past a deletions-only mask returns what the masked scan

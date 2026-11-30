@@ -479,20 +479,15 @@ impl DatasetPreFilter {
 
             Ok(RowAddrMask::from_allowed(allow_list))
         };
-        let Some(e_tag) = dataset.manifest_location().e_tag.as_deref() else {
-            return load_mask().await.map(Arc::new);
-        };
+        let (cache, e_tag) = dataset
+            .table_state
+            .row_visibility_cache(dataset.manifest(), &dataset.table_state.metadata_cache);
         let key = crate::session::caches::RowAddrMaskKey {
             version: dataset.manifest().version,
-            e_tag: Some(e_tag),
+            e_tag,
             restrict_hash,
         };
-        dataset
-            .table_state
-            .metadata_cache
-            .as_ref()
-            .get_or_insert_with_key(key, load_mask)
-            .await
+        cache.get_or_insert_with_key(key, load_mask).await
     }
 
     /// True when the only rows this prefilter removes are deleted rows and rows
@@ -604,24 +599,16 @@ impl DatasetPreFilter {
             };
             Some(Self::do_create_deletion_mask_row_id(dataset.clone(), restrict_to).boxed())
         } else {
-            // Deletion files of a version are immutable, so the mask is built once per
-            // (version, fragment set) and shared by every later query of that version,
-            // as the row-id path above does. Without an e-tag a recreated dataset could
-            // reuse another generation's entry, so such masks are not cached.
-            let Some(e_tag) = dataset.manifest_location().e_tag.clone() else {
-                return Some(Self::load_address_mask(
-                    dataset,
-                    fragments,
-                    restrict_to_fragments,
-                    missing_frags,
-                    frags_with_deletion_files,
-                ));
-            };
+            // The deletion files, snapshot identity, and fragment scope are immutable.
             Some(
                 async move {
+                    let (cache, e_tag) = dataset.table_state.row_visibility_cache(
+                        dataset.manifest(),
+                        &dataset.table_state.metadata_cache,
+                    );
                     let key = crate::session::caches::RowAddrMaskKey {
                         version: dataset.manifest().version,
-                        e_tag: Some(e_tag.as_str()),
+                        e_tag,
                         // Bit 0 separates the restricted allow list from the unrestricted
                         // block list over the same fragments. A version either uses stable
                         // row ids or not, so these never meet the row-id path's entries.
@@ -630,10 +617,7 @@ impl DatasetPreFilter {
                         ),
                     };
                     let loader_dataset = dataset.clone();
-                    dataset
-                        .table_state
-                        .metadata_cache
-                        .as_ref()
+                    cache
                         .get_or_insert_with_key(key, move || async move {
                             let mask = Self::load_address_mask(
                                 loader_dataset,
@@ -1514,6 +1498,7 @@ mod test {
     #[tokio::test]
     async fn test_deletion_mask_recreated_at_same_uri(
         #[values(false, true)] use_stable_row_id: bool,
+        #[values(false, true)] has_e_tag: bool,
     ) {
         let temp_dir = lance_core::utils::tempfile::TempStrDir::default();
         let tmp_path = &temp_dir;
@@ -1537,6 +1522,9 @@ mod test {
         let mut dataset = write(10).await;
         dataset.delete("x = 9").await.unwrap();
         assert_eq!(dataset.manifest().version, 2);
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let mask = DatasetPreFilter::create_deletion_mask(
             Arc::new(dataset.clone()),
             RoaringBitmap::from_iter(0..1),
@@ -1556,6 +1544,9 @@ mod test {
         let mut dataset = write(20).await;
         dataset.delete("x = 19").await.unwrap();
         assert_eq!(dataset.manifest().version, 2);
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let mask = DatasetPreFilter::create_deletion_mask(
             Arc::new(dataset),
             RoaringBitmap::from_iter(0..1),
@@ -1572,7 +1563,7 @@ mod test {
 
     #[rstest]
     #[tokio::test]
-    async fn test_deletion_mask_without_generation_token_is_not_cached(
+    async fn test_deletion_mask_without_e_tag_is_cached(
         #[values(false, true)] use_stable_row_id: bool,
     ) {
         let datasets = test_datasets(use_stable_row_id).await;
@@ -1592,7 +1583,7 @@ mod test {
         let first = load_mask().await;
         let second = load_mask().await;
 
-        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &second));
         if use_stable_row_id {
             assert_eq!(second.allow_list(), Some(&RowAddrTreeMap::from_iter(0..8)));
         } else {

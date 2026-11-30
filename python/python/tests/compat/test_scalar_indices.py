@@ -1134,10 +1134,10 @@ class JsonRowAddressDomainIndex(UpgradeDowngradeTest):
       and used correctly by the current build.
     - Updating it with the current build rebuilds it, keeping both old and
       new rows queryable.
-    - An older build must then ignore the rebuilt index, but still answer
-      every query correctly via a full scan. Stable writers without the
-      row-address capability must reject inserts and unsafe updates without
-      changing the dataset.
+    - Readers from 15.0.0 onward must use the rebuilt index. Older readers must
+      fall back to a full scan and return the same rows.
+    - Stable writers without the row-address capability must reject inserts
+      and unsafe updates without changing the dataset.
 
     The upgrade/downgrade round trip (old build creates) is skipped for a
     release whose writer rejected creating this combination outright -- see
@@ -1178,26 +1178,27 @@ class JsonRowAddressDomainIndex(UpgradeDowngradeTest):
 
     def _assert_queryable(self, expect_index_used: bool):
         ds = lance.dataset(self.path)
-        # Row 107 lives past the first fragment, where a row id and a row
+        # Row 107 starts outside the first fragment, so its row id and row
         # address differ.
-        table = ds.to_table(filter="json_get_int(json, 'val') == 107")
-        assert table.num_rows == 1
-        assert table.column("idx").to_pylist() == [107]
-
-        explain = ds.scanner(filter="json_get_int(json, 'val') == 107").explain_plan()
-        used_index = "ScalarIndexQuery" in explain or "MaterializeIndex" in explain
-        if expect_index_used:
-            assert used_index, "expected the JSON index to be used"
-        else:
-            assert not used_index, (
-                "an older build must not use a JSON index in a format it "
-                "does not understand -- it should fall back to a full scan"
+        predicate = "json_get_int(json, 'val') == 107"
+        scans = (
+            (ds.scanner(filter=predicate), expect_index_used),
+            (ds.scanner(filter=predicate, use_scalar_index=False), False),
+        )
+        for scanner, expect_index in scans:
+            assert scanner.to_table().column("idx").to_pylist() == [107]
+            explain = scanner.explain_plan()
+            used_index = "ScalarIndexQuery" in explain or "MaterializeIndex" in explain
+            assert used_index == expect_index, (
+                f"expected JSON index use to be {expect_index}\n{explain}"
             )
 
     def check_read(self):
-        """An old-format index must be used by the current build; a too-new
-        one must be safely ignored by an older build."""
-        self._assert_queryable(expect_index_used=not self._running_in_old_venv)
+        """Use supported index formats and safely ignore too-new ones."""
+        expect_index_used = not self._running_in_old_venv or Version(
+            self.compat_version
+        ) >= Version("15.0.0")
+        self._assert_queryable(expect_index_used=expect_index_used)
 
     def check_write(self):
         """Fence old writers; verify current writes and index maintenance."""
@@ -1215,16 +1216,15 @@ class JsonRowAddressDomainIndex(UpgradeDowngradeTest):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
         ds.insert(data)
-        ds.optimize.optimize_indices()
         ds.optimize.compact_files()
+        # Compaction can clear JSON index coverage, so index the compacted data
+        # before the next reader checks whether it can use the index.
+        ds.optimize.optimize_indices()
 
         ds = lance.dataset(self.path)
-        table = ds.to_table(filter="json_get_int(json, 'val') == 107")
-        assert table.num_rows == 1
-        # `check_write` runs more than once across the upgrade/downgrade round
-        # trip, each time inserting another new row.
-        table = ds.to_table(filter=f"json_get_int(json, 'val') == {new_key}")
-        assert table.num_rows >= 1
+        for key in (107, new_key):
+            table = ds.to_table(filter=f"json_get_int(json, 'val') == {key}")
+            assert table.column("idx").to_pylist() == [key]
 
 
 @compat_test(min_version="0.36.0")

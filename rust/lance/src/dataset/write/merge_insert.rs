@@ -58,14 +58,17 @@ use crate::{
 };
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
+use async_trait::async_trait;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Column as DFColumn, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::{
-    catalog::{TableProvider, streaming::StreamingTable},
-    execution::context::SessionContext,
-    logical_expr::{self, Expr, JoinType},
+    catalog::{Session, TableProvider, streaming::StreamingTable},
+    execution::{TaskContext, context::SessionContext},
+    logical_expr::{self, Expr, JoinType, TableType},
+    physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
-        ExecutionPlan, SendableRecordBatchStream,
+        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
         joins::{HashJoinExec, PartitionMode, SortMergeJoinExec},
         stream::RecordBatchStreamAdapter,
         streaming::PartitionStream,
@@ -87,6 +90,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
+use lance_table_runtime::write::representation::TableRepresentation;
 use snafu::ResultExt;
 use std::{
     collections::HashSet,
@@ -491,6 +495,15 @@ struct MergeInsertParams {
 }
 
 impl MergeInsertParams {
+    fn deletes_only_unmatched_targets(&self) -> bool {
+        !self.insert_not_matched
+            && matches!(self.when_matched, WhenMatched::DoNothing)
+            && matches!(
+                self.delete_not_matched_by_source,
+                WhenNotMatchedBySource::Delete
+            )
+    }
+
     /// Return ON field IDs only when they match the declared primary key.
     fn primary_key_field_ids(&self, schema: &lance_core::datatypes::Schema) -> Option<Vec<i32>> {
         let field_ids: Vec<i32> = self
@@ -666,6 +679,157 @@ fn one_shot_provider(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableP
     let schema = stream.schema();
     let partition = Arc::new(OneShotPartitionStream::new(stream));
     Ok(Arc::new(StreamingTable::try_new(schema, vec![partition])?))
+}
+
+/// Present a merge source with its string and binary columns in the target
+/// table's representations, converted as each scan reads them.
+///
+/// Returns the provider unchanged when no column needs converting, so a
+/// source that already matches keeps its statistics and filter pushdown.
+fn source_in_table_representation(
+    provider: Arc<dyn TableProvider>,
+    target: &lance_core::datatypes::Schema,
+    version: ConcreteFileVersion,
+) -> Result<Arc<dyn TableProvider>> {
+    let Some(representation) =
+        TableRepresentation::try_new(provider.schema().as_ref(), target, version)
+    else {
+        return Ok(provider);
+    };
+    Ok(Arc::new(TableRepresentationProvider {
+        provider,
+        target: Arc::new(target.clone()),
+        version,
+        schema: representation.schema().clone(),
+    }))
+}
+
+/// A merge source whose scans convert each batch to the target table's
+/// representations, partition by partition, so the order in which each
+/// partition's rows are read is the source's own.
+#[derive(Debug)]
+struct TableRepresentationProvider {
+    provider: Arc<dyn TableProvider>,
+    target: Arc<lance_core::datatypes::Schema>,
+    version: ConcreteFileVersion,
+    schema: Arc<Schema>,
+}
+
+#[async_trait]
+impl TableProvider for TableRepresentationProvider {
+    fn schema(&self) -> Arc<Schema> {
+        self.schema.clone()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.provider.table_type()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        // Filters stay above this scan: they are written against the
+        // converted types, which the source does not have.
+        let input = self.provider.scan(state, projection, &[], limit).await?;
+        match TableRepresentation::try_new(input.schema().as_ref(), &self.target, self.version) {
+            Some(representation) => Ok(Arc::new(TableRepresentationExec::new(
+                input,
+                representation,
+            ))),
+            None => Ok(input),
+        }
+    }
+}
+
+/// Converts each batch of every input partition to the target table's
+/// representations, keeping the input's partitioning and row order.
+#[derive(Debug)]
+struct TableRepresentationExec {
+    input: Arc<dyn ExecutionPlan>,
+    representation: TableRepresentation,
+    properties: Arc<PlanProperties>,
+}
+
+impl TableRepresentationExec {
+    fn new(input: Arc<dyn ExecutionPlan>, representation: TableRepresentation) -> Self {
+        let input_properties = input.properties();
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(representation.schema().clone()),
+            input_properties.output_partitioning().clone(),
+            input_properties.emission_type,
+            input_properties.boundedness,
+        ));
+        Self {
+            input,
+            representation,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for TableRepresentationExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "TableRepresentationExec")
+    }
+}
+
+impl ExecutionPlan for TableRepresentationExec {
+    fn name(&self) -> &str {
+        "TableRepresentationExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::common::Result<TreeNodeRecursion>,
+    ) -> datafusion::common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self::new(
+            children[0].clone(),
+            self.representation.clone(),
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        let input = self.input.execute(partition, context)?;
+        let representation = self.representation.clone();
+        let converted = input.map(move |batch| {
+            batch.and_then(|batch| {
+                representation
+                    .convert_batch(&batch)
+                    .map_err(DataFusionError::from)
+            })
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.representation.schema().clone(),
+            converted,
+        )))
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
 }
 
 /// Scans source partitions sequentially and removes duplicate non-null keys.
@@ -890,11 +1054,34 @@ mod tests;
 /// Row cap for indexed external-sort output batches; payload rows may be wide.
 const INDEXED_JOIN_BATCH_ROWS: usize = 128;
 
-/// Byte cap for indexed sort input batches and in-memory replay buffers.
-const MAX_INDEXED_JOIN_BATCH_BYTES: usize = 25 * 1024 * 1024;
+/// Working limits shared by the indexed join and the downstream fragment sort.
+struct MergeInsertBudget {
+    batch_bytes: usize,
+    sorted_source_bytes: usize,
+    fragment_partitions: usize,
+}
 
-/// Byte cap for each batch entering the partial-update fragment sort.
-const MAX_FRAGMENT_UPDATE_BATCH_BYTES: usize = 25 * 1024 * 1024;
+impl MergeInsertBudget {
+    const MAX_BATCH_BYTES: usize = 25 * 1024 * 1024;
+
+    fn new(options: &LanceExecutionOptions) -> Self {
+        let pool = options.mem_pool_size();
+        let sorted_source_bytes = pool as usize / 8;
+        // A sort accounts for both the input and its sorted copy. Keep capped batches
+        // within a fair share of the pool and avoid very large copies in larger pools.
+        let batch_bytes = sorted_source_bytes.clamp(1, Self::MAX_BATCH_BYTES);
+        // Each fragment partition needs one merge reservation and two working batches.
+        let partition_bytes =
+            options.sort_spill_reservation_bytes().max(1) + 2 * Self::MAX_BATCH_BYTES;
+        let fragment_partitions =
+            usize::try_from((pool / partition_bytes as u64).max(1)).unwrap_or(usize::MAX);
+        Self {
+            batch_bytes,
+            sorted_source_bytes,
+            fragment_partitions,
+        }
+    }
+}
 
 /// The transaction a merge insert write node built during execution, if the
 /// node ran to completion.
