@@ -39,7 +39,8 @@ use lance_arrow::json::{JsonEncoding, JsonValues, json_field};
 use lance_core::deepsize::DeepSizeOf;
 use lance_datafusion_exec::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
 use lance_datafusion_exec::udf::json::{
-    JsonbType, json_get_bool_udf, json_get_float_udf, json_get_int_udf, json_get_string_udf,
+    JsonbType, json_extract_udf, json_get_bool_udf, json_get_float_udf, json_get_int_udf,
+    json_get_string_udf,
 };
 use lance_table::format::IndexDetailsType;
 use prost::Message;
@@ -577,7 +578,9 @@ impl From<JsonIndexTargetType> for DataType {
 /// A predicate evaluated by an index on a value extracted from a JSON column.
 ///
 /// The path and target query are exposed so distributed planners can preserve
-/// the extraction boundary when encoding and reconstructing the query.
+/// the extraction boundary when encoding the native index search. For row
+/// evaluation, preserve the expression returned by [`AnyQuery::to_expr`]:
+/// a serialized JSON comparison and a typed accessor can seek the same keys.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -591,11 +594,18 @@ impl From<JsonIndexTargetType> for DataType {
 pub struct JsonQuery {
     target_query: Arc<dyn AnyQuery>,
     path: String,
+    // Row evaluation needs the serialized literals for json_extract, including
+    // on uncovered fragments whose JSON values can have a different type.
+    serialized_predicate: Option<Box<SargableQuery>>,
 }
 
 impl JsonQuery {
     pub fn new(target_query: Arc<dyn AnyQuery>, path: String) -> Self {
-        Self { target_query, path }
+        Self {
+            target_query,
+            path,
+            serialized_predicate: None,
+        }
     }
 
     /// The JSON path used to extract the values searched by the target index.
@@ -675,7 +685,9 @@ impl JsonQuery {
 
 impl PartialEq for JsonQuery {
     fn eq(&self, other: &Self) -> bool {
-        self.target_query.dyn_eq(other.target_query.as_ref()) && self.path == other.path
+        self.target_query.dyn_eq(other.target_query.as_ref())
+            && self.path == other.path
+            && self.serialized_predicate == other.serialized_predicate
     }
 }
 
@@ -689,8 +701,18 @@ impl AnyQuery for JsonQuery {
     }
 
     fn to_expr(&self, col: String) -> Expr {
-        let target_expr = self.target_query.to_expr(col.clone());
-        let accessor = self.accessor_expr(&col);
+        let (target_expr, accessor) = if let Some(predicate) = &self.serialized_predicate {
+            let accessor = json_extract_udf().call(vec![
+                Expr::Column(DFColumn::new_unqualified(col.clone())),
+                Expr::Literal(ScalarValue::Utf8(Some(self.path.clone())), None),
+            ]);
+            (predicate.to_expr(col.clone()), accessor)
+        } else {
+            (
+                self.target_query.to_expr(col.clone()),
+                self.accessor_expr(&col),
+            )
+        };
         // The target query's expression references the raw JSON column, but the
         // index keys on the value at `path`: swap every unqualified reference to
         // the column for the typed accessor so the recheck filter evaluates the
@@ -716,7 +738,7 @@ impl AnyQuery for JsonQuery {
     }
 
     fn reports_null_rows(&self) -> bool {
-        self.target_query.reports_null_rows()
+        self.serialized_predicate.is_none() && self.target_query.reports_null_rows()
     }
 }
 
@@ -778,6 +800,26 @@ impl JsonQueryParser {
         }
     }
 
+    fn decode_equality_key(&self, text: &str) -> Option<ScalarValue> {
+        // json_extract serializes with serde_json's compact formatter. Require
+        // its exact spelling so whitespace and alternate escapes remain distinct.
+        match self.recorded_target_type.as_ref()? {
+            DataType::Utf8 => {
+                let value: String = serde_json::from_str(text).ok()?;
+                (serde_json::to_string(&value).ok()? == text)
+                    .then_some(ScalarValue::Utf8(Some(value)))
+            }
+            DataType::Int64 => {
+                let value: i64 = text.parse().ok()?;
+                (value.to_string() == text).then_some(ScalarValue::Int64(Some(value)))
+            }
+            DataType::Boolean => Some(ScalarValue::Boolean(Some(text.parse().ok()?))),
+            // Float64 keys can represent several JSON spellings (2 and 2.0)
+            // and can round larger integers.
+            _ => None,
+        }
+    }
+
     fn path_matches_typed_accessor(path: &str) -> bool {
         // A bare number is an object field in JSONPath but a root-array index in
         // the typed accessors, so its meaning also depends on the input value.
@@ -796,6 +838,77 @@ impl JsonQueryParser {
 }
 
 impl ScalarQueryParser for JsonQueryParser {
+    fn visit_projected_equality(
+        &self,
+        column: &str,
+        projection: &ScalarFunction,
+        literals: &[Expr],
+    ) -> Option<IndexedExpression> {
+        let [source, Expr::Literal(ScalarValue::Utf8(Some(path)), _)] = projection.args.as_slice()
+        else {
+            return None;
+        };
+        // Training and json_extract call the same JSONPath selector.
+        if projection.func.as_ref() != &json_extract_udf()
+            || path != &self.path
+            || literals.is_empty()
+        {
+            return None;
+        }
+        let key_type = self.recorded_target_type.as_ref()?;
+        if self
+            .target_parser
+            .is_valid_reference(source, key_type)
+            .as_ref()
+            != Some(key_type)
+        {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(literals.len());
+        let mut serialized = Vec::with_capacity(literals.len());
+        for literal in literals {
+            let Expr::Literal(value, _) = literal else {
+                return None;
+            };
+            let text = value.try_as_str()??;
+            keys.push(self.decode_equality_key(text)?);
+            serialized.push(value.clone());
+        }
+        let (target, predicate) = if let [key] = keys.as_slice() {
+            (
+                self.target_parser
+                    .visit_comparison(column, key, &Operator::Eq)?,
+                SargableQuery::Equals(serialized.pop()?),
+            )
+        } else {
+            (
+                self.target_parser.visit_in_list(column, &keys)?,
+                SargableQuery::IsIn(serialized),
+            )
+        };
+        let Some(ScalarIndexExpr::Query(mut search)) = target.scalar_query else {
+            return None;
+        };
+        if target.refine_expr.is_some() {
+            return None;
+        }
+        search.query = Arc::new(JsonQuery {
+            target_query: search.query,
+            path: self.path.clone(),
+            serialized_predicate: Some(Box::new(predicate)),
+        });
+        // Old Utf8 targets can store both a number and a string as the same
+        // key. Even an exact BTree hit must retain the serialized predicate
+        // as a row filter. It also prevents negating the candidate set: JSON
+        // null and a missing path share a null key but compare differently.
+        let refine_expr = search.query.to_expr(column.to_owned());
+        search.needs_recheck = true;
+        Some(IndexedExpression {
+            scalar_query: Some(ScalarIndexExpr::Query(search)),
+            refine_expr: Some(refine_expr),
+        })
+    }
+
     fn visit_between(
         &self,
         column: &str,
@@ -847,14 +960,8 @@ impl ScalarQueryParser for JsonQueryParser {
     fn is_valid_reference(&self, func: &Expr, _data_type: &DataType) -> Option<DataType> {
         match func {
             Expr::ScalarFunction(udf) => {
-                // Only the typed accessors are routable. `json_extract` evaluates to
-                // serialized JSON text (`"click"`, `2`) while index keys hold decoded
-                // native values (`click`, `2`), so an indexed `json_extract` predicate
-                // would answer a different question than the unindexed one. Quoting is
-                // also not order-preserving (`ab` < `ab!` but `"ab"` > `"ab!"`), so even
-                // a Utf8 index cannot serve `json_extract` ranges. Let these fall back
-                // to a full scan until literals are transcoded into the index's
-                // representation. See https://github.com/lance-format/lance/issues/8806.
+                // json_extract uses visit_projected_equality because matching it
+                // also depends on the operator and serialized literals.
                 let value_type = match udf.name() {
                     "json_get_int" => DataType::Int64,
                     "json_get_float" => DataType::Float64,
@@ -1800,6 +1907,11 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
             return Ok(None);
         }
         let data_type = DataType::from(known);
+        if known == JsonIndexTargetType::Float64
+            && !JsonQueryParser::path_matches_typed_accessor(&json_details.path)
+        {
+            return Ok(None);
+        }
         let parser = JsonQueryParser::new(json_details.path.clone(), target_parser)
             .with_recorded_target_type(Some(data_type.clone()));
         Ok(query_domain(
@@ -1958,6 +2070,47 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
 }
 
 impl crate::pb::JsonIndexDetails {
+    // Typed accessors read one literal key. json_extract can also read a chain
+    // of object keys and individual array positions. Keep paths with filters,
+    // arithmetic or multiple matches off the index: older writers used
+    // different JSONPath evaluation rules for those expressions.
+    fn path_allows_query(&self, target: &prost_types::Any) -> bool {
+        use lance_jsonb::jsonpath::{ArrayIndex, Path};
+
+        if JsonQueryParser::path_matches_typed_accessor(&self.path) {
+            return true;
+        }
+        let supports_equality = matches!(
+            IndexDetailsType::from_url(&target.type_url),
+            Some(
+                IndexDetailsType::BTree
+                    | IndexDetailsType::Bitmap
+                    | IndexDetailsType::BloomFilter
+                    | IndexDetailsType::ZoneMap
+            )
+        );
+        let decodable = matches!(
+            JsonTargetDataType::try_from(self.target_data_type),
+            Ok(JsonTargetDataType::Unspecified
+                | JsonTargetDataType::Utf8
+                | JsonTargetDataType::Int64
+                | JsonTargetDataType::Boolean)
+        );
+        supports_equality
+            && decodable
+            && lance_arrow::json::parse_json_path(&self.path).is_ok_and(|path| {
+                path.paths.iter().all(|step| match step {
+                    Path::Root | Path::DotField(_) | Path::ObjectField(_) | Path::ColonField(_) => {
+                        true
+                    }
+                    Path::ArrayIndices(indices) => {
+                        matches!(indices.as_slice(), [ArrayIndex::Index(_)])
+                    }
+                    _ => false,
+                })
+            })
+    }
+
     /// Whether the recorded value type permits a typed query or legacy type recovery.
     pub fn target_data_type_allows_query(&self) -> bool {
         matches!(
@@ -1993,7 +2146,7 @@ impl crate::pb::JsonIndexDetails {
         plugin: &dyn ScalarIndexPlugin,
     ) -> Option<Box<dyn ScalarQueryParser>> {
         // Legacy JSON-wrapped inverted indices are readable but were never routable.
-        if !JsonQueryParser::path_matches_typed_accessor(&self.path)
+        if !self.path_allows_query(target)
             || !self.target_data_type_allows_query()
             || self.target_data_type == JsonTargetDataType::Unspecified as i32
             || plugin.name().eq_ignore_ascii_case("inverted")
@@ -2008,7 +2161,7 @@ impl crate::pb::JsonIndexDetails {
         target: &prost_types::Any,
         plugin: &dyn ScalarIndexPlugin,
     ) -> Option<bool> {
-        if !JsonQueryParser::path_matches_typed_accessor(&self.path)
+        if !self.path_allows_query(target)
             || self.target_data_type != JsonTargetDataType::Unspecified as i32
             || plugin.name().eq_ignore_ascii_case("inverted")
         {
@@ -2036,9 +2189,7 @@ impl crate::pb::JsonIndexDetails {
         registry: &IndexPluginRegistry,
         index_version: u32,
     ) -> Option<QueryDomain> {
-        if !JsonQueryParser::path_matches_typed_accessor(&self.path)
-            || !self.target_data_type_allows_query()
-        {
+        if !self.path_allows_query(target) || !self.target_data_type_allows_query() {
             return None;
         }
         let data_type = match JsonIndexTargetType::from_pb(self.target_data_type) {

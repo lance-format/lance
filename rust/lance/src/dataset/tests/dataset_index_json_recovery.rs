@@ -392,6 +392,54 @@ async fn json_index_segment_per_fragment(
     segments
 }
 
+/// Older Utf8 writers indexed JSON numbers as strings when a path also
+/// contained strings. A key hit for `2` can represent either `2` or `"2"`.
+#[tokio::test]
+async fn test_json_extract_rechecks_legacy_utf8_keys() {
+    let batch = json_id_batch(vec![
+        r#"{"p":"2","old_key":"2"}"#,
+        r#"{"p":2,"old_key":"2"}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Build the keys the old writer produced and attach its original path.
+    let name = "json_p_idx";
+    let spec = JsonSegmentSpec::new("btree", "Utf8", "old_key")
+        .with_recorded_target_data_type(JsonTargetDataType::Unspecified as i32);
+    let mut segments = json_index_segment_per_fragment(&mut dataset, name, &[spec]).await;
+    let mut details: JsonIndexDetails = segments[0]
+        .index_details
+        .as_ref()
+        .unwrap()
+        .to_msg()
+        .unwrap();
+    details.path = "p".to_owned();
+    segments[0].index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
+    dataset
+        .commit_existing_index_segments(name, "json", segments)
+        .await
+        .unwrap();
+
+    let predicate = r#"json_extract(json, 'p') = '"2"'"#;
+    let plan = dataset
+        .scan()
+        .filter(predicate)
+        .unwrap()
+        .explain_plan(false)
+        .await
+        .unwrap();
+    assert!(plan.contains(name), "{plan}");
+    assert_eq!(json_filter_ids(&dataset, predicate, true).await, vec![0]);
+    assert_eq!(json_filter_ids(&dataset, predicate, false).await, vec![0]);
+}
+
 #[rstest]
 #[case::uncovered_overlay(false, 0)]
 #[case::covered_overlay(true, 1)]
@@ -2409,7 +2457,7 @@ async fn test_json_multi_segment_outer_identity(
 async fn test_json_scan_statistics_requires_routable_path(
     #[case] path: &str,
     #[case] filter: &str,
-    #[case] routable: bool,
+    #[case] typed_accessor_routable: bool,
 ) {
     let uri = TempStrDir::default();
     let batch = json_id_batch(vec![
@@ -2445,7 +2493,20 @@ async fn test_json_scan_statistics_requires_routable_path(
         .await
         .unwrap();
     let dataset = DatasetBuilder::from_uri(uri.as_str()).load().await.unwrap();
-    assert_json_scan_coverage(&dataset, name, routable.then_some(4), routable).await;
+    assert_json_scan_coverage(&dataset, name, Some(4), true).await;
+    let extract = format!("json_extract(json, '{path}') = '2'");
+    let plan = dataset
+        .scan()
+        .filter(&extract)
+        .unwrap()
+        .explain_plan(false)
+        .await
+        .unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery") && plan.contains(name),
+        "{plan}"
+    );
+    assert_eq!(json_filter_ids(&dataset, &extract, true).await, vec![2]);
     for detail in [false, true] {
         let stats = dataset
             .index_scan_statistics(
@@ -2467,7 +2528,11 @@ async fn test_json_scan_statistics_requires_routable_path(
         .explain_plan(false)
         .await
         .unwrap();
-    assert_eq!(plan.contains("ScalarIndexQuery"), routable, "{plan}");
+    assert_eq!(
+        plan.contains("ScalarIndexQuery"),
+        typed_accessor_routable,
+        "{plan}"
+    );
     assert_eq!(json_filter_ids(&dataset, filter, true).await, vec![2]);
     assert_eq!(json_filter_ids(&dataset, filter, false).await, vec![2]);
 }
