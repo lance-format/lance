@@ -17,6 +17,7 @@ use crate::session::index_caches::DSIndexCache;
 use itertools::Itertools;
 use lance_core::ROW_ADDR;
 use lance_core::datatypes::{OnMissing, OnTypeMismatch, Projectable, Projection};
+use lance_core::memory::ObservedOperation;
 use lance_core::traits::DatasetTakeRows;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tracing::{
@@ -137,7 +138,7 @@ use crate::dataset::cleanup::{CleanupOperation, CleanupPolicy, CleanupPolicyBuil
 use crate::dataset::refs::{BranchContents, BranchIdentifier, BranchReservation, Branches, Tags};
 use crate::dataset::sql::SqlQueryBuilder;
 use crate::datatypes::Schema;
-use crate::index::memory_progress::{ObservedBuild, ObservedOperation};
+use crate::index::memory_progress::ObservedBuild;
 use crate::io::commit::{
     CommitTransactionOptions, ReclaimOnLoss, commit_transaction, detect_overlapping_fragments,
     fix_schema,
@@ -617,6 +618,8 @@ impl Dataset {
     /// `"main"` is reserved for the default branch and cannot be used as a new branch name.
     /// A segment after the first cannot be a reserved dataset directory.
     /// A literal `.` path segment is rejected.
+    /// The source cannot be a detached version: it is not part of the dataset's history.
+    /// Restore it first to clone or branch from it.
     ///
     /// New branch names are limited to a portable budget of 211 bytes, measured
     /// after the name is path-part encoded twice: once for the branch metadata
@@ -638,7 +641,23 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
-        let reservation = self.reserve_branch(branch, version).await?;
+        self.create_branch_with_metadata(branch, version, store_params, HashMap::new())
+            .await
+    }
+
+    /// Create a branch as in [`Self::create_branch`], storing user metadata when
+    /// the branch name is reserved.
+    pub async fn create_branch_with_metadata(
+        &mut self,
+        branch: &str,
+        version: impl Into<refs::Ref>,
+        store_params: Option<ObjectStoreParams>,
+        metadata: HashMap<String, String>,
+    ) -> Result<Self> {
+        let reservation = self
+            .table_view()
+            .reserve_branch_with_metadata(branch, version, metadata)
+            .await?;
         // The reservation was just written, so skip complete_branch's ref reread.
         self.clone_reserved_branch(reservation, store_params).await
     }
@@ -1245,7 +1264,8 @@ impl Dataset {
     /// Once a version is removed it can no longer be checked out or restored.  Any data unique
     /// to that version will be lost.
     ///
-    /// Returns an invalid-input error when this dataset is checked out at a detached version.
+    /// Returns an invalid-input error when this dataset is checked out at a detached version,
+    /// or when `older_than` reaches past the earliest representable timestamp.
     ///
     /// # Arguments
     ///
@@ -1267,8 +1287,14 @@ impl Dataset {
         delete_unverified: Option<bool>,
         error_if_tagged_old_versions: Option<bool>,
     ) -> BoxFuture<'_, Result<RemovalStats>> {
+        let Some(before_timestamp) = utc_now().checked_sub_signed(older_than) else {
+            return futures::future::ready(Err(Error::invalid_input(format!(
+                "older_than {older_than} reaches past the earliest representable timestamp"
+            ))))
+            .boxed();
+        };
         let mut builder = CleanupPolicyBuilder::default();
-        builder = builder.before_timestamp(utc_now() - older_than);
+        builder = builder.before_timestamp(before_timestamp);
         if let Some(v) = delete_unverified {
             builder = builder.delete_unverified(v);
         }
@@ -3327,6 +3353,8 @@ impl Dataset {
     /// 'target_path': the uri string to clone the dataset into.
     /// 'version': the version cloned from, could be a version number or tag.
     /// 'store_params': the object store params to use for the new dataset.
+    /// The source cannot be a detached version: it is not part of the dataset's history.
+    /// Restore it first to clone or branch from it.
     ///
     /// The returned handle retains the source's store parameters for shared files.
     /// When reopening a clone across stores, supply the source parameters with
@@ -3433,6 +3461,7 @@ impl Dataset {
     /// Parameters:
     /// - `target_path`: the URI string to clone the dataset into.
     /// - `version`: the version cloned from, could be a version number, branch head, or tag.
+    ///   It cannot be a detached version: restore that first.
     /// - `store_params`: the object store params for the target dataset (e.g. the
     ///   credentials of the target account).
     ///
@@ -3451,6 +3480,8 @@ impl Dataset {
 
         // Resolve source dataset and its manifest using checkout_version
         let src_ds = self.checkout_version(version).await?;
+        // Before any file is copied into the target.
+        refs::ensure_clone_source_attached(src_ds.manifest.version)?;
         ensure_can_write_manifest(&src_ds.manifest)?;
         // Rejects a tagged FRI history this writer cannot fully interpret
         // before anything is copied or written to the target.

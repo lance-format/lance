@@ -15,7 +15,7 @@ use arrow_data::ArrayData;
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use async_trait::async_trait;
 use blob::LanceBlobFile;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use datafusion_common::ScalarValue;
 use futures::{StreamExt, TryFutureExt};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
@@ -54,7 +54,9 @@ use lance::dataset::{
     transaction::{Operation, Transaction},
 };
 use lance::index::vector::utils::get_vector_type;
-use lance::index::{DatasetIndexExt, DatasetIndexInternalExt, vector::VectorIndexParams};
+use lance::index::{
+    DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
+};
 use lance::{dataset::builder::DatasetBuilder, index::vector::IndexFileVersion};
 use lance_arrow::as_fixed_size_list_array;
 use lance_core::Error;
@@ -86,7 +88,8 @@ use crate::file::object_store_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
 use crate::indices::{
-    PyIndexConfig, PyIndexDescription, extract_index_segments, parse_index_segment_ids,
+    PyIndexConfig, PyIndexDescription, PyIndexScanStatistics, extract_index_segments,
+    parse_index_segment_ids,
 };
 use crate::namespace::extract_namespace_arc;
 use crate::rt;
@@ -338,6 +341,7 @@ impl Dataset {
     async fn cleanup_operation(
         &self,
         older_than_micros: Option<i64>,
+        before_timestamp: Option<DateTime<Utc>>,
         retain_versions: Option<usize>,
         delete_unverified: Option<bool>,
         error_if_tagged_old_versions: Option<bool>,
@@ -346,15 +350,16 @@ impl Dataset {
         policy_json: Option<String>,
     ) -> lance_core::Result<lance::dataset::cleanup::CleanupOperation<'_>> {
         let mut builder = CleanupPolicyBuilder::default();
-        if let Some(v) = older_than_micros {
-            if v < 0 {
-                // A negative age moves the cutoff into the future.
-                return Err(lance::Error::invalid_input(format!(
-                    "older_than must be non-negative, got {v} microseconds"
-                )));
-            }
-            let older_than = Duration::microseconds(v);
-            builder = builder.before_timestamp(Utc::now() - older_than);
+        if let Some(v) = older_than_micros
+            && v < 0
+        {
+            // A negative age moves the cutoff into the future.
+            return Err(lance::Error::invalid_input(format!(
+                "older_than must be non-negative, got {v} microseconds"
+            )));
+        }
+        if let Some(timestamp) = before_timestamp {
+            builder = builder.before_timestamp(timestamp);
         }
         if let Some(v) = retain_versions {
             builder = builder.retain_n_versions(self.ds.as_ref(), v).await?;
@@ -394,6 +399,19 @@ impl Dataset {
     }
 }
 
+/// The time `age_micros` microseconds before now, for the cleanup and expire cutoffs.
+///
+/// An age that reaches past the earliest timestamp chrono can represent is rejected
+/// instead of panicking.
+fn cutoff_before_now(age_micros: i64, name: &str) -> lance_core::Result<DateTime<Utc>> {
+    let age = Duration::microseconds(age_micros);
+    Utc::now().checked_sub_signed(age).ok_or_else(|| {
+        lance::Error::invalid_input(format!(
+            "{name} {age} reaches past the earliest representable timestamp"
+        ))
+    })
+}
+
 fn cleanup_stats(stats: lance::dataset::cleanup::RemovalStats) -> CleanupStats {
     CleanupStats {
         bytes_removed: stats.bytes_removed,
@@ -428,7 +446,7 @@ fn expire_versions_policy(
         }
         // A duration, not an absolute time, matching `cleanup_policy`: the caller says
         // "older than this" and the cutoff is computed here against one clock.
-        builder = builder.before_timestamp(Utc::now() - Duration::microseconds(micros));
+        builder = builder.before_timestamp(cutoff_before_now(micros, "before").infer_error()?);
     }
     if let Some(version) = before_version {
         builder = builder.before_version(version);
@@ -920,6 +938,22 @@ impl Dataset {
         self.ds.manifest().uses_stable_row_ids()
     }
 
+    #[pyo3(signature = (index_name, *, include_segment_stats = false))]
+    fn index_scan_statistics(
+        &self,
+        index_name: &str,
+        include_segment_stats: bool,
+    ) -> PyResult<PyIndexScanStatistics> {
+        let options =
+            IndexScanStatisticsOptions::default().with_segment_stats(include_segment_stats);
+        match rt().block_on(None, self.ds.index_scan_statistics(index_name, options))? {
+            Err(lance::Error::IndexNotFound { .. }) => Err(PyKeyError::new_err(format!(
+                "Index \"{index_name}\" not found"
+            ))),
+            result => result.map(Into::into).infer_error(),
+        }
+    }
+
     /// Get index statistics
     fn index_statistics(&self, index_name: String) -> PyResult<String> {
         rt().block_on(None, self.ds.index_statistics(&index_name))?
@@ -1336,6 +1370,9 @@ impl Dataset {
                 DataType::UInt8 => {
                     let query_type = match q.data_type() {
                         DataType::List(field) => DataType::List(Arc::new(
+                            field.as_ref().clone().with_data_type(DataType::UInt8),
+                        )),
+                        DataType::LargeList(field) => DataType::LargeList(Arc::new(
                             field.as_ref().clone().with_data_type(DataType::UInt8),
                         )),
                         DataType::FixedSizeList(field, dimension) => DataType::FixedSizeList(
@@ -2169,11 +2206,18 @@ impl Dataset {
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
     ) -> PyResult<CleanupStats> {
+        // A negative age is rejected inside the cleanup operation.
+        let before_timestamp = older_than_micros
+            .filter(|micros| *micros >= 0)
+            .map(|micros| cutoff_before_now(micros, "older_than"))
+            .transpose()
+            .infer_error()?;
         let stats = rt()
             .block_on(None, async {
                 let mut operation = self
                     .cleanup_operation(
                         older_than_micros,
+                        before_timestamp,
                         retain_versions,
                         delete_unverified,
                         error_if_tagged_old_versions,
@@ -2264,11 +2308,18 @@ impl Dataset {
         policy_json: Option<String>,
     ) -> PyResult<CleanupExplanation> {
         let _ = delete_rate_limit; // Retained in the signature for existing callers.
+        // A negative age is rejected inside the cleanup operation.
+        let before_timestamp = older_than_micros
+            .filter(|micros| *micros >= 0)
+            .map(|micros| cutoff_before_now(micros, "older_than"))
+            .transpose()
+            .infer_error()?;
         let explanation = rt()
             .block_on(None, async {
                 let operation = self
                     .cleanup_operation(
                         older_than_micros,
+                        before_timestamp,
                         retain_versions,
                         delete_unverified,
                         error_if_tagged_old_versions,
@@ -2342,11 +2393,21 @@ impl Dataset {
         })
     }
 
-    fn create_tag(&mut self, tag: String, reference: Option<Bound<PyAny>>) -> PyResult<()> {
+    #[pyo3(signature = (tag, reference=None, *, metadata=None))]
+    fn create_tag(
+        &mut self,
+        tag: String,
+        reference: Option<Bound<PyAny>>,
+        metadata: Option<HashMap<String, String>>,
+    ) -> PyResult<()> {
         let reference = self.transform_ref(reference)?;
         rt().block_on(
             None,
-            self.ds.as_ref().tags().create(tag.as_str(), reference),
+            self.ds.as_ref().tags().create_with_metadata(
+                tag.as_str(),
+                reference,
+                metadata.unwrap_or_default(),
+            ),
         )?
         .map_err(|err| match err {
             Error::NotFound { .. } => PyValueError::new_err(err.to_string()),
@@ -2400,12 +2461,13 @@ impl Dataset {
     }
 
     /// Create a branch from a specific version reference (version number or tag)
-    #[pyo3(signature = (branch, reference=None, storage_options=None))]
+    #[pyo3(signature = (branch, reference=None, storage_options=None, *, metadata=None))]
     fn create_branch(
         &mut self,
         branch: String,
         reference: Option<Bound<PyAny>>,
         storage_options: Option<HashMap<String, String>>,
+        metadata: Option<HashMap<String, String>>,
     ) -> PyResult<Self> {
         let mut new_self = self.ds.as_ref().clone();
         let reference = self.transform_ref(reference)?;
@@ -2418,7 +2480,12 @@ impl Dataset {
         let created = rt()
             .block_on(
                 None,
-                new_self.create_branch(branch.as_str(), reference, store_params),
+                new_self.create_branch_with_metadata(
+                    branch.as_str(),
+                    reference,
+                    store_params,
+                    metadata.unwrap_or_default(),
+                ),
             )?
             .map_err(|err| PyIOError::new_err(err.to_string()))?;
         // Update self to reflect any metadata changes; return the new branch dataset

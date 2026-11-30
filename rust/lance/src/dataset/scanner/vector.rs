@@ -35,6 +35,7 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::inverted::DOC_INDEX_COL;
 use lance_index::vector::warp::DEFAULT_WARP_NPROBE;
@@ -235,15 +236,27 @@ impl Scanner {
                 if selected_index_segments.is_empty() {
                     None
                 } else {
-                    let idx = self
-                        .dataset
-                        .open_vector_index(
-                            q.column.as_str(),
-                            &selected_index_segments[0].uuid,
-                            &NoOpMetricsCollector,
-                        )
-                        .await?;
-                    let index_metric = idx.metric_type();
+                    let index_metric = if self.quantized_refine_factor.is_some()
+                        && self.dataset.fragments().is_empty()
+                    {
+                        // A definition-only index has no files to open.
+                        crate::index::vector::details::metric_type_from_index_metadata(
+                            &selected_index_segments[0],
+                        ).ok_or_else(|| Error::not_supported(format!(
+                            "quantized refinement requires current vector index details for empty segment {}",
+                            selected_index_segments[0].uuid
+                        )))?
+                    } else {
+                        let idx = self
+                            .dataset
+                            .open_vector_index(
+                                q.column.as_str(),
+                                &selected_index_segments[0].uuid,
+                                &NoOpMetricsCollector,
+                            )
+                            .await?;
+                        idx.metric_type()
+                    };
                     let use_this_index = match q.metric_type {
                         Some(user_metric) => {
                             if user_metric == index_metric {
@@ -322,7 +335,11 @@ impl Scanner {
                             self.dataset.load_indices_by_name(&index.name).await?,
                         );
                         let index_frags = self.get_indexed_frags(&index_segments);
-                        if !index_segments.is_empty() && !index_frags.is_empty() {
+                        if !index_segments.is_empty()
+                            && (!index_frags.is_empty()
+                                || (self.quantized_refine_factor.is_some()
+                                    && self.dataset.fragments().is_empty()))
+                        {
                             Some((index.name.clone(), index_segments, index_metric))
                         } else {
                             None
@@ -372,6 +389,67 @@ impl Scanner {
         }
 
         if let Some((index_name, index_segments, index_metric)) = index_and_segments {
+            if let Some(factor) = self.quantized_refine_factor {
+                let candidate_count = q.k
+                    .checked_mul(q.refine_factor.unwrap_or(1) as usize)
+                    .and_then(|count| count.checked_mul(factor as usize))
+                    .ok_or_else(|| Error::invalid_input(format!(
+                        "quantized refinement candidate count overflows: k={}, quantized_refine_factor={factor}, exact_refine_factor={}",
+                        q.k, q.refine_factor.unwrap_or(1)
+                    )))?;
+                if matches!(&vector_type, DataType::List(_)) {
+                    return Err(Error::not_supported(
+                        "quantized refinement is not supported for multivector columns",
+                    ));
+                }
+                for segment in &index_segments {
+                    let unsupported_index = || {
+                        Error::not_supported(format!(
+                            "quantized refinement requires an IVF_RQ flat, IVF_SQ, or IVF_HNSW_SQ index, got {} (segment {})",
+                            segment
+                                .index_details
+                                .as_ref()
+                                .map(|details| {
+                                    crate::index::vector::details::derive_vector_index_type(details)
+                                })
+                                .unwrap_or_else(|| "legacy index".to_string()),
+                            segment.uuid
+                        ))
+                    };
+                    let raw_details = segment
+                        .index_details
+                        .as_ref()
+                        .ok_or_else(unsupported_index)?;
+                    let details = raw_details
+                        .to_msg::<VectorIndexDetails>()
+                        .map_err(|error| {
+                            Error::index(format!(
+                                "invalid vector index details for segment {}: {error}",
+                                segment.uuid
+                            ))
+                        })?;
+                    match &details.compression {
+                        Some(Compression::Rq(_)) if details.hnsw_index_config.is_none() => {}
+                        Some(Compression::Sq(sq)) => {
+                            if sq.num_bits != 8 {
+                                return Err(Error::not_supported(format!(
+                                    "quantized refinement requires SQ8, got SQ num_bits={}",
+                                    sq.num_bits
+                                )));
+                            }
+                            if details.hnsw_index_config.is_some()
+                                && let Some(ef) = q.ef
+                                && ef < candidate_count
+                            {
+                                return Err(Error::invalid_input(format!(
+                                    "ef must be greater than or equal to the quantized refinement candidate count: ef={ef}, candidate_count={candidate_count}"
+                                )));
+                            }
+                        }
+                        _ => return Err(unsupported_index()),
+                    }
+                }
+            }
             if self.is_batch_nearest {
                 validate_distance_type_for(index_metric, &element_type)?;
                 return self
@@ -395,6 +473,9 @@ impl Scanner {
                     "Refine factor cannot be zero".to_string(),
                 ));
             }
+            if self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty() {
+                return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
+            }
             // Mask data overlay files: compute which row addresses within each segment have
             // been updated by a newer overlay so their ANN entries may be stale.
             // These stale rows are blocked from ANN results via the prefilter and re-scored
@@ -403,6 +484,19 @@ impl Scanner {
             let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
             // Build a prefilter block mask for stale rows (empty = no-op fast path).
             let overlay_block = stale_rows.block_mask().await?;
+            let fallback_fragments = if self.fast_search {
+                Vec::new()
+            } else {
+                self.fragments_missing_from_index_segments(&index_name, &index_segments)
+                    .await?
+            };
+            // Refine, or merging unindexed and stale rows into the result,
+            // re-scores the index's candidates exactly and applies the range
+            // to those distances. Retained quantized scores are not re-scored.
+            let rescored_exactly = q.refine_factor.is_some()
+                || (!self.fast_search
+                    && self.quantized_refine_factor.is_none()
+                    && (!fallback_fragments.is_empty() || !stale_rows.is_empty()));
 
             let ann_query = if self.quantized_refine_factor.is_some() {
                 let exact_factor = q.refine_factor.unwrap_or(1) as usize;
@@ -421,20 +515,20 @@ impl Scanner {
 
             let ann_node = match vector_type {
                 DataType::FixedSizeList(_, _) => {
-                    // Refine applies the distance range to exact distances, but
-                    // the search still has to, or a lower bound leaves it only
-                    // candidates refine then drops. It ranks on the index's own
-                    // scale, so it gets the range on that scale.
-                    let ann_query = match q.refine_factor {
-                        Some(_) => {
-                            let scale = index_distance_scale(index_metric, &index_segments);
-                            Query {
-                                lower_bound: q.lower_bound.map(|lower| lower * scale),
-                                upper_bound: q.upper_bound.map(|upper| upper * scale),
-                                ..ann_query
-                            }
+                    // An exact re-score applies the distance range to exact
+                    // distances, but the search still has to, or a lower bound
+                    // leaves it only candidates the re-score then drops. It
+                    // ranks on the index's own scale, so it gets the range on
+                    // that scale.
+                    let ann_query = if rescored_exactly {
+                        let scale = index_distance_scale(index_metric, &index_segments);
+                        Query {
+                            lower_bound: q.lower_bound.map(|lower| lower * scale),
+                            upper_bound: q.upper_bound.map(|upper| upper * scale),
+                            ..ann_query
                         }
-                        None => ann_query,
+                    } else {
+                        ann_query
                     };
                     self.ann(
                         &ann_query,
@@ -445,11 +539,6 @@ impl Scanner {
                     .await?
                 }
                 DataType::List(_) => {
-                    if self.quantized_refine_factor.is_some() {
-                        return Err(Error::not_supported(
-                            "quantized refinement is not supported for multivector columns",
-                        ));
-                    }
                     // XTR remains for the indices WARP cannot search.
                     if warp_supports_segments(&self.dataset, &q.column, &index_segments).await? {
                         self.multivec_warp_ann(
@@ -483,7 +572,7 @@ impl Scanner {
                 knn_node = self
                     .knn_combined(
                         &q,
-                        &index_name,
+                        fallback_fragments,
                         &index_segments,
                         &stale_rows,
                         knn_node,
@@ -496,7 +585,7 @@ impl Scanner {
         } else {
             if self.quantized_refine_factor.is_some() {
                 return Err(Error::not_supported(
-                    "quantized refinement requires an IVF_RQ vector index",
+                    "quantized refinement requires an IVF_RQ flat, IVF_SQ, or IVF_HNSW_SQ vector index",
                 ));
             }
             if self.fast_search {
@@ -540,9 +629,6 @@ impl Scanner {
                 )
                 .await?;
 
-            if let Some(refine_expr) = &filter_plan.refine_expr {
-                plan = Arc::new(LanceFilterExec::try_new(refine_expr.clone(), plan)?);
-            }
             // The flat branch never reaches the index-side prefilter, so apply
             // the external row-address mask here against the scanned _rowid.
             if let Some(mask) = self.external_row_mask.clone() {
@@ -618,8 +704,7 @@ impl Scanner {
         index_segments: &[IndexMetadata],
         q: &Query,
     ) -> Result<bool> {
-        // Quantized refinement reranks with Accurate RQ scores, which the shared
-        // batch path does not implement. Fall back to the per-query loop.
+        // Quantized refinement uses the per-query candidate/scoring path.
         if self.quantized_refine_factor.is_some() {
             return Ok(false);
         }
@@ -892,16 +977,12 @@ impl Scanner {
     async fn knn_combined(
         &self,
         q: &Query,
-        index_name: &str,
+        fallback_fragments: Vec<Fragment>,
         indexed_segments: &[IndexMetadata],
         stale_rows: &IndexVisibility,
         mut knn_node: Arc<dyn ExecutionPlan>,
         filter_plan: &ExprFilterPlan,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let fallback_fragments = self
-            .fragments_missing_from_index_segments(index_name, indexed_segments)
-            .await?;
-
         let has_fallback = !fallback_fragments.is_empty();
         let has_stale = !stale_rows.is_empty();
 

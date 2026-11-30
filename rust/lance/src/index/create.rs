@@ -16,7 +16,7 @@ use crate::{
         },
         lifecycle::build_index_metadata_from_segments,
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
-        memory_progress::{ObservedBuild, ObservedOperation, index_type_label},
+        memory_progress::{ObservedBuild, index_type_label},
         scalar::{build_bitmap_index_segment, build_scalar_index},
         vector::details::{vector_index_details, vector_index_details_default},
         vector::{
@@ -27,6 +27,7 @@ use crate::{
 };
 use futures::{FutureExt, future::BoxFuture};
 use lance_core::datatypes::format_field_path;
+use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::{
     IndexParams, IndexType, registry::plugin_name_from_details_url, scalar::CreatedIndex,
@@ -180,8 +181,9 @@ impl<'a> CreateIndexBuilder<'a> {
         self
     }
 
-    /// Leaves the build out of memory observation, for a build that is only one
-    /// step of another operation.
+    /// Observes no build of its own, for a build that is only one step of
+    /// another operation: that operation reports the build's stages through the
+    /// progress it hands in (see `memory_progress::observing_progress`).
     pub(crate) fn without_memory_observation(mut self) -> Self {
         self.memory_operation = None;
         self
@@ -343,11 +345,13 @@ impl<'a> CreateIndexBuilder<'a> {
             is_builtin_vector_index(self.index_type, self.params)
                 .then(|| effective_vector_fragments(self.dataset, self.fragments.as_deref()))
                 .flatten();
-        let quantizer_minimum_rows = self
-            .params
-            .as_any()
-            .downcast_ref::<VectorIndexParams>()
-            .and_then(|params| super::vector::vector_quantizer_minimum_rows(&params.stages));
+        let quantizer_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>() {
+            Some(params) => {
+                params.validate_quantizer_params()?;
+                super::vector::vector_quantizer_minimum_rows(&params.stages)
+            }
+            None => None,
+        };
         let train = should_train_index(
             self.dataset,
             self.train,
@@ -1249,7 +1253,7 @@ mod tests {
 
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
-    use crate::index::{DatasetIndexExt, IndexSegment};
+    use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::covering;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow::datatypes::{Float32Type, Int32Type, Int64Type};
@@ -3860,6 +3864,18 @@ mod tests {
             logical_index.as_ivf().unwrap().num_partitions_per_segment(),
             vec![(metadata.uuid, expected_partitions)]
         );
+        let stats = dataset
+            .index_scan_statistics(
+                "vector_idx",
+                IndexScanStatisticsOptions::default().with_segment_stats(true),
+            )
+            .await
+            .unwrap();
+        let coverage = stats.coverage.unwrap();
+        assert_eq!(coverage.covered_fragment_live_rows, Some(0));
+        let ivf = stats.segments[0].ivf.as_ref().unwrap();
+        assert_eq!(ivf.indexed_vector_entries, 0);
+        assert_eq!(ivf.partition_entry_counts, vec![0; expected_partitions]);
     }
 
     #[tokio::test]
@@ -5430,11 +5446,11 @@ mod tests {
     #[tokio::test]
     async fn test_label_list_merge_rejects_nullable_segment_missing_null_metadata() {
         use crate::dataset::index::LanceIndexStoreExt;
-        use lance_index::scalar::IndexStore;
         use lance_index::scalar::label_list::{
             BITMAP_LOOKUP_NAME, LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_NULLS_MIN_VERSION,
         };
         use lance_index::scalar::lance_format::LanceIndexStore;
+        use lance_index::scalar::{IndexStore, SearchResult};
 
         let tmpdir = TempStrDir::default();
         let dataset_uri = format!("file://{}", tmpdir.as_str());
@@ -5491,13 +5507,51 @@ mod tests {
         legacy_segment.files = Some(index_files_to_table(vec![legacy_file]));
 
         let err = dataset
-            .merge_existing_index_segments(vec![legacy_segment])
+            .merge_existing_index_segments(vec![legacy_segment.clone()])
             .await
             .unwrap_err();
         assert!(
             err.to_string().contains(LABEL_LIST_NULLS_METADATA_KEY),
             "unexpected error: {err}"
         );
+
+        // The old format legitimately omitted the buffer. Optimize must
+        // recover the list nulls by scanning those rows.
+        legacy_segment.index_version = LABEL_LIST_NULLS_MIN_VERSION - 1;
+        dataset
+            .commit_existing_index_segments("labels_legacy_idx", "labels", vec![legacy_segment])
+            .await
+            .unwrap();
+        let (schema, batch) = label_list_batch(vec![Some(vec![Some(1)])]);
+        dataset
+            .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::merge(1))
+            .await
+            .unwrap();
+        let segments = dataset
+            .load_indices_by_name("labels_legacy_idx")
+            .await
+            .unwrap();
+        assert_eq!(segments.len(), 1);
+        let index = crate::index::scalar::open_scalar_index(
+            &dataset,
+            "labels",
+            &segments[0],
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        let query = LabelListQuery::HasAnyLabel(vec![ScalarValue::Int64(Some(1))]);
+        let SearchResult::Exact(matches) =
+            index.search(&query, &NoOpMetricsCollector).await.unwrap()
+        else {
+            panic!("expected exact LabelList results");
+        };
+        assert_eq!(matches.true_rows().row_addrs().unwrap().count(), 2);
+        assert_eq!(matches.null_rows().row_addrs().unwrap().count(), 1);
     }
 
     #[tokio::test]
