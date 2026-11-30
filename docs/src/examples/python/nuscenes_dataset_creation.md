@@ -2,7 +2,7 @@
 
 Multi-modal self-driving datasets like nuScenes combine camera images, LiDAR point clouds, radar, and annotations. Lance can store these modalities efficiently in one dataset with fast random access and versioning.
 
-This example shows how to convert the nuScenes dataset into a Lance dataset. We assume you have downloaded the nuScenes full or mini dataset and installed the `nuscenes-devkit`.
+This example shows how to convert the nuScenes dataset into a Lance dataset. We assume you have downloaded the [nuScenes full or mini dataset](https://www.nuscenes.org/download) and installed the [nuscenes-devkit](https://github.com/nutonomy/nuscenes-devkit).
 
 ```bash
 pip install nuscenes-devkit
