@@ -60,59 +60,89 @@ pub fn project(input: Arc<dyn ExecutionPlan>, projection: &ArrowSchema) -> Resul
     ProjectionExec::try_new_with_schema_metadata(exprs, input, projection)
 }
 
-/// Match the SQL-visible metadata of the selected fields without changing their
-/// types, order, or the scan's schema-level metadata.
+// Only allocate a new Fields when at least one child changes.
+fn map_fields(
+    fields: &Fields,
+    mut update: impl FnMut(&FieldRef) -> Option<FieldRef>,
+) -> Option<Fields> {
+    let mut changed = None;
+    for (index, field) in fields.iter().enumerate() {
+        if let Some(output) = update(field) {
+            changed.get_or_insert_with(|| fields.to_vec())[index] = output;
+        }
+    }
+    changed.map(Fields::from)
+}
+
+fn item_field(data_type: &DataType) -> Option<&FieldRef> {
+    match data_type {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => Some(f),
+        _ => None,
+    }
+}
+
+fn map_item(
+    data_type: &DataType,
+    update: impl FnOnce(&FieldRef) -> Option<FieldRef>,
+) -> Option<DataType> {
+    match data_type {
+        DataType::List(f) => Some(DataType::List(update(f)?)),
+        DataType::LargeList(f) => Some(DataType::LargeList(update(f)?)),
+        DataType::ListView(f) => Some(DataType::ListView(update(f)?)),
+        DataType::LargeListView(f) => Some(DataType::LargeListView(update(f)?)),
+        DataType::FixedSizeList(f, n) => Some(DataType::FixedSizeList(update(f)?, *n)),
+        DataType::Map(f, sorted) => Some(DataType::Map(update(f)?, *sorted)),
+        _ => None,
+    }
+}
+
+/// Restore annotations on the fields still present after a scan or an optimizer
+/// rewrite, including fields inside structs and lists. Keep the input column order.
 pub fn with_field_metadata(
     input: Arc<dyn ExecutionPlan>,
     original: &ArrowSchema,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let schema = input.schema();
-    let mut metadata = HashMap::with_capacity(original.fields().len());
-    for field in original.fields() {
-        metadata.entry(field.name()).or_insert(field.metadata());
-    }
-    let mut fields = None;
-    for (i, field) in schema.fields().iter().enumerate() {
-        if let Some(&original_metadata) = metadata.get(field.name())
-            && original_metadata != field.metadata()
-        {
-            fields.get_or_insert_with(|| schema.fields().to_vec())[i] = Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_metadata(original_metadata.clone()),
-            );
+    fn align_fields(fields: &Fields, original: &Fields) -> Option<Fields> {
+        let mut by_name = HashMap::with_capacity(original.len());
+        for field in original {
+            by_name.entry(field.name()).or_insert(field);
         }
+        map_fields(fields, |field| {
+            align_field(field, by_name.get(field.name())?)
+        })
     }
-    let Some(fields) = fields else {
-        return Ok(input);
-    };
-    let output = ArrowSchema::new_with_metadata(fields, schema.metadata().clone());
-    let columns = schema.fields().iter().enumerate().map(|(index, field)| {
-        (
-            Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>,
-            field.name().clone(),
-        )
-    });
-    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
-        columns, input, &output,
-    )?))
+    fn align_field(field: &FieldRef, original: &FieldRef) -> Option<FieldRef> {
+        let nested = match (field.data_type(), original.data_type()) {
+            (DataType::Struct(fields), DataType::Struct(source)) => {
+                align_fields(fields, source).map(DataType::Struct)
+            }
+            (input, source) => map_item(input, |child| align_field(child, item_field(source)?)),
+        };
+        if nested.is_none() && field.metadata() == original.metadata() {
+            return None;
+        }
+        let mut output = field
+            .as_ref()
+            .clone()
+            .with_metadata(original.metadata().clone());
+        if let Some(nested) = nested {
+            output = output.with_data_type(nested);
+        }
+        Some(Arc::new(output))
+    }
+    match align_fields(input.schema().fields(), original.fields()) {
+        Some(fields) => project_field_layout(input, fields),
+        None => Ok(input),
+    }
 }
 
-/// A descriptor can carry its source Blob's metadata inside a SQL plan (for
-/// example for ORDER BY arrow_metadata(...)). At the Arrow boundary the logical
-/// Blob extension cannot be attached to the descriptor's different storage type.
-pub fn export_blob_descriptors(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    fn output_fields(fields: &Fields) -> Option<Fields> {
-        let mut changed = None;
-        for (index, field) in fields.iter().enumerate() {
-            if let Some(output) = output_field(field) {
-                changed.get_or_insert_with(|| fields.to_vec())[index] = output;
-            }
-        }
-        changed.map(Fields::from)
-    }
-
+/// Remove write-side Blob extension annotations from descriptors presented to Arrow consumers.
+pub fn arrow_descriptor_fields(fields: &Fields) -> Option<Fields> {
     fn output_field(field: &FieldRef) -> Option<FieldRef> {
         let data_type = match field.data_type() {
             DataType::Struct(children)
@@ -124,22 +154,30 @@ pub fn export_blob_descriptors(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn 
                 output.metadata_mut().remove(ARROW_EXT_META_KEY);
                 return Some(Arc::new(output));
             }
-            DataType::Struct(fields) => DataType::Struct(output_fields(fields)?),
-            DataType::List(f) => DataType::List(output_field(f)?),
-            DataType::LargeList(f) => DataType::LargeList(output_field(f)?),
-            DataType::ListView(f) => DataType::ListView(output_field(f)?),
-            DataType::LargeListView(f) => DataType::LargeListView(output_field(f)?),
-            DataType::FixedSizeList(f, n) => DataType::FixedSizeList(output_field(f)?, *n),
-            DataType::Map(f, sorted) => DataType::Map(output_field(f)?, *sorted),
-            _ => return None,
+            DataType::Struct(fields) => DataType::Struct(arrow_descriptor_fields(fields)?),
+            data_type => map_item(data_type, output_field)?,
         };
         Some(Arc::new(field.as_ref().clone().with_data_type(data_type)))
     }
 
+    map_fields(fields, output_field)
+}
+
+/// Strip planning-only extension metadata after evaluating the SQL expressions.
+pub fn export_blob_descriptors(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    match arrow_descriptor_fields(input.schema().fields()) {
+        Some(fields) => project_field_layout(input, fields),
+        None => Ok(input),
+    }
+}
+
+// Top-level metadata is carried by the projection schema. Nested metadata is
+// part of the Arrow data type, so the projected arrays must be retyped too.
+fn project_field_layout(
+    input: Arc<dyn ExecutionPlan>,
+    fields: Fields,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = input.schema();
-    let Some(fields) = output_fields(schema.fields()) else {
-        return Ok(input);
-    };
     let output = ArrowSchema::new_with_metadata(fields, schema.metadata().clone());
     let columns = output
         .fields()

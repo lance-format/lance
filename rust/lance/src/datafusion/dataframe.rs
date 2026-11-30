@@ -13,11 +13,12 @@ use datafusion::{
     logical_expr::{Expr, TableProviderFilterPushDown, TableType},
     physical_plan::{ExecutionPlan, SendableRecordBatchStream, streaming::PartitionStream},
 };
-use lance_arrow::{BLOB_META_KEY, SchemaExt};
+use lance_arrow::SchemaExt;
+use lance_core::datatypes::Field;
 use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD};
 
 use crate::Dataset;
-use crate::io::exec::with_field_metadata;
+use crate::io::exec::{arrow_descriptor_fields, with_field_metadata};
 
 /// A [TableProvider] for Lance datasets.
 ///
@@ -40,6 +41,7 @@ pub struct LanceTableProvider {
     row_addr_idx: Option<usize>,
     row_created_at_idx: Option<usize>,
     ordered: bool,
+    has_blob_v2: bool,
     blob_handling: Option<lance_core::datatypes::BlobHandling>,
     batch_size: Option<usize>,
     batch_size_bytes: Option<u64>,
@@ -58,14 +60,23 @@ impl LanceTableProvider {
     ) -> Self {
         // A default scan returns Blob v2 descriptors. DataFusion plans aggregates
         // against this schema before it asks the scanner for its physical plan.
-        let mut scan_schema = dataset.schema().clone();
-        for (field, logical) in scan_schema.fields.iter_mut().zip(&dataset.schema().fields) {
-            field.unload_blobs_recursive();
-            if logical.is_blob_v2() {
-                // Expressions inspect the logical field metadata even though the scan
-                // yields descriptors. Strip the write-type annotation only at Arrow export.
-                field.metadata.extend(logical.metadata.clone());
+        fn prepare_sql_field(field: &mut Field) -> bool {
+            if field.is_blob_v2() {
+                let annotations = field.metadata.clone();
+                field.unloaded_mut();
+                field.metadata.extend(annotations);
+                return true;
             }
+            let mut has_blob = false;
+            for child in &mut field.children {
+                has_blob |= prepare_sql_field(child);
+            }
+            has_blob
+        }
+        let mut scan_schema = dataset.schema().clone();
+        let mut has_blob_v2 = false;
+        for field in &mut scan_schema.fields {
+            has_blob_v2 |= prepare_sql_field(field);
         }
         let mut full_schema = Schema::from(&scan_schema);
         let mut row_id_idx = None;
@@ -85,10 +96,32 @@ impl LanceTableProvider {
             row_addr_idx,
             row_created_at_idx: None,
             ordered,
+            has_blob_v2,
             blob_handling: None,
             batch_size: None,
             batch_size_bytes: None,
         }
+    }
+
+    /// Use Arrow-compatible descriptor annotations when exposing this provider to
+    /// an external engine. The descriptor cannot be imported as a logical Blob
+    /// extension array because it has a different storage type.
+    ///
+    /// ```
+    /// # use lance::{Dataset, datafusion::LanceTableProvider};
+    /// # use std::sync::Arc;
+    /// # fn provider(dataset: Arc<Dataset>) -> LanceTableProvider {
+    /// LanceTableProvider::new(dataset, false, false).with_arrow_output()
+    /// # }
+    /// ```
+    pub fn with_arrow_output(mut self) -> Self {
+        if let Some(fields) = arrow_descriptor_fields(self.full_schema.fields()) {
+            self.full_schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                self.full_schema.metadata().clone(),
+            ));
+        }
+        self
     }
 
     /// Overrides how blob columns are read during [`TableProvider::scan`].
@@ -230,13 +263,7 @@ impl TableProvider for LanceTableProvider {
         scan.scan_in_order(self.ordered);
 
         let plan = scan.create_plan_with_session(state).await?;
-        if self.blob_handling.is_none()
-            && plan
-                .schema()
-                .fields()
-                .iter()
-                .any(|f| f.metadata().contains_key(BLOB_META_KEY))
-        {
+        if self.blob_handling.is_none() && self.has_blob_v2 {
             with_field_metadata(plan, &self.full_schema)
         } else {
             Ok(plan)
