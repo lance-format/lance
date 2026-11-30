@@ -109,6 +109,22 @@ pub enum ApproxMode {
     Accurate,
 }
 
+/// How an HNSW search over RQ codes (`IVF_HNSW_RQ`) scores the nodes it visits.
+///
+/// Other index types ignore this setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RqGraphScoring {
+    /// Score every visited node with the full multi-bit RQ estimator.
+    #[default]
+    MultiBit,
+
+    /// Walk the graph with the 1-bit sign codes embedded in every RQ code and a
+    /// 4-bit query, then rescore only the `ef` finalists with the full
+    /// multi-bit codes. Faster per query, but the walk's coarser scores can
+    /// steer it away from some true neighbors, lowering recall at a given `ef`.
+    OneBitRerank,
+}
+
 /// Caller-supplied IVF probe parameters before defaults and precedence are resolved.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProbeParams {
@@ -196,8 +212,8 @@ pub struct Query {
 
     /// The number of candidates to reserve while searching.
     /// this is an optional parameter for HNSW related index types.
-    /// Unset defaults to `1.5 * k * refine_factor`, floored at
-    /// [`crate::vector::hnsw::builder::DEFAULT_MIN_EF`].
+    /// Unset defaults to `1.5 * k * refine_factor` with a partition-size
+    /// dependent floor, up to 256 for million-row graphs.
     pub ef: Option<usize>,
 
     /// If presented, apply a refine step.
@@ -233,6 +249,10 @@ pub struct Query {
     /// prefilter or deletions), where `Fast` enables the ACORN traversal. Other
     /// index types ignore this setting.
     pub approx_mode: ApproxMode,
+
+    /// How an `IVF_HNSW_RQ` graph search scores visited nodes. Other index
+    /// types ignore this setting.
+    pub rq_graph_scoring: RqGraphScoring,
 }
 
 impl Query {
@@ -364,6 +384,31 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
 
     /// Get the total number of partitions in the index.
     fn total_partitions(&self) -> usize;
+
+    /// Prewarm the selected physical partition IDs using the query cache keys.
+    ///
+    /// An empty selection does nothing. Duplicate IDs are warmed once. Supported
+    /// implementations reject out-of-range IDs before loading partition data.
+    /// Opening the index may still load shared metadata or resident columns.
+    /// Implementations without selective warming return [`Error::NotSupported`]
+    /// for a nonempty selection rather than warming the whole index.
+    ///
+    /// ```
+    /// # use lance_index::vector::VectorIndex;
+    /// # async fn example(index: &dyn VectorIndex) -> lance_core::Result<()> {
+    /// index.prewarm_partitions(&[0, 2]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn prewarm_partitions(&self, partition_ids: &[usize]) -> Result<()> {
+        if partition_ids.is_empty() {
+            return Ok(());
+        }
+        Err(Error::not_supported(format!(
+            "selective partition prewarm is not supported for {:?}",
+            self.index_type()
+        )))
+    }
 
     /// Search a single partition for nearest neighbors.
     ///

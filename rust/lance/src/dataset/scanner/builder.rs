@@ -33,17 +33,20 @@ use lance_datafusion::projection::ProjectionPlan;
 use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
-use lance_index::vector::{ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query};
+use lance_index::vector::{
+    ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query, RqGraphScoring,
+};
 use lance_linalg::distance::MetricType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use uuid::Uuid;
 
-use crate::dataset::Dataset;
 use crate::dataset::fragment_slice::FragmentSlice;
+use crate::dataset::{Dataset, versions};
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
 use crate::io::exec::knn::QUERY_INDEX_COL;
+use crate::io::exec::utils::{estimated_batching_bytes_per_row, schema_fixes_width};
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
@@ -56,7 +59,7 @@ use super::{
 impl Scanner {
     pub fn new(dataset: Arc<Dataset>) -> Self {
         let projection_plan = ProjectionPlan::full(dataset.clone()).unwrap();
-        let file_reader_options = dataset.file_reader_options.as_deref().cloned();
+        let file_reader_options = dataset.table_state.file_reader_options.as_deref().cloned();
         let mut scanner = Self {
             dataset,
             projection_plan,
@@ -70,7 +73,7 @@ impl Scanner {
             minhash_query: None,
             batch_size: None,
             batch_size_bytes: None,
-            batch_readahead: get_num_compute_intensive_cpus(),
+            batch_readahead: Self::default_batch_readahead(),
             fragment_readahead: None,
             io_buffer_size: None,
             materialization_readahead_bytes: None,
@@ -229,7 +232,7 @@ impl Scanner {
         get_default_batch_size().unwrap_or_else(|| {
             self.batch_size.unwrap_or_else(|| {
                 std::cmp::max(
-                    self.dataset.object_store.as_ref().block_size() / 4,
+                    self.dataset.table_state.object_store.as_ref().block_size() / 4,
                     BATCH_SIZE_FALLBACK,
                 )
             })
@@ -590,6 +593,9 @@ impl Scanner {
 
     /// Set the target batch size in bytes.
     ///
+    /// Without an explicit batching setting, V2.1+ scans target 16 MiB for
+    /// projections estimated to exceed that size at the default row count.
+    ///
     /// When set, the scanner will produce batches whose total size in bytes
     /// is approximately this value. When a row-based `batch_size` is also set,
     /// both limits apply and the one reached first determines the batch size.
@@ -660,10 +666,15 @@ impl Scanner {
         self
     }
 
+    /// The number of batches decoded concurrently when no override is supplied.
+    pub fn default_batch_readahead() -> usize {
+        get_num_compute_intensive_cpus()
+    }
+
     /// Set the number of batches to decode concurrently.
     ///
     /// This bounds the decode fan-out of the scan: at most this many batch-decode
-    /// tasks run in flight at once. Defaults to `get_num_compute_intensive_cpus()`.
+    /// tasks run in flight at once. Defaults to [`Self::default_batch_readahead`].
     ///
     /// `nbatches` must be greater than zero.
     pub fn batch_readahead(&mut self, nbatches: usize) -> &mut Self {
@@ -939,6 +950,7 @@ impl Scanner {
             query_parallelism: DEFAULT_QUERY_PARALLELISM,
             dist_q_c: 0.0,
             approx_mode: Default::default(),
+            rq_graph_scoring: Default::default(),
         });
         self.quantized_refine_factor = None;
         self.nearest_refine = None;
@@ -1070,8 +1082,8 @@ impl Scanner {
 
     /// Set the beam width used when searching an HNSW graph.
     ///
-    /// Defaults to `1.5 * k * refine_factor`, floored at
-    /// [`lance_index::vector::hnsw::builder::DEFAULT_MIN_EF`].
+    /// Defaults to `1.5 * k * refine_factor` with a partition-size dependent
+    /// floor, up to 256 for million-row graphs.
     pub fn ef(&mut self, ef: usize) -> &mut Self {
         if let Some(q) = self.nearest.as_mut() {
             q.ef = Some(ef);
@@ -1391,6 +1403,39 @@ impl Scanner {
         self
     }
 
+    /// Configure how an `IVF_HNSW_RQ` graph search scores the nodes it visits.
+    ///
+    /// [`RqGraphScoring::MultiBit`], the default, scores every visited node with
+    /// the full multi-bit RQ codes. [`RqGraphScoring::OneBitRerank`] walks the
+    /// graph with the 1-bit sign codes and rescores only the `ef` finalists,
+    /// trading some recall at a given `ef` for faster queries. Other index types
+    /// ignore this setting.
+    ///
+    /// ```
+    /// # use arrow_array::Float32Array;
+    /// # use lance::{Dataset, Result};
+    /// # use lance_index::vector::RqGraphScoring;
+    /// # async fn test(dataset: &Dataset) -> Result<()> {
+    /// let query = Float32Array::from(vec![0.0f32; 128]);
+    /// let results = dataset
+    ///     .scan()
+    ///     .nearest("vector", &query, 10)?
+    ///     .ef(64)
+    ///     .rq_graph_scoring(RqGraphScoring::OneBitRerank)
+    ///     .try_into_batch()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn rq_graph_scoring(&mut self, rq_graph_scoring: RqGraphScoring) -> &mut Self {
+        if let Some(q) = self.nearest.as_mut() {
+            q.rq_graph_scoring = rq_graph_scoring;
+        } else {
+            log::warn!("rq_graph_scoring is not set because nearest has not been called yet");
+        }
+        self
+    }
+
     /// Configure partition-search concurrency for each vector query.
     ///
     /// The default is 0.
@@ -1449,25 +1494,65 @@ impl Scanner {
         self
     }
 
+    // Keep narrow scans on their row batching path. For wide projections, the
+    // byte target flows through decoding, split-column reads and late takes.
+    fn automatic_batch_size_bytes(&self) -> Option<u64> {
+        const TARGET_BYTES: u64 = 16 * 1024 * 1024;
+        if self.strict_batch_size
+            || self.batch_size.is_some()
+            || get_default_batch_size().is_some()
+            || !versions::supports_byte_bounded_decode(
+                self.dataset
+                    .manifest()
+                    .data_storage_format
+                    .lance_file_format(),
+            )
+        {
+            return None;
+        }
+        let schema = self.projection_plan.physical_projection.to_arrow_schema();
+        if schema.fields().is_empty() {
+            return None;
+        }
+        // A filtered scan may gather its projected values after reading the
+        // matching keys. Seeded variable widths cannot size those gathers.
+        if !self.filter.is_none()
+            && schema
+                .fields()
+                .iter()
+                .any(|field| !schema_fixes_width(field.data_type()))
+        {
+            return None;
+        }
+        let row_width = estimated_batching_bytes_per_row(&schema, self.dataset.schema());
+        // A materialized blob has no reliable width.
+        let rows = self.get_batch_size() as f64;
+        row_width
+            .is_none_or(|width| width * rows > TARGET_BYTES as f64)
+            .then_some(TARGET_BYTES)
+    }
+
     /// Compute the resolved file reader options, merging the scanner's explicit
     /// `file_reader_options`, the dataset-level defaults, and the `batch_size_bytes`
     /// setting.
     pub(super) fn resolved_file_reader_options(&self) -> Option<FileReaderOptions> {
-        let base = self
-            .file_reader_options
-            .clone()
-            .or_else(|| self.dataset.file_reader_options.as_deref().cloned());
-        match (base, self.batch_size_bytes) {
-            (Some(mut opts), Some(bsb)) => {
-                opts.batch_size_bytes = Some(bsb);
-                Some(opts)
-            }
-            (Some(opts), None) => Some(opts),
-            (None, Some(bsb)) => Some(FileReaderOptions {
-                batch_size_bytes: Some(bsb),
-                ..Default::default()
-            }),
-            (None, None) => None,
+        let base = self.file_reader_options.clone().or_else(|| {
+            self.dataset
+                .table_state
+                .file_reader_options
+                .as_deref()
+                .cloned()
+        });
+        let budget = self
+            .batch_size_bytes
+            .or_else(|| base.as_ref().and_then(|options| options.batch_size_bytes))
+            .or_else(|| self.automatic_batch_size_bytes());
+        if let Some(budget) = budget {
+            let mut options = base.unwrap_or_default();
+            options.batch_size_bytes = Some(budget);
+            Some(options)
+        } else {
+            base
         }
     }
 
