@@ -359,6 +359,11 @@ the scan:
 
 * `fragment_readahead` limits how many fragments may have reads scheduled concurrently. Set it to `1` to match
   the fragment-level I/O pattern, then increase it if the storage connection has spare bandwidth.
+  By default, an indexed scan can read more fragments ahead when their projected columns fit within the
+  byte budget. The estimate uses physical row counts and includes columns needed to recheck the filter.
+  Scans with unknown row counts or variable-width fields use the budget-based fallback. An explicit
+  `fragment_readahead` takes precedence over `LANCE_DEFAULT_FRAGMENT_READAHEAD`; either overrides automatic
+  window selection.
 * `LANCE_IO_THREADS` limits concurrent storage requests for the process. Cloud stores default to 64, which is
   intended for high-bandwidth, in-region access and can be too aggressive across regions or over the public
   internet.
