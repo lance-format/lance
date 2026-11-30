@@ -113,7 +113,7 @@ pub struct AimdThrottleConfig {
     pub list: AimdConfig,
     /// Maximum tokens that can accumulate for bursts (shared across all categories).
     pub burst_capacity: u32,
-    /// Maximum number of retries for throttle errors within the AIMD layer.
+    /// Maximum retries for throttle errors and overwrite-copy transport errors.
     pub max_retries: usize,
     /// Minimum backoff in milliseconds between retry attempts.
     pub min_backoff_ms: u64,
@@ -921,7 +921,10 @@ fn is_retryable_copy_error(error: &object_store::Error) -> bool {
     }
     #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
     {
-        let mut source = std::error::Error::source(error);
+        let object_store::Error::Generic { source, .. } = error else {
+            return false;
+        };
+        let mut source = Some(source.as_ref());
         while let Some(error) = source {
             if let Some(error) = error.downcast_ref::<HttpError>() {
                 return is_retryable_http_error(error);

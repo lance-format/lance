@@ -4431,7 +4431,6 @@ dependencies = [
  "futures",
  "goosefs-sdk",
  "http 1.4.2",
- "http-body 1.0.1",
  "io-uring",
  "lance-core",
  "lance-namespace",
