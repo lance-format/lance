@@ -107,7 +107,9 @@ mod take;
 /// For more details please refer to the
 /// [Transaction Specification](https://lance.org/format/table/transaction/#transaction-types).
 mod staged;
-pub(crate) use staged::{STAGED_VERSION, ensure_prepared_on_published};
+pub mod statistics;
+mod take;
+pub(crate) use staged::ensure_prepared_on_published;
 pub use staged::{StagedCommitBuilder, StagedTransaction};
 
 pub mod transaction {

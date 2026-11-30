@@ -128,6 +128,7 @@ pub struct CommitBuilder<'a> {
     inherited_field_ids: bool,
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
+    expected_latest_version: Option<u64>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -163,6 +164,7 @@ impl<'a> CommitBuilder<'a> {
             deep_clone_files_copied: false,
             inherited_field_ids: false,
             allow_composite_operations: false,
+            expected_latest_version: None,
         }
     }
 
@@ -566,6 +568,11 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub fn with_expected_latest_version(mut self, version: u64) -> Self {
+        self.expected_latest_version = Some(version);
+        self
+    }
+
     /// Use the supplied user index implementation during this commit.
     pub fn with_index_hook(mut self, hook: Arc<dyn CommitIndexHook>) -> Self {
         self.index_hook = Some(hook);
@@ -962,6 +969,9 @@ impl<'a> CommitBuilder<'a> {
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);
                 options.publication = publication;
+                if let Some(version) = self.expected_latest_version {
+                    options = options.with_expected_latest_version(version);
+                }
                 commit_transaction(
                     dataset,
                     object_store.as_ref(),

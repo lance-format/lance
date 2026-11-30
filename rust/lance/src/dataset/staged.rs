@@ -16,13 +16,13 @@ use lance_table::format::{
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::rowids::read_row_ids;
 use lance_table::transaction::action::{
-    Action, AddDataFile, AddFragment, AddFragmentParts, ApplyState, CompositeOperation, FieldRef,
-    Ref, UserStep,
+    Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
+    UserStep, WorkingManifest,
 };
 use uuid::Uuid;
 
 use super::transaction::{Operation, Transaction};
-use super::{CommitBuilder, InsertBuilder, ManifestWriteConfig, Scanner, WriteMode, WriteParams};
+use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
 use crate::datatypes::Schema;
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
@@ -41,7 +41,9 @@ pub const STAGED_VERSION: u64 = u64::MAX;
 /// An experimental append transaction committed as one dataset version.
 ///
 /// Each append sees the base plus the appends before it. Appends that have not
-/// been scanned can rebase over concurrent commits. [`Self::scan`] pins the
+/// been scanned can rebase over concurrent commits, though a concurrent legacy
+/// `Append` still conflicts until `CompositeOperation` rebases over it.
+/// [`Self::scan`] pins the
 /// base, and [`Self::commit`] then requires that version to still be the
 /// latest, so the row ids and addresses the scanner returned stay valid. That
 /// commit gets one attempt. A commit with no staged appends returns the base
@@ -56,10 +58,6 @@ pub const STAGED_VERSION: u64 = u64::MAX;
 /// from failed writes. A blob object that a staged row borrows is unprotected
 /// too. Cleanup that drops its last committed reference leaves the later
 /// commit pointing at a missing object.
-///
-/// A staged commit skips auto cleanup, because an earlier scanner may still be
-/// reading files that cleanup would remove. A table written only through
-/// staged commits needs an explicit cleanup call.
 ///
 /// [`Self::commit`] consumes the transaction even when it fails. An error
 /// after submission can mean the commit landed. Do not resubmit it or delete
@@ -158,7 +156,7 @@ impl StagedCommitBuilder {
 
 struct StagedState {
     steps: Vec<UserStep>,
-    working: ApplyState,
+    working: WorkingManifest,
     staged_dataset: Option<Arc<Dataset>>,
     /// Last dataset snapshot whose schema matches the working state. Starts at
     /// `base` and advances when [`StagedTransaction::staged_dataset`] builds a
@@ -201,9 +199,14 @@ impl Dataset {
         let identity = format!("private-{}", Uuid::new_v4());
         let location = ManifestLocation {
             version: manifest.version,
-            path: self.base.clone().join("_staged").join(identity.as_str()),
+            path: self
+                .table_state
+                .base
+                .clone()
+                .join("_staged")
+                .join(identity.as_str()),
             size: None,
-            naming_scheme: self.manifest_location.naming_scheme,
+            naming_scheme: self.manifest_location().naming_scheme,
             e_tag: Some(identity.clone()),
             identity: Some(identity),
             last_modified: None,
@@ -226,10 +229,10 @@ impl Dataset {
             )));
         }
         let indices = load_all_indices(self).await?;
-        let working = ApplyState::at_read_version(
+        let working = WorkingManifest::at_read_version(
             self.manifest.clone(),
             Arc::unwrap_or_clone(indices),
-            &ManifestWriteConfig::default().to_build_config(),
+            &ManifestBuildConfig::default(),
         )?;
         let base = Arc::new(self.clone());
         Ok(StagedTransaction {
