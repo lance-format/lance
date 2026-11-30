@@ -12039,13 +12039,24 @@ def _n_jobs_table(num_rows: int = 1000) -> pa.Table:
 
 
 @pytest.mark.parametrize("n_jobs", [None, 1])
-@pytest.mark.parametrize("mode", ["create", "overwrite", "append"])
-def test_write_dataset_n_jobs_sequential_all_modes(tmp_path: Path, n_jobs, mode):
+@pytest.mark.parametrize(
+    "mode, previous_version",
+    [
+        pytest.param("create", None, id="create"),
+        pytest.param("overwrite", None, id="overwrite"),
+        pytest.param("overwrite", "0.1", id="overwrite_legacy"),
+        pytest.param("overwrite", "2.0", id="overwrite_v2_0"),
+        pytest.param("append", None, id="append"),
+    ],
+)
+def test_write_dataset_n_jobs_sequential_all_modes(
+    tmp_path: Path, n_jobs, mode, previous_version
+):
     previous = _n_jobs_table(2)
     table = _n_jobs_table(10).slice(2)
     uri = tmp_path / "ds"
     if mode != "create":
-        lance.write_dataset(previous, uri)
+        lance.write_dataset(previous, uri, data_storage_version=previous_version)
 
     lance.write_dataset(table, uri, mode=mode, n_jobs=n_jobs)
 
@@ -12053,15 +12064,24 @@ def test_write_dataset_n_jobs_sequential_all_modes(tmp_path: Path, n_jobs, mode)
     expected = pa.concat_tables([previous, table]) if mode == "append" else table
     assert ds.version == (1 if mode == "create" else 2)
     assert ds.to_table() == expected
+    if previous_version is not None:
+        assert ds.data_storage_version == previous_version
 
 
 @pytest.mark.parametrize("n_jobs", [2, 4])
-@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
-def test_write_dataset_n_jobs_parallel_correctness(tmp_path: Path, n_jobs, existing):
+@pytest.mark.parametrize(
+    "previous_version", [None, "0.1", "2.0"], ids=["new", "legacy", "v2_0"]
+)
+def test_write_dataset_n_jobs_parallel_correctness(
+    tmp_path: Path, n_jobs, previous_version
+):
     table = _n_jobs_table(23)
     uri = tmp_path / "ds"
+    existing = previous_version is not None
     if existing:
-        lance.write_dataset(pa.table({"old": [0]}), uri, data_storage_version="2.0")
+        lance.write_dataset(
+            pa.table({"old": [0]}), uri, data_storage_version=previous_version
+        )
 
     lance.write_dataset(
         table, uri, mode="overwrite", n_jobs=n_jobs, data_storage_version="2.1"
@@ -12072,6 +12092,36 @@ def test_write_dataset_n_jobs_parallel_correctness(tmp_path: Path, n_jobs, exist
     assert ds.to_table() == table
     assert ds.data_storage_version == "2.1"
     assert ds.read_transaction(ds.version).read_version == (1 if existing else 0)
+
+
+@pytest.mark.parametrize("data_storage_version", ["2.1", "stable"])
+def test_write_dataset_n_jobs_dictionary_chunks(tmp_path: Path, data_storage_version):
+    first_value = "first"
+    values = [f"value-{i}" for i in range(128)]
+    first = pa.DictionaryArray.from_arrays(
+        pa.array([0], type=pa.int8()), pa.array([first_value])
+    )
+    second = pa.DictionaryArray.from_arrays(
+        pa.array([*range(128), None], type=pa.int8()), pa.array(values)
+    )
+    table = pa.table({"label": pa.chunked_array([first, second])})
+    uri = tmp_path / "ds"
+
+    lance.write_dataset(
+        table,
+        uri,
+        mode="overwrite",
+        n_jobs=2,
+        data_storage_version=data_storage_version,
+    )
+
+    ds = lance.dataset(uri)
+    expected_version = (
+        stable_version() if data_storage_version == "stable" else data_storage_version
+    )
+    assert ds.data_storage_version == expected_version
+    assert ds.schema == table.schema
+    assert ds.to_table()["label"].to_pylist() == [first_value, *values, None]
 
 
 @pytest.mark.parametrize("mode", ["create", "append"])
@@ -12219,6 +12269,52 @@ def set_write_progress(monkeypatch):
         monkeypatch.setattr(dataset_module, "_write_dataset", write_with_progress)
 
     return install
+
+
+@pytest.mark.parametrize("old_version", ["0.1", "2.0"], ids=["legacy", "v2_0"])
+@pytest.mark.parametrize(
+    "num_rows, inherit",
+    [
+        pytest.param(2, False, id="explicit"),
+        pytest.param(2, True, id="inherited"),
+        pytest.param(0, False, id="empty"),
+        pytest.param(1, True, id="single_row"),
+    ],
+)
+def test_write_dataset_n_jobs_rejects_old_format(
+    tmp_path: Path, set_write_progress, old_version, num_rows, inherit
+):
+    uri = tmp_path / "ds"
+    previous = pa.table({"id": [99]})
+    if inherit:
+        lance.write_dataset(previous, uri, data_storage_version=old_version)
+    files_before = {path for path in uri.rglob("*") if path.is_file()}
+
+    class UnexpectedProgress(NoopFragmentWriteProgress):
+        def begin(self, fragment, **kwargs):
+            raise AssertionError("format rejection must precede fragment writing")
+
+    set_write_progress(UnexpectedProgress())
+    expected_version = re.escape(old_version)
+    message = rf"require data storage version 2\.1 or later, got {expected_version}"
+    with pytest.raises(OSError, match=message):
+        lance.write_dataset(
+            _n_jobs_table(num_rows),
+            uri,
+            mode="overwrite",
+            n_jobs=2,
+            data_storage_version=None if inherit else old_version,
+        )
+
+    assert {path for path in uri.rglob("*") if path.is_file()} == files_before
+    if inherit:
+        ds = lance.dataset(uri)
+        assert ds.version == 1
+        assert ds.data_storage_version == old_version
+        assert ds.to_table() == previous
+    else:
+        with pytest.raises(ValueError, match="was not found"):
+            lance.dataset(uri)
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])

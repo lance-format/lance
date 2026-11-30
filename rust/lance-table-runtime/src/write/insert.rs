@@ -166,9 +166,7 @@ impl<'a> InsertBuilder<'a> {
         stream: SendableRecordBatchStream,
         schema: Schema,
     ) -> Result<Table> {
-        let (transaction, context) = self
-            .write_uncommitted_streams(stream, schema, Vec::new())
-            .await?;
+        let (transaction, context) = self.write_uncommitted_streams(stream, schema, None).await?;
         self.do_commit(&context, transaction).await
     }
 
@@ -210,7 +208,7 @@ impl<'a> InsertBuilder<'a> {
             .map(StreamingWriteSource::into_stream)
             .collect();
         let (transaction, context) = self
-            .write_uncommitted_streams(stream, schema, additional_streams)
+            .write_uncommitted_streams(stream, schema, Some(additional_streams))
             .await?;
         self.do_commit(&context, transaction).await
     }
@@ -299,8 +297,7 @@ impl<'a> InsertBuilder<'a> {
         }
         let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
         let (stream, schema) = StreamingWriteSource::into_stream_and_schema(reader).await?;
-        self.write_uncommitted_streams(stream, schema, Vec::new())
-            .await
+        self.write_uncommitted_streams(stream, schema, None).await
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -311,9 +308,7 @@ impl<'a> InsertBuilder<'a> {
         source: impl StreamingWriteSource,
     ) -> Result<Transaction> {
         let (stream, schema) = source.into_stream_and_schema().await?;
-        let (transaction, _) = self
-            .write_uncommitted_streams(stream, schema, Vec::new())
-            .await?;
+        let (transaction, _) = self.write_uncommitted_streams(stream, schema, None).await?;
         Ok(transaction)
     }
 
@@ -321,10 +316,22 @@ impl<'a> InsertBuilder<'a> {
         &self,
         stream: SendableRecordBatchStream,
         schema: Schema,
-        additional_streams: Vec<SendableRecordBatchStream>,
+        additional_streams: Option<Vec<SendableRecordBatchStream>>,
     ) -> Result<(Transaction, WriteContext<'_>)> {
         // Resolve the destination once for fragment staging and final publication.
         let mut context = Box::pin(self.resolve_context()).await?;
+        // An empty list of additional streams still carries the format requirement.
+        if additional_streams.is_some()
+            && matches!(
+                context.storage_version,
+                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
+            )
+        {
+            return Err(Error::invalid_input(format!(
+                "Partitioned writes require data storage version 2.1 or later, got {}",
+                context.storage_version
+            )));
+        }
 
         info!(
             target: TRACE_DATASET_EVENTS,
@@ -369,6 +376,7 @@ impl<'a> InsertBuilder<'a> {
                 },
             ))
         };
+        let additional_streams = additional_streams.unwrap_or_default();
         let (written_fragments, written_schema) = if additional_streams.is_empty() {
             write_partition(stream, target_base_info).await?
         } else {

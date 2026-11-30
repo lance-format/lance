@@ -5979,13 +5979,14 @@ def write_dataset(
         object stores.
     n_jobs: int, optional, default None
         Maximum number of partitions written concurrently. Values greater than
-        one support an in-memory ``pyarrow.Table`` with ``mode="overwrite"``.
-        The table is split into nonempty contiguous partitions and committed
-        as a single version, using the same conflict detection as a sequential
-        overwrite. A partition failure aborts the write before publication.
-        Lance attempts to remove the staged data files before returning the write
-        error. ``None`` and ``1`` use sequential writing. Unsupported inputs,
-        modes, and option combinations raise an error.
+        one require an in-memory ``pyarrow.Table``, ``mode="overwrite"``, and an
+        effective data storage version of 2.1 or later. These requirements apply
+        to empty and single-row tables as well. The table is split into nonempty
+        contiguous partitions and committed as a single version, using the same
+        conflict detection as a sequential overwrite. A partition failure aborts
+        the write before publication. Lance attempts to remove the staged data
+        files before returning the write error. ``None`` and ``1`` use sequential
+        writing. Unsupported inputs, modes, and option combinations raise an error.
     data_cache_bytes : int, optional
         Total bytes to buffer for column data before writing pages. The budget
         is divided evenly across top-level columns. If not set, the current
@@ -6012,10 +6013,9 @@ def write_dataset(
         shared.
     data_storage_version: optional, str, default None
         The version of the data storage format to use. Newer versions are more
-        efficient but require newer versions of lance to read. For create and
-        overwrite, None uses the latest stable version. For append, None uses
-        the dataset's default write version; an explicit V2 version applies
-        only to new files and does not change that default.
+        efficient but require newer versions of Lance to read. ``None`` inherits
+        the existing dataset's write version or uses the default format for a
+        new dataset. On append, an explicit V2 version applies only to new files.
     use_legacy_format : optional, bool, default None
         Deprecated method for setting the data storage version. Use the
         `data_storage_version` parameter instead.
@@ -6318,7 +6318,7 @@ def write_dataset(
     elif not isinstance(uri, str):
         raise TypeError(f"dest must be a str, Path, or LanceDataset. Got {type(uri)}")
 
-    if partition_readers:
+    if n_jobs > 1:
         inner_ds = _write_dataset(
             reader, uri, params, additional_readers=partition_readers[1:]
         )
