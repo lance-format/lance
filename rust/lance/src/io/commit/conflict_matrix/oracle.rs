@@ -221,3 +221,38 @@ fn metadata_lines(dataset: &Dataset) -> Vec<String> {
     ));
     lines
 }
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::record_batch;
+    use lance_index::IndexType;
+    use lance_index::scalar::ScalarIndexParams;
+
+    use super::content;
+    use crate::dataset::InsertBuilder;
+    use crate::index::DatasetIndexExt;
+
+    #[tokio::test]
+    async fn content_distinguishes_a_missing_index() {
+        let data = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+        let mut dataset = InsertBuilder::new("memory://")
+            .execute(vec![data])
+            .await
+            .unwrap();
+        let without_index = content(&dataset).await;
+
+        dataset
+            .create_index(
+                &["a"],
+                IndexType::Scalar,
+                Some("a_idx".to_string()),
+                &ScalarIndexParams::new("btree".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let with_index = content(&dataset).await;
+
+        assert_ne!(with_index, without_index);
+    }
+}
