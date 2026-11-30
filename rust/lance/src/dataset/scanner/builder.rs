@@ -12,9 +12,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::AsArray;
-use arrow_array::{Array, types::Float32Type};
+use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, types::Float32Type};
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use arrow_select::concat::concat;
 use chrono::Utc;
 use datafusion::common::DFSchema;
 use datafusion::logical_expr::{Expr, ScalarUDF, lit};
@@ -41,11 +40,12 @@ use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use uuid::Uuid;
 
-use crate::dataset::Dataset;
 use crate::dataset::fragment_slice::FragmentSlice;
+use crate::dataset::{Dataset, versions};
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
 use crate::io::exec::knn::QUERY_INDEX_COL;
+use crate::io::exec::utils::{estimated_batching_bytes_per_row, schema_fixes_width};
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
@@ -592,6 +592,9 @@ impl Scanner {
 
     /// Set the target batch size in bytes.
     ///
+    /// Without an explicit batching setting, V2.1+ scans target 16 MiB for
+    /// projections estimated to exceed that size at the default row count.
+    ///
     /// When set, the scanner will produce batches whose total size in bytes
     /// is approximately this value. When a row-based `batch_size` is also set,
     /// both limits apply and the one reached first determines the batch size.
@@ -817,15 +820,38 @@ impl Scanner {
         matches!(vector_type, DataType::FixedSizeList(_, _))
             && matches!(
                 query_type,
-                DataType::List(_) | DataType::FixedSizeList(_, _)
+                DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
             )
+    }
+
+    fn flatten_list_query<O: OffsetSizeTrait>(
+        query: &GenericListArray<O>,
+        column: &str,
+        dim: usize,
+    ) -> Result<ArrayRef> {
+        let offsets = query.value_offsets();
+        for (index, bounds) in offsets.windows(2).enumerate() {
+            let query_dim = bounds[1] - bounds[0];
+            if query_dim.to_usize() != Some(dim) {
+                return Err(Error::invalid_input(format!(
+                    "query dim({query_dim:?}) doesn't match the column {column} vector dim({dim}) at query index {index}"
+                )));
+            }
+        }
+        let (Some(start), Some(end)) = (offsets[0].to_usize(), offsets[query.len()].to_usize())
+        else {
+            return Err(Error::invalid_input(format!(
+                "query offsets for column {column} do not fit in usize"
+            )));
+        };
+        Ok(query.values().slice(start, end - start))
     }
 
     /// Find up to k nearest neighbors within the vector column.
     ///
     /// The query can be a Float16Array, Float32Array, Float64Array, UInt8Array,
-    /// or a ListArray/FixedSizeListArray of the above types. A suitable vector index
-    /// is used when available; otherwise the search uses flat KNN.
+    /// or a ListArray, LargeListArray, or FixedSizeListArray of the above types.
+    /// A suitable vector index is used when available; otherwise the search uses flat KNN.
     ///
     /// [`Self::with_fragments`] defines the search scope with either SQL filtering
     /// strategy. It and [`Self::with_index_segments`] can be configured before or after
@@ -841,57 +867,30 @@ impl Scanner {
                 "Query vector must have non-zero length".to_string(),
             ));
         }
-        // make sure the field exists
+        if q.null_count() != 0 {
+            return Err(Error::invalid_input(
+                "Query vectors must be non-null".to_string(),
+            ));
+        }
         let (vector_type, element_type) = get_vector_type(self.dataset.schema(), column)?;
         let dim = get_vector_dim(self.dataset.schema(), column)?;
-        let query_type = q.data_type().clone();
-
-        let (q, query_count) = match &query_type {
-            DataType::List(_) | DataType::FixedSizeList(_, _) => {
-                if let Some(list_array) = q.as_list_opt::<i32>() {
-                    for i in 0..list_array.len() {
-                        let vec = list_array.value(i);
-                        if vec.len() != dim {
-                            return Err(Error::invalid_input(format!(
-                                "query dim({}) doesn't match the column {} vector dim({})",
-                                vec.len(),
-                                column,
-                                dim,
-                            )));
-                        }
-                    }
-                    // A list-like query against a multivector column is one multivector query.
-                    // The same list-like query against a fixed-size vector column is a batch
-                    // of single-vector queries.
-                    let query_count = if matches!(vector_type, DataType::List(_)) {
-                        1
-                    } else {
-                        list_array.len()
-                    };
-                    let offsets = list_array.value_offsets();
-                    let start = offsets[0] as usize;
-                    let end = offsets[list_array.len()] as usize;
-                    (list_array.values().slice(start, end - start), query_count)
-                } else {
-                    let fsl = q.as_fixed_size_list();
-                    if fsl.value_length() as usize != dim {
-                        return Err(Error::invalid_input(format!(
-                            "query dim({}) doesn't match the column {} vector dim({})",
-                            fsl.value_length(),
-                            column,
-                            dim,
-                        )));
-                    }
-                    // A list-like query against a multivector column is one multivector query.
-                    // The same list-like query against a fixed-size vector column is a batch
-                    // of single-vector queries.
-                    let query_count = if matches!(vector_type, DataType::List(_)) {
-                        1
-                    } else {
-                        fsl.len()
-                    };
-                    (fsl.values().clone(), query_count)
+        let is_batch_nearest = Self::is_batch_nearest_query(&vector_type, q.data_type());
+        let query_count = if is_batch_nearest { q.len() } else { 1 };
+        let q = match q.data_type() {
+            DataType::List(_) => Self::flatten_list_query(q.as_list::<i32>(), column, dim)?,
+            DataType::LargeList(_) => Self::flatten_list_query(q.as_list::<i64>(), column, dim)?,
+            DataType::FixedSizeList(_, _) => {
+                let fsl = q.as_fixed_size_list();
+                if fsl.value_length() as usize != dim {
+                    return Err(Error::invalid_input(format!(
+                        "query dim({}) doesn't match the column {} vector dim({})",
+                        fsl.value_length(),
+                        column,
+                        dim,
+                    )));
                 }
+                // Fixed-size list slicing also slices the child values.
+                fsl.values().clone()
             }
             _ => {
                 if q.len() != dim {
@@ -902,11 +901,15 @@ impl Scanner {
                         dim,
                     )));
                 }
-                (q.slice(0, q.len()), 1)
+                q.slice(0, q.len())
             }
         };
+        if q.null_count() != 0 {
+            return Err(Error::invalid_input(
+                "Query vector values must be non-null".to_string(),
+            ));
+        }
 
-        let is_batch_nearest = Self::is_batch_nearest_query(&vector_type, &query_type);
         if is_batch_nearest && self.dataset.schema().field(QUERY_INDEX_COL).is_some() {
             return Err(Error::invalid_input(format!(
                 "batch nearest neighbor search cannot be used on datasets with column '{QUERY_INDEX_COL}'"
@@ -1078,8 +1081,8 @@ impl Scanner {
 
     /// Set the beam width used when searching an HNSW graph.
     ///
-    /// Defaults to `1.5 * k * refine_factor`, floored at
-    /// [`lance_index::vector::hnsw::builder::DEFAULT_MIN_EF`].
+    /// Defaults to `1.5 * k * refine_factor` with a partition-size dependent
+    /// floor, up to 256 for million-row graphs.
     pub fn ef(&mut self, ef: usize) -> &mut Self {
         if let Some(q) = self.nearest.as_mut() {
             q.ef = Some(ef);
@@ -1186,7 +1189,9 @@ impl Scanner {
         }
         validate_distance_type_for(metric, &DataType::Float32)?;
         let query_element_type = match query.data_type() {
-            DataType::List(field) | DataType::FixedSizeList(field, _) => field.data_type(),
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _) => field.data_type(),
             data_type => data_type,
         };
         if query_element_type != &DataType::Float32 {
@@ -1215,22 +1220,12 @@ impl Scanner {
             )));
         }
 
-        // Respect offsets when a caller passes a slice of a batch query array.
-        let vectors = if let Some(list) = query.as_list_opt::<i32>() {
-            (0..list.len()).map(|i| list.value(i)).collect::<Vec<_>>()
-        } else if let Some(list) = query.as_fixed_size_list_opt() {
-            (0..list.len()).map(|i| list.value(i)).collect::<Vec<_>>()
-        } else {
-            vec![query.slice(0, query.len())]
-        };
-        let key = concat(
-            &vectors
-                .iter()
-                .map(|value| value.as_ref())
-                .collect::<Vec<_>>(),
-        )?;
+        let key = validation
+            .nearest
+            .ok_or_else(|| Error::internal("Validated refinement query is missing".to_string()))?
+            .key;
         let values = key.as_primitive::<Float32Type>();
-        if values.null_count() > 0 || values.values().iter().any(|value| !value.is_finite()) {
+        if values.values().iter().any(|value| !value.is_finite()) {
             return Err(Error::invalid_input(
                 "refine_q must contain only finite, non-null values".to_string(),
             ));
@@ -1490,6 +1485,44 @@ impl Scanner {
         self
     }
 
+    // Keep narrow scans on their row batching path. For wide projections, the
+    // byte target flows through decoding, split-column reads and late takes.
+    fn automatic_batch_size_bytes(&self) -> Option<u64> {
+        const TARGET_BYTES: u64 = 16 * 1024 * 1024;
+        if self.strict_batch_size
+            || self.batch_size.is_some()
+            || get_default_batch_size().is_some()
+            || !versions::supports_byte_bounded_decode(
+                self.dataset
+                    .manifest()
+                    .data_storage_format
+                    .lance_file_format(),
+            )
+        {
+            return None;
+        }
+        let schema = self.projection_plan.physical_projection.to_arrow_schema();
+        if schema.fields().is_empty() {
+            return None;
+        }
+        // A filtered scan may gather its projected values after reading the
+        // matching keys. Seeded variable widths cannot size those gathers.
+        if !self.filter.is_none()
+            && schema
+                .fields()
+                .iter()
+                .any(|field| !schema_fixes_width(field.data_type()))
+        {
+            return None;
+        }
+        let row_width = estimated_batching_bytes_per_row(&schema, self.dataset.schema());
+        // A materialized blob has no reliable width.
+        let rows = self.get_batch_size() as f64;
+        row_width
+            .is_none_or(|width| width * rows > TARGET_BYTES as f64)
+            .then_some(TARGET_BYTES)
+    }
+
     /// Compute the resolved file reader options, merging the scanner's explicit
     /// `file_reader_options`, the dataset-level defaults, and the `batch_size_bytes`
     /// setting.
@@ -1501,17 +1534,16 @@ impl Scanner {
                 .as_deref()
                 .cloned()
         });
-        match (base, self.batch_size_bytes) {
-            (Some(mut opts), Some(bsb)) => {
-                opts.batch_size_bytes = Some(bsb);
-                Some(opts)
-            }
-            (Some(opts), None) => Some(opts),
-            (None, Some(bsb)) => Some(FileReaderOptions {
-                batch_size_bytes: Some(bsb),
-                ..Default::default()
-            }),
-            (None, None) => None,
+        let budget = self
+            .batch_size_bytes
+            .or_else(|| base.as_ref().and_then(|options| options.batch_size_bytes))
+            .or_else(|| self.automatic_batch_size_bytes());
+        if let Some(budget) = budget {
+            let mut options = base.unwrap_or_default();
+            options.batch_size_bytes = Some(budget);
+            Some(options)
+        } else {
+            base
         }
     }
 
