@@ -334,6 +334,7 @@ pub fn classify(
         | Operation::CreateIndex { .. }
         | Operation::DataOverlay { .. }
         | Operation::Clone { .. }
+        | Operation::Noop
         | Operation::Unknown { .. } => Err(Error::not_supported(
             "Tagged FRI history maintenance is not implemented for this operation; upgrade to a writer supporting tagged histories",
         )),

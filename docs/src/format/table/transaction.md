@@ -625,6 +625,73 @@ An UpdateBases operation only modifies the base paths. As a result, it only conf
 UpdateBases operations and even then only conflicts if the two operations have base paths with the
 same id, name, or path.
 
+### Noop
+
+Advances the table version without changing the table's logical contents.
+
+Some maintenance work is recorded by the act of committing rather than by what the operation
+carries. Landing a deferred index remap, recomputing a manifest's fragment encoding, or advancing
+the version so an already-loaded reader reopens into it all need a new version with nothing else
+asked for. Before this operation existed, the only way to express that was an empty `Delete` with
+a predicate of `false`, which commits an `Operation::Delete` carrying no updated or deleted
+fragments. That worked but read as a deletion in the transaction history and forced every
+conflict resolver to classify it as one.
+
+<details>
+<summary>Noop protobuf message</summary>
+
+```protobuf
+%%% proto.message.Noop %%%
+```
+
+</details>
+
+The message carries no fields.
+
+#### What a Noop Commit Promises
+
+A Noop commit leaves the table's logical contents unchanged: the same rows in the same fragments,
+the same schema, the same indices over the same rows, the same config and table metadata. A reader
+that reopens the new version sees the parent's table, and a take or scan over it returns the same
+rows with the same row ids.
+
+It does **not** promise that the manifest's bytes are identical. Committing is when Lance performs
+deferred metadata maintenance, and that work is part of the commit path rather than of any
+particular operation. Two examples:
+
+* a fragment recorded without `physical_rows`, or a data file recorded without its size, is filled
+  in by reading it;
+* an index segment whose `fragment_bitmap` is missing or overlaps another segment of the same index
+  has the bitmap recomputed.
+
+Both change persisted manifest metadata while leaving what a reader sees untouched. A Noop commit
+is therefore the operation that asks for a version bump and permits this maintenance, not one that
+forbids it.
+
+#### Noop on Rebase
+
+That maintenance is derived from the manifest the commit actually lands on, not from the version
+the writer read. A Noop commit that is rebased onto a newer version therefore repairs the newer
+manifest, and may produce different metadata than the same commit would have produced on its read
+version. What a reader sees does not change either way, which is what makes the rebase safe.
+
+#### Noop Compatibility
+
+The operation claims no coordinate and changes no data, so it introduces no conflict of its own:
+a commit carrying it can neither invalidate a concurrent operation nor be invalidated by one. Two
+Noop commits do not conflict with each other either, since neither invalidates the other's result.
+
+#### Implementation Status
+
+This revision defines the arm; it does not implement the commit path. A writer that emits a Noop
+transaction cannot commit it yet, and a reader that does not know the arm treats it as unknown.
+Both behaviours are deliberate: a writer should not be able to publish a version whose documented
+semantics the current code does not honour, and a no-op commit that silently succeeded would be
+indistinguishable from a lost write.
+
+The commit path, and the conflict rules that follow from "introduces no conflict of its own", are
+specified by the implementation that adopts this arm.
+
 ## Action-Based Transactions (Transaction V2)
 
 !!! note "Readers before v14.0.0 fail on a `CompositeOperation`"
