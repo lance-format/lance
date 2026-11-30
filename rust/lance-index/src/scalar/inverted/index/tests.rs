@@ -96,12 +96,13 @@ async fn write_single_partition_index(
         .await?;
     writer.finish_with_metadata(metadata).await?;
 
-    InvertedIndex::load(
-        store,
-        None,
-        &LanceCache::no_cache(),
-        results_are_row_addresses,
-    )
+    let cache = LanceCache::no_cache();
+    let load = InvertedIndex::load(store, None, &cache);
+    if results_are_row_addresses {
+        load
+    } else {
+        load.in_legacy_row_id_domain()
+    }
     .await
 }
 

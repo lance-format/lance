@@ -757,14 +757,9 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let results_are_row_addresses = index_version >= INVERTED_ROW_ADDR_DOMAIN_VERSION;
-        let index = InvertedIndex::load(
-            index_store,
-            frag_reuse_index,
-            cache,
-            results_are_row_addresses,
-        )
-        .await?;
+        let index = InvertedIndex::load(index_store, frag_reuse_index, cache)
+            .in_domain_of_version(index_version)
+            .await?;
         let details = index_details.to_msg::<pbold::InvertedIndexDetails>()?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
@@ -788,14 +783,9 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         frag_reuse_index: Option<Arc<dyn BatchRowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let results_are_row_addresses = index_version >= INVERTED_ROW_ADDR_DOMAIN_VERSION;
-        let index = InvertedIndex::load_with_remapping(
-            index_store,
-            frag_reuse_index,
-            cache,
-            results_are_row_addresses,
-        )
-        .await?;
+        let index = InvertedIndex::load_with_remapping(index_store, frag_reuse_index, cache)
+            .in_domain_of_version(index_version)
+            .await?;
         let details = index_details.to_msg::<pbold::InvertedIndexDetails>()?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
