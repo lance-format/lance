@@ -19,7 +19,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::{self, OpenedFileReader};
 use lance_file::writer as current_writer;
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use lance_io::{ReadBatchParams, object_store::ObjectStore};
 use lance_table::format::SelfDescribingFileReader;
@@ -171,23 +171,13 @@ impl LanceIndexStore {
     /// Read exactly the admitted file range into owned memory. The returned reader
     /// has no object-store or session-cache reference and decodes only requested ranges.
     pub async fn buffer_index_file(&self, name: &str, size: usize) -> Result<BufferedIndexFile> {
-        let path = self.index_file_path(name)?;
-        let file = self
-            .scheduler
-            .open_file_with_priority(&path, self.io_priority, &CachedFileSize::new(size as u64))
-            .await?;
-        let metadata = self
-            .metadata_cache
-            .get_or_insert_with_key(IndexFileMetadataKey { path: &path }, || {
-                CurrentFileReader::read_all_metadata(&file)
-            })
-            .await?;
-        if metadata.file_size() != size as u64 {
-            return Err(Error::corrupt_file(
-                path,
-                "index file length disagrees with metadata",
+        if size == 0 {
+            return Err(Error::invalid_input(
+                "a covering file fill requires a known positive size",
             ));
         }
+        let path = self.index_file_path(name)?;
+        let (file, metadata) = self.covering_file_metadata(&path, size as u64).await?;
         let bytes = file.submit_single(0..size as u64, 0).await?;
         if bytes.len() != size {
             return Err(Error::corrupt_file(path, "incomplete encoded index file"));
@@ -209,6 +199,65 @@ impl LanceIndexStore {
             reader: Arc::new(CurrentIndexReader(reader)),
             encoded_size: size,
         })
+    }
+
+    /// Open a current-format covering file for point reads. A zero inventory size
+    /// means the stored length is unavailable.
+    pub async fn open_covering_index_file(
+        &self,
+        name: &str,
+        size: u64,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let path = self.index_file_path(name)?;
+        let (file, metadata) = self.covering_file_metadata(&path, size).await?;
+        let options = FileReaderOptions::default();
+        let io = LanceEncodingsIo::new(file).with_read_chunk_size(options.read_chunk_size);
+        let reader = CurrentFileReader::try_open_with_file_metadata(
+            Arc::new(io),
+            path,
+            None,
+            Arc::default(),
+            metadata,
+            &self.metadata_cache,
+            options,
+        )
+        .await?;
+        Ok(Arc::new(CurrentIndexReader(reader)))
+    }
+
+    async fn covering_file_metadata(
+        &self,
+        path: &Path,
+        size: u64,
+    ) -> Result<(FileScheduler, Arc<CachedFileMetadata>)> {
+        // The inventory is an admission hint. Validate it against storage before
+        // deriving any byte ranges or allocations from it, including on cache hits
+        // for the footer. Small-file GETs validate the length before reading the body.
+        let reader = if size == 0 {
+            self.object_store.open(path).await?
+        } else {
+            self.object_store
+                .open_with_expected_size(path, size)
+                .await?
+        };
+        let actual_size = reader.size().await? as u64;
+        let file = self
+            .scheduler
+            .open_reader(reader.into())
+            .with_priority(self.io_priority);
+        let metadata = self
+            .metadata_cache
+            .get_or_insert_with_key(IndexFileMetadataKey { path }, || {
+                CurrentFileReader::read_all_metadata(&file)
+            })
+            .await?;
+        if metadata.file_size() != actual_size {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                "index file length disagrees with cached metadata",
+            ));
+        }
+        Ok((file, metadata))
     }
 
     fn index_file_path(&self, name: &str) -> Result<Path> {
@@ -1088,6 +1137,64 @@ mod tests {
         writer.write_record_batch(batch.clone()).await.unwrap();
         writer.finish().await.unwrap();
         batch
+    }
+
+    #[tokio::test]
+    async fn covering_index_file_validates_inventory_before_scheduling_ranges() -> Result<()> {
+        let tempdir = TempDir::default();
+        let (_, store) = concrete_test_store(&tempdir);
+        let name = "covering.lance";
+        let batch = write_int_index_file(&store, name).await;
+        let size = std::fs::metadata(tempdir.std_path().join(name))?.len() as usize;
+
+        for warm_metadata in [false, true] {
+            if warm_metadata {
+                let buffered = store.buffer_index_file(name, size).await?;
+                assert_eq!(
+                    buffered.reader().read_range(5..8, None).await?,
+                    batch.slice(5, 3)
+                );
+            }
+            let before = store.scheduler.stats();
+            for wrong_size in [1, size - 1, size + 1, usize::MAX] {
+                let fill_error = store
+                    .buffer_index_file(name, wrong_size)
+                    .await
+                    .err()
+                    .unwrap();
+                let demand_error = store
+                    .open_covering_index_file(name, wrong_size as u64)
+                    .await
+                    .err()
+                    .unwrap();
+                for error in [fill_error, demand_error] {
+                    assert!(
+                        matches!(error.find_root(), Error::InvalidInput { .. }),
+                        "{error}"
+                    );
+                }
+            }
+            assert_eq!(store.scheduler.stats().requests, before.requests);
+        }
+
+        // A missing size can still serve winners from the actual file on demand.
+        let reader = store.open_covering_index_file(name, 0).await?;
+        assert_eq!(reader.read_range(5..8, None).await?, batch.slice(5, 3));
+        assert!(store.buffer_index_file(name, 0).await.is_err());
+
+        // Removal after a successful open must be visible even with a cached footer.
+        std::fs::remove_file(tempdir.std_path().join(name))?;
+        let fill_error = store.buffer_index_file(name, size).await.err().unwrap();
+        assert!(fill_error.is_not_found(), "{fill_error}");
+        for hint in [0, size as u64, u64::MAX] {
+            let error = store
+                .open_covering_index_file(name, hint)
+                .await
+                .err()
+                .unwrap();
+            assert!(error.is_not_found(), "{error}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

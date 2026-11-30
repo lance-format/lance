@@ -7437,8 +7437,10 @@ def test_fts_covering_projection_without_table_reads(tmp_path, cache_bytes):
         assert filtered.to_table()["id"].to_pylist() == ["Å"]
     wide = ds.scanner(columns=["tenant", "extra"], full_text_query=query, limit=2)
     assert "FtsCoveringExec" not in wide.explain_plan()
-    assert wide.to_table().select(["tenant", "extra"]).equals(
-        rows.select(["tenant", "extra"]).take(reference["_rowid"])
+    assert (
+        wide.to_table()
+        .select(["tenant", "extra"])
+        .equals(rows.select(["tenant", "extra"]).take(reference["_rowid"]))
     )
 
     # A fresh session cannot satisfy a fragment Take once these files are offline.
@@ -7487,6 +7489,18 @@ def test_fts_covering_empty_declaration(tmp_path, columns):
     assert ds.to_table(columns=["id"], full_text_query="alpha")["id"].to_pylist() == [7]
 
 
+def test_fts_covering_untrained_index_optimization(tmp_path):
+    ds = lance.write_dataset(pa.table({"text": ["alpha"], "id": ["a"]}), tmp_path)
+    ds.create_scalar_index("text", "FTS", covering_columns=["id"], train=False)
+    assert ds.describe_indices()[0].segments[0].covering_fields
+    ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=0)
+    (tmp_path / "data").rename(tmp_path / "offline")
+    ds = lance.dataset(tmp_path, session=lance.Session())
+    assert ds.to_table(columns=["id"], full_text_query="alpha")["id"].to_pylist() == [
+        "a"
+    ]
+
+
 def test_fts_covering_payload_is_optional_for_scoring(tmp_path):
     ds = lance.write_dataset(
         pa.table(
@@ -7520,6 +7534,9 @@ def test_fts_covering_payload_is_optional_for_scoring(tmp_path):
             payloads[schema.names[0]] = path
     assert set(payloads) == {"id", "tenant"}
     payloads["id"].unlink()
+    ds = lance.dataset(tmp_path, session=lance.Session(index_cache_size_bytes=0))
+    fallback = ds.to_table(columns=["id"], full_text_query=MatchQuery("beta", "text"))
+    assert fallback["id"].to_pylist() == ["beta-id"]
     (tmp_path / "data").rename(tmp_path / "offline")
     ds = lance.dataset(tmp_path, session=lance.Session())
     for term, value in [("alpha", b"\x00\xff"), ("beta", None)]:
@@ -7551,7 +7568,6 @@ def test_fts_covering_lifecycle(tmp_path, stable):
     )
     ds.create_scalar_index("text", "INVERTED", covering_columns=["id", "allowed"])
     original = ds.version
-    ds.delete("id = 'gone'")
     appended = pa.table({"text": ["shared tail"], "id": ["new"], "allowed": [True]})
     ds = lance.write_dataset(appended, tmp_path, mode="append")
 
@@ -7565,9 +7581,10 @@ def test_fts_covering_lifecycle(tmp_path, stable):
         )
         return sorted(result["id"].to_pylist())
 
-    assert visible_ids(ds) == ["new", "old"]
+    assert visible_ids(ds) == ["gone", "new", "old"]
     ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=0)
     assert len(ds.describe_indices()[0].segments) == 2
+    ds.delete("id = 'gone'")
     assert visible_ids(ds) == ["new", "old"]
 
     # Rewrite only the carrying column, preserving the fragment and row ID.

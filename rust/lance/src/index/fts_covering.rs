@@ -47,7 +47,7 @@ use crate::{
 const COVERING_FIELD_IDS: &str = "covering_field_ids";
 const FILE_PREFIX: &str = "fts_covering_v1_";
 
-pub(crate) fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
+pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
         let field = dataset
@@ -140,7 +140,7 @@ fn file_name(fragment: &Fragment, id: i32) -> Option<String> {
     ))
 }
 
-pub(crate) fn stored_fields(segment: &IndexMetadata) -> Option<&[i32]> {
+pub fn stored_fields(segment: &IndexMetadata) -> Option<&[i32]> {
     let details = segment.index_details.as_deref()?;
     (!segment.covering_fields.is_empty()
         && lance_index::scalar::inverted::is_inverted_details_type(&details.type_url))
@@ -193,7 +193,7 @@ fn population(segment: &IndexMetadata, dataset: &Dataset) -> Option<String> {
     Some(digest.finalize().to_hex().to_string())
 }
 
-pub(crate) fn record_population(segment: &mut IndexMetadata, dataset: &Dataset) {
+pub fn record_population(segment: &mut IndexMetadata, dataset: &Dataset) {
     if stored_fields(segment).is_none() {
         return;
     }
@@ -207,7 +207,7 @@ pub(crate) fn record_population(segment: &mut IndexMetadata, dataset: &Dataset) 
     }
 }
 
-pub(crate) fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
+pub fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
     stored_fields(segment).is_some()
         && !segment
             .metadata
@@ -219,7 +219,7 @@ pub(crate) fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
 /// Rebuild the postings and their payload from exactly the same pinned population.
 /// Remap and incremental recovery both need a *committed* segment, whereas a
 /// fragment-restricted inverted build initially emits distributed staging files.
-pub(crate) async fn rebuild_segment(
+pub async fn rebuild_segment(
     dataset: &Dataset,
     reference: &IndexMetadata,
     fragments: RoaringBitmap,
@@ -272,7 +272,7 @@ pub(crate) async fn rebuild_segment(
     Ok(segment)
 }
 
-pub(crate) async fn write_fields(
+pub async fn write_fields(
     dataset: &Dataset,
     uuid: Uuid,
     ids: &[i32],
@@ -569,7 +569,10 @@ impl Payload {
             None => {
                 let store =
                     LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
-                match store.open_index_file(&file.path).await {
+                match store
+                    .open_covering_index_file(&file.path, file.size_bytes)
+                    .await
+                {
                     Ok(reader) => reader,
                     Err(e) if e.is_not_found() => return Ok(None),
                     Err(e) => return Err(e),
@@ -793,7 +796,7 @@ impl PayloadFiles {
 }
 
 #[derive(Debug)]
-pub(crate) struct FtsCoveringExec {
+pub struct FtsCoveringExec {
     input: Arc<dyn ExecutionPlan>,
     payload: Arc<Payload>,
     properties: Arc<PlanProperties>,
