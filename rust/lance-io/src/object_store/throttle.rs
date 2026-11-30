@@ -39,9 +39,9 @@ use object_store::client::{
 };
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-    UploadPart,
+    CopyMode, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result as OSResult, UploadPart,
 };
 use rand::Rng;
 use tokio::sync::Mutex;
@@ -469,6 +469,18 @@ impl OperationThrottle {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = OSResult<T>>,
     {
+        self.throttled_with_retry(f, is_throttle_error).await
+    }
+
+    async fn throttled_with_retry<T, F, Fut>(
+        &self,
+        f: F,
+        is_retryable: impl Fn(&object_store::Error) -> bool,
+    ) -> OSResult<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = OSResult<T>>,
+    {
         for attempt in 0..=self.max_retries {
             self.acquire_token().await;
             let result = f().await;
@@ -492,7 +504,7 @@ impl OperationThrottle {
             self.update_bucket_rate(new_rate).await;
 
             match &result {
-                Err(err) if is_throttle_error(err) && attempt < self.max_retries => {
+                Err(err) if is_retryable(err) && attempt < self.max_retries => {
                     let backoff_ms =
                         rand::rng().random_range(self.min_backoff_ms..=self.max_backoff_ms);
                     debug!(
@@ -501,7 +513,7 @@ impl OperationThrottle {
                         max_retries = self.max_retries,
                         backoff_ms,
                         error = %err,
-                        "Retrying after throttle error"
+                        "Retrying object store operation"
                     );
                     tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                     continue;
@@ -901,6 +913,23 @@ fn is_retryable_http_error(error: &HttpError) -> bool {
             | HttpErrorKind::Timeout
             | HttpErrorKind::Interrupted
     )
+}
+
+fn is_retryable_copy_error(error: &object_store::Error) -> bool {
+    if is_throttle_error(error) {
+        return true;
+    }
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    {
+        let mut source = std::error::Error::source(error);
+        while let Some(error) = source {
+            if let Some(error) = error.downcast_ref::<HttpError>() {
+                return is_retryable_http_error(error);
+            }
+            source = error.source();
+        }
+    }
+    false
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -1368,9 +1397,14 @@ impl ObjectStore for AimdThrottledStore {
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
-        self.write
-            .throttled(|| self.target.copy_opts(from, to, opts.clone()))
-            .await
+        let copy = || self.target.copy_opts(from, to, opts.clone());
+        if opts.mode == CopyMode::Overwrite {
+            self.write
+                .throttled_with_retry(copy, is_retryable_copy_error)
+                .await
+        } else {
+            self.write.throttled(copy).await
+        }
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
@@ -1384,6 +1418,14 @@ impl ObjectStore for AimdThrottledStore {
 mod tests {
     use super::*;
     use crate::object_store::StorageOptionsAccessor;
+    #[cfg(feature = "aws")]
+    use object_store::RetryConfig;
+    #[cfg(feature = "aws")]
+    use object_store::aws::{AmazonS3Builder, S3CopyIfNotExists};
+    #[cfg(feature = "aws")]
+    use std::pin::Pin;
+    #[cfg(feature = "aws")]
+    use std::task::{Context, Poll};
 
     #[test]
     fn test_shared_throttle_state_follows_store_identity() {
@@ -1425,6 +1467,154 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: x-ms-request-id: azure-request-id";
+
+    #[cfg(feature = "aws")]
+    #[derive(Debug)]
+    struct FailedCopyBody(Option<HttpError>);
+
+    #[cfg(feature = "aws")]
+    impl http_body::Body for FailedCopyBody {
+        type Data = Bytes;
+        type Error = HttpError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, HttpError>>> {
+            Poll::Ready(self.0.take().map(Err))
+        }
+    }
+
+    #[cfg(feature = "aws")]
+    #[derive(Clone, Debug)]
+    struct CopyResponseConnector {
+        requests: Arc<AtomicUsize>,
+        failures_remaining: Arc<AtomicUsize>,
+        error_kind: HttpErrorKind,
+        status: ::http::StatusCode,
+    }
+
+    #[cfg(feature = "aws")]
+    impl HttpConnector for CopyResponseConnector {
+        fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
+            Ok(HttpClient::new(self.clone()))
+        }
+    }
+
+    #[cfg(feature = "aws")]
+    #[async_trait]
+    impl HttpService for CopyResponseConnector {
+        async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            assert_eq!(request.method(), ::http::Method::PUT);
+            assert_eq!(request.headers()["x-amz-copy-source"], "bucket/source");
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            let failure = self
+                .failures_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok();
+            if failure && self.status.is_success() {
+                return Ok(::http::Response::builder()
+                    .status(self.status)
+                    .body(HttpResponseBody::new(FailedCopyBody(Some(HttpError::new(
+                        self.error_kind,
+                        std::io::Error::other("copy response body failed"),
+                    )))))
+                    .unwrap());
+            }
+            let (status, body) = if failure {
+                (
+                    self.status,
+                    "<Error><Code>AccessDenied</Code><Message>copy denied</Message></Error>",
+                )
+            } else {
+                (
+                    ::http::StatusCode::OK,
+                    "<CopyObjectResult><ETag>\"copied\"</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></CopyObjectResult>",
+                )
+            };
+            Ok(::http::Response::builder()
+                .status(status)
+                .body(HttpResponseBody::from(body.to_string()))
+                .unwrap())
+        }
+    }
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    #[rstest]
+    #[case::timeout(HttpErrorKind::Timeout, 1, CopyMode::Overwrite, false, true, 2)]
+    #[case::interrupted(HttpErrorKind::Interrupted, 1, CopyMode::Overwrite, false, true, 2)]
+    #[case::exhausted(HttpErrorKind::Timeout, 3, CopyMode::Overwrite, false, false, 3)]
+    #[case::decode(HttpErrorKind::Decode, 1, CopyMode::Overwrite, false, false, 1)]
+    #[case::conditional(HttpErrorKind::Timeout, 1, CopyMode::Create, false, false, 1)]
+    #[case::permission(HttpErrorKind::Timeout, 1, CopyMode::Overwrite, true, false, 1)]
+    async fn test_native_copy_response_body_retry(
+        #[case] error_kind: HttpErrorKind,
+        #[case] failures: usize,
+        #[case] mode: CopyMode,
+        #[case] denied: bool,
+        #[case] succeeds: bool,
+        #[case] expected_requests: usize,
+    ) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let target = AmazonS3Builder::new()
+            .with_bucket_name("bucket")
+            .with_region("us-east-1")
+            .with_skip_signature(true)
+            .with_copy_if_not_exists(S3CopyIfNotExists::Header(
+                "if-none-match".to_string(),
+                "*".to_string(),
+            ))
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .with_http_connector(CopyResponseConnector {
+                requests: Arc::clone(&requests),
+                failures_remaining: Arc::new(AtomicUsize::new(failures)),
+                error_kind,
+                status: if denied {
+                    ::http::StatusCode::FORBIDDEN
+                } else {
+                    ::http::StatusCode::OK
+                },
+            })
+            .build()
+            .unwrap();
+        let state = AimdThrottleState::new(AimdThrottleConfig {
+            max_retries: 2,
+            min_backoff_ms: 1,
+            max_backoff_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let throttled = AimdThrottledStore::new_with_state(Arc::new(target), state, true);
+        let result = throttled
+            .copy_opts(
+                &Path::from("source"),
+                &Path::from("destination"),
+                CopyOptions::new().with_mode(mode),
+            )
+            .await;
+        assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
+        if succeeds {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            if denied {
+                assert!(matches!(
+                    error,
+                    object_store::Error::PermissionDenied { .. }
+                ));
+                assert!(error.to_string().contains("AccessDenied"));
+            } else {
+                assert!(matches!(error, object_store::Error::Generic { .. }));
+                assert!(error.to_string().contains("copy response body failed"));
+            }
+        }
+    }
 
     fn make_generic_error(msg: &str) -> object_store::Error {
         object_store::Error::Generic {
