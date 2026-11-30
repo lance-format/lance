@@ -223,23 +223,40 @@ async fn remap_hnsw_partition<S: IvfSubIndex + 'static, Q: Quantization>(
     let storage = old_storage.remap(mapping)?;
     let graph = index.read_sub_index_batch(partition_id, None, None).await?;
 
-    let mut new_ids = Vec::with_capacity(old_storage.len());
+    let mut remapped_ids = Vec::with_capacity(old_storage.len());
     let mut num_kept = 0u32;
     for row_id in old_storage.row_ids() {
         if matches!(mapping.get(*row_id), Some(None)) {
-            new_ids.push(None);
+            remapped_ids.push(None);
         } else {
-            new_ids.push(Some(num_kept));
+            remapped_ids.push(Some(num_kept));
             num_kept += 1;
         }
     }
-    let num_deleted = old_storage.len() - num_kept as usize;
+    // The index opens through the fragment-reuse index, whose deletions
+    // `old_storage` already dropped while the graph on disk still holds every
+    // node. Compose both removals so the graph is repaired once instead of
+    // rebuilt.
+    let new_ids: Vec<Option<u32>> = match index
+        .dropped_row_positions(partition_id, old_storage.len(), None)
+        .await?
+    {
+        Some(loaded) => loaded
+            .into_iter()
+            .map(|position| position.and_then(|position| remapped_ids[position as usize]))
+            .collect(),
+        None => remapped_ids,
+    };
+    // A graph covering only a prefix of its storage keeps fewer nodes than the
+    // storage survivors and falls back to a rebuild for full coverage.
+    let num_kept = new_ids.iter().flatten().count();
+    let num_deleted = new_ids.len() - num_kept;
     // Repairing or rebuilding the graph scores rows pairwise, staged from the centroid.
     let staged = || match index.ivf_model().centroid(partition_id) {
         Some(centroid) => storage.clone().with_centroid(centroid.as_ref()),
         None => Ok(storage.clone()),
     };
-    if num_kept as usize == storage.len() {
+    if num_kept == storage.len() {
         let repaired = if num_deleted == 0 {
             remap_graph_batch(&graph, &new_ids)
         } else {
@@ -537,7 +554,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         let temp_dir_path = Path::from_filesystem_path(&temp_dir)?;
         let format_version = dataset_format_version(&dataset);
         Ok(Self {
-            store: dataset.object_store.as_ref().clone(),
+            store: dataset.table_state.object_store.as_ref().clone(),
             column,
             index_dir,
             distance_type,
@@ -606,7 +623,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         let temp_dir_path = Path::from_filesystem_path(&temp_dir)?;
         let format_version = dataset_format_version(&dataset);
         Ok(Self {
-            store: dataset.object_store.as_ref().clone(),
+            store: dataset.table_state.object_store.as_ref().clone(),
             column,
             index_dir,
             distance_type: ivf_index.metric_type(),
@@ -874,7 +891,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     .ivf_params
                     .as_ref()
                     .ok_or(Error::invalid_input("IVF build params not set"))?;
-                super::build_ivf_model(
+                // The merge replaces the model's loss with the shuffle's.
+                super::ivf::build_ivf_model_with_sample_loss(
                     dataset,
                     &self.column,
                     dim,
@@ -882,6 +900,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     ivf_params,
                     self.fragment_filter.as_deref(),
                     self.progress.clone(),
+                    super::ivf::SampleLoss::Skip,
                 )
                 .await
             }
@@ -3578,14 +3597,17 @@ pub(crate) fn index_type_string(sub_index: SubIndexType, quantizer: Quantization
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use arrow_array::{Array, Float32Array, NullArray};
+    use lance_core::utils::tokio::{limit_compute_concurrency, with_compute_concurrency};
     use lance_index::vector::flat::index::{FlatIndex, FlatQuantizer};
     use lance_index::vector::v3::shuffler::{
         ShufflePartition, ShufflePartitionWindow, ShufflePartitionWindowPlan,
     };
+    use tokio::sync::Notify;
 
     struct SingleBatchReader {
         batch: RecordBatch,
@@ -3625,6 +3647,7 @@ mod tests {
     struct WindowedBatchReader {
         batches: Vec<RecordBatch>,
         windows_read: Arc<AtomicUsize>,
+        first_window_gate: Option<Arc<Notify>>,
     }
 
     #[async_trait::async_trait]
@@ -3676,13 +3699,17 @@ mod tests {
             let plan = self.plan_partition_window(start_partition_id, max_decoded_bytes)?;
             self.windows_read.fetch_add(1, Ordering::Relaxed);
             if start_partition_id == 0 {
-                tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                    while self.windows_read.load(Ordering::Relaxed) < 2 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .map_err(|_| Error::internal("second partition window was not admitted"))?;
+                if let Some(gate) = &self.first_window_gate {
+                    gate.notified().await;
+                } else {
+                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        while self.windows_read.load(Ordering::Relaxed) < 2 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| Error::internal("second partition window was not admitted"))?;
+                }
             }
             let partitions = plan
                 .partition_range
@@ -3796,6 +3823,7 @@ mod tests {
         let reader = Arc::new(WindowedBatchReader {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
+            first_window_gate: None,
         });
         let mut build_stream = build_fresh_partitions_windowed(
             reader,
@@ -3833,6 +3861,70 @@ mod tests {
             merged_partition_ids,
             (0..num_partitions).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_partition_build_respects_compute_concurrency() {
+        let num_partitions = 3;
+        let windows_read = Arc::new(AtomicUsize::new(0));
+        let first_window_gate = Arc::new(Notify::new());
+        let reader = Arc::new(WindowedBatchReader {
+            batches: (0..num_partitions).map(flat_partition_batch).collect(),
+            windows_read: windows_read.clone(),
+            first_window_gate: Some(first_window_gate.clone()),
+        });
+        let build_partition = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::build_partition_fn(
+            DistanceType::L2,
+            FlatQuantizer::new(2, DistanceType::L2),
+            (),
+            "vector".to_string(),
+            None,
+            None,
+        );
+        let build_partition: BuildPartitionFn = Arc::new(move |partition_id, batches, loss| {
+            // Check propagation even when the host's global pool has only one CPU.
+            assert_eq!(limit_compute_concurrency(usize::MAX), 1);
+            build_partition(partition_id, batches, loss)
+        });
+
+        with_compute_concurrency(NonZeroUsize::new(1).unwrap(), async {
+            let mut build_stream = build_fresh_partitions_windowed(
+                reader,
+                num_partitions,
+                build_partition,
+                FreshPartitionBuildLimits {
+                    window_bytes: 1,
+                    decoded_budget_bytes: num_partitions,
+                },
+            )
+            .unwrap();
+
+            // The byte budget admits every window. Only the compute-stage limit
+            // prevents another read while the first window is pending.
+            assert!(futures::poll!(build_stream.try_next()).is_pending());
+            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert!(futures::poll!(build_stream.try_next()).is_pending());
+            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            first_window_gate.notify_one();
+
+            let mut built_partition_ids = Vec::with_capacity(num_partitions);
+            while let Some(result) = build_stream.try_next().await.unwrap() {
+                let built = result.value.built.as_ref().unwrap();
+                let rows: usize = built
+                    .storage_batches
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum();
+                assert_eq!(rows, 1);
+                built_partition_ids.push(result.value.partition_id);
+            }
+            assert_eq!(built_partition_ids, vec![0, 1, 2]);
+            assert_eq!(windows_read.load(Ordering::Relaxed), num_partitions);
+        })
+        .await;
+        assert_eq!(limit_compute_concurrency(usize::MAX), usize::MAX);
     }
 
     #[test]

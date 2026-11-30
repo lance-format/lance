@@ -41,11 +41,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return Ok(vec![]);
         }
         let num_lists = self.lead.len();
-        let use_pairwise_intersection = num_lists >= 4
-            && self.lead.iter().all(|posting| {
-                matches!(&posting.list, PostingList::Compressed(list)
-                    if list.block_size == MAX_POSTING_BLOCK_SIZE && list.impacts.is_some())
-            });
+        let use_pairwise_intersection =
+            num_lists >= 4 && self.lead.iter().all(|posting| posting.has_impacts());
         let phrase_slop = params.phrase_slop;
         // The bulk path never evaluates score-first windows, so keep the block
         // advance from preparing suffix bounds it would not use.

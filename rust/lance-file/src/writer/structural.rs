@@ -52,14 +52,14 @@ struct PageMetadataSpill {
     path: Path,
     position: u64,
     column_buffers: Vec<Vec<u8>>,
-    column_chunks: Vec<Vec<(u64, u32)>>,
-    per_column_limit: usize,
+    column_chunks: Vec<Vec<(u64, usize)>>,
+    buffered_bytes: usize,
+    buffered_columns: Vec<usize>,
 }
 
 impl PageMetadataSpill {
     async fn new(object_store: Arc<ObjectStore>, path: Path, num_columns: usize) -> Result<Self> {
         let writer = object_store.create(&path).await?;
-        let per_column_limit = (DEFAULT_SPILL_BUFFER_LIMIT / num_columns.max(1)).max(64);
         Ok(Self {
             writer,
             object_store,
@@ -67,7 +67,8 @@ impl PageMetadataSpill {
             position: 0,
             column_buffers: vec![Vec::new(); num_columns],
             column_chunks: vec![Vec::new(); num_columns],
-            per_column_limit,
+            buffered_bytes: 0,
+            buffered_columns: Vec::new(),
         })
     }
 
@@ -76,36 +77,50 @@ impl PageMetadataSpill {
         column_index: usize,
         page: &pbfile::column_metadata::Page,
     ) -> Result<()> {
-        page.encode_length_delimited(&mut self.column_buffers[column_index])
+        let column = &mut self.column_buffers[column_index];
+        let previous_len = column.len();
+        page.encode_length_delimited(&mut *column)
             .map_err(|error| {
                 Error::io_source(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     error,
                 )))
             })?;
-        if self.column_buffers[column_index].len() >= self.per_column_limit {
-            self.flush_column(column_index).await?;
+        if previous_len == 0 {
+            self.buffered_columns.push(column_index);
+        }
+        self.buffered_bytes += column.len() - previous_len;
+        if self.buffered_bytes >= DEFAULT_SPILL_BUFFER_LIMIT {
+            self.flush().await?;
         }
         Ok(())
     }
 
-    async fn flush_column(&mut self, column_index: usize) -> Result<()> {
-        let buffer = &self.column_buffers[column_index];
-        if buffer.is_empty() {
+    async fn flush(&mut self) -> Result<()> {
+        if self.buffered_bytes == 0 {
             return Ok(());
         }
-        let len = buffer.len();
-        self.writer.write_all(buffer).await?;
-        self.column_chunks[column_index].push((self.position, len as u32));
-        self.position += len as u64;
-        self.column_buffers[column_index].clear();
+        // A wide schema can have just a few bytes for each column. Pack them
+        // into one write, keeping each column's range independently readable.
+        let mut block = tokio::io::BufWriter::with_capacity(
+            self.buffered_bytes.min(DEFAULT_SPILL_BUFFER_LIMIT),
+            &mut self.writer,
+        );
+        for &index in &self.buffered_columns {
+            block.write_all(&self.column_buffers[index]).await?;
+        }
+        block.flush().await?;
+        for index in self.buffered_columns.drain(..) {
+            let column = std::mem::take(&mut self.column_buffers[index]);
+            self.column_chunks[index].push((self.position, column.len()));
+            self.position += column.len() as u64;
+        }
+        self.buffered_bytes = 0;
         Ok(())
     }
 
     async fn shutdown_writer(&mut self) -> Result<()> {
-        for column_index in 0..self.column_buffers.len() {
-            self.flush_column(column_index).await?;
-        }
+        self.flush().await?;
         ObjectWriter::shutdown(self.writer.as_mut()).await?;
         Ok(())
     }
@@ -245,8 +260,24 @@ impl StructuralFileSink {
         &mut self,
         mut encoding_tasks: FuturesOrdered<EncodeTask>,
     ) -> Result<()> {
+        // Encoding futures can already own work in the shared CPU pool.
+        // Dropping them on the first error would detach that work. Stop writes
+        // after failure but retain and drain every accepted encoder join.
+        let mut first_error = None;
         while let Some(encoding_task) = encoding_tasks.next().await {
-            self.write_page(encoding_task?).await?;
+            if first_error.is_some() {
+                continue;
+            }
+            let result = match encoding_task {
+                Ok(page) => self.write_page(page).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                first_error = Some(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         // Reaps any upload that has already failed so the error is attributed to
         // this batch. This does not wait for in-flight uploads; see
@@ -324,7 +355,7 @@ impl StructuralFileSink {
                 let mut pages = Vec::new();
                 for &(offset, len) in &spill_chunks[column_index] {
                     let data = reader
-                        .get_range(offset as usize..(offset as usize + len as usize))
+                        .get_range(offset as usize..(offset as usize + len))
                         .await
                         .map_err(|error| Error::io_source(Box::new(error)))?;
                     pages.extend(decode_spilled_chunk(&data)?);
@@ -952,6 +983,20 @@ mod tests {
 
     use super::{EncodingPipeline, FileWriterOptions};
 
+    #[tokio::test]
+    async fn page_encoder_failure_drains_remaining_work() {
+        let store = lance_io::object_store::ObjectStore::memory();
+        let writer = store
+            .create(&object_store::path::Path::from("failure.lance"))
+            .await
+            .unwrap();
+        let mut sink = super::StructuralFileSink::new(writer);
+        crate::writer::writer_tests::assert_page_encoder_failure_drains(move |tasks| async move {
+            sink.write_pages(tasks).await
+        })
+        .await;
+    }
+
     /// `analysis: struct<changed: bool>` where the child is declared
     /// non-nullable, built with a nullable child so the array can carry the
     /// nulls a reader hands back.
@@ -972,6 +1017,43 @@ mod tests {
             true,
         )]);
         (array, Schema::try_from(&declared).unwrap())
+    }
+
+    #[tokio::test]
+    async fn sparse_columns_share_the_metadata_spill_budget() {
+        let store = Arc::new(lance_io::object_store::ObjectStore::memory());
+        let path = object_store::path::Path::from("columns.spill");
+        let mut spill = super::PageMetadataSpill::new(store.clone(), path.clone(), 4096)
+            .await
+            .unwrap();
+        let mut page = crate::format::pbfile::column_metadata::Page {
+            buffer_sizes: vec![1024; 128],
+            ..Default::default()
+        };
+        for column in [17, 4095] {
+            spill.append_page(column, &page).await.unwrap();
+        }
+        assert_eq!(spill.position, 0);
+        page.buffer_sizes
+            .resize(super::DEFAULT_SPILL_BUFFER_LIMIT, 1);
+        spill.append_page(17, &page).await.unwrap();
+        assert!(spill.position > 0);
+        spill.append_page(4095, &page).await.unwrap();
+        spill.shutdown_writer().await.unwrap();
+        let reader = store.open(&path).await.unwrap();
+        for column in [17, 4095] {
+            let mut pages = Vec::new();
+            for &(start, len) in &spill.column_chunks[column] {
+                let bytes = reader
+                    .get_range(start as usize..start as usize + len)
+                    .await
+                    .unwrap();
+                pages.extend(super::decode_spilled_chunk(&bytes).unwrap());
+            }
+            assert_eq!(pages.len(), 2);
+            assert_eq!(pages[0].buffer_sizes, vec![1024; 128]);
+            assert_eq!(pages[1], page);
+        }
     }
 
     #[test]

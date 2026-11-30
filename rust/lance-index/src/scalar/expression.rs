@@ -57,7 +57,9 @@ use crate::scalar::inverted::InvertedIndexParams;
 use crate::scalar::inverted::query::try_collect_query_tokens;
 use lance_core::{Error, Result};
 use lance_datafusion_exec::expr::{column_names_in_expr, safe_coerce_scalar};
-use lance_select::{IndexExprResult, NullableIndexExprResult, NullableRowAddrMask};
+use lance_select::{
+    IndexExprResult, MaskDomain, NullableIndexExprResult, NullableRowAddrMask, RowAddrMask,
+};
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
@@ -103,6 +105,18 @@ pub struct IndexedExpression {
 }
 
 pub trait ScalarQueryParser: std::fmt::Debug + Send + Sync {
+    /// Match positive equality or IN on a projection whose result and index key
+    /// have different representations. The parser must validate the projection
+    /// and every literal together before returning a search.
+    fn visit_projected_equality(
+        &self,
+        _column: &str,
+        _projection: &ScalarFunction,
+        _literals: &[Expr],
+    ) -> Option<IndexedExpression> {
+        None
+    }
+
     /// Visit a between expression
     ///
     /// Returns an IndexedExpression if the index can accelerate between expressions
@@ -446,6 +460,17 @@ impl ScalarQueryParser for MultiQueryParserView<'_> {
 }
 
 impl ScalarQueryParser for MultiQueryParser {
+    fn visit_projected_equality(
+        &self,
+        column: &str,
+        projection: &ScalarFunction,
+        literals: &[Expr],
+    ) -> Option<IndexedExpression> {
+        self.parsers
+            .iter()
+            .find_map(|parser| parser.visit_projected_equality(column, projection, literals))
+    }
+
     fn visit_between(
         &self,
         column: &str,
@@ -1209,9 +1234,8 @@ impl ScalarQueryParser for TextQueryParser {
         // Infix LIKE is accelerated only by the ngram index (via its regex
         // machinery). A plain-literal `regexp_like(col, 'foo')` is rewritten to
         // `col LIKE '%foo%'` before it reaches the index, so this is the path
-        // that accelerates those. ILIKE is skipped because its case folding does
-        // not match the index's normalization.
-        if !self.supports_regex || like.case_insensitive {
+        // that accelerates those.
+        if !self.supports_regex {
             return None;
         }
         let pattern_str = match pattern {
@@ -1221,7 +1245,10 @@ impl ScalarQueryParser for TextQueryParser {
         // Translate the LIKE pattern into a loose regex used only for candidate
         // generation; the original LIKE stays as the recheck filter, so the
         // regex only needs to be a sound superset.
-        let regex = like_to_regex(pattern_str, like.escape_char)?;
+        let mut regex = like_to_regex(pattern_str, like.escape_char)?;
+        if like.case_insensitive {
+            regex.insert_str(0, "(?i)");
+        }
         if !crate::scalar::ngram::regex_can_use_index(&regex) {
             return None;
         }
@@ -1585,18 +1612,20 @@ pub trait ScalarIndexLoader: Send + Sync {
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>>;
 
-    /// Translate an address-domain index result into the row-id domain
+    /// Translate a row-id-domain index result into the row-address domain
     ///
-    /// Address-domain indices (see [`ScalarIndex::results_are_row_addresses`])
-    /// report matches as physical row addresses. The default returns `result`
-    /// unchanged, which is correct when addresses and row ids coincide (no
-    /// stable row ids). A dataset with stable row ids overrides this to remap
-    /// addresses to stable row ids via its per-fragment row-id sequences.
-    async fn row_addr_result_to_row_ids(
+    /// Row-id-domain indices (see [`ScalarIndex::results_are_row_addresses`])
+    /// report matches as stable row ids rather than physical row addresses.
+    /// The default returns `result` just retagged, which is correct when
+    /// addresses and row ids coincide (no stable row ids). A dataset with
+    /// stable row ids overrides this to remap row ids to physical row
+    /// addresses via its row-id index (an id -> address lookup, cheap and
+    /// batched).
+    async fn row_id_result_to_row_addrs(
         &self,
         result: NullableIndexExprResult,
     ) -> Result<NullableIndexExprResult> {
-        Ok(result)
+        Ok(result.with_domain(MaskDomain::RowAddress))
     }
 }
 
@@ -2057,17 +2086,132 @@ impl std::fmt::Display for ScalarIndexExpr {
     }
 }
 
-fn search_result_to_nullable(result: SearchResult) -> NullableIndexExprResult {
-    match result {
-        SearchResult::Exact(mask) => {
-            NullableIndexExprResult::exact(NullableRowAddrMask::AllowList(mask))
+// Exact subtrees need only one owned mask until a public endpoint boundary.
+// Bounds keep the existing endpoint algebra, including results returned by a
+// row-address translator whose endpoint representation is owned by the loader.
+enum EvaluatedIndexExpr {
+    ExactOwned(NullableRowAddrMask, MaskDomain),
+    Bounds(NullableIndexExprResult),
+}
+
+impl EvaluatedIndexExpr {
+    fn from_search_result(result: SearchResult, domain: MaskDomain) -> Self {
+        match result {
+            SearchResult::Exact(mask) => {
+                Self::ExactOwned(NullableRowAddrMask::AllowList(mask), domain)
+            }
+            SearchResult::AtMost(mask) => Self::Bounds(
+                NullableIndexExprResult::at_most(NullableRowAddrMask::AllowList(mask))
+                    .with_domain(domain),
+            ),
+            SearchResult::AtLeast(mask) => Self::Bounds(
+                NullableIndexExprResult::at_least(NullableRowAddrMask::AllowList(mask))
+                    .with_domain(domain),
+            ),
         }
-        SearchResult::AtMost(mask) => {
-            NullableIndexExprResult::at_most(NullableRowAddrMask::AllowList(mask))
+    }
+
+    fn into_nullable(self) -> NullableIndexExprResult {
+        match self {
+            Self::ExactOwned(mask, domain) => {
+                NullableIndexExprResult::exact(mask).with_domain(domain)
+            }
+            Self::Bounds(result) => result,
         }
-        SearchResult::AtLeast(mask) => {
-            NullableIndexExprResult::at_least(NullableRowAddrMask::AllowList(mask))
+    }
+
+    fn drop_nulls(self) -> IndexExprResult {
+        match self {
+            Self::ExactOwned(mask, domain) => {
+                IndexExprResult::exact(mask.drop_nulls()).with_domain(domain)
+            }
+            Self::Bounds(result) => result.drop_nulls(),
         }
+    }
+
+    fn into_prefilter(self) -> (RowAddrMask, MaskDomain) {
+        match self {
+            Self::ExactOwned(mask, domain) => (mask.drop_nulls(), domain),
+            Self::Bounds(result) => (result.upper.drop_nulls(), result.domain),
+        }
+    }
+
+    fn domain(&self) -> MaskDomain {
+        match self {
+            Self::ExactOwned(_, domain) => *domain,
+            Self::Bounds(result) => result.domain,
+        }
+    }
+}
+
+impl std::ops::Not for EvaluatedIndexExpr {
+    type Output = Self;
+
+    fn not(self) -> Self {
+        match self {
+            Self::ExactOwned(mask, domain) => Self::ExactOwned(!mask, domain),
+            Self::Bounds(result) => Self::Bounds(!result),
+        }
+    }
+}
+
+impl std::ops::BitAnd for EvaluatedIndexExpr {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::ExactOwned(lhs, lhs_domain), Self::ExactOwned(rhs, rhs_domain)) => {
+                debug_assert_eq!(lhs_domain, rhs_domain);
+                Self::ExactOwned(lhs & rhs, lhs_domain)
+            }
+            (lhs, rhs) => Self::Bounds(lhs.into_nullable() & rhs.into_nullable()),
+        }
+    }
+}
+
+impl std::ops::BitOr for EvaluatedIndexExpr {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::ExactOwned(lhs, lhs_domain), Self::ExactOwned(rhs, rhs_domain)) => {
+                debug_assert_eq!(lhs_domain, rhs_domain);
+                Self::ExactOwned(lhs | rhs, lhs_domain)
+            }
+            (lhs, rhs) => Self::Bounds(lhs.into_nullable() | rhs.into_nullable()),
+        }
+    }
+}
+
+/// Reconcile mismatched mask domains before combining two results with
+/// `And`/`Or`.
+///
+/// Converts whichever side is row-id-domain into row-address domain (via
+/// [`ScalarIndexLoader::row_id_result_to_row_addrs`]). Same-domain pairs
+/// (the common case) pass through untouched.
+async fn reconcile_domains(
+    index_loader: &dyn ScalarIndexLoader,
+    lhs: EvaluatedIndexExpr,
+    rhs: EvaluatedIndexExpr,
+) -> Result<(EvaluatedIndexExpr, EvaluatedIndexExpr)> {
+    match (lhs.domain(), rhs.domain()) {
+        (MaskDomain::RowId, MaskDomain::RowAddress) => Ok((
+            EvaluatedIndexExpr::Bounds(
+                index_loader
+                    .row_id_result_to_row_addrs(lhs.into_nullable())
+                    .await?,
+            ),
+            rhs,
+        )),
+        (MaskDomain::RowAddress, MaskDomain::RowId) => Ok((
+            lhs,
+            EvaluatedIndexExpr::Bounds(
+                index_loader
+                    .row_id_result_to_row_addrs(rhs.into_nullable())
+                    .await?,
+            ),
+        )),
+        _ => Ok((lhs, rhs)),
     }
 }
 
@@ -2083,8 +2227,10 @@ impl ScalarIndexExpr {
         index_loader: &dyn ScalarIndexLoader,
         metrics: &dyn MetricsCollector,
     ) -> Result<NullableIndexExprResult> {
-        self.evaluate_with_options(index_loader, metrics, true)
-            .await
+        Ok(self
+            .evaluate_with_options(index_loader, metrics, true)
+            .await?
+            .into_nullable())
     }
 
     #[async_recursion]
@@ -2093,7 +2239,7 @@ impl ScalarIndexExpr {
         index_loader: &dyn ScalarIndexLoader,
         metrics: &dyn MetricsCollector,
         track_nulls: bool,
-    ) -> Result<NullableIndexExprResult> {
+    ) -> Result<EvaluatedIndexExpr> {
         match self {
             Self::Not(inner) => {
                 // NOT needs the child's NULL rows to preserve SQL three-valued
@@ -2107,12 +2253,16 @@ impl ScalarIndexExpr {
                 let lhs_result = lhs.evaluate_with_options(index_loader, metrics, track_nulls);
                 let rhs_result = rhs.evaluate_with_options(index_loader, metrics, track_nulls);
                 let (lhs_result, rhs_result) = try_join!(lhs_result, rhs_result)?;
+                let (lhs_result, rhs_result) =
+                    reconcile_domains(index_loader, lhs_result, rhs_result).await?;
                 Ok(lhs_result & rhs_result)
             }
             Self::Or(lhs, rhs) => {
                 let lhs_result = lhs.evaluate_with_options(index_loader, metrics, track_nulls);
                 let rhs_result = rhs.evaluate_with_options(index_loader, metrics, track_nulls);
                 let (lhs_result, rhs_result) = try_join!(lhs_result, rhs_result)?;
+                let (lhs_result, rhs_result) =
+                    reconcile_domains(index_loader, lhs_result, rhs_result).await?;
                 Ok(lhs_result | rhs_result)
             }
             Self::Query(search) => {
@@ -2126,15 +2276,19 @@ impl ScalarIndexExpr {
                         metrics,
                     )
                     .await?;
-                let result = search_result_to_nullable(search_result);
-                if index.results_are_row_addresses() {
-                    // Translate address-domain results to the row-id domain
-                    // before combining or scanning; otherwise stable-row-id
-                    // datasets silently drop matches (issue #7434).
-                    index_loader.row_addr_result_to_row_ids(result).await
+                // Leave address-domain results as-is and tag row-id-domain
+                // results accordingly; domain reconciliation (if this leaf
+                // ends up combined with a mismatched-domain sibling) happens
+                // in the `And`/`Or` arms above, not here.
+                let domain = if index.results_are_row_addresses() {
+                    MaskDomain::RowAddress
                 } else {
-                    Ok(result)
-                }
+                    MaskDomain::RowId
+                };
+                Ok(EvaluatedIndexExpr::from_search_result(
+                    search_result,
+                    domain,
+                ))
             }
         }
     }
@@ -2149,6 +2303,35 @@ impl ScalarIndexExpr {
             .evaluate_with_options(index_loader, metrics, false)
             .await?
             .drop_nulls())
+    }
+
+    /// Evaluate the candidate mask consumed by a prefilter without materializing
+    /// an unused lower endpoint for an exact expression.
+    ///
+    /// The returned owned mask has the same membership as [`Self::evaluate`]'s
+    /// upper endpoint. NULL rows are discarded only after boolean evaluation;
+    /// NOT still tracks NULLs throughout its subtree. The accompanying domain
+    /// identifies whether the mask names physical addresses or stable row IDs.
+    ///
+    /// ```
+    /// # use lance_index::scalar::{MetricsCollector, expression::{ScalarIndexExpr, ScalarIndexLoader}};
+    /// # async fn example(expr: &ScalarIndexExpr, loader: &dyn ScalarIndexLoader, metrics: &dyn MetricsCollector) -> lance_core::Result<()> {
+    /// let candidates = expr.evaluate_prefilter(loader, metrics).await?;
+    /// let result = expr.evaluate(loader, metrics).await?;
+    /// assert_eq!(candidates, (result.upper, result.domain));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[instrument(level = "debug", skip_all)]
+    pub async fn evaluate_prefilter(
+        &self,
+        index_loader: &dyn ScalarIndexLoader,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<(RowAddrMask, MaskDomain)> {
+        Ok(self
+            .evaluate_with_options(index_loader, metrics, false)
+            .await?
+            .into_prefilter())
     }
 
     pub fn to_expr(&self) -> Expr {
@@ -2426,10 +2609,28 @@ fn visit_between(
     }
 }
 
+fn visit_projected_equality(
+    reference: &Expr,
+    literals: &[Expr],
+    index_info: &dyn IndexInformationProvider,
+) -> Option<IndexedExpression> {
+    let Expr::ScalarFunction(projection) = reference else {
+        return None;
+    };
+    let column = maybe_column(projection.args.first()?)?;
+    let (_, parsers) = index_info.get_index(column)?;
+    parsers.visit_projected_equality(column, projection, literals)
+}
+
 fn visit_in_list(
     in_list: &InList,
     index_info: &dyn IndexInformationProvider,
 ) -> Option<IndexedExpression> {
+    if !in_list.negated
+        && let Some(indexed) = visit_projected_equality(&in_list.expr, &in_list.list, index_info)
+    {
+        return Some(indexed);
+    }
     let (column, col_type, query_parser) = maybe_indexed_column(&in_list.expr, index_info)?;
     let values = maybe_scalar_list(&in_list.list, &col_type)?;
 
@@ -2495,6 +2696,15 @@ fn visit_comparison(
     expr: &BinaryExpr,
     index_info: &dyn IndexInformationProvider,
 ) -> Option<IndexedExpression> {
+    if expr.op == Operator::Eq
+        && let Some(indexed) = visit_projected_equality(
+            &expr.left,
+            std::slice::from_ref(expr.right.as_ref()),
+            index_info,
+        )
+    {
+        return Some(indexed);
+    }
     let left_col = maybe_indexed_column(&expr.left, index_info);
     if let Some((column, col_type, query_parser)) = left_col {
         let scalar = maybe_scalar(&expr.right, &col_type)?;
@@ -2780,8 +2990,23 @@ fn visit_binary_expr(
         }
         Operator::And => visit_and(expr, index_info, depth),
         Operator::Or => visit_or(expr, index_info, depth),
+        Operator::RegexMatch | Operator::RegexIMatch => Ok(visit_regex_match(expr, index_info)),
         _ => Ok(None),
     }
+}
+
+/// `col ~ 'pat'` is `regexp_like(col, 'pat')`; `~*` adds the `i` flag.
+fn visit_regex_match(
+    expr: &BinaryExpr,
+    index_info: &dyn IndexInformationProvider,
+) -> Option<IndexedExpression> {
+    let (column, data_type, query_parser) = maybe_indexed_column(&expr.left, index_info)?;
+    let mut args = vec![expr.left.as_ref().clone(), expr.right.as_ref().clone()];
+    if expr.op == Operator::RegexIMatch {
+        args.push(Expr::Literal(ScalarValue::Utf8(Some("i".into())), None));
+    }
+    let regexp_like = datafusion_functions::regex::regexp_like();
+    query_parser.visit_scalar_function(&column, &data_type, &regexp_like, &args)
 }
 
 fn visit_scalar_fn(
@@ -3129,23 +3354,328 @@ pub fn create_filter_plan(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    };
 
     use arrow_array::Array;
     use arrow_schema::{Field, Fields, Schema};
     use chrono::Utc;
+    use datafusion::physical_plan::SendableRecordBatchStream;
     use datafusion_common::{Column, DFSchema};
     use datafusion_expr::simplify::SimplifyContext;
+    use lance_core::deepsize::DeepSizeOf;
+    use lance_core::utils::row_addr_remap::RowAddrRemap;
     use lance_datafusion::exec::{LanceExecutionOptions, get_session_context};
     use lance_datafusion::planner::Planner;
     use lance_select::result::IndexExprResultWireFormat;
+    use lance_select::{NullableRowAddrSet, RowAddrTreeMap};
     use roaring::RoaringBitmap;
     use rstest::rstest;
 
-    use crate::scalar::json::{JsonQuery, JsonQueryParser};
+    use crate::metrics::NoOpMetricsCollector;
     use crate::scalar::registry::ScalarIndexPlugin;
+    use crate::scalar::{
+        CreatedIndex, IndexStore, OldIndexDataFilter, ScalarIndexParams, UpdateCriteria,
+        json::{JsonQuery, JsonQueryParser},
+    };
+    use crate::{Index, IndexType};
     use datafusion_expr::{col, lit};
 
     use super::*;
+
+    fn nullable_mask(selected: &[u64], nulls: &[u64]) -> NullableRowAddrMask {
+        NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+            selected.iter().copied().collect(),
+            nulls.iter().copied().collect(),
+        ))
+    }
+
+    #[rstest]
+    #[case::and(false)]
+    #[case::or(true)]
+    fn exact_owned_boolean_composition_preserves_nulls(#[case] is_or: bool) {
+        let lhs = nullable_mask(&[0, 1, 2], &[1]);
+        let rhs = nullable_mask(&[1, 2, 3], &[3]);
+        let exact_lhs = EvaluatedIndexExpr::ExactOwned(lhs.clone(), MaskDomain::RowAddress);
+        let exact_rhs = EvaluatedIndexExpr::ExactOwned(rhs.clone(), MaskDomain::RowAddress);
+        let public_lhs = NullableIndexExprResult::exact(lhs);
+        let public_rhs = NullableIndexExprResult::exact(rhs);
+        let (owned, expected) = if is_or {
+            (!(exact_lhs | exact_rhs), !(public_lhs | public_rhs))
+        } else {
+            (!(exact_lhs & exact_rhs), !(public_lhs & public_rhs))
+        };
+        assert!(matches!(&owned, EvaluatedIndexExpr::ExactOwned(..)));
+        let actual = owned.drop_nulls();
+        let expected = expected.drop_nulls();
+        assert!(actual.is_exact());
+        assert_eq!(actual.lower, expected.lower);
+        assert_eq!(actual.upper, expected.upper);
+    }
+
+    enum BoundShape {
+        AtMost,
+        AtLeast,
+        Refined,
+    }
+
+    #[rstest]
+    #[case::at_most_and(BoundShape::AtMost, false)]
+    #[case::at_most_or(BoundShape::AtMost, true)]
+    #[case::at_least_and(BoundShape::AtLeast, false)]
+    #[case::at_least_or(BoundShape::AtLeast, true)]
+    #[case::refined_and(BoundShape::Refined, false)]
+    #[case::refined_or(BoundShape::Refined, true)]
+    fn mixed_bounds_keep_the_existing_endpoint_algebra(
+        #[case] shape: BoundShape,
+        #[case] is_or: bool,
+    ) {
+        let exact = nullable_mask(&[0, 1, 2], &[1]);
+        let bound = nullable_mask(&[1, 2, 3], &[3]);
+        let bounds = match shape {
+            BoundShape::AtMost => NullableIndexExprResult::at_most(bound),
+            BoundShape::AtLeast => NullableIndexExprResult::at_least(bound),
+            BoundShape::Refined => NullableIndexExprResult::new(nullable_mask(&[2], &[]), bound),
+        };
+        let expected_exact = NullableIndexExprResult::exact(exact.clone());
+        let expected_bounds = bounds.clone();
+        let exact = EvaluatedIndexExpr::ExactOwned(exact, MaskDomain::RowAddress);
+        let bounds = EvaluatedIndexExpr::Bounds(bounds);
+        let (actual, expected) = if is_or {
+            (!(exact | bounds), !(expected_exact | expected_bounds))
+        } else {
+            (!(exact & bounds), !(expected_exact & expected_bounds))
+        };
+        assert!(matches!(&actual, EvaluatedIndexExpr::Bounds(_)));
+        let actual = actual.into_nullable();
+        assert_eq!(actual.is_exact(), expected.is_exact());
+        assert_eq!(actual.lower, expected.lower);
+        assert_eq!(actual.upper, expected.upper);
+        assert_eq!(
+            EvaluatedIndexExpr::Bounds(actual).into_prefilter(),
+            (expected.drop_nulls().upper, MaskDomain::RowAddress)
+        );
+    }
+
+    #[derive(Debug, DeepSizeOf)]
+    struct EvaluationIndex {
+        rows: NullableRowAddrSet,
+        is_row_address: bool,
+        tracked_nulls: Mutex<Vec<bool>>,
+    }
+
+    #[async_trait]
+    impl Index for EvaluationIndex {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_index(self: Arc<Self>) -> Arc<dyn Index> {
+            self
+        }
+
+        fn statistics(&self) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        async fn prewarm(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn index_type(&self) -> IndexType {
+            IndexType::Bitmap
+        }
+
+        async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+            Ok([0].into_iter().collect())
+        }
+    }
+
+    #[async_trait]
+    impl ScalarIndex for EvaluationIndex {
+        async fn search(
+            &self,
+            query: &dyn AnyQuery,
+            metrics: &dyn MetricsCollector,
+        ) -> Result<SearchResult> {
+            self.search_with_options(query, SearchOptions::default(), metrics)
+                .await
+        }
+
+        async fn search_with_options(
+            &self,
+            _query: &dyn AnyQuery,
+            options: SearchOptions,
+            _metrics: &dyn MetricsCollector,
+        ) -> Result<SearchResult> {
+            self.tracked_nulls
+                .lock()
+                .unwrap()
+                .push(options.track_nulls());
+            let rows = if options.track_nulls() {
+                self.rows.clone()
+            } else {
+                NullableRowAddrSet::new(self.rows.true_rows(), RowAddrTreeMap::new())
+            };
+            Ok(SearchResult::Exact(rows))
+        }
+
+        fn results_are_row_addresses(&self) -> bool {
+            self.is_row_address
+        }
+
+        fn can_remap(&self) -> bool {
+            false
+        }
+
+        async fn remap(
+            &self,
+            _mapping: &RowAddrRemap,
+            _dest_store: &dyn IndexStore,
+        ) -> Result<CreatedIndex> {
+            Err(Error::not_supported("Expression fixture is read-only"))
+        }
+
+        async fn update(
+            &self,
+            _new_data: SendableRecordBatchStream,
+            _dest_store: &dyn IndexStore,
+            _old_data_filter: Option<OldIndexDataFilter>,
+        ) -> Result<CreatedIndex> {
+            Err(Error::not_supported("Expression fixture is read-only"))
+        }
+
+        fn update_criteria(&self) -> UpdateCriteria {
+            unreachable!("Expression fixture is read-only")
+        }
+
+        fn derive_index_params(&self) -> Result<ScalarIndexParams> {
+            Err(Error::not_supported(
+                "Expression fixture has no durable parameters",
+            ))
+        }
+    }
+
+    struct EvaluationLoader {
+        row_address_index: Arc<EvaluationIndex>,
+        row_id_index: Arc<EvaluationIndex>,
+        translations: AtomicUsize,
+    }
+
+    fn shifted_mask(mask: NullableRowAddrMask) -> NullableRowAddrMask {
+        let shift =
+            |rows: &RowAddrTreeMap| rows.clone().into_addr_iter().map(|row| row + 100).collect();
+        match mask {
+            NullableRowAddrMask::AllowList(set) => NullableRowAddrMask::AllowList(
+                NullableRowAddrSet::new(shift(set.selected_rows()), shift(set.null_rows())),
+            ),
+            NullableRowAddrMask::BlockList(set) => NullableRowAddrMask::BlockList(
+                NullableRowAddrSet::new(shift(set.selected_rows()), shift(set.null_rows())),
+            ),
+        }
+    }
+
+    #[async_trait]
+    impl ScalarIndexLoader for EvaluationLoader {
+        async fn load_index(
+            &self,
+            _column: &str,
+            index_name: &str,
+            _metrics: &dyn MetricsCollector,
+        ) -> Result<Arc<dyn ScalarIndex>> {
+            if index_name == "address_idx" {
+                Ok(self.row_address_index.clone())
+            } else {
+                Ok(self.row_id_index.clone())
+            }
+        }
+
+        async fn row_id_result_to_row_addrs(
+            &self,
+            result: NullableIndexExprResult,
+        ) -> Result<NullableIndexExprResult> {
+            self.translations.fetch_add(1, AtomicOrdering::Relaxed);
+            assert_eq!(result.domain, MaskDomain::RowId);
+            result
+                .try_map(|mask| std::future::ready(Ok(shifted_mask(mask))))
+                .await
+                .map(|result| result.with_domain(MaskDomain::RowAddress))
+        }
+    }
+
+    #[tokio::test]
+    async fn prefilter_matches_upper_and_preserves_recursive_not_and_translation() {
+        let index = |is_row_address, selected: u64, null: u64| {
+            Arc::new(EvaluationIndex {
+                rows: NullableRowAddrSet::new(
+                    [selected, null].into_iter().collect(),
+                    [null].into_iter().collect(),
+                ),
+                is_row_address,
+                tracked_nulls: Mutex::new(Vec::new()),
+            })
+        };
+        let loader = EvaluationLoader {
+            row_address_index: index(true, 102, 101),
+            row_id_index: index(false, 0, 1),
+            translations: AtomicUsize::new(0),
+        };
+        let leaf = |name: &str| {
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "x".into(),
+                index_name: name.into(),
+                index_type: "Bitmap".into(),
+                query: Arc::new(SargableQuery::Equals(ScalarValue::Int64(Some(7)))),
+                needs_recheck: false,
+                fragment_bitmap: None,
+            })
+        };
+        let row_ids = leaf("id_idx");
+        let row_addresses = leaf("address_idx");
+        let expr = ScalarIndexExpr::Not(Box::new(ScalarIndexExpr::Or(
+            Box::new(row_ids.clone()),
+            Box::new(ScalarIndexExpr::And(
+                Box::new(row_addresses.clone()),
+                Box::new(row_addresses.clone()),
+            )),
+        )));
+        let metrics = NoOpMetricsCollector;
+        let (candidates, domain) = expr.evaluate_prefilter(&loader, &metrics).await.unwrap();
+        let evaluated = expr.evaluate(&loader, &metrics).await.unwrap();
+        let nullable = expr.evaluate_nullable(&loader, &metrics).await.unwrap();
+        assert_eq!(domain, MaskDomain::RowAddress);
+        assert_eq!(evaluated.domain, domain);
+        assert!(evaluated.is_exact());
+        assert_eq!(candidates, evaluated.upper);
+        assert_eq!(candidates, nullable.drop_nulls().upper);
+        assert!(!candidates.selected(100));
+        assert!(!candidates.selected(101));
+        assert!(!candidates.selected(102));
+        assert!(candidates.selected(103));
+        assert_eq!(
+            *loader.row_id_index.tracked_nulls.lock().unwrap(),
+            [true; 3]
+        );
+        assert_eq!(
+            *loader.row_address_index.tracked_nulls.lock().unwrap(),
+            [true; 6]
+        );
+        assert_eq!(loader.translations.load(AtomicOrdering::Relaxed), 3);
+
+        for (leaf, domain) in [
+            (row_ids, MaskDomain::RowId),
+            (row_addresses, MaskDomain::RowAddress),
+        ] {
+            let owned = leaf
+                .evaluate_with_options(&loader, &metrics, false)
+                .await
+                .unwrap();
+            assert!(matches!(owned, EvaluatedIndexExpr::ExactOwned(_, actual) if actual == domain));
+        }
+        assert_eq!(loader.translations.load(AtomicOrdering::Relaxed), 3);
+    }
 
     struct ColInfo {
         data_type: DataType,
@@ -4244,6 +4774,346 @@ mod tests {
         // !{l, u} = {!u, !l}. AllowList → BlockList.
         assert!(matches!(negated.lower, NullableRowAddrMask::BlockList(_)));
         assert!(matches!(negated.upper, NullableRowAddrMask::BlockList(_)));
+    }
+
+    // --- domain-aware evaluation -------------------------------------
+
+    /// Minimal [`ScalarIndex`] for testing domain-aware `And`/`Or`
+    /// combination in `evaluate_with_options`, without needing a real
+    /// `Dataset`. Always answers with `matches` (ignoring the query itself)
+    /// tagged `domain`.
+    #[derive(Debug, DeepSizeOf)]
+    struct MockScalarIndex {
+        domain: MaskDomain,
+        matches: RowAddrTreeMap,
+    }
+
+    #[async_trait::async_trait]
+    impl Index for MockScalarIndex {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_index(self: Arc<Self>) -> Arc<dyn Index> {
+            self
+        }
+
+        fn statistics(&self) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        async fn prewarm(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn index_type(&self) -> IndexType {
+            IndexType::Scalar
+        }
+
+        async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+            Ok(RoaringBitmap::new())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ScalarIndex for MockScalarIndex {
+        async fn search(
+            &self,
+            _query: &dyn AnyQuery,
+            _metrics: &dyn MetricsCollector,
+        ) -> Result<SearchResult> {
+            Ok(SearchResult::exact(self.matches.clone()))
+        }
+
+        fn results_are_row_addresses(&self) -> bool {
+            matches!(self.domain, MaskDomain::RowAddress)
+        }
+
+        async fn remap(
+            &self,
+            _mapping: &lance_core::utils::row_addr_remap::RowAddrRemap,
+            _dest_store: &dyn crate::scalar::IndexStore,
+        ) -> Result<crate::scalar::CreatedIndex> {
+            unimplemented!("not exercised by domain-reconciliation tests")
+        }
+
+        async fn update(
+            &self,
+            _new_data: datafusion_physical_plan::SendableRecordBatchStream,
+            _dest_store: &dyn crate::scalar::IndexStore,
+            _old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
+        ) -> Result<crate::scalar::CreatedIndex> {
+            unimplemented!("not exercised by domain-reconciliation tests")
+        }
+
+        fn update_criteria(&self) -> crate::scalar::UpdateCriteria {
+            unimplemented!("not exercised by domain-reconciliation tests")
+        }
+
+        fn derive_index_params(&self) -> Result<crate::scalar::ScalarIndexParams> {
+            unimplemented!("not exercised by domain-reconciliation tests")
+        }
+    }
+
+    /// Shifts every element of `map` by `offset` — a deterministic stand-in
+    /// for a `RowIdIndex` id->address lookup, distinguishable from the input
+    /// in test assertions.
+    fn shift_treemap(map: &RowAddrTreeMap, offset: u64) -> RowAddrTreeMap {
+        RowAddrTreeMap::from_iter(
+            map.row_addrs()
+                .expect("test masks are always finite")
+                .map(|addr| u64::from(addr) + offset),
+        )
+    }
+
+    fn shift_mask(mask: NullableRowAddrMask, offset: u64) -> NullableRowAddrMask {
+        let (ctor, set): (fn(NullableRowAddrSet) -> NullableRowAddrMask, _) = match mask {
+            NullableRowAddrMask::AllowList(set) => {
+                (NullableRowAddrMask::AllowList as fn(_) -> _, set)
+            }
+            NullableRowAddrMask::BlockList(set) => {
+                (NullableRowAddrMask::BlockList as fn(_) -> _, set)
+            }
+        };
+        let (selected, nulls) = set.into_parts();
+        ctor(NullableRowAddrSet::new(
+            shift_treemap(&selected, offset),
+            shift_treemap(&nulls, offset),
+        ))
+    }
+
+    const TEST_ADDR_OFFSET: u64 = 1_000_000;
+
+    /// `ScalarIndexLoader` backed by [`MockScalarIndex`]es, with a
+    /// call-counting `row_id_result_to_row_addrs` so tests can assert
+    /// exactly when (and how often) domain conversion happens.
+    struct MockLoader {
+        indexes: HashMap<&'static str, Arc<MockScalarIndex>>,
+        conversions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockLoader {
+        fn new(indexes: Vec<(&'static str, MockScalarIndex)>) -> Self {
+            Self {
+                indexes: indexes
+                    .into_iter()
+                    .map(|(name, idx)| (name, Arc::new(idx)))
+                    .collect(),
+                conversions: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn conversion_count(&self) -> usize {
+            self.conversions.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ScalarIndexLoader for MockLoader {
+        async fn load_index(
+            &self,
+            _column: &str,
+            index_name: &str,
+            _metrics: &dyn MetricsCollector,
+        ) -> Result<Arc<dyn ScalarIndex>> {
+            Ok(self.indexes[index_name].clone() as Arc<dyn ScalarIndex>)
+        }
+
+        async fn row_id_result_to_row_addrs(
+            &self,
+            result: NullableIndexExprResult,
+        ) -> Result<NullableIndexExprResult> {
+            self.conversions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            result
+                .try_map(|mask| {
+                    std::future::ready(Ok::<_, Error>(shift_mask(mask, TEST_ADDR_OFFSET)))
+                })
+                .await
+                .map(|r| r.with_domain(MaskDomain::RowAddress))
+        }
+    }
+
+    fn mock_query(column: &str, index_name: &str) -> ScalarIndexExpr {
+        ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: column.to_string(),
+            index_name: index_name.to_string(),
+            index_type: "Mock".to_string(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::UInt32(Some(0)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_and_of_two_address_domain_leaves_never_converts() {
+        let loader = MockLoader::new(vec![
+            (
+                "a",
+                MockScalarIndex {
+                    domain: MaskDomain::RowAddress,
+                    matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+                },
+            ),
+            (
+                "b",
+                MockScalarIndex {
+                    domain: MaskDomain::RowAddress,
+                    matches: RowAddrTreeMap::from_iter(&[2, 3, 4]),
+                },
+            ),
+        ]);
+        let expr = ScalarIndexExpr::And(
+            Box::new(mock_query("a", "a")),
+            Box::new(mock_query("b", "b")),
+        );
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(loader.conversion_count(), 0);
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        assert_eq!(
+            result.lower,
+            NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+                RowAddrTreeMap::from_iter(&[2, 3]),
+                RowAddrTreeMap::new(),
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_and_of_two_row_id_domain_leaves_never_converts() {
+        let loader = MockLoader::new(vec![
+            (
+                "a",
+                MockScalarIndex {
+                    domain: MaskDomain::RowId,
+                    matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+                },
+            ),
+            (
+                "b",
+                MockScalarIndex {
+                    domain: MaskDomain::RowId,
+                    matches: RowAddrTreeMap::from_iter(&[2, 3, 4]),
+                },
+            ),
+        ]);
+        let expr = ScalarIndexExpr::And(
+            Box::new(mock_query("a", "a")),
+            Box::new(mock_query("b", "b")),
+        );
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(loader.conversion_count(), 0);
+        assert_eq!(result.domain, MaskDomain::RowId);
+    }
+
+    #[tokio::test]
+    async fn test_and_of_mixed_domain_leaves_converts_row_id_side_once() {
+        let loader = MockLoader::new(vec![
+            (
+                "addr",
+                MockScalarIndex {
+                    domain: MaskDomain::RowAddress,
+                    // Straddles both sides of the shift: {1,2,3} would be the
+                    // intersection if the sides were combined *before*
+                    // conversion, and the two shifted entries are what the
+                    // row-id side lands on once it is converted.
+                    matches: RowAddrTreeMap::from_iter(&[
+                        1,
+                        2,
+                        3,
+                        2 + TEST_ADDR_OFFSET,
+                        3 + TEST_ADDR_OFFSET,
+                    ]),
+                },
+            ),
+            (
+                "id",
+                MockScalarIndex {
+                    domain: MaskDomain::RowId,
+                    matches: RowAddrTreeMap::from_iter(&[2, 3, 4]),
+                },
+            ),
+        ]);
+        let expr = ScalarIndexExpr::And(
+            Box::new(mock_query("addr", "addr")),
+            Box::new(mock_query("id", "id")),
+        );
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(loader.conversion_count(), 1);
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        // The row-id side ({2,3,4}) is shifted by TEST_ADDR_OFFSET before the
+        // intersection, so the answer is the shifted pair the address side
+        // also holds. Combining before converting would instead give {2,3}.
+        assert_eq!(
+            result.lower,
+            NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+                RowAddrTreeMap::from_iter(&[2 + TEST_ADDR_OFFSET, 3 + TEST_ADDR_OFFSET]),
+                RowAddrTreeMap::new(),
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_not_preserves_domain_through_mixed_subtree() {
+        let loader = MockLoader::new(vec![(
+            "id",
+            MockScalarIndex {
+                domain: MaskDomain::RowId,
+                matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+            },
+        )]);
+        let expr = ScalarIndexExpr::Not(Box::new(mock_query("id", "id")));
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        // A lone leaf with no And/Or never triggers reconciliation.
+        assert_eq!(loader.conversion_count(), 0);
+        assert_eq!(result.domain, MaskDomain::RowId);
+    }
+
+    #[tokio::test]
+    async fn test_or_of_mixed_domain_block_list_leaf_converts_row_id_side() {
+        // NOT(AtMost) produces an AtLeast result whose upper bound is a
+        // BlockList — exercise that a row-id-domain BlockList converts
+        // correctly (forward id->address lookup of just the listed ids,
+        // not the full universe).
+        let loader = MockLoader::new(vec![
+            (
+                "addr",
+                MockScalarIndex {
+                    domain: MaskDomain::RowAddress,
+                    matches: RowAddrTreeMap::from_iter(&[10]),
+                },
+            ),
+            (
+                "id",
+                MockScalarIndex {
+                    domain: MaskDomain::RowId,
+                    matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+                },
+            ),
+        ]);
+        let expr = ScalarIndexExpr::Or(
+            Box::new(mock_query("addr", "addr")),
+            Box::new(ScalarIndexExpr::Not(Box::new(mock_query("id", "id")))),
+        );
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(loader.conversion_count(), 1);
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        assert!(matches!(result.upper, NullableRowAddrMask::BlockList(_)));
     }
 
     #[test]

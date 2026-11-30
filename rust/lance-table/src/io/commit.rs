@@ -60,7 +60,9 @@ use {
     self::external_manifest::{ExternalManifestCommitHandler, ExternalManifestStore},
     aws_credential_types::provider::ProvideCredentials,
     aws_credential_types::provider::error::CredentialsError,
-    lance_io::object_store::{StorageOptions, providers::aws::build_aws_credential},
+    lance_io::object_store::{
+        StorageOptions, providers::aws::build_aws_credential_with_storage_options,
+    },
     object_store::aws::AmazonS3ConfigKey,
     object_store::aws::AwsCredentialProvider,
     std::borrow::Cow,
@@ -277,6 +279,30 @@ pub struct ManifestLocation {
     /// Populated by listings that see `ObjectMeta`; `None` when the location was
     /// resolved by another route, such as probing a known version.
     pub last_modified: Option<DateTime<Utc>>,
+}
+
+impl ManifestLocation {
+    /// Build a location from an external store's registered final or staging path.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+    /// let location = ManifestLocation::from_external_path(3, "table/_versions/3.manifest")?;
+    /// assert_eq!(location.naming_scheme, ManifestNamingScheme::V1);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn from_external_path(version: u64, path: &str) -> Result<Self> {
+        let path = Path::parse(path).map_err(|e| Error::invalid_input(e.to_string()))?;
+        let naming_scheme = external_manifest::detect_naming_scheme_from_path(&path)?;
+        Ok(Self {
+            version,
+            path,
+            naming_scheme,
+            size: None,
+            e_tag: None,
+            identity: None,
+            last_modified: None,
+        })
+    }
 }
 
 impl TryFrom<object_store::ObjectMeta> for ManifestLocation {
@@ -1240,7 +1266,13 @@ async fn build_dynamodb_external_store(
     }
     let client = Client::from_conf(dynamodb_config.build());
 
-    DynamoDBExternalManifestStore::new_external_store(client.into(), table_name, app_name).await
+    // Boxed so the AWS SDK's future is not inlined into every caller's future type.
+    Box::pin(DynamoDBExternalManifestStore::new_external_store(
+        client.into(),
+        table_name,
+        app_name,
+    ))
+    .await
 }
 
 pub async fn commit_handler_from_url(
@@ -1312,13 +1344,14 @@ pub async fn commit_handler_from_url(
 
             let provider_scheme = storage_options_raw.aws_provider_scheme()?;
 
-            let (aws_creds, region) = build_aws_credential(
+            let (aws_creds, region) = build_aws_credential_with_storage_options(
                 options.s3_credentials_refresh_offset,
                 options.aws_credentials.clone(),
                 Some(&storage_options),
                 region,
                 accessor,
                 provider_scheme,
+                &storage_options_raw,
             )
             .await?;
 

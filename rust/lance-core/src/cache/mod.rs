@@ -814,6 +814,17 @@ impl LanceCache {
         self.state.backend.plane_admission_gated()
     }
 
+    /// Whether every serving tier supports reads without RAM promotion.
+    ///
+    /// ```
+    /// use lance_core::cache::LanceCache;
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let _supports_all_tiers = cache.supports_non_promoting_reads();
+    /// ```
+    pub fn supports_non_promoting_reads(&self) -> bool {
+        self.state.backend.supports_non_promoting_reads()
+    }
+
     /// Read memory or persistent storage without promoting a persistent hit.
     pub async fn get_without_promotion_with_key<K>(
         &self,
@@ -1302,6 +1313,22 @@ impl WeakLanceCache {
     pub fn plane_admission_gated(&self) -> bool {
         self.upgrade()
             .is_none_or(|cache| cache.plane_admission_gated())
+    }
+
+    /// Whether all serving tiers support non-promoting reads; a dropped cache
+    /// has no backend that can provide this capability.
+    ///
+    /// ```
+    /// use lance_core::cache::{LanceCache, WeakLanceCache};
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let weak = WeakLanceCache::from(&cache);
+    /// assert_eq!(weak.supports_non_promoting_reads(), cache.supports_non_promoting_reads());
+    /// drop(cache);
+    /// assert!(!weak.supports_non_promoting_reads());
+    /// ```
+    pub fn supports_non_promoting_reads(&self) -> bool {
+        self.upgrade()
+            .is_some_and(|cache| cache.supports_non_promoting_reads())
     }
 
     /// Read a cached candidate plane without whole-entry RAM admission.

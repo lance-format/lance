@@ -13,6 +13,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -36,8 +37,11 @@ use crate::Result;
 use crate::dataset::fragment::FileFragment;
 use crate::dataset::rowids::load_row_id_sequence;
 use crate::utils::future::SharedPrerequisite;
+use lookup::PreparedRowAddrMask;
 
 pub use lance_index::prefilter::{FilterLoader, PreFilter};
+
+pub(crate) mod lookup;
 
 /// Hash of a fragment set for mask cache keys, so masks restricted to different
 /// fragment sets do not share an entry. `RoaringBitmap` doesn't implement `Hash`,
@@ -71,6 +75,7 @@ pub struct DatasetPreFilter {
     pub(super) overlay_block: Option<Arc<RowAddrMask>>,
     // When the tasks are finished this is the combined filter
     pub(super) final_mask: Mutex<OnceCell<Arc<RowAddrMask>>>,
+    pub(super) lookup_mask: OnceLock<PreparedRowAddrMask>,
 }
 
 impl DatasetPreFilter {
@@ -112,6 +117,7 @@ impl DatasetPreFilter {
             deleted_fragments: None,
             overlay_block: None,
             final_mask: Mutex::new(OnceCell::new()),
+            lookup_mask: OnceLock::new(),
         }
     }
 
@@ -139,6 +145,7 @@ impl DatasetPreFilter {
             deleted_fragments: None,
             overlay_block: None,
             final_mask: Mutex::new(OnceCell::new()),
+            lookup_mask: OnceLock::new(),
         }
     }
 
@@ -168,7 +175,7 @@ impl DatasetPreFilter {
         .collect::<Vec<_>>()
         .await;
         let mut frag_id_deletion_vectors = stream::iter(frag_id_deletion_vectors)
-            .buffer_unordered(dataset.object_store.io_parallelism());
+            .buffer_unordered(dataset.table_state.object_store.io_parallelism());
 
         let mut deleted_ids = RowAddrTreeMap::new();
         while let Some((id, deletion_vector)) = frag_id_deletion_vectors.try_next().await? {
@@ -206,7 +213,7 @@ impl DatasetPreFilter {
             }
             Ok::<_, crate::Error>((id, live_rows))
         })
-        .buffer_unordered(dataset.object_store.io_parallelism());
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
         let mut allowed = RowAddrTreeMap::new();
         while let Some((id, rows)) = fragment_rows.try_next().await? {
             allowed.insert_bitmap(id, rows);
@@ -248,7 +255,7 @@ impl DatasetPreFilter {
                     let (row_ids, deletion_vector) = join!(row_ids, deletion_vector);
                     Ok::<_, crate::Error>((row_ids?, deletion_vector?))
                 })
-                .buffer_unordered(dataset.object_store.as_ref().io_parallelism())
+                .buffer_unordered(dataset.table_state.object_store.as_ref().io_parallelism())
                 .try_collect::<Vec<_>>()
                 .await
         }
@@ -284,19 +291,15 @@ impl DatasetPreFilter {
 
             Ok(RowAddrMask::from_allowed(allow_list))
         };
-        let Some(e_tag) = dataset.manifest_location().e_tag.as_deref() else {
-            return load_mask().await.map(Arc::new);
-        };
+        let (cache, e_tag) = dataset
+            .table_state
+            .row_visibility_cache(dataset.manifest(), &dataset.table_state.metadata_cache);
         let key = crate::session::caches::RowAddrMaskKey {
             version: dataset.manifest().version,
-            e_tag: Some(e_tag),
+            e_tag,
             restrict_hash,
         };
-        dataset
-            .metadata_cache
-            .as_ref()
-            .get_or_insert_with_key(key, load_mask)
-            .await
+        cache.get_or_insert_with_key(key, load_mask).await
     }
 
     /// True when the only rows this prefilter removes are deleted rows and rows
@@ -310,6 +313,7 @@ impl DatasetPreFilter {
             deleted_fragments,
             overlay_block,
             final_mask: _,
+            lookup_mask: _,
         } = self;
         filtered_ids.is_none() && deleted_fragments.is_none() && overlay_block.is_none()
     }
@@ -406,24 +410,16 @@ impl DatasetPreFilter {
             };
             Some(Self::do_create_deletion_mask_row_id(dataset.clone(), restrict_to).boxed())
         } else {
-            // Deletion files of a version are immutable, so the mask is built once per
-            // (version, fragment set) and shared by every later query of that version,
-            // as the row-id path above does. Without an e-tag a recreated dataset could
-            // reuse another generation's entry, so such masks are not cached.
-            let Some(e_tag) = dataset.manifest_location().e_tag.clone() else {
-                return Some(Self::load_address_mask(
-                    dataset,
-                    fragments,
-                    restrict_to_fragments,
-                    missing_frags,
-                    frags_with_deletion_files,
-                ));
-            };
+            // The deletion files, snapshot identity, and fragment scope are immutable.
             Some(
                 async move {
+                    let (cache, e_tag) = dataset.table_state.row_visibility_cache(
+                        dataset.manifest(),
+                        &dataset.table_state.metadata_cache,
+                    );
                     let key = crate::session::caches::RowAddrMaskKey {
                         version: dataset.manifest().version,
-                        e_tag: Some(e_tag.as_str()),
+                        e_tag,
                         // Bit 0 separates the restricted allow list from the unrestricted
                         // block list over the same fragments. A version either uses stable
                         // row ids or not, so these never meet the row-id path's entries.
@@ -432,9 +428,7 @@ impl DatasetPreFilter {
                         ),
                     };
                     let loader_dataset = dataset.clone();
-                    dataset
-                        .metadata_cache
-                        .as_ref()
+                    cache
                         .get_or_insert_with_key(key, move || async move {
                             let mask = Self::load_address_mask(
                                 loader_dataset,
@@ -465,6 +459,16 @@ impl DatasetPreFilter {
         } else {
             Self::do_create_deletion_mask(dataset, missing_frags, frags_with_deletion_files).boxed()
         }
+    }
+
+    fn prepared_lookup(&self, num_rows_lower_bound: usize) -> Option<&PreparedRowAddrMask> {
+        self.lookup_mask.get().or_else(|| {
+            (num_rows_lower_bound >= 65536).then(|| {
+                self.lookup_mask.get_or_init(|| {
+                    PreparedRowAddrMask::for_probe_rows(self.mask(), num_rows_lower_bound)
+                })
+            })
+        })
     }
 }
 
@@ -557,6 +561,10 @@ impl PreFilter for DatasetPreFilter {
             && self.overlay_block.is_none()
     }
 
+    fn deletions_only(&self) -> bool {
+        self.only_deletions()
+    }
+
     /// Get the row id mask for this prefilter
     fn mask(&self) -> Arc<RowAddrMask> {
         self.final_mask
@@ -583,7 +591,17 @@ impl PreFilter for DatasetPreFilter {
     /// This method must be called after `wait_for_ready`
     #[instrument(level = "debug", skip_all)]
     fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
-        self.mask().selected_indices(row_ids)
+        match self.prepared_lookup(row_ids.size_hint().0) {
+            Some(mask) => mask.selected_indices(row_ids),
+            None => self.mask().selected_indices(row_ids),
+        }
+    }
+
+    fn filter_row_offsets_into(&self, row_ids: &[u64], out: &mut Vec<u32>) {
+        match self.prepared_lookup(row_ids.len()) {
+            Some(mask) => mask.selected_offsets_into(row_ids, out),
+            None => self.mask().selected_offsets_into(row_ids.iter(), out),
+        }
     }
 }
 
@@ -679,6 +697,94 @@ mod test {
         deletions_no_missing_frags: Arc<Dataset>,
         deletions_missing_frags: Arc<Dataset>,
         only_missing_frags: Arc<Dataset>,
+    }
+
+    #[rstest]
+    #[case::allow(true)]
+    #[case::block(false)]
+    #[test]
+    fn test_dataset_prepared_mask_reuses_offsets(#[case] allow: bool) {
+        let rows = (0..70000_u64).rev().collect::<Vec<_>>();
+        let selected = rows.iter().copied().filter(|row| row % 3 == 0).collect();
+        let mask = Arc::new(if allow {
+            RowAddrMask::from_allowed(selected)
+        } else {
+            RowAddrMask::from_block(selected)
+        });
+        let filter = DatasetPreFilter {
+            deleted_ids: None,
+            filtered_ids: None,
+            deleted_fragments: None,
+            overlay_block: Some(mask.clone()),
+            final_mask: Mutex::new(OnceCell::from(mask.clone())),
+            lookup_mask: OnceLock::new(),
+        };
+        let mut offsets = vec![u32::MAX];
+        filter.filter_row_offsets_into(&rows[..8], &mut offsets);
+        assert!(filter.lookup_mask.get().is_none());
+        assert_eq!(
+            offsets
+                .iter()
+                .map(|&offset| u64::from(offset))
+                .collect::<Vec<_>>(),
+            mask.selected_indices(rows[..8].iter())
+        );
+        filter.filter_row_offsets_into(&rows, &mut offsets);
+        let prepared = filter.lookup_mask.get().unwrap();
+        assert_eq!(
+            offsets
+                .iter()
+                .map(|&offset| u64::from(offset))
+                .collect::<Vec<_>>(),
+            mask.selected_indices(rows.iter())
+        );
+        assert_eq!(
+            filter.filter_row_ids(Box::new(rows.iter())),
+            mask.selected_indices(rows.iter())
+        );
+        filter.filter_row_offsets_into(&rows[..8], &mut offsets);
+        assert_eq!(
+            offsets
+                .iter()
+                .map(|&offset| u64::from(offset))
+                .collect::<Vec<_>>(),
+            mask.selected_indices(rows[..8].iter())
+        );
+        assert!(std::ptr::eq(prepared, filter.lookup_mask.get().unwrap()));
+        filter.filter_row_offsets_into(&[], &mut offsets);
+        assert!(offsets.is_empty());
+    }
+
+    #[test]
+    fn test_dataset_prepared_mask_skips_large_domain() {
+        let (mask, probes) = lookup::tests::broad_mask_and_probes();
+        let filter = DatasetPreFilter {
+            deleted_ids: None,
+            filtered_ids: None,
+            deleted_fragments: None,
+            overlay_block: Some(mask.clone()),
+            final_mask: Mutex::new(OnceCell::from(mask.clone())),
+            lookup_mask: OnceLock::new(),
+        };
+        let mut offsets = Vec::new();
+        for probe in &probes {
+            filter.filter_row_offsets_into(probe, &mut offsets);
+            assert_eq!(
+                offsets
+                    .iter()
+                    .map(|&row| u64::from(row))
+                    .collect::<Vec<_>>(),
+                mask.selected_indices(probe.iter())
+            );
+            assert_eq!(
+                filter.filter_row_ids(Box::new(probe.iter())),
+                mask.selected_indices(probe.iter())
+            );
+        }
+        assert!(Arc::ptr_eq(
+            filter.lookup_mask.get().unwrap().original_mask().unwrap(),
+            &mask
+        ));
     }
 
     async fn test_datasets(use_stable_row_id: bool) -> TestDatasets {
@@ -949,6 +1055,7 @@ mod test {
     #[tokio::test]
     async fn test_deletion_mask_recreated_at_same_uri(
         #[values(false, true)] use_stable_row_id: bool,
+        #[values(false, true)] has_e_tag: bool,
     ) {
         let temp_dir = lance_core::utils::tempfile::TempStrDir::default();
         let tmp_path = &temp_dir;
@@ -972,6 +1079,9 @@ mod test {
         let mut dataset = write(10).await;
         dataset.delete("x = 9").await.unwrap();
         assert_eq!(dataset.manifest().version, 2);
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let mask = DatasetPreFilter::create_deletion_mask(
             Arc::new(dataset.clone()),
             RoaringBitmap::from_iter(0..1),
@@ -991,6 +1101,9 @@ mod test {
         let mut dataset = write(20).await;
         dataset.delete("x = 19").await.unwrap();
         assert_eq!(dataset.manifest().version, 2);
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let mask = DatasetPreFilter::create_deletion_mask(
             Arc::new(dataset),
             RoaringBitmap::from_iter(0..1),
@@ -1007,12 +1120,12 @@ mod test {
 
     #[rstest]
     #[tokio::test]
-    async fn test_deletion_mask_without_generation_token_is_not_cached(
+    async fn test_deletion_mask_without_e_tag_is_cached(
         #[values(false, true)] use_stable_row_id: bool,
     ) {
         let datasets = test_datasets(use_stable_row_id).await;
         let mut dataset = (*datasets.deletions_no_missing_frags).clone();
-        dataset.manifest_location.e_tag = None;
+        dataset.table_state.manifest_location.e_tag = None;
         let dataset = Arc::new(dataset);
 
         let load_mask = || {
@@ -1027,7 +1140,7 @@ mod test {
         let first = load_mask().await;
         let second = load_mask().await;
 
-        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &second));
         if use_stable_row_id {
             assert_eq!(second.allow_list(), Some(&RowAddrTreeMap::from_iter(0..8)));
         } else {
@@ -1095,7 +1208,8 @@ mod test {
         // A recreated dataset restarts its version history, so an entry from
         // the same version under a different e-tag must not be reused.
         let mut other_generation = (*dataset).clone();
-        other_generation.manifest_location.e_tag = Some("second-generation".to_string());
+        other_generation.table_state.manifest_location.e_tag =
+            Some("second-generation".to_string());
         let other_generation_mask =
             DatasetPreFilter::create_deletion_mask_impl(Arc::new(other_generation), covered, false)
                 .expect("deletion mask")

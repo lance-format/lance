@@ -18,22 +18,23 @@ use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef, SortOptions};
 use arrow_select::concat::concat_batches;
 use datafusion::catalog::Session;
-use datafusion::common::exec_datafusion_err;
+use datafusion::common::{ScalarValue, exec_datafusion_err};
 use datafusion::config::ConfigOptions;
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec as DFProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, expressions};
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion_physical_expr::{Distribution, LexOrdering, PhysicalExpr};
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use futures::{FutureExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::{Field, OnMissing, Projection};
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
 use lance_datafusion::exec::{
@@ -240,6 +241,21 @@ impl Scanner {
             }
         }
 
+        if let Some(name) = &self.fragment_id_column {
+            let fragment_id = if current_schema.field_with_name(name).is_ok() {
+                expressions::col(name, current_schema)?
+            } else {
+                Arc::new(BinaryExpr::new(
+                    expressions::col(ROW_ADDR, current_schema)?,
+                    Operator::Divide,
+                    Arc::new(Literal::new(ScalarValue::UInt64(Some(
+                        RowAddress::FRAGMENT_SIZE,
+                    )))),
+                ))
+            };
+            output_expr.push((fragment_id, name.clone()));
+        }
+
         Ok(output_expr)
     }
 
@@ -384,7 +400,7 @@ impl Scanner {
                 }
 
                 let byte_width = field.data_type().byte_width_opt();
-                let is_cloud = self.dataset.object_store.as_ref().is_cloud();
+                let is_cloud = self.dataset.table_state.object_store.as_ref().is_cloud();
                 if is_cloud {
                     byte_width.is_some_and(|bw| bw < 1000)
                 } else {
@@ -572,21 +588,17 @@ impl Scanner {
             let expr = planner.optimize_expr(
                 filter.to_datafusion(self.dataset.schema(), filter_schema.as_ref())?,
             )?;
-            let index_info = match self.scalar_index_selection.as_ref() {
-                Some(selection) => {
-                    self.dataset
-                        .scalar_index_info_for_segments_ignoring(
-                            selection.segments.as_ref(),
-                            &self.ignored_scalar_index_names,
-                        )
-                        .await?
-                }
-                None => {
-                    self.dataset
-                        .scalar_index_info_ignoring(&self.ignored_scalar_index_names)
-                        .await?
-                }
-            };
+            let index_info = self
+                .dataset
+                .scalar_index_info_for_filter(
+                    &expr,
+                    self.scalar_index_selection
+                        .as_ref()
+                        .map(|selection| selection.segments.as_slice()),
+                    &self.ignored_scalar_index_names,
+                    use_scalar_index,
+                )
+                .await?;
             let filter_plan = create_filter_plan(expr.clone(), &index_info, use_scalar_index)?;
 
             // This tests if any of the fragments are missing the physical_rows property (old style)
@@ -1111,9 +1123,9 @@ impl Scanner {
         })
         .ok();
         let measured = column_width::resolve(
-            &self.dataset.metadata_cache,
+            &self.dataset.table_state.metadata_cache,
             self.dataset.manifest().version,
-            self.dataset.manifest_location.e_tag.as_deref(),
+            self.dataset.table_state.manifest_location.e_tag.as_deref(),
             fields.iter().map(|field| field.as_ref()),
         )
         .await;
@@ -1750,9 +1762,9 @@ mod tests {
             .await
             .unwrap();
         let narrow_width = column_width::resolve(
-            &narrow.metadata_cache,
+            &narrow.table_state.metadata_cache,
             narrow.version().version,
-            narrow.manifest_location.e_tag.as_deref(),
+            narrow.table_state.manifest_location.e_tag.as_deref(),
             [&name].into_iter(),
         )
         .await
@@ -1791,12 +1803,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wide.version().version, narrow.version().version);
-        assert_ne!(wide.manifest_location.e_tag, narrow.manifest_location.e_tag);
+        assert_ne!(
+            wide.table_state.manifest_location.e_tag,
+            narrow.table_state.manifest_location.e_tag
+        );
         assert_eq!(
             column_width::resolve(
-                &wide.metadata_cache,
+                &wide.table_state.metadata_cache,
                 wide.version().version,
-                wide.manifest_location.e_tag.as_deref(),
+                wide.table_state.manifest_location.e_tag.as_deref(),
                 [&name].into_iter(),
             )
             .await
@@ -1813,9 +1828,9 @@ mod tests {
             .await
             .unwrap();
         let wide_width = column_width::resolve(
-            &wide.metadata_cache,
+            &wide.table_state.metadata_cache,
             wide.version().version,
-            wide.manifest_location.e_tag.as_deref(),
+            wide.table_state.manifest_location.e_tag.as_deref(),
             [&name].into_iter(),
         )
         .await
