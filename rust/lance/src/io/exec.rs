@@ -45,6 +45,7 @@ pub use minhash::{FlatMinHashExec, MinHashSearchExec};
 pub use optimizer::get_physical_optimizer;
 pub use prefilter_union::PrefilterUnionExec;
 pub use projection::project;
+pub(crate) use projection::with_field_metadata;
 pub use pushdown_scan::{LancePushdownScanExec, ScanConfig};
 pub use row_addr_mask::RowAddrMaskFilterExec;
 pub use rowids::{AddRowAddrExec, AddRowOffsetExec};

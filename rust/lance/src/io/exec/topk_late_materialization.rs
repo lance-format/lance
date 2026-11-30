@@ -69,8 +69,8 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
 use lance_select::RowSetOps;
 
-use super::TakeExec;
 use super::filtered_read::FilteredReadExec;
+use super::{TakeExec, with_field_metadata};
 
 /// Decides whether a read may be narrowed. Returning `false` leaves the top-k
 /// over that read unchanged.
@@ -243,7 +243,8 @@ impl TopKLateMaterialization {
         for node in chain.iter().rev() {
             input = rebuild(node, input)?;
         }
-        let input = with_field_metadata(input, &sort.input().schema())?;
+        let input =
+            with_field_metadata(input, &sort.input().schema()).map_err(|e| e.to_string())?;
 
         let schema = input.schema();
         let mut top: Arc<dyn ExecutionPlan> = Arc::new(
@@ -415,32 +416,6 @@ fn project<'a>(
     Ok(Arc::new(
         ProjectionExec::try_new(columns, input).map_err(|e| e.to_string())?,
     ))
-}
-
-/// Copy field metadata by name from `original`, leaving unmatched input fields
-/// unchanged.
-fn with_field_metadata(
-    input: Arc<dyn ExecutionPlan>,
-    original: &ArrowSchema,
-) -> Result<Arc<dyn ExecutionPlan>, String> {
-    let schema = input.schema();
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| match original.field_with_name(field.name()) {
-            Ok(original_field) => Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_metadata(original_field.metadata().clone()),
-            ),
-            Err(_) => field.clone(),
-        })
-        .collect::<Fields>();
-    if &fields == schema.fields() {
-        return Ok(input);
-    }
-    select_columns(input, &fields)
 }
 
 /// Select `fields` from `input` by name. Each column keeps its type from

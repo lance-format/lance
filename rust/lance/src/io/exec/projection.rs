@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema};
 use datafusion::config::ConfigOptions;
@@ -53,6 +56,45 @@ pub fn project(input: Arc<dyn ExecutionPlan>, projection: &ArrowSchema) -> Resul
     // schema is the one asked for. `UnionExec` relabels any input whose schema,
     // metadata included, differs from the union's.
     ProjectionExec::try_new_with_schema_metadata(exprs, input, projection)
+}
+
+/// Match the SQL-visible metadata of the selected fields without changing their
+/// types, order, or the scan's schema-level metadata.
+pub fn with_field_metadata(
+    input: Arc<dyn ExecutionPlan>,
+    original: &ArrowSchema,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let mut metadata = HashMap::with_capacity(original.fields().len());
+    for field in original.fields() {
+        metadata.entry(field.name()).or_insert(field.metadata());
+    }
+    let mut fields = None;
+    for (i, field) in schema.fields().iter().enumerate() {
+        if let Some(&original_metadata) = metadata.get(field.name())
+            && original_metadata != field.metadata()
+        {
+            fields.get_or_insert_with(|| schema.fields().to_vec())[i] = Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_metadata(original_metadata.clone()),
+            );
+        }
+    }
+    let Some(fields) = fields else {
+        return Ok(input);
+    };
+    let output = ArrowSchema::new_with_metadata(fields, schema.metadata().clone());
+    let columns = schema.fields().iter().enumerate().map(|(index, field)| {
+        (
+            Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>,
+            field.name().clone(),
+        )
+    });
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        columns, input, &output,
+    )?))
 }
 
 fn selection_as_expr(

@@ -227,10 +227,13 @@ async fn sql_topk_keeps_its_ordering_for_the_parent() {
 /// 3 fragments of 4 rows: `id` is the row number, `text` is derived from it,
 /// and `blob` is a blob v2 column holding `id` bytes, null every third row.
 async fn make_blob_dataset() -> Arc<Dataset> {
+    let mut blob = blob_field("blob", true);
+    blob.metadata_mut()
+        .insert("test:sort-order".into(), "descending".into());
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("text", DataType::Utf8, false),
-        blob_field("blob", true),
+        blob,
     ]));
     let ids = (0..12).collect::<Vec<i32>>();
     let texts = StringArray::from_iter_values(ids.iter().map(|id| format!("text {id}")));
@@ -323,7 +326,7 @@ async fn sql_topk_sorting_on_field_metadata_keeps_its_order() {
         false,
     ));
     let sql = "SELECT blob, text FROM t \
-               ORDER BY CASE WHEN arrow_metadata(blob, 'ARROW:extension:name') = 'lance.blob.v2' \
+               ORDER BY CASE WHEN arrow_metadata(blob, 'test:sort-order') = 'descending' \
                THEN -id ELSE id END LIMIT 2";
     let (_, expected) = run(&context(provider.clone(), false), sql).await;
     let (rewritten, actual) = run(&context(provider, true), sql).await;
@@ -334,6 +337,11 @@ async fn sql_topk_sorting_on_field_metadata_keeps_its_order() {
         &StringArray::from(vec!["text 11", "text 10"]),
         "{shown}"
     );
+    let schema = actual.schema();
+    let metadata = schema.field_with_name("blob").unwrap().metadata();
+    assert_eq!(metadata["test:sort-order"], "descending");
+    assert!(!metadata.contains_key(lance_arrow::ARROW_EXT_NAME_KEY));
+    assert_eq!(metadata[lance_arrow::BLOB_META_KEY], "true");
     assert_eq!(take_output_rows(&rewritten), [2], "{shown}");
     assert_eq!(actual, expected, "{shown}");
 }
