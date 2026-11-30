@@ -51,7 +51,14 @@ pub struct AddFragmentParts {
     /// off the fragments it merged, since moving a row does not update it.
     pub last_updated_at_version_meta: Option<RowDatasetVersionMeta>,
     pub created_at_version_meta: Option<RowDatasetVersionMeta>,
-    /// `false` marks a pure rearrangement, e.g. a compaction rewrite. On a
+    /// `false` marks a pure rearrangement, e.g. a compaction rewrite: no
+    /// logical row changes, so a change-data-capture reader may skip the
+    /// fragment. Its rows may only be ones moved out of fragments the same
+    /// operation removes with `data_change = false`
+    /// ([`RemoveFragment::new_unchecked`](super::RemoveFragment::new_unchecked)).
+    /// Rows that survive a data-change removal are new rows to such a reader,
+    /// so they must arrive in a fragment added with `true`. Conflict resolution
+    /// relies on this claim and counts such a fragment as no new rows. On a
     /// dataset with stable row ids such a fragment must carry all three
     /// lineage sequences, since its rows keep their identity. No action in the
     /// same operation may change such a fragment's values.
@@ -84,8 +91,9 @@ impl AddFragment {
     /// * A lineage sequence given as [`Column`](RowIdMeta::Column) is held by
     ///   the file the operation binds that column to, one entry per row.
     /// * If `data_change` is `false`, every row is one already in the dataset,
-    ///   moved here unchanged, and any lineage sequence given is the one the
-    ///   row already had.
+    ///   moved here unchanged out of a fragment the operation removes with
+    ///   `data_change = false`, and any lineage sequence given is the one the
+    ///   row already had. See [`AddFragmentParts::data_change`].
     ///
     /// Breaking the contract is not undefined behavior, but it commits a table
     /// whose reads fail or return the wrong rows.

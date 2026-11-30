@@ -758,7 +758,10 @@ impl From<&CompositeOperation> for Footprint {
         // ones. So every fragment a set that inserts rows deletes from, or
         // deletes outright, is taken to have had rows moved out. The cost is a
         // spurious conflict between an unrelated delete and append in one set
-        // and a concurrent write to the deleted-from fragment.
+        // and a concurrent write to the deleted-from fragment. Moves without
+        // inserted rows are left out on the `data_change` contract: rows moved
+        // into a `data_change = false` fragment come only out of fragments
+        // removed with `data_change = false`, which read the whole fragment.
         if footprint.did.inserted_rows {
             let deleted_from: Vec<u64> = composite_operation
                 .iter_actions()
