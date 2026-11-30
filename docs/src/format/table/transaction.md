@@ -433,7 +433,11 @@ Here are the operations that are retryable conflicts with Update:
 
 - Rewrite (only if overlapping fragments)
 - DataReplacement (only if overlapping fragments)
-- Merge (always)
+- Merge (unless the merge only adds fields, none of them required except under a new nullable struct; keeps every
+  field the update read with the same id, name, type, and parent, and does not make a nullable one required; and leaves
+  every fragment the update modifies with the same data files, deletion file, row count, and row id and version metadata
+  as the update read. A metadata-only add of null columns commits such a merge. An update that checks inserted keys for
+  duplicates still conflicts with any Merge.)
 
 Similar to Delete, the Update operation can rebase other modifications to the deletion mask. Here are the operations that
 are rebaseable conflicts with Update:

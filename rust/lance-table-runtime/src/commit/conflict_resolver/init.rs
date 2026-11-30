@@ -321,10 +321,11 @@ impl<'a> TransactionRebase<'a> {
         self
     }
 
-    /// Use the transaction's read snapshot for every CreateIndex check, and for
-    /// an action set's footprints. The submitting handle may already be newer,
-    /// hiding rewritten columns or removed fields when compared with the latest
-    /// version.
+    /// Use the transaction's read snapshot for every CreateIndex check, for an
+    /// action set's footprints, and for an Update to recognize a concurrent
+    /// Merge that only added columns. The submitting handle may already be
+    /// newer, hiding rewritten columns or removed fields when compared with
+    /// the latest version.
     pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {
         match self.transaction.operation {
             Operation::CreateIndex { .. } => {
@@ -334,7 +335,7 @@ impl<'a> TransactionRebase<'a> {
                 });
                 self.read_schema = Some(dataset.schema().clone());
             }
-            Operation::CompositeOperation(_) => {
+            Operation::CompositeOperation(_) | Operation::Update { .. } => {
                 self.read_schema = Some(dataset.schema().clone());
             }
             _ => {}
