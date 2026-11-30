@@ -449,6 +449,37 @@ async fn standalone_conflicting_overwrite_leaves_winner() {
     );
 }
 
+/// A committed transaction can be submitted again, e.g. a retry after an
+/// ambiguous timeout. If that attempt fails, its cleanup must not delete the
+/// transaction file the committed version references.
+#[tokio::test]
+async fn failed_resubmission_keeps_committed_transaction_file() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[3, 4]).await;
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .execute(staged.clone())
+        .await
+        .unwrap();
+    let transaction_file = committed
+        .transactions_dir()
+        .join(committed.manifest.transaction_file.as_deref().unwrap());
+    let object_store = &committed.state.object_store;
+    assert!(object_store.exists(&transaction_file).await.unwrap());
+
+    let error = CommitBuilder::new(Arc::new(committed.clone()))
+        .with_commit_handler(Arc::new(ConflictOnce::default()))
+        .with_max_retries(1)
+        .execute(staged)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::CommitConflict { .. }), "{error:?}");
+    assert_eq!(
+        committed.latest_version_id().await.unwrap(),
+        committed.version_id()
+    );
+    assert!(object_store.exists(&transaction_file).await.unwrap());
+}
+
 fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMetadata {
     IndexMetadata {
         uuid: Uuid::new_v4(),
