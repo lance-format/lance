@@ -27,6 +27,7 @@ import java.util.Optional;
 public class OptimizeOptions {
 
   private final Optional<Integer> numIndicesToMerge;
+  private final boolean enablePartitionRebalancing;
   private final Optional<List<String>> indexNames;
   private final boolean retrain;
   private final Optional<Long> maxRowsPerTask;
@@ -35,12 +36,14 @@ public class OptimizeOptions {
 
   private OptimizeOptions(
       Optional<Integer> numIndicesToMerge,
+      boolean enablePartitionRebalancing,
       Optional<List<String>> indexNames,
       boolean retrain,
       Optional<Long> maxRowsPerTask,
       Optional<Long> maxRowsPerSegment,
       Optional<Long> maxRowsToConsolidate) {
     this.numIndicesToMerge = numIndicesToMerge;
+    this.enablePartitionRebalancing = enablePartitionRebalancing;
     this.indexNames = indexNames;
     this.retrain = retrain;
     this.maxRowsPerTask = maxRowsPerTask;
@@ -51,6 +54,19 @@ public class OptimizeOptions {
   /** Number of indices to merge per index name. */
   public Optional<Integer> getNumIndicesToMerge() {
     return numIndicesToMerge;
+  }
+
+  /**
+   * Whether IVF partitions may split and join when {@link #getNumIndicesToMerge()} is set. Default:
+   * false.
+   *
+   * <p>Rebalancing is restricted to the latest {@code numIndicesToMerge} segments, which are merged
+   * with new data even when no partition needs adjustment. With no merge count set, partitions are
+   * always rebalanced. A merge count of zero, {@link #getMaxRowsPerTask()} and {@link
+   * #getMaxRowsPerSegment()} cannot be combined with this option.
+   */
+  public boolean isEnablePartitionRebalancing() {
+    return enablePartitionRebalancing;
   }
 
   /**
@@ -115,6 +131,7 @@ public class OptimizeOptions {
   /** Builder for {@link OptimizeOptions}. */
   public static class Builder {
     private Optional<Integer> numIndicesToMerge = Optional.empty();
+    private boolean enablePartitionRebalancing = false;
     private Optional<List<String>> indexNames = Optional.empty();
     private boolean retrain = false;
     private Optional<Long> maxRowsPerTask = Optional.empty();
@@ -130,6 +147,22 @@ public class OptimizeOptions {
      */
     public Builder numIndicesToMerge(int numIndicesToMerge) {
       this.numIndicesToMerge = Optional.of(numIndicesToMerge);
+      return this;
+    }
+
+    /**
+     * Allow IVF partitions to split and join within an explicit merge count; see {@link
+     * OptimizeOptions#isEnablePartitionRebalancing()}.
+     *
+     * <pre>{@code
+     * dataset.optimizeIndices(
+     *     OptimizeOptions.builder().numIndicesToMerge(1).enablePartitionRebalancing(true).build());
+     * }</pre>
+     *
+     * @param enablePartitionRebalancing if true, rebalance the merged segments' partitions
+     */
+    public Builder enablePartitionRebalancing(boolean enablePartitionRebalancing) {
+      this.enablePartitionRebalancing = enablePartitionRebalancing;
       return this;
     }
 
@@ -198,6 +231,7 @@ public class OptimizeOptions {
     public OptimizeOptions build() {
       return new OptimizeOptions(
           numIndicesToMerge,
+          enablePartitionRebalancing,
           indexNames,
           retrain,
           maxRowsPerTask,

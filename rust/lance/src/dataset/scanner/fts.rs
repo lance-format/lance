@@ -17,14 +17,16 @@ use arrow_schema::{DataType, Schema as ArrowSchema, SortOptions};
 use async_recursion::async_recursion;
 use datafusion::common::{JoinType, NullEquality};
 use datafusion::functions_aggregate;
+use datafusion::logical_expr::lit;
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, expressions};
 use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::{Partitioning, PhysicalExpr};
+use datafusion_physical_expr::{LexOrdering, Partitioning, PhysicalExpr};
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::ProjectionExec;
@@ -68,7 +70,9 @@ use crate::io::exec::fts::{
     PhraseQueryExec, SharedFtsScorer, SharedFtsScorerExec,
     build_boolean_query_children_with_schema,
 };
-use crate::io::exec::{FilterPlan as ExprFilterPlan, PreFilterSource, RowAddrMaskFilterExec};
+use crate::io::exec::{
+    FilterPlan as ExprFilterPlan, LanceFilterExec, PreFilterSource, RowAddrMaskFilterExec,
+};
 use crate::{Error, Result};
 
 use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
@@ -279,6 +283,25 @@ fn has_complete_hybrid_fts_coverage(
         return false;
     }
     indexed | residual == target
+}
+
+/// An empty FTS result for an explicit zero candidate budget.
+///
+/// A zero fetch must not reach `SortExec`: DataFusion lowers it into a `TopK`
+/// heap that asserts `k > 0`. Filtering with a false predicate keeps the input
+/// schema and still executes the child, so checks that only run during
+/// execution (notably `combined_fields` tokenizer compatibility) still report
+/// their errors. The coalesce gives the sort its single input partition, and a
+/// fetch-less sort is not a distribution-only operator, so `EnforceDistribution`
+/// cannot strip the single-partition output. The sort also consumes the whole
+/// child stream, which keeps those errors observable.
+pub fn zero_candidate_plan(
+    input: Arc<dyn ExecutionPlan>,
+    ordering: LexOrdering,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let filtered = Arc::new(LanceFilterExec::try_new(lit(false), input)?);
+    let single_partition = Arc::new(CoalescePartitionsExec::new(filtered));
+    Ok(Arc::new(SortExec::new(ordering, single_partition)))
 }
 
 fn validate_fts_query_contract(query: &FtsQuery) -> Result<()> {
@@ -812,7 +835,10 @@ impl Scanner {
         }
     }
 
-    pub(super) fn fts_document_granularity(&self, query: &FtsQuery) -> Result<DocumentGranularity> {
+    pub(in crate::dataset) fn fts_document_granularity(
+        &self,
+        query: &FtsQuery,
+    ) -> Result<DocumentGranularity> {
         #[derive(Default)]
         struct TargetState {
             granularity: Option<DocumentGranularity>,
@@ -1092,7 +1118,7 @@ impl Scanner {
         }
     }
 
-    pub(super) async fn resolve_full_text_search_query(
+    pub(in crate::dataset) async fn resolve_full_text_search_query(
         &self,
         query: &FullTextSearchQuery,
     ) -> Result<FullTextSearchQuery> {
@@ -1454,17 +1480,20 @@ impl Scanner {
                 // the documents that are not in the top-k results of the positive query,
                 // but in the final top-k results.
                 let unlimited_params = params.clone().with_limit(None);
+                // Both children must read one shared prefilter materialization;
+                // see `PreFilterSource::shared_for_consumers`.
+                let prefilter_sources = prefilter_source.shared_for_consumers(2);
                 let positive_exec = Box::pin(self.plan_fts(
                     &query.positive,
                     &unlimited_params,
                     filter_plan,
-                    prefilter_source,
+                    &prefilter_sources[0],
                 ));
                 let negative_exec = Box::pin(self.plan_fts(
                     &query.negative,
                     &unlimited_params,
                     filter_plan,
-                    prefilter_source,
+                    &prefilter_sources[1],
                 ));
                 let (positive_exec, negative_exec) =
                     futures::future::try_join(positive_exec, negative_exec).await?;
@@ -1486,7 +1515,7 @@ impl Scanner {
                 let can_use_bounded_compound =
                     !document_granularity.is_list_element() && params.limit.is_some();
                 let field_prefilter_sources =
-                    prefilter_source.shared_for_multimatch_fields(query.match_queries.len());
+                    prefilter_source.shared_for_consumers(query.match_queries.len());
                 let children = futures::future::try_join_all(
                     query
                         .match_queries
@@ -1552,6 +1581,9 @@ impl Scanner {
                     schema,
                 )?);
                 let sort_exprs = Self::fts_score_sort_exprs(fts_node.schema().as_ref())?;
+                if params.limit == Some(0) {
+                    return zero_candidate_plan(fts_node, sort_exprs.into());
+                }
 
                 // `params.limit` is the recursive planning contract. Compound
                 // parents pass `None` when they require every candidate.
@@ -1568,38 +1600,50 @@ impl Scanner {
                 // so that we won't miss possible matches
                 let unlimited_params = params.clone().with_limit(None);
 
+                // Every leaf must read one shared prefilter materialization;
+                // see `PreFilterSource::shared_for_consumers`.
+                let mut prefilter_sources = prefilter_source
+                    .shared_for_consumers(
+                        query.should.len() + query.must.len() + query.must_not.len(),
+                    )
+                    .into_iter();
+
                 let mut should = Vec::with_capacity(query.should.len());
-                for subquery in &query.should {
+                for (subquery, prefilter_source) in
+                    query.should.iter().zip(prefilter_sources.by_ref())
+                {
                     should.push(
                         Box::pin(self.plan_fts(
                             subquery,
                             &unlimited_params,
                             filter_plan,
-                            prefilter_source,
+                            &prefilter_source,
                         ))
                         .await?,
                     );
                 }
                 let mut must = Vec::with_capacity(query.must.len());
-                for subquery in &query.must {
+                for (subquery, prefilter_source) in
+                    query.must.iter().zip(prefilter_sources.by_ref())
+                {
                     must.push(
                         Box::pin(self.plan_fts(
                             subquery,
                             &unlimited_params,
                             filter_plan,
-                            prefilter_source,
+                            &prefilter_source,
                         ))
                         .await?,
                     );
                 }
                 let mut must_not = Vec::with_capacity(query.must_not.len());
-                for subquery in &query.must_not {
+                for (subquery, prefilter_source) in query.must_not.iter().zip(prefilter_sources) {
                     must_not.push(
                         Box::pin(self.plan_fts(
                             subquery,
                             &unlimited_params,
                             filter_plan,
-                            prefilter_source,
+                            &prefilter_source,
                         ))
                         .await?,
                     );
@@ -2275,6 +2319,10 @@ impl Scanner {
                 ));
             }
         };
+        if params.limit == Some(0) {
+            let sort_exprs = Self::fts_score_sort_exprs(plan.schema().as_ref())?;
+            return zero_candidate_plan(plan, sort_exprs.into());
+        }
         let plan = Arc::new(RepartitionExec::try_new(
             plan,
             Partitioning::RoundRobinBatch(1),
@@ -2660,13 +2708,18 @@ impl Scanner {
                 Partitioning::RoundRobinBatch(1),
             )?)
         };
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(
-            SortExec::new(
-                Self::fts_score_sort_exprs(scored_plan.schema().as_ref())?.into(),
-                scored_plan,
+        let plan: Arc<dyn ExecutionPlan> = if params.limit == Some(0) {
+            let sort_exprs = Self::fts_score_sort_exprs(scored_plan.schema().as_ref())?;
+            zero_candidate_plan(scored_plan, sort_exprs.into())?
+        } else {
+            Arc::new(
+                SortExec::new(
+                    Self::fts_score_sort_exprs(scored_plan.schema().as_ref())?.into(),
+                    scored_plan,
+                )
+                .with_fetch(params.limit),
             )
-            .with_fetch(params.limit),
-        );
+        };
         Ok(match shared_scorer {
             Some(shared_scorer) => Arc::new(SharedFtsScorerExec::new_combined(plan, shared_scorer)),
             None => plan,

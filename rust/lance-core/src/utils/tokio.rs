@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::cell::UnsafeCell;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, atomic};
@@ -19,8 +20,98 @@ use tracing::Span;
 static NUM_COMPUTE_INTENSIVE_CPUS: LazyLock<usize> =
     LazyLock::new(calculate_num_compute_intensive_cpus);
 
-pub fn get_num_compute_intensive_cpus() -> usize {
+tokio::task_local! {
+    static COMPUTE_CONCURRENCY: Option<NonZeroUsize>;
+}
+
+/// Process-wide compute parallelism, unaffected by operation-specific limits.
+///
+/// Use this when initializing shared runtimes or cached defaults, so the first
+/// operation to initialize them cannot change other operations' parallelism.
+///
+/// ```
+/// use lance_core::utils::tokio::get_global_num_compute_intensive_cpus;
+/// let process_default = get_global_num_compute_intensive_cpus();
+/// assert!(process_default > 0);
+/// ```
+pub fn get_global_num_compute_intensive_cpus() -> usize {
     *NUM_COMPUTE_INTENSIVE_CPUS
+}
+
+/// Compute parallelism for the current operation, or the process-wide default.
+pub fn get_num_compute_intensive_cpus() -> usize {
+    limit_compute_concurrency(get_global_num_compute_intensive_cpus())
+}
+
+/// Apply the current operation's limit to a stage's configured parallelism.
+/// Without an operation-specific limit, the configured value is unchanged.
+///
+/// ```
+/// # use std::num::NonZeroUsize;
+/// # use lance_core::utils::tokio::{with_compute_concurrency, limit_compute_concurrency};
+/// # async fn example() {
+/// with_compute_concurrency(NonZeroUsize::new(2).unwrap(), async {
+///     assert_eq!(limit_compute_concurrency(8), 2);
+///     assert_eq!(limit_compute_concurrency(1), 1);
+/// }).await;
+/// # }
+/// ```
+pub fn limit_compute_concurrency(parallelism: usize) -> usize {
+    COMPUTE_CONCURRENCY
+        .try_with(|limit| limit.map_or(parallelism, |limit| parallelism.min(limit.get())))
+        .unwrap_or(parallelism)
+}
+
+/// Limit compute-stage parallelism while polling a future.
+///
+/// The limit is inherited by [`spawn`] and [`spawn_cpu`]. Nested scopes can
+/// reduce it further. This controls stages that consult
+/// [`get_num_compute_intensive_cpus`] or [`limit_compute_concurrency`]; it does
+/// not resize shared runtimes or limit Rayon, I/O, or unrelated operations.
+///
+/// ```
+/// # use std::num::NonZeroUsize;
+/// # use lance_core::utils::tokio::{with_compute_concurrency, get_num_compute_intensive_cpus};
+/// # async fn example() {
+/// with_compute_concurrency(NonZeroUsize::new(1).unwrap(), async {
+///     assert_eq!(get_num_compute_intensive_cpus(), 1);
+/// }).await;
+/// # }
+/// ```
+pub async fn with_compute_concurrency<T>(
+    limit: NonZeroUsize,
+    future: impl Future<Output = T>,
+) -> T {
+    let limit = COMPUTE_CONCURRENCY
+        .try_with(|outer| outer.map_or(limit, |outer| outer.min(limit)))
+        .unwrap_or(limit);
+    COMPUTE_CONCURRENCY.scope(Some(limit), future).await
+}
+
+/// Capture the current compute limit for a future spawned outside [`spawn`],
+/// for example with [`tokio::task::JoinSet::spawn`]. The limit is captured when
+/// this function is called, rather than when the returned future is polled.
+///
+/// ```
+/// # use std::num::NonZeroUsize;
+/// # use lance_core::utils::tokio::{capture_compute_concurrency, with_compute_concurrency,
+/// #     limit_compute_concurrency};
+/// # async fn example() -> Result<(), tokio::task::JoinError> {
+/// let mut tasks = tokio::task::JoinSet::new();
+/// with_compute_concurrency(NonZeroUsize::new(1).unwrap(), async {
+///     tasks.spawn(capture_compute_concurrency(async {
+///         limit_compute_concurrency(8)
+///     }));
+/// }).await;
+/// assert_eq!(tasks.join_next().await.unwrap()?, 1);
+/// # Ok(())
+/// # }
+/// ```
+pub fn capture_compute_concurrency<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {
+    COMPUTE_CONCURRENCY.scope(
+        COMPUTE_CONCURRENCY.try_with(|limit| *limit).ok().flatten(),
+        future,
+    )
 }
 
 fn calculate_num_compute_intensive_cpus() -> usize {
@@ -31,8 +122,8 @@ fn calculate_num_compute_intensive_cpus() -> usize {
     let cpus = num_cpus::get();
 
     if cpus <= *IO_CORE_RESERVATION {
-        // If the user is not setting a custom value for LANCE_IO_CORE_RESERVATION then we don't emit
-        // a warning because they're just on a small machine and there isn't much they can do about it.
+        // Only an explicit LANCE_IO_CORE_RESERVATION gets here. On a 1- or 2-core
+        // machine there isn't much the user can do about it, so don't warn.
         if cpus > 2 {
             log::warn!(
                 "Number of CPUs is less than or equal to the number of IO core reservations. \
@@ -65,23 +156,31 @@ fn parse_env_usize(name: &str, raw: &str, min: usize) -> Result<usize, String> {
 
 /// Number of CPU cores held back for I/O and control tasks.
 ///
-/// Overridable via the `LANCE_IO_CORE_RESERVATION` environment variable;
-/// defaults to `2` when unset. `0` is allowed (reserve nothing);
-/// [`get_num_compute_intensive_cpus`] subtracts this from the core count to
-/// size the compute pool. A non-integer value panics on first access with an
-/// error naming the variable.
+/// Overridable via the `LANCE_IO_CORE_RESERVATION` environment variable. When
+/// unset it is a quarter of the visible logical CPUs, rounded down and capped
+/// at 2: `0` on up to 3 CPUs, `1` on 4 to 7, and `2` on 8 or more. `0` is
+/// allowed (reserve nothing); [`get_num_compute_intensive_cpus`] subtracts this
+/// from the core count to size the compute pool. A non-integer value panics on
+/// first access with an error naming the variable.
 pub static IO_CORE_RESERVATION: LazyLock<usize> =
     LazyLock::new(|| match std::env::var("LANCE_IO_CORE_RESERVATION") {
         Ok(raw) => {
             parse_env_usize("LANCE_IO_CORE_RESERVATION", &raw, 0).unwrap_or_else(|e| panic!("{e}"))
         }
-        Err(_) => 2,
+        Err(_) => default_io_core_reservation(num_cpus::get()),
     });
+
+/// The I/O core reservation when `LANCE_IO_CORE_RESERVATION` is unset: a quarter
+/// of the visible cores, at most 2. A flat 2 left a 3-core machine, such as a
+/// CPU-limited pod or a small Spark executor, with a single compute thread.
+fn default_io_core_reservation(cpus: usize) -> usize {
+    (cpus / 4).min(2)
+}
 
 fn create_runtime() -> Runtime {
     Builder::new_multi_thread()
         .thread_name("lance-cpu")
-        .max_blocking_threads(get_num_compute_intensive_cpus())
+        .max_blocking_threads(get_global_num_compute_intensive_cpus())
         .worker_threads(1)
         // keep the thread alive "forever"
         .thread_keep_alive(Duration::from_secs(u64::MAX))
@@ -165,7 +264,10 @@ pub fn spawn<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static
         stage: UnsafeCell::new(Stage::Running(future)),
     });
     JoinHandle {
-        handle: spawn_erased_task(ErasedTask(task.clone())),
+        handle: spawn_erased_task(ErasedTask {
+            task: task.clone(),
+            compute_concurrency: COMPUTE_CONCURRENCY.try_with(|limit| *limit).ok().flatten(),
+        }),
         task,
     }
 }
@@ -313,7 +415,10 @@ where
 }
 
 /// The single future type handed to `tokio::spawn`.
-struct ErasedTask(Arc<dyn PollErased>);
+struct ErasedTask {
+    task: Arc<dyn PollErased>,
+    compute_concurrency: Option<NonZeroUsize>,
+}
 
 impl Future for ErasedTask {
     type Output = ();
@@ -321,7 +426,9 @@ impl Future for ErasedTask {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         // SAFETY: `ErasedTask` is the task side's only access to the stage, and
         // tokio polls a task from one thread at a time.
-        unsafe { self.0.poll_erased(cx) }
+        COMPUTE_CONCURRENCY.sync_scope(self.compute_concurrency, || unsafe {
+            self.task.poll_erased(cx)
+        })
     }
 }
 
@@ -329,7 +436,9 @@ impl Drop for ErasedTask {
     fn drop(&mut self) {
         // SAFETY: as in `poll`; the handle does not read the stage until this
         // drop has happened.
-        unsafe { self.0.drop_future() }
+        COMPUTE_CONCURRENCY.sync_scope(self.compute_concurrency, || unsafe {
+            self.task.drop_future()
+        });
     }
 }
 
@@ -351,12 +460,12 @@ impl Drop for ErasedTask {
 ///
 /// # The task must never wait on anything
 ///
-/// The CPU pool is sized to [`get_num_compute_intensive_cpus`], which is
+/// The CPU pool is sized to [`get_global_num_compute_intensive_cpus`], which is
 /// `max(1, num_cpus - LANCE_IO_CORE_RESERVATION)`. On a big host that is plenty of
 /// workers (e.g. 62 on a 64-core box), but in resource-constrained environments it can
-/// collapse to a **single blocking thread** — on machines with `<= 3` visible CPUs
-/// (1-vCPU VMs, CI runners, CPU-limited Kubernetes pods) the pool has exactly one
-/// worker. A closure passed to `spawn_cpu` occupies one of these threads for its entire
+/// collapse to a **single blocking thread** — on a 1-vCPU VM, with `LANCE_CPU_THREADS=1`,
+/// or when an explicit `LANCE_IO_CORE_RESERVATION` leaves one core, the pool has exactly
+/// one worker. A closure passed to `spawn_cpu` occupies one of these threads for its entire
 /// lifetime, including any time it spends *parked*. So the closure must only consume
 /// CPU and return; it must
 /// **never** block, wait, or park. Concretely, the closure must not, directly or
@@ -446,17 +555,104 @@ impl<F: FnOnce() -> T + Send, T: Send> RunOnce for CpuTask<F, T> {
 fn spawn_erased(task: Arc<dyn RunOnce>) -> tokio::task::JoinHandle<()> {
     // Propagate the current span into the task
     let span = Span::current();
+    let compute_concurrency = COMPUTE_CONCURRENCY.try_with(|limit| *limit).ok().flatten();
     global_cpu_runtime().spawn_blocking(move || {
         let _span_guard = span.enter();
         // SAFETY: tokio runs a blocking task exactly once, and the caller in
         // `spawn_cpu` reads `output` only after this task's join handle resolves.
-        unsafe { task.run() };
+        COMPUTE_CONCURRENCY.sync_scope(compute_concurrency, || unsafe { task.run() });
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn compute_concurrency_scopes_are_isolated_and_restored() {
+        let global = get_global_num_compute_intensive_cpus();
+        let check = |limit| async move {
+            with_compute_concurrency(NonZeroUsize::new(limit).unwrap(), async move {
+                tokio::task::yield_now().await;
+                assert_eq!(limit_compute_concurrency(usize::MAX), limit);
+                assert_eq!(get_num_compute_intensive_cpus(), global.min(limit));
+                assert_eq!(get_global_num_compute_intensive_cpus(), global);
+                with_compute_concurrency(NonZeroUsize::new(limit + 1).unwrap(), async {
+                    assert_eq!(limit_compute_concurrency(usize::MAX), limit);
+                })
+                .await;
+            })
+            .await;
+        };
+        tokio::join!(check(1), check(3));
+        assert_eq!(get_num_compute_intensive_cpus(), global);
+        assert_eq!(limit_compute_concurrency(usize::MAX), usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn compute_concurrency_is_inherited_by_async_and_cpu_tasks() {
+        let (task, cpu, captured) =
+            with_compute_concurrency(NonZeroUsize::new(1).unwrap(), async {
+                let task = spawn(async {
+                    tokio::task::yield_now().await;
+                    limit_compute_concurrency(usize::MAX)
+                });
+                let cpu =
+                    spawn_cpu(|| Ok::<_, std::io::Error>(limit_compute_concurrency(usize::MAX)));
+                let captured = capture_compute_concurrency(async {
+                    tokio::task::yield_now().await;
+                    limit_compute_concurrency(usize::MAX)
+                });
+                (task, cpu, captured)
+            })
+            .await;
+        // The originating scope has ended before these futures are polled here.
+        assert_eq!(task.await.unwrap(), 1);
+        assert_eq!(cpu.await.unwrap(), 1);
+        assert_eq!(tokio::spawn(captured).await.unwrap(), 1);
+        assert_eq!(limit_compute_concurrency(usize::MAX), usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn compute_concurrency_preconstructed_scope_cannot_raise_outer_limit() {
+        let inner = with_compute_concurrency(NonZeroUsize::new(3).unwrap(), async {
+            assert_eq!(limit_compute_concurrency(usize::MAX), 1);
+        });
+        with_compute_concurrency(NonZeroUsize::new(1).unwrap(), inner).await;
+    }
+
+    #[tokio::test]
+    async fn compute_concurrency_scope_is_restored_after_panic() {
+        let limited = with_compute_concurrency(NonZeroUsize::new(1).unwrap(), async {
+            assert_eq!(limit_compute_concurrency(usize::MAX), 1);
+            panic!("scoped operation failed");
+        });
+        assert!(
+            std::panic::AssertUnwindSafe(limited)
+                .catch_unwind()
+                .await
+                .is_err()
+        );
+        assert_eq!(limit_compute_concurrency(usize::MAX), usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn compute_concurrency_scope_is_restored_after_cancellation() {
+        let mut limited = Box::pin(with_compute_concurrency(
+            NonZeroUsize::new(1).unwrap(),
+            async {
+                assert_eq!(get_num_compute_intensive_cpus(), 1);
+                std::future::pending::<()>().await;
+            },
+        ));
+        assert!(futures::poll!(limited.as_mut()).is_pending());
+        assert_eq!(limit_compute_concurrency(usize::MAX), usize::MAX);
+        drop(limited);
+        assert_eq!(
+            get_num_compute_intensive_cpus(),
+            get_global_num_compute_intensive_cpus()
+        );
+    }
 
     /// The successful path must hand back the closure's own output.
     ///
@@ -586,6 +782,21 @@ mod tests {
         // max_blocking_threads(0); the minimum stops it at the boundary.
         let err = parse_env_usize("LANCE_CPU_THREADS", "0", 1).unwrap_err();
         assert!(err.contains("at least 1"), "{err}");
+    }
+
+    #[rstest::rstest]
+    #[case::one_cpu(1, 0)]
+    #[case::two_cpus(2, 0)]
+    #[case::three_cpus(3, 0)]
+    #[case::four_cpus(4, 1)]
+    #[case::seven_cpus(7, 1)]
+    #[case::eight_cpus(8, 2)]
+    #[case::many_cpus(64, 2)]
+    fn default_io_core_reservation_leaves_small_machines_their_cores(
+        #[case] cpus: usize,
+        #[case] expected: usize,
+    ) {
+        assert_eq!(default_io_core_reservation(cpus), expected);
     }
 
     #[test]
