@@ -234,6 +234,8 @@ impl UpdateBuilder {
 
     /// Set the total timeout for all retries.
     ///
+    /// A commit that has already started finishes even if this timeout expires.
+    ///
     /// Default is 30 seconds.
     pub fn retry_timeout(mut self, timeout: Duration) -> Self {
         self.retry_timeout = timeout;
@@ -745,6 +747,7 @@ impl UpdateJob {
 
         let new_dataset = CommitBuilder::new(dataset)
             .with_affected_rows(update_data.affected_rows)
+            .with_inserted_row_count(0)
             .execute(transaction)
             .await?;
 

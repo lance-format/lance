@@ -28,6 +28,7 @@ pub use spill::{
     PlacedRowLineage, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY, inline_row_lineage_max_bytes,
     place_row_lineage,
 };
+#[cfg(test)]
 pub(crate) use spill::{RowLineagePlan, RowLineageSpill, plan_row_lineage_spill};
 
 /// Load a row id sequence from the given dataset and fragment.
@@ -456,6 +457,7 @@ mod test {
     use lance_table::format::RowIdMeta;
     use lance_table::rowids::{read_row_ids, segment::U64Segment};
 
+    use rstest::rstest;
     use std::ops::Range;
 
     use crate::dataset::{
@@ -735,7 +737,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_row_id_index_is_not_shared_without_a_generation_token() {
+    async fn test_row_id_index_without_e_tag_is_cached() {
         let batch = sequence_batch(0..10);
         let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
         let write_params = WriteParams {
@@ -745,18 +747,10 @@ mod test {
         let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
             .await
             .unwrap();
-        // Without an e-tag the version-only key could alias a dataset recreated
-        // at the same URI, so the index must be built privately, never cached.
         dataset.table_state.manifest_location.e_tag = None;
-        let session = dataset.session();
-        let entries_before = session.index_cache_stats().await.num_entries;
         let first = get_row_id_index(&dataset).await.unwrap().unwrap();
         let second = get_row_id_index(&dataset).await.unwrap().unwrap();
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(
-            session.index_cache_stats().await.num_entries,
-            entries_before
-        );
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(
             second.get(9).unwrap(),
             Some(RowAddress::new_from_parts(0, 9))
@@ -1051,8 +1045,9 @@ mod test {
     /// dropped and recreated at the same URI restarts them at 0 while sharing the
     /// cache namespace of its predecessor (see #7645). The two generations must
     /// still be told apart.
+    #[rstest]
     #[tokio::test]
-    async fn test_row_ids_recreate_at_same_uri() {
+    async fn test_row_ids_recreate_at_same_uri(#[values(false, true)] has_e_tag: bool) {
         let temp_dir = lance_core::utils::tempfile::TempStrDir::default();
         let tmp_path = &temp_dir;
         // Shared so the cache stays warm across the drop, as it would for a host
@@ -1073,7 +1068,10 @@ mod test {
             }
         };
 
-        let dataset = write(0..100).await;
+        let mut dataset = write(0..100).await;
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let sequence = load_row_id_sequence(&dataset, &dataset.manifest.fragments[0])
             .await
             .unwrap();
@@ -1095,7 +1093,10 @@ mod test {
 
         // Shorter than the dataset it replaces, so a stale hit is observable: an
         // equal-length sequence would be byte-identical and harmless.
-        let dataset = write(0..60).await;
+        let mut dataset = write(0..60).await;
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         assert_eq!(dataset.manifest.fragments[0].id, 0);
 
         let sequence = load_row_id_sequence(&dataset, &dataset.manifest.fragments[0])
@@ -1114,6 +1115,46 @@ mod test {
             index.get(59).unwrap(),
             Some(RowAddress::new_from_parts(0, 59))
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_row_id_index_after_manifest_replacement(#[values(false, true)] has_e_tag: bool) {
+        let batch = sequence_batch(0..4);
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let params = WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(reader, "memory://", Some(params))
+            .await
+            .unwrap();
+        dataset.delete("id = 1").await.unwrap();
+        // Pin an ETag in that arm even if the test store omits one.
+        dataset.table_state.manifest_location.e_tag = has_e_tag.then(|| "published".to_string());
+        let original = get_row_id_index(&dataset).await.unwrap().unwrap();
+        assert!(original.get(1).unwrap().is_none());
+
+        let mut physical_view = dataset.clone();
+        let manifest = Arc::make_mut(&mut physical_view.manifest);
+        assert!(
+            Arc::make_mut(&mut manifest.fragments)[0]
+                .deletion_file
+                .take()
+                .is_some()
+        );
+        assert_eq!(physical_view.manifest.version, dataset.manifest.version);
+
+        let physical = get_row_id_index(&physical_view).await.unwrap().unwrap();
+        assert_eq!(
+            physical.get(1).unwrap(),
+            Some(RowAddress::new_from_parts(0, 1))
+        );
+        let physical_again = get_row_id_index(&physical_view).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&physical, &physical_again));
+        let original_again = get_row_id_index(&dataset).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&original, &original_again));
+        assert!(original_again.get(1).unwrap().is_none());
     }
 
     #[tokio::test]

@@ -57,6 +57,18 @@ impl CommitDestination<'_> {
     }
 }
 
+impl From<Table> for CommitDestination<'_> {
+    fn from(table: Table) -> Self {
+        Self::Table(Arc::new(table))
+    }
+}
+
+impl From<&Table> for CommitDestination<'_> {
+    fn from(table: &Table) -> Self {
+        Self::from(table.clone())
+    }
+}
+
 impl From<Arc<Table>> for CommitDestination<'_> {
     fn from(dataset: Arc<Table>) -> Self {
         CommitDestination::Table(dataset)
@@ -100,6 +112,7 @@ pub struct CommitBuilder<'a> {
     commit_config: CommitConfig,
     retry_timeout: Duration,
     affected_rows: Option<RowAddrTreeMap>,
+    inserted_row_count: Option<u64>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
     append_idempotency_property: Option<String>,
     timeout: Option<Duration>,
@@ -131,6 +144,7 @@ impl<'a> CommitBuilder<'a> {
             commit_config: Default::default(),
             retry_timeout: default_commit_retry_timeout(),
             affected_rows: None,
+            inserted_row_count: None,
             transaction_properties: None,
             append_idempotency_property: None,
             timeout: Some(DEFAULT_COMMIT_TIMEOUT),
@@ -323,10 +337,51 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Whether to store the transaction only inline in the manifest, skipping the
+    /// separate file under `_transactions/` and saving one object write. The
+    /// transaction is inlined regardless of its size, up to `u32::MAX` bytes.
+    ///
+    /// The new manifest gets a writer feature flag, so Lance releases older than
+    /// v1.0.0 refuse to write to that version. Later commits that do not set this
+    /// write the transaction file again and drop the flag.
+    ///
+    /// Readers older than Lance 14.0 return no transaction for such a version
+    /// and cannot rebase a concurrent commit across it. Keep the transaction
+    /// file when clients older than 14.0 read transaction history or commit
+    /// concurrently.
+    ///
+    /// **Default is false.**
+    ///
+    /// ```
+    /// use lance_table_runtime::CommitBuilder;
+    ///
+    /// let _builder = CommitBuilder::new("memory://dataset").with_disable_transaction_file(true);
+    /// ```
+    pub fn with_disable_transaction_file(mut self, disable_transaction_file: bool) -> Self {
+        self.manifest_config = self
+            .manifest_config
+            .with_disable_transaction_file(disable_transaction_file);
+        self
+    }
+
     /// Provide the set of row addresses that were deleted or updated. This is
     /// used to perform fast conflict resolution.
     pub fn with_affected_rows(mut self, affected_rows: RowAddrTreeMap) -> Self {
         self.affected_rows = Some(affected_rows);
+        self
+    }
+
+    /// Supply the number of rows newly inserted by the staged write. A pure
+    /// UPDATE relocates rows but inserts zero new logical rows.
+    ///
+    /// ```
+    /// use lance_table_runtime::CommitBuilder;
+    /// # fn stage(count: u64) {
+    /// let builder = CommitBuilder::new("memory://dataset").with_inserted_row_count(count);
+    /// # }
+    /// ```
+    pub fn with_inserted_row_count(mut self, count: u64) -> Self {
+        self.inserted_row_count = Some(count);
         self
     }
 
@@ -723,6 +778,7 @@ impl<'a> CommitBuilder<'a> {
                     )
                     .with_retry_timeout(self.retry_timeout)
                     .with_affected_rows(self.affected_rows.as_ref())
+                    .with_inserted_row_count(self.inserted_row_count)
                     .with_append_idempotency_key(append_idempotency_key),
                     hooks,
                 )
