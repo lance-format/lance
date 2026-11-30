@@ -96,7 +96,47 @@ lance.write_dataset(
 )
 ```
 
-Now `nuscenes.lance` holds camera images and LiDAR point clouds in a single Lance dataset. Open it with `lance.dataset('nuscenes.lance')` and use `dataset.to_batches()` or `dataset.take(indices)` for random access, and `read_blobs` for streaming binary data.
+Now `nuscenes.lance` holds camera images and LiDAR point clouds in a single Lance dataset. Open it with `lance.dataset('nuscenes.lance')`.
+
+## Reading the Dataset
+
+The blob columns can be read lazily without copying the full payloads into an Arrow table. Use `read_blobs` to fetch one or more rows by dataset index:
+
+```python
+import lance
+
+ds = lance.dataset('nuscenes.lance')
+indices = [0]
+
+image_payloads = ds.read_blobs('image_front', indices=indices)
+lidar_payloads = ds.read_blobs('lidar_top', indices=indices)
+
+image_bytes = image_payloads[0][1]
+lidar_bytes = lidar_payloads[0][1]
+```
+
+For batched training, read a batch of indices and decode each sensor payload as needed:
+
+```python
+batch_indices = [0, 1, 2]
+image_payloads = ds.read_blobs('image_front', indices=batch_indices)
+lidar_payloads = ds.read_blobs('lidar_top', indices=batch_indices)
+
+for (row_addr, image), (_, lidar) in zip(image_payloads, lidar_payloads):
+    # Decode image bytes and LiDAR bytes for training.
+    ...
+```
+
+For random access to a single blob column, `take_blobs` returns file-like objects instead of materialized bytes:
+
+```python
+import lance
+
+ds = lance.dataset('nuscenes.lance')
+image_blob = ds.take_blobs('image_front', indices=[0])[0]
+with image_blob as blob_file:
+    image_bytes = blob_file.read()
+```
 
 For radar or additional cameras, extend the schema with more `blob_field` columns and add the corresponding data to the batches. See the [blob guide](../../guide/blob.md) for more on working with Blob v2 columns.
 
