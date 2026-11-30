@@ -181,6 +181,16 @@ impl Scanner {
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
+    /// Clone this scan without limit, offset, and ordering.
+    ///
+    /// The clone reads the dataset version this scanner captured.
+    fn without_pagination_and_ordering(&self) -> PyResult<Self> {
+        let mut scanner = self.scanner.as_ref().clone();
+        scanner.limit(None, None).infer_error()?;
+        scanner.order_by(None).infer_error()?;
+        Ok(Self::new(Arc::new(scanner)))
+    }
+
     fn to_pyarrow(
         self_: PyRef<'_, Self>,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {

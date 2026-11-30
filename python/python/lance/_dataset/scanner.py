@@ -206,8 +206,12 @@ def _without_pagination_and_ordering(scanner: Any) -> Any:
         snapshot.get(key) is not None for key in search_options
     ):
         return scanner
-    return _scanner_from_snapshot(
-        scanner._ds, {**snapshot, **dict.fromkeys(output_options)}
+    # Clone the native scan to keep the dataset version it captured; the
+    # Python dataset handle may have moved to another version since.
+    return LanceScanner(
+        scanner._scanner.without_pagination_and_ordering(),
+        scanner._ds,
+        {**snapshot, **dict.fromkeys(output_options)},
     )
 
 

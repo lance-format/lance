@@ -2008,6 +2008,18 @@ def test_count_rows_pagination_with_scanner_wrapper(tmp_path):
     assert tail.scanner().to_table()["id"].to_pylist() == [3]
 
 
+def test_count_rows_pagination_keeps_scanner_version(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3)
+    dataset = lance.dataset(tmp_path, default_scan_options={"limit": 1})
+    predicate = pc.field("id") >= 3
+    selected = dataset.scanner(filter=predicate)
+    dataset.delete("id >= 3")
+    dataset.scanner = lambda **kwargs: selected
+
+    assert selected.to_table()["id"].to_pylist() == [3]
+    assert dataset.count_rows(filter=predicate) == 3
+
+
 def test_count_rows_keeps_pagination_for_saved_search(tmp_path):
     vectors = pa.FixedSizeListArray.from_arrays(pa.array(range(8), pa.float32()), 2)
     lance.write_dataset(pa.table({"id": range(4), "vector": vectors}), tmp_path)
