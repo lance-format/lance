@@ -42,10 +42,12 @@
 use std::sync::Arc;
 
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
+use lance_table::system_index::is_system_index;
 
 use super::Isolation;
 use super::scenarios::{Placement, Scenario, fixture};
 use crate::Dataset;
+use crate::index::DatasetIndexExt;
 
 /// Ordered pairs where a correct rebase legitimately differs from serial
 /// execution, with the reason it does.
@@ -169,9 +171,12 @@ async fn content(dataset: &Dataset) -> Vec<String> {
         })
         .collect::<Vec<_>>();
 
-    let mut rows = Vec::with_capacity(batch.num_rows() + 1);
+    let mut rows = Vec::with_capacity(batch.num_rows() + 2);
     rows.push(format!("schema: {header}"));
-    rows.push(format!("metadata: {}", metadata_lines(dataset).join(" | ")));
+    rows.push(format!(
+        "metadata: {}",
+        metadata_lines(dataset).await.join(" | ")
+    ));
     for row in 0..batch.num_rows() {
         let cells = formatters
             .iter()
@@ -179,9 +184,8 @@ async fn content(dataset: &Dataset) -> Vec<String> {
             .collect::<Vec<_>>();
         rows.push(cells.join(","));
     }
-    // The schema line sorts with the rest; it is prefixed so it cannot collide
-    // with a data row.
-    rows[1..].sort();
+    // The schema and metadata header lines stay first; only the data rows sort.
+    rows[2..].sort();
     rows
 }
 
@@ -189,8 +193,10 @@ async fn content(dataset: &Dataset) -> Vec<String> {
 /// nullability and metadata, the schema metadata, the dataset config, the
 /// table metadata, and which indices exist over which fields. Index coverage
 /// is left out on purpose: a rebased build legitimately covers less than a
-/// serial one, and coverage loss only costs a scan.
-fn metadata_lines(dataset: &Dataset) -> Vec<String> {
+/// serial one, and coverage loss only costs a scan. System indices are left
+/// out too: whether a rebase leaves fragment-reuse or MemWAL state behind is
+/// bookkeeping a serial run need not reproduce.
+async fn metadata_lines(dataset: &Dataset) -> Vec<String> {
     let sorted = |map: &std::collections::HashMap<String, String>| {
         let mut entries: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
         entries.sort();
@@ -219,6 +225,31 @@ fn metadata_lines(dataset: &Dataset) -> Vec<String> {
         "table_metadata {{{}}}",
         sorted(&manifest.table_metadata)
     ));
+
+    let indices = dataset.load_indices().await.expect("indices load");
+    // An index with several segments appears once per segment; the set of
+    // indices is what a reader sees.
+    let mut index_lines: Vec<String> = indices
+        .iter()
+        .filter(|index| !is_system_index(index))
+        .map(|index| {
+            let fields = index
+                .fields
+                .iter()
+                .map(|id| {
+                    manifest
+                        .schema
+                        .field_by_id(*id)
+                        .map_or_else(|| format!("<missing field {id}>"), |f| f.name.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("index {} fields=[{fields}]", index.name)
+        })
+        .collect();
+    index_lines.sort();
+    index_lines.dedup();
+    lines.extend(index_lines);
     lines
 }
 
