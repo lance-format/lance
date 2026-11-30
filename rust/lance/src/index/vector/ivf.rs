@@ -207,6 +207,21 @@ pub struct IVFIndex {
     partition_rows: Vec<OnceLock<Arc<RowAddrTreeMap>>>,
 }
 
+impl IVFIndex {
+    /// Legacy HNSW stores graph offsets in the main IVF model and vector
+    /// lengths in the auxiliary storage. Keep graph offsets for traversal.
+    fn auxiliary_vector_partition_lengths(&self) -> Option<&[u32]> {
+        let sub_index = self.sub_index.as_any();
+        if let Some(index) = sub_index.downcast_ref::<HNSWIndex<ScalarQuantizer>>() {
+            Some(index.vector_partition_lengths())
+        } else {
+            sub_index
+                .downcast_ref::<HNSWIndex<ProductQuantizer>>()
+                .map(HNSWIndex::vector_partition_lengths)
+        }
+    }
+}
+
 impl DeepSizeOf for IVFIndex {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         // `Uuid` is a fixed 16-byte struct with no heap children, so contributes 0.
@@ -1542,6 +1557,20 @@ impl VectorIndex for IVFIndex {
         self.ivf.partition_size(part_id)
     }
 
+    fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        let lengths = self
+            .auxiliary_vector_partition_lengths()
+            .unwrap_or(&self.ivf.lengths);
+        let partitions = self.ivf.num_partitions();
+        if lengths.len() != partitions {
+            return Err(Error::index(format!(
+                "IVF model has {partitions} partitions but vector storage has {}",
+                lengths.len()
+            )));
+        }
+        Ok(Some(lengths.iter().copied().map(u64::from).collect()))
+    }
+
     /// the index type of this vector index.
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {
         self.sub_index.sub_index_type()
@@ -2537,6 +2566,8 @@ pub async fn write_ivf_pq_file_from_existing_index(
     pq: ProductQuantizer,
     streams: Vec<impl Stream<Item = Result<RecordBatch>>>,
 ) -> Result<()> {
+    super::reject_hamming_metric(IndexType::IvfPq, pq.distance_type)?;
+
     let obj_store = dataset.table_state.object_store.as_ref();
     let path = dataset
         .indices_dir()
@@ -6012,7 +6043,7 @@ mod tests {
     use crate::index::{
         DatasetIndexExt, loading::DatasetIndexInternalExt, vector::VectorIndexParams,
     };
-    use crate::utils::test::copy_test_data_to_tmp;
+    use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
     mod optimize;
 
@@ -6105,69 +6136,36 @@ mod tests {
     }
 
     // Verifies LANCE_INCLUDE_VECTOR_CENTROIDS env var is honored by
-    // maybe_centroids_for_stats. The env var is process-global, so this test
-    // is serialized against any other test that touches the same key.
-    #[test]
-    #[serial_test::serial(LANCE_INCLUDE_VECTOR_CENTROIDS)]
-    fn test_maybe_centroids_for_stats_env_var() {
+    // maybe_centroids_for_stats: unset or truthy values include the centroids
+    // (unset also logs a one-time warning), and falsy values omit them.
+    #[rstest]
+    #[case::unset(None, true)]
+    #[case::one(Some("1"), true)]
+    #[case::true_lowercase(Some("true"), true)]
+    #[case::true_uppercase(Some("TRUE"), true)]
+    #[case::on(Some("on"), true)]
+    #[case::yes(Some("yes"), true)]
+    #[case::y(Some("y"), true)]
+    #[case::zero(Some("0"), false)]
+    #[case::false_lowercase(Some("false"), false)]
+    #[case::false_uppercase(Some("FALSE"), false)]
+    #[case::no(Some("no"), false)]
+    #[case::off(Some("off"), false)]
+    fn test_maybe_centroids_for_stats_env_var(#[case] value: Option<&str>, #[case] included: bool) {
+        if rerun_in_child_process(&[(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, value)]) {
+            return;
+        }
         let centroids = Float32Array::from(vec![1.0_f32, 2.0, 3.0, 4.0]);
         let centroids = FixedSizeListArray::try_new_from_values(centroids, 2).unwrap();
-        let expected = Some(vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
-
-        // Save the original value so we can restore it afterwards.
-        let original = std::env::var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV).ok();
-
-        // Unset → centroids included (with one-time warning).
-        unsafe {
-            std::env::remove_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV);
-        }
+        let expected = included.then(|| vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
         assert_eq!(maybe_centroids_for_stats(&centroids).unwrap(), expected);
-
-        // Truthy values → centroids included.
-        for truthy in ["1", "true", "TRUE", "on", "yes", "y"] {
-            unsafe {
-                std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, truthy);
-            }
-            assert_eq!(
-                maybe_centroids_for_stats(&centroids).unwrap(),
-                expected,
-                "expected centroids to be included for {truthy:?}",
-            );
-        }
-
-        // Non-truthy values → centroids omitted.
-        for falsy in ["0", "false", "FALSE", "no", "off"] {
-            unsafe {
-                std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, falsy);
-            }
-            assert_eq!(
-                maybe_centroids_for_stats(&centroids).unwrap(),
-                None,
-                "expected centroids to be omitted for {falsy:?}",
-            );
-        }
-
-        // Restore original value.
-        unsafe {
-            match original {
-                Some(v) => std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, v),
-                None => std::env::remove_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV),
-            }
-        }
     }
 
-    // Verifies that when centroids are omitted via the env var, the
-    // serialized stats JSON does not contain the `centroids` field at all
-    // (instead of an explicit null), since downstream code distinguishes
-    // missing from null.
+    // Verifies that when centroids are omitted, the serialized stats JSON does
+    // not contain the `centroids` field at all (instead of an explicit null),
+    // since downstream code distinguishes missing from null.
     #[test]
-    #[serial_test::serial(LANCE_INCLUDE_VECTOR_CENTROIDS)]
     fn test_stats_centroids_omitted_when_disabled() {
-        let original = std::env::var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV).ok();
-
-        unsafe {
-            std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, "false");
-        }
         let stats = IvfIndexStatistics {
             index_type: "IVF_PQ".to_string(),
             uuid: "uuid".to_string(),
@@ -6182,13 +6180,6 @@ mod tests {
         };
         let json = serde_json::to_value(&stats).unwrap();
         assert!(json.get("centroids").is_none());
-
-        unsafe {
-            match original {
-                Some(v) => std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, v),
-                None => std::env::remove_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV),
-            }
-        }
     }
 
     /// This goal of this function is to generate data that behaves in a very deterministic way so that
@@ -9762,8 +9753,11 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::unit_scale(1.0)]
+    #[case::large_values(1000.0)]
     #[tokio::test]
-    async fn test_create_ivf_flat_f16() {
+    async fn test_create_ivf_flat_f16(#[case] magnitude: f32) {
         let test_dir = TempStrDir::default();
         let test_uri = test_dir.as_str();
 
@@ -9777,32 +9771,82 @@ mod tests {
             true,
         )]));
 
-        let arr = generate_random_array_with_seed::<Float16Type>(1000 * DIM, [22; 32]);
+        let arr = generate_random_array_with_seed::<Float16Type>(1024 * DIM, [22; 32]);
+        let arr = Float16Array::from_iter_values(
+            arr.values()
+                .iter()
+                .map(|v| f16::from_f32(v.to_f32() * magnitude)),
+        );
         let fsl = FixedSizeListArray::try_new_from_values(arr, DIM as i32).unwrap();
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap();
         let batches = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema.clone());
-        let mut dataset = Dataset::write(batches, test_uri, None).await.unwrap();
+        let mut dataset = Dataset::write(
+            batches,
+            test_uri,
+            Some(WriteParams {
+                max_rows_per_file: 512,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
 
-        let params = VectorIndexParams::ivf_flat(2, MetricType::L2);
+        let mut ivf_params = IvfBuildParams::new(2);
+        ivf_params.max_iters = 2;
+        let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf_params);
         dataset
             .create_index(&["vector"], IndexType::Vector, None, &params, false)
             .await
             .unwrap();
 
-        let query = Float16Array::from_iter_values(repeat_n(f16::from_f32(0.5), DIM));
-        let results = dataset
-            .scan()
-            .nearest("vector", &query, 5)
-            .unwrap()
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
+        let indices = dataset.load_indices().await.unwrap();
+        let index = dataset
+            .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].num_rows(), 5);
-        let schema = results[0].schema();
+        let centroids = index.ivf_model().centroids.as_ref().unwrap();
+        assert!(
+            centroids
+                .values()
+                .as_primitive::<Float16Type>()
+                .values()
+                .iter()
+                .all(|v| v.is_finite() && v.to_f32() > 0.0 && v.to_f32() <= magnitude)
+        );
+
+        let query = Float16Array::from_iter_values(repeat_n(f16::from_f32(0.5 * magnitude), DIM));
+        let results = dataset
+            .scan()
+            .with_row_id()
+            .nearest("vector", &query, 5)
+            .unwrap()
+            .minimum_nprobes(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(results.num_rows(), 5);
+        assert!(
+            results["_distance"]
+                .as_primitive::<Float32Type>()
+                .values()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+        let ground_truth = dataset
+            .scan()
+            .with_row_id()
+            .nearest("vector", &query, 5)
+            .unwrap()
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = results[ROW_ID].as_primitive::<UInt64Type>().values();
+        let expected_ids = ground_truth[ROW_ID].as_primitive::<UInt64Type>().values();
+        let recall = ids.iter().filter(|id| expected_ids.contains(id)).count() as f32 / 5.0;
+        assert!(recall >= 0.5, "recall: {recall}");
+        let schema = results.schema();
         let field = schema.field(0);
         let DataType::FixedSizeList(item, _) = field.data_type() else {
             panic!("vector column should remain fixed size list");

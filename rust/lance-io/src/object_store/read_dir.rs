@@ -196,6 +196,9 @@ async fn full_listing_page(
             Child::File(meta) => result.objects.push(meta),
         }
     }
+    // Keys and tokens above come from the displayed names, so page order and resumption are
+    // unchanged; only the locations handed to the caller are made reopenable.
+    super::restore_file_locations(&mut result, dir);
     Ok(PaginatedListResult { result, page_token })
 }
 

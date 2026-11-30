@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import random
+import subprocess
+import sys
 from collections import Counter
 from itertools import permutations, product
 from pathlib import Path
@@ -334,6 +336,19 @@ def test_set_epoch_reshuffles(tmp_path: Path, sampler_cls):
     assert epoch1 != epoch2, "Different epochs should produce different orders"
 
 
+def test_set_epoch_does_not_import_torch():
+    # Only LanceDataset moves the epoch into torch shared memory; a sampler used
+    # on its own must not pull torch in.
+    code = (
+        "import sys; "
+        "from lance.sampler import ShardedBatchSampler, ShardedFragmentSampler; "
+        "[cls(0, 1, randomize=True).set_epoch(1) "
+        "for cls in (ShardedBatchSampler, ShardedFragmentSampler)]; "
+        "assert 'torch' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
 @pytest.mark.parametrize("world_size", [3, 4])
 def test_sharded_batch_sampler_filter_small_batches(tmp_path: Path, world_size):
     # One scan batch per fragment, each smaller than the world size, so ranks
@@ -354,6 +369,20 @@ def test_sharded_batch_sampler_filter_no_match(tmp_path: Path, randomize):
     ds = lance.write_dataset(pa.table({"id": range(10)}), tmp_path / "data.lance")
     sampler = ShardedBatchSampler(rank=0, world_size=2, randomize=randomize)
     assert list(sampler(ds, columns=["id"], filter="id > 100")) == []
+
+
+def test_sharded_batch_sampler_filter_keeps_global_rng_without_randomize(
+    tmp_path: Path, preserve_random_state
+):
+    ds = lance.write_dataset(pa.table({"id": range(10)}), tmp_path / "data.lance")
+    sampler = ShardedBatchSampler(rank=0, world_size=1, randomize=False, seed=7)
+
+    random.seed(123)
+    expected = random.Random(123).random()
+    batches = list(sampler(ds, columns=["id"], filter="id >= 0", batch_size=4))
+
+    assert [v for b in batches for v in b["id"].to_pylist()] == list(range(10))
+    assert random.random() == expected
 
 
 @pytest.mark.parametrize("randomize", [False, True])

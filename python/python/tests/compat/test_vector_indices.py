@@ -361,14 +361,17 @@ class IvfRqVectorIndex(UpgradeDowngradeTest):
 
 @compat_test(min_version="4.0.0")
 class IvfHnswRqVectorIndex(UpgradeDowngradeTest):
-    """Releases without IVF_HNSW_RQ skip its newer index version and search flat."""
+    """Verify indexed search from 15.0.0 and exact fallback in earlier releases."""
 
     def __init__(self, path: Path):
         self.path = path
 
+    def _release_supports_index(self) -> bool:
+        return Version(self.compat_version) >= Version("15.0.0")
+
     def create(self):
         shutil.rmtree(self.path, ignore_errors=True)
-        vecs = pc.random(32 * 512).cast(pa.float32())
+        vecs = pc.random(32 * 512, initializer=7).cast(pa.float32())
         data = pa.table(
             {
                 "id": pa.array(range(512)),
@@ -380,15 +383,36 @@ class IvfHnswRqVectorIndex(UpgradeDowngradeTest):
             self.path,
             data_storage_version=safe_data_storage_version(self.compat_version),
         )
-        if not self._running_in_old_venv:
+        if not self._running_in_old_venv or self._release_supports_index():
             dataset.create_index("vec", "IVF_HNSW_RQ", num_partitions=1, num_bits=5)
 
     def check_read(self):
         ds = lance.dataset(self.path)
-        q = np.random.random(32).astype(np.float32)
-        nearest = {"q": q, "k": 4, "column": "vec"}
-        result = ds.to_table(nearest=nearest, columns=["id"])
-        assert result.num_rows == 4
-        if self._running_in_old_venv:
-            exact = ds.to_table(nearest={**nearest, "use_index": False}, columns=["id"])
-            assert result["id"].to_pylist() == exact["id"].to_pylist()
+        # The current reader sees the fixture created by the stable release.
+        # Pre-15.0.0 readers also fall back on current-created fixtures.
+        expect_index = self._release_supports_index()
+        ann_markers = ("ANNSubIndex", "ANNIvfPartition")
+        queries = np.random.default_rng(7).random((8, 32), dtype=np.float32)
+        k = 4
+        recalls = []
+        for query in queries:
+            nearest = {"q": query, "k": k, "column": "vec"}
+            columns = ["id", "_distance"]
+            scanner = ds.scanner(nearest=nearest, columns=columns)
+            exact = ds.scanner(nearest={**nearest, "use_index": False}, columns=columns)
+            plan = scanner.explain_plan()
+            exact_plan = exact.explain_plan()
+            assert any(marker in plan for marker in ann_markers) == expect_index, plan
+            assert not any(marker in exact_plan for marker in ann_markers), exact_plan
+
+            ids = scanner.to_table()["id"].to_pylist()
+            exact_ids = exact.to_table()["id"].to_pylist()
+            assert len(ids) == len(set(ids)) == len(exact_ids) == k
+            if expect_index:
+                recalls.append(len(set(ids).intersection(exact_ids)) / k)
+            else:
+                assert ids == exact_ids
+
+        if expect_index:
+            recall = np.mean(recalls)
+            assert recall >= 0.5, f"IVF_HNSW_RQ recall@{k}: {recall:.3f}"

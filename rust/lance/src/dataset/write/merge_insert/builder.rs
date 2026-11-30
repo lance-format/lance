@@ -10,6 +10,7 @@ use crate::{
     Dataset,
     dataset::{ExternalBlobMode, WriteMode, WriteParams, versions},
 };
+use itertools::Itertools;
 use lance_core::{Error, Result};
 use lance_datafusion::exec::new_session_context;
 use lance_file::version::LanceFileVersion;
@@ -25,40 +26,69 @@ impl MergeInsertBuilder {
     ///  - rows in the old data that do not match will be left as-is
     ///
     /// Use the methods on this builder to customize that behavior
+    ///
+    /// Join keys must identify top-level columns, including when inferred from
+    /// the schema's unenforced primary key.
     pub fn try_new(dataset: Arc<Dataset>, on: Vec<String>) -> Result<Self> {
         // Determine the join keys to use. If `on` is empty, fall back to the
         // schema's unenforced primary key (if configured).
+        let schema = dataset.schema();
+        let nested_key = |path: &str| {
+            Error::invalid_input(format!(
+                "Merge insert key '{path}' must be a top-level column"
+            ))
+        };
         let resolved_on = if on.is_empty() {
-            let schema = dataset.schema();
-            let pk_fields = schema.unenforced_primary_key();
-
-            if pk_fields.is_empty() {
+            let primary_key = schema.unenforced_primary_key();
+            if primary_key.is_empty() {
                 return Err(Error::invalid_input(
                     "A merge insert operation requires join keys: specify `on` columns explicitly or configure a primary key in the dataset schema",
                 ));
             }
 
-            pk_fields
+            primary_key
                 .iter()
-                .map(|field| schema.field_path(field.id))
+                .map(|field| {
+                    let path = schema.field_path(field.id)?;
+                    if field.parent_id >= 0 {
+                        return Err(nested_key(&path));
+                    }
+                    Ok(path)
+                })
                 .collect::<Result<Vec<_>>>()?
         } else {
             // Resolve column names using case-insensitive matching to handle
             // lowercased column names from SQL parsing or user input
-            on.iter()
-                .map(|col| {
-                    dataset
-                        .schema()
-                        .field_case_insensitive(col)
-                        .map(|f| f.name.clone())
-                        .ok_or_else(|| {
-                            Error::invalid_input(format!(
-                                "Merge insert key column '{}' does not exist in schema",
-                                col
-                            ))
-                        })
+            let mut columns = on
+                .iter()
+                .map(|path| {
+                    let fields = schema.resolve_case_insensitive(path).ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Merge insert key column '{path}' does not exist in schema"
+                        ))
+                    })?;
+                    match fields.as_slice() {
+                        [field] => Ok(*field),
+                        _ => Err(nested_key(path)),
+                    }
                 })
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?;
+            // Equality joins are order-independent. Encode composite primary keys
+            // in their declared order so independent writers compare the same tuples.
+            if columns.len() > 1
+                && columns
+                    .iter()
+                    .all(|field| field.is_unenforced_primary_key())
+                && let primary_key = schema.unenforced_primary_key()
+                && primary_key.len() == columns.len()
+                && columns.iter().map(|field| field.id).all_unique()
+            {
+                columns = primary_key;
+            }
+            columns
+                .into_iter()
+                .map(|field| field.name.clone())
+                .collect()
         };
 
         Ok(Self {

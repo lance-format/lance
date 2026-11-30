@@ -8,14 +8,13 @@ use super::inserted_rows::{KeyExistenceFilter, KeyExistenceFilterBuilder};
 
 use super::merger::Merger;
 use super::{
-    DeduplicatingSourcePartitionStream, INDEXED_JOIN_BATCH_ROWS, MAX_FRAGMENT_UPDATE_BATCH_BYTES,
-    MAX_INDEXED_JOIN_BATCH_BYTES, MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertAnalysis,
-    MergeInsertJob, MergeInsertWriteMode, MergeInsertWriteStrategy, MergeStats, PatchedFragments,
-    SchemaComparison, SourceDedupeBehavior, UncommittedMergeInsert, WhenMatched,
-    WhenNotMatchedBySource, canonical_source_schema, check_source_schema, collect_merge_joins,
-    created_blob_payloads, exec, fill_missing_target_columns, logical_plan, one_shot_provider,
-    resolve_target_bases, source_in_table_representation, target_blob_handling,
-    uncommitted_transaction,
+    DeduplicatingSourcePartitionStream, INDEXED_JOIN_BATCH_ROWS, MERGE_ACTION_COLUMN,
+    MERGE_SOURCE_SENTINEL, MergeInsertAnalysis, MergeInsertBudget, MergeInsertJob,
+    MergeInsertWriteMode, MergeInsertWriteStrategy, MergeStats, PatchedFragments, SchemaComparison,
+    SourceDedupeBehavior, UncommittedMergeInsert, WhenMatched, WhenNotMatchedBySource,
+    canonical_source_schema, check_source_schema, collect_merge_joins, created_blob_payloads, exec,
+    fill_missing_target_columns, logical_plan, one_shot_provider, resolve_target_bases,
+    source_in_table_representation, target_blob_handling, uncommitted_transaction,
 };
 use super::{analysis, row_ids};
 use crate::dataset::rowids::get_row_id_index;
@@ -66,6 +65,7 @@ use futures::{
 };
 use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_core::datatypes::NullabilityComparison;
+use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD, Result,
     datatypes::{OnMissing, SchemaCompareOptions},
@@ -295,8 +295,7 @@ impl MergeInsertJob {
                 name
             });
         let execution_options = self.spill_execution_options.clone();
-        let max_batch_bytes = ((execution_options.mem_pool_size() as usize) / 8)
-            .clamp(1, MAX_INDEXED_JOIN_BATCH_BYTES);
+        let budget = MergeInsertBudget::new(&execution_options);
         let session_ctx = &self.spill_session_context;
         let ordinal_field = source_ordinal_column
             .as_ref()
@@ -337,7 +336,8 @@ impl MergeInsertJob {
             )
             .await?;
             let source = provider_to_stream(normalized_source).await?;
-            let replayable_source = analysis::replay(source, max_batch_bytes, session_ctx).await?;
+            let replayable_source =
+                analysis::replay(source, budget.batch_bytes, session_ctx).await?;
             (
                 replayable_source
                     .scan(&session_ctx.state(), None, &[], None)
@@ -389,7 +389,7 @@ impl MergeInsertJob {
             execution_options.clone(),
             session_ctx,
         )?;
-        let mapped_rows = analysis::replay(mapped_rows, max_batch_bytes, session_ctx).await?;
+        let mapped_rows = analysis::replay(mapped_rows, budget.batch_bytes, session_ctx).await?;
         let mut initial_scan = provider_to_stream(mapped_rows.clone()).await?;
         while initial_scan.try_next().await?.is_some() {}
         drop(initial_scan);
@@ -527,8 +527,8 @@ impl MergeInsertJob {
                 "indexed merge-insert target must have exactly one partition before sorting, got {target_partition_count}"
             )));
         }
-        let source_input = Arc::new(HardCapBatchSizeExec::new(source_input, max_batch_bytes));
-        let target = Arc::new(HardCapBatchSizeExec::new(target, max_batch_bytes));
+        let source_input = Arc::new(HardCapBatchSizeExec::new(source_input, budget.batch_bytes));
+        let target = Arc::new(HardCapBatchSizeExec::new(target, budget.batch_bytes));
         // A sort spilled to several runs keeps a merge reservation until its output is read,
         // and that reservation grows with the number of runs, up to the whole pool. Finish
         // the source sort first, so that each sort has the pool to itself.
@@ -541,7 +541,7 @@ impl MergeInsertJob {
         let (sorted_source, materialization_metrics) = materialize_stream(
             sorted_source,
             session_ctx.runtime_env(),
-            execution_options.mem_pool_size() as usize / 8,
+            budget.sorted_source_bytes,
             "materializing sorted merge insert source",
         )
         .await?;
@@ -739,8 +739,9 @@ impl MergeInsertJob {
         self,
         source: SendableRecordBatchStream,
     ) -> Result<(Arc<Dataset>, MergeStats)> {
+        let scope = OperationScope::start(ObservedOperation::MergeInsert, || None)?;
         let (provider, source_mode) = self.stream_source_to_provider(source).await?;
-        self.execute_inner(provider, source_mode).await
+        self.execute_inner(provider, source_mode, scope).await
     }
 
     /// Executes the merge insert job from a re-scannable [`TableProvider`].
@@ -758,9 +759,10 @@ impl MergeInsertJob {
         self,
         provider: Arc<dyn TableProvider>,
     ) -> Result<(Arc<Dataset>, MergeStats)> {
+        let scope = OperationScope::start(ObservedOperation::MergeInsert, || None)?;
         // TableProvider supports repeated scans, but does not guarantee that
         // separate scans observe the same rows.
-        self.execute_inner(provider, SourceProviderMode::Rescannable)
+        self.execute_inner(provider, SourceProviderMode::Rescannable, scope)
             .await
     }
 
@@ -817,8 +819,9 @@ impl MergeInsertJob {
         self,
         batches: Vec<RecordBatch>,
     ) -> Result<(Arc<Dataset>, MergeStats)> {
+        let scope = OperationScope::start(ObservedOperation::MergeInsert, || None)?;
         let provider = self.batches_to_provider(batches)?;
-        self.execute_inner(provider, SourceProviderMode::StableSnapshot)
+        self.execute_inner(provider, SourceProviderMode::StableSnapshot, scope)
             .await
     }
 
@@ -830,7 +833,7 @@ impl MergeInsertJob {
         batches: Vec<RecordBatch>,
     ) -> Result<UncommittedMergeInsert> {
         let provider = self.batches_to_provider(batches)?;
-        self.execute_uncommitted_impl(provider, SourceProviderMode::StableSnapshot)
+        self.execute_uncommitted_observed(provider, SourceProviderMode::StableSnapshot)
             .await
     }
 
@@ -871,7 +874,7 @@ impl MergeInsertJob {
         self,
         source: Arc<Dataset>,
     ) -> Result<UncommittedMergeInsert> {
-        self.execute_uncommitted_impl(
+        self.execute_uncommitted_observed(
             Self::dataset_source_provider(source),
             SourceProviderMode::Rescannable,
         )
@@ -885,7 +888,7 @@ impl MergeInsertJob {
         self,
         provider: Arc<dyn TableProvider>,
     ) -> Result<UncommittedMergeInsert> {
-        self.execute_uncommitted_impl(provider, SourceProviderMode::Rescannable)
+        self.execute_uncommitted_observed(provider, SourceProviderMode::Rescannable)
             .await
     }
 
@@ -952,10 +955,12 @@ impl MergeInsertJob {
     /// `source_mode` indicates whether the provider can be scanned more than once
     /// and whether those scans share one materialized snapshot. One-shot sources
     /// disable retries; arbitrary providers are re-scanned once per attempt.
+    /// Every attempt reports its stages into `scope`.
     async fn execute_inner(
         self,
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
+        scope: OperationScope,
     ) -> Result<(Arc<Dataset>, MergeStats)> {
         let provider = source_in_table_representation(
             provider,
@@ -979,7 +984,15 @@ impl MergeInsertJob {
             attempt_count: Arc::new(AtomicU32::new(0)),
         };
 
-        Box::pin(execute_with_retry(wrapper, dataset, config)).await
+        let result = Box::pin(execute_with_retry(
+            wrapper,
+            dataset,
+            config,
+            &scope.stages(),
+        ))
+        .await?;
+        scope.finish();
+        Ok(result)
     }
 
     /// Execute the merge insert job without committing the changes.
@@ -990,8 +1003,23 @@ impl MergeInsertJob {
         source: impl StreamingWriteSource,
     ) -> Result<UncommittedMergeInsert> {
         let stream = source.into_stream();
-        self.execute_uncommitted_impl(one_shot_provider(stream)?, SourceProviderMode::OneShot)
+        self.execute_uncommitted_observed(one_shot_provider(stream)?, SourceProviderMode::OneShot)
             .await
+    }
+
+    /// [`Self::execute_uncommitted_impl`] as an observed operation of its own,
+    /// for the entry points that do not commit.
+    async fn execute_uncommitted_observed(
+        self,
+        provider: Arc<dyn TableProvider>,
+        source_mode: SourceProviderMode,
+    ) -> Result<UncommittedMergeInsert> {
+        let scope = OperationScope::start(ObservedOperation::MergeInsert, || None)?;
+        let stage = scope.stages().start("execute");
+        let uncommitted = self.execute_uncommitted_impl(provider, source_mode).await?;
+        stage.complete();
+        scope.finish();
+        Ok(uncommitted)
     }
 
     fn create_plan_join_type(&self) -> JoinType {
@@ -1197,18 +1225,28 @@ impl MergeInsertJob {
         let (update_condition, deferred_update_if) =
             split(parse_update_condition(&self.params, &dataset_schema)?);
         let (delete_condition, deferred_delete_if) = split(parse_delete_condition(&self.params)?);
-        let mut df = scan_aliased
-            .join(
-                source_df_aliased,
-                join_type,
-                &on_cols_refs,
-                &on_cols_refs,
-                None,
-            )?
-            .with_column(
+        let delete_unmatched = self.params.deletes_only_unmatched_targets();
+        let mut df = scan_aliased.join(
+            source_df_aliased,
+            if delete_unmatched {
+                JoinType::LeftAnti
+            } else {
+                join_type
+            },
+            &on_cols_refs,
+            &on_cols_refs,
+            None,
+        )?;
+        df = if delete_unmatched {
+            // An anti join emits each orphan once, regardless of duplicate source keys.
+            // The deletion writer needs only its physical address, even with stable row IDs.
+            df.select_columns(&[ROW_ADDR])?
+        } else {
+            df.with_column(
                 MERGE_ACTION_COLUMN,
                 merge_insert_action(&self.params, update_condition, delete_condition)?,
-            )?;
+            )?
+        };
 
         // Partial-schema upsert: fill the dataset columns the source does not
         // carry from the target side of the join.
@@ -1224,7 +1262,7 @@ impl MergeInsertJob {
         // filled with NULL and not scanned. A deferred `DeleteIf` reads its
         // columns through the fill (`MergeConditionExec`), so those are still
         // filled from the target.
-        if write_sink == WriteSink::RewriteRows {
+        if write_sink == WriteSink::RewriteRows && !delete_unmatched {
             // Exhaustive, so a new variant has to decide whether it updates.
             let updates = match self.params.when_matched {
                 WhenMatched::UpdateAll
@@ -1345,7 +1383,17 @@ impl MergeInsertJob {
                 Error::internal("Transaction not available - execution may not have completed")
             })?;
             let affected_rows = delete_exec.affected_rows().map(RowAddrTreeMap::from);
-            (stats, transaction, affected_rows, None)
+            let Operation::Update {
+                inserted_rows_filter,
+                ..
+            } = &transaction.operation
+            else {
+                return Err(Error::internal(
+                    "Expected an update transaction for delete-only merge",
+                ));
+            };
+            let inserted_rows_filter = inserted_rows_filter.clone();
+            (stats, transaction, affected_rows, inserted_rows_filter)
         } else {
             return Err(Error::internal(
                 "Expected FullSchemaMergeInsertExec, InPlaceMergeInsertExec or DeleteOnlyMergeInsertExec",
@@ -2572,8 +2620,9 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
         // manifest execute_impl resolved against); keep a handle so conflict
         // cleanup resolves bases added between attempts.
         let cleanup_dataset = dataset.clone();
-        let mut commit_builder =
-            CommitBuilder::new(dataset).with_skip_auto_cleanup(self.job.params.skip_auto_cleanup);
+        let mut commit_builder = CommitBuilder::new(dataset)
+            .with_skip_auto_cleanup(self.job.params.skip_auto_cleanup)
+            .with_inserted_row_count(data.stats.num_inserted_rows);
         if let Some(commit_retries) = self.job.params.commit_retries {
             commit_builder = commit_builder.with_max_retries(commit_retries);
         }
@@ -2652,28 +2701,13 @@ pub(super) fn merge_insert_execution_options() -> LanceExecutionOptions {
     }
 }
 
-fn max_fragment_update_partitions(memory_pool_size: u64) -> usize {
-    // The joined update stream is staged before this sort, so no upstream sort
-    // reservation remains live. Budget each downstream partition for its merge
-    // reservation plus one capped input and output/fragment-grouping batch.
-    let sort_spill_reservation = (memory_pool_size / 3).clamp(1, 40 * 1024 * 1024);
-    let working_memory = u64::try_from(MAX_FRAGMENT_UPDATE_BATCH_BYTES)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(2);
-    let partition_budget = sort_spill_reservation.saturating_add(working_memory);
-    usize::try_from((memory_pool_size / partition_budget).max(1)).unwrap_or(usize::MAX)
-}
-
 pub(super) fn fragment_update_session_context(
     spill_session_context: &SessionContext,
     spill_execution_options: &LanceExecutionOptions,
 ) -> SessionContext {
-    let target_partitions =
-        get_num_compute_intensive_cpus()
-            .min(8)
-            .min(max_fragment_update_partitions(
-                spill_execution_options.mem_pool_size(),
-            ));
+    let target_partitions = get_num_compute_intensive_cpus()
+        .min(8)
+        .min(MergeInsertBudget::new(spill_execution_options).fragment_partitions);
     let config = spill_session_context
         .copied_config()
         .with_target_partitions(target_partitions);

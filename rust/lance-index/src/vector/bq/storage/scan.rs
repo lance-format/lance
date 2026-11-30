@@ -163,8 +163,8 @@ impl RabitQuantizationStorage {
     ///
     /// This does not decode or allocate ex codes. The result supplies bounds
     /// through [`RabitDistCalculator::full_sign_stage_with_scratch`] and scores
-    /// gathered rows through [`Self::dist_calculator_with_ex_rows`]. It must
-    /// not be passed to a whole-partition distance scan.
+    /// gathered rows through [`Self::dist_calculator_with_ex_rows`]. Only
+    /// [`ApproxMode::Fast`] can score this storage without gathering ex rows.
     pub fn try_from_sign_plane_for_full(
         batch: RecordBatch,
         metadata: &RabitQuantizationMetadata,
@@ -237,6 +237,7 @@ impl RabitQuantizationStorage {
             packed_ex_codes: None,
             ex_add_factors: None,
             ex_scale_factors: None,
+            sign_rows_may_have_tombstones: true,
             walk_signs: None,
             pairs: None,
         })
