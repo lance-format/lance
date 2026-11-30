@@ -442,7 +442,7 @@ async fn test_maintenance_preserves_format_version(
     };
     assert_eq!(created.index_version, format_version.index_version());
 
-    let reopened = InvertedIndex::load(dest_store, None, &LanceCache::no_cache())
+    let reopened = InvertedIndex::load(dest_store.clone(), None, &LanceCache::no_cache())
         .in_legacy_row_id_domain()
         .await?;
     assert_eq!(reopened.format_version(), format_version);
@@ -452,6 +452,34 @@ async fn test_maintenance_preserves_format_version(
     assert_eq!(
         details.posting_format_version,
         Some(reopened.format_version().index_version())
+    );
+
+    for partition in &reopened.partitions {
+        let reader = dest_store
+            .open_index_file(&posting_file_path(partition.id()))
+            .await?;
+        assert_eq!(
+            reader.schema().metadata.get(FTS_FORMAT_VERSION_KEY),
+            Some(&format_version.index_version().to_string())
+        );
+    }
+    let (row_ids, _) = reopened
+        .bm25_search(
+            Arc::new(Tokens::new(vec!["hello".to_owned()], DocType::Text)),
+            Arc::new(FtsSearchParams::new().with_limit(Some(10))),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await?;
+    assert_eq!(
+        row_ids,
+        vec![if matches!(operation, Maintenance::Remap) {
+            101
+        } else {
+            100
+        }]
     );
     Ok(())
 }

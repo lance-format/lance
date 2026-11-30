@@ -1639,11 +1639,23 @@ impl InvertedPartition {
     }
 
     pub async fn into_builder(self) -> Result<InnerBuilder> {
-        Ok(self.into_builder_chunked(None, None).await?.0)
+        let format_version = self.inverted_list.reader.format_version()?;
+        self.into_builder_for_format(format_version).await
+    }
+
+    pub(in crate::scalar::inverted) async fn into_builder_for_format(
+        self,
+        format_version: InvertedListFormatVersion,
+    ) -> Result<InnerBuilder> {
+        Ok(self
+            .into_builder_chunked(format_version, None, None)
+            .await?
+            .0)
     }
 
     async fn into_builder_chunked(
         self,
+        format_version: InvertedListFormatVersion,
         chunk_tokens_override: Option<usize>,
         max_list_children_override: Option<u64>,
     ) -> Result<(InnerBuilder, usize)> {
@@ -1656,12 +1668,14 @@ impl InvertedPartition {
             .store
             .io_parallelism()
             .clamp(1, MAX_LEGACY_POSITION_MERGE_CONCURRENCY);
-        let mut builder = InnerBuilder::new_with_posting_tail_codec_and_block_size(
+        let block_size = self.inverted_list.block_size();
+        validate_format_version_block_size(format_version, block_size)?;
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
             self.id,
             self.inverted_list.has_positions(),
             self.token_set_format,
-            self.inverted_list.posting_tail_codec(),
-            self.inverted_list.block_size(),
+            format_version,
+            block_size,
         );
         builder.tokens = TokenDictionary::try_from_token_set(Arc::unwrap_or_clone(self.tokens))?;
         builder.docs = self.docs.load_build_docset().await?;
@@ -1697,7 +1711,8 @@ impl InvertedPartition {
         chunk_tokens: usize,
         max_list_children: u64,
     ) -> Result<(InnerBuilder, usize)> {
-        self.into_builder_chunked(Some(chunk_tokens), Some(max_list_children))
+        let format_version = self.inverted_list.reader.format_version()?;
+        self.into_builder_chunked(format_version, Some(chunk_tokens), Some(max_list_children))
             .await
     }
 }

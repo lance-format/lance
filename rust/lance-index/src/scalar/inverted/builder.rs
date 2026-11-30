@@ -447,7 +447,11 @@ impl InvertedIndexBuilder {
                     .extend(index.deleted_fragments().iter());
             }
             for partition in &index.partitions {
-                let mut partition_builder = partition.as_ref().clone().into_builder().await?;
+                let mut partition_builder = partition
+                    .as_ref()
+                    .clone()
+                    .into_builder_for_format(self.format_version)
+                    .await?;
                 if let Some(filter) = old_data_filter {
                     partition_builder.filter_old_data(filter).await?;
                 }
@@ -762,7 +766,7 @@ impl InvertedIndexBuilder {
                 self.token_set_format,
             )
             .await?;
-            let mut builder = part.into_builder().await?;
+            let mut builder = part.into_builder_for_format(self.format_version).await?;
             builder.remap_with(mapping).await?;
             files.extend(
                 builder
@@ -1168,7 +1172,7 @@ impl InvertedIndexBuilder {
                 group,
                 &budget,
                 memory_limit_bytes,
-                self.token_set_format,
+                (self.token_set_format, self.format_version),
                 &progress,
                 match &self.src_store {
                     Some(store) => ConsolidationSource::Incremental {
@@ -3309,7 +3313,7 @@ async fn finalize_staged_partitions(
         let dest = dest.clone();
         let budget = budget.clone();
         let file_progress = file_progress.clone();
-        let token_set_format = staged.token_set_format;
+        let formats = (staged.token_set_format, staged.format_version);
         let merge_slots = merge_slots.clone();
         tasks.spawn(capture_compute_concurrency(async move {
             let _slot = merge_slots.acquire().await.map_err(|error| {
@@ -3320,7 +3324,7 @@ async fn finalize_staged_partitions(
                 group,
                 &budget,
                 memory_limit_bytes,
-                token_set_format,
+                formats,
                 &file_progress,
                 ConsolidationSource::Stored(&source, PartitionWriteTarget::Staged),
             )
@@ -3388,7 +3392,7 @@ async fn consolidate_group(
     group: ConsolidationGroup,
     budget: &FinalizeBudget,
     memory_limit_bytes: u64,
-    token_set_format: TokenSetFormat,
+    (token_set_format, format_version): (TokenSetFormat, InvertedListFormatVersion),
     file_progress: &FileProgress,
     source: ConsolidationSource<'_>,
 ) -> Result<(Vec<u64>, Vec<IndexFile>)> {
@@ -3429,7 +3433,7 @@ async fn consolidate_group(
             token_set_format,
         )
         .await?;
-        let builder = partition.into_builder().await?;
+        let builder = partition.into_builder_for_format(format_version).await?;
         tracing::info!(
             partition = member.old_id,
             stored_bytes = member.stored_bytes,
@@ -7707,6 +7711,14 @@ mod tests {
                 );
             }
             assert_eq!(index.partition_count(), 1, "after append {step}");
+            let posting = store
+                .open_index_file(&posting_file_path(index.partitions[0].id()))
+                .await?;
+            assert_eq!(
+                posting.schema().metadata.get(FTS_FORMAT_VERSION_KEY),
+                Some(&format_version.index_version().to_string())
+            );
+
             let expected_ids = (0..=step)
                 .filter(|row| ![2, 4].contains(row))
                 .map(|row| u64::from(RowAddress::new_from_parts(row, 0)))
@@ -8086,7 +8098,7 @@ mod tests {
             group,
             &budget,
             1,
-            staged.token_set_format,
+            (staged.token_set_format, staged.format_version),
             &file_progress,
             ConsolidationSource::Stored(&store_dyn, PartitionWriteTarget::Staged),
         )
