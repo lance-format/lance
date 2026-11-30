@@ -2196,7 +2196,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                 true,
                 None,
                 Some((data, criteria)),
-                Arc::new(NoopIndexBuildProgress),
+                options.progress.clone(),
             )
             .await?;
             Ok((
