@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -749,7 +749,7 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
         }
     };
 
-    let error = commit_after(read, theirs, ours).await.unwrap_err();
+    let error = commit_after(read.clone(), theirs, ours).await.unwrap_err();
 
     assert!(
         matches!(error, Error::RetryableCommitConflict { .. }),
@@ -757,6 +757,33 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
     );
     // Raised by applying the set, not by the conflict check before it.
     assert!(error.to_string().contains(apply_error), "{error}");
+    // The retry writes its own transaction file, so this attempt's must not
+    // be left behind for cleanup to find.
+    assert_eq!(
+        transaction_files(&read).await,
+        committed_transaction_files(&read).await
+    );
+}
+
+async fn transaction_files(table: &Table) -> HashSet<String> {
+    table
+        .state
+        .object_store
+        .inner
+        .list(Some(&table.state.base.clone().join("_transactions")))
+        .map_ok(|meta| meta.location.filename().unwrap().to_string())
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+async fn committed_transaction_files(table: &Table) -> HashSet<String> {
+    let mut committed = HashSet::new();
+    for version in 1..=table.latest_version_id().await.unwrap() {
+        let manifest = table.checkout_version(version).await.unwrap();
+        committed.extend(manifest.manifest.transaction_file.clone());
+    }
+    committed
 }
 
 #[derive(Debug)]
@@ -788,13 +815,44 @@ async fn standalone_malformed_action_set_keeps_its_error_after_a_concurrent_comm
         ))],
     );
 
-    let error = commit_after(read, theirs, ours).await.unwrap_err();
+    let error = commit_after(read.clone(), theirs, ours).await.unwrap_err();
 
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
     assert!(
         error
             .to_string()
             .contains("does not contain non-nullable field"),
+        "{error}"
+    );
+    assert_eq!(
+        transaction_files(&read).await,
+        committed_transaction_files(&read).await
+    );
+}
+
+/// A set submitted with read version 0 names no version it read: the handle's
+/// version only stands in for one, so a replay there cannot show that the set
+/// was valid when built. It keeps its error rather than becoming retryable.
+#[tokio::test]
+async fn standalone_action_set_without_a_read_version_keeps_its_error() {
+    let read = nested_table(true, &["k1", "k2"]).await;
+    let theirs = action_set(
+        &read,
+        vec![Action::DropField(DropField::new(FieldRef::Committed(2)))],
+    );
+    let mut ours = action_set(
+        &read,
+        vec![Action::DropField(DropField::new(FieldRef::Committed(3)))],
+    );
+    ours.read_version = 0;
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("but its type takes at least one child"),
         "{error}"
     );
 }
