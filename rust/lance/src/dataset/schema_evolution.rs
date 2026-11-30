@@ -35,6 +35,7 @@ use lance_encoding::constants::{PACKED_STRUCT_LEGACY_META_KEY, PACKED_STRUCT_MET
 #[cfg(test)]
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::{Fragment, overlay::TOMBSTONE_FIELD_ID};
+use lance_table::transaction::merge_introduces_required_field;
 
 mod cast;
 pub mod optimize;
@@ -518,50 +519,6 @@ pub(super) async fn add_columns_to_fragments(
         fragments_to_cleanup,
         preserves_nullability,
     ))
-}
-
-/// Whether `merged` introduces a field that data staged against `old` cannot
-/// safely omit. The first new node on each path decides: a non-nullable new
-/// field beneath an existing ancestor reads as unmasked null for stale rows,
-/// which do supply the ancestor, while a nullable new field masks its whole
-/// subtree whatever the nullability inside, the same rule the AllNulls
-/// transform enforces at the top level.
-///
-/// A new node under a non-nullable top-level column claims even when the node
-/// itself is nullable. The reader can synthesize such a child for stale
-/// fragments, so this is deliberately conservative: it keeps the
-/// conflict-resolution rule independent of how the reader fills the gap.
-pub(super) fn merge_introduces_required_field(old: &Schema, merged: &Schema) -> bool {
-    /// (any node in `merged` is new, any first-new node is non-nullable)
-    fn subtree_new_nodes(old: &[Field], merged: &[Field]) -> (bool, bool) {
-        let mut any_new = false;
-        let mut any_required = false;
-        for field in merged {
-            match old.iter().find(|o| o.name == field.name) {
-                Some(old_field) => {
-                    let (new, required) = subtree_new_nodes(&old_field.children, &field.children);
-                    any_new |= new;
-                    any_required |= required;
-                }
-                None => {
-                    any_new = true;
-                    any_required |= !field.nullable;
-                }
-            }
-        }
-        (any_new, any_required)
-    }
-
-    merged.fields.iter().any(
-        |field| match old.fields.iter().find(|o| o.name == field.name) {
-            Some(old_field) => {
-                let (any_new, any_required) =
-                    subtree_new_nodes(&old_field.children, &field.children);
-                any_required || (any_new && !field.nullable)
-            }
-            None => !field.nullable,
-        },
-    )
 }
 
 pub(super) async fn add_columns(
@@ -1914,86 +1871,6 @@ mod test {
             .alter_columns(&[ColumnAlteration::new("id".into()).set_nullable(false)])
             .await
             .expect("restating a column's existing nullability must be allowed");
-    }
-
-    #[test]
-    fn test_merge_introduces_required_field() {
-        let schema = |fields: Vec<ArrowField>| Schema::try_from(&ArrowSchema::new(fields)).unwrap();
-        let strukt = |name: &str, nullable: bool, children: Vec<ArrowField>| {
-            ArrowField::new(
-                name,
-                DataType::Struct(ArrowFields::from(children)),
-                nullable,
-            )
-        };
-        let int = |name: &str, nullable: bool| ArrowField::new(name, DataType::Int32, nullable);
-
-        let old = schema(vec![
-            strukt("s", true, vec![int("a", true)]),
-            strukt("r", false, vec![int("a", true)]),
-        ]);
-        // The first new node on each path decides, at any depth; any new node
-        // under a non-nullable top-level column claims regardless.
-        for (merged, expected) in [
-            // A nullable new child under a non-nullable top-level column claims
-            // by design, even though the reader can synthesize it.
-            (
-                schema(vec![
-                    strukt("s", true, vec![int("a", true)]),
-                    strukt("r", false, vec![int("a", true), int("b", true)]),
-                ]),
-                true,
-            ),
-            // Required new child under an existing parent: stale rows supply
-            // the parent, so the child would read as unmasked null.
-            (
-                schema(vec![strukt(
-                    "s",
-                    true,
-                    vec![int("a", true), int("b", false)],
-                )]),
-                true,
-            ),
-            (
-                schema(vec![strukt(
-                    "s",
-                    true,
-                    vec![int("a", true), int("b", true)],
-                )]),
-                false,
-            ),
-            // A wholly new nullable container masks its required inside.
-            (
-                schema(vec![
-                    strukt("s", true, vec![int("a", true)]),
-                    strukt("t", true, vec![int("c", false)]),
-                ]),
-                false,
-            ),
-            // Same, when the new container hangs under an existing parent.
-            (
-                schema(vec![strukt(
-                    "s",
-                    true,
-                    vec![int("a", true), strukt("t", true, vec![int("c", false)])],
-                )]),
-                false,
-            ),
-            (
-                schema(vec![
-                    strukt("s", true, vec![int("a", true)]),
-                    int("b", false),
-                ]),
-                true,
-            ),
-            (schema(vec![strukt("s", true, vec![int("a", true)])]), false),
-        ] {
-            assert_eq!(
-                merge_introduces_required_field(&old, &merged),
-                expected,
-                "merged={merged:?}"
-            );
-        }
     }
 
     use crate::dataset::optimize::compact_files;
