@@ -924,7 +924,7 @@ fn is_retryable_copy_error(error: &object_store::Error) -> bool {
         let object_store::Error::Generic { source, .. } = error else {
             return false;
         };
-        let mut source = Some(source.as_ref());
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
         while let Some(error) = source {
             if let Some(error) = error.downcast_ref::<HttpError>() {
                 return is_retryable_http_error(error);
