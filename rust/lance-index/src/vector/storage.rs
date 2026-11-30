@@ -5,15 +5,20 @@
 
 mod prewarm;
 
+use crate::vector::bq::builder::RabitQuantizer;
 use crate::vector::bq::ex_dot::blocked_ex_code_bytes;
 use crate::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
 use crate::vector::bq::planes::{EntryColumns, PlaneBatch, PlaneKey, plane_columns};
 use crate::vector::bq::resident::{
     ResidentColumnStore, ResidentLoadTrigger, ResidentRows, is_resident,
 };
-use crate::vector::bq::row_addresses::{TranslatedRowAddresses, TranslatedRowAddressesKey};
+use crate::vector::bq::row_addresses::{
+    SignTombstonesKey, TranslatedRowAddresses, TranslatedRowAddressesKey,
+};
 use crate::vector::bq::scan_stats;
-use crate::vector::bq::storage::{RABIT_BLOCKED_EX_CODE_COLUMN, RabitQueryEstimator};
+use crate::vector::bq::storage::{
+    RABIT_BLOCKED_EX_CODE_COLUMN, RabitQuantizationStorage, RabitQueryEstimator,
+};
 use crate::vector::bq::transform::ERROR_FACTORS_COLUMN;
 use crate::vector::quantizer::QuantizerStorage;
 use arrow::compute::concat_batches;
@@ -137,6 +142,46 @@ fn compact_prewarm_batches(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
     exact_batch(&schema, &batches, true)
 }
 
+/// Score dense windows in place and compact sparse selections into a bounded
+/// batch. The callback sees only the selected offsets, in their input order.
+pub(super) fn visit_selected_vectors<T: Copy>(
+    values: &[T],
+    dim: usize,
+    base: u32,
+    offsets: &[u32],
+    mut score: impl FnMut(&[T], &mut [f32]),
+    mut visit: impl FnMut(u32, f32),
+) {
+    const ROWS: usize = 64;
+    // Keep sparse copies local even for wide embeddings.
+    let batch_len = (64 * 1024 / (dim * size_of::<T>())).clamp(1, ROWS);
+    let mut gathered = Vec::new();
+    let mut scores = [0.0; ROWS * 2];
+    for ids in offsets.chunks(batch_len) {
+        let min = *ids.iter().min().unwrap();
+        let max = *ids.iter().max().unwrap();
+        let span = (max - min) as usize + 1;
+        if span <= ids.len() + ids.len() / 4 {
+            let start = (min - base) as usize * dim;
+            score(&values[start..start + span * dim], &mut scores[..span]);
+            for &id in ids {
+                visit(id, scores[(id - min) as usize]);
+            }
+        } else {
+            gathered.clear();
+            gathered.reserve(ids.len() * dim);
+            for &id in ids {
+                let start = (id - base) as usize * dim;
+                gathered.extend_from_slice(&values[start..start + dim]);
+            }
+            score(&gathered, &mut scores[..ids.len()]);
+            for (&id, &distance) in ids.iter().zip(&scores) {
+                visit(id, distance);
+            }
+        }
+    }
+}
+
 /// <section class="warning">
 ///  Internal API
 ///
@@ -159,6 +204,19 @@ pub trait DistCalculator {
         _u32_scratch: &mut Vec<u32>,
     ) {
         *dists = self.distance_all(k_hint);
+    }
+
+    /// Visit each selected partition offset in input order, using the scoring
+    /// semantics of `distance`. Only selected rows can reach the caller's heap.
+    /// Return false without visiting any row when the calculator uses the
+    /// scalar or a heap-specific filtered path.
+    fn try_visit_selected_distances(
+        &self,
+        _offsets: &[u32],
+        _scratch: &mut Vec<f32>,
+        _visit: impl FnMut(u32, f32),
+    ) -> bool {
+        false
     }
 
     fn prefetch(&self, _id: u32) {}
@@ -232,6 +290,56 @@ pub trait DistCalculator {
 
         self.distance_all_with_scratch(k, dists, u16_scratch, u8_scratch, u32_scratch);
         accumulate_distances_into_heap(k, lower_bound, upper_bound, row_id, mask, res, dists);
+    }
+
+    /// Score the offsets that the partition prefilter selected. Keeping the
+    /// offsets separate from their row IDs lets block scorers skip ineligible
+    /// lanes before fetching IDs or updating a shared heap.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_selected_topk_with_scratch(
+        &self,
+        k: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        offsets: &[u32],
+        row_id: impl Fn(u32) -> u64,
+        res: &mut BinaryHeap<OrderedNode<u64>>,
+        dists: &mut Vec<f32>,
+        u16_scratch: &mut Vec<u16>,
+        u8_scratch: &mut Vec<u8>,
+        u32_scratch: &mut Vec<u32>,
+    ) {
+        if k == 0 {
+            return;
+        }
+        let lower = OrderedFloat(lower_bound.unwrap_or(f32::MIN));
+        let upper = OrderedFloat(upper_bound.unwrap_or(f32::MAX));
+        if self.try_visit_selected_distances(offsets, dists, |id, distance| {
+            let distance = OrderedFloat(distance);
+            if distance < lower || distance >= upper {
+                return;
+            }
+            if res.len() < k {
+                res.push(OrderedNode::new(row_id(id), distance));
+            } else if res.peek().is_some_and(|worst| worst.dist > distance) {
+                res.pop();
+                res.push(OrderedNode::new(row_id(id), distance));
+            }
+        }) {
+            return;
+        }
+        self.accumulate_filtered_topk_with_scratch(
+            k,
+            lower_bound,
+            upper_bound,
+            offsets.iter().map(|&offset| (offset, row_id(offset))),
+            |_| true,
+            res,
+            dists,
+            u16_scratch,
+            u8_scratch,
+            u32_scratch,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1451,6 +1559,35 @@ impl<Q: Quantization> DeepSizeOf for IvfQuantizationStorage<Q> {
         self.quantizer.deep_size_of_children(context)
             + self.metadata.deep_size_of_children(context)
             + self.ivf.deep_size_of_children(context)
+    }
+}
+
+impl IvfQuantizationStorage<RabitQuantizer> {
+    /// Load a Fast sign view only if physical and compacted offsets agree.
+    pub async fn load_fast_sign_stage(
+        &self,
+        part_id: usize,
+        cache: &WeakLanceCache,
+        io_stats: Option<IoStats>,
+    ) -> Result<Option<RabitQuantizationStorage>> {
+        let mut sign = self.load_sign_stage(part_id, cache, io_stats).await?;
+        let has_tombstones = || sign.row_ids().any(|&id| id == RowAddress::TOMBSTONE_ROW);
+        let dropped = match &self.row_address_cache {
+            Some(scoped) => {
+                *scoped
+                    .get_or_insert_with_key(SignTombstonesKey(part_id), || async {
+                        Ok(has_tombstones())
+                    })
+                    .await?
+            }
+            None => has_tombstones(),
+        };
+        if dropped {
+            return Ok(None);
+        }
+        // The eager scorer has the same SIMD tail when every row is live.
+        sign.sign_rows_may_have_tombstones = false;
+        Ok(Some(sign))
     }
 }
 

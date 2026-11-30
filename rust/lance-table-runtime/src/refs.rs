@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use futures::stream::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 use lance_io::object_store::ObjectStore;
+use lance_table::format::is_detached_version;
 use lance_table::io::commit::{CommitHandler, VERSIONS_DIR};
 use lance_table::io::deletion::DELETIONS_DIR;
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
@@ -17,7 +18,8 @@ use object_store::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::branch_location::BranchLocation;
+/// The directory and location of branch version chains managed by [`Refs`].
+pub use crate::branch_location::{BRANCH_DIR, BranchLocation};
 use crate::paths::{BLOBS_DIR, DATA_DIR, FRAG_REUSE_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use crate::refs::Ref::{Tag, Version, VersionNumber};
 use lance_core::{Error, Result};
@@ -228,24 +230,35 @@ impl Tags<'_> {
         let root_location = self.refs.root()?;
         let tag_file = tag_path(&root_location.path, tag);
 
-        if !self.object_store().exists(&tag_file).await? {
-            return Err(Error::RefNotFound {
-                message: format!("tag {} does not exist", tag),
-            });
-        }
-
-        let tag_contents = TagContents::from_path(&tag_file, self.object_store()).await?;
-        Ok(tag_contents)
+        TagContents::from_path(&tag_file, self.object_store())
+            .await
+            .map_err(|error| match error {
+                error if error.is_not_found() => Error::RefNotFound {
+                    message: format!("tag {tag} does not exist"),
+                },
+                error => error,
+            })
     }
 
     pub async fn create(&self, tag: &str, reference: impl Into<Ref>) -> Result<()> {
+        self.create_with_metadata(tag, reference, HashMap::new())
+            .await
+    }
+
+    /// Create a tag with user metadata in the initial conditional write.
+    pub async fn create_with_metadata(
+        &self,
+        tag: &str,
+        reference: impl Into<Ref>,
+        metadata: HashMap<String, String>,
+    ) -> Result<()> {
         check_valid_tag(tag)?;
         let root_location = self.refs.root()?;
         let tag_file = tag_path(&root_location.path, tag);
 
         let now = Utc::now();
         let tag_contents = self
-            .build_tag_content_by_ref(reference, Some(now), Some(now))
+            .build_tag_content_by_ref(reference, Some(now), Some(now), metadata)
             .await?;
 
         put_ref_if_absent(
@@ -282,15 +295,15 @@ impl Tags<'_> {
                 message: format!("tag {} does not exist", tag),
             });
         }
-        let mut tag_contents = TagContents::from_path(&tag_file, self.object_store()).await?;
-        let updated_reference = self
-            .build_tag_content_by_ref(reference, tag_contents.created_at, Some(Utc::now()))
+        let previous = TagContents::from_path(&tag_file, self.object_store()).await?;
+        let tag_contents = self
+            .build_tag_content_by_ref(
+                reference,
+                previous.created_at,
+                Some(Utc::now()),
+                previous.metadata,
+            )
             .await?;
-        tag_contents.branch = updated_reference.branch;
-        tag_contents.version = updated_reference.version;
-        tag_contents.created_at = updated_reference.created_at;
-        tag_contents.updated_at = updated_reference.updated_at;
-        tag_contents.manifest_size = updated_reference.manifest_size;
 
         self.object_store()
             .put(
@@ -333,6 +346,7 @@ impl Tags<'_> {
         reference: impl Into<Ref>,
         created_at: Option<DateTime<Utc>>,
         updated_at: Option<DateTime<Utc>>,
+        metadata: HashMap<String, String>,
     ) -> Result<TagContents> {
         let reference = reference.into();
         let (branch, version_number) = match reference {
@@ -384,7 +398,7 @@ impl Tags<'_> {
             created_at,
             updated_at,
             manifest_size,
-            metadata: HashMap::new(),
+            metadata,
         };
         Ok(tag_contents)
     }
@@ -479,6 +493,17 @@ impl Branches<'_> {
         version_number: u64,
         source_branch: Option<&str>,
     ) -> Result<BranchContents> {
+        self.create_with_metadata(branch_name, version_number, source_branch, HashMap::new())
+            .await
+    }
+
+    pub(crate) async fn create_with_metadata(
+        &self,
+        branch_name: &str,
+        version_number: u64,
+        source_branch: Option<&str>,
+        metadata: HashMap<String, String>,
+    ) -> Result<BranchContents> {
         check_valid_branch(branch_name)?;
 
         let source_branch = source_branch.and_then(standardize_branch);
@@ -531,7 +556,7 @@ impl Branches<'_> {
             } else {
                 self.object_store().size(&manifest_file.path).await? as usize
             },
-            metadata: HashMap::new(),
+            metadata,
         };
 
         put_ref_if_absent(
@@ -1660,6 +1685,26 @@ pub fn check_valid_tag(s: &str) -> Result<()> {
         });
     }
 
+    Ok(())
+}
+
+/// Refuse to start a clone or branch from a detached version.
+///
+/// A copy keeps its source's version number. A copy of a detached version
+/// would therefore only have a detached manifest, which no reader resolves as
+/// the copy's latest version: the copy could only be opened by naming that
+/// detached version, and a later write to its URI would create an unrelated
+/// dataset in its place.
+#[doc(hidden)]
+pub fn ensure_clone_source_attached(version: u64) -> Result<()> {
+    if is_detached_version(version) {
+        return Err(Error::invalid_input(format!(
+            "cannot clone or branch from detached version {version}: detached versions are \
+             not part of the dataset's history, so the copy would have no latest version. \
+             Restore the detached version to make it the latest version, then clone or \
+             branch from the restored version"
+        )));
+    }
     Ok(())
 }
 

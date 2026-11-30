@@ -19,6 +19,7 @@ use super::planning::{
     validate_fragment_groups_preserve_index_boundaries,
 };
 use super::{CompactionHooks, remapping};
+use crate::commit::ReclaimOnLoss;
 use crate::frag_reuse::{
     build_new_frag_reuse_index, frag_reuse_entry_appending, normalize_source_fragments,
 };
@@ -39,8 +40,10 @@ pub(super) async fn publish_compaction(
     table: &Table,
     transaction: Transaction,
     hooks: &CompactionHooks<'_>,
+    reclaim_on_loss: ReclaimOnLoss,
 ) -> Result<Table> {
     let mut builder = CommitBuilder::new(table).with_timeout(None);
+    builder.reclaim_on_loss = reclaim_on_loss;
     if let Some(hook) = &hooks.commit_index {
         builder = builder.with_index_hook(hook.clone());
     }
@@ -64,7 +67,7 @@ pub async fn reserve_fragment_ids(
         Operation::ReserveFragments { num_fragments },
         None,
     );
-    let committed = publish_compaction(dataset, transaction, hooks).await?;
+    let committed = publish_compaction(dataset, transaction, hooks, Default::default()).await?;
     let manifest = &committed.manifest;
 
     // Need +1 since max_fragment_id is inclusive in this case and ranges are exclusive
@@ -241,6 +244,16 @@ async fn commit_rewrites(
         factory.create_remapper(dataset).await?
     } else {
         None
+    };
+    // Remapped segments are the only index IDs a caller can supply here, so a
+    // call without a remapper mints every directory it commits.
+    let reclaim_on_loss = if index_remapper
+        .as_ref()
+        .is_none_or(|remapper| remapper.creates_fresh_index_ids())
+    {
+        ReclaimOnLoss::MintedIndexDirs
+    } else {
+        ReclaimOnLoss::None
     };
     // Determine the earliest version at which compaction tasks were planned/executed.
     //
@@ -615,7 +628,7 @@ async fn commit_rewrites(
     .transaction_properties(options.transaction_properties.clone())
     .build();
 
-    match publish_compaction(dataset, transaction, hooks).await {
+    match publish_compaction(dataset, transaction, hooks, reclaim_on_loss).await {
         Ok(committed) => *dataset = committed,
         Err(e) => {
             // RewriteResult is serializable and may be retried after an earlier

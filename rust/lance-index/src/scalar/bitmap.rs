@@ -37,7 +37,7 @@ use lance_core::{
 };
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::RecordBatchStream;
-use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
+use lance_select::{NullableRowAddrSet, RowAddrSelection, RowAddrTreeMap, RowSetOps};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -833,24 +833,6 @@ impl BitmapIndex {
         Ok(bitmap)
     }
 
-    /// Owned row set for `key`, bypassing the index cache.
-    ///
-    /// A merge reads every key of every source segment exactly once, and the
-    /// commit that follows retires those segments, so routing the reads through
-    /// the cache would only evict entries for indices that still exist. Returning
-    /// an owned value also lets the caller filter in place, where
-    /// [`Self::load_bitmap`] hands back an `Arc` to clone.
-    ///
-    /// Nulls are not in `index_map` -- [`OldSegments::take_null_bitmap`] reads
-    /// `null_map` for those -- so unlike `load_bitmap` this does not special-case
-    /// them and would return an empty set for a null key.
-    async fn read_bitmap_uncached(&self, key: &OrderableScalarValue) -> Result<RowAddrTreeMap> {
-        match self.index_map.get(key) {
-            Some(row_offset) => self.read_bitmap_at(*row_offset).await,
-            None => Ok(RowAddrTreeMap::default()),
-        }
-    }
-
     /// Translate a bitmap as stored in the lookup file into current row
     /// addresses, through whichever remapping this index was loaded with.
     async fn remap_stored_bitmap(&self, bitmap: RowAddrTreeMap) -> Result<RowAddrTreeMap> {
@@ -1120,7 +1102,7 @@ impl BitmapIndex {
     ) -> Result<CreatedIndex> {
         let mut writer =
             new_bitmap_batch_writer(dest_store, BITMAP_LOOKUP_NAME, &self.value_type).await?;
-        remap_index_map(self, mapping, &mut writer).await?;
+        remap_index_map(self, &mut PostingRemap::new(mapping), &mut writer).await?;
         let file = writer.finish().await?;
 
         Ok(CreatedIndex {
@@ -1878,10 +1860,11 @@ pub(crate) struct OldSegment<'a> {
 /// `index_map` order can be trusted for old and new files alike, which is what
 /// makes this work without an index version bump.
 ///
-/// Sources whose file rows follow key order are read in one pass through
-/// [`SequentialBitmapReader`]. Unsorted files use
-/// [`BitmapIndex::read_bitmap_uncached`] instead. Both paths apply fragment-reuse
-/// remapping and skip the index cache: every source entry is read exactly once
+/// Sources whose file rows follow key order are streamed in one pass through
+/// [`SequentialBitmapReader`]. When too many sources can pin local file
+/// descriptors, those sources use bounded range reads. Unsorted files read
+/// individual rows. All paths apply fragment-reuse remapping and skip the
+/// index cache: every source entry is read exactly once
 /// and the sources are retired right after, so caching would only evict live
 /// entries. Reading raw bytes without remapping would emit addresses pointing
 /// at fragments compaction has already retired.
@@ -1899,7 +1882,7 @@ struct OldSegments<'a> {
     segments: Vec<OldSegment<'a>>,
     key_iters: Vec<std::collections::btree_map::Iter<'a, OrderableScalarValue, usize>>,
     heap: BinaryHeap<Reverse<(&'a OrderableScalarValue, usize, usize)>>,
-    readers: Vec<Option<SequentialBitmapReader<'a>>>,
+    readers: Vec<MergeBitmapReader<'a>>,
     /// Source entries drained so far: one per (source, key) pair, the unit
     /// [`merge_source_entry_count`] declares up front.
     consumed: u64,
@@ -1914,18 +1897,33 @@ impl<'a> OldSegments<'a> {
             .collect();
         let mut heap = BinaryHeap::with_capacity(segments.len());
         let mut readers = Vec::with_capacity(segments.len());
+        let bound_local_readers = segments
+            .iter()
+            .filter(|s| {
+                !s.index.index_map.is_empty() && s.index.store.readers_may_pin_local_files()
+            })
+            .count()
+            > MAX_OPEN_LOCAL_MERGE_SOURCES;
         for (source_idx, keys) in key_iters.iter_mut().enumerate() {
             if let Some((key, row_offset)) = keys.next() {
                 heap.push(Reverse((key, source_idx, *row_offset)));
             }
             let index = segments[source_idx].index;
-            readers.push(
-                if !index.index_map.is_empty() && index.rows_follow_key_order() {
-                    Some(SequentialBitmapReader::open(index).await?)
-                } else {
-                    None
-                },
-            );
+            let reader = if bound_local_readers && index.store.readers_may_pin_local_files() {
+                MergeBitmapReader::Window {
+                    window: BitmapWindow::default(),
+                    rows_per_read: if index.rows_follow_key_order() {
+                        MERGE_BITMAP_BATCH_ROWS as usize
+                    } else {
+                        1
+                    },
+                }
+            } else if !index.index_map.is_empty() && index.rows_follow_key_order() {
+                MergeBitmapReader::Stream(SequentialBitmapReader::open(index).await?)
+            } else {
+                MergeBitmapReader::Random
+            };
+            readers.push(reader);
         }
         Ok(Self {
             segments,
@@ -1966,10 +1964,9 @@ impl<'a> OldSegments<'a> {
             self.heap.pop();
             self.consumed += 1;
             let segment = &self.segments[source_idx];
-            let mut bitmap = match self.readers[source_idx].as_mut() {
-                Some(reader) => reader.read(row_offset).await?,
-                None => segment.index.read_bitmap_uncached(key).await?,
-            };
+            let mut bitmap = self.readers[source_idx]
+                .read(segment.index, row_offset)
+                .await?;
             if let Some(filter) = segment.filter {
                 filter.retain_old_rows(&mut bitmap);
             }
@@ -2359,76 +2356,107 @@ pub(crate) async fn build_index_map(
 ///
 /// A key whose remapped bitmap comes out empty (every one of its rows deleted)
 /// is not written, the rule [`BitmapBatchWriter::emit`] applies to every path.
-pub(crate) async fn remap_index_map(
+pub(super) async fn remap_index_map(
     index: &BitmapIndex,
-    mapping: RowAddrTranslatorRef<'_>,
+    mapping: &mut PostingRemap<'_>,
     writer: &mut BitmapBatchWriter,
 ) -> Result<()> {
     if !index.null_map.is_empty() {
         let null_key = new_null_array(index.value_type(), 1);
         let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
         writer
-            .emit(
-                null_key,
-                &remap_row_addrs_with(&index.null_map, mapping).await?,
-            )
+            .emit(null_key, &mapping.apply(&index.null_map).await?)
             .await?;
     }
 
     for key in index.index_map.keys() {
         let bitmap = index.load_bitmap(key, None).await?;
         writer
-            .emit(
-                key.0.clone(),
-                &remap_row_addrs_with(&bitmap, mapping).await?,
-            )
+            .emit(key.0.clone(), &mapping.apply(&bitmap).await?)
             .await?;
     }
-
     Ok(())
 }
 
-/// [`remap_row_addrs`] through a [`RowAddrTranslator`]: a synchronous map
-/// remaps directly; a batch translator translates the posting in bounded
-/// batches (`remap_row_addrs_tree_map_async`) and never resolves it into a
-/// map, so one posting list is the unit of work here.
-pub(crate) async fn remap_row_addrs_with(
-    bitmap: &RowAddrTreeMap,
-    translator: RowAddrTranslatorRef<'_>,
-) -> Result<RowAddrTreeMap> {
-    match translator {
-        RowAddrTranslatorRef::Sync(mapping) => remap_row_addrs(bitmap, mapping),
-        RowAddrTranslatorRef::Batch(remapper) => {
-            remap_row_addrs_tree_map_async(remapper, bitmap).await
+/// Share the source fragment filter across all postings, including nulls.
+/// A direct map takes one visit per mapped address to build the filter. Defer
+/// that cost until the postings justify it (a sparse index may never do so).
+pub(super) struct PostingRemap<'a> {
+    translator: RowAddrTranslatorRef<'a>,
+    affected: Option<RoaringBitmap>,
+    rows_before_filter: u64,
+}
+
+impl<'a> PostingRemap<'a> {
+    pub(super) fn new(translator: RowAddrTranslatorRef<'a>) -> Self {
+        let rows_before_filter = match translator {
+            RowAddrTranslatorRef::Sync(RowAddrRemap::Direct(map)) => map.len() as u64,
+            _ => 0,
+        };
+        Self {
+            translator,
+            affected: None,
+            rows_before_filter,
         }
-        #[allow(unreachable_patterns)]
-        _ => Err(Error::not_supported(
-            "this build does not know how to translate through this row address translator",
-        )),
+    }
+
+    pub(super) async fn apply(&mut self, bitmap: &RowAddrTreeMap) -> Result<RowAddrTreeMap> {
+        match self.translator {
+            RowAddrTranslatorRef::Sync(mapping) => {
+                if self.affected.is_none() {
+                    self.rows_before_filter = self
+                        .rows_before_filter
+                        .saturating_sub(bitmap.len().unwrap_or(0));
+                    if self.rows_before_filter == 0 {
+                        self.affected = Some(mapping.affected_fragments());
+                    }
+                }
+                remap_posting(bitmap, mapping, self.affected.as_ref())
+            }
+            RowAddrTranslatorRef::Batch(remapper) => {
+                remap_row_addrs_tree_map_async(remapper, bitmap).await
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::not_supported(
+                "this build does not know how to translate through this row address translator",
+            )),
+        }
     }
 }
 
-pub(crate) fn remap_row_addrs(
+fn remap_posting(
     bitmap: &RowAddrTreeMap,
     mapping: &RowAddrRemap,
+    affected: Option<&RoaringBitmap>,
 ) -> Result<RowAddrTreeMap> {
-    // `row_addrs` yields `None` when any fragment is a whole-fragment selection,
-    // which `RowAddrTreeMap::deserialize_from` produces for a zero-length
-    // per-fragment bitmap. Such a posting cannot be remapped address by address
-    // -- the individual addresses are not known -- so this is an error rather
-    // than something to paper over, and an error rather than the panic this
-    // inherited, since it crosses an FFI boundary.
-    let addrs = bitmap.row_addrs().ok_or_else(|| {
-        Error::invalid_input(
-            "Cannot remap a bitmap posting holding a whole-fragment selection; \
-             its individual row addresses are not enumerable"
-                .to_string(),
-        )
-    })?;
-    Ok(RowAddrTreeMap::from_iter(addrs.filter_map(|addr| {
-        let addr_as_u64 = u64::from(addr);
-        mapping.get(addr_as_u64).unwrap_or(Some(addr_as_u64))
-    })))
+    let mut moved = RowAddrTreeMap::new();
+    let mut unchanged = RowAddrTreeMap::new();
+    for (&fragment, selection) in bitmap.iter() {
+        let RowAddrSelection::Partial(offsets) = selection else {
+            return Err(Error::invalid_input(
+                "Cannot remap a bitmap posting holding a whole-fragment selection; its individual row addresses are not enumerable".to_string(),
+            ));
+        };
+        if affected.is_some_and(|ids| !ids.contains(fragment)) {
+            if !offsets.is_empty() {
+                unchanged.insert_bitmap(fragment, offsets.clone());
+            }
+        } else {
+            let base = u64::from(fragment) << 32;
+            moved.extend(offsets.iter().filter_map(|offset| {
+                let addr = base | u64::from(offset);
+                mapping.get(addr).unwrap_or(Some(addr))
+            }));
+        }
+    }
+    // A mapped address can land in a fragment which was not a source.
+    // Union (rather than replacing that fragment) preserves both sets.
+    if unchanged.is_empty() {
+        Ok(moved)
+    } else {
+        unchanged |= moved;
+        Ok(unchanged)
+    }
 }
 
 /// Total source entries a merge of `sources` will consume.
@@ -2438,12 +2466,12 @@ pub(crate) fn remap_row_addrs(
 /// exactly, because the merge drains each source's keys and advances every one
 /// of them once. Counting entries rather than emitted keys is what makes it
 /// exact -- a key held by three sources costs three loads and yields one output
-/// row, and a key whose rows are all retired by `old_data_filter` yields none.
+/// row, and a key with no rows left after filtering yields none.
 ///
 /// Nulls are excluded, matching how the merge treats them everywhere else: they
 /// live in `null_map`, outside `index_map`, and are unioned in one step.
-pub(crate) fn merge_source_entry_count(sources: &[Arc<BitmapIndex>]) -> u64 {
-    sources.iter().map(|s| s.index_map.len() as u64).sum()
+pub(crate) fn merge_source_entry_count<'a>(sources: impl Iterator<Item = &'a BitmapIndex>) -> u64 {
+    sources.map(|s| s.index_map.len() as u64).sum()
 }
 
 /// Rows per batch when a merge streams a source's bitmaps column. A bitmap can
@@ -2453,6 +2481,101 @@ pub(crate) fn merge_source_entry_count(sources: &[Arc<BitmapIndex>]) -> u64 {
 const MERGE_BITMAP_BATCH_ROWS: u64 = 1024;
 /// Batches of a source's bitmaps a merge may decode ahead of the merge itself.
 const MERGE_BITMAP_READAHEAD: u32 = 2;
+
+// Above this many local sources, buffer decoded windows so open files do not
+// grow with fan-in. Remote readers can coalesce reads across the whole file.
+const MAX_OPEN_LOCAL_MERGE_SOURCES: usize = 32;
+
+enum MergeBitmapReader<'a> {
+    Stream(SequentialBitmapReader<'a>),
+    Random,
+    Window {
+        window: BitmapWindow,
+        rows_per_read: usize,
+    },
+}
+
+// Binary offsets are relative to one Arrow array. Keep the decoded batches
+// separate even when their combined payload exceeds the i32 offset range.
+#[derive(Default)]
+struct BitmapWindow {
+    range: std::ops::Range<usize>,
+    batches: Vec<(usize, BinaryArray)>,
+}
+
+impl BitmapWindow {
+    async fn load(reader: &dyn IndexReader, range: std::ops::Range<usize>) -> Result<Self> {
+        let batch_rows = if reader.guarantees_byte_splitting() {
+            range.len() as u64
+        } else {
+            1
+        };
+        let mut stream = reader
+            .read_range_stream(range.clone(), Some(&["bitmaps"]), batch_rows, 1)
+            .await?;
+        let mut batches = Vec::new();
+        let mut next = range.start;
+        while let Some(batch) = stream.try_next().await? {
+            let values = batch
+                .column_by_name("bitmaps")
+                .expect_ok()?
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| Error::internal("Invalid bitmap column type".to_string()))?;
+            if values.len() > range.end - next {
+                return Err(Error::corrupt_file(
+                    Path::from(BITMAP_LOOKUP_NAME),
+                    "excess rows in bitmap range",
+                ));
+            }
+            if !values.is_empty() {
+                batches.push((next, values.clone()));
+                next += values.len();
+            }
+        }
+        if next != range.end {
+            return Err(Error::corrupt_file(
+                Path::from(BITMAP_LOOKUP_NAME),
+                "incomplete bitmap range",
+            ));
+        }
+        Ok(Self { range, batches })
+    }
+
+    fn bitmap(&self, row: usize) -> Result<RowAddrTreeMap> {
+        let position = self.batches.partition_point(|(start, _)| *start <= row);
+        let (start, batch) = &self.batches[position - 1];
+        deserialize_bitmap(batch.value(row - start), BITMAP_LOOKUP_NAME)
+    }
+}
+
+impl MergeBitmapReader<'_> {
+    async fn read(&mut self, index: &BitmapIndex, row: usize) -> Result<RowAddrTreeMap> {
+        match self {
+            Self::Stream(reader) => reader.read(row).await,
+            Self::Random => index.read_bitmap_at(row).await,
+            Self::Window {
+                window,
+                rows_per_read,
+            } => {
+                if !window.range.contains(&row) {
+                    let reader = index.store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+                    let first = row / *rows_per_read * *rows_per_read;
+                    let end = first.saturating_add(*rows_per_read).min(reader.num_rows());
+                    if row >= end {
+                        return Err(Error::corrupt_file(
+                            Path::from(BITMAP_LOOKUP_NAME),
+                            format!("bitmap row {row} exceeds lookup file length"),
+                        ));
+                    }
+                    *window = BitmapWindow::load(reader.as_ref(), first..end).await?;
+                }
+                let bitmap = window.bitmap(row)?;
+                index.remap_stored_bitmap(bitmap).await
+            }
+        }
+    }
+}
 
 /// Reads one source's bitmaps for a merge in a single pass over its lookup file.
 ///
@@ -2539,7 +2662,7 @@ impl<'a> SequentialBitmapReader<'a> {
 }
 
 /// Merge loaded bitmap indexes into `writer` without materializing all source
-/// bitmap payloads at once, applying the same `old_data_filter` to every source.
+/// bitmap payloads at once, applying each source's old-data filter.
 /// See [`OldSegments`] for the merge itself.
 ///
 /// Null keys live outside `index_map`, in each source's `null_map`, so they are
@@ -2553,11 +2676,10 @@ impl<'a> SequentialBitmapReader<'a> {
 /// actually in, since it loads one bitmap per entry.
 ///
 /// A key whose merged bitmap comes out empty (every one of its rows retired by
-/// `old_data_filter`) is not written, the rule [`BitmapBatchWriter::emit`]
+/// its source filters) is not written, the rule [`BitmapBatchWriter::emit`]
 /// applies to every path.
 pub(crate) async fn merge_index_maps(
-    sources: &[Arc<BitmapIndex>],
-    old_data_filter: Option<&super::OldIndexDataFilter>,
+    sources: Vec<OldSegment<'_>>,
     writer: &mut BitmapBatchWriter,
     progress: Option<(&dyn IndexBuildProgress, &str)>,
 ) -> Result<()> {
@@ -2566,18 +2688,9 @@ pub(crate) async fn merge_index_maps(
             "Bitmap index merge requires at least one source index".to_string(),
         ));
     };
-    let value_type = first.value_type().clone();
-
-    let mut old = OldSegments::new(
-        sources
-            .iter()
-            .map(|source| OldSegment {
-                index: source.as_ref(),
-                filter: old_data_filter,
-            })
-            .collect(),
-    )
-    .await?;
+    let value_type = first.index.value_type().clone();
+    let entry_count = merge_source_entry_count(sources.iter().map(|source| source.index));
+    let mut old = OldSegments::new(sources).await?;
 
     if let Some(merged_nulls) = old.take_null_bitmap() {
         let null_key = new_null_array(&value_type, 1);
@@ -2591,7 +2704,7 @@ pub(crate) async fn merge_index_maps(
     // One per key is millions of those on a high-cardinality column. Scaling the
     // interval to the total rather than fixing it means a merge of fewer than a
     // hundred keys still reports every key, which costs nothing at that size.
-    let report_every = (merge_source_entry_count(sources) / 100).max(1);
+    let report_every = (entry_count / 100).max(1);
     let mut last_reported = 0u64;
 
     while let Some((key, merged)) = old.take_smallest_if(|_| true).await? {
@@ -2636,7 +2749,7 @@ pub async fn merge_bitmap_indices(
             "Bitmap segment merge requires at least one source segment".to_string(),
         ));
     };
-    let entry_count = merge_source_entry_count(source_indices);
+    let entry_count = merge_source_entry_count(source_indices.iter().map(Arc::as_ref));
     progress
         .stage_start("merge_bitmap_segments", Some(entry_count), "entries")
         .await?;
@@ -4021,6 +4134,44 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[tokio::test]
+    async fn posting_remap_preserves_unaffected_offsets_and_unions_destinations() {
+        let addr = |f, o| u64::from(RowAddress::new_from_parts(f, o));
+        let mapping = RowAddrRemap::direct(HashMap::from([
+            (addr(2, 0), Some(addr(1, 0))),
+            (addr(2, 1), Some(addr(3, 0))),
+            (addr(2, 2), None),
+        ]));
+        let mut remap = PostingRemap::new((&mapping).into());
+        let sparse = RowAddrTreeMap::from_iter([addr(1, 0)]);
+        assert_eq!(remap.apply(&sparse).await.unwrap(), sparse);
+        let mut mixed = RowAddrTreeMap::from_iter([
+            addr(1, 0),
+            addr(1, 1),
+            addr(2, 0),
+            addr(2, 1),
+            addr(2, 2),
+            addr(2, 3),
+            addr(3, 1),
+        ]);
+        mixed.insert_bitmap(4, RoaringBitmap::new());
+        assert_eq!(
+            remap.apply(&mixed).await.unwrap(),
+            RowAddrTreeMap::from_iter(
+                [addr(1, 0), addr(1, 1), addr(2, 3), addr(3, 0), addr(3, 1),]
+            )
+        );
+        mixed.insert_fragment(4);
+        assert!(
+            remap
+                .apply(&mixed)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("whole-fragment selection")
+        );
     }
 
     // remap must behave identically whether the mapping is compact or explicit.
@@ -5437,6 +5588,198 @@ mod tests {
             .map(|i| (Some(format!("k-{i:05}")), vec![i, KEYS + i]))
             .collect();
         assert_eq!(expected, read_bitmap_contents(dest_store.as_ref()).await);
+    }
+
+    #[tokio::test]
+    async fn test_wide_bitmap_merge_does_not_pin_source_files() {
+        let keys = MERGE_BITMAP_BATCH_ROWS + 1;
+        let mut dirs = Vec::new();
+        let mut sources = Vec::new();
+        for source in 0..256 {
+            let (dir, store) = test_util::index_store();
+            let values = (0..keys).map(|i| Some(format!("k-{i:05}")));
+            let stream = utf8_value_stream(values, (0..keys).map(|i| source * keys + i));
+            BitmapIndexPlugin::train_bitmap_index(stream, store.as_ref())
+                .await
+                .unwrap();
+            let index = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
+                .await
+                .unwrap();
+            dirs.push(dir);
+            sources.push(index);
+        }
+
+        let (_dir, dest) = test_util::index_store();
+        BitmapIndex::merge_segments(
+            &sources,
+            utf8_value_stream(std::iter::empty::<Option<&str>>(), std::iter::empty()),
+            dest.as_ref(),
+            &vec![None; sources.len()],
+        )
+        .await
+        .unwrap();
+        for index in &sources {
+            assert!(index.lazy_reader.index_reader.lock().await.is_none());
+        }
+        let expected = (0..keys)
+            .map(|i| {
+                (
+                    Some(format!("k-{i:05}")),
+                    (0..sources.len() as u64)
+                        .map(|source| source * keys + i)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(read_bitmap_contents(dest.as_ref()).await, expected);
+    }
+
+    #[tokio::test]
+    async fn bitmap_window_reads_postings_across_a_decoder_split() -> Result<()> {
+        struct SplitReader;
+        #[async_trait]
+        impl IndexReader for SplitReader {
+            async fn read_range_stream(
+                &self,
+                range: std::ops::Range<usize>,
+                projection: Option<&[&str]>,
+                batch_size: u64,
+                _: u32,
+            ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+                assert_eq!(range, 8..12);
+                assert_eq!(projection, Some(&["bitmaps"][..]));
+                assert_eq!(batch_size, 4);
+                let mut batches = Vec::new();
+                for start in [8, 10] {
+                    let mut builder = BinaryBuilder::new();
+                    for row in start..start + 2 {
+                        let mut bytes = Vec::new();
+                        RowAddrTreeMap::from_iter([row]).serialize_into(&mut bytes)?;
+                        builder.append_value(bytes);
+                    }
+                    batches.push(RecordBatch::try_from_iter([(
+                        "bitmaps",
+                        Arc::new(builder.finish()) as ArrayRef,
+                    )])?);
+                }
+                Ok(Box::pin(lance_io::stream::RecordBatchStreamAdapter::new(
+                    batches[0].schema(),
+                    stream::iter(batches.into_iter().map(Ok)),
+                )))
+            }
+            fn guarantees_byte_splitting(&self) -> bool {
+                true
+            }
+            async fn read_record_batch(&self, _: u64, _: u64) -> Result<RecordBatch> {
+                unreachable!()
+            }
+            async fn read_range(
+                &self,
+                _: std::ops::Range<usize>,
+                _: Option<&[&str]>,
+            ) -> Result<RecordBatch> {
+                unreachable!()
+            }
+            async fn num_batches(&self, _: u64) -> u32 {
+                unreachable!()
+            }
+            fn schema(&self) -> &lance_core::datatypes::Schema {
+                unreachable!()
+            }
+            fn num_rows(&self) -> usize {
+                12
+            }
+        }
+        let window = BitmapWindow::load(&SplitReader, 8..12).await?;
+        for row in [10, 9, 11, 8] {
+            assert_eq!(window.bitmap(row)?, RowAddrTreeMap::from_iter([row as u64]));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_wide_bitmap_merge_streams_remote_source() {
+        const KEYS: u64 = 65_537;
+        let throttle = Arc::new(object_store::throttle::ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            Default::default(),
+        ));
+        let remote = Arc::new(ObjectStore::new(
+            throttle.clone(),
+            "s3://bitmap-test/".parse().unwrap(),
+            Some(64 * 1024),
+            None,
+            false,
+            true,
+            64,
+            3,
+            None,
+        ));
+        let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
+        let store = LanceIndexStore::new(remote.clone(), Path::from("remote"), cache.clone());
+        let stream = utf8_value_stream((0..KEYS).map(|i| Some(format!("k-{i:06}"))), 0..KEYS);
+        let file = BitmapIndexPlugin::train_bitmap_index(stream, &store)
+            .await
+            .unwrap();
+        let store = store.with_file_sizes(HashMap::from([(
+            BITMAP_LOOKUP_NAME.to_owned(),
+            file.size_bytes,
+        )]));
+        let cloud_source = BitmapIndex::load(Arc::new(store), None, &cache, true)
+            .await
+            .unwrap();
+
+        // Enough local segments to require bounded readers even in a mixed merge.
+        let mut dirs = Vec::new();
+        let mut sources = vec![cloud_source];
+        for n in 0..=MAX_OPEN_LOCAL_MERGE_SOURCES as u64 {
+            let (dir, store) = test_util::index_store();
+            let stream = utf8_value_stream([Some("local")], [KEYS + n]);
+            BitmapIndexPlugin::train_bitmap_index(stream, store.as_ref())
+                .await
+                .unwrap();
+            sources.push(
+                BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
+                    .await
+                    .unwrap(),
+            );
+            dirs.push(dir);
+        }
+
+        let (_dir, dest) = test_util::index_store();
+        throttle
+            .config_mut(|config| config.wait_get_per_call = std::time::Duration::from_millis(25));
+        remote.io_stats_incremental();
+        BitmapIndex::merge_segments(
+            &sources,
+            utf8_value_stream(std::iter::empty::<Option<&str>>(), std::iter::empty()),
+            dest.as_ref(),
+            &vec![None; sources.len()],
+        )
+        .await
+        .unwrap();
+        let remote_reads = remote.io_stats_incremental().read_iops;
+
+        let output = read_bitmap_contents(dest.as_ref()).await;
+        assert_eq!(output.len(), KEYS as usize + 1);
+        for (i, (key, rows)) in output.iter().take(KEYS as usize).enumerate() {
+            assert_eq!(key.as_ref().unwrap(), &format!("k-{i:06}"));
+            assert_eq!(rows, &[i as u64]);
+        }
+        assert_eq!(
+            output.last().unwrap(),
+            &(
+                Some("local".to_owned()),
+                (KEYS..KEYS + sources.len() as u64 - 1).collect()
+            )
+        );
+        for source in &sources[1..] {
+            assert!(source.lazy_reader.index_reader.lock().await.is_none());
+        }
+        assert!(
+            remote_reads < 20,
+            "remote source required {remote_reads} reads"
+        );
     }
 
     /// A lookup file whose rows are not in key order -- how LabelList wrote them
