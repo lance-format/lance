@@ -93,17 +93,17 @@ debugging query performance.
 
 ### Memory Events
 
-Memory events are emitted while memory observation is on, which works on Linux only; [Observability](observability.md#memory-metrics) describes how `LANCE_MEMORY_OBSERVE` or a call switches it on, and the index builds it observes. Every stage of an observed build emits an event when it starts and another when it completes, and so does the whole build, which `create_index` completes only after its commit. All events of one build carry its `operation_id`, unique within the process, and the `pid` of the process, which together tell apart builds that run at the same time. Ids start from a random value in every process, so a process that restarts with the same pid, as in a container, does not repeat them. A start without a completion marks work that failed, was cancelled, or was still running when the process died, for example because it exceeded its memory limit. For most scalar indices the `load_data` stage completes before the index is sorted or trained, so a build that dies in that work leaves only the start of the build itself open. A field without a value, such as the cgroup fields of a process outside a memory cgroup, is left out. In `pylance`, `LANCE_MEMORY_OBSERVE=1 LANCE_LOG="warn,lance::events::memory=info"` logs these events and no other Lance events. Peaks are lower bounds and cover the whole process, like the memory metrics.
+Memory events are emitted while memory observation is on, which works on Linux only; [Observability](observability.md#memory-metrics) describes how `LANCE_MEMORY_OBSERVE` or a call switches it on, and the index builds, maintenance operations and writes it observes. Every stage of an observed operation emits an event when it starts and another when it completes, and so does the whole operation; an operation that commits, such as `create_index` or compaction, completes only after its commit. All events of one operation carry its `operation_id`, unique within the process, and the `pid` of the process, which together tell apart operations that run at the same time. Ids start from a random value in every process, so a process that restarts with the same pid, as in a container, does not repeat them. A start without a completion marks work that failed, was cancelled, or was still running when the process died, for example because it exceeded its memory limit. For most scalar indices the `load_data` stage completes before the index is sorted or trained, so a build that dies in that work leaves only the start of the build itself open. A MemWAL flush is one operation per attempt, so a retried flush starts again with a new `operation_id`, while a `merge_insert`, update or delete is one operation over all its attempts, so its retry reports the `execute` and `commit` stages again under the same `operation_id`. A field without a value, such as the cgroup fields of a process outside a memory cgroup, is left out. In `pylance`, `LANCE_MEMORY_OBSERVE=1 LANCE_LOG="warn,lance::events::memory=info"` logs these events and no other Lance events. Peaks are lower bounds and cover the whole process, like the memory metrics.
 
 | Event           | Parameter            | Description                                                                                        |
 | --------------- | -------------------- | -------------------------------------------------------------------------------------------------- |
 | `lance::memory` | `event`              | The event type (operation_start, operation_complete, stage_start, stage_complete)                  |
 | `lance::memory` | `pid`                | The id of the process that emitted the event                                                       |
 | `lance::memory` | `operation_id`       | An id unique within the process, shared by every event of one operation                            |
-| `lance::memory` | `operation`          | The observed operation (create_index, merge_index_metadata)                                        |
-| `lance::memory` | `index_type`         | The lowercase type of the index being built (btree, inverted, ivf_pq, ...)                         |
-| `lance::memory` | `stage`              | The stage of the build, on stage events                                                            |
-| `lance::memory` | `peak_bytes`         | The peak resident set size of the process while the stage or build ran, on completion events       |
+| `lance::memory` | `operation`          | The observed operation (create_index, merge_index_metadata, compaction, optimize_indices, mem_wal_flush, write, merge_insert, update, delete) |
+| `lance::memory` | `index_type`         | The lowercase type of the index being built (btree, inverted, ivf_pq, ...), on index builds only   |
+| `lance::memory` | `stage`              | The stage of the operation, on stage events                                                        |
+| `lance::memory` | `peak_bytes`         | The peak resident set size of the process while the stage or operation ran, on completion events   |
 | `lance::memory` | `rss_bytes`          | The resident set size of the process when the event was emitted                                    |
 | `lance::memory` | `cgroup_bytes`       | The memory charged to the cgroup that sets the tightest limit on the process, or to its own cgroup |
 | `lance::memory` | `cgroup_limit_bytes` | The tightest memory limit over the process's cgroup and its ancestors, when one is set             |
@@ -411,9 +411,9 @@ uppercase environment variable. The categories are `read` (GET and HEAD), `write
 | ------------------ | ------------------------------- | ------------------------------- | ------- |
 | Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000    |
 | Min rate           | `lance_aimd_min_rate`           | `LANCE_AIMD_MIN_RATE`           | 1       |
-| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (11000 for native S3 reads) |
+| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (20000 for native S3 reads) |
 | Decrease factor    | `lance_aimd_decrease_factor`    | `LANCE_AIMD_DECREASE_FACTOR`    | 0.5     |
-| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300     |
+| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300 (600 for native S3 reads) |
 
 Burst capacity and retry settings are shared across categories. Each takes its
 generic storage option first, then its uppercase environment variable, then its default.
@@ -430,12 +430,18 @@ one-second success window. Setting the max rate to `0` removes the client-side
 ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
 and store parameters share each category's budget within a process.
 
-The 11000 requests/s read ceiling applies to the built-in Amazon S3 client for
-general purpose buckets using the default AWS endpoint. S3 Express, custom S3
-endpoints, OpenDAL, GCS, and Azure use the 10000 requests/s default ceiling.
-AWS reports at least 11000 GET/HEAD requests/s per partitioned prefix. The Lance
-ceiling applies per bucket and store configuration in each process, so several
-processes can send more than one controller's ceiling to a shared prefix.
+For GET and HEAD on general purpose buckets using the built-in S3 client and
+the default AWS endpoint, the read rate grows by 600 requests/s per successful
+window, up to 20,000 requests/s. S3 Express, custom endpoints, OpenDAL, GCS,
+and Azure use the general defaults of 300 and 10,000 requests/s.
+
+AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix.
+Each process has its own controller for a given bucket and store configuration.
+Several processes reading the same prefix can therefore exceed a single
+controller's ceiling. To use the previous read settings, set
+`lance_aimd_read_additive_increment=300` and `lance_aimd_read_max_rate=11000`
+in the storage options. SDK retries can issue additional HTTP attempts under
+the same READ permit.
 See [the AWS S3 announcement](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/).
 
 ## Fragment Sizing

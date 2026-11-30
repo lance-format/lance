@@ -20,11 +20,16 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from conftest import ProgressRecorder, progress_event_tags, stage_progress_values
+from conftest import (
+    ProgressRecorder,
+    assert_progress_memory,
+    progress_event_tags,
+    stage_progress_values,
+)
 from lance import LanceDataset, LanceFragment
 from lance._dataset.index import VectorIndexReader
 from lance._dataset.scanner import ScannerBuilder, VectorSearchQuery
-from lance.indices import IndexFileVersion, IndicesBuilder
+from lance.indices import IndexFileVersion, IndexScanStatistics, IndicesBuilder
 from lance.query import MatchQuery, PhraseQuery
 from lance.util import (  # noqa: E402
     _target_partition_size_to_num_partitions,
@@ -954,7 +959,9 @@ def test_ann(indexed_dataset):
 
 
 def test_create_index_progress_callback_vector(tmp_path):
-    ds = _make_sample_dataset_base(tmp_path, "vector_progress", 1500, 128)
+    ds = _make_sample_dataset_base(
+        tmp_path, "vector_progress", 1024, 16, max_rows_per_file=512
+    )
     recorder = ProgressRecorder()
 
     ds.create_index(
@@ -986,6 +993,22 @@ def test_create_index_progress_callback_vector(tmp_path):
     merge_progress = stage_progress_values(recorder.events, "merge_partitions")
     assert merge_progress
     assert merge_progress[-1] == 4
+    assert_progress_memory(recorder.events)
+
+    vectors = np.asarray(ds.to_table(columns=["vector"])["vector"].to_pylist())
+    query = vectors[0]
+    expected = set(np.argsort(np.linalg.norm(vectors - query, axis=1))[:10])
+    actual = ds.to_table(
+        columns=["id"],
+        nearest={
+            "column": "vector",
+            "q": query,
+            "k": 10,
+            "nprobes": 4,
+            "refine_factor": 4,
+        },
+    )["id"].to_pylist()
+    assert len(expected.intersection(actual)) / 10 >= 0.5
 
 
 def test_create_index_progress_callback_error_before_completion_propagates(tmp_path):
@@ -1005,6 +1028,7 @@ def test_create_index_progress_callback_error_before_completion_propagates(tmp_p
 
     tags = progress_event_tags(recorder.events)
     assert tags == ["start:train_ivf"]
+    assert_progress_memory(recorder.events)
     assert not ds.has_index
     assert ds.describe_indices() == []
 
@@ -1958,6 +1982,160 @@ def test_create_ivf_sq_index(dataset, tmp_path):
         num_partitions=4,
     )
     assert ann_ds.describe_indices()[0].field_names == ["vector"]
+
+
+@pytest.mark.parametrize("index_type", ["IVF_SQ", "IVF_HNSW_SQ"])
+@pytest.mark.parametrize("metric", ["L2", "cosine", "dot"])
+@pytest.mark.parametrize("factor", [1, 3])
+@pytest.mark.parametrize("exact_refine", [False, True])
+def test_sq_quantized_refinement(index_type, metric, factor, exact_refine):
+    rng = np.random.default_rng(42)
+    mat = rng.standard_normal((64, 8)).astype(np.float32)
+    table = vec_to_table(data=mat).append_column("id", pa.array(range(64)))
+    ds = lance.write_dataset(table, "memory://", max_rows_per_file=32)
+    ds.create_index(
+        "vector",
+        index_type=index_type,
+        metric=metric,
+        num_partitions=2,
+        max_iters=2,
+        m=4,
+        ef_construction=16,
+    )
+    nearest = {
+        "column": "vector",
+        "q": mat[5],
+        "k": 5,
+        "metric": metric,
+        "nprobes": 2,
+        "ef": 64,
+    }
+    truth = ds.to_table(nearest={**nearest, "use_index": False}, columns=["id"])
+    native = ds.to_table(nearest=nearest, columns=["id"])
+    options = {**nearest, "quantized_refine_factor": factor}
+    if exact_refine:
+        options["refine_factor"] = 2
+    result = ds.to_table(nearest=options, columns=["id"])
+    expected = truth if exact_refine else native
+    assert result["id"].to_pylist() == expected["id"].to_pylist()
+    np.testing.assert_allclose(result["_distance"], expected["_distance"], atol=1e-6)
+    assert len(set(result["id"].to_pylist()) & set(truth["id"].to_pylist())) / 5 >= 0.5
+
+    # SQ bounds and selective filters keep native search semantics.
+    lower = result["_distance"][1].as_py()
+    bounded = ds.to_table(
+        nearest={**options, "distance_range": (lower, None)},
+        filter="id % 3 = 0",
+        prefilter=True,
+        columns=["id"],
+    )
+    assert all(value >= lower for value in bounded["_distance"].to_pylist())
+    assert all(value % 3 == 0 for value in bounded["id"].to_pylist())
+
+
+@pytest.mark.parametrize("index_type", ["IVF_SQ", "IVF_HNSW_SQ"])
+def test_sq_quantized_refinement_invalid_rows_and_fallback(index_type):
+    rng = np.random.default_rng(7)
+    mat = rng.standard_normal((32, 8)).astype(np.float32)
+    vectors = mat.tolist() + [None, [float("nan")] * 8, [float("inf")] * 8]
+    table = pa.table(
+        {
+            "vector": pa.array(vectors, type=pa.list_(pa.float32(), 8)),
+            "id": range(len(vectors)),
+        }
+    )
+    ds = lance.write_dataset(table, "memory://", max_rows_per_file=16)
+    ds.create_index(
+        "vector",
+        index_type=index_type,
+        num_partitions=2,
+        max_iters=2,
+        m=4,
+        ef_construction=16,
+    )
+    nearest = {
+        "column": "vector",
+        "q": mat[0],
+        "k": 5,
+        "nprobes": 2,
+        "quantized_refine_factor": 2,
+    }
+    result = ds.to_table(nearest=nearest, columns=["id"])
+    assert result.num_rows == 5
+    assert set(result["id"].to_pylist()).issubset(set(range(32)))
+    assert np.isfinite(result["_distance"].to_numpy()).all()
+    ds.delete("id = 0")
+    assert 0 not in ds.to_table(nearest=nearest, columns=["id"])["id"].to_pylist()
+
+    append = pa.table(
+        {
+            "vector": pa.array([mat[0].tolist()], type=pa.list_(pa.float32(), 8)),
+            "id": [35],
+        }
+    )
+    ds = lance.write_dataset(append, ds, mode="append")
+    result = ds.to_table(nearest=nearest, columns=["id"])
+    assert result["id"][0].as_py() == 35
+    exact = ds.to_table(nearest={**nearest, "refine_factor": 2}, columns=["id"])
+    assert exact["id"][0].as_py() == 35
+    assert exact["_distance"][0].as_py() == 0.0
+
+
+@pytest.mark.parametrize("index_type", ["IVF_SQ", "IVF_HNSW_SQ"])
+@pytest.mark.parametrize("rows", [[], [None] * 4])
+def test_sq_quantized_refinement_empty(index_type, rows):
+    ds = lance.write_dataset(
+        pa.table({"vector": pa.array(rows, type=pa.list_(pa.float32(), 8))}),
+        "memory://",
+    )
+    if rows:
+        with pytest.raises(
+            RuntimeError, match="cannot train 1 centroids with 0 vectors"
+        ):
+            ds.create_index("vector", index_type=index_type, num_partitions=1)
+        return
+    ds.create_index("vector", index_type=index_type, num_partitions=1)
+    result = ds.to_table(
+        nearest={
+            "column": "vector",
+            "q": [0.5] * 8,
+            "k": 5,
+            "quantized_refine_factor": 2,
+        }
+    )
+    assert result.num_rows == 0
+    segment = ds.describe_indices()[0].segments[0].uuid
+    selected = ds.scanner(
+        index_segments=[segment],
+        nearest={
+            "column": "vector",
+            "q": [0.5] * 8,
+            "k": 5,
+            "quantized_refine_factor": 2,
+        },
+    ).to_table()
+    assert selected.num_rows == 0
+
+
+def test_sq_quantized_refinement_validates_ef():
+    mat = np.random.default_rng(42).standard_normal((32, 8)).astype(np.float32)
+    ds = lance.write_dataset(vec_to_table(data=mat), "memory://")
+    ds.create_index(
+        "vector", index_type="IVF_HNSW_SQ", num_partitions=1, m=4, ef_construction=16
+    )
+    nearest = {
+        "column": "vector",
+        "q": mat[0],
+        "k": 5,
+        "quantized_refine_factor": 3,
+        "ef": 14,
+    }
+    with pytest.raises((ValueError, OSError), match="ef=14, candidate_count=15"):
+        ds.to_table(nearest=nearest)
+    nearest["ef"] = 15
+    assert ds.to_table(nearest=nearest).num_rows == 5
+    with pytest.raises((ValueError, OSError), match="candidate_count=30"):
+        ds.to_table(nearest={**nearest, "refine_factor": 2})
 
 
 def test_create_ivf_rq_index():
@@ -3799,6 +3977,16 @@ def test_vector_index_invalid_quantized_refine_factor(indexed_dataset):
             }
         )
 
+    with pytest.raises(ValueError, match="IVF_SQ, or IVF_HNSW_SQ"):
+        indexed_dataset.to_table(
+            nearest={
+                "column": "vector",
+                "q": np.zeros(128),
+                "k": 5,
+                "quantized_refine_factor": 2,
+            }
+        )
+
 
 def test_nearest_preserves_existing_positional_arguments(dataset):
     query = np.random.default_rng(42).standard_normal(128).astype(np.float32)
@@ -5064,3 +5252,150 @@ def test_fts_filter_vector_search(tmp_path):
 
     with pytest.raises(ValueError):
         scanner.to_table()
+
+
+def test_scanner_hnsw_uses_loaded_partition_beam(tmp_path):
+    import re
+    import subprocess
+    import sys
+
+    path = tmp_path / "hnsw.lance"
+    values = np.random.default_rng(42).standard_normal((128, 8)).astype("float32")
+    vectors = pa.FixedSizeListArray.from_arrays(values.ravel(), 8)
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(values)), "vector": vectors}), path
+    )
+    ds.create_index("vector", "IVF_HNSW_SQ", num_partitions=1)
+    ds.create_scalar_index("id", "BTREE")
+
+    # Trace the resolved native beam. Results alone can be identical at both beams.
+    trace = tmp_path / "trace.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import lance
+from lance.tracing import trace_to_chrome
+
+ds = lance.dataset(sys.argv[1])
+trace_to_chrome(file=sys.argv[2])
+nearest = {"column": "vector", "q": [0.0] * 8, "k": 10, "nprobes": 1}
+for options in ({}, {"ef": 32, "search_effort": 1.0}):
+    scan = ds.scanner(nearest={**nearest, **options}, filter="id < 64", prefilter=True)
+    assert scan.to_table().num_rows == 10
+""",
+            str(path),
+            str(trace),
+        ],
+        check=True,
+        env={**os.environ, "LANCE_TRACING": "debug"},
+    )
+    searches = [
+        event["args"]["params"]
+        for event in json.loads(trace.read_text())
+        if event.get("cat") == "lance_index::vector::hnsw::builder"
+        and event.get("name") == "search"
+        and event.get("ph") == "b"
+    ]
+    # The default beam can hold all 128 graph nodes. Explicit ef wins at any effort.
+    beams = [int(re.search(r"\bef: (\d+)", params)[1]) for params in searches]
+    assert beams == [128, 32]
+
+
+def test_hnsw_sparse_filter_bounds_distance_work(tmp_path):
+    ids = np.arange(4096)
+    values = np.repeat(ids.astype("float32"), 8)
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": ids,
+                "keep": ids % 32 == 0,
+                "vector": pa.FixedSizeListArray.from_arrays(values, 8),
+            }
+        ),
+        tmp_path / "sparse-hnsw.lance",
+    )
+    ds.create_index("vector", "IVF_HNSW_SQ", num_partitions=1, m=4)
+    ds.delete("id = 0")
+    passing = np.count_nonzero((ids % 32 == 0) & (ids != 0))
+
+    for mode in ("normal", "fast"):
+        stats = []
+        scan = ds.scanner(
+            columns=["id"],
+            nearest={
+                "column": "vector",
+                "q": [0.0] * 8,
+                "k": 4,
+                "ef": 8,
+                "nprobes": 1,
+                "approx_mode": mode,
+            },
+            filter="keep",
+            prefilter=True,
+            scan_stats_callback=stats.append,
+        )
+        assert scan.to_table()["id"].to_pylist() == [32, 64, 96, 128]
+        assert stats[0].all_counts["partitions_searched"] == 1
+        # The index scores the passing SQ codes and can also score its centroid.
+        assert passing <= stats[0].index_comparisons <= passing + 1
+
+
+def test_index_scan_statistics_candidates_and_snapshot(tmp_path):
+    centroids = np.eye(2, dtype=np.float32)
+    vectors = np.repeat(centroids, [5, 3], axis=0)
+    values = pa.array(vectors.ravel())
+    vectors = pa.FixedSizeListArray.from_arrays(
+        values, 2, mask=pa.array([False, True, False, False, False, True, False, False])
+    )
+    table = pa.table({"vector": vectors, "id": np.arange(8)})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=4)
+    for metric in ("l2", "cosine"):
+        dataset.create_index(
+            "vector",
+            "IVF_FLAT",
+            name=f"vector_{metric}",
+            metric=metric,
+            num_partitions=2,
+            ivf_centroids=centroids,
+        )
+    prior = lance.dataset(tmp_path, version=dataset.version)
+    dataset.delete("id = 0")
+    dataset = lance.write_dataset(table.slice(6), dataset.uri, mode="append")
+
+    l2 = dataset.index_scan_statistics("vector_l2")
+    cosine = dataset.index_scan_statistics("vector_cosine", include_segment_stats=True)
+    assert isinstance(l2, IndexScanStatistics)
+    assert l2.dataset_version == cosine.dataset_version == dataset.version
+    assert l2.fragment_count == cosine.fragment_count == 3
+    assert l2.live_rows == cosine.live_rows == 9
+    assert l2.deleted_rows == cosine.deleted_rows == 1
+    assert l2.total_data_bytes == cosine.total_data_bytes > 0
+    assert l2.coverage.covered_fragment_count == 2
+    assert list(l2.coverage.uncovered_fragment_ids) == [2]
+    assert l2.coverage.uncovered_fragment_live_rows == 2
+    assert cosine.coverage.covered_fragment_live_rows == 7
+    assert l2.metric_type == "l2"
+    assert cosine.metric_type == "cosine"
+    assert l2.segments[0].uuid != cosine.segments[0].uuid
+    assert isinstance(uuid.UUID(cosine.segments[0].uuid), uuid.UUID)
+    assert l2.segments[0].ivf is None
+    assert cosine.segments[0].base_id is None
+    assert cosine.segments[0].ivf.num_partitions == 2
+    assert cosine.segments[0].ivf.partition_entry_counts == [4, 2]
+    assert cosine.segments[0].ivf.indexed_vector_entries == 6
+
+    prior_stats = prior.index_scan_statistics("vector_cosine")
+    assert prior_stats.dataset_version == prior.version
+    assert prior_stats.live_rows == 8
+    assert prior_stats.deleted_rows == 0
+    assert len(prior_stats.coverage.uncovered_fragment_ids) == 0
+    assert prior_stats.coverage.uncovered_data_bytes == 0
+    assert prior_stats.segments[0].uuid == cosine.segments[0].uuid
+    assert prior_stats.details == cosine.details
+    with pytest.raises(AttributeError):
+        setattr(l2, "live_rows", 100)
+    with pytest.raises(KeyError, match="missing_index"):
+        dataset.index_scan_statistics("missing_index")

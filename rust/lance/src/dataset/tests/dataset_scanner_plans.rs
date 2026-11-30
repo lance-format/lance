@@ -1216,6 +1216,32 @@ GlobalLimitExec: skip=0, fetch=1
     )
     .await?;
 
+    log::info!("Test case: KNN with prefilter");
+    let expected = if data_storage_version == LanceFileVersion::Legacy {
+        "ProjectionExec: expr=[i@0 as i, s@4 as s, vec@1 as vec, _distance@3 as _distance]
+  Take: columns=\"i, vec, _rowid, _distance, (s)\"
+CoalesceBatchesExec: target_batch_size=8192
+  FilterExec: _distance@3 IS NOT NULL
+    SortExec: TopK(fetch=5), expr=...
+      KNNVectorDistance: metric=l2
+        FilterExec: i@0 > 10
+          LanceScan: uri=..., projection=[i, vec], row_id=true, row_addr=false, ordered=false, range=None"
+    } else {
+        "ProjectionExec: expr=[i@0 as i, s@4 as s, vec@1 as vec, _distance@3 as _distance]
+  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+FilterExec: _distance@3 IS NOT NULL
+  SortExec: TopK(fetch=5), expr=...
+    KNNVectorDistance: metric=l2
+      LanceRead: uri=..., projection=[i, vec], num_fragments=2, range_before=None, range_after=None, \
+      row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)"
+    };
+    assert_plan_equals(
+        &dataset.dataset,
+        |scan| scan.nearest("vec", &q, 5)?.prefilter(true).filter("i > 10"),
+        expected,
+    )
+    .await?;
+
     // ANN
     // ---------------------------------------------------------------------
     dataset.make_vector_index().await?;
