@@ -56,7 +56,13 @@ impl LanceTableProvider {
         with_row_addr: bool,
         ordered: bool,
     ) -> Self {
-        let mut full_schema = Schema::from(dataset.schema());
+        // A default scan returns Blob v2 descriptors. DataFusion plans aggregates
+        // against this schema before it asks the scanner for its physical plan.
+        let mut scan_schema = dataset.schema().clone();
+        for field in &mut scan_schema.fields {
+            field.unload_blobs_recursive();
+        }
+        let mut full_schema = Schema::from(&scan_schema);
         let mut row_id_idx = None;
         let mut row_addr_idx = None;
         if with_row_id {

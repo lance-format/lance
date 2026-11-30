@@ -1047,6 +1047,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sql_count_nullable_blob_v2() {
+        let schema = Arc::new(ArrowSchema::new(vec![blob_field("blob", true)]));
+        let mut blobs = BlobArrayBuilder::new(3);
+        blobs.push_bytes(b"payload").unwrap();
+        blobs.push_null().unwrap();
+        blobs.push_bytes(b"").unwrap();
+        let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://test_sql_count_nullable_blob_v2",
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let batches = dataset
+            .sql("SELECT COUNT(*) AS total, COUNT(blob) AS present FROM dataset")
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(batches[0]["total"].as_primitive::<Int64Type>().value(0), 3);
+        assert_eq!(
+            batches[0]["present"].as_primitive::<Int64Type>().value(0),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn test_sql_count() {
         let ds = gen_batch()
             .col("x", array::step::<Int32Type>())
