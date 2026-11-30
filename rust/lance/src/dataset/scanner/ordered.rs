@@ -246,13 +246,16 @@ mod tests {
         Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, Int64Array, RecordBatch,
         RecordBatchIterator, StringArray, StructArray, UInt64Array,
         cast::AsArray,
-        types::{Int32Type, UInt64Type},
+        types::{Int32Type, Int64Type, UInt64Type},
     };
     use arrow_schema::{DataType, Field, Schema, SortOptions};
+    use arrow_select::concat::concat_batches;
+    use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, utils::address::RowAddress};
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
+    use lance_index::scalar::btree::BTreeParameters;
     use lance_index::scalar::{
         BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
     };
@@ -507,6 +510,102 @@ mod tests {
         };
         let rows = assert_ordered_read(&dataset, configure, expect).await;
         assert_eq!(rows.num_rows(), 20);
+    }
+
+    #[rstest]
+    #[case::key_only(&["ts"], None, 16, 2, None)]
+    #[case::taken_column(&["ts", "v"], None, 16, 2, None)]
+    #[case::limit_not_a_multiple(&["ts"], None, 15, 2, None)]
+    #[case::index_filter(&["ts"], Some("ts >= 5"), 16, 2, None)]
+    #[case::larger_than_a_page(&["ts", "v"], None, 16, 8, Some(4))]
+    #[tokio::test]
+    async fn test_ordered_read_honors_batch_size(
+        #[case] columns: &[&str],
+        #[case] filter: Option<&str>,
+        #[case] limit: i32,
+        #[case] batch_size: usize,
+        #[case] page_rows: Option<u64>,
+    ) {
+        let keys = Int32Array::from_iter_values((0..48).map(|row| row * 7 % 48));
+        let values =
+            Int64Array::from_iter_values(keys.values().iter().map(|&key| i64::from(key) * 10));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int32, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(keys), Arc::new(values)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 16,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            Some(params),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 3);
+        let page = BTreeParameters {
+            zone_size: page_rows,
+            range_id: None,
+        };
+        let index_params = btree().with_params(&page);
+        dataset
+            .create_index(
+                &["ts"],
+                IndexType::BTree,
+                Some(INDEX.into()),
+                &index_params,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let mut scanner = dataset.scan();
+        scanner
+            .project(columns)
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(limit.into()), None)
+            .unwrap()
+            .batch_size(batch_size);
+        if let Some(filter) = filter {
+            scanner.filter(filter).unwrap();
+        }
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("OrderedIndexScan") && !plan.contains("SortExec"),
+            "{plan}"
+        );
+        let batches = scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let sizes = batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .collect::<Vec<_>>();
+        assert!(
+            sizes.iter().all(|&rows| rows <= batch_size),
+            "batch sizes {sizes:?} exceed batch_size {batch_size}"
+        );
+
+        let rows = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let first = if filter.is_some() { 5 } else { 0 };
+        let expected_keys = (first..first + limit).collect::<Vec<_>>();
+        let keys = rows["ts"].as_primitive::<Int32Type>().values();
+        assert_eq!(keys.to_vec(), expected_keys);
+        if columns.contains(&"v") {
+            let expected_values = expected_keys.iter().map(|&key| i64::from(key) * 10);
+            let values = rows["v"].as_primitive::<Int64Type>().values();
+            assert_eq!(values.to_vec(), expected_values.collect::<Vec<_>>());
+        }
     }
 
     #[rstest]

@@ -7390,6 +7390,20 @@ def test_ordered_index_rejects_unknown_mode(tmp_path):
         dataset.scanner(order_by=["ts"], limit=1, ordered_index="sorted")
 
 
+def test_ordered_index_read_honors_batch_size(tmp_path):
+    ts = pa.array([i * 7 % 48 for i in range(48)], pa.int32())
+    dataset = lance.write_dataset(pa.table({"ts": ts}), tmp_path, max_rows_per_file=16)
+    assert len(dataset.get_fragments()) == 3
+    dataset.create_scalar_index("ts", "BTREE")
+    options = {"columns": ["ts"], "order_by": ["ts"], "limit": 16, "batch_size": 2}
+
+    plan = dataset.scanner(**options).explain_plan()
+    assert "OrderedIndexScan" in plan and "SortExec" not in plan, plan
+    batches = list(dataset.to_batches(**options))
+    assert all(batch.num_rows <= 2 for batch in batches), [b.num_rows for b in batches]
+    assert pa.Table.from_batches(batches)["ts"].to_pylist() == list(range(16))
+
+
 @pytest.mark.parametrize("second_size", [64, 16_384], ids=["equal", "different"])
 def test_index_scan_statistics_zonemap_settings(tmp_path, second_size):
     ds = generate_multi_fragment_dataset(
