@@ -1277,8 +1277,11 @@ async fn test_read_inverted_index_with_defer_index_remap() {
 /// posting lists (out-of-bounds `num_tokens`, wrong/stale row ids). The
 /// tombstone-preserve-positions load path must keep results correct in the
 /// FRI window and after the physical remap + trim.
+#[rstest]
 #[tokio::test]
-async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
+async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
+    #[values(false, true)] covered: bool,
+) {
     // Enough surviving docs for several compressed posting-list blocks
     // (BLOCK_SIZE = 128), split across several fragments so compaction has
     // real work — but no larger.
@@ -1298,6 +1301,7 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
         vec![Arc::new(ids) as ArrayRef, Arc::new(docs) as ArrayRef],
     )
     .unwrap();
+    let tail = batch.slice(0, 1);
     let schema_ref = batch.schema();
     let stream = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema_ref);
     let mut dataset = Dataset::write(
@@ -1311,12 +1315,16 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
     .await
     .unwrap();
 
+    let mut params = InvertedIndexParams::default();
+    if covered {
+        params.covering_columns.push("id".into());
+    }
     dataset
         .create_index(
             &["doc"],
             IndexType::Inverted,
             Some("doc_idx".into()),
-            &InvertedIndexParams::default(),
+            &params,
             false,
         )
         .await
@@ -1376,7 +1384,7 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
         ids
     }
 
-    let expected = (DELETED..ROWS).collect::<Vec<_>>();
+    let mut expected = (DELETED..ROWS).collect::<Vec<_>>();
 
     // FRI window: index read through the reuse index.
     let during = search_ids(&dataset).await;
@@ -1385,10 +1393,63 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions() {
         "FRI-window FTS must return exactly the surviving rows (no resurrection, no loss, no stale rows)"
     );
 
+    // A named remap can update only the destination fragments of the FTS
+    // segment. Keep another index and an unindexed matching row across it.
+    let before = dataset
+        .load_index_by_name("doc_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut sibling = None;
+    if covered {
+        create_scalar_index(&mut dataset, "id", false).await;
+        sibling = dataset.load_index_by_name("scalar").await.unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        expected.insert(0, 0);
+    }
     // Physical remap + trim: must still be correct.
     remapping::remap_column_index(&mut dataset, &["doc"], Some("doc_idx".into()))
         .await
         .unwrap();
+    if let Some(sibling) = sibling {
+        let after = dataset
+            .load_index_by_name("doc_idx")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(before.uuid, after.uuid);
+        assert_eq!(after.covering_fields, before.covering_fields);
+        assert!(
+            after
+                .files
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|file| file.path.starts_with("fts_covering_v1_"))
+        );
+        let tail = dataset.fragments().last().unwrap().id as u32;
+        assert!(!after.fragment_bitmap.as_ref().unwrap().contains(tail));
+        assert_eq!(
+            sibling.uuid,
+            dataset
+                .load_index_by_name("scalar")
+                .await
+                .unwrap()
+                .unwrap()
+                .uuid
+        );
+        let version = dataset.manifest.version;
+        remapping::remap_column_index(&mut dataset, &["doc"], Some("doc_idx".into()))
+            .await
+            .unwrap();
+        assert_eq!(version, dataset.manifest.version);
+    }
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();
     let after = search_ids(&dataset).await;
     assert_eq!(

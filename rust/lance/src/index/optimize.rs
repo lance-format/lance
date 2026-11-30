@@ -1442,7 +1442,7 @@ impl OptimizeIndexTask {
             .iter()
             .filter(|s| super::fts_covering::needs_rescan(&dataset, s))
             .collect();
-        let results = if !stale.is_empty() {
+        if !stale.is_empty() {
             let segments: Vec<_> = self.old_segments.iter().collect();
             let tagged = tagged_segment_coverage(&dataset, &segments, None)
                 .await?
@@ -1471,23 +1471,23 @@ impl OptimizeIndexTask {
                 }
                 bitmap &= dataset.fragment_bitmap().as_ref();
             }
-            let (uuid, created) = super::fts_covering::rebuild_postings(
+            let segment = super::fts_covering::rebuild_segment(
                 &dataset,
                 &self.reference,
-                &bitmap,
+                bitmap,
                 options.progress.clone(),
             )
             .await?;
-            Some(super::append::IndexMergeResults {
-                new_uuid: uuid,
-                removed_indices: selected,
-                new_fragment_bitmap: bitmap,
-                new_dataset_version: dataset.manifest.version,
-                new_index_version: created.index_version as i32,
-                new_index_details: created.index_details,
-                files: lance_index::scalar::index_files_to_table(created.files),
-            })
-        } else if self.old_segments.is_empty() && segment_has_vector_details(&self.reference) {
+            return Ok(Some(IndexSegmentResult {
+                plan_id: self.plan_id,
+                read_version: self.read_version,
+                group: self.group,
+                replaces: selected.into_iter().map(|segment| segment.uuid).collect(),
+                segment,
+            }));
+        }
+        let results = if self.old_segments.is_empty() && segment_has_vector_details(&self.reference)
+        {
             let field = keyed_field(&dataset, &self.reference)?;
             let field_path = dataset.schema().field_path(field.id)?;
             let index = dataset

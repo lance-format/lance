@@ -210,28 +210,60 @@ pub(crate) fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
             .is_some_and(|(stored, live)| *stored == live)
 }
 
-/// Rebuild postings from the same pinned population used to bind the sidecars.
-pub(crate) async fn rebuild_postings(
+/// Rebuild the postings and their payload from exactly the same pinned population.
+/// Remap and incremental recovery both need a *committed* segment, whereas a
+/// fragment-restricted inverted build initially emits distributed staging files.
+pub(crate) async fn rebuild_segment(
     dataset: &Dataset,
     reference: &IndexMetadata,
-    fragments: &RoaringBitmap,
+    fragments: RoaringBitmap,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
-) -> Result<(Uuid, lance_index::scalar::CreatedIndex)> {
+) -> Result<IndexMetadata> {
     let (path, _) = super::append::index_field_path(dataset, reference).await?;
+    if reference.base_id.is_none()
+        && reference.files.as_ref().is_none_or(|files| {
+            files
+                .iter()
+                .any(|file| lance_index::scalar::inverted::builder::is_staged_path(&file.path))
+        })
+    {
+        super::scalar::inverted::finalize_segment_files_if_needed(dataset, reference).await?;
+    }
     let params = super::scalar::load_scalar_segment_params(dataset, reference).await?;
     let uuid = Uuid::new_v4();
+    let ids = fragments.iter().collect::<Vec<_>>();
     let built = super::scalar::build_scalar_index(
         dataset,
         &path,
         uuid,
         &params,
         true,
-        Some(fragments.iter().collect()),
+        Some(ids.clone()),
         None,
         progress,
     )
     .await?;
-    Ok((uuid, built))
+    let mut segment = IndexMetadata {
+        uuid,
+        base_id: None,
+        clustering_id: None,
+        created_at: Some(chrono::Utc::now()),
+        dataset_version: dataset.manifest.version,
+        fragment_bitmap: Some(fragments),
+        index_details: Some(Arc::new(built.index_details)),
+        index_version: built.index_version as i32,
+        files: None,
+        ..reference.clone()
+    };
+    let mut files =
+        match super::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment).await? {
+            Some(finalized) => finalized,
+            None => built.files,
+        };
+    files.extend(write_fields(dataset, uuid, &reference.covering_fields, Some(&ids)).await?);
+    segment.files = Some(lance_index::scalar::index_files_to_table(files));
+    record_population(&mut segment, dataset);
+    Ok(segment)
 }
 
 pub(crate) async fn write_fields(

@@ -173,6 +173,13 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
         return Ok(());
     }
 
+    if index::fts_covering::stored_fields(&curr_index_meta).is_some() {
+        let coverage = bitmap_after_remap.ok_or_else(|| {
+            Error::index("cannot remap covered FTS without known fragment ownership")
+        })?;
+        return rebuild_fts_after_remap(dataset, curr_index_meta, coverage).await;
+    }
+
     // Apply the compact version chain directly while rebuilding the index. The
     // remapper passes intermediate moved addresses into later FRI versions and
     // leaves missing mappings unchanged, so no composed per-row map is needed.
@@ -869,6 +876,10 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         }
     }
 
+    if index::fts_covering::stored_fields(&curr_index_meta).is_some() {
+        return rebuild_fts_after_remap(dataset, curr_index_meta, coverage).await;
+    }
+
     // Overlays committed after the source index was built are not
     // incorporated by the remap; exclude those fragments so queries scan
     // their current values instead (mirrors the v0 path).
@@ -983,6 +994,37 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     Ok(())
 }
 
+/// Source row offsets cannot address a compacted payload. Re-read just this
+/// segment's verified destinations (including their current overlay values),
+/// then atomically replace it. Unrelated indices and unindexed tails keep their
+/// own coverage. Concurrent changes follow the normal CreateIndex rebase rules.
+async fn rebuild_fts_after_remap(
+    dataset: &mut Dataset,
+    previous: IndexMetadata,
+    coverage: RoaringBitmap,
+) -> Result<()> {
+    let live = coverage & dataset.fragment_bitmap().as_ref();
+    let replacement = index::fts_covering::rebuild_segment(
+        dataset,
+        &previous,
+        live,
+        lance_index::progress::noop_progress(),
+    )
+    .await?;
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![replacement],
+            removed_indices: vec![previous],
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await?;
+    Ok(())
+}
+
 /// Remap every stored segment of the index named `name` (default
 /// `{column}_idx`) on `columns[0]` through the fragment reuse history.
 ///
@@ -1050,7 +1092,8 @@ pub async fn remap_column_index(
                 index_name, index.fields, index.covering_fields, field.id
             )));
         }
-        if !index.covering_fields.is_empty() {
+        if !index.covering_fields.is_empty() && index::fts_covering::stored_fields(index).is_none()
+        {
             // Same rule as `optimize_indices`, and for the same reason: no
             // index type carries the declared payload through a remap, so the
             // result would still claim values its storage does not hold. The

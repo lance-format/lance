@@ -439,31 +439,8 @@ impl Dataset {
                 .filter_map(|s| s.fragment_bitmap.as_ref())
                 .fold(RoaringBitmap::new(), |acc, b| acc | b)
                 & self.fragment_bitmap().as_ref();
-            let ids = fragments.iter().collect::<Vec<_>>();
-            let (uuid, mut created) =
-                super::fts_covering::rebuild_postings(self, reference, &fragments, progress)
-                    .await?;
-            created.files.extend(
-                super::fts_covering::write_fields(
-                    self,
-                    uuid,
-                    &expected_covering_fields,
-                    Some(&ids),
-                )
-                .await?,
-            );
-            let mut result = IndexMetadata {
-                uuid,
-                base_id: None,
-                dataset_version: self.manifest.version,
-                fragment_bitmap: Some(fragments),
-                files: Some(lance_index::scalar::index_files_to_table(created.files)),
-                index_details: Some(Arc::new(created.index_details)),
-                index_version: created.index_version as i32,
-                ..reference.clone()
-            };
-            super::fts_covering::record_population(&mut result, self);
-            return Ok(result);
+            return super::fts_covering::rebuild_segment(self, reference, fragments, progress)
+                .await;
         }
 
         let staged = staged.as_ref();
