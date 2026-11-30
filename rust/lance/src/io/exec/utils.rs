@@ -50,6 +50,7 @@ use lance_select::{RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
 use tracing::Instrument;
 
 use super::row_addr_mask::MaskAndLoader;
+use super::scalar_index::{ScalarIndexExec, prefilter_upper_to_row_ids};
 use crate::Dataset;
 use crate::index::prefilter::DatasetPreFilter;
 
@@ -337,7 +338,6 @@ fn shared_prefilter_future(
     partition: usize,
     dataset: Arc<Dataset>,
 ) -> BoxFuture<'static, Result<Arc<RowAddrMask>>> {
-    let is_prefilter_union = is_prefilter_union(&source);
     async move {
         let context_id = Arc::as_ptr(&context) as usize;
         let key = (context_id, partition);
@@ -367,15 +367,14 @@ fn shared_prefilter_future(
                     future: {
                         async move {
                             let result = async move {
-                                let stream = source.execute(partition, context)?;
                                 if is_scalar_index_query {
-                                    Box::new(
-                                        SelectionVectorToPrefilter::new(stream, dataset)
-                                            .with_already_row_id_domain(is_prefilter_union),
-                                    )
+                                    scalar_index_prefilter_loader(
+                                        &source, partition, context, dataset,
+                                    )?
                                     .load()
                                     .await
                                 } else {
+                                    let stream = source.execute(partition, context)?;
                                     Box::new(FilteredRowIdsToPrefilter::new(stream))
                                         .load()
                                         .await
@@ -456,12 +455,9 @@ fn prefilter_mask_future(
                 ));
                 None
             } else {
-                let is_prefilter_union = is_prefilter_union(src_node);
-                let stream = src_node.execute(partition, context)?;
-                Some(Box::new(
-                    SelectionVectorToPrefilter::new(stream, dataset)
-                        .with_already_row_id_domain(is_prefilter_union),
-                ) as Box<dyn FilterLoader>)
+                Some(scalar_index_prefilter_loader(
+                    src_node, partition, context, dataset,
+                )?)
             }
         }
         PreFilterSource::None => None,
@@ -651,38 +647,33 @@ impl SelectionVectorToPrefilter {
     }
 }
 
-/// Drop the listed matches the producer did not claim to cover, before the
-/// address -> row-id conversion below.
-///
-/// `fragments_covered` is the producer's index coverage already narrowed by its
-/// fragment scope, and it is the extent over which this result is authoritative
-/// (`FilteredReadExec` full-scans everything outside it). A listed address beyond
-/// it is one a shared index segment matched from past the scan's fragments:
-/// nothing downstream uses it, but resolving it to an id costs a row-id-sequence
-/// and deletion-vector load for that fragment. Narrowing first keeps a small
-/// scoped search's metadata I/O proportional to its scope.
-///
-/// Only an allow-list narrows. A block list names the rows that do *not* match,
-/// so dropping an entry unblocks that row, and this mask is the only thing
-/// bounding what the vector search considers — unlike
-/// [`super::prefilter_union::PrefilterUnionExec`], which can narrow either shape
-/// because it intersects the scope's own allow-list right after.
-fn restrict_to_covered_fragments(
-    result: IndexExprResult,
-    fragments_covered: &RoaringBitmap,
-) -> IndexExprResult {
-    let retain = |mask: RowAddrMask| match mask {
-        RowAddrMask::AllowList(mut set) => {
-            set.retain_fragments(fragments_covered.iter());
-            RowAddrMask::AllowList(set)
-        }
-        block_list @ RowAddrMask::BlockList(_) => block_list,
-    };
-    let domain = result.domain;
-    if result.is_exact() {
-        IndexExprResult::exact(retain(result.upper)).with_domain(domain)
+struct ScalarIndexToPrefilter(BoxFuture<'static, Result<RowAddrMask>>);
+
+#[async_trait]
+impl FilterLoader for ScalarIndexToPrefilter {
+    async fn load(self: Box<Self>) -> Result<Arc<RowAddrMask>> {
+        self.0.await.map(Arc::new)
+    }
+}
+
+/// Preserve the physical input boundary: only a direct scalar-index node may
+/// hand off an owned mask. Wrappers can recheck data or restrict coverage and
+/// therefore must execute and decode their original stream.
+pub(crate) fn scalar_index_prefilter_loader(
+    source: &Arc<dyn ExecutionPlan>,
+    partition: usize,
+    context: Arc<datafusion::execution::TaskContext>,
+    dataset: Arc<Dataset>,
+) -> Result<Box<dyn FilterLoader>> {
+    if let Some(scalar) = source.downcast_ref::<ScalarIndexExec>() {
+        Ok(Box::new(ScalarIndexToPrefilter(
+            scalar.prefilter_mask_future(),
+        )))
     } else {
-        IndexExprResult::new(retain(result.lower), retain(result.upper)).with_domain(domain)
+        Ok(Box::new(
+            SelectionVectorToPrefilter::new(source.execute(partition, context)?, dataset)
+                .with_already_row_id_domain(is_prefilter_union(source)),
+        ))
     }
 }
 
@@ -705,13 +696,12 @@ impl FilterLoader for SelectionVectorToPrefilter {
         // `.with_row_id()`), so convert here before this mask is matched
         // against those ids — unless the source already did so (see
         // `already_row_id_domain`).
-        let result = if self.already_row_id_domain {
-            result
+        let upper = if self.already_row_id_domain {
+            result.upper
         } else {
-            let result = restrict_to_covered_fragments(result, &fragments_covered);
-            super::scalar_index::finalize_to_row_ids(&self.dataset, result).await?
+            prefilter_upper_to_row_ids(&self.dataset, result.upper, &fragments_covered).await?
         };
-        Ok(Arc::new(result.upper))
+        Ok(Arc::new(upper))
     }
 }
 
@@ -1499,13 +1489,15 @@ mod tests {
     use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME};
 
     use lance_index::metrics::{IndexTiming, LocalMetricsCollector, MetricsCollector};
+    use std::ops::Bound;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use arrow_array::{
-        ArrayRef, RecordBatch, RecordBatchReader, UInt64Array,
+        ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchReader, UInt64Array,
         cast::AsArray,
+        record_batch,
         types::{UInt32Type, UInt64Type},
     };
     use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, SortOptions};
@@ -1520,27 +1512,44 @@ mod tests {
         logical_expr::JoinType,
         physical_expr::expressions::Column,
         physical_plan::{
-            ExecutionPlan, SendableRecordBatchStream, joins::SortMergeJoinExec,
-            stream::RecordBatchStreamAdapter,
+            ExecutionPlan, SendableRecordBatchStream, coalesce_partitions::CoalescePartitionsExec,
+            joins::SortMergeJoinExec, stream::RecordBatchStreamAdapter,
         },
+        scalar::ScalarValue,
     };
     use futures::{StreamExt, TryStreamExt, stream};
-    use lance_core::{ROW_ID, utils::futures::Capacity};
+    use lance_core::{
+        ROW_ID,
+        utils::{futures::Capacity, tempfile::TempStrDir},
+    };
     use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
-    use lance_index::prefilter::FilterLoader;
+    use lance_index::{
+        IndexType,
+        prefilter::FilterLoader,
+        scalar::{
+            SargableQuery, ScalarIndexParams,
+            expression::{ScalarIndexExpr, ScalarIndexSearch},
+        },
+    };
+    use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
     use lance_select::result::IndexExprResultWireFormat;
     use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps, result::IndexExprResult};
+    use lance_table::io::deletion::relative_deletion_file_path;
     use roaring::RoaringBitmap;
     use rstest::rstest;
 
     use super::{
         FilteredRowIdsToPrefilter, InstrumentedChildInputStream, PreFilterSource, ReplayExec,
         SharedPreFilterExec, SharedPreFilterMaterialization, prefilter_mask_future,
-        shared_prefilter_future,
+        scalar_index_prefilter_loader, shared_prefilter_future,
     };
-    use crate::Dataset;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+    use crate::{
+        Dataset,
+        dataset::{ReadParams, WriteParams, builder::DatasetBuilder},
+        index::DatasetIndexExt,
+    };
 
     // A minimal non-stable-row-id dataset, purely to satisfy
     // `shared_prefilter_future`/`SelectionVectorToPrefilter`'s dataset
@@ -1564,7 +1573,6 @@ mod tests {
     #[tokio::test]
     async fn test_is_prefilter_union_sees_through_coalesce_wrapper() {
         use super::super::prefilter_union::PrefilterUnionExec;
-        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 
         let dataset = test_dataset().await;
         let batch = RecordBatch::try_new(
@@ -1602,30 +1610,22 @@ mod tests {
     }
 
     /// A shared index segment can list matches from fragments outside the
-    /// scan's scope. `SelectionVectorToPrefilter` must drop those before the
-    /// reverse (address -> id) conversion, which loads a row-id sequence and
-    /// deletion vector per fragment it touches.
+    /// scan's scope. Both prefilter paths must restrict the matches before
+    /// resolving physical addresses to live stable row IDs.
+    #[rstest]
+    #[case::direct(false)]
+    #[case::wrapped_stream(true)]
     #[tokio::test]
-    async fn scoped_selection_vector_reads_only_scoped_deletions() {
-        use crate::dataset::ReadParams;
-        use crate::dataset::builder::DatasetBuilder;
-        use arrow_array::record_batch;
-        use datafusion::datasource::memory::MemorySourceConfig;
-        use lance_core::utils::address::RowAddress;
-        use lance_core::utils::tempfile::TempStrDir;
-        use lance_io::object_store::ObjectStoreParams;
-        use lance_io::utils::tracking_store::IOTracker;
-        use lance_table::io::deletion::relative_deletion_file_path;
-
+    async fn scoped_scalar_prefilter_reads_only_scoped_deletions(#[case] wrapped: bool) {
         let tmp = TempStrDir::default();
         let path = tmp.as_str();
         let prefix = if path.starts_with('/') { "" } else { "/" };
         let uri = format!("file-object-store://{prefix}{path}");
         let batch = record_batch!(("id", Int64, (0..12).collect::<Vec<_>>())).unwrap();
         let mut dataset = Dataset::write(
-            arrow_array::RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
             &uri,
-            Some(crate::dataset::WriteParams {
+            Some(WriteParams {
                 max_rows_per_file: 4,
                 enable_stable_row_ids: true,
                 ..Default::default()
@@ -1633,6 +1633,16 @@ mod tests {
         )
         .await
         .unwrap();
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_idx".into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
         dataset.delete("id IN (0, 5, 9)").await.unwrap();
 
         let io = Arc::new(IOTracker::default());
@@ -1653,27 +1663,49 @@ mod tests {
         let allowed_deletion =
             relative_deletion_file_path(fragment.id, fragment.deletion_file.as_ref().unwrap());
 
-        // The mask lists matches across every fragment, but the producer's
-        // coverage says only fragment 1 is in scope.
-        let addresses = (0..3u32).flat_map(|fragment_id| {
-            (0..4u32).map(move |offset| u64::from(RowAddress::new_from_parts(fragment_id, offset)))
-        });
-        let format = IndexExprResultWireFormat::TwoMask;
-        let coverage: RoaringBitmap = [1].into_iter().collect();
-        let mask = IndexExprResult::exact(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
-            addresses,
-        )))
-        .serialize(&coverage, format)
-        .unwrap();
-        let scalar =
-            MemorySourceConfig::try_new_exec(&[vec![mask]], format.schema().clone(), None).unwrap();
-        let stream = scalar.execute(0, Arc::new(TaskContext::default())).unwrap();
-
-        io.incremental_stats();
-        let prefilter = Box::new(super::SelectionVectorToPrefilter::new(stream, dataset))
+        let expression = |query: SargableQuery| {
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "id".into(),
+                index_name: "id_idx".into(),
+                index_type: "BTree".into(),
+                query: Arc::new(query),
+                needs_recheck: false,
+                fragment_bitmap: None,
+            })
+        };
+        let load = |expr| {
+            let scalar: Arc<dyn ExecutionPlan> = Arc::new(
+                super::ScalarIndexExec::new(
+                    dataset.clone(),
+                    expr,
+                    IndexExprResultWireFormat::TwoMask,
+                )
+                .with_fragment_scope([1].into_iter().collect()),
+            );
+            let source = if wrapped {
+                Arc::new(CoalescePartitionsExec::new(scalar)) as Arc<dyn ExecutionPlan>
+            } else {
+                scalar
+            };
+            scalar_index_prefilter_loader(
+                &source,
+                0,
+                Arc::new(TaskContext::default()),
+                dataset.clone(),
+            )
+            .unwrap()
             .load()
-            .await
-            .unwrap();
+        };
+
+        // One shared BTree segment contains all fragments, including addresses
+        // for rows deleted after indexing. Only fragment 1 is in scope.
+        io.incremental_stats();
+        let prefilter = load(expression(SargableQuery::Range(
+            Bound::Included(ScalarValue::Int64(Some(0))),
+            Bound::Included(ScalarValue::Int64(Some(11))),
+        )))
+        .await
+        .unwrap();
         // Fragment 1 holds rows 4..8 with id=5 deleted, so only its live
         // stable ids survive the conversion.
         assert_eq!(
@@ -1693,6 +1725,21 @@ mod tests {
                 .iter()
                 .all(|request| request.path.as_ref().ends_with(allowed_deletion.as_str())),
             "scoped prefilter read another fragment's deletion file: {deletion_reads:?}"
+        );
+        // A block list's exclusions stay effective even outside the scope.
+        let blocked = load(ScalarIndexExpr::Not(Box::new(expression(
+            SargableQuery::IsIn(
+                [2, 4, 10]
+                    .into_iter()
+                    .map(|id| ScalarValue::Int64(Some(id)))
+                    .collect(),
+            ),
+        ))))
+        .await
+        .unwrap();
+        assert_eq!(
+            *blocked,
+            RowAddrMask::BlockList([2, 4, 10].into_iter().collect())
         );
     }
 
@@ -1752,6 +1799,42 @@ mod tests {
             "prefilter_build_time",
         ] {
             assert!(collected.sum_by_name(name).unwrap().as_usize() > 0);
+        }
+    }
+
+    #[rstest]
+    #[case::two_mask(IndexExprResultWireFormat::TwoMask)]
+    #[case::legacy_three_variant(IndexExprResultWireFormat::ThreeVariant)]
+    #[tokio::test]
+    async fn scalar_prefilter_unknown_plan_preserves_upper(
+        #[case] wire_format: IndexExprResultWireFormat,
+    ) {
+        let dataset = test_dataset().await;
+        let allowed = || RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(1_u64..4));
+        let definite = || RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([2_u64]));
+        for result in [
+            IndexExprResult::exact(allowed()),
+            IndexExprResult::at_least(definite()),
+            IndexExprResult::new(definite(), allowed()),
+        ] {
+            let batch = result
+                .serialize(&RoaringBitmap::from_iter([0]), wire_format)
+                .unwrap();
+            let expected = result.upper;
+            // This unknown physical node must execute its stream. In particular,
+            // legacy refined results decode as AtMost(upper), not lower.
+            let source: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(batch));
+            let actual = scalar_index_prefilter_loader(
+                &source,
+                0,
+                Arc::new(TaskContext::default()),
+                dataset.clone(),
+            )
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+            assert_eq!(*actual, expected);
         }
     }
 
