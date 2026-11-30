@@ -1077,6 +1077,46 @@ mod test {
         );
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_row_id_index_after_manifest_replacement(#[values(false, true)] has_e_tag: bool) {
+        let batch = sequence_batch(0..4);
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let params = WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(reader, "memory://", Some(params))
+            .await
+            .unwrap();
+        dataset.delete("id = 1").await.unwrap();
+        // Pin an ETag in that arm even if the test store omits one.
+        dataset.table_state.manifest_location.e_tag = has_e_tag.then(|| "published".to_string());
+        let original = get_row_id_index(&dataset).await.unwrap().unwrap();
+        assert!(original.get(1).unwrap().is_none());
+
+        let mut physical_view = dataset.clone();
+        let manifest = Arc::make_mut(&mut physical_view.manifest);
+        assert!(
+            Arc::make_mut(&mut manifest.fragments)[0]
+                .deletion_file
+                .take()
+                .is_some()
+        );
+        assert_eq!(physical_view.manifest.version, dataset.manifest.version);
+
+        let physical = get_row_id_index(&physical_view).await.unwrap().unwrap();
+        assert_eq!(
+            physical.get(1).unwrap(),
+            Some(RowAddress::new_from_parts(0, 1))
+        );
+        let physical_again = get_row_id_index(&physical_view).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&physical, &physical_again));
+        let original_again = get_row_id_index(&dataset).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&original, &original_again));
+        assert!(original_again.get(1).unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn test_compaction_after_recreate() {
         // Compaction rechunks the row id sequences of the fragments it merges, so

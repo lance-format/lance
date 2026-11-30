@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -73,6 +73,7 @@ pub struct TableState {
     pub uri: String,
     pub base: Path,
     pub manifest_location: ManifestLocation,
+    snapshot_manifest: Option<Weak<Manifest>>,
     row_visibility_fingerprint: Arc<OnceLock<String>>,
     is_manifest_view: bool,
     pub(crate) session: Arc<TableSession>,
@@ -113,6 +114,7 @@ impl TableState {
             base,
             uri,
             manifest_location,
+            snapshot_manifest: None,
             row_visibility_fingerprint: Default::default(),
             is_manifest_view: false,
             session,
@@ -147,11 +149,12 @@ impl TableState {
         self.is_manifest_view = false;
     }
 
-    fn update_fragment_and_base_state(&mut self, current: &Manifest, new: &Manifest) {
+    fn update_fragment_and_base_state(&mut self, current: &Manifest, new: &Arc<Manifest>) {
         if new.base_paths != current.base_paths {
             self.clear_base_object_stores();
         }
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
+        self.snapshot_manifest = Some(Arc::downgrade(new));
         self.row_visibility_fingerprint = Default::default();
     }
 
@@ -165,12 +168,20 @@ impl TableState {
         manifest: &Manifest,
         cache: &'a LanceCache,
     ) -> (Cow<'a, LanceCache>, Option<&'a str>) {
-        if !self.is_manifest_view
+        // Public handles can replace their manifest independently of the shared
+        // state. The weak reference also makes Arc::make_mut detach from this
+        // identity before editing a manifest with no other strong owners.
+        let is_same_manifest = self
+            .snapshot_manifest
+            .as_ref()
+            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest));
+        if is_same_manifest
+            && !self.is_manifest_view
             && let Some(e_tag) = self.manifest_location.e_tag.as_deref()
         {
             return (Cow::Borrowed(cache), Some(e_tag));
         }
-        let fingerprint = self.row_visibility_fingerprint.get_or_init(|| {
+        let compute_fingerprint = || {
             let mut hash = blake3::Hasher::new();
             let mut write_bytes = |bytes: &[u8]| {
                 hash.update(&(bytes.len() as u64).to_le_bytes());
@@ -202,8 +213,17 @@ impl TableState {
                 write_bytes(&fragment.encode_to_vec());
             }
             format!("row-visibility:{}", hash.finalize().to_hex())
-        });
-        (Cow::Owned(cache.with_key_prefix(fingerprint)), None)
+        };
+        let fingerprint = if is_same_manifest {
+            Cow::Borrowed(
+                self.row_visibility_fingerprint
+                    .get_or_init(compute_fingerprint)
+                    .as_str(),
+            )
+        } else {
+            Cow::Owned(compute_fingerprint())
+        };
+        (Cow::Owned(cache.with_key_prefix(&fingerprint)), None)
     }
 }
 
@@ -817,7 +837,12 @@ impl Table {
 
     /// Assemble a snapshot using the matching parts returned by into_parts.
     #[doc(hidden)]
-    pub fn from_parts(state: TableState, manifest: Arc<Manifest>, refs: Refs) -> Self {
+    pub fn from_parts(mut state: TableState, manifest: Arc<Manifest>, refs: Refs) -> Self {
+        // Bind newly built state. Existing state must retain its identity
+        // when an embedder assembles a table with a replacement manifest.
+        state
+            .snapshot_manifest
+            .get_or_insert_with(|| Arc::downgrade(&manifest));
         Self {
             state,
             manifest,
