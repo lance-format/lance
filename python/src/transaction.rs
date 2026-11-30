@@ -1,24 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::dataset::DatasetBasePath;
+use crate::bitmap::{PyBitmap, bitmap_from_iterable, is_int, value_from_py};
+use crate::dataset::base_path::DatasetBasePath;
+use crate::error::PythonErrorExt;
 use crate::schema::LanceSchema;
 use crate::utils::{PyLance, class_name, export_vec, extract_vec};
-use arrow::pyarrow::PyArrowType;
+use arrow::pyarrow::{FromPyArrow, PyArrowType};
+use arrow_array::{ArrayRef, make_array};
+use arrow_data::ArrayData;
 use arrow_schema::Schema as ArrowSchema;
 use lance::dataset::transaction::{
     DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
-    UpdateMap, UpdateMapEntry, UpdateMode,
+    UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
 };
-use lance::datatypes::Schema;
+use lance::datatypes::{Field, Schema};
+use lance_table::format::key_existence::{
+    BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS, BLOOM_FILTER_DEFAULT_PROBABILITY, FilterType,
+    KeyExistenceFilter,
+};
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{BasePath, DataFile, Fragment, IndexFile, IndexMetadata};
+use lance_table::system_index::mem_wal::CompactedSsTable;
 use pyo3::exceptions::PyValueError;
-use pyo3::types::PySet;
+use pyo3::types::{PyBytes, PyDict, PyList};
 use pyo3::{Bound, FromPyObject, PyAny, PyResult, Python};
 use pyo3::{intern, prelude::*};
 use roaring::RoaringBitmap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -28,7 +37,11 @@ impl FromPyObject<'_, '_> for PyLance<IndexFile> {
     fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
         let path = ob.getattr("path")?.extract()?;
         let size_bytes = ob.getattr("size_bytes")?.extract()?;
-        Ok(Self(IndexFile { path, size_bytes }))
+        Ok(Self(IndexFile {
+            path,
+            size_bytes,
+            file_metadata_size_bytes: None,
+        }))
     }
 }
 
@@ -71,13 +84,7 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
         let fragment_ids = ob.getattr("fragment_ids")?;
         let created_at = ob.getattr("created_at")?.extract()?;
 
-        let fragment_ids_ref: &Bound<'_, PySet> = fragment_ids.cast()?;
-        let fragment_bitmap = Some(
-            fragment_ids_ref
-                .into_iter()
-                .map(|id| id.extract::<u32>())
-                .collect::<PyResult<RoaringBitmap>>()?,
-        );
+        let fragment_bitmap = Some(extract_fragment_bitmap(&fragment_ids)?);
         let base_id: Option<u32> = ob
             .getattr("base_id")?
             .extract::<Option<i64>>()?
@@ -93,11 +100,29 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
                 .map(|(type_url, value)| Arc::new(prost_types::Any { type_url, value })),
             Err(_) => None,
         };
+        // Tolerate an object predating this attribute, as with `index_details`
+        // above: absent means the index carries no covered columns.
+        let covering_fields: Vec<i32> = match ob.getattr("covering_fields") {
+            Ok(value) => value.extract()?,
+            Err(_) => Vec::new(),
+        };
+
+        // Tolerate objects predating these attributes; absent means no
+        // clustering reference and no generic metadata.
+        let clustering_id: Option<u32> = match ob.getattr("clustering_id") {
+            Ok(value) => value.extract::<Option<u32>>()?,
+            Err(_) => None,
+        };
+        let metadata: HashMap<String, String> = match ob.getattr("metadata") {
+            Ok(value) => value.extract()?,
+            Err(_) => HashMap::new(),
+        };
 
         Ok(Self(IndexMetadata {
             uuid: Uuid::parse_str(&uuid).map_err(|e| PyValueError::new_err(e.to_string()))?,
             name,
             fields,
+            covering_fields,
             dataset_version,
             fragment_bitmap,
             index_details,
@@ -105,6 +130,8 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
             created_at,
             base_id,
             files,
+            clustering_id,
+            metadata,
         }))
     }
 }
@@ -122,18 +149,10 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexMetadata> {
         let uuid = self.0.uuid.to_string();
         let name = &self.0.name;
         let fields = &self.0.fields;
+        let covering_fields = &self.0.covering_fields;
         let dataset_version = self.0.dataset_version;
         let index_version = self.0.index_version;
-        let fragment_ids = self.0.fragment_bitmap.as_ref().map_or_else(
-            || PySet::empty(py).unwrap(),
-            |bitmap| {
-                let set = PySet::empty(py).unwrap();
-                for id in bitmap.iter() {
-                    set.add(id).unwrap();
-                }
-                set
-            },
-        );
+        let fragment_ids = PyBitmap::new(self.0.fragment_bitmap.clone().unwrap_or_default());
         let created_at = self.0.created_at;
         let base_id = self.0.base_id.map(|id| id as i64);
         let files = self
@@ -151,18 +170,27 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexMetadata> {
         let cls = namespace
             .getattr("Index")
             .expect("Failed to get Index class");
-        cls.call1((
-            uuid,
-            name.clone(),
-            fields.clone(),
-            dataset_version,
-            fragment_ids,
-            index_version,
-            created_at,
-            base_id,
-            files,
-            index_details,
-        ))
+        // PyO3 accepts at most twelve positional arguments in one tuple; the
+        // two trailing dataclass fields go by keyword.
+        let kwargs = PyDict::new(py);
+        kwargs.set_item(intern!(py, "clustering_id"), self.0.clustering_id)?;
+        kwargs.set_item(intern!(py, "metadata"), self.0.metadata.clone())?;
+        cls.call(
+            (
+                uuid,
+                name.clone(),
+                fields.clone(),
+                dataset_version,
+                fragment_ids,
+                index_version,
+                created_at,
+                base_id,
+                files,
+                index_details,
+                covering_fields.clone(),
+            ),
+            Some(&kwargs),
+        )
     }
 }
 
@@ -207,19 +235,104 @@ impl<'py> IntoPyObject<'py> for PyLance<&DataReplacementGroup> {
     }
 }
 
-// The Nth offset in an overlay list positionally maps to the Nth value row in
-// `data_file`, but `RoaringBitmap` stores offsets in ascending order and drops
-// duplicates. A caller-supplied list that isn't strictly ascending would be
-// silently reordered, breaking that mapping, so reject it here instead. This can
-// go away once we expose RoaringBitmap directly to Python (issue #7695).
-fn bitmap_from_sorted_offsets(offsets: Vec<u32>) -> PyResult<RoaringBitmap> {
-    if offsets.windows(2).any(|w| w[0] >= w[1]) {
-        return Err(PyValueError::new_err(
-            "DataOverlayFile.offsets must be strictly ascending with no duplicates; \
-             each offset positionally maps to a value row in data_file",
-        ));
+const OFFSETS_SHAPE_ERR: &str = "DataOverlayFile.offsets must be an iterable of ints (dense coverage shared by every \
+     field) or an iterable of per-field int iterables (sparse coverage)";
+
+// Fragment ids are just a set: accept a `Bitmap` or any other iterable of ints
+// (a `set`, `list`, ...) in whatever order it yields, since `RoaringBitmap`
+// defines the canonical ascending, deduplicated order. Unlike
+// `DataOverlayFile.offsets` below, a repeated fragment id means nothing here,
+// so it collapses rather than being rejected.
+fn extract_fragment_bitmap(ob: &Bound<'_, PyAny>) -> PyResult<RoaringBitmap> {
+    if let Ok(bitmap) = ob.extract::<PyBitmap>() {
+        return Ok((*bitmap.0).clone());
     }
-    Ok(RoaringBitmap::from_sorted_iter(offsets).expect("offsets verified strictly ascending"))
+    bitmap_from_iterable(ob)
+}
+
+// Add one covered offset, rejecting a repeat.
+//
+// Offsets map positionally to rows of the value file — the smallest covered
+// offset to row 0, the next to row 1, and so on — so a repeated offset would
+// shift every later offset onto the wrong row, producing wrong values with no
+// error at read time. A `RoaringBitmap` is a set and would swallow the repeat,
+// so it has to be caught on the way in.
+fn insert_offset(offsets: &mut RoaringBitmap, item: &Bound<'_, PyAny>) -> PyResult<()> {
+    let offset = value_from_py(item)?;
+    if !offsets.insert(offset) {
+        return Err(PyValueError::new_err(format!(
+            "DataOverlayFile.offsets must not repeat an offset, but {offset} appears more than \
+             once; each offset maps positionally to a row of the overlay's value file"
+        )));
+    }
+    Ok(())
+}
+
+// Collect one field's covered offsets: a `Bitmap` (shared, not copied) or any
+// iterable of ints.
+fn extract_offsets(ob: &Bound<'_, PyAny>) -> PyResult<Arc<RoaringBitmap>> {
+    if let Ok(bitmap) = ob.extract::<PyBitmap>() {
+        // Already a set, so it cannot carry a repeat.
+        return Ok(bitmap.0);
+    }
+    let mut offsets = RoaringBitmap::new();
+    for item in ob
+        .try_iter()
+        .map_err(|_| PyValueError::new_err(OFFSETS_SHAPE_ERR))?
+    {
+        insert_offset(&mut offsets, &item?)?;
+    }
+    Ok(Arc::new(offsets))
+}
+
+// Resolve `offsets` into a dense (one coverage shared by every field) or
+// sparse (one per field) `OverlayCoverage`, deciding by shape: a `Bitmap` or
+// an iterable of ints is dense, an iterable of `Bitmap`s/int iterables is
+// sparse.
+//
+// The items are drained into a `Vec` before the shape is decided, because
+// `offsets` may be a one-shot iterable (a generator). Probing the dense shape
+// by iterating and then re-iterating for the sparse shape would silently drop
+// whatever the first pass consumed — committing truncated or empty coverage
+// that only fails much later, at read time.
+fn extract_coverage(offsets: &Bound<'_, PyAny>) -> PyResult<OverlayCoverage> {
+    if let Ok(bitmap) = offsets.extract::<PyBitmap>() {
+        return Ok(OverlayCoverage::Shared(bitmap.0));
+    }
+    let items = offsets
+        .try_iter()
+        .map_err(|_| PyValueError::new_err(OFFSETS_SHAPE_ERR))?
+        .collect::<PyResult<Vec<_>>>()?;
+    let Some(first) = items.first() else {
+        // An empty iterable can't distinguish the two shapes; an empty dense
+        // coverage and an empty sparse one describe the same (no) rows.
+        return Ok(OverlayCoverage::Shared(Arc::new(RoaringBitmap::new())));
+    };
+    // The first item picks the shape, and every remaining item must match it —
+    // a mixed iterable like `[0, [1]]` is a caller mistake, not a shape. Only
+    // that mismatch is reported as a shape error; a bad offset within the
+    // chosen shape keeps the error that names it.
+    if is_int(first)? {
+        let mut dense = RoaringBitmap::new();
+        for item in &items {
+            if !is_int(item)? {
+                return Err(PyValueError::new_err(OFFSETS_SHAPE_ERR));
+            }
+            insert_offset(&mut dense, item)?;
+        }
+        Ok(OverlayCoverage::Shared(Arc::new(dense)))
+    } else {
+        let per_field = items
+            .iter()
+            .map(|item| {
+                if is_int(item)? {
+                    return Err(PyValueError::new_err(OFFSETS_SHAPE_ERR));
+                }
+                extract_offsets(item)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(OverlayCoverage::PerField(per_field))
+    }
 }
 
 impl FromPyObject<'_, '_> for PyLance<DataOverlayFile> {
@@ -228,24 +341,7 @@ impl FromPyObject<'_, '_> for PyLance<DataOverlayFile> {
         let data_file = ob.getattr("data_file")?.extract::<PyLance<DataFile>>()?.0;
         let offsets = ob.getattr("offsets")?;
 
-        // A flat list of offsets is a dense overlay (one coverage shared by every
-        // field); a list of per-field lists is a sparse overlay. Differentiate by
-        // shape, trying the dense form first.
-        let coverage = if let Ok(shared) = offsets.extract::<Vec<u32>>() {
-            OverlayCoverage::dense(bitmap_from_sorted_offsets(shared)?)
-        } else if let Ok(per_field) = offsets.extract::<Vec<Vec<u32>>>() {
-            OverlayCoverage::sparse(
-                per_field
-                    .into_iter()
-                    .map(bitmap_from_sorted_offsets)
-                    .collect::<PyResult<Vec<_>>>()?,
-            )
-        } else {
-            return Err(PyValueError::new_err(
-                "DataOverlayFile.offsets must be a list of ints (dense coverage shared by \
-                 every field) or a list of per-field int lists (sparse coverage)",
-            ));
-        };
+        let coverage = extract_coverage(&offsets)?;
 
         // Present (and preserved) when round-tripping an existing fragment's
         // overlays; None/0 when creating an overlay to commit, since the
@@ -281,15 +377,17 @@ impl<'py> IntoPyObject<'py> for PyLance<&DataOverlayFile> {
 
         let committed_version = self.0.committed_version;
 
-        // Mirror the read side: a dense overlay becomes a flat list of offsets, a
-        // sparse overlay a list of per-field lists.
+        // Mirror the read side: a dense overlay becomes a single Bitmap, a
+        // sparse overlay a list of per-field Bitmaps.
         match &self.0.coverage {
             OverlayCoverage::Shared(bitmap) => {
-                let offsets: Vec<u32> = bitmap.iter().collect();
+                // `bitmap` is already an `Arc<RoaringBitmap>` — cloning it is a
+                // cheap refcount bump, not a deep copy.
+                let offsets = PyBitmap(bitmap.clone());
                 cls.call1((data_file, offsets, committed_version))
             }
             OverlayCoverage::PerField(bitmaps) => {
-                let offsets: Vec<Vec<u32>> = bitmaps.iter().map(|b| b.iter().collect()).collect();
+                let offsets: Vec<PyBitmap> = bitmaps.iter().cloned().map(PyBitmap).collect();
                 cls.call1((data_file, offsets, committed_version))
             }
         }
@@ -329,22 +427,286 @@ impl<'py> IntoPyObject<'py> for PyLance<&DataOverlayGroup> {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PyUpdateMode(pub UpdateMode);
+/// Read-only view of the keys a merge-insert recorded as inserted.
+///
+/// Exact sets compare hashed keys, so a different key with the same hash also
+/// matches. Bloom filters never report a recorded key as absent, but they can
+/// report an absent key as present.
+#[pyclass(
+    name = "InsertedRowsFilter",
+    module = "lance",
+    frozen,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PyInsertedRowsFilter {
+    inner: KeyExistenceFilter,
+}
 
-impl FromPyObject<'_, '_> for PyUpdateMode {
-    type Error = PyErr;
-    fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
-        let mode_str: String = ob.extract()?;
-        match mode_str.as_str() {
-            "rewrite_rows" => Ok(Self(UpdateMode::RewriteRows)),
-            "rewrite_columns" => Ok(Self(UpdateMode::RewriteColumns)),
-            _ => Err(PyValueError::new_err(format!(
-                "Invalid UpdateMode: {}. Valid options are: rewrite_rows, rewrite_columns",
-                mode_str
-            ))),
+#[pymethods]
+impl PyInsertedRowsFilter {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let (num_bits, number_of_items, probability) = match &self.inner.filter {
+            FilterType::ExactSet(_) => (None, None, None),
+            FilterType::Bloom {
+                num_bits,
+                number_of_items,
+                probability,
+                ..
+            } => (Some(*num_bits), Some(*number_of_items), Some(*probability)),
+        };
+        let ctor = py
+            .import("lance")?
+            .getattr("InsertedRowsFilter")?
+            .getattr("_from_state")?
+            .unbind();
+        let args = (
+            self.inner.field_ids.clone(),
+            self.kind(),
+            self.payload(),
+            num_bits,
+            number_of_items,
+            probability,
+        )
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        Ok((ctor, args))
+    }
+
+    /// Reconstruct a filter from its complete transport state.
+    #[staticmethod]
+    fn _from_state(
+        field_ids: Vec<i32>,
+        kind: &str,
+        payload: Vec<u8>,
+        num_bits: Option<u32>,
+        number_of_items: Option<u64>,
+        probability: Option<f64>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: build_inserted_rows_filter(
+                field_ids,
+                kind,
+                payload,
+                num_bits,
+                number_of_items,
+                probability,
+            )?,
+        })
+    }
+
+    /// Field ids of the join key, in key order.
+    #[getter]
+    fn field_ids(&self) -> Vec<i32> {
+        self.inner.field_ids.clone()
+    }
+
+    /// ``exact`` or ``bloom``.
+    #[getter]
+    fn kind(&self) -> &'static str {
+        match &self.inner.filter {
+            FilterType::ExactSet(_) => "exact",
+            FilterType::Bloom { .. } => "bloom",
         }
     }
+
+    /// Exact sets store sorted little-endian key hashes. Bloom filters store
+    /// the serialized bitset.
+    #[getter]
+    fn payload(&self) -> Vec<u8> {
+        match &self.inner.filter {
+            FilterType::ExactSet(hashes) => {
+                let mut hashes: Vec<u64> = hashes.iter().copied().collect();
+                hashes.sort_unstable();
+                let mut bytes = Vec::with_capacity(hashes.len() * 8);
+                for hash in hashes {
+                    bytes.extend_from_slice(&hash.to_le_bytes());
+                }
+                bytes
+            }
+            FilterType::Bloom { bitmap, .. } => bitmap.clone(),
+        }
+    }
+
+    /// Number of items the Bloom filter was sized for. ``None`` for exact sets.
+    #[getter]
+    fn number_of_items(&self) -> Option<u64> {
+        match &self.inner.filter {
+            FilterType::ExactSet(_) => None,
+            FilterType::Bloom {
+                number_of_items, ..
+            } => Some(*number_of_items),
+        }
+    }
+
+    /// Target false-positive probability of the Bloom filter. ``None`` for
+    /// exact sets.
+    #[getter]
+    fn probability(&self) -> Option<f64> {
+        match &self.inner.filter {
+            FilterType::ExactSet(_) => None,
+            FilterType::Bloom { probability, .. } => Some(*probability),
+        }
+    }
+
+    /// Whether each row might have been inserted.
+    ///
+    /// `values` is a pyarrow Array (one key column), RecordBatch, or Table
+    /// whose columns are in `field_ids` order. A null in any key column is
+    /// reported as absent.
+    fn might_contain(&self, values: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
+        let columns = key_columns_from_pyarrow(values)?;
+        self.inner.might_contain_columns(&columns).infer_error()
+    }
+}
+
+fn key_columns_from_pyarrow(values: &Bound<'_, PyAny>) -> PyResult<Vec<ArrayRef>> {
+    if values.hasattr("num_columns")? && values.hasattr("column")? {
+        let num_columns: usize = values.getattr("num_columns")?.extract()?;
+        let mut columns = Vec::with_capacity(num_columns);
+        for index in 0..num_columns {
+            let column = values.call_method1("column", (index,))?;
+            let array = if column.hasattr("combine_chunks")? {
+                column.call_method0("combine_chunks")?
+            } else {
+                column
+            };
+            columns.push(array_from_pyarrow(&array)?);
+        }
+        return Ok(columns);
+    }
+    Ok(vec![array_from_pyarrow(values)?])
+}
+
+fn array_from_pyarrow(values: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
+    let data = ArrayData::from_pyarrow_bound(values)?;
+    Ok(make_array(data))
+}
+
+fn build_inserted_rows_filter(
+    field_ids: Vec<i32>,
+    kind: &str,
+    payload: Vec<u8>,
+    num_bits: Option<u32>,
+    number_of_items: Option<u64>,
+    probability: Option<f64>,
+) -> PyResult<KeyExistenceFilter> {
+    let filter = match kind {
+        "exact" => {
+            if !payload.len().is_multiple_of(8) {
+                return Err(PyValueError::new_err(format!(
+                    "exact inserted_rows_filter payload length must be a multiple of 8, got {}",
+                    payload.len()
+                )));
+            }
+            let mut hashes = HashSet::with_capacity(payload.len() / 8);
+            for chunk in payload.as_chunks::<8>().0 {
+                hashes.insert(u64::from_le_bytes(*chunk));
+            }
+            FilterType::ExactSet(hashes)
+        }
+        "bloom" => {
+            if payload.is_empty() {
+                return Err(PyValueError::new_err(
+                    "bloom inserted_rows_filter payload must not be empty",
+                ));
+            }
+            if !payload.len().is_multiple_of(32) {
+                return Err(PyValueError::new_err(format!(
+                    "bloom inserted_rows_filter payload length must be a multiple of 32 bytes, \
+                     got {}",
+                    payload.len()
+                )));
+            }
+            let derived_num_bits = u32::try_from(payload.len())
+                .ok()
+                .and_then(|len| len.checked_mul(8))
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "bloom inserted_rows_filter payload is too large: {} bytes",
+                        payload.len()
+                    ))
+                })?;
+            FilterType::Bloom {
+                num_bits: num_bits.unwrap_or(derived_num_bits),
+                bitmap: payload,
+                number_of_items: number_of_items.unwrap_or(BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS),
+                probability: probability.unwrap_or(BLOOM_FILTER_DEFAULT_PROBABILITY),
+            }
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "inserted_rows_filter kind must be 'exact' or 'bloom', got {other}"
+            )));
+        }
+    };
+    let filter = KeyExistenceFilter { field_ids, filter };
+    filter.validate().infer_error()?;
+    Ok(filter)
+}
+
+fn extract_inserted_rows_filter(ob: &Bound<'_, PyAny>) -> PyResult<KeyExistenceFilter> {
+    if let Ok(filter) = ob.cast::<PyInsertedRowsFilter>() {
+        let filter = filter.borrow().inner.clone();
+        filter.validate().infer_error()?;
+        return Ok(filter);
+    }
+
+    let field_ids: Vec<i32> = ob.getattr("field_ids")?.extract()?;
+    let kind: String = ob.getattr("kind")?.extract()?;
+    let payload: Vec<u8> = ob.getattr("payload")?.extract()?;
+    let num_bits = match ob.getattr("num_bits") {
+        Ok(value) if !value.is_none() => Some(value.extract::<u32>()?),
+        _ => None,
+    };
+    let number_of_items = match ob.getattr("number_of_items") {
+        Ok(value) if !value.is_none() => Some(value.extract::<u64>()?),
+        _ => None,
+    };
+    let probability = match ob.getattr("probability") {
+        Ok(value) if !value.is_none() => Some(value.extract::<f64>()?),
+        _ => None,
+    };
+    build_inserted_rows_filter(
+        field_ids,
+        &kind,
+        payload,
+        num_bits,
+        number_of_items,
+        probability,
+    )
+}
+
+fn import_compacted_sstables(values: &Bound<'_, PyAny>) -> PyResult<Vec<CompactedSsTable>> {
+    if values.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut tables = Vec::new();
+    for item in values.try_iter()? {
+        let item = item?;
+        let shard_id: String = item.getattr("shard_id")?.extract()?;
+        let generation: u64 = item.getattr("generation")?.extract()?;
+        let shard_id = uuid::Uuid::parse_str(&shard_id).map_err(|err| {
+            PyValueError::new_err(format!(
+                "compacted_sstables shard_id must be a UUID, got {shard_id}: {err}"
+            ))
+        })?;
+        tables.push(CompactedSsTable::new(shard_id, generation));
+    }
+    Ok(tables)
+}
+
+fn export_compacted_sstables<'py>(
+    py: Python<'py>,
+    tables: &[CompactedSsTable],
+) -> PyResult<Bound<'py, PyAny>> {
+    let cls = py.import("lance.mem_wal")?.getattr("CompactedSsTable")?;
+    let mut items = Vec::with_capacity(tables.len());
+    for table in tables {
+        items.push(cls.call1((table.shard_id.to_string(), table.generation))?);
+    }
+    Ok(PyList::new(py, items)?.into_any())
 }
 
 impl FromPyObject<'_, '_> for PyLance<Operation> {
@@ -402,27 +764,70 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
 
                 let fields_modified = ob.getattr("fields_modified")?.extract()?;
 
-                let fields_for_preserving_frag_bitmap = ob
-                    .getattr("fields_for_preserving_frag_bitmap")?
-                    .extract()
-                    .unwrap_or_default();
+                let fields_for_preserving_frag_bitmap =
+                    ob.getattr("fields_for_preserving_frag_bitmap")?.extract()?;
+                let mode: String = ob.getattr("update_mode")?.extract()?;
+                let update_mode = match mode.as_str() {
+                    "" => None,
+                    "rewrite_rows" => Some(UpdateMode::RewriteRows),
+                    "rewrite_columns" => Some(UpdateMode::RewriteColumns),
+                    _ => {
+                        return Err(PyValueError::new_err(format!(
+                            "Invalid update_mode {mode:?}, expected \"\", \"rewrite_rows\" or \"rewrite_columns\""
+                        )));
+                    }
+                };
 
-                let update_mode = ob
-                    .getattr("update_mode")?
-                    .extract::<PyUpdateMode>()
+                // Absent on objects predating the field.
+                let updated_fragment_offsets = ob
+                    .getattr("updated_fragment_offsets")
                     .ok()
-                    .map(|py_mode| py_mode.0);
+                    .map(|v| v.extract::<Option<HashMap<u64, Vec<u8>>>>())
+                    .transpose()?
+                    .flatten()
+                    .map(|offsets| {
+                        offsets
+                            .into_iter()
+                            .map(|(frag_id, bytes)| {
+                                RoaringBitmap::deserialize_from(&bytes[..])
+                                    .map(|bitmap| (frag_id, bitmap))
+                                    .map_err(|e| {
+                                        PyValueError::new_err(format!(
+                                            "updated_fragment_offsets[{frag_id}]: invalid \
+                                             portable RoaringBitmap bytes: {e}"
+                                        ))
+                                    })
+                            })
+                            .collect::<PyResult<HashMap<_, _>>>()
+                    })
+                    .transpose()?
+                    .map(UpdatedFragmentOffsets);
+
+                let inserted_rows_filter = ob
+                    .getattr("inserted_rows_filter")
+                    .ok()
+                    .filter(|value| !value.is_none())
+                    .map(|value| extract_inserted_rows_filter(&value))
+                    .transpose()?;
+
+                let compacted_sstables = match ob.getattr("compacted_sstables") {
+                    Ok(value) => import_compacted_sstables(&value)?,
+                    Err(_) => Vec::new(),
+                };
+
+                let mem_wal_dir_id: Option<String> = ob.getattr("mem_wal_dir_id")?.extract()?;
 
                 let op = Operation::Update {
                     removed_fragment_ids,
                     updated_fragments,
                     new_fragments,
                     fields_modified,
-                    merged_generations: vec![],
+                    compacted_sstables,
+                    mem_wal_dir_id,
                     fields_for_preserving_frag_bitmap,
                     update_mode,
-                    inserted_rows_filter: None,
-                    updated_fragment_offsets: None,
+                    inserted_rows_filter,
+                    updated_fragment_offsets,
                 };
                 Ok(Self(op))
             }
@@ -434,7 +839,18 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
                     .extract::<Vec<PyLance<Fragment>>>()?;
                 let fragments = fragments.into_iter().map(|f| f.0).collect();
 
-                let op = Operation::Merge { schema, fragments };
+                // Absent on objects predating the field: no assertion, which
+                // conservatively conflicts.
+                let preserves_nullability = ob
+                    .getattr("preserves_nullability")
+                    .and_then(|v| v.extract())
+                    .unwrap_or(false);
+
+                let op = Operation::Merge {
+                    schema,
+                    fragments,
+                    preserves_nullability,
+                };
                 Ok(Self(op))
             }
             "Restore" => {
@@ -442,14 +858,34 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
                 let op = Operation::Restore { version };
                 Ok(Self(op))
             }
+            "Clone" => {
+                let is_shallow = ob.getattr("is_shallow")?.extract()?;
+                let ref_name = ob.getattr("ref_name")?.extract()?;
+                let ref_version = ob.getattr("ref_version")?.extract()?;
+                let ref_path = ob.getattr("ref_path")?.extract()?;
+                let branch_name = ob.getattr("branch_name")?.extract()?;
+                let op = Operation::Clone {
+                    is_shallow,
+                    ref_name,
+                    ref_version,
+                    ref_path,
+                    branch_name,
+                };
+                Ok(Self(op))
+            }
             "Rewrite" => {
                 let groups = extract_vec(&ob.getattr("groups")?)?;
                 let rewritten_indices = extract_vec(&ob.getattr("rewritten_indices")?)?;
+                let frag_reuse_index = match ob.getattr("frag_reuse_index") {
+                    Ok(value) if !value.is_none() => {
+                        Some(value.extract::<PyLance<IndexMetadata>>()?.0)
+                    }
+                    _ => None,
+                };
                 let op = Operation::Rewrite {
                     groups,
                     rewritten_indices,
-                    // TODO: pass frag_reuse_index when available
-                    frag_reuse_index: None,
+                    frag_reuse_index,
                 };
                 Ok(Self(op))
             }
@@ -468,8 +904,12 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
             }
             "DataReplacement" => {
                 let replacements = extract_vec(&ob.getattr("replacements")?)?;
+                let data_change = ob.getattr("data_change")?.extract::<bool>()?;
 
-                let op = Operation::DataReplacement { replacements };
+                let op = Operation::DataReplacement {
+                    replacements,
+                    data_change,
+                };
 
                 Ok(Self(op))
             }
@@ -482,8 +922,17 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
             }
             "Project" => {
                 let schema = extract_schema(&ob.getattr("schema")?)?;
+                // Absent on objects predating the field: no assertion, which
+                // conservatively conflicts.
+                let preserves_nullability = ob
+                    .getattr("preserves_nullability")
+                    .and_then(|v| v.extract())
+                    .unwrap_or(false);
 
-                let op = Operation::Project { schema };
+                let op = Operation::Project {
+                    schema,
+                    preserves_nullability,
+                };
                 Ok(Self(op))
             }
             "UpdateConfig" => {
@@ -519,6 +968,17 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
                     field_metadata_updates,
                 };
                 Ok(Self(op))
+            }
+            "UpdateMemWalState" => {
+                let compacted_sstables = match ob.getattr("compacted_sstables") {
+                    Ok(value) => import_compacted_sstables(&value)?,
+                    Err(_) => Vec::new(),
+                };
+                let dir_id: String = ob.getattr("dir_id")?.extract()?;
+                Ok(Self(Operation::UpdateMemWalState {
+                    compacted_sstables,
+                    dir_id,
+                }))
             }
             unsupported => Err(PyValueError::new_err(format!(
                 "Unsupported operation: {unsupported}",
@@ -561,7 +1021,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     .expect("Failed to get Overwrite class");
 
                 let initial_bases_py = if let Some(bases) = initial_bases {
-                    use crate::dataset::DatasetBasePath;
+                    use crate::dataset::base_path::DatasetBasePath;
                     // Convert each Rust BasePath to a Python DatasetBasePath object
                     let bases_py: Vec<DatasetBasePath> = bases
                         .iter()
@@ -581,6 +1041,10 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                 fields_modified,
                 fields_for_preserving_frag_bitmap,
                 update_mode,
+                updated_fragment_offsets,
+                compacted_sstables,
+                mem_wal_dir_id,
+                inserted_rows_filter,
                 ..
             } => {
                 let removed_fragment_ids = removed_fragment_ids.into_pyobject(py)?;
@@ -598,6 +1062,33 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     },
                     None => "rewrite_rows",
                 };
+                let updated_fragment_offsets =
+                    updated_fragment_offsets
+                        .as_ref()
+                        .map(|UpdatedFragmentOffsets(offsets)| {
+                            offsets
+                                .iter()
+                                .map(|(frag_id, bitmap)| {
+                                    let mut buf = Vec::with_capacity(bitmap.serialized_size());
+                                    bitmap
+                                        .serialize_into(&mut buf)
+                                        .expect("RoaringBitmap serialization cannot fail");
+                                    (*frag_id, buf)
+                                })
+                                .collect::<HashMap<u64, Vec<u8>>>()
+                        });
+                let compacted_sstables = export_compacted_sstables(py, compacted_sstables)?;
+                let inserted_rows_filter = match inserted_rows_filter {
+                    Some(filter) => Py::new(
+                        py,
+                        PyInsertedRowsFilter {
+                            inner: filter.clone(),
+                        },
+                    )?
+                    .into_bound(py)
+                    .into_any(),
+                    None => py.None().into_bound(py),
+                };
                 let cls = namespace
                     .getattr("Update")
                     .expect("Failed to get Update class");
@@ -608,14 +1099,21 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     fields_modified,
                     fields_for_preserving_frag_bitmap,
                     update_mode,
+                    updated_fragment_offsets,
+                    compacted_sstables,
+                    mem_wal_dir_id,
+                    inserted_rows_filter,
                 ))
             }
-            Operation::DataReplacement { replacements } => {
+            Operation::DataReplacement {
+                replacements,
+                data_change,
+            } => {
                 let replacements = export_vec(py, replacements.as_slice())?;
                 let cls = namespace
                     .getattr("DataReplacement")
                     .expect("Failed to get DataReplacement class");
-                cls.call1((replacements,))
+                cls.call1((replacements, *data_change))
             }
             Operation::DataOverlay { groups } => {
                 let groups = export_vec(py, groups.as_slice())?;
@@ -636,13 +1134,17 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     .expect("Failed to get Delete class");
                 cls.call1((updated_fragments, deleted_fragment_ids, predicate))
             }
-            Operation::Merge { fragments, schema } => {
+            Operation::Merge {
+                fragments,
+                schema,
+                preserves_nullability,
+            } => {
                 let fragments_py = export_vec(py, fragments.as_slice())?;
                 let schema_py = LanceSchema(schema.clone());
                 let cls = namespace
                     .getattr("Merge")
                     .expect("Failed to get Merge class");
-                cls.call1((fragments_py, schema_py))
+                cls.call1((fragments_py, schema_py, *preserves_nullability))
             }
             Operation::Restore { version } => {
                 let cls = namespace
@@ -650,21 +1152,38 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     .expect("Failed to get Restore class");
                 cls.call1((version,))
             }
+            Operation::Clone {
+                is_shallow,
+                ref_name,
+                ref_version,
+                ref_path,
+                branch_name,
+            } => {
+                let cls = namespace
+                    .getattr("Clone")
+                    .expect("Failed to get Clone class");
+                cls.call1((is_shallow, ref_name, ref_version, ref_path, branch_name))
+            }
             Operation::Rewrite {
                 groups,
                 rewritten_indices,
-                ..
+                frag_reuse_index,
             } => {
                 let groups_py = export_vec(py, groups.as_slice())?;
                 let rewritten_indices_py = export_vec(py, rewritten_indices.as_slice())?;
+                let frag_reuse_index = match frag_reuse_index {
+                    Some(index) => PyLance(index).into_pyobject(py)?.into_any(),
+                    None => py.None().into_bound(py),
+                };
                 let cls = namespace
                     .getattr("Rewrite")
                     .expect("Failed to get Rewrite class");
-                cls.call1((groups_py, rewritten_indices_py))
+                cls.call1((groups_py, rewritten_indices_py, frag_reuse_index))
             }
             Operation::CreateIndex {
                 new_indices,
                 removed_indices,
+                ..
             } => {
                 let new_indices_py = export_vec(py, new_indices.as_slice())?;
                 let removed_indices_py = export_vec(py, removed_indices.as_slice())?;
@@ -674,12 +1193,15 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     .expect("Failed to get CreateIndex class");
                 cls.call1((new_indices_py, removed_indices_py))
             }
-            Operation::Project { schema } => {
+            Operation::Project {
+                schema,
+                preserves_nullability,
+            } => {
                 let schema_py = LanceSchema(schema.clone());
                 let cls = namespace
                     .getattr("Project")
                     .expect("Failed to get Project class");
-                cls.call1((schema_py,))
+                cls.call1((schema_py, *preserves_nullability))
             }
             Operation::ReserveFragments { num_fragments } => {
                 if let Ok(cls) = namespace.getattr("ReserveFragments") {
@@ -720,7 +1242,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
             }
             Operation::UpdateBases { new_bases } => {
                 if let Ok(cls) = namespace.getattr("UpdateBases") {
-                    use crate::dataset::DatasetBasePath;
+                    use crate::dataset::base_path::DatasetBasePath;
                     let new_bases_py: Vec<DatasetBasePath> = new_bases
                         .iter()
                         .map(|bp| DatasetBasePath::from(bp.clone()))
@@ -732,7 +1254,20 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     base_op.call0()
                 }
             }
-            _ => todo!(),
+            Operation::UpdateMemWalState {
+                compacted_sstables,
+                dir_id,
+            } => {
+                let compacted_sstables = export_compacted_sstables(py, compacted_sstables)?;
+                let cls = namespace
+                    .getattr("UpdateMemWalState")
+                    .expect("Failed to get UpdateMemWalState class");
+                cls.call1((compacted_sstables, dir_id))
+            }
+            unsupported => Err(PyValueError::new_err(format!(
+                "Unsupported operation: {}",
+                unsupported.name()
+            ))),
         }
     }
 }
@@ -748,11 +1283,15 @@ impl FromPyObject<'_, '_> for PyLance<Transaction> {
             .extract::<Option<HashMap<String, String>>>()?
             .filter(|map| !map.is_empty())
             .map(Arc::new);
+        let tag = match ob.getattr("tag") {
+            Ok(value) if !value.is_none() => Some(value.extract()?),
+            _ => None,
+        };
         Ok(Self(Transaction {
             read_version,
             uuid,
             operation,
-            tag: None,
+            tag,
             transaction_properties,
         }))
     }
@@ -781,6 +1320,9 @@ impl<'py> IntoPyObject<'py> for PyLance<&Transaction> {
         if let Some(transaction_properties_arc) = &self.0.transaction_properties {
             let py_dict = transaction_properties_arc.as_ref().into_pyobject(py)?;
             py_transaction.setattr("transaction_properties", py_dict)?;
+        }
+        if let Some(tag) = &self.0.tag {
+            py_transaction.setattr("tag", tag)?;
         }
         // Unwrap due to infallible
         Ok(py_transaction.into_pyobject(py).unwrap())
@@ -865,7 +1407,16 @@ impl<'py> IntoPyObject<'py> for PyLance<&RewrittenIndex> {
 
         let old_id = self.0.old_id.to_string();
         let new_id = self.0.new_id.to_string();
-        cls.call1((old_id, new_id))
+        let new_details_type_url = self.0.new_index_details.type_url.clone();
+        let new_details_value = PyBytes::new(py, &self.0.new_index_details.value);
+        let new_index_version = self.0.new_index_version;
+        cls.call1((
+            old_id,
+            new_id,
+            new_details_type_url,
+            new_details_value,
+            new_index_version,
+        ))
     }
 }
 
@@ -926,11 +1477,18 @@ fn extract_schema(schema: &Bound<'_, PyAny>) -> PyResult<Schema> {
 }
 
 fn convert_schema(arrow_schema: &ArrowSchema) -> PyResult<Schema> {
-    // Note: the field ids here are wrong.
-    Schema::try_from(arrow_schema).map_err(|e| {
-        PyValueError::new_err(format!(
-            "Failed to convert Arrow schema to Lance schema: {}",
-            e
-        ))
+    let fields = arrow_schema
+        .fields
+        .iter()
+        .map(|field| Field::try_from(field.as_ref()))
+        .collect::<lance_core::Result<_>>()
+        .map_err(|e| {
+            PyValueError::new_err(format!(
+                "Failed to convert Arrow schema to Lance schema: {e}"
+            ))
+        })?;
+    Ok(Schema {
+        fields,
+        metadata: arrow_schema.metadata.clone(),
     })
 }

@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
+from lance import Session
 from lance.file import LanceFileReader, LanceFileSession, LanceFileWriter
 
 
@@ -38,6 +39,26 @@ def test_write_no_schema(tmp_path):
         writer.write_batch(pa.table({"a": [1, 2, 3]}))
     reader = LanceFileReader(str(path))
     assert reader.read_all().to_table() == pa.table({"a": [1, 2, 3]})
+
+
+def test_write_arrow_json_no_schema(tmp_path):
+    path = tmp_path / "foo.lance"
+    json_type = pa.json_()
+    json_values = pa.ExtensionArray.from_storage(
+        json_type, pa.array(['{"a":1}', '{"b":2}'], pa.string())
+    )
+    table = pa.table({"json": json_values})
+
+    with LanceFileWriter(str(path), version="2.1") as writer:
+        writer.write_batch(table)
+
+    reader = LanceFileReader(str(path))
+    result = reader.read_all().to_table()
+    assert result.num_rows == table.num_rows
+    assert result.schema.field("json").type == pa.large_binary()
+    assert (
+        result.schema.field("json").metadata[b"ARROW:extension:name"] == b"lance.json"
+    )
 
 
 def test_no_schema_no_data(tmp_path):
@@ -87,7 +108,124 @@ def test_multiple_close(tmp_path):
     writer = LanceFileWriter(str(path), schema)
     writer.write_batch(pa.table({"a": [1, 2, 3]}))
     writer.close()
+    size_bytes = writer.size_bytes
+    # The second close is a no-op and must not clear the recorded size
     writer.close()
+    assert writer.size_bytes == size_bytes
+
+
+@pytest.mark.parametrize("num_rows", [0, 3])
+def test_size_bytes(tmp_path, num_rows):
+    path = tmp_path / "foo.lance"
+    schema = pa.schema([pa.field("a", pa.int64())])
+    writer = LanceFileWriter(str(path), schema)
+    assert writer.size_bytes is None
+    writer.write_batch(pa.table({"a": list(range(num_rows))}))
+    assert writer.close() == num_rows
+    # Even an empty file has a footer, so the size is always positive
+    assert writer.size_bytes > 0
+    assert writer.size_bytes == os.path.getsize(path)
+
+
+def test_size_bytes_with_session(tmp_path):
+    session = LanceFileSession(tmp_path)
+    with session.open_writer("foo.lance") as writer:
+        writer.write_batch(pa.table({"a": [1, 2, 3]}))
+    assert writer.size_bytes == os.path.getsize(tmp_path / "foo.lance")
+
+
+def _metadata_cache_hits(session):
+    return session.cache_diagnostics()["metadata"]["activity"]["hits"]
+
+
+def test_file_reader_uses_session_metadata_cache(tmp_path):
+    path = tmp_path / "foo.lance"
+    with LanceFileWriter(str(path)) as writer:
+        writer.write_batch(pa.table({"a": [1, 2, 3, 4]}))
+
+    session = Session(metadata_cache_size_bytes=1 << 20)
+    before = session.size_bytes()
+    reader = LanceFileReader(str(path), session=session)
+    assert reader.read_all().to_table() == pa.table({"a": [1, 2, 3, 4]})
+    # Reading through the session populates its metadata cache.
+    assert session.size_bytes() > before
+
+    # Reading the same pages again through the same reader serves them from the
+    # session cache instead of reading them from storage again.
+    hits_before = _metadata_cache_hits(session)
+    assert reader.read_range(1, 2).to_table() == pa.table({"a": [2, 3]})
+    assert reader.take_rows([0, 3]).to_table() == pa.table({"a": [1, 4]})
+    assert _metadata_cache_hits(session) > hits_before
+
+
+def test_file_session_uses_session_metadata_cache(tmp_path):
+    path = tmp_path / "foo.lance"
+    with LanceFileWriter(str(path)) as writer:
+        writer.write_batch(pa.table({"a": [1, 2, 3]}))
+
+    session = Session(metadata_cache_size_bytes=1 << 20)
+    before = session.size_bytes()
+    file_session = LanceFileSession(tmp_path, session=session)
+    reader = file_session.open_reader("foo.lance")
+    assert reader.read_all().to_table() == pa.table({"a": [1, 2, 3]})
+    assert session.size_bytes() > before
+
+    hits_before = _metadata_cache_hits(session)
+    assert reader.read_range(0, 2).to_table() == pa.table({"a": [1, 2]})
+    assert _metadata_cache_hits(session) > hits_before
+
+
+def test_file_reader_without_session_does_not_touch_cache(tmp_path):
+    path = tmp_path / "foo.lance"
+    with LanceFileWriter(str(path)) as writer:
+        writer.write_batch(pa.table({"a": [1, 2, 3]}))
+
+    session = Session(metadata_cache_size_bytes=1 << 20)
+    before = session.size_bytes()
+    reader = LanceFileReader(str(path))
+    assert reader.read_all().to_table() == pa.table({"a": [1, 2, 3]})
+    assert session.size_bytes() == before
+
+
+def test_file_reader_cache_isolates_distinct_memory_stores():
+    session = Session(metadata_cache_size_bytes=1 << 20)
+    old = pa.table({"a": [1, 1, 1]})
+    new = pa.table({"a": [9, 9, 9]})
+    stores = [LanceFileSession("memory://", session=session) for _ in range(2)]
+    for store, table in zip(stores, [old, new]):
+        with store.open_writer("foo.lance", version="2.2") as writer:
+            writer.write_batch(table)
+    assert stores[0].open_reader("foo.lance").read_all().to_table() == old
+    assert stores[1].open_reader("foo.lance").read_all().to_table() == new
+
+
+def test_file_reader_cache_isolates_destroyed_memory_stores():
+    session = Session(metadata_cache_size_bytes=1 << 20)
+    for value in range(3):
+        store = LanceFileSession("memory://", session=session)
+        expected = pa.table({"a": [value] * 3})
+        with store.open_writer("foo.lance", version="2.2") as writer:
+            writer.write_batch(expected)
+        actual = store.open_reader("foo.lance").read_all().to_table()
+        assert actual == expected, (value, actual.to_pydict())
+        # Drop the store so the next iteration can reuse its freed backend
+        # state; cached entries must not be served to the next reader.
+        del store, actual, expected
+
+
+def test_file_reader_cache_refreshes_replaced_file(tmp_path):
+    path = tmp_path / "foo.lance"
+    session = Session(metadata_cache_size_bytes=1 << 20)
+    old = pa.table({"a": [1, 1, 1]})
+    new = pa.table({"a": [9, 9, 9]})
+    with LanceFileWriter(str(path), version="2.2") as writer:
+        writer.write_batch(old)
+    assert LanceFileReader(str(path), session=session).read_all().to_table() == old
+
+    with LanceFileWriter(str(path), version="2.2") as writer:
+        writer.write_batch(new)
+    assert LanceFileReader(str(path)).read_all().to_table() == new
+    assert LanceFileReader(str(path), session=session).read_all().to_table() == new
 
 
 def test_version(tmp_path):
@@ -120,6 +258,11 @@ def test_take(tmp_path):
     # Can't read out of range
     with pytest.raises(ValueError):
         reader.take_rows([0, 100]).to_table()
+    # Indices beyond u32 must be rejected, not wrapped around to another row.
+    with pytest.raises(ValueError, match="up to 4294967295, got 4294967299"):
+        reader.take_rows([0, 2**32 + 3]).to_table()
+    with pytest.raises(ValueError, match="up to 4294967295, got 4294967373"):
+        reader.take_rows([2**32 + 77]).to_table()
 
     table = reader.take_rows([0, 77, 83]).to_table()
     assert table == pa.table({"a": [0, 77, 83]})
@@ -459,18 +602,27 @@ def test_write_read_additional_schema_metadata(tmp_path):
 
 
 def test_writer_maintains_order(tmp_path):
-    # 100Ki strings, each string is a couple of KiBs
-    big_strings = [f"{i}" * 1024 for i in range(100 * 1024)]
-    table = pa.table({"big_strings": big_strings})
+    row_ids = list(range(8))
+    payloads = ["0123456789abcdef" * (64 * 1024)] + [
+        f"page-{row_id}" for row_id in row_ids[1:]
+    ]
+    table = pa.table({"payload": payloads, "row_id": row_ids})
+    path = tmp_path / "ordered-pages.lance"
 
-    for i in range(4):
-        path = tmp_path / f"foo-{i}.lance"
-        with LanceFileWriter(str(path)) as writer:
-            writer.write_batch(table)
+    # Before #2836, the seven cheap pages could finish encoding before the
+    # expensive first page and be written out of order.
+    with LanceFileWriter(
+        str(path),
+        table.schema,
+        version="2.0",
+        data_cache_bytes=1,
+        max_page_bytes=64 * 1024,
+    ) as writer:
+        writer.write_batch(table)
 
-        reader = LanceFileReader(str(path))
-        result = reader.read_all().to_table()
-        assert result == table
+    reader = LanceFileReader(str(path))
+    assert [len(column.pages) for column in reader.metadata().columns] == [8, 1]
+    assert reader.read_all().to_table() == table
 
 
 def test_compression(tmp_path):
@@ -818,6 +970,26 @@ def test_session_read_range(tmp_path):
     # Reading a missing object raises OSError (consistent with download_file).
     with pytest.raises(OSError):
         session.read_range("data/missing.bin", 0, 4)
+
+
+def test_session_size(tmp_path):
+    """Test that LanceFileSession.size() returns the object size without reading it."""
+    session = LanceFileSession(str(tmp_path))
+
+    payload = bytes(range(256)) * 3
+    local = tmp_path / "src.bin"
+    local.write_bytes(payload)
+    session.upload_file(str(local), "data/file.bin")
+    assert session.size("data/file.bin") == len(payload)
+
+    empty = tmp_path / "empty.bin"
+    empty.write_bytes(b"")
+    session.upload_file(str(empty), "data/nested/empty.bin")
+    assert session.size("data/nested/empty.bin") == 0
+
+    # A missing object raises OSError (consistent with read_range).
+    with pytest.raises(OSError):
+        session.size("data/missing.bin")
 
 
 def test_session_delete_file(tmp_path):

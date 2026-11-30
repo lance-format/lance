@@ -5,15 +5,15 @@
 
 use super::future::UringReadFuture;
 use super::requests::IoRequest;
-use super::thread::{SUBMITTED_COUNTER, THREAD_SELECTOR, URING_THREADS};
+use super::thread::{QueuedRequest, THREAD_SELECTOR, URING_THREADS};
 use super::{DEFAULT_URING_BLOCK_SIZE, DEFAULT_URING_IO_PARALLELISM, URING_BLOCK_SIZE};
 use crate::local::to_local_path;
 use crate::traits::Reader;
 use crate::uring::requests::RequestState;
 use crate::utils::tracking_store::IOTracker;
 use bytes::{Bytes, BytesMut};
+use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::{FutureExt, TryFutureExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use object_store::path::Path;
@@ -21,58 +21,19 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::ops::Range;
-use std::os::unix::io::{AsRawFd, RawFd};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 use tracing::instrument;
-
-/// Cache key for UringReader instances.
-/// We cache by (path, block_size) because block_size affects reader behavior.
-#[derive(Clone, Debug, Hash, Eq, PartialEq)]
-pub(super) struct CacheKey {
-    path: String,
-    block_size: usize,
-}
-
-impl CacheKey {
-    pub(super) fn new(path: &Path, block_size: usize) -> Self {
-        Self {
-            path: path.to_string(),
-            block_size,
-        }
-    }
-}
-
-/// Data stored in the cache for each opened file.
-#[derive(Clone)]
-pub(super) struct CachedReaderData {
-    pub(super) handle: Arc<UringFileHandle>,
-    pub(super) size: usize,
-}
-
-/// Global cache of open file handles.
-/// Entries expire after 60 seconds to ensure files are eventually closed.
-pub(super) static HANDLE_CACHE: LazyLock<moka::future::Cache<CacheKey, CachedReaderData>> =
-    LazyLock::new(|| {
-        moka::future::Cache::builder()
-            .time_to_live(Duration::from_secs(60))
-            .max_capacity(10_000)
-            .build()
-    });
 
 /// File handle for io_uring operations.
 ///
-/// Keeps the file alive and provides the raw file descriptor.
+/// Keeps the file open; each read request issued against it holds the file too.
+/// The file closes when the reader and its outstanding reads are dropped.
 #[derive(Debug)]
 pub(super) struct UringFileHandle {
-    /// The file (kept alive via Arc)
-    #[allow(unused)]
-    file: Arc<File>,
-
-    /// Raw file descriptor for io_uring
-    pub(super) fd: RawFd,
+    /// The file to read from
+    pub(super) file: Arc<File>,
 
     /// Object store path
     pub(super) path: Path,
@@ -80,10 +41,8 @@ pub(super) struct UringFileHandle {
 
 impl UringFileHandle {
     pub(super) fn new(file: File, path: Path) -> Self {
-        let fd = file.as_raw_fd();
         Self {
             file: Arc::new(file),
-            fd,
             path,
         }
     }
@@ -130,25 +89,10 @@ impl UringReader {
         // Determine block size with environment variable override
         let block_size = URING_BLOCK_SIZE.unwrap_or(block_size.max(DEFAULT_URING_BLOCK_SIZE));
 
-        let cache_key = CacheKey::new(path, block_size);
-
-        // Try to get from cache first
-        if let Some(data) = HANDLE_CACHE.get(&cache_key).await {
-            // Use known_size if provided, otherwise use cached size
-            let size = known_size.unwrap_or(data.size);
-            return Ok(Box::new(Self {
-                handle: data.handle,
-                block_size,
-                size,
-                io_tracker,
-            }) as Box<dyn Reader>);
-        }
-
-        // Cache miss - open file and get size
         let path_clone = path.clone();
         let local_path = to_local_path(path);
 
-        let data = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let file = File::open(&local_path).map_err(|e| match e.kind() {
                 ErrorKind::NotFound => Error::not_found(path_clone.to_string()),
                 _ => e.into(),
@@ -160,23 +104,14 @@ impl UringReader {
                 None => file.metadata()?.len() as usize,
             };
 
-            Ok::<_, Error>(CachedReaderData {
+            Ok(Box::new(Self {
                 handle: Arc::new(UringFileHandle::new(file, path_clone)),
+                block_size,
                 size,
-            })
+                io_tracker,
+            }) as Box<dyn Reader>)
         })
-        .await??;
-
-        // Insert into cache
-        HANDLE_CACHE.insert(cache_key, data.clone()).await;
-
-        // Return new reader instance
-        Ok(Box::new(Self {
-            handle: data.handle.clone(),
-            block_size,
-            size: data.size,
-            io_tracker,
-        }) as Box<dyn Reader>)
+        .await?
     }
 
     /// Submit a read request to the io_uring thread via channel and return a future.
@@ -186,13 +121,16 @@ impl UringReader {
         length: usize,
     ) -> Pin<Box<dyn Future<Output = object_store::Result<Bytes>> + Send>> {
         let mut buffer = BytesMut::with_capacity(length);
+        // SAFETY: the capacity covers `length`. `set_len` also asks for initialized bytes, and
+        // these stay uninitialized until the kernel writes them, but nothing reads them before
+        // that: callers only ever get the first `bytes_read`, all written by the kernel.
         unsafe {
             buffer.set_len(length);
         }
 
         // Create IoRequest with all data
         let request = Arc::new(IoRequest {
-            fd: self.handle.fd,
+            file: Arc::clone(&self.handle.file),
             offset,
             length,
             thread_id: std::thread::current().id(),
@@ -205,35 +143,54 @@ impl UringReader {
             }),
         });
 
-        // Increment submitted counter before sending to channel
-        SUBMITTED_COUNTER.fetch_add(1, Ordering::Relaxed);
+        if URING_THREADS.threads.is_empty() {
+            let initialization_errors = if URING_THREADS.initialization_errors.is_empty() {
+                "LANCE_URING_THREAD_COUNT is 0".to_owned()
+            } else {
+                URING_THREADS.initialization_errors.join("; ")
+            };
+            return Box::pin(async move {
+                Err(object_store::Error::Generic {
+                    store: "UringReader",
+                    source: Box::new(io::Error::other(format!(
+                        "no io_uring worker threads are available: {initialization_errors}"
+                    ))),
+                })
+            });
+        }
 
         // Select thread in round-robin fashion
-        let thread_idx =
-            (THREAD_SELECTOR.fetch_add(1, Ordering::Relaxed) as usize) % URING_THREADS.len();
+        let thread_idx = (THREAD_SELECTOR.fetch_add(1, Ordering::Relaxed) as usize)
+            % URING_THREADS.threads.len();
+        let thread = &URING_THREADS.threads[thread_idx];
+
+        if !thread.is_alive.load(Ordering::Acquire) {
+            return Box::pin(async move {
+                Err(object_store::Error::Generic {
+                    store: "UringReader",
+                    source: Box::new(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "io_uring thread died",
+                    )),
+                })
+            });
+        }
 
         // Send to selected thread via channel
-        match URING_THREADS[thread_idx]
+        match thread
             .request_tx
-            .send(Arc::clone(&request))
+            .send(QueuedRequest::new(Arc::clone(&request)))
         {
-            Ok(()) => {
-                // Return future that will be woken when operation completes
-                Box::pin(UringReadFuture { request })
-            }
-            Err(_) => {
-                // Thread died - decrement counter and return error future
-                SUBMITTED_COUNTER.fetch_sub(1, Ordering::Relaxed);
-                Box::pin(async move {
-                    Err(object_store::Error::Generic {
-                        store: "UringReader",
-                        source: Box::new(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "io_uring thread died",
-                        )),
-                    })
+            Ok(()) => Box::pin(UringReadFuture { request }),
+            Err(_) => Box::pin(async move {
+                Err(object_store::Error::Generic {
+                    store: "UringReader",
+                    source: Box::new(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "io_uring thread died",
+                    )),
                 })
-            }
+            }),
         }
     }
 }
@@ -267,10 +224,14 @@ impl Reader for UringReader {
         let num_bytes = range.len() as u64;
         let range_u64 = (range.start as u64)..(range.end as u64);
 
+        let metrics = self.io_tracker.begin_io("get");
         self.submit_read(range.start as u64, range.len())
-            .map_ok(move |bytes| {
-                io_tracker.record_read("get_range", path, num_bytes, Some(range_u64));
-                bytes
+            .map(move |result| {
+                metrics.record(&result, num_bytes);
+                if result.is_ok() {
+                    io_tracker.record_read("get_range", path, num_bytes, Some(range_u64));
+                }
+                result
             })
             .boxed()
     }
@@ -282,10 +243,15 @@ impl Reader for UringReader {
         let io_tracker = self.io_tracker.clone();
         let path = self.handle.path.clone();
 
+        let metrics = self.io_tracker.begin_io("get");
         self.submit_read(0, size)
-            .map_ok(move |bytes| {
-                io_tracker.record_read("get_all", path, bytes.len() as u64, None);
-                bytes
+            .map(move |result| {
+                let num_bytes = result.as_ref().map_or(0, |bytes| bytes.len() as u64);
+                metrics.record(&result, num_bytes);
+                if result.is_ok() {
+                    io_tracker.record_read("get_all", path, num_bytes, None);
+                }
+                result
             })
             .boxed()
     }

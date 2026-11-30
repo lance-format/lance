@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use lance_arrow::ArrowFloatType;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
-use lance_file::previous::reader::FileReader as PreviousFileReader;
+use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::object_store::ObjectStore;
-use lance_linalg::distance::{DistanceType, dot_u8::dot_u8, l2_u8::l2_u8};
+use lance_linalg::distance::{DistanceType, L2, dot_u8::dot_u8_u64, l2_u8::l2_u8_u64};
 use lance_table::format::SelfDescribingFileReader;
 use num_traits::AsPrimitive;
 use object_store::path::Path;
@@ -25,13 +25,17 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use super::{ScalarQuantizer, scale_to_u8};
-use crate::frag_reuse::FragReuseIndex;
+use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
+use crate::scalar::RowIdRemapper;
 use crate::{
     INDEX_METADATA_SCHEMA_KEY, IndexMetadata,
     vector::{
         SQ_CODE_COLUMN,
         quantizer::{QuantizerMetadata, QuantizerStorage},
-        storage::{DistCalculator, DistanceCalculatorOptions, QueryResidual, VectorStore},
+        storage::{
+            DistCalculator, DistanceCalculatorOptions, QueryResidual, VectorStore,
+            visit_selected_vectors,
+        },
         transform::Transformer,
     },
 };
@@ -53,7 +57,7 @@ impl DeepSizeOf for ScalarQuantizationMetadata {
 
 #[async_trait]
 impl QuantizerMetadata for ScalarQuantizationMetadata {
-    async fn load(reader: &PreviousFileReader) -> Result<Self> {
+    async fn load(reader: &V1FileReader) -> Result<Self> {
         let metadata_str = reader
             .schema()
             .metadata
@@ -175,6 +179,18 @@ impl ScalarQuantizationStorage {
         batches: impl IntoIterator<Item = RecordBatch>,
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
     ) -> Result<Self> {
+        let frag_reuse_index = frag_reuse_index
+            .map(|index| Arc::new(FragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
+        Self::try_new_with_remapper(num_bits, distance_type, bounds, batches, frag_reuse_index)
+    }
+
+    fn try_new_with_remapper(
+        num_bits: u16,
+        distance_type: DistanceType,
+        bounds: Range<f64>,
+        batches: impl IntoIterator<Item = RecordBatch>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    ) -> Result<Self> {
         let mut chunks = Vec::with_capacity(SQ_CHUNK_CAPACITY);
         let mut offsets = Vec::with_capacity(SQ_CHUNK_CAPACITY + 1);
         offsets.push(0);
@@ -204,10 +220,9 @@ impl ScalarQuantizationStorage {
     /// We did not check out of range in this call. But the out of range will
     /// panic once you access the data in the last [SQStorageChunk].
     fn chunk(&self, id: u32) -> (u32, &SQStorageChunk) {
-        match self.offsets.binary_search(&id) {
-            Ok(o) => (self.offsets[o], &self.chunks[o]),
-            Err(o) => (self.offsets[o - 1], &self.chunks[o - 1]),
-        }
+        // Empty chunks share their starting offset with the next chunk.
+        let index = self.offsets.partition_point(|&start| start <= id) - 1;
+        (self.offsets[index], &self.chunks[index])
     }
 
     pub async fn load(
@@ -215,7 +230,7 @@ impl ScalarQuantizationStorage {
         path: &Path,
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
     ) -> Result<Self> {
-        let reader = PreviousFileReader::try_new_self_described(object_store, path, None).await?;
+        let reader = V1FileReader::try_new_self_described(object_store, path, None).await?;
         let schema = reader.schema();
 
         let metadata_str = schema
@@ -279,6 +294,21 @@ impl QuantizerStorage for ScalarQuantizationStorage {
         )
     }
 
+    fn try_from_batch_with_remapper(
+        batch: RecordBatch,
+        metadata: &Self::Metadata,
+        distance_type: DistanceType,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    ) -> Result<Self> {
+        Self::try_new_with_remapper(
+            metadata.num_bits,
+            distance_type,
+            metadata.bounds.clone(),
+            [batch],
+            frag_reuse_index,
+        )
+    }
+
     fn metadata(&self) -> &Self::Metadata {
         &self.quantizer.metadata
     }
@@ -292,7 +322,7 @@ impl QuantizerStorage for ScalarQuantizationStorage {
     /// - *metric_type: metric type of the vectors
     /// - *metadata: scalar quantization metadata
     async fn load_partition(
-        reader: &PreviousFileReader,
+        reader: &V1FileReader,
         range: std::ops::Range<usize>,
         distance_type: DistanceType,
         metadata: &Self::Metadata,
@@ -405,12 +435,12 @@ impl VectorStore for ScalarQuantizationStorage {
 }
 
 #[inline]
-fn sq_value_scale(bounds: &Range<f64>) -> f32 {
+pub(crate) fn sq_value_scale(bounds: &Range<f64>) -> f32 {
     (bounds.end - bounds.start) as f32 / 255.0_f32
 }
 
 #[inline]
-fn sq_distance_scale(bounds: &Range<f64>) -> f32 {
+pub(crate) fn sq_distance_scale(bounds: &Range<f64>) -> f32 {
     let scale = sq_value_scale(bounds);
     scale * scale
 }
@@ -480,7 +510,7 @@ impl<'a> SQDotQuery<'a> {
     }
 }
 
-fn sq_code_sum(sq_code: &[u8]) -> f32 {
+pub(crate) fn sq_code_sum(sq_code: &[u8]) -> f32 {
     sq_code.iter().map(|code| *code as u32).sum::<u32>() as f32
 }
 
@@ -596,6 +626,43 @@ impl<'a> SQDistCalculator<'a> {
         }
     }
 
+    fn score_batch(&self, codes: &[u8], dim: usize, scores: &mut [f32]) {
+        let Some(query) = &self.query_dot else {
+            u8::l2_pair_batch_into(self.query_sq_code.as_slice(), codes, dim, scores);
+            for score in scores {
+                *score *= self.scale;
+            }
+            return;
+        };
+        if let SQDotQuery::Values { values, sum } = query {
+            // Keep independent rows in separate lanes so vectorization retains
+            // the per-row accumulation order of dot_distance.
+            const LANES: usize = 4;
+            let query = values.as_slice();
+            let bias = self.lower_bound * *sum;
+            let (groups, tail) = scores.as_chunks_mut::<LANES>();
+            let (body, rest) = codes.split_at(groups.len() * LANES * dim);
+            for (rows, group) in body.chunks_exact(LANES * dim).zip(groups) {
+                let mut sums = [-0.0; LANES];
+                for (d, &q) in query.iter().take(dim).enumerate() {
+                    for lane in 0..LANES {
+                        sums[lane] += rows[lane * dim + d] as f32 * q;
+                    }
+                }
+                for (out, dot) in group.iter_mut().zip(sums) {
+                    *out = 1.0 - (bias + self.value_scale * dot);
+                }
+            }
+            for (row, out) in rest.chunks_exact(dim).zip(tail) {
+                *out = self.dot_distance(row);
+            }
+        } else {
+            for (row, out) in codes.chunks_exact(dim).zip(scores) {
+                *out = self.dot_distance(row);
+            }
+        }
+    }
+
     fn dot_distance(&self, sq_code: &[u8]) -> f32 {
         let query = self
             .query_dot
@@ -617,7 +684,7 @@ impl<'a> SQDistCalculator<'a> {
                 sum: query_code_sum,
             } => {
                 let dim = sq_code.len() as f32;
-                let code_dot = dot_u8(sq_code, query_sq_code) as f32;
+                let code_dot = dot_u8_u64(sq_code, query_sq_code) as f32;
                 let code_sum = sq_code_sum(sq_code);
                 dim * self.lower_bound * self.lower_bound
                     + self.lower_bound * self.value_scale * (code_sum + *query_code_sum)
@@ -635,41 +702,50 @@ impl DistCalculator for SQDistCalculator<'_> {
         let query_sq_code = self.query_sq_code.as_slice();
         match self.storage.distance_type {
             DistanceType::L2 | DistanceType::Cosine => {
-                l2_u8(sq_code, query_sq_code) as f32 * self.scale
+                l2_u8_u64(sq_code, query_sq_code) as f32 * self.scale
             }
             DistanceType::Dot => self.dot_distance(sq_code),
             _ => panic!("We should not reach here: sq distance can only be L2 or Dot"),
         }
     }
 
-    fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
-        let query_sq_code = self.query_sq_code.as_slice();
-        match self.storage.distance_type {
-            DistanceType::L2 | DistanceType::Cosine => self
-                .storage
-                .chunks
+    fn try_visit_selected_distances(
+        &self,
+        mut offsets: &[u32],
+        _scratch: &mut Vec<f32>,
+        mut visit: impl FnMut(u32, f32),
+    ) -> bool {
+        while let Some(&first) = offsets.first() {
+            let (base, chunk) = self.storage.chunk(first);
+            let end = base as usize + chunk.len();
+            let count = offsets
                 .iter()
-                .flat_map(|c| {
-                    c.sq_codes
-                        .values()
-                        .chunks_exact(c.dim())
-                        .map(|sq_codes| l2_u8(sq_codes, query_sq_code) as f32)
-                })
-                .map(|dist| dist * self.scale)
-                .collect(),
-            DistanceType::Dot => self
-                .storage
-                .chunks
-                .iter()
-                .flat_map(|c| {
-                    c.sq_codes
-                        .values()
-                        .chunks_exact(c.dim())
-                        .map(|sq_codes| self.dot_distance(sq_codes))
-                })
-                .collect(),
-            _ => panic!("We should not reach here: sq distance can only be L2 or Dot"),
+                .take_while(|&&id| id >= base && (id as usize) < end)
+                .count();
+            let (selected, next) = offsets.split_at(count);
+            let dim = chunk.dim();
+            visit_selected_vectors(
+                chunk.sq_codes.values(),
+                dim,
+                base,
+                selected,
+                |codes, scores| self.score_batch(codes, dim, scores),
+                &mut visit,
+            );
+            offsets = next;
         }
+        true
+    }
+
+    fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
+        let mut scores = vec![0.0; self.storage.len()];
+        let mut remaining = scores.as_mut_slice();
+        for chunk in &self.storage.chunks {
+            let (out, tail) = remaining.split_at_mut(chunk.len());
+            self.score_batch(chunk.sq_codes.values(), chunk.dim(), out);
+            remaining = tail;
+        }
+        scores
     }
 
     #[allow(unused_variables)]
@@ -755,6 +831,47 @@ mod tests {
             ),
         ]));
         RecordBatch::try_new(schema, vec![Arc::new(row_ids), Arc::new(code_arr)]).unwrap()
+    }
+
+    #[rstest::rstest]
+    fn selected_distances_match_pairs_across_chunks(
+        #[values(DistanceType::L2, DistanceType::Cosine, DistanceType::Dot)] metric: DistanceType,
+    ) {
+        let storage = ScalarQuantizationStorage::try_new(
+            8,
+            metric,
+            -1.4..2.1,
+            [
+                create_record_batch(900..980),
+                create_record_batch(0..0),
+                create_record_batch(200..530),
+            ],
+            None,
+        )
+        .unwrap();
+        let query = Arc::new(Float32Array::from_iter_values(
+            (0..64).map(|i| (i as f32 * 0.37).sin()),
+        ));
+        let calc = storage.dist_calculator(query, 0.0);
+        let mut ids: Vec<_> = (0..158).filter(|id| id % 11 != 3).collect();
+        ids.extend((160..405).step_by(3));
+        ids.extend([80, 79, 80, 409]);
+        let expected: Vec<_> = ids
+            .iter()
+            .map(|&id| (id, calc.distance(id).to_bits()))
+            .collect();
+        let mut actual = Vec::new();
+        assert!(
+            calc.try_visit_selected_distances(&ids, &mut Vec::new(), |id, score| actual
+                .push((id, score.to_bits())))
+        );
+        assert_eq!(actual, expected);
+        let all = calc.distance_all(8);
+        assert!(
+            expected
+                .iter()
+                .all(|&(id, score)| all[id as usize].to_bits() == score)
+        );
     }
 
     #[test]

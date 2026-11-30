@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::ops::{Range, RangeBounds, RangeInclusive};
 use std::{collections::BTreeMap, io::Read};
@@ -85,18 +86,126 @@ impl RowAddrMask {
         matches!(self, Self::BlockList(b) if b.is_empty())
     }
 
+    /// Returns whether this mask selects every row in `rows`.
+    ///
+    /// Vector search asks this for every probed partition, so it compares the
+    /// maps in place instead of building their difference or intersection.
+    pub fn selects_all(&self, rows: &RowAddrTreeMap) -> bool {
+        match self {
+            Self::AllowList(allow_list) => rows.is_subset(allow_list),
+            Self::BlockList(block_list) => rows.is_disjoint(block_list),
+        }
+    }
+
     /// Return the indices of the input row ids that were valid
+    ///
+    /// Rows are grouped into runs that share a fragment, so the fragment's
+    /// selection is looked up once per run instead of once per row, and an
+    /// ascending run of 64 or more rows is intersected with the fragment bitmap
+    /// in bulk instead of probed row by row. Vector search filters whole index
+    /// partitions through this, where per-row [`Self::selected`] dominated the
+    /// query.
     pub fn selected_indices<'a>(&self, row_ids: impl Iterator<Item = &'a u64> + 'a) -> Vec<u64> {
-        row_ids
-            .enumerate()
-            .filter_map(|(idx, row_id)| {
-                if self.selected(*row_id) {
-                    Some(idx as u64)
-                } else {
-                    None
+        let mut out = Vec::new();
+        self.for_each_selected(row_ids, |offset| out.push(offset as u64));
+        out
+    }
+
+    /// [`Self::selected_indices`] as `u32` offsets into `out`, cleared first,
+    /// so a scan over many partitions reuses one buffer.
+    ///
+    /// Callers must pass fewer than `u32::MAX` rows; an index partition always
+    /// does. Use [`Self::selected_indices`] when the row count is unbounded.
+    pub fn selected_offsets_into<'a>(
+        &self,
+        row_ids: impl Iterator<Item = &'a u64> + 'a,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        self.for_each_selected(row_ids, |offset| out.push(offset as u32));
+    }
+
+    /// Calls `emit` with the position of every selected row id. Positions stay
+    /// `usize` here, so no caller's offset goes through `u32` and then back out.
+    fn for_each_selected<'a>(
+        &self,
+        row_ids: impl Iterator<Item = &'a u64> + 'a,
+        mut emit: impl FnMut(usize),
+    ) {
+        // Bulk intersection beats per-row probes only once a run amortizes
+        // building its own bitmap.
+        const BULK_RUN_MIN: usize = 64;
+        let (tree, allow) = match self {
+            Self::AllowList(tree) => (tree, true),
+            Self::BlockList(tree) => (tree, false),
+        };
+        let mut run: Vec<u32> = Vec::new();
+        let mut run_fragment = None;
+        let mut run_start = 0;
+        let mut ascending = true;
+        let mut flush = |fragment: Option<u32>, start: usize, run: &[u32], ascending: bool| {
+            let Some(fragment) = fragment else {
+                return;
+            };
+            let all = start..start + run.len();
+            match tree.inner.get(&fragment) {
+                None => {
+                    if !allow {
+                        for offset in all {
+                            emit(offset);
+                        }
+                    }
                 }
-            })
-            .collect()
+                Some(RowAddrSelection::Full) => {
+                    if allow {
+                        for offset in all {
+                            emit(offset);
+                        }
+                    }
+                }
+                Some(RowAddrSelection::Partial(bitmap)) => {
+                    if ascending && run.len() >= BULK_RUN_MIN {
+                        let run_set = RoaringBitmap::from_sorted_iter(run.iter().copied())
+                            .expect("run checked ascending");
+                        let hits = if allow {
+                            run_set & bitmap
+                        } else {
+                            run_set - bitmap
+                        };
+                        let mut hits = hits.iter();
+                        let mut next = hits.next();
+                        for (offset, &row) in run.iter().enumerate() {
+                            if next == Some(row) {
+                                emit(start + offset);
+                                next = hits.next();
+                            }
+                        }
+                    } else {
+                        for (offset, &row) in run.iter().enumerate() {
+                            if bitmap.contains(row) == allow {
+                                emit(start + offset);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        for (idx, &row_id) in row_ids.enumerate() {
+            let fragment = (row_id >> 32) as u32;
+            if run_fragment != Some(fragment) {
+                flush(run_fragment, run_start, &run, ascending);
+                run.clear();
+                run_fragment = Some(fragment);
+                run_start = idx;
+                ascending = true;
+            }
+            let row = row_id as u32;
+            if ascending && run.last().is_some_and(|&last| last >= row) {
+                ascending = false;
+            }
+            run.push(row);
+        }
+        flush(run_fragment, run_start, &run, ascending);
     }
 
     /// Also block the given addrs
@@ -104,6 +213,136 @@ impl RowAddrMask {
         match self {
             Self::AllowList(allow_list) => Self::AllowList(allow_list - block_list),
             Self::BlockList(existing) => Self::BlockList(existing | block_list),
+        }
+    }
+
+    /// Build a mask from serialized [`RowAddrTreeMap`] payloads.
+    ///
+    /// `allow` selects rows, `block` excludes them; each is the output of
+    /// [`RowAddrTreeMap::serialize_into`]. Returns `None` when neither is given,
+    /// which callers read as "no mask" rather than "select nothing".
+    ///
+    /// Bytes rather than treemaps on purpose: a caller living in a different
+    /// dynamically-linked extension module has its own copy of these Rust types
+    /// and cannot hand one over, but both sides agree on this encoding.
+    pub fn from_serialized_parts(
+        allow: Option<&[u8]>,
+        block: Option<&[u8]>,
+    ) -> Result<Option<Self>> {
+        // Name the offending side: the underlying failure is a bare "failed to
+        // fill whole buffer", which tells a caller holding two blobs nothing.
+        fn decode(bytes: &[u8], which: &str) -> Result<RowAddrTreeMap> {
+            RowAddrTreeMap::deserialize_from(bytes).map_err(|e| {
+                Error::invalid_input(format!(
+                    "row address {which} is not a serialized RowAddrTreeMap: {e}"
+                ))
+            })
+        }
+        let allow = allow.map(|b| decode(b, "allowlist")).transpose()?;
+        let block = block.map(|b| decode(b, "blocklist")).transpose()?;
+        Ok(match (allow, block) {
+            (Some(allow), Some(block)) => Some(Self::from_allowed(allow).also_block(block)),
+            (Some(allow), None) => Some(Self::from_allowed(allow)),
+            (None, Some(block)) => Some(Self::from_block(block)),
+            (None, None) => None,
+        })
+    }
+
+    /// [`Self::intersect`] without consuming either side: only the result is
+    /// allocated, so masks shared from caches are combined without a copy.
+    pub fn intersect_ref(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::AllowList(a), Self::AllowList(b)) => Self::AllowList(a.intersection(b)),
+            (Self::AllowList(allow), Self::BlockList(block))
+            | (Self::BlockList(block), Self::AllowList(allow)) => {
+                Self::AllowList(allow.difference(block))
+            }
+            (Self::BlockList(a), Self::BlockList(b)) => {
+                Self::BlockList(RowAddrTreeMap::union_all(&[a, b]))
+            }
+        }
+    }
+
+    /// Intersect two masks: a row survives only if both select it.
+    ///
+    /// Lets a planner apply a caller-supplied mask at one boundary rather than
+    /// at every branch that produces rows, which is how branches get missed.
+    pub fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            // Owning both block lists lets the union move fragments over.
+            (Self::BlockList(a), Self::BlockList(b)) => Self::BlockList(a | b),
+            // Narrow the allow list, whichever side it is on.
+            (block @ Self::BlockList(_), allow) => allow.intersect_with(&block),
+            (lhs, rhs) => lhs.intersect_with(&rhs),
+        }
+    }
+
+    /// [`Self::intersect`] with `other` borrowed: `self` is narrowed in place
+    /// where it can be, so folding shared masks into an owned one allocates
+    /// nothing per step.
+    pub fn intersect_with(self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::AllowList(a), Self::AllowList(b)) => Self::AllowList(a & b),
+            (Self::AllowList(a), Self::BlockList(b)) => Self::AllowList(a - b),
+            (Self::BlockList(a), Self::AllowList(b)) => Self::AllowList(b.difference(&a)),
+            (Self::BlockList(a), Self::BlockList(b)) => Self::BlockList(a | b),
+        }
+    }
+
+    /// Whether this mask can select a row of any of `fragments`, judged by
+    /// fragment key alone: an allow list must hold rows under one of the
+    /// keys, a block list must leave one of them less than whole. Addresses
+    /// name their fragment in the high 32 bits; row ids do not, so this is
+    /// only meaningful for address-domain masks.
+    pub fn may_select_fragments(&self, fragments: &RoaringBitmap) -> bool {
+        match self {
+            Self::AllowList(allow) => fragments.iter().any(|fragment| match allow.get(&fragment) {
+                None => false,
+                Some(RowAddrSelection::Full) => true,
+                Some(RowAddrSelection::Partial(rows)) => !rows.is_empty(),
+            }),
+            Self::BlockList(block) => fragments
+                .iter()
+                .any(|fragment| !matches!(block.get(&fragment), Some(RowAddrSelection::Full))),
+        }
+    }
+
+    /// Whether this mask can select any of `rows`, without building the
+    /// intersection. A whole fragment of `rows` against a partial block is
+    /// taken as selectable: the block would have to name every offset of
+    /// the fragment to rule it out, which the map cannot tell.
+    pub fn may_select_any(&self, rows: &RowAddrTreeMap) -> bool {
+        match self {
+            Self::AllowList(allow) => {
+                rows.iter().any(
+                    |(fragment, selection)| match (allow.get(fragment), selection) {
+                        (None, _) => false,
+                        (Some(RowAddrSelection::Full), RowAddrSelection::Full) => true,
+                        (Some(RowAddrSelection::Full), RowAddrSelection::Partial(rows))
+                        | (Some(RowAddrSelection::Partial(rows)), RowAddrSelection::Full) => {
+                            !rows.is_empty()
+                        }
+                        (
+                            Some(RowAddrSelection::Partial(allowed)),
+                            RowAddrSelection::Partial(rows),
+                        ) => !allowed.is_disjoint(rows),
+                    },
+                )
+            }
+            Self::BlockList(block) => {
+                rows.iter().any(
+                    |(fragment, selection)| match (block.get(fragment), selection) {
+                        (None, RowAddrSelection::Full) => true,
+                        (None, RowAddrSelection::Partial(rows)) => !rows.is_empty(),
+                        (Some(RowAddrSelection::Full), _) => false,
+                        (Some(RowAddrSelection::Partial(_)), RowAddrSelection::Full) => true,
+                        (
+                            Some(RowAddrSelection::Partial(blocked)),
+                            RowAddrSelection::Partial(rows),
+                        ) => !rows.is_subset(blocked),
+                    },
+                )
+            }
         }
     }
 
@@ -227,12 +466,7 @@ impl std::ops::BitAnd for RowAddrMask {
     type Output = Self;
 
     fn bitand(self, rhs: Self) -> Self::Output {
-        match (self, rhs) {
-            (Self::AllowList(a), Self::AllowList(b)) => Self::AllowList(a & b),
-            (Self::AllowList(allow), Self::BlockList(block))
-            | (Self::BlockList(block), Self::AllowList(allow)) => Self::AllowList(allow - block),
-            (Self::BlockList(a), Self::BlockList(b)) => Self::BlockList(a | b),
-        }
+        self.intersect(rhs)
     }
 }
 
@@ -334,6 +568,123 @@ impl RowAddrSelection {
         );
 
         if is_full { Self::Full } else { res }
+    }
+}
+
+impl RowAddrSelection {
+    /// Stands in for a selection taken out of a map by value; allocates nothing.
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::Partial(RoaringBitmap::new()))
+    }
+
+    /// The rows of one fragment held by both sides, or `None` if there are
+    /// none. An owned `lhs` is narrowed in place, a borrowed one is not copied
+    /// first. The one definition behind `&=` and
+    /// [`RowAddrTreeMap::intersection`].
+    fn intersection(lhs: Cow<'_, Self>, rhs: &Self) -> Option<Self> {
+        let selection = match (lhs, rhs) {
+            (lhs, Self::Full) => lhs.into_owned(),
+            (Cow::Borrowed(Self::Full) | Cow::Owned(Self::Full), rhs) => rhs.clone(),
+            (Cow::Borrowed(Self::Partial(lhs)), Self::Partial(rhs)) => Self::Partial(lhs & rhs),
+            (Cow::Owned(Self::Partial(mut lhs)), Self::Partial(rhs)) => {
+                lhs &= rhs;
+                Self::Partial(lhs)
+            }
+        };
+        let is_empty = matches!(&selection, Self::Partial(set) if set.is_empty());
+        (!is_empty).then_some(selection)
+    }
+
+    /// The rows of one fragment that `lhs` holds and `rhs` does not, or `None`
+    /// if there are none. An owned `lhs` is narrowed in place, a borrowed one
+    /// is not copied first. The one definition behind `-=` and
+    /// [`RowAddrTreeMap::difference`].
+    fn difference(lhs: Cow<'_, Self>, rhs: &Self) -> Option<Self> {
+        let set = match (lhs, rhs) {
+            (_, Self::Full) => return None,
+            (Cow::Borrowed(Self::Full) | Cow::Owned(Self::Full), Self::Partial(rhs)) => {
+                // This generally won't be hit.
+                if rhs.is_empty() {
+                    return Some(Self::Full);
+                }
+                let mut set = RoaringBitmap::full();
+                set -= rhs;
+                return Some(Self::Partial(set));
+            }
+            (Cow::Borrowed(Self::Partial(lhs)), Self::Partial(rhs)) => lhs - rhs,
+            (Cow::Owned(Self::Partial(mut lhs)), Self::Partial(rhs)) => {
+                lhs -= rhs;
+                lhs
+            }
+        };
+        (!set.is_empty()).then_some(Self::Partial(set))
+    }
+}
+
+impl RowAddrTreeMap {
+    /// Whether every row of `self` is also in `other`, without allocating.
+    ///
+    /// A full fragment in `self` is only covered by a full fragment (or a
+    /// full bitmap) in `other`.
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.inner
+            .iter()
+            .all(|(fragment, lhs)| match (lhs, other.inner.get(fragment)) {
+                (_, Some(RowAddrSelection::Full)) => true,
+                (RowAddrSelection::Partial(lhs), Some(RowAddrSelection::Partial(rhs))) => {
+                    lhs.is_subset(rhs)
+                }
+                (RowAddrSelection::Partial(lhs), None) => lhs.is_empty(),
+                (RowAddrSelection::Full, Some(RowAddrSelection::Partial(rhs))) => rhs.is_full(),
+                (RowAddrSelection::Full, None) => false,
+            })
+    }
+
+    /// Whether `self` and `other` hold no row in common, without allocating.
+    pub fn is_disjoint(&self, other: &Self) -> bool {
+        self.inner
+            .iter()
+            .all(|(fragment, lhs)| match (lhs, other.inner.get(fragment)) {
+                (_, None) => true,
+                (RowAddrSelection::Partial(lhs), Some(RowAddrSelection::Partial(rhs))) => {
+                    lhs.is_disjoint(rhs)
+                }
+                (RowAddrSelection::Partial(lhs), Some(RowAddrSelection::Full)) => lhs.is_empty(),
+                (RowAddrSelection::Full, Some(RowAddrSelection::Partial(rhs))) => rhs.is_empty(),
+                (RowAddrSelection::Full, Some(RowAddrSelection::Full)) => false,
+            })
+    }
+
+    /// Rows held by both maps, allocating only the result.
+    pub fn intersection(&self, other: &Self) -> Self {
+        let inner = self
+            .inner
+            .iter()
+            .filter_map(|(fragment, lhs)| {
+                let rhs = other.inner.get(fragment)?;
+                Some((
+                    *fragment,
+                    RowAddrSelection::intersection(Cow::Borrowed(lhs), rhs)?,
+                ))
+            })
+            .collect();
+        Self { inner }
+    }
+
+    /// Rows of `self` that `other` does not hold, allocating only the result.
+    pub fn difference(&self, other: &Self) -> Self {
+        let inner = self
+            .inner
+            .iter()
+            .filter_map(|(fragment, lhs)| {
+                let selection = match other.inner.get(fragment) {
+                    Some(rhs) => RowAddrSelection::difference(Cow::Borrowed(lhs), rhs)?,
+                    None => lhs.clone(),
+                };
+                Some((*fragment, selection))
+            })
+            .collect();
+        Self { inner }
     }
 }
 
@@ -488,37 +839,41 @@ impl RowAddrTreeMap {
         }
     }
 
-    /// Insert a range of values into the set
+    /// Insert a range of values into the set, returning the number of new values.
+    /// Empty ranges leave the set unchanged.
     pub fn insert_range<R: RangeBounds<u64>>(&mut self, range: R) -> u64 {
-        // Separate the start and end into high and low bits.
-        let (mut start_high, mut start_low) = match range.start_bound() {
-            std::ops::Bound::Included(&start) => ((start >> 32) as u32, start as u32),
-            std::ops::Bound::Excluded(&start) => {
-                let start = start.saturating_add(1);
-                ((start >> 32) as u32, start as u32)
-            }
-            std::ops::Bound::Unbounded => (0, 0),
+        let start = match range.start_bound() {
+            std::ops::Bound::Included(&start) => start,
+            std::ops::Bound::Excluded(&start) => match start.checked_add(1) {
+                Some(start) => start,
+                None => return 0,
+            },
+            std::ops::Bound::Unbounded => 0,
         };
 
-        let (end_high, end_low) = match range.end_bound() {
-            std::ops::Bound::Included(&end) => ((end >> 32) as u32, end as u32),
-            std::ops::Bound::Excluded(&end) => {
-                let end = end.saturating_sub(1);
-                ((end >> 32) as u32, end as u32)
-            }
-            std::ops::Bound::Unbounded => (u32::MAX, u32::MAX),
+        let end = match range.end_bound() {
+            std::ops::Bound::Included(&end) => end,
+            std::ops::Bound::Excluded(&end) => match end.checked_sub(1) {
+                Some(end) => end,
+                None => return 0,
+            },
+            std::ops::Bound::Unbounded => u64::MAX,
         };
+        if start > end {
+            return 0;
+        }
 
+        let (start_high, start_low) = ((start >> 32) as u32, start as u32);
+        let (end_high, end_low) = ((end >> 32) as u32, end as u32);
         let mut count = 0;
 
-        while start_high <= end_high {
-            let start = start_low;
-            let end = if start_high == end_high {
+        for fragment in start_high..=end_high {
+            let start = if fragment == start_high { start_low } else { 0 };
+            let end = if fragment == end_high {
                 end_low
             } else {
                 u32::MAX
             };
-            let fragment = start_high;
             match self.inner.get_mut(&fragment) {
                 None => {
                     let mut set = RoaringBitmap::new();
@@ -530,11 +885,65 @@ impl RowAddrTreeMap {
                     count += set.insert_range(start..=end);
                 }
             }
-            start_high += 1;
-            start_low = 0;
         }
 
         count
+    }
+
+    /// Build a set from many independently sorted runs of row addresses.
+    ///
+    /// Each run must be sorted ascending; the runs may interleave arbitrarily
+    /// and may repeat addresses (the result is a set). This is the cheap way
+    /// to assemble the output of a scan that produced one sorted chunk per
+    /// page or partition: building one map per run and unioning them costs
+    /// O(runs x fragments) tiny bitmaps, whereas here every address is
+    /// bucketed by fragment in a single pass, a bucket is sorted only if the
+    /// runs that fed it actually interleaved, and exactly one bitmap is built
+    /// per fragment.
+    ///
+    /// Cost is O(N) plus O(n log n) for each bucket whose runs interleaved,
+    /// where N is the total number of addresses and n the bucket size.
+    pub fn from_sorted_runs<'a, I>(runs: I) -> Self
+    where
+        I: IntoIterator<Item = &'a [u64]>,
+    {
+        // fragment -> (low 32 bits of every address seen, still sorted?)
+        let mut buckets: HashMap<u32, (Vec<u32>, bool)> = HashMap::new();
+        for run in runs {
+            let mut rest = run;
+            while let Some(&first) = rest.first() {
+                let fragment = (first >> 32) as u32;
+                // A sorted run keeps each fragment's addresses contiguous, so
+                // the segment for `fragment` is a prefix of `rest`.
+                let end = rest
+                    .iter()
+                    .position(|addr| (addr >> 32) as u32 != fragment)
+                    .unwrap_or(rest.len());
+                let (segment, tail) = rest.split_at(end);
+                let (offsets, sorted) = buckets
+                    .entry(fragment)
+                    .or_insert_with(|| (Vec::new(), true));
+                if *sorted && offsets.last().is_some_and(|&last| last > first as u32) {
+                    *sorted = false;
+                }
+                offsets.extend(segment.iter().map(|addr| *addr as u32));
+                rest = tail;
+            }
+        }
+
+        let inner = buckets
+            .into_iter()
+            .map(|(fragment, (mut offsets, sorted))| {
+                if !sorted {
+                    offsets.sort_unstable();
+                }
+                offsets.dedup();
+                let bitmap = RoaringBitmap::from_sorted_iter(offsets)
+                    .expect("offsets were sorted and deduplicated");
+                (fragment, RowAddrSelection::Partial(bitmap))
+            })
+            .collect();
+        Self { inner }
     }
 
     /// Add a bitmap for a single fragment
@@ -570,6 +979,52 @@ impl RowAddrTreeMap {
         let frag_id_set = frag_ids.into_iter().collect::<HashSet<_>>();
         self.inner
             .retain(|frag_id, _| frag_id_set.contains(frag_id));
+    }
+
+    /// Optimize partial fragment selections for compact serialization.
+    ///
+    /// ```
+    /// use lance_select::RowAddrTreeMap;
+    ///
+    /// let mut rows = RowAddrTreeMap::from_iter(0..1_000_000);
+    /// let unoptimized_size = rows.serialized_size();
+    /// rows.optimize();
+    /// assert!(rows.serialized_size() < unoptimized_size);
+    /// ```
+    pub fn optimize(&mut self) {
+        for selection in self.inner.values_mut() {
+            if let RowAddrSelection::Partial(bitmap) = selection {
+                bitmap.optimize();
+            }
+        }
+    }
+
+    /// Prefer array or bitmap containers for repeated point lookups, limiting
+    /// the run-container expansion to four times their current allocation.
+    ///
+    /// ```
+    /// use lance_select::RowAddrTreeMap;
+    ///
+    /// let mut rows = RowAddrTreeMap::from_iter((0..32768).filter(|row| row % 64 < 32));
+    /// rows.optimize();
+    /// let expected = rows.clone();
+    /// rows.optimize_for_lookup();
+    /// assert_eq!(rows, expected);
+    /// ```
+    pub fn optimize_for_lookup(&mut self) {
+        for selection in self.inner.values_mut() {
+            if let RowAddrSelection::Partial(bitmap) = selection {
+                if bitmap.is_full() {
+                    continue;
+                }
+                let stats = bitmap.statistics();
+                let expanded_bytes = (u64::from(stats.n_run_containers) * 8192)
+                    .min(u64::from(stats.n_values_run_containers) * 2);
+                if expanded_bytes <= stats.n_bytes_run_containers * 4 {
+                    bitmap.remove_run_compression();
+                }
+            }
+        }
     }
 
     /// Compute the serialized size of the set.
@@ -623,8 +1078,21 @@ impl RowAddrTreeMap {
             if bitmap_size == 0 {
                 inner.insert(fragment, RowAddrSelection::Full);
             } else {
-                let mut buffer = vec![0; bitmap_size as usize];
-                reader.read_exact(&mut buffer)?;
+                // Grow with the bytes that actually arrive instead of trusting the
+                // declared size. This is reachable from a public byte boundary, so
+                // a 12-byte payload could otherwise declare 4 GiB and abort the
+                // process on the allocation before any read fails.
+                let mut buffer = Vec::new();
+                let read = reader
+                    .by_ref()
+                    .take(u64::from(bitmap_size))
+                    .read_to_end(&mut buffer)?;
+                if read != bitmap_size as usize {
+                    return Err(Error::invalid_input(format!(
+                        "row addr treemap declares a {bitmap_size} byte bitmap for \
+                         fragment {fragment} but only {read} bytes remain"
+                    )));
+                }
                 let set = RoaringBitmap::deserialize_from(&buffer[..])?;
                 inner.insert(fragment, RowAddrSelection::Partial(set));
             }
@@ -649,12 +1117,10 @@ impl RowAddrTreeMap {
 
     /// Convert the set into an iterator of row addrs
     ///
-    /// # Safety
+    /// # Panics
     ///
-    /// This is unsafe because if any of the inner RowAddrSelection elements
-    /// is not a Partial then the iterator will panic because we don't know
-    /// the size of the bitmap.
-    pub unsafe fn into_addr_iter(self) -> impl Iterator<Item = u64> {
+    /// Panics if any selection is `Full` because the fragment size is unknown.
+    pub fn into_addr_iter(self) -> impl Iterator<Item = u64> {
         self.inner
             .into_iter()
             .flat_map(|(fragment, selection)| match selection {
@@ -675,10 +1141,10 @@ impl RowAddrTreeMap {
     /// rather than its individual bits, so dense ranges cost
     /// O(num_containers) (roughly num_rows / 65536) instead of O(num_rows).
     ///
-    /// # Safety
-    /// Same contract as [`Self::into_addr_iter`]: panics if any entry is
-    /// `Full`, since the fragment size is unknown at this layer.
-    pub unsafe fn iter_runs(&self) -> impl Iterator<Item = (u32, RangeInclusive<u32>)> + '_ {
+    /// # Panics
+    ///
+    /// Panics if any selection is `Full` because the fragment size is unknown.
+    pub fn iter_runs(&self) -> impl Iterator<Item = (u32, RangeInclusive<u32>)> + '_ {
         self.inner
             .iter()
             .flat_map(|(&fragment, selection)| match selection {
@@ -726,7 +1192,22 @@ impl std::ops::BitOr<&Self> for RowAddrTreeMap {
 
 impl std::ops::BitOrAssign<Self> for RowAddrTreeMap {
     fn bitor_assign(&mut self, rhs: Self) {
-        *self |= &rhs;
+        for (fragment, rhs_set) in rhs.inner {
+            match (self.inner.get_mut(&fragment), rhs_set) {
+                (None, rhs_set) => {
+                    self.inner.insert(fragment, rhs_set);
+                }
+                (Some(RowAddrSelection::Full), _) => {}
+                (Some(lhs_set), RowAddrSelection::Full) => *lhs_set = RowAddrSelection::Full,
+                (
+                    Some(RowAddrSelection::Partial(lhs_bitmap)),
+                    RowAddrSelection::Partial(rhs_bitmap),
+                ) => {
+                    // Keep Roaring's borrowed merge path for occupied fragments.
+                    *lhs_bitmap |= &rhs_bitmap;
+                }
+            }
+        }
     }
 }
 
@@ -781,29 +1262,15 @@ impl std::ops::BitAndAssign<Self> for RowAddrTreeMap {
 
 impl std::ops::BitAndAssign<&Self> for RowAddrTreeMap {
     fn bitand_assign(&mut self, rhs: &Self) {
-        // Remove fragment that aren't on the RHS
-        self.inner
-            .retain(|fragment, _| rhs.inner.contains_key(fragment));
-
-        // For fragments that are on the RHS, intersect the bitmaps
-        for (fragment, mut lhs_set) in &mut self.inner {
-            match (&mut lhs_set, rhs.inner.get(fragment)) {
-                (_, None) => {} // Already handled by retain
-                (_, Some(RowAddrSelection::Full)) => {
-                    // Everything selected on RHS, so can leave LHS untouched.
-                }
-                (RowAddrSelection::Partial(lhs_set), Some(RowAddrSelection::Partial(rhs_set))) => {
-                    *lhs_set &= rhs_set;
-                }
-                (RowAddrSelection::Full, Some(RowAddrSelection::Partial(rhs_set))) => {
-                    *lhs_set = RowAddrSelection::Partial(rhs_set.clone());
-                }
-            }
-        }
-        // Some bitmaps might now be empty. If they are, we should remove them.
-        self.inner.retain(|_, set| match set {
-            RowAddrSelection::Partial(set) => !set.is_empty(),
-            RowAddrSelection::Full => true,
+        self.inner.retain(|fragment, lhs| {
+            let kept = rhs
+                .inner
+                .get(fragment)
+                .and_then(|rhs| RowAddrSelection::intersection(Cow::Owned(lhs.take()), rhs));
+            kept.is_some_and(|kept| {
+                *lhs = kept;
+                true
+            })
         });
     }
 }
@@ -828,34 +1295,15 @@ impl std::ops::Sub<&Self> for RowAddrTreeMap {
 
 impl std::ops::SubAssign<&Self> for RowAddrTreeMap {
     fn sub_assign(&mut self, rhs: &Self) {
-        for (fragment, rhs_set) in &rhs.inner {
-            match self.inner.get_mut(fragment) {
-                None => {}
-                Some(RowAddrSelection::Full) => {
-                    // If the fragment is already selected then there is nothing to do
-                    match rhs_set {
-                        RowAddrSelection::Full => {
-                            self.inner.remove(fragment);
-                        }
-                        RowAddrSelection::Partial(rhs_set) => {
-                            // This generally won't be hit.
-                            let mut set = RoaringBitmap::full();
-                            set -= rhs_set;
-                            self.inner.insert(*fragment, RowAddrSelection::Partial(set));
-                        }
-                    }
+        for (fragment, rhs) in &rhs.inner {
+            let Some(lhs) = self.inner.get_mut(fragment) else {
+                continue;
+            };
+            match RowAddrSelection::difference(Cow::Owned(lhs.take()), rhs) {
+                Some(kept) => *lhs = kept,
+                None => {
+                    self.inner.remove(fragment);
                 }
-                Some(RowAddrSelection::Partial(lhs_set)) => match rhs_set {
-                    RowAddrSelection::Full => {
-                        self.inner.remove(fragment);
-                    }
-                    RowAddrSelection::Partial(rhs_set) => {
-                        *lhs_set -= rhs_set;
-                        if lhs_set.is_empty() {
-                            self.inner.remove(fragment);
-                        }
-                    }
-                },
             }
         }
     }
@@ -1183,8 +1631,11 @@ impl RowIdMask {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Bound::{self, Excluded, Included, Unbounded};
+
     use super::*;
     use proptest::{prop_assert, prop_assert_eq};
+    use rstest::rstest;
 
     fn rows(ids: &[u64]) -> RowAddrTreeMap {
         RowAddrTreeMap::from_iter(ids)
@@ -1201,6 +1652,216 @@ mod tests {
 
     fn selected_in_range(mask: &RowAddrMask, range: std::ops::Range<u64>) -> Vec<u64> {
         range.filter(|val| mask.selected(*val)).collect()
+    }
+
+    /// `intersect_ref` builds the same mask as the consuming `intersect`, for
+    /// every pairing of whole, partial, empty and absent fragments.
+    #[test]
+    fn test_intersect_ref_matches_intersect() {
+        let whole = || RowAddrSelection::Full;
+        let partial =
+            |offsets: &[u32]| RowAddrSelection::Partial(offsets.iter().copied().collect());
+        let tree = |fragments: Vec<(u32, RowAddrSelection)>| RowAddrTreeMap {
+            inner: fragments.into_iter().collect(),
+        };
+        // What the comment after each fragment names is its pairing with the
+        // same fragment of `lhs`, as `intersection` and then `difference` see it.
+        let lhs = tree(vec![
+            (0, whole()),
+            (1, partial(&[5, 6])),
+            (2, partial(&[0])),
+            (3, whole()),
+            (4, whole()),
+            (5, partial(&[1])),
+            (7, whole()),
+            (9, partial(&[3])),
+        ]);
+        let rhs = tree(vec![
+            (0, whole()),          // whole and whole; whole minus whole
+            (1, whole()),          // partial and whole; partial minus whole
+            (2, partial(&[1])),    // partial and partial, no rows left; rows left
+            (3, partial(&[7])),    // whole and partial; whole minus partial
+            (5, partial(&[1, 2])), // partial and partial, rows left; no rows left
+            (7, partial(&[])),     // whole and an empty partial
+            (8, whole()),          // absent from `lhs`
+                                   // 4 and 9: whole and partial absent from `rhs`
+        ]);
+        let block_rows = tree(vec![(1, partial(&[6])), (6, whole())]);
+
+        let allow = RowAddrMask::from_allowed(lhs);
+        let other_allow = RowAddrMask::from_allowed(rhs.clone());
+        let block = RowAddrMask::from_block(rhs);
+        let other_block = RowAddrMask::from_block(block_rows);
+        for (a, b) in [
+            (&allow, &other_allow),
+            (&other_allow, &allow),
+            (&allow, &block),
+            (&block, &allow),
+            (&block, &other_block),
+        ] {
+            assert_eq!(a.intersect_ref(b), a.clone().intersect(b.clone()));
+            assert_eq!(a.intersect_ref(b), a.clone().intersect_with(b));
+        }
+
+        // The expected masks spelled out, so that the two implementations
+        // cannot agree on a wrong answer.
+        assert_eq!(
+            allow.intersect_ref(&other_allow),
+            RowAddrMask::from_allowed(tree(vec![
+                (0, whole()),
+                (1, partial(&[5, 6])),
+                (3, partial(&[7])),
+                (5, partial(&[1])),
+            ]))
+        );
+        let mut all_but_seven = RoaringBitmap::full();
+        all_but_seven.remove(7);
+        assert_eq!(
+            allow.intersect_ref(&block),
+            RowAddrMask::from_allowed(tree(vec![
+                (2, partial(&[0])),
+                (3, RowAddrSelection::Partial(all_but_seven)),
+                (4, whole()),
+                (7, whole()),
+                (9, partial(&[3])),
+            ]))
+        );
+    }
+
+    /// `selected_indices` intersects ascending runs of at least 64 rows in
+    /// bulk and probes shorter, unsorted or duplicated runs row by row; every
+    /// path must agree with `selected`, for allow and block lists alike.
+    #[test]
+    fn test_selected_indices_bulk_matches_per_row() {
+        let mut tree = RowAddrTreeMap::new();
+        tree.insert_fragment(2);
+        for row in (0..20_000u64).step_by(2) {
+            tree.insert(1 << 32 | row);
+        }
+        let frag1 = |row: u64| 1_u64 << 32 | row;
+        let mut ids: Vec<u64> = (0..5_000).map(|r| frag1(r * 3)).collect();
+        ids.extend((0..5).map(|r| 2_u64 << 32 | r));
+        ids.extend((0..10).map(|r| frag1(100 + r)));
+        ids.extend((0..5).map(|r| 3_u64 << 32 | r));
+        ids.extend((0..200).rev().map(frag1));
+        ids.extend((0..100).map(|r| frag1(r / 2)));
+        for mask in [
+            RowAddrMask::from_allowed(tree.clone()),
+            RowAddrMask::from_block(tree.clone()),
+        ] {
+            let expected: Vec<u64> = ids
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| mask.selected(**id))
+                .map(|(idx, _)| idx as u64)
+                .collect();
+            assert!(expected.len() > 1_000 && expected.len() < ids.len());
+            assert_eq!(mask.selected_indices(ids.iter()), expected);
+            let mut reused = vec![u32::MAX; 3];
+            mask.selected_offsets_into(ids.iter(), &mut reused);
+            assert_eq!(
+                reused.iter().map(|&i| u64::from(i)).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert!(
+            RowAddrMask::from_allowed(tree)
+                .selected_indices([].iter())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_from_sorted_runs() {
+        let addr = |frag: u64, off: u64| frag << 32 | off;
+
+        // No runs, and runs that are all empty, give an empty set.
+        assert_eq!(RowAddrTreeMap::from_sorted_runs([]), RowAddrTreeMap::new());
+        assert_eq!(
+            RowAddrTreeMap::from_sorted_runs([&[][..], &[][..]]),
+            RowAddrTreeMap::new()
+        );
+
+        // A single run is taken as-is (no sort needed) and spans fragments.
+        let single = [addr(0, 3), addr(0, 9), addr(2, 1), addr(7, 0)];
+        assert_eq!(
+            RowAddrTreeMap::from_sorted_runs([&single[..]]),
+            rows(&single)
+        );
+
+        // Interleaved runs whose fragments overlap: every bucket must be
+        // re-sorted and the union must match the naive construction.
+        let run_a = [addr(0, 5), addr(1, 2), addr(1, 8), addr(3, 4)];
+        let run_b = [addr(0, 1), addr(0, 6), addr(1, 3), addr(2, 0)];
+        let run_c = [addr(1, 0), addr(3, 4), addr(3, 5)]; // repeats addr(3, 4)
+        let expected: Vec<u64> = run_a
+            .iter()
+            .chain(run_b.iter())
+            .chain(run_c.iter())
+            .copied()
+            .collect();
+        let actual = RowAddrTreeMap::from_sorted_runs([&run_a[..], &run_b[..], &run_c[..]]);
+        assert_eq!(actual, rows(&expected));
+        assert_eq!(actual.len(), Some(10));
+
+        // Runs that touch disjoint fragment ranges never need a sort, and a
+        // later run that continues a bucket in order keeps it sorted too.
+        let lo = [addr(0, 0), addr(0, 1)];
+        let hi = [addr(0, 2), addr(5, 0)];
+        assert_eq!(
+            RowAddrTreeMap::from_sorted_runs([&lo[..], &hi[..]]),
+            rows(&[addr(0, 0), addr(0, 1), addr(0, 2), addr(5, 0)])
+        );
+
+        // Bare stable row ids (no fragment bits) all land in bucket 0.
+        let ids_a = [1_u64, 4, 9];
+        let ids_b = [2_u64, 4, 10];
+        assert_eq!(
+            RowAddrTreeMap::from_sorted_runs([&ids_a[..], &ids_b[..]]),
+            rows(&[1, 2, 4, 9, 10])
+        );
+    }
+
+    #[test]
+    fn may_select_checks_fragments_and_rows_without_intersecting() {
+        let addr = |fragment: u32, offset: u32| (u64::from(fragment) << 32) | u64::from(offset);
+        let frags = |ids: &[u32]| ids.iter().copied().collect::<RoaringBitmap>();
+
+        let mut allow = RowAddrTreeMap::new();
+        allow.insert(addr(1, 3));
+        allow.insert_fragment(2);
+        let allow = RowAddrMask::from_allowed(allow);
+        assert!(allow.may_select_fragments(&frags(&[1])));
+        assert!(allow.may_select_fragments(&frags(&[2, 9])));
+        assert!(!allow.may_select_fragments(&frags(&[0, 9])));
+        assert!(!allow.may_select_fragments(&frags(&[])));
+
+        let mut block = RowAddrTreeMap::new();
+        block.insert(addr(1, 3));
+        block.insert_fragment(2);
+        let block = RowAddrMask::from_block(block);
+        assert!(block.may_select_fragments(&frags(&[1])));
+        assert!(!block.may_select_fragments(&frags(&[2])));
+        assert!(block.may_select_fragments(&frags(&[2, 7])));
+        assert!(!RowAddrMask::allow_nothing().may_select_fragments(&frags(&[0])));
+        assert!(RowAddrMask::all_rows().may_select_fragments(&frags(&[0])));
+
+        let mut rows = RowAddrTreeMap::new();
+        rows.insert(addr(1, 4));
+        rows.insert(addr(1, 5));
+        assert!(!allow.may_select_any(&rows));
+        assert!(block.may_select_any(&rows));
+        rows.insert(addr(1, 3));
+        assert!(allow.may_select_any(&rows));
+        let mut whole = RowAddrTreeMap::new();
+        whole.insert_fragment(2);
+        assert!(allow.may_select_any(&whole));
+        assert!(!block.may_select_any(&whole));
+        let mut only_blocked = RowAddrTreeMap::new();
+        only_blocked.insert(addr(1, 3));
+        assert!(!block.may_select_any(&only_blocked));
+        assert!(!RowAddrMask::allow_nothing().may_select_any(&whole));
+        assert!(RowAddrMask::all_rows().may_select_any(&only_blocked));
     }
 
     #[test]
@@ -1237,6 +1898,68 @@ mod tests {
         assert_eq!(allow_list.max_len(), None);
         assert_mask_selects(&allow_list, &[(2 << 32) + 5], &[(3 << 32) + 5]);
         assert!(allow_list.iter_addrs().is_none());
+    }
+
+    #[test]
+    fn test_row_addr_mask_selects_all_known_rows() {
+        let partition_rows = rows(&[10, 20, 2_u64 << 32 | 3]);
+
+        assert!(RowAddrMask::all_rows().selects_all(&partition_rows));
+        assert!(
+            RowAddrMask::from_allowed(rows(&[10, 20, 30, 2_u64 << 32 | 3]))
+                .selects_all(&partition_rows)
+        );
+        assert!(
+            !RowAddrMask::from_allowed(rows(&[10, 2_u64 << 32 | 3])).selects_all(&partition_rows)
+        );
+        assert!(RowAddrMask::from_block(rows(&[30])).selects_all(&partition_rows));
+        assert!(!RowAddrMask::from_block(rows(&[20, 30])).selects_all(&partition_rows));
+        assert!(RowAddrMask::allow_nothing().selects_all(&RowAddrTreeMap::new()));
+
+        // Whole fragments: a full fragment is only covered by a full fragment.
+        let mut full_fragment = RowAddrTreeMap::new();
+        full_fragment.insert_fragment(2);
+        assert!(!RowAddrMask::from_allowed(full_fragment.clone()).selects_all(&partition_rows));
+        let mut allow_full = rows(&[10, 20]);
+        allow_full.insert_fragment(2);
+        assert!(RowAddrMask::from_allowed(allow_full.clone()).selects_all(&partition_rows));
+        assert!(!RowAddrMask::from_allowed(partition_rows.clone()).selects_all(&full_fragment));
+        assert!(RowAddrMask::from_allowed(allow_full).selects_all(&full_fragment));
+        assert!(!RowAddrMask::from_block(full_fragment.clone()).selects_all(&partition_rows));
+        assert!(RowAddrMask::from_block(rows(&[10])).selects_all(&full_fragment));
+        assert!(!RowAddrMask::from_block(rows(&[2_u64 << 32 | 9])).selects_all(&full_fragment));
+    }
+
+    /// The in-place predicates agree with the allocating set operations.
+    #[test]
+    fn test_is_subset_and_is_disjoint_match_set_operations() {
+        let mut full_two = RowAddrTreeMap::new();
+        full_two.insert_fragment(2);
+        let mut mixed = rows(&[1, 5, 1_u64 << 32 | 7]);
+        mixed.insert_fragment(2);
+        let maps = [
+            RowAddrTreeMap::new(),
+            rows(&[1, 5]),
+            rows(&[5, 9]),
+            rows(&[1, 5, 9, 1_u64 << 32 | 7]),
+            rows(&[2_u64 << 32 | 3]),
+            full_two,
+            mixed,
+        ];
+        for lhs in &maps {
+            for rhs in &maps {
+                assert_eq!(
+                    lhs.is_subset(rhs),
+                    lhs.difference(rhs).is_empty(),
+                    "is_subset({lhs:?}, {rhs:?})"
+                );
+                assert_eq!(
+                    lhs.is_disjoint(rhs),
+                    lhs.intersection(rhs).is_empty(),
+                    "is_disjoint({lhs:?}, {rhs:?})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1294,6 +2017,151 @@ mod tests {
         // Block list
         let mask = RowAddrMask::from_block(rows(&[10, 20, 30]));
         assert!(mask.iter_addrs().is_none());
+    }
+
+    #[test]
+    fn test_row_addr_mask_intersect() {
+        let a = rows(&[1, 2, 3]);
+        let b = rows(&[3, 4]);
+
+        // allow & allow -> only rows in both
+        assert_mask_selects(
+            &RowAddrMask::from_allowed(a.clone()).intersect(RowAddrMask::from_allowed(b.clone())),
+            &[3],
+            &[1, 2, 4, 100],
+        );
+        // allow & block -> allowed minus blocked
+        assert_mask_selects(
+            &RowAddrMask::from_allowed(a.clone()).intersect(RowAddrMask::from_block(b.clone())),
+            &[1, 2],
+            &[3, 4, 100],
+        );
+        // block & allow -> same, order independent
+        assert_mask_selects(
+            &RowAddrMask::from_block(b.clone()).intersect(RowAddrMask::from_allowed(a.clone())),
+            &[1, 2],
+            &[3, 4, 100],
+        );
+        // block & block -> both exclusions apply
+        assert_mask_selects(
+            &RowAddrMask::from_block(a.clone()).intersect(RowAddrMask::from_block(b)),
+            &[100],
+            &[1, 2, 3, 4],
+        );
+        // all_rows is the identity, and intersecting with itself changes nothing
+        let allow_a = RowAddrMask::from_allowed(a.clone());
+        assert_eq!(allow_a.clone().intersect(RowAddrMask::all_rows()), allow_a);
+        assert_eq!(allow_a.clone().intersect(allow_a.clone()), allow_a);
+        // allow_nothing absorbs
+        assert_mask_selects(
+            &RowAddrMask::allow_nothing().intersect(RowAddrMask::from_allowed(a)),
+            &[],
+            &[1, 2, 3, 100],
+        );
+    }
+
+    #[test]
+    fn test_row_addr_mask_from_serialized_parts() {
+        fn ser(tm: &RowAddrTreeMap) -> Vec<u8> {
+            let mut buf = Vec::new();
+            tm.serialize_into(&mut buf).unwrap();
+            buf
+        }
+        let allow = ser(&rows(&[1, 2, 3]));
+        let block = ser(&rows(&[3, 4]));
+
+        // Neither part means "no mask", which is not the same as "select nothing".
+        assert!(
+            RowAddrMask::from_serialized_parts(None, None)
+                .unwrap()
+                .is_none()
+        );
+
+        let m = RowAddrMask::from_serialized_parts(Some(&allow), None)
+            .unwrap()
+            .unwrap();
+        assert_mask_selects(&m, &[1, 2, 3], &[4, 100]);
+
+        let m = RowAddrMask::from_serialized_parts(None, Some(&block))
+            .unwrap()
+            .unwrap();
+        assert_mask_selects(&m, &[1, 2, 100], &[3, 4]);
+
+        // Block wins on the overlap.
+        let m = RowAddrMask::from_serialized_parts(Some(&allow), Some(&block))
+            .unwrap()
+            .unwrap();
+        assert_mask_selects(&m, &[1, 2], &[3, 4, 100]);
+
+        // Round trips through the same encoding the caller used.
+        let again = RowAddrMask::from_serialized_parts(Some(&ser(m.allow_list().unwrap())), None)
+            .unwrap()
+            .unwrap();
+        assert_mask_selects(&again, &[1, 2], &[3, 4]);
+
+        assert!(RowAddrMask::from_serialized_parts(Some(b"not a treemap"), None).is_err());
+
+        // A declared bitmap size must not be allocated before the bytes are
+        // known to exist: this 12-byte payload claims ~4 GiB.
+        let bomb = [
+            1u8, 0, 0, 0, // one entry
+            0, 0, 0, 0, // fragment zero
+            0xff, 0xff, 0xff, 0xff, // declared bitmap size
+        ];
+        let err = RowAddrMask::from_serialized_parts(Some(&bomb), None).unwrap_err();
+        assert!(
+            err.to_string().contains("only 0 bytes remain"),
+            "expected a length complaint, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_row_addr_tree_map_optimize_for_lookup() {
+        let mut bitmap = RoaringBitmap::from_iter((0..32768).filter(|row| row % 64 < 32));
+        bitmap.optimize();
+        assert!(bitmap.statistics().n_run_containers > 0);
+        let mut rows = RowAddrTreeMap::new();
+        rows.insert_bitmap(7, bitmap);
+        rows.insert_fragment(8);
+        rows.insert_bitmap(11, RoaringBitmap::full());
+        rows.insert_bitmap(9, RoaringBitmap::from_iter([1, 3, 5]));
+        let expected = rows.clone();
+        rows.optimize_for_lookup();
+        assert_eq!(rows, expected);
+        assert_eq!(
+            rows.get_fragment_bitmap(7)
+                .unwrap()
+                .statistics()
+                .n_run_containers,
+            0
+        );
+
+        let mut long_range = RoaringBitmap::new();
+        long_range.insert_range(0..10_000_000);
+        long_range.optimize();
+        let size = long_range.serialized_size();
+        rows.insert_bitmap(10, long_range);
+        rows.optimize_for_lookup();
+        assert_eq!(
+            rows.get_fragment_bitmap(10).unwrap().serialized_size(),
+            size
+        );
+    }
+
+    #[test]
+    fn test_row_addr_tree_map_optimize_compacts_dense_ranges() {
+        let mut rows = RowAddrTreeMap::from_iter(0..1_000_000);
+        let unoptimized_size = rows.serialized_size();
+
+        rows.optimize();
+
+        assert!(rows.serialized_size() < unoptimized_size);
+        let mut serialized = Vec::with_capacity(rows.serialized_size());
+        rows.serialize_into(&mut serialized).unwrap();
+        assert_eq!(
+            RowAddrTreeMap::deserialize_from(serialized.as_slice()).unwrap(),
+            rows
+        );
     }
 
     #[test]
@@ -1540,6 +2408,37 @@ mod tests {
         assert_eq!(count, 0);
     }
 
+    #[rstest]
+    #[case::zero(Included(0), Excluded(0))]
+    #[case::before_zero(Unbounded, Excluded(0))]
+    #[case::equal(Included(5), Excluded(5))]
+    #[case::reversed(Included(7), Included(3))]
+    #[case::fragment_boundary(Included(1 << 32), Excluded(1 << 32))]
+    #[case::after_max(Excluded(u64::MAX), Unbounded)]
+    #[case::excluded_max(Excluded(u64::MAX), Included(u64::MAX))]
+    fn test_map_insert_range_empty(#[case] start: Bound<u64>, #[case] end: Bound<u64>) {
+        let mut map = RowAddrTreeMap::new();
+        assert_eq!(map.insert_range((start, end)), 0);
+        assert!(map.is_empty());
+        assert_eq!(map.len(), Some(0));
+
+        map.insert(1);
+        map.insert(1 << 32);
+        let original = map.clone();
+        assert_eq!(map.insert_range((start, end)), 0);
+        assert_eq!(map, original);
+    }
+
+    #[rstest]
+    #[case::inclusive(Included(u64::MAX))]
+    #[case::unbounded(Unbounded)]
+    fn test_map_insert_range_terminal(#[case] end: Bound<u64>) {
+        let mut map = RowAddrTreeMap::new();
+        assert_eq!(map.insert_range((Included(u64::MAX - 2), end)), 3);
+        assert_eq!(map, RowAddrTreeMap::from_iter(u64::MAX - 2..=u64::MAX));
+        assert_eq!(map.insert_range((Included(u64::MAX - 2), end)), 0);
+    }
+
     #[test]
     fn test_map_remove() {
         let mut mask = RowAddrTreeMap::default();
@@ -1582,9 +2481,7 @@ mod tests {
         let mut mask = RowAddrTreeMap::default();
         mask.insert_fragment(0);
 
-        unsafe {
-            let _ = mask.into_addr_iter().collect::<Vec<u64>>();
-        }
+        let _ = mask.into_addr_iter().collect::<Vec<u64>>();
     }
 
     #[test]
@@ -1596,7 +2493,7 @@ mod tests {
         mask.insert(2 << 32 | 10);
 
         let expected = vec![0u64, 1, 1 << 32 | 5, 2 << 32 | 10];
-        let actual: Vec<u64> = unsafe { mask.into_addr_iter().collect() };
+        let actual: Vec<u64> = mask.into_addr_iter().collect();
         assert_eq!(actual, expected);
     }
 
@@ -1608,8 +2505,7 @@ mod tests {
         mask.insert_range(10..15);
         mask.insert_range((1u64 << 32) + 100..(1u64 << 32) + 103);
 
-        // SAFETY: only Partial entries.
-        let runs: Vec<(u32, RangeInclusive<u32>)> = unsafe { mask.iter_runs().collect() };
+        let runs: Vec<(u32, RangeInclusive<u32>)> = mask.iter_runs().collect();
         assert_eq!(runs, vec![(0, 0..=2), (0, 10..=14), (1, 100..=102)]);
     }
 
@@ -1622,13 +2518,14 @@ mod tests {
         mask.insert_range(20..25);
         mask.insert_range((1u64 << 32)..(1u64 << 32) + 3);
 
-        let from_runs: Vec<u64> = unsafe { mask.iter_runs() }
+        let from_runs: Vec<u64> = mask
+            .iter_runs()
             .flat_map(|(frag, run)| {
                 let frag = u64::from(frag);
                 (*run.start()..=*run.end()).map(move |v| (frag << 32) | u64::from(v))
             })
             .collect();
-        let from_bits: Vec<u64> = unsafe { mask.clone().into_addr_iter() }.collect();
+        let from_bits: Vec<u64> = mask.clone().into_addr_iter().collect();
         assert_eq!(from_runs, from_bits);
     }
 
@@ -1961,25 +2858,41 @@ mod tests {
 
     #[test]
     fn test_bitor_assign_full_fragment() {
-        // Test BitOrAssign when LHS has Full and RHS has Partial
-        let mut map1 = RowAddrTreeMap::default();
-        map1.insert_fragment(0);
-        let mut map2 = RowAddrTreeMap::default();
-        map2.insert(5);
+        let addr = |fragment, offset| u64::from(RowAddress::new_from_parts(fragment, offset));
+        let mut left = rows(&[addr(1, 1), addr(2, 1)]);
+        left.insert_fragment(0);
+        left.insert_fragment(3);
+        left.insert_bitmap(6, RoaringBitmap::new());
 
-        map1 |= &map2;
-        // Full | Partial = Full
-        assert!(map1.contains(0) && map1.contains(5) && map1.contains(100));
+        let mut right = rows(&[addr(0, 5), addr(2, 1), addr(2, 2), addr(4, 1)]);
+        right.insert_fragment(1);
+        right.insert_fragment(3);
+        right.insert_fragment(5);
+        right.insert_bitmap(7, RoaringBitmap::new());
 
-        // Test BitOrAssign when LHS has Partial and RHS has Full
-        let mut map3 = RowAddrTreeMap::default();
-        map3.insert(5);
-        let mut map4 = RowAddrTreeMap::default();
-        map4.insert_fragment(0);
+        // Cover Full/Partial in both directions, Full/Full, overlapping
+        // partials, disjoint fragments, and empty partial bitmaps.
+        let mut expected = rows(&[addr(2, 1), addr(2, 2), addr(4, 1)]);
+        for fragment in [0, 1, 3, 5] {
+            expected.insert_fragment(fragment);
+        }
+        for fragment in [6, 7] {
+            expected.insert_bitmap(fragment, RoaringBitmap::new());
+        }
 
-        map3 |= &map4;
-        // Partial | Full = Full
-        assert!(map3.contains(0) && map3.contains(5) && map3.contains(100));
+        let mut borrowed = left.clone();
+        borrowed |= &right;
+        assert_eq!(borrowed, expected);
+
+        let mut owned = left.clone();
+        owned |= right.clone();
+        assert_eq!(owned, expected);
+        assert_eq!(left.clone() | &right, expected);
+        assert_eq!(left.clone() | right.clone(), expected);
+
+        assert_eq!(left.clone() | RowAddrTreeMap::new(), left);
+        assert_eq!(RowAddrTreeMap::new() | right.clone(), right);
+        assert_eq!(left.clone() | left.clone(), left);
     }
 
     #[test]
