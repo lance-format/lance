@@ -2409,7 +2409,7 @@ async fn test_json_multi_segment_outer_identity(
 async fn test_json_scan_statistics_requires_routable_path(
     #[case] path: &str,
     #[case] filter: &str,
-    #[case] routable: bool,
+    #[case] typed_accessor_routable: bool,
 ) {
     let uri = TempStrDir::default();
     let batch = json_id_batch(vec![
@@ -2445,7 +2445,20 @@ async fn test_json_scan_statistics_requires_routable_path(
         .await
         .unwrap();
     let dataset = DatasetBuilder::from_uri(uri.as_str()).load().await.unwrap();
-    assert_json_scan_coverage(&dataset, name, routable.then_some(4), routable).await;
+    assert_json_scan_coverage(&dataset, name, Some(4), true).await;
+    let extract = format!("json_extract(json, '{path}') = '2'");
+    let plan = dataset
+        .scan()
+        .filter(&extract)
+        .unwrap()
+        .explain_plan(false)
+        .await
+        .unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery") && plan.contains(name),
+        "{plan}"
+    );
+    assert_eq!(json_filter_ids(&dataset, &extract, true).await, vec![2]);
     for detail in [false, true] {
         let stats = dataset
             .index_scan_statistics(
@@ -2467,7 +2480,11 @@ async fn test_json_scan_statistics_requires_routable_path(
         .explain_plan(false)
         .await
         .unwrap();
-    assert_eq!(plan.contains("ScalarIndexQuery"), routable, "{plan}");
+    assert_eq!(
+        plan.contains("ScalarIndexQuery"),
+        typed_accessor_routable,
+        "{plan}"
+    );
     assert_eq!(json_filter_ids(&dataset, filter, true).await, vec![2]);
     assert_eq!(json_filter_ids(&dataset, filter, false).await, vec![2]);
 }

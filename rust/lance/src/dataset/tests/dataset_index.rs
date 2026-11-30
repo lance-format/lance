@@ -9561,78 +9561,134 @@ async fn test_json_zonemap_index_with_stable_row_ids() {
     assert_eq!(indexed.num_rows(), 6);
 }
 
-/// `json_extract` evaluates to serialized JSON text (`"click"`, `9`) while a JSON-path
-/// index stores decoded native values (`click`, `9`). The index must decline these
-/// predicates instead of answering them against a different representation.
-///
-/// The cases run sequentially rather than as separate `rstest` cases because each
-/// index build reserves a fixed slice of the shared DataFusion memory pool, and
-/// several concurrent builds exhaust it.
-///
+/// A JSON index stores decoded keys. Test both the physical plan and the result
+/// of comparing the original serialized text, including rows outside the index.
 /// Regression test for https://github.com/lance-format/lance/issues/8806.
 #[tokio::test]
 async fn test_json_extract_matches_unindexed_results() {
-    let cases = [
-        (
-            vec![
-                r#"{"val": "click"}"#,
-                r#"{"val": "view"}"#,
-                r#"{"val": "click"}"#,
-            ],
-            r#"json_extract(json, 'val') = '"click"'"#,
-        ),
-        (
-            vec![r#"{"val": "a"}"#, r#"{"val": "m"}"#, r#"{"val": "z"}"#],
-            r#"json_extract(json, 'val') > '"m"'"#,
-        ),
-        (
-            vec![r#"{"val": 9}"#, r#"{"val": 10}"#, r#"{"val": 9}"#],
-            "json_extract(json, 'val') = '9'",
-        ),
-        (
-            vec![r#"{"val": 9}"#, r#"{"val": 10}"#, r#"{"val": 100}"#],
-            "json_extract(json, 'val') < '100'",
-        ),
-    ];
+    let batch = json_batch(vec![
+        r#"{"payload":{"commits":[{"sha":"ab"},{"sha":"other"}]},"user":{"age":2},"user.age":9,"b":true,"f":2.0}"#,
+        r#"{"payload":{"commits":[{"sha":"ab!"}]},"user":{"age":10},"user.age":2,"b":false,"f":2}"#,
+        r#"{"payload":{"commits":[{"sha":null}]},"user":{"age":null},"b":null}"#,
+        r#"{"payload":{"commits":[]}}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
 
-    fn sorted_matches(batch: &RecordBatch) -> Vec<String> {
-        let mut rows = batch
-            .column_by_name("json")
-            .unwrap()
-            .as_string::<i32>()
-            .iter()
-            .map(|value| value.unwrap().to_string())
-            .collect::<Vec<_>>();
-        rows.sort();
-        rows
+    for (path, index) in [
+        ("$.payload.commits[0].sha", "sha_idx"),
+        ("$.user.age", "age_idx"),
+        ("$.b", "bool_idx"),
+        ("$.f", "float_idx"),
+    ] {
+        let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+            "target_index_type": "btree",
+            "path": path,
+        }));
+        dataset
+            .create_index(
+                &["json"],
+                IndexType::Scalar,
+                Some(index.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
     }
+    // The unindexed fragment also contains a numeric string on the indexed integer path.
+    let tail = json_batch(vec![
+        r#"{"payload":{"commits":[{"sha":"ab"}]},"user":{"age":"2"},"b":true}"#,
+    ]);
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
+            None,
+        )
+        .await
+        .unwrap();
 
-    for (values, predicate) in cases {
-        let dataset = json_btree_dataset(values, "val").await;
-
-        let indexed = dataset
-            .scan()
-            .filter(predicate)
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        let mut baseline_scan = dataset.scan();
-        baseline_scan.use_scalar_index(false);
-        let baseline = baseline_scan
-            .filter(predicate)
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-
-        // Guard against both scans matching nothing, which would pass vacuously.
-        assert!(baseline.num_rows() > 0, "no rows matched {predicate}");
-        assert_eq!(
-            sorted_matches(&indexed),
-            sorted_matches(&baseline),
-            "index changed results for {predicate}"
-        );
+    let sha = "json_extract(json, '$.payload.commits[0].sha')";
+    let age = "json_extract(json, '$.user.age')";
+    let flag = "json_extract(json, '$.b')";
+    let float = "json_extract(json, '$.f')";
+    for (predicate, index, expected_ids) in [
+        (format!(r#"{sha} = '"ab"'"#), Some("sha_idx"), vec![0, 4]),
+        // Four elements keep this as an IN expression after DataFusion simplification.
+        (
+            format!(r#"{sha} IN ('"ab"', '"ab!"', '"x"', '"y"')"#),
+            Some("sha_idx"),
+            vec![0, 1, 4],
+        ),
+        (format!("{age} = '2'"), Some("age_idx"), vec![0]),
+        // JSON whitespace decodes to the same value but does not match its serialized text.
+        (format!("{age} = ' 2'"), None, vec![]),
+        (format!("{flag} = 'true'"), Some("bool_idx"), vec![0, 4]),
+        // A closing quote sorts after '!', reversing the decoded string order.
+        (format!(r#"{sha} < '"ab"'"#), None, vec![1]),
+        (
+            format!(r#"{sha} BETWEEN '"ab!"' AND '"ab"'"#),
+            None,
+            vec![0, 1, 4],
+        ),
+        (format!("{age} > '10'"), None, vec![0, 2]),
+        // JSON null serializes as 'null'; the missing path yields SQL NULL.
+        (format!("{age} = 'null'"), None, vec![2]),
+        (format!("{age} IS NULL"), None, vec![3]),
+        (format!("NOT ({age} = '2')"), None, vec![1, 2, 4]),
+        (
+            format!("NOT ({age} = '2' OR {flag} = 'true')"),
+            None,
+            vec![1, 2],
+        ),
+        (
+            format!("{age} NOT IN ('2', '10', '20', '30')"),
+            None,
+            vec![2, 4],
+        ),
+        // Wrong JSON type for the index, including a match in the unindexed fragment.
+        (format!(r#"{age} = '"2"'"#), None, vec![4]),
+        (
+            format!(r#"{age} IN ('2', '"2"', '10', '20')"#),
+            None,
+            vec![0, 1, 4],
+        ),
+        // One Float64 key represents both serialized spellings.
+        (format!("{float} = '2.0'"), None, vec![0]),
+        (format!("{float} = '2'"), None, vec![1]),
+        (
+            "json_get_int(json, 'user.age') = 2".to_owned(),
+            None,
+            vec![1],
+        ),
+    ] {
+        for indexed in [false, true] {
+            let mut scan = dataset.scan();
+            scan.with_row_id()
+                .use_scalar_index(indexed)
+                .filter(&predicate)
+                .unwrap();
+            let plan = scan.explain_plan(false).await.unwrap();
+            if let Some(expected) = index.filter(|_| indexed) {
+                assert!(plan.contains(expected), "{predicate}: {plan}");
+            } else {
+                assert!(!plan.contains("ScalarIndexQuery"), "{predicate}: {plan}");
+            }
+            let rows = scan.try_into_batch().await.unwrap();
+            let mut ids = rows[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected_ids, "{predicate}, indexed={indexed}");
+        }
     }
 }
 

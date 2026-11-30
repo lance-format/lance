@@ -105,6 +105,18 @@ pub struct IndexedExpression {
 }
 
 pub trait ScalarQueryParser: std::fmt::Debug + Send + Sync {
+    /// Match positive equality or IN on a projection whose result and index key
+    /// have different representations. The parser must validate the projection
+    /// and every literal together before returning a search.
+    fn visit_projected_equality(
+        &self,
+        _column: &str,
+        _projection: &ScalarFunction,
+        _literals: &[Expr],
+    ) -> Option<IndexedExpression> {
+        None
+    }
+
     /// Visit a between expression
     ///
     /// Returns an IndexedExpression if the index can accelerate between expressions
@@ -448,6 +460,17 @@ impl ScalarQueryParser for MultiQueryParserView<'_> {
 }
 
 impl ScalarQueryParser for MultiQueryParser {
+    fn visit_projected_equality(
+        &self,
+        column: &str,
+        projection: &ScalarFunction,
+        literals: &[Expr],
+    ) -> Option<IndexedExpression> {
+        self.parsers
+            .iter()
+            .find_map(|parser| parser.visit_projected_equality(column, projection, literals))
+    }
+
     fn visit_between(
         &self,
         column: &str,
@@ -2586,10 +2609,28 @@ fn visit_between(
     }
 }
 
+fn visit_projected_equality(
+    reference: &Expr,
+    literals: &[Expr],
+    index_info: &dyn IndexInformationProvider,
+) -> Option<IndexedExpression> {
+    let Expr::ScalarFunction(projection) = reference else {
+        return None;
+    };
+    let column = maybe_column(projection.args.first()?)?;
+    let (_, parsers) = index_info.get_index(column)?;
+    parsers.visit_projected_equality(column, projection, literals)
+}
+
 fn visit_in_list(
     in_list: &InList,
     index_info: &dyn IndexInformationProvider,
 ) -> Option<IndexedExpression> {
+    if !in_list.negated
+        && let Some(indexed) = visit_projected_equality(&in_list.expr, &in_list.list, index_info)
+    {
+        return Some(indexed);
+    }
     let (column, col_type, query_parser) = maybe_indexed_column(&in_list.expr, index_info)?;
     let values = maybe_scalar_list(&in_list.list, &col_type)?;
 
@@ -2655,6 +2696,15 @@ fn visit_comparison(
     expr: &BinaryExpr,
     index_info: &dyn IndexInformationProvider,
 ) -> Option<IndexedExpression> {
+    if expr.op == Operator::Eq
+        && let Some(indexed) = visit_projected_equality(
+            &expr.left,
+            std::slice::from_ref(expr.right.as_ref()),
+            index_info,
+        )
+    {
+        return Some(indexed);
+    }
     let left_col = maybe_indexed_column(&expr.left, index_info);
     if let Some((column, col_type, query_parser)) = left_col {
         let scalar = maybe_scalar(&expr.right, &col_type)?;
