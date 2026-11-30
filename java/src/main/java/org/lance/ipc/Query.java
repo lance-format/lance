@@ -397,8 +397,8 @@ public class Query {
     /**
      * Sets the number of candidates to reserve while searching. This is an optional parameter for
      * HNSW related index types. Defaults to {@code 1.5 * k * refineFactor} with a partition-size
-     * dependent floor, up to 256 for million-row graphs.
-     * IVF_HNSW_SQ quantized refinement includes the quantized factor before applying the floor.
+     * dependent floor, up to 256 for million-row graphs. IVF_HNSW_SQ quantized refinement includes
+     * the quantized factor before applying the floor.
      *
      * @param ef The number of candidates to reserve.
      * @return The Builder instance for method chaining.
