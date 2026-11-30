@@ -3,11 +3,12 @@
 
 use super::*;
 use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
+use crate::utils::test::data_file_schema;
 use crate::{BlobArrayBuilder, blob_field};
 use arrow_array::{GenericListArray, LargeBinaryArray, OffsetSizeTrait};
 use arrow_buffer::NullBuffer;
 use lance_arrow::BLOB_META_KEY;
-use lance_core::datatypes::BlobHandling;
+use lance_core::datatypes::{BlobHandling, OnMissing, OnTypeMismatch};
 
 #[tokio::test]
 async fn test_merge_insert_full_fragment_rewrite_with_json_columns() {
@@ -641,6 +642,139 @@ async fn test_merge_insert_legacy_blob_lists(
             ),
         ]
     );
+}
+
+#[tokio::test]
+async fn test_partial_merge_insert_preserves_promoted_blob_list_file_schema() {
+    fn blob_list<O: OffsetSizeTrait>(bytes: &[u8], legacy: bool) -> ArrayRef {
+        let (item, values): (Field, ArrayRef) = if legacy {
+            (
+                Field::new("item", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                    BLOB_META_KEY.to_string(),
+                    "true".to_string(),
+                )])),
+                Arc::new(LargeBinaryArray::from(vec![Some(bytes)])),
+            )
+        } else {
+            let mut builder = BlobArrayBuilder::new(1);
+            builder.push_bytes(bytes).unwrap();
+            (blob_field("item", true), builder.finish().unwrap())
+        };
+        Arc::new(GenericListArray::<O>::new(
+            Arc::new(item),
+            OffsetBuffer::from_lengths([1]),
+            values,
+            None,
+        ))
+    }
+
+    // Creating a 2.2 table from legacy inputs reproduces the historical list
+    // tags around Blob v2 items.
+    let target = RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef, false),
+        ("list_blobs", blob_list::<i32>(b"old", true), true),
+        ("large_list_blobs", blob_list::<i64>(b"old", true), true),
+        (
+            "other",
+            Arc::new(Int64Array::from(vec![10])) as ArrayRef,
+            true,
+        ),
+    ])
+    .unwrap();
+    let test_dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(target.clone())], target.schema()),
+        &test_dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let original_schema = dataset.schema().clone();
+    let list_fields = [("list_blobs", "list"), ("large_list_blobs", "large_list")];
+    for (name, tag) in list_fields {
+        let field = original_schema.field(name).unwrap();
+        assert_eq!(field.logical_type.as_str(), tag);
+        assert!(field.children[0].is_blob_v2());
+    }
+
+    let source = RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(Int64Array::from(vec![2])) as ArrayRef, false),
+        ("list_blobs", blob_list::<i32>(b"legacy", true), true),
+        ("large_list_blobs", blob_list::<i64>(b"native", false), true),
+    ])
+    .unwrap();
+    // The legacy item forces the projection fallback. The native item would
+    // retag its target parent if the fallback normalized the target schema.
+    let error = original_schema
+        .project_by_schema(
+            source.schema().as_ref(),
+            OnMissing::Error,
+            OnTypeMismatch::Error,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Schema { .. })
+            && error
+                .to_string()
+                .contains("Attempt to project incompatible fields"),
+        "{error}"
+    );
+
+    let job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap();
+    let report = job
+        .analyze_plan_report_batches(vec![source.clone()])
+        .await
+        .unwrap();
+    assert!(
+        report.execution.error.is_none(),
+        "{:?}",
+        report.execution.error
+    );
+    assert_eq!(report.index_used, Some(true));
+    let (_, stats) = job.execute_batches(vec![source]).await.unwrap();
+    assert_eq!(stats.num_inserted_rows, 1);
+    assert_eq!(stats.num_updated_rows, 0);
+
+    let dataset = Dataset::open(test_dir.as_ref()).await.unwrap();
+    assert_eq!(dataset.manifest.fragments.len(), 2);
+    let inserted_file = &dataset.manifest.fragments.last().unwrap().files[0];
+    let file_schema = data_file_schema(&dataset, &inserted_file.path).await;
+    for (name, _) in list_fields {
+        let original = original_schema.field(name).unwrap();
+        let written = file_schema.field(name).unwrap();
+        assert_eq!(written.logical_type, original.logical_type, "{name}");
+        assert_eq!(written.id, original.id, "{name}");
+        assert_eq!(written.children[0].id, original.children[0].id, "{name}");
+    }
+
+    let mut scanner = dataset.scan();
+    scanner.blob_handling(BlobHandling::AllBinary);
+    scanner.filter("id = 2").unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    let list = batch["list_blobs"].as_list::<i32>().value(0);
+    let large_list = batch["large_list_blobs"].as_list::<i64>().value(0);
+    assert_eq!(list.as_binary::<i64>().value(0), b"legacy");
+    assert_eq!(large_list.as_binary::<i64>().value(0), b"native");
+    assert!(batch["other"].is_null(0));
 }
 
 #[rstest::rstest]
