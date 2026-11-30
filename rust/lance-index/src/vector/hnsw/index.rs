@@ -171,7 +171,7 @@ impl<Q: Quantization + Send + Sync + 'static> VectorIndex for HNSWIndex<Q> {
         hnsw.search(
             query.key.clone(),
             k,
-            query.into(),
+            hnsw.partition_query_params(query, &query.key, query.dist_q_c),
             storage.as_ref(),
             pre_filter,
             metrics,

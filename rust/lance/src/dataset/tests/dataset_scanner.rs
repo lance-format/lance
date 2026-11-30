@@ -370,10 +370,8 @@ async fn test_scan_wide_fixed_size_list_at_batch_boundary() {
         ),
     ]));
 
-    let batches = vec![
-        make_batch(schema.clone(), SHORT_ROWS, 0),
-        make_batch(schema.clone(), LONG_ROWS, 17),
-    ];
+    let expected = make_batch(schema.clone(), LONG_ROWS, 17);
+    let batches = vec![make_batch(schema.clone(), SHORT_ROWS, 0), expected.clone()];
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
     let write_params = WriteParams {
         data_storage_version: Some(LanceFileVersion::V2_1),
@@ -387,25 +385,34 @@ async fn test_scan_wide_fixed_size_list_at_batch_boundary() {
     // The first column splits into 9 read chunks. The second column is a
     // higher-priority request that can reserve the remaining buffer while the
     // first column is still awaited.
-    let mut scanner = dataset.scan();
-    scanner.io_buffer_size(70 * 1024 * 1024);
-    scanner
-        .limit(Some(LONG_ROWS as i64), Some(SHORT_ROWS as i64))
-        .unwrap();
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        scanner.try_into_stream(),
-    )
-    .await
-    .expect("stream creation timed out")
-    .unwrap();
-    let batch = tokio::time::timeout(std::time::Duration::from_secs(20), stream.try_next())
+    for use_row_target in [true, false] {
+        let mut scanner = dataset.scan();
+        scanner.io_buffer_size(70 * 1024 * 1024);
+        if use_row_target {
+            // Keep the whole output in one batch to exercise the original deadlock.
+            scanner.batch_size(SHORT_ROWS + LONG_ROWS);
+        }
+        scanner
+            .limit(Some(LONG_ROWS as i64), Some(SHORT_ROWS as i64))
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let mut stream = scanner.try_into_stream().await.unwrap();
+            let mut rows = 0;
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                let count = batch.num_rows();
+                if use_row_target {
+                    assert_eq!(count, LONG_ROWS);
+                } else {
+                    assert!((1..LONG_ROWS).contains(&count));
+                }
+                assert_eq!(batch, expected.slice(rows, count));
+                rows += count;
+            }
+            assert_eq!(rows, LONG_ROWS);
+        })
         .await
-        .expect("first batch timed out")
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(batch.num_rows(), LONG_ROWS);
+        .expect("wide scan timed out");
+    }
 }
 
 #[tokio::test]
