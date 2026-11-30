@@ -903,6 +903,11 @@ impl PostingIterator {
     }
 
     #[inline]
+    pub(super) fn has_impacts(&self) -> bool {
+        matches!(&self.list, PostingList::Compressed(list) if list.impacts.is_some())
+    }
+
+    #[inline]
     pub(super) fn cost(&self) -> usize {
         self.list.len()
     }
