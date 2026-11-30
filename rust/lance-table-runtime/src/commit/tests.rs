@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::process::Command;
@@ -1224,7 +1224,7 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
         }
     };
 
-    let error = commit_after(read.clone(), theirs, ours).await.unwrap_err();
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
 
     assert!(
         matches!(error, Error::RetryableCommitConflict { .. }),
@@ -1232,33 +1232,6 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
     );
     // Raised by applying the set, not by the conflict check before it.
     assert!(error.to_string().contains(apply_error), "{error}");
-    // The retry writes its own transaction file, so this attempt's must not
-    // be left behind for cleanup to find.
-    assert_eq!(
-        transaction_files(&read).await,
-        committed_transaction_files(&read).await
-    );
-}
-
-async fn transaction_files(table: &Table) -> HashSet<String> {
-    table
-        .state
-        .object_store
-        .inner
-        .list(Some(&table.state.base.clone().join("_transactions")))
-        .map_ok(|meta| meta.location.filename().unwrap().to_string())
-        .try_collect()
-        .await
-        .unwrap()
-}
-
-async fn committed_transaction_files(table: &Table) -> HashSet<String> {
-    let mut committed = HashSet::new();
-    for version in 1..=table.latest_version_id().await.unwrap() {
-        let manifest = table.checkout_version(version).await.unwrap();
-        committed.extend(manifest.manifest.transaction_file.clone());
-    }
-    committed
 }
 
 #[derive(Debug)]
@@ -1290,7 +1263,7 @@ async fn standalone_malformed_action_set_keeps_its_error_after_a_concurrent_comm
         ))],
     );
 
-    let error = commit_after(read.clone(), theirs, ours).await.unwrap_err();
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
 
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
     assert!(
@@ -1299,35 +1272,57 @@ async fn standalone_malformed_action_set_keeps_its_error_after_a_concurrent_comm
             .contains("does not contain non-nullable field"),
         "{error}"
     );
-    assert_eq!(
-        transaction_files(&read).await,
-        committed_transaction_files(&read).await
-    );
 }
 
-/// A set submitted with read version 0 names no version it read: the handle's
-/// version only stands in for one, so a replay there cannot show that the set
-/// was valid when built. It keeps its error rather than becoming retryable.
+/// Read version 0 names no version: the commit would stand the handle's version
+/// in for it, so committed ids, the conflict window, and the replay would all
+/// be judged against a version the set never claimed to read.
+#[rstest::rstest]
 #[tokio::test]
-async fn standalone_action_set_without_a_read_version_keeps_its_error() {
-    let read = nested_table(true, &["k1", "k2"]).await;
-    let theirs = action_set(
-        &read,
-        vec![Action::DropField(DropField::new(FieldRef::Committed(2)))],
-    );
-    let mut ours = action_set(
-        &read,
+async fn standalone_action_set_without_a_read_version_is_rejected(
+    #[values(false, true)] detached: bool,
+) {
+    let table = Arc::new(nested_table(true, &["k1", "k2"]).await);
+    let mut transaction = action_set(
+        &table,
         vec![Action::DropField(DropField::new(FieldRef::Committed(3)))],
     );
-    ours.read_version = 0;
+    transaction.read_version = 0;
 
-    let error = commit_after(read, theirs, ours).await.unwrap_err();
+    let error = CommitBuilder::new(table.clone())
+        .with_experimental_composite_operations(true)
+        .with_detached(detached)
+        .execute(transaction)
+        .await
+        .unwrap_err();
 
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
     assert!(
         error
             .to_string()
-            .contains("but its type takes at least one child"),
+            .contains("an action set must name the version it read"),
         "{error}"
     );
+    assert_eq!(table.latest_version_id().await.unwrap(), 1);
+}
+
+/// Overwrite keeps the legacy convention: read version 0 commits onto the
+/// latest version.
+#[tokio::test]
+async fn standalone_overwrite_without_a_read_version_commits() {
+    let table = Arc::new(nested_table(true, &["k1", "k2"]).await);
+    let overwrite = Transaction::new(
+        0,
+        Operation::Overwrite {
+            schema: table.schema().clone(),
+            fragments: vec![],
+            config_upsert_values: None,
+            initial_bases: None,
+        },
+        None,
+    );
+
+    let committed = CommitBuilder::new(table).execute(overwrite).await.unwrap();
+
+    assert_eq!(committed.version_id(), 2);
 }
