@@ -22,6 +22,7 @@ use crate::{
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
             build_empty_vector_index, build_filtered_vector_index, build_vector_index,
+            vector_index_version_for,
         },
     },
 };
@@ -595,7 +596,8 @@ impl<'a> CreateIndexBuilder<'a> {
                     .ok_or_else(|| {
                         Error::index("Vector index type must take a VectorIndexParams".to_string())
                     })?;
-                let index_version = vec_params.index_type().version() as u32;
+                let index_version =
+                    vector_index_version_for(self.dataset, vec_params.index_type());
 
                 let effective_fragments =
                     effective_vector_fragments(self.dataset, self.fragments.as_deref());
@@ -699,7 +701,11 @@ impl<'a> CreateIndexBuilder<'a> {
                     list_index_files_with_sizes(&self.dataset.table_state.object_store, &index_dir).await?;
                 CreatedIndex {
                     index_details: vector_index_details_default(),
-                    index_version: self.index_type.version() as u32,
+                    // An extension writes its own files and this build cannot
+                    // tell which domain they are keyed in, so it keeps the
+                    // version vector indices carried before the row-address
+                    // migration rather than claiming addresses for it.
+                    index_version: self.index_type.row_id_domain_version() as u32,
                     files: table_files_to_index(files),
                 }
             }
@@ -5635,11 +5641,19 @@ mod tests {
         );
     }
 
+    /// Without stable row ids a row id and a row address are the same number,
+    /// so a fresh build keeps its subtype's pre-migration version and stays
+    /// readable by releases that predate `VECTOR_ROW_ADDR_DOMAIN_VERSION`.
+    /// With stable row ids the two differ and the segment must say which it
+    /// stores.
     #[rstest]
     #[case::ivf_rq(IndexType::IvfRq)]
     #[case::ivf_hnsw_rq(IndexType::IvfHnswRq)]
     #[tokio::test]
-    async fn test_create_index_ivf_rq_preserves_index_version(#[case] index_type: IndexType) {
+    async fn test_create_index_ivf_rq_preserves_index_version(
+        #[case] index_type: IndexType,
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
         let tmpdir = TempStrDir::default();
         let dataset_uri = format!("file://{}", tmpdir.as_str());
 
@@ -5653,7 +5667,16 @@ mod tests {
                 lance_datagen::RowCount::from(128),
                 lance_datagen::BatchCount::from(2),
             );
-        let mut dataset = Dataset::write(reader, &dataset_uri, None).await.unwrap();
+        let mut dataset = Dataset::write(
+            reader,
+            &dataset_uri,
+            Some(WriteParams {
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
 
         let params = match index_type {
             IndexType::IvfHnswRq => VectorIndexParams::with_ivf_hnsw_rq_params(
@@ -5670,11 +5693,26 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(committed.index_version, index_type.version());
+        let expected = if enable_stable_row_ids {
+            index_type.version()
+        } else {
+            index_type.row_id_domain_version()
+        };
+        assert_ne!(
+            index_type.version(),
+            index_type.row_id_domain_version(),
+            "the two versions must differ or this asserts nothing"
+        );
+        assert_eq!(committed.index_version, expected);
+        assert_eq!(
+            committed.results_are_row_addrs(),
+            enable_stable_row_ids,
+            "the version is what tells a reader which domain the segment stores"
+        );
 
         let loaded = dataset.load_indices_by_name(&committed.name).await.unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].index_version, index_type.version());
+        assert_eq!(loaded[0].index_version, expected);
     }
 
     #[tokio::test]

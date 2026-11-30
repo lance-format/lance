@@ -118,6 +118,69 @@ fn has_unowned_fragment_rows(
         .any(|row_addr| !owned_fragments.contains(RowAddress::from(row_addr).fragment_id()))
 }
 
+/// The one identity domain every segment in `segments` agrees on: `true` when
+/// they store physical row addresses, `false` when they store row ids. An
+/// empty set has nothing to contradict and answers `true`.
+///
+/// A vector query searches every segment of an index and merges their hits on
+/// the stored identifier alone, and so does a merge that folds one segment
+/// into another. Neither can combine the two domains, so a disagreement is
+/// reported naming both offenders rather than silently comparing a row id
+/// against a row address.
+///
+/// Committing a mixed set under one index name is already refused
+/// (`manifest_build`'s per-name check), so reaching this with one means the
+/// manifest was written by something other than that path.
+pub(crate) fn vector_segments_are_address_domain<'a>(
+    segments: impl IntoIterator<Item = &'a IndexMetadata>,
+) -> Result<bool> {
+    let mut segments = segments.into_iter();
+    let Some(first) = segments.next() else {
+        return Ok(true);
+    };
+    let first_is_row_addrs = first.results_are_row_addrs();
+    let Some(other) =
+        segments.find(|segment| segment.results_are_row_addrs() != first_is_row_addrs)
+    else {
+        return Ok(first_is_row_addrs);
+    };
+    let describe = |segment: &IndexMetadata| {
+        format!(
+            "'{}' ({}, index_version {}) stores row {}",
+            segment.name,
+            segment.uuid,
+            segment.index_version,
+            if segment.results_are_row_addrs() {
+                "addresses"
+            } else {
+                "ids"
+            },
+        )
+    };
+    Err(Error::invalid_input(format!(
+        "vector index segments disagree on the identity domain they store: segment {} \
+         while segment {}. A search merges their hits on that identifier alone and cannot \
+         combine the two domains. Rebuild the index with create_index(..., replace: true).",
+        describe(first),
+        describe(other),
+    )))
+}
+
+/// The `index_version` a vector segment of `index_type` is stamped with when
+/// it is built now.
+///
+/// Without stable row ids a row id and a row address are the same number, so
+/// the segment keeps the version its subtype carried before the row-address
+/// migration and stays readable by releases that predate it. With stable row
+/// ids the two differ and the segment must announce which one it stores.
+pub(crate) fn vector_index_version_for(dataset: &Dataset, index_type: IndexType) -> u32 {
+    if dataset.manifest.uses_stable_row_ids() {
+        index_type.version() as u32
+    } else {
+        index_type.row_id_domain_version() as u32
+    }
+}
+
 /// A materialized snapshot of one logical vector index and all of its segments.
 #[derive(Debug)]
 pub struct LogicalVectorIndex {
@@ -148,6 +211,9 @@ impl LogicalVectorIndex {
                 name, column
             )));
         }
+        // Checked once, here, so every view built from this snapshot -- search,
+        // optimize, remap -- can take one domain for all of its segments.
+        vector_segments_are_address_domain(segments.iter().map(|(metadata, _)| metadata))?;
 
         Ok(Self {
             name,
@@ -174,6 +240,12 @@ impl LogicalVectorIndex {
     /// Returns the committed metadata for all physical segments.
     pub fn metadatas(&self) -> impl ExactSizeIterator<Item = &IndexMetadata> + '_ {
         self.segments.iter().map(|(metadata, _)| metadata)
+    }
+
+    /// Whether this index's segments store physical row addresses rather than
+    /// row ids. Every segment agrees ([`LogicalVectorIndex::try_new`] checks).
+    pub fn results_are_row_addrs(&self) -> bool {
+        self.segments[0].0.results_are_row_addrs()
     }
 
     /// Returns the indexed row count for each segment.

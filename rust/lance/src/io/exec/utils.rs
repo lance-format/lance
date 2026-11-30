@@ -485,6 +485,24 @@ fn prefilter_mask_future(
     Ok(prefilter_loader.map(|loader| loader.load().in_current_span().boxed()))
 }
 
+/// Build the prefilter an index search consults, in the domain that index's
+/// own stored identifiers are in.
+///
+/// `address_domain` asks for a filter keyed by physical row address rather
+/// than by stable row id. An index that checks the mask against its own
+/// stored identifiers while it searches -- FTS against a posting, a vector
+/// search against a partition's rows -- needs this whenever its segments
+/// store addresses, since nothing has translated those to row ids yet. The
+/// deletion mask is forced to physical addresses, and the externally supplied
+/// filter sources (a prefilter source, an external mask, the overlay block),
+/// which are all in row-id domain by convention, are translated to match.
+///
+/// `address_domain: false` is the other convention, used by every index whose
+/// results reach `ScalarIndexExec`: there the index's addresses are turned
+/// into row ids before any mask is consulted, so the mask belongs in row-id
+/// domain. On a dataset without stable row ids the two coincide and this
+/// parameter changes nothing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_prefilter(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
@@ -493,6 +511,7 @@ pub(crate) fn build_prefilter(
     index_meta: &[IndexMetadata],
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
+    address_domain: bool,
 ) -> Result<Arc<DatasetPreFilter>> {
     let filter = prefilter_mask_future(
         context,
@@ -502,8 +521,11 @@ pub(crate) fn build_prefilter(
         metrics,
         ds.clone(),
     )?;
-    let mut prefilter = DatasetPreFilter::new_with_filter_future(ds, index_meta, filter);
-    if let Some(overlay_block) = masks.overlay_block {
+    let (filter, overlay_block) =
+        translate_filters_in_domain(filter, masks.overlay_block, ds.clone(), address_domain);
+    let mut prefilter =
+        DatasetPreFilter::new_with_filter_future(ds, index_meta, filter, address_domain);
+    if let Some(overlay_block) = overlay_block {
         prefilter = prefilter.with_overlay_block(overlay_block);
     }
     Ok(Arc::new(prefilter))
@@ -573,90 +595,65 @@ async fn row_id_mask_to_row_addr_domain(
     Ok(Arc::new(translated))
 }
 
-/// Wraps `filter` to translate its resolved mask into row-address domain
-/// (see [`row_id_mask_to_row_addr_domain`]) whenever `address_domain` is set.
-fn translate_filter_in_domain(
-    filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
+/// The mask a prefilter source resolves to once its scan has run.
+type PrefilterMaskFuture = BoxFuture<'static, Result<Arc<RowAddrMask>>>;
+
+/// Put every externally supplied filter source into row-address domain when
+/// `address_domain` is set.
+///
+/// The prefilter source, the external mask and the overlay block all arrive in
+/// row-id domain by convention: an external mask is built that way, and a
+/// scalar-index source is finalized to it by [`SelectionVectorToPrefilter`].
+/// The deletion mask they are ANDed with has been forced to physical
+/// addresses, so without this they would be compared across unrelated numeric
+/// domains wherever a row's address differs from its id (any fragment past the
+/// first, under stable row ids).
+///
+/// The overlay block is folded into the returned filter future rather than
+/// translated on the spot, which keeps this -- and so every caller's
+/// `execute()` -- synchronous. The two are intersected into the same final
+/// mask either way, and a prefilter with an overlay block already reports
+/// itself as more than deletions.
+///
+/// An address-domain index therefore pays a round trip (address -> id in
+/// [`SelectionVectorToPrefilter`], id -> address here) for a scalar-index
+/// prefilter source. Teaching that conversion to stop at the domain its
+/// consumer wants is a follow-up, not a correctness concern.
+fn translate_filters_in_domain(
+    filter: Option<PrefilterMaskFuture>,
+    overlay_block: Option<RowAddrMask>,
     ds: Arc<Dataset>,
     address_domain: bool,
-) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
+) -> (Option<PrefilterMaskFuture>, Option<RowAddrMask>) {
     if !address_domain {
-        return filter;
+        return (filter, overlay_block);
     }
-    filter.map(|filter| {
+    let filter = filter.map(|filter| {
+        let ds = ds.clone();
         async move {
             let mask = filter.await?;
             row_id_mask_to_row_addr_domain(&ds, mask).await
         }
         .boxed()
-    })
-}
-
-/// Translates `overlay_block` into row-address domain (see
-/// [`row_id_mask_to_row_addr_domain`]) whenever `address_domain` is set. The
-/// overlay block follows the same row-id-domain convention as any prefilter
-/// source and external mask, so it needs the same translation those get via
-/// `translate_filter_in_domain` before it is combined (logical AND) into an
-/// address-domain-forced deletion mask.
-async fn translate_overlay_block_in_domain(
-    overlay_block: Option<RowAddrMask>,
-    ds: &Dataset,
-    address_domain: bool,
-) -> Result<Option<RowAddrMask>> {
+    });
     let Some(overlay_block) = overlay_block else {
-        return Ok(None);
+        return (filter, None);
     };
-    if !address_domain {
-        return Ok(Some(overlay_block));
+    let combined = async move {
+        let overlay_block = row_id_mask_to_row_addr_domain(&ds, Arc::new(overlay_block)).await?;
+        match filter {
+            Some(filter) => Ok(Arc::new(filter.await?.intersect_ref(&overlay_block))),
+            None => Ok(overlay_block),
+        }
     }
-    let translated = row_id_mask_to_row_addr_domain(ds, Arc::new(overlay_block)).await?;
-    Ok(Some(translated.as_ref().clone()))
-}
-
-/// Like [`build_prefilter`], but the deletion mask is kept in physical row
-/// address domain even on a stable-row-id dataset -- see
-/// [`DatasetPreFilter::new_with_filter_future_in_domain`]. FTS needs this: it
-/// consults the prefilter mask directly against its own stored addresses
-/// while scoring, before any row-id translation happens, so the mask must
-/// already be in that same domain whenever the segments it is built for are
-/// address-domain (an address-domain segment is the only kind a fresh build
-/// now produces; see `INVERTED_ROW_ADDR_DOMAIN_VERSION`). The externally
-/// supplied `filter` (any prefilter source and external mask, row-id domain
-/// by convention) is translated into the same address domain so ANDing it
-/// into the deletion mask compares like with like, and so is `overlay_block`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_prefilter_in_domain(
-    context: Arc<datafusion::execution::TaskContext>,
-    partition: usize,
-    prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
-    index_meta: &[IndexMetadata],
-    masks: PreFilterMasks,
-    metrics: &ExecutionPlanMetricsSet,
-    address_domain: bool,
-) -> Result<Arc<DatasetPreFilter>> {
-    let filter = prefilter_mask_future(
-        context,
-        partition,
-        prefilter_source,
-        masks.external_mask,
-        metrics,
-        ds.clone(),
-    )?;
-    let filter = translate_filter_in_domain(filter, ds.clone(), address_domain);
-    let overlay_block =
-        translate_overlay_block_in_domain(masks.overlay_block, &ds, address_domain).await?;
-    let mut prefilter =
-        DatasetPreFilter::new_with_filter_future_in_domain(ds, index_meta, filter, address_domain);
-    if let Some(overlay_block) = overlay_block {
-        prefilter = prefilter.with_overlay_block(overlay_block);
-    }
-    Ok(Arc::new(prefilter))
+    .boxed();
+    (Some(combined), None)
 }
 
 /// Build a prefilter restricted to `fragments` rather than to the union of
 /// `index_meta`'s fragment bitmaps. See
 /// [`DatasetPreFilter::new_restricted_to_fragments`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_prefilter_restricted_to_fragments(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
@@ -665,33 +662,6 @@ pub(crate) fn build_prefilter_restricted_to_fragments(
     fragments: RoaringBitmap,
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
-) -> Result<Arc<DatasetPreFilter>> {
-    let filter = prefilter_mask_future(
-        context,
-        partition,
-        prefilter_source,
-        masks.external_mask,
-        metrics,
-        ds.clone(),
-    )?;
-    let mut prefilter = DatasetPreFilter::new_restricted_to_fragments(ds, fragments, filter);
-    if let Some(overlay_block) = masks.overlay_block {
-        prefilter = prefilter.with_overlay_block(overlay_block);
-    }
-    Ok(Arc::new(prefilter))
-}
-
-/// Like [`build_prefilter_restricted_to_fragments`], with the same
-/// `address_domain` meaning as [`build_prefilter_in_domain`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_prefilter_restricted_to_fragments_in_domain(
-    context: Arc<datafusion::execution::TaskContext>,
-    partition: usize,
-    prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
-    fragments: RoaringBitmap,
-    masks: PreFilterMasks,
-    metrics: &ExecutionPlanMetricsSet,
     address_domain: bool,
 ) -> Result<Arc<DatasetPreFilter>> {
     let filter = prefilter_mask_future(
@@ -702,15 +672,10 @@ pub(crate) async fn build_prefilter_restricted_to_fragments_in_domain(
         metrics,
         ds.clone(),
     )?;
-    let filter = translate_filter_in_domain(filter, ds.clone(), address_domain);
-    let overlay_block =
-        translate_overlay_block_in_domain(masks.overlay_block, &ds, address_domain).await?;
-    let mut prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
-        ds,
-        fragments,
-        filter,
-        address_domain,
-    );
+    let (filter, overlay_block) =
+        translate_filters_in_domain(filter, masks.overlay_block, ds.clone(), address_domain);
+    let mut prefilter =
+        DatasetPreFilter::new_restricted_to_fragments(ds, fragments, filter, address_domain);
     if let Some(overlay_block) = overlay_block {
         prefilter = prefilter.with_overlay_block(overlay_block);
     }

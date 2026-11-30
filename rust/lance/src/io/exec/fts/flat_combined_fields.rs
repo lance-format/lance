@@ -466,6 +466,9 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                         // node, so it stays out of the corpus statistics.
                         PreFilterMasks::default(),
                         &metrics_set,
+                        // The flat path scores rows it scans from the dataset,
+                        // keyed by row id, not postings an index stores.
+                        false,
                     )?;
                     pre_filter.wait_for_ready().await?;
                     pre_filter.mask()
@@ -495,7 +498,9 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                 let fragment_mask = |fragments: roaring::RoaringBitmap| {
                     let ds = stats_mask_ds.clone();
                     async move {
-                        match DatasetPreFilter::create_restricted_deletion_mask(ds, fragments) {
+                        match DatasetPreFilter::create_restricted_deletion_mask(
+                            ds, fragments, false,
+                        ) {
                             Some(mask) => mask.await,
                             None => Ok(Arc::new(RowAddrMask::all_rows())),
                         }
