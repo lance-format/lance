@@ -2,7 +2,7 @@
 
 Compares Lance's default IVF k-means, hierarchical k-means whose nodes run
 Lloyd, with the same hierarchy running e-means (arXiv:2611.09501) at every
-node (`HierarchicalNodeAlgorithm::EMeans`). Both train through `train_kmeans`
+node (`KMeansAlgorithm::EMeans`). Both train through `train_kmeans`
 with the parameters Lance's IVF build uses: fan-out 16, 50 Lloyd iterations,
 balance factor 1 and `256 * k` training rows. e-means uses its defaults (3
 epochs, batch size and step from the paper's scaling laws) and ignores the

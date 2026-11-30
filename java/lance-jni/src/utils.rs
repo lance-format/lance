@@ -558,6 +558,7 @@ pub fn get_vector_index_params(
                         num_bits,
                         max_iters,
                         kmeans_redos,
+                        kmeans_algorithm: Default::default(),
                         codebook,
                         sample_rate,
                     })

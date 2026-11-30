@@ -42,7 +42,7 @@ use lance_arrow::FixedSizeListArrayExt;
 use lance_index::IndexType;
 use lance_index::vector::ivf::IvfBuildParams;
 // kmeans_algorithm: begin
-use lance_index::vector::kmeans::HierarchicalNodeAlgorithm;
+use lance_index::vector::kmeans::KMeansAlgorithm;
 // kmeans_algorithm: end
 use lance_index::vector::pq::PQBuildParams;
 use lance_linalg::distance::MetricType;
@@ -512,19 +512,20 @@ async fn build(flags: &Flags) {
 
     let mut ivf = IvfBuildParams::new(k);
     ivf.sample_rate = sample_rate;
-    // kmeans_algorithm: begin
-    ivf.kmeans_algorithm = match variant {
-        "lloyd" => Some(HierarchicalNodeAlgorithm::Lloyd),
-        // The default: e-means for L2.
-        "emeans" => None,
-        other => panic!("--variant {other}: this build runs lloyd or emeans"),
-    };
-    // kmeans_algorithm: end
-    let pq = PQBuildParams {
+    let mut pq = PQBuildParams {
         num_sub_vectors,
         num_bits: 8,
         ..Default::default()
     };
+    // kmeans_algorithm: begin
+    let algorithm = match variant {
+        "lloyd" => KMeansAlgorithm::Lloyd,
+        "emeans" => KMeansAlgorithm::EMeans(Default::default()),
+        other => panic!("--variant {other}: this build runs lloyd or emeans"),
+    };
+    ivf.kmeans_algorithm = algorithm.clone();
+    pq.kmeans_algorithm = algorithm;
+    // kmeans_algorithm: end
     let params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
 
     let uri = dir.join("data.lance");

@@ -60,19 +60,24 @@ use emeans::assign::NearestCentroid;
 use emeans::{EMeansParams, train_emeans};
 use profile::{Phase, Work};
 
-/// The clustering each node of hierarchical k-means runs to split its vectors
-/// into [`KMeansParams::hierarchical_k`] sub-clusters. The tree around the
-/// nodes (size-proportional quotas, sibling sub-trees trained in parallel,
+/// The clustering algorithm a k-means trainer runs.
+///
+/// In hierarchical k-means it is the clustering each node runs to split its
+/// vectors into [`KMeansParams::hierarchical_k`] sub-clusters. The tree around
+/// the nodes (size-proportional quotas, sibling sub-trees trained in parallel,
 /// leaves as member means, optional global refinement) is the same for both.
 #[derive(Debug, Clone, Default)]
-pub enum HierarchicalNodeAlgorithm {
+pub enum KMeansAlgorithm {
     /// Lloyd iterations bounded by [`KMeansParams::max_iters`] and
     /// [`KMeansParams::tolerance`], with [`KMeansParams::redos`] restarts.
     #[default]
     Lloyd,
     /// Mini-batch e-means, see [`emeans::train_emeans`]. Supports only the
-    /// L2 distance. Each node's seed is derived from [`KMeansParams::seed`],
-    /// so [`EMeansParams::seed`] is ignored.
+    /// L2 distance. It trains for [`EMeansParams::epochs`] and ignores
+    /// [`KMeansParams::max_iters`], [`KMeansParams::tolerance`] and
+    /// [`KMeansParams::redos`]. In hierarchical k-means, each node's seed is
+    /// derived from [`KMeansParams::seed`], so [`EMeansParams::seed`] is
+    /// ignored.
     EMeans(EMeansParams),
 }
 
@@ -120,7 +125,7 @@ pub struct KMeansParams {
 
     /// The clustering each node of the hierarchy runs. Default is Lloyd.
     /// Non-hierarchical training always runs Lloyd and ignores it.
-    pub hierarchical_node_algorithm: HierarchicalNodeAlgorithm,
+    pub hierarchical_node_algorithm: KMeansAlgorithm,
 
     /// Number of global Lloyd iterations run over the whole training sample after
     /// the hierarchical tree is built, with every centroid competing for every
@@ -171,7 +176,7 @@ impl Default for KMeansParams {
             distance_type: DistanceType::L2,
             balance_factor: 0.0,
             hierarchical_k: 16,
-            hierarchical_node_algorithm: HierarchicalNodeAlgorithm::default(),
+            hierarchical_node_algorithm: KMeansAlgorithm::default(),
             refine_iters: 0,
             seed: None,
             on_progress: None,
@@ -223,10 +228,7 @@ impl KMeansParams {
 
     /// Set the clustering each node of the hierarchy runs.
     /// See [`KMeansParams::hierarchical_node_algorithm`].
-    pub fn with_hierarchical_node_algorithm(
-        mut self,
-        algorithm: HierarchicalNodeAlgorithm,
-    ) -> Self {
+    pub fn with_hierarchical_node_algorithm(mut self, algorithm: KMeansAlgorithm) -> Self {
         self.hierarchical_node_algorithm = algorithm;
         self
     }
@@ -1778,10 +1780,8 @@ impl KMeans {
         drop(sample_phase);
         let train_phase = profile::phase(Phase::NodeTrain);
         let train = || match &params.hierarchical_node_algorithm {
-            HierarchicalNodeAlgorithm::Lloyd => {
-                Self::train_kmeans::<T, Algo>(&training, k, &node_params)
-            }
-            HierarchicalNodeAlgorithm::EMeans(emeans_params) => {
+            KMeansAlgorithm::Lloyd => Self::train_kmeans::<T, Algo>(&training, k, &node_params),
+            KMeansAlgorithm::EMeans(emeans_params) => {
                 let emeans_params = EMeansParams {
                     seed: node_params.seed,
                     ..emeans_params.clone()
@@ -2064,7 +2064,7 @@ impl KMeans {
             log::debug!("Using hierarchical clustering for k={}", k);
             if matches!(
                 params.hierarchical_node_algorithm,
-                HierarchicalNodeAlgorithm::EMeans(_)
+                KMeansAlgorithm::EMeans(_)
             ) && params.distance_type != DistanceType::L2
             {
                 return Err(ArrowError::InvalidArgumentError(format!(
@@ -2968,9 +2968,7 @@ mod tests {
             hierarchical_k: 2,
             ..Default::default()
         }
-        .with_hierarchical_node_algorithm(HierarchicalNodeAlgorithm::EMeans(
-            EMeansParams::default(),
-        ));
+        .with_hierarchical_node_algorithm(KMeansAlgorithm::EMeans(EMeansParams::default()));
 
         let kmeans = KMeans::new_with_params(&data, NUM_GROUPS, &params).unwrap();
         let mut first_components: Vec<f32> = kmeans
@@ -3077,20 +3075,20 @@ mod tests {
     /// Training a node on this thread only regroups chunks into jobs, so it
     /// yields the very centroids that training across the pool does.
     #[rstest]
-    #[case::lloyd(HierarchicalNodeAlgorithm::Lloyd)]
-    #[case::emeans(HierarchicalNodeAlgorithm::EMeans(EMeansParams::default()))]
-    fn test_training_on_this_thread_matches_pool(#[case] algorithm: HierarchicalNodeAlgorithm) {
+    #[case::lloyd(KMeansAlgorithm::Lloyd)]
+    #[case::emeans(KMeansAlgorithm::EMeans(EMeansParams::default()))]
+    fn test_training_on_this_thread_matches_pool(#[case] algorithm: KMeansAlgorithm) {
         let data = generate_random_array_with_seed::<Float32Type>(64 * 4096, [3; 32]);
         let data = FixedSizeListArray::try_new_from_values(data, 64).unwrap();
         let train = || match &algorithm {
-            HierarchicalNodeAlgorithm::Lloyd => {
+            KMeansAlgorithm::Lloyd => {
                 let params = KMeansParams {
                     seed: Some(5),
                     ..Default::default()
                 };
                 KMeans::new_with_params(&data, 16, &params).unwrap()
             }
-            HierarchicalNodeAlgorithm::EMeans(params) => {
+            KMeansAlgorithm::EMeans(params) => {
                 let params = EMeansParams {
                     seed: Some(5),
                     ..params.clone()
@@ -4111,9 +4109,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::lloyd(HierarchicalNodeAlgorithm::Lloyd)]
-    #[case::emeans(HierarchicalNodeAlgorithm::EMeans(EMeansParams::default()))]
-    fn test_hierarchical_kmeans_sorted_groups(#[case] node_algorithm: HierarchicalNodeAlgorithm) {
+    #[case::lloyd(KMeansAlgorithm::Lloyd)]
+    #[case::emeans(KMeansAlgorithm::EMeans(EMeansParams::default()))]
+    fn test_hierarchical_kmeans_sorted_groups(#[case] node_algorithm: KMeansAlgorithm) {
         const K: usize = 257; // Greater than 256 to trigger hierarchical clustering
         // Ordered groups include exactly K distinct vectors, so successful
         // hierarchical training must recover every group.
@@ -4147,15 +4145,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::lloyd(HierarchicalNodeAlgorithm::Lloyd)]
-    #[case::emeans(HierarchicalNodeAlgorithm::EMeans(EMeansParams::default()))]
-    #[case::emeans_fractional(HierarchicalNodeAlgorithm::EMeans(EMeansParams {
+    #[case::lloyd(KMeansAlgorithm::Lloyd)]
+    #[case::emeans(KMeansAlgorithm::EMeans(EMeansParams::default()))]
+    #[case::emeans_fractional(KMeansAlgorithm::EMeans(EMeansParams {
         epochs: 2.5,
         ..Default::default()
     }))]
-    fn test_hierarchical_kmeans_is_seeded_and_balanced(
-        #[case] node_algorithm: HierarchicalNodeAlgorithm,
-    ) {
+    fn test_hierarchical_kmeans_is_seeded_and_balanced(#[case] node_algorithm: KMeansAlgorithm) {
         const DIM: usize = 16;
         const K: usize = 300;
         let data = skewed_training_data(K * 32, DIM);
@@ -4198,9 +4194,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::lloyd(HierarchicalNodeAlgorithm::Lloyd)]
-    #[case::emeans(HierarchicalNodeAlgorithm::EMeans(EMeansParams::default()))]
-    fn test_hierarchical_refinement_lowers_loss(#[case] node_algorithm: HierarchicalNodeAlgorithm) {
+    #[case::lloyd(KMeansAlgorithm::Lloyd)]
+    #[case::emeans(KMeansAlgorithm::EMeans(EMeansParams::default()))]
+    fn test_hierarchical_refinement_lowers_loss(#[case] node_algorithm: KMeansAlgorithm) {
         const DIM: usize = 16;
         const K: usize = 300;
         let data = skewed_training_data(K * 16, DIM);
@@ -4231,7 +4227,7 @@ mod tests {
         const DIM: usize = 16;
         const K: usize = 300;
         let data = skewed_training_data(K * 32, DIM);
-        let loss_of = |node_algorithm: HierarchicalNodeAlgorithm| {
+        let loss_of = |node_algorithm: KMeansAlgorithm| {
             let params = KMeansParams {
                 hierarchical_node_algorithm: node_algorithm,
                 seed: Some(42),
@@ -4242,8 +4238,8 @@ mod tests {
                 .compute_loss(&data)
                 .unwrap()
         };
-        let lloyd = loss_of(HierarchicalNodeAlgorithm::Lloyd);
-        let emeans = loss_of(HierarchicalNodeAlgorithm::EMeans(EMeansParams::default()));
+        let lloyd = loss_of(KMeansAlgorithm::Lloyd);
+        let emeans = loss_of(KMeansAlgorithm::EMeans(EMeansParams::default()));
         assert!(
             emeans <= lloyd * 1.02,
             "hierarchical e-means loss {emeans} exceeds Lloyd loss {lloyd}"
@@ -4255,7 +4251,7 @@ mod tests {
         let data = skewed_training_data(300 * 4, 4);
         let params = KMeansParams {
             distance_type: DistanceType::Dot,
-            hierarchical_node_algorithm: HierarchicalNodeAlgorithm::EMeans(EMeansParams::default()),
+            hierarchical_node_algorithm: KMeansAlgorithm::EMeans(EMeansParams::default()),
             ..Default::default()
         };
         let err = KMeans::new_with_params(&data, 300, &params).unwrap_err();

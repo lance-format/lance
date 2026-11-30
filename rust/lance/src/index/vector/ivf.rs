@@ -79,8 +79,7 @@ use lance_index::vector::hnsw::HnswMetadata;
 use lance_index::vector::hnsw::builder::HNSW_METADATA_KEY;
 use lance_index::vector::ivf::storage::IVF_METADATA_KEY;
 use lance_index::vector::ivf::storage::IvfModel;
-use lance_index::vector::kmeans::emeans::EMeansParams;
-use lance_index::vector::kmeans::{HierarchicalNodeAlgorithm, KMeans, KMeansParams};
+use lance_index::vector::kmeans::{KMeans, KMeansAlgorithm, KMeansParams};
 use lance_index::vector::pq::storage::{
     PQ_METADATA_KEY, ProductQuantizationMetadata, ProductQuantizationStorage, transpose,
 };
@@ -1738,6 +1737,18 @@ pub(crate) enum SampleLoss {
     Skip,
 }
 
+/// e-means supports only L2, which cosine training reaches by normalizing.
+fn validate_kmeans_algorithm(params: &IvfBuildParams, metric_type: MetricType) -> Result<()> {
+    if matches!(params.kmeans_algorithm, KMeansAlgorithm::EMeans(_))
+        && !matches!(metric_type, MetricType::L2 | MetricType::Cosine)
+    {
+        return Err(Error::invalid_input(format!(
+            "IVF kmeans_algorithm e-means supports only the l2 and cosine metrics, got {metric_type}"
+        )));
+    }
+    Ok(())
+}
+
 /// [`build_ivf_model`] that measures the training loss only when
 /// `sample_loss` asks for it. Streaming training always reports its loss.
 #[allow(clippy::too_many_arguments)]
@@ -1765,6 +1776,7 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
         }
         return Ok(IvfModel::new(centroids.clone(), None));
     }
+    validate_kmeans_algorithm(params, metric_type)?;
     let sample_size_hint = num_partitions * params.sample_rate;
 
     if let Some(streaming_sample_rate) = params.streaming_sample_rate {
@@ -1932,6 +1944,7 @@ async fn train_ivf_model_from_sample_with_loss(
             metric_type
         )));
     }
+    validate_kmeans_algorithm(params, metric_type)?;
     if let Some(centroids) = &params.centroids {
         if !params.retrain {
             return Err(Error::invalid_input(
@@ -3488,15 +3501,9 @@ where
             let _ = progress_tx.send(total);
         })
     };
-    // e-means supports only L2, which cosine training reaches by normalizing.
-    let node_algorithm = match (&params.kmeans_algorithm, metric_type) {
-        (Some(algorithm), _) => algorithm.clone(),
-        (None, MetricType::L2) => HierarchicalNodeAlgorithm::EMeans(EMeansParams::default()),
-        (None, _) => HierarchicalNodeAlgorithm::Lloyd,
-    };
     let kmeans_params = KMeansParams::new(centroids, params.max_iters as u32, REDOS, metric_type)
         .with_balance_factor(1.0)
-        .with_hierarchical_node_algorithm(node_algorithm)
+        .with_hierarchical_node_algorithm(params.kmeans_algorithm.clone())
         .with_on_progress(on_progress);
     let kmeans = lance_index::vector::kmeans::train_kmeans::<T>(
         data,
@@ -7274,6 +7281,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn train_ivf_from_sample_defaults_to_lloyd_and_rejects_emeans_for_dot() {
+        let sample = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]),
+            2,
+        )
+        .unwrap();
+        let lloyd = IvfBuildParams::new(1);
+        train_ivf_model_from_sample(sample.clone(), MetricType::Dot, &lloyd, noop_progress())
+            .await
+            .unwrap();
+        let params = IvfBuildParams {
+            kmeans_algorithm: KMeansAlgorithm::EMeans(Default::default()),
+            ..lloyd
+        };
+        let error = train_ivf_model_from_sample(sample, MetricType::Dot, &params, noop_progress())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("e-means supports only the l2 and cosine metrics, got dot"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn train_ivf_from_sample_retrains_initial_centroids() {
         let sample = FixedSizeListArray::try_new_from_values(
             Float32Array::from(vec![3.0, 4.0, 5.0, 6.0]),
@@ -7306,11 +7340,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::lloyd(Some(HierarchicalNodeAlgorithm::Lloyd))]
-    #[case::default(None)]
+    #[case::lloyd(KMeansAlgorithm::Lloyd)]
+    #[case::emeans(KMeansAlgorithm::EMeans(Default::default()))]
     #[tokio::test]
     async fn train_ivf_from_sample_retrains_many_initial_centroids(
-        #[case] kmeans_algorithm: Option<HierarchicalNodeAlgorithm>,
+        #[case] kmeans_algorithm: KMeansAlgorithm,
     ) {
         // Above 256 partitions, training without seeds would build a hierarchy;
         // supplied seeds must still get exactly one Lloyd update.

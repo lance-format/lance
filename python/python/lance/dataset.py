@@ -4301,10 +4301,13 @@ class LanceDataset(pa.dataset.Dataset):
             coreset training. Each pass loads at most
             ``num_partitions * streaming_sample_rate`` raw vectors at a time.
         kmeans_algorithm : str, optional
-            The clustering each node of hierarchical IVF k-means runs when more
-            than 256 partitions are trained: ``"emeans"`` or ``"lloyd"``. Defaults
-            to e-means for ``l2`` and ``cosine`` and Lloyd for ``dot``; e-means
-            does not support ``dot``. Streaming training always runs Lloyd.
+            The clustering that trains IVF centroids and PQ codebooks:
+            ``"lloyd"`` (the default) or ``"emeans"``. e-means supports only
+            ``l2`` and ``cosine``, and ignores ``max_iters``. IVF uses it at each
+            node of hierarchical k-means, when more than 256 partitions are
+            trained from a sample; streaming training and retraining from
+            ``ivf_centroids`` always run Lloyd. PQ uses it for codebooks trained
+            from scratch on at least 16 rows per code.
         kwargs :
             Parameters passed to the index building process.
 

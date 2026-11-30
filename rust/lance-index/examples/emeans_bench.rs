@@ -46,8 +46,7 @@ use arrow_array::types::Float32Type;
 use lance_index::vector::kmeans::emeans::{BatchSize, EMeansParams};
 use lance_index::vector::kmeans::profile;
 use lance_index::vector::kmeans::{
-    HierarchicalNodeAlgorithm, KMeansAlgoFloat, KMeansParams, compute_partitions_with_dists,
-    train_kmeans,
+    KMeansAlgoFloat, KMeansAlgorithm, KMeansParams, compute_partitions_with_dists, train_kmeans,
 };
 use lance_linalg::distance::DistanceType;
 use lance_linalg::distance::l2::l2_distance_batch_into;
@@ -382,8 +381,8 @@ fn main() {
     );
 
     let node_algorithm = match args.node_algorithm.as_str() {
-        "lloyd" => HierarchicalNodeAlgorithm::Lloyd,
-        "emeans" => HierarchicalNodeAlgorithm::EMeans(EMeansParams {
+        "lloyd" => KMeansAlgorithm::Lloyd,
+        "emeans" => KMeansAlgorithm::EMeans(EMeansParams {
             epochs: args.epochs,
             batch_size: BatchSize::Law {
                 scale: args.batch_scale,
