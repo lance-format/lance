@@ -26,7 +26,7 @@ use super::managed::{field_contains_blob, managed_references};
 use crate::dataset::optimize::BlobV2BatchRewritePlan;
 use crate::dataset::{Dataset, deep_clone_copy_parallelism_for_stores};
 
-pub(crate) type BlobCopies = HashMap<(Option<u32>, String), String>;
+pub type BlobCopies = HashMap<(Option<u32>, String), String>;
 
 fn replace_array(copies: &BlobCopies, field: &Field, array: ArrayRef) -> Result<ArrayRef> {
     if !field_contains_blob(field) {
@@ -245,7 +245,7 @@ async fn copy_managed_blobs(
         .await
 }
 
-pub(crate) async fn prepare_blob_columns(
+pub async fn prepare_blob_columns(
     source: &Dataset,
     store: &ObjectStore,
     base: &Path,
@@ -255,7 +255,7 @@ pub(crate) async fn prepare_blob_columns(
     copy_managed_blobs(source, store, base, references, parallelism).await
 }
 
-pub(crate) async fn rewrite_copied_blob_columns(
+pub async fn rewrite_copied_blob_columns(
     source: Arc<Dataset>,
     store: Arc<ObjectStore>,
     base: Path,
