@@ -3464,6 +3464,7 @@ async fn test_quantized_refinement_cache_snapshot_identity(#[case] change: fn(&m
         dist_q_c: 0.0,
         approx_mode: ApproxMode::Normal,
         rq_graph_scoring: Default::default(),
+        segment_ef: Default::default(),
     };
     let options = QuantizedRefinementOptions {
         result_count: 10,
@@ -3617,6 +3618,7 @@ async fn check_hnsw_sq_candidates(
                 maximum_nprobes: Some(2),
                 search_effort: 0.5,
                 ef: Some(ef),
+                segment_ef: Default::default(),
                 refine_factor: None,
                 metric_type: Some(DistanceType::L2),
                 use_index: true,
