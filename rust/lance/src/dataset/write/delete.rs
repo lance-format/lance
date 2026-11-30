@@ -380,10 +380,11 @@ impl RetryExecutor for DeleteJob {
     }
 }
 
-/// Legacy `&mut Dataset` entry point. [`Dataset::delete`] delegates here.
+/// Legacy delete function.
 ///
-/// Runs through [`DeleteBuilder`], so commit conflicts are retried with that
-/// builder's default settings.
+/// Uses [`DeleteBuilder`]'s default retry settings. On a retryable commit
+/// conflict, the delete re-evaluates the predicate on the latest version of the
+/// same branch.
 pub async fn delete(ds: &mut Dataset, predicate: &str) -> Result<DeleteResult> {
     let dataset = Arc::new(ds.clone());
     let result = DeleteBuilder::new(dataset, predicate).execute().await?;
