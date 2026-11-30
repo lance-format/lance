@@ -19,6 +19,7 @@ use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::transaction::action::ApplyError;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
     has_writer_placed_lineage, validate_non_reusable_field_id_transition, validate_operation,
@@ -84,14 +85,16 @@ pub(super) async fn build_config_for_attempt(
     Ok(config)
 }
 
-/// `error`, which applying `staged` to the latest version, `latest`, raised,
-/// as the commit reports it.
+/// `error`, the [`ApplyError::Rejected`] applying `staged` to the latest
+/// version, `latest`, raised, as the commit reports it.
 ///
-/// An action set that fails to apply on the latest version after it applied
-/// on its own read version failed because of what committed in between: a
-/// fragment or field it names is gone, or a name it adds is now taken. That
-/// is a conflict to retry, not invalid input. A set that fails on its read
-/// version too was malformed to begin with, and keeps its error.
+/// An action set the latest version rejects after its own read version
+/// accepted it failed because of what committed in between: a fragment or
+/// field it names is gone, a name it adds is now taken, or the schema it
+/// publishes no longer holds. That is a conflict to retry, not invalid input.
+/// A set that fails on its read version too was malformed to begin with, and
+/// keeps its error. A replay that cannot be prepared reports why, since the
+/// set was never evaluated.
 #[allow(clippy::too_many_arguments)]
 async fn classify_failed_apply(
     error: Error,
@@ -103,10 +106,7 @@ async fn classify_failed_apply(
     latest: u64,
     index_hook: Option<&dyn CommitIndexHook>,
 ) -> Error {
-    if !matches!(staged.operation, Operation::CompositeOperation(_)) {
-        return error;
-    }
-    let Ok(prepared) = prepare_attempt(
+    let prepared = match prepare_attempt(
         read,
         staged,
         build_config,
@@ -114,8 +114,9 @@ async fn classify_failed_apply(
         index_hook,
     )
     .await
-    else {
-        return error;
+    {
+        Ok(prepared) => prepared,
+        Err(prepare_error) => return prepare_error,
     };
     let applies_at_read_version = staged
         .build_manifest_prepared(
@@ -1058,20 +1059,18 @@ async fn commit_transaction_inner(
                     hooks.index,
                 )
                 .await?;
-                let built = attempt_transaction.build_manifest_prepared(
+                let built = attempt_transaction.build_manifest_prepared_or_apply_error(
                     Some(dataset.manifest.as_ref()),
                     prepared,
                     transaction_file,
                     &attempt_build_config,
                     read_version_state,
-                );
+                )?;
                 // Boxed whole, the failed build's error included, so nothing
                 // it holds sits in the commit future across the await.
                 let built = match built {
-                    Err(error)
-                        if matches!(error, Error::InvalidInput { .. })
-                            && dataset.manifest.version
-                                != read_version_dataset.manifest.version =>
+                    Err(ApplyError::Rejected(error))
+                        if dataset.manifest.version != read_version_dataset.manifest.version =>
                     {
                         Err(Box::pin(classify_failed_apply(
                             error,
@@ -1085,7 +1084,7 @@ async fn commit_transaction_inner(
                         ))
                         .await)
                     }
-                    built => built,
+                    built => built.map_err(Error::from),
                 };
                 let (manifest, mut indices) = built?;
                 finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
