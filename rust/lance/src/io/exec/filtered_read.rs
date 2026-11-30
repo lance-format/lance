@@ -49,6 +49,7 @@ use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID, ROW_ID_FIELD,
     ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection,
 };
+use lance_datafusion::chunker::StrictBatchSizeStream;
 use lance_datafusion::planner::Planner;
 use lance_datafusion::utils::{
     DECODE_TIME_METRIC, ExecutionPlanMetricsSetExt, FRAGMENTS_SCANNED_METRIC,
@@ -83,8 +84,11 @@ use crate::dataset::scanner::{
 };
 use crate::dataset::versions;
 
+use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
-use super::utils::{IoMetrics, estimated_bytes_per_row, estimated_total_byte_size};
+use super::utils::{
+    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
+};
 
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
 type MaterializedReadBatchesFut =
@@ -183,6 +187,7 @@ struct ScopedFragmentRead {
     // `projection` plus the columns the filter needs
     read_projection: Arc<Projection>,
     with_deleted_rows: bool,
+    fragment_id_column: Option<FragmentIdColumn>,
     batch_size: u32,
     file_reader_options: Option<FileReaderOptions>,
     // An in-memory filter to apply after reading the fragment (whatever couldn't be
@@ -642,6 +647,7 @@ impl FilteredReadStream {
                 &crate::dataset::blob::blob_v2_descriptor_schema(&options.projection.to_schema()),
             ))
         };
+        let output_schema = options.with_fragment_id_schema(output_schema);
         // Get scan_range_after_filter from the plan
         let scan_range_after_filter = plan.scan_range_after_filter.clone();
 
@@ -1099,6 +1105,7 @@ impl FilteredReadStream {
                     projection: projection.clone(),
                     read_projection,
                     with_deleted_rows: options.with_deleted_rows,
+                    fragment_id_column: options.fragment_id_column.clone(),
                     batch_size: default_batch_size,
                     file_reader_options: options.file_reader_options.clone(),
                     physical_filter,
@@ -1667,6 +1674,8 @@ impl FilteredReadStream {
         fragment_read_task.ranges.sort_by_key(|r| r.start);
 
         let physical_filter = fragment_read_task.physical_filter;
+        let fragment_id = fragment_read_task.fragment.id();
+        let fragment_id_column = fragment_read_task.fragment_id_column;
 
         // We are going to count the fragment as scanned on the first batch we
         // read. This might miss empty fragments, but we assume that wouldn't be
@@ -1730,13 +1739,18 @@ impl FilteredReadStream {
             .map(|(batch_fut, args)| Self::wrap_with_filter(batch_fut, args.0, args.1))
             .map(move |batch_fut_result| {
                 let batch_fut = batch_fut_result?;
+                let fragment_id_column = fragment_id_column.clone();
                 Ok(batch_fut
-                    .and_then(move |batch| {
-                        futures::future::ready(if let Some(budget) = batch_size_bytes {
+                    .and_then(move |mut batch| async move {
+                        if let Some(column) = fragment_id_column {
+                            let tagged = column.add_to_batch(batch.batch(), fragment_id)?;
+                            batch = batch.with_batch(tagged);
+                        }
+                        if let Some(budget) = batch_size_bytes {
                             batch.split_by_bytes((budget * 2) as usize)
                         } else {
                             Ok(vec![batch])
-                        })
+                        }
                     })
                     .boxed())
             });
@@ -1952,6 +1966,7 @@ pub struct FilteredReadOptions {
     pub scan_range_after_filter: Option<Range<u64>>,
     /// Include deleted rows in the scan; they are returned with a null row id
     pub with_deleted_rows: bool,
+    pub(crate) fragment_id_column: Option<FragmentIdColumn>,
     /// The maximum number of rows per batch
     pub batch_size: Option<u32>,
     /// File reader options to use when reading data files.
@@ -2008,6 +2023,7 @@ impl FilteredReadOptions {
             scan_range_before_filter: None,
             scan_range_after_filter: None,
             with_deleted_rows: false,
+            fragment_id_column: None,
             batch_size: None,
             file_reader_options: None,
             fragment_readahead: None,
@@ -2024,6 +2040,13 @@ impl FilteredReadOptions {
             threading_mode: FilteredReadThreadingMode::OnePartitionMultipleThreads(
                 get_num_compute_intensive_cpus(),
             ),
+        }
+    }
+
+    fn with_fragment_id_schema(&self, schema: SchemaRef) -> SchemaRef {
+        match &self.fragment_id_column {
+            Some(column) => Arc::new(column.add_to_schema(&schema)),
+            None => schema,
         }
     }
 
@@ -2801,7 +2824,8 @@ impl FilteredReadExec {
                 ));
             }
         }
-        let output_schema = public_blob_v2_binary_projection_schema(&options.projection);
+        let output_schema = options
+            .with_fragment_id_schema(public_blob_v2_binary_projection_schema(&options.projection));
         let bytes_per_row = estimated_bytes_per_row(
             output_schema.as_ref(),
             dataset.schema(),
@@ -3144,6 +3168,21 @@ impl FilteredReadExec {
         let carried_schema =
             Self::carried_schema(source.plan.schema().as_ref(), &self.options.projection);
         let output_schema = self.schema();
+        let fixed_row_limit = source
+            .read_options
+            .file_reader_options
+            .as_ref()
+            .and_then(|options| options.batch_size_bytes)
+            .zip(self.bytes_per_row)
+            .filter(|_| {
+                versions::supports_byte_bounded_decode(
+                    dataset.manifest().data_storage_format.lance_file_format(),
+                ) && output_schema
+                    .fields()
+                    .iter()
+                    .all(|field| schema_fixes_width(field.data_type()))
+            })
+            .map(|(bytes, width)| ((bytes as f64 / width) as usize).max(1));
         let metrics = self.metrics.clone();
         let materialization_context = self.materialization_context.clone();
 
@@ -3161,7 +3200,7 @@ impl FilteredReadExec {
                 partition,
                 materialization_context,
             ));
-            Ok::<_, DataFusionError>(row_stream_read.apply(input_stream))
+            Ok::<_, DataFusionError>(row_stream_read.apply(input_stream, fixed_row_limit))
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -3714,6 +3753,7 @@ impl RowStreamRead {
     fn apply(
         self: Arc<Self>,
         input: SendableRecordBatchStream,
+        fixed_row_limit: Option<usize>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let batch_target_rows = self
             .source
@@ -3723,7 +3763,14 @@ impl RowStreamRead {
             .unwrap_or_else(|| get_default_batch_size().unwrap_or(BATCH_SIZE_FALLBACK));
         let on_result = self.clone();
         let on_done = self.clone();
-        coalesce_batches(input, batch_target_rows)
+        // Bound the number of input keys before fetching and concatenating their
+        // columns. A row-only coalescer passes large input batches through whole.
+        let batches = if let Some(rows) = fixed_row_limit.filter(|&rows| rows < batch_target_rows) {
+            StrictBatchSizeStream::new(input, rows).left_stream()
+        } else {
+            coalesce_batches(input, batch_target_rows).right_stream()
+        };
+        batches
             .enumerate()
             .map(move |(batch_index, batch)| {
                 let batch = batch?;
@@ -4073,7 +4120,9 @@ impl ExecutionPlan for FilteredReadExec {
 
         // Need to add in filter columns even though they aren't part of the projection
         let (read_projection, physical_filter) = self.options.plan_filter(filter)?;
-        let read_schema = public_blob_v2_binary_projection_schema(&read_projection);
+        let read_schema = self
+            .options
+            .with_fragment_id_schema(public_blob_v2_binary_projection_schema(&read_projection));
 
         let mock_input = Arc::new(Self::try_new(
             self.dataset.clone(),

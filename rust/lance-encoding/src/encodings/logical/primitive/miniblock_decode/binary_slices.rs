@@ -3,15 +3,20 @@
 
 use std::{borrow::Cow, sync::Arc};
 
+use bytes::Bytes;
 use lance_core::{Error, Result};
 
-use super::{ChunkInstructions, MINIBLOCK_ALIGNMENT, MiniBlockScheduler, StructuralPageScheduler};
+use super::{
+    ChunkInstructions, DecodeMiniBlockTask, MINIBLOCK_ALIGNMENT, MiniBlockScheduler,
+    StructuralPageScheduler, Words, build_chunk_index,
+};
 use crate::{
     EncodingsIo,
+    buffer::LanceBuffer,
     compression::{DefaultDecompressionStrategy, MiniBlockDecompressor},
     decoder::{PageEncoding, PageInfo},
     encodings::physical::binary::{BinaryMiniBlockDecompressor, PreparedBinaryValue},
-    format::metadata::{compressive_encoding::Compression, page_layout::Layout},
+    format::metadata::{RepDefLayer, compressive_encoding::Compression, page_layout::Layout},
 };
 
 // Match the bounded offset-table fast path below. Large metadata keeps the
@@ -19,6 +24,80 @@ use crate::{
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
 
 impl MiniBlockScheduler {
+    /// Check whether all values in a captured all-valid Flat32 binary page fit a byte limit.
+    /// The supplied buffers must correspond to the page's chunk index and data respectively.
+    /// Returns `None` for unsupported layouts, incomplete buffers or invalid offsets.
+    /// A validated chunk with an oversized value can establish `Some(false)` early.
+    /// This inspects only the supplied bytes and never schedules a read.
+    pub fn binary_widths_from_buffers(
+        page: &PageInfo,
+        metadata: Bytes,
+        data: Bytes,
+        limit: usize,
+    ) -> Option<bool> {
+        let PageEncoding::Structural(encoding) = &page.encoding else {
+            return None;
+        };
+        let Some(Layout::MiniBlockLayout(layout)) = &encoding.layout else {
+            return None;
+        };
+        if layout.rep_compression.is_some()
+            || layout.def_compression.is_some()
+            || layout.dictionary.is_some()
+            || layout.repetition_index_depth != 0
+            || layout.layers != [RepDefLayer::RepdefAllValidItem as i32]
+            || layout.num_items != page.num_rows
+            || page.num_rows == 0
+            || layout.num_buffers != 1
+        {
+            return None;
+        }
+        let Some(Compression::Variable(variable)) = &layout.value_compression.as_ref()?.compression
+        else {
+            return None;
+        };
+        // Other offset codecs may require additional buffers or decompression.
+        if !matches!(
+            &variable.offsets.as_ref()?.compression,
+            Some(Compression::Flat(_))
+        ) {
+            return None;
+        }
+        let decoder = BinaryMiniBlockDecompressor::from_variable(variable).ok()?;
+        let &[(_, metadata_len), (_, data_len)] = page.buffer_offsets_and_sizes.as_ref() else {
+            return None;
+        };
+        if metadata.len() as u64 != metadata_len || data.len() as u64 != data_len {
+            return None;
+        }
+        let words = Words::from_bytes(metadata, layout.has_large_chunk).ok()?;
+        let index = build_chunk_index(&words, page.num_rows, 0, data_len, None, 0).ok()?;
+        let data = LanceBuffer::from_bytes(data, 1);
+        for chunk in 0..index.num_chunks() {
+            let range = index.byte_range(chunk);
+            // build_chunk_index validates all chunk sizes against the captured data length.
+            let bytes =
+                data.slice_with_length(range.start as usize, (range.end - range.start) as usize);
+            let sections = DecodeMiniBlockTask::split_miniblock_chunk(
+                &bytes,
+                false,
+                false,
+                1,
+                layout.has_large_chunk,
+            )
+            .ok()?;
+            let fits = decoder.observed_widths_fit(
+                sections.value_buffers.first()?,
+                index.items_in_chunk(chunk),
+                limit,
+            )?;
+            if !fits {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// Locate one flat binary value without reading its payload.
     ///
     /// Returns `None` for unsupported layouts or metadata outside the bounded
@@ -244,13 +323,11 @@ impl MiniBlockScheduler {
 mod tests {
     use std::{ops::Range, sync::Mutex};
 
-    use bytes::Bytes;
     use futures::{FutureExt, future::BoxFuture};
     use rstest::rstest;
 
     use super::*;
     use crate::{
-        buffer::LanceBuffer,
         compression_config::CompressionFieldParams,
         data::{BlockInfo, DataBlock, VariableWidthBlock},
         encodings::{
@@ -386,6 +463,42 @@ mod tests {
             },
             values,
         )
+    }
+
+    #[rstest]
+    fn observed_binary_widths_validate_captured_chunks(#[values(false, true)] wide: bool) {
+        let (mut page, file, values) = page_fixture(32, wide, false, 12);
+        let PageEncoding::Structural(metadata::PageLayout {
+            layout: Some(Layout::MiniBlockLayout(layout)),
+        }) = &mut page.encoding
+        else {
+            unreachable!()
+        };
+        layout.layers = vec![RepDefLayer::RepdefAllValidItem as i32];
+        let metadata = file.bytes.slice(32..if wide { 36 } else { 34 });
+        let chunk = file.bytes.slice(128..);
+        let check = |index: Bytes, data: Bytes, limit| {
+            MiniBlockScheduler::binary_widths_from_buffers(&page, index, data, limit)
+        };
+        assert_eq!(check(metadata.clone(), chunk.clone(), 12), Some(true));
+        assert_eq!(
+            check(metadata.clone(), chunk.clone(), values[0].len() - 1),
+            Some(false)
+        );
+        assert_eq!(check(metadata.slice(1..), chunk.clone(), 12), None);
+        assert_eq!(check(metadata.clone(), chunk.slice(1..), 12), None);
+        let mut malformed = chunk.to_vec();
+        // The first embedded offset must end past the complete table.
+        malformed[MINIBLOCK_ALIGNMENT..MINIBLOCK_ALIGNMENT + 4].fill(0);
+        assert_eq!(check(metadata.clone(), malformed.into(), 12), None);
+        let mut malformed = chunk.to_vec();
+        // The middle endpoint would suggest a long value, but lies outside this chunk.
+        malformed[MINIBLOCK_ALIGNMENT + 4..MINIBLOCK_ALIGNMENT + 8].fill(0xff);
+        assert_eq!(check(metadata.clone(), malformed.into(), 12), None);
+        // A nonzero final count must match the actual page row count.
+        let mut bad_index = metadata.to_vec();
+        bad_index[0] |= 3;
+        assert_eq!(check(bad_index.into(), chunk, 12), None);
     }
 
     #[rstest]

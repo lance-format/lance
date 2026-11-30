@@ -4237,7 +4237,6 @@ version = "16.0.0-beta.5"
 dependencies = [
  "arrayref",
  "crunchy",
- "paste",
  "seq-macro",
 ]
 
