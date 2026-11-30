@@ -3,7 +3,7 @@
 
 //! Mint a new base path.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
 use super::{Coordinate, Footprint};
 use crate::format::{BasePath, pb, pb_actions};
@@ -35,7 +35,7 @@ impl AddBase {
         &self.base
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let id = state.mint_base(self.local)?;
 
         // Two separate uniqueness rules, reported separately: a caller that
@@ -44,7 +44,7 @@ impl AddBase {
             // Only a name that is actually set: the name is an optional alias,
             // and the format puts no uniqueness rule on its absence.
             if let Some(conflicting) = state.bases().find(|base| base.name.as_ref() == Some(name)) {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "a base path named {:?} already exists (id {}, at '{}'); base names are \
                      unique within a dataset",
                     name, conflicting.id, conflicting.path
@@ -52,7 +52,7 @@ impl AddBase {
             }
         }
         if let Some(conflicting) = state.bases().find(|base| base.path == self.base.path) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "a base path at '{}' already exists (id {}, named {:?}); base locations \
                  are unique within a dataset",
                 self.base.path, conflicting.id, conflicting.name

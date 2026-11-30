@@ -3,7 +3,7 @@
 
 //! Restamp the row-version metadata of rows rewritten in place.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::row_selection::{reject_repeated_fragments, row_selections_from_proto};
 use super::{Coordinate, Footprint, Ref, RowSelection, SelectedRows};
 use crate::format::pb_actions;
@@ -74,9 +74,9 @@ impl RefreshRowVersionMetadata {
         &self.rows
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         if !self.rows.is_empty() && !state.uses_stable_row_ids() {
-            return Err(Error::invalid_input(
+            return Err(ApplyError::rejected(
                 "RefreshRowVersionMetadata restamps the per-row version sequences, which only \
                  exist on a dataset using stable row ids",
             ));
@@ -92,7 +92,8 @@ impl RefreshRowVersionMetadata {
                     refresh_row_latest_update_meta_for_full_frag_rewrite_cols(
                         fragment,
                         new_version,
-                    )?;
+                    )
+                    .map_err(ApplyError::Internal)?;
                 }
                 SelectedRows::Offsets(offsets) => {
                     let Some(max_offset) = offsets.max() else {
@@ -100,14 +101,14 @@ impl RefreshRowVersionMetadata {
                         continue;
                     };
                     let physical_rows = fragment.physical_rows.ok_or_else(|| {
-                        Error::invalid_input(format!(
+                        ApplyError::rejected(format!(
                             "RefreshRowVersionMetadata selects row offsets of fragment \
                              {fragment_id}, which does not record its physical row count, so \
                              the offsets cannot be checked; select the full fragment instead"
                         ))
                     })?;
                     if max_offset as usize >= physical_rows {
-                        return Err(Error::invalid_input(format!(
+                        return Err(ApplyError::rejected(format!(
                             "RefreshRowVersionMetadata selects row offset {max_offset} of \
                              fragment {fragment_id}, which has {physical_rows} physical rows"
                         )));
@@ -123,7 +124,8 @@ impl RefreshRowVersionMetadata {
                         // The version scans read for a row with no sequence.
                         1,
                         spilled,
-                    )?;
+                    )
+                    .map_err(ApplyError::Unsupported)?;
                 }
             }
             state.note_restamp(fragment_id);

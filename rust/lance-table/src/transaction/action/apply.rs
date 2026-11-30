@@ -44,13 +44,52 @@ use crate::transaction::manifest_build::{apply_range_segments, check_blob_nestin
 use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragments_valid};
 use crate::transaction::{FragReuseUpdate, LogicalIndexSegments, ReadVersionState, Transaction};
 use lance_core::datatypes::{Field, Schema};
-use lance_core::{Error, Result, is_system_column};
+use lance_core::{Error, is_system_column};
 use roaring::RoaringTreemap;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
 mod frag_reuse_history;
+
+/// Why an action set failed to apply.
+///
+/// Apply runs on state the commit path loaded ahead of it and does no IO, so
+/// nearly every failure is a [`Self::Rejected`]: the actions do not fit the
+/// version they were applied to. Each variant holds the error the caller
+/// sees, which [`From`] hands over unchanged.
+#[derive(Debug)]
+pub enum ApplyError {
+    /// The actions do not fit the table state they were applied to. Applied
+    /// to another version, they might.
+    Rejected(Error),
+    /// The table uses a format or feature this version of Lance cannot
+    /// maintain.
+    Unsupported(Error),
+    /// Apply was handed state its caller should have ruled out, or found the
+    /// committed table unreadable.
+    Internal(Error),
+}
+
+impl ApplyError {
+    /// A rejection reported as [`Error::InvalidInput`].
+    #[track_caller]
+    pub(super) fn rejected(message: impl Into<String>) -> Self {
+        Self::Rejected(Error::invalid_input(message))
+    }
+}
+
+impl From<ApplyError> for Error {
+    fn from(error: ApplyError) -> Self {
+        match error {
+            ApplyError::Rejected(error)
+            | ApplyError::Unsupported(error)
+            | ApplyError::Internal(error) => error,
+        }
+    }
+}
+
+pub(super) type ApplyResult<T> = std::result::Result<T, ApplyError>;
 
 /// The field id written into a data file's field list once the file no longer
 /// backs that field. A file whose every slot is tombstoned is dropped.
@@ -77,17 +116,17 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
         frag_reuse: &FragReuseUpdate,
-    ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+    ) -> ApplyResult<(Manifest, Vec<IndexMetadata>)> {
         // No `migration_next_row_id` escape, unlike the legacy guard in
         // `build_manifest_with_read_version`: `migrate_to_stable_row_ids`
         // activates the flag with an `Operation::Merge`, so an action set
         // never carries that watermark.
         if config.use_stable_row_ids() && !current_manifest.uses_stable_row_ids() {
-            return Err(Error::not_supported_source(
+            return Err(ApplyError::Unsupported(Error::not_supported_source(
                 "This dataset was not created with the stable row ids feature.  Please run \
                  `migrate_to_stable_row_ids` before attempting to use stable row ids"
                     .into(),
-            ));
+            )));
         }
 
         // Snapshot taken before the actions rewrite the list, so coverage can
@@ -109,12 +148,12 @@ impl Transaction {
             Some(read) => read.manifest,
             None if current_manifest.version == self.read_version => current_manifest,
             None => {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::Internal(Error::invalid_input(format!(
                     "an action-based transaction that read version {} is being applied onto \
                      version {} without the read version's manifest, so its committed ids \
                      cannot be checked against what it read",
                     self.read_version, current_manifest.version
-                )));
+                ))));
             }
         };
 
@@ -340,7 +379,7 @@ impl<'a> ApplyState<'a> {
         transaction_file_path: &str,
         mem_wal_segments_before: Option<&LogicalIndexSegments>,
         read_version_state: Option<ReadVersionState<'_>>,
-    ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+    ) -> ApplyResult<(Manifest, Vec<IndexMetadata>)> {
         let current_manifest = self.current_manifest;
         let config = self.build_config;
         let new_version = current_manifest.version + 1;
@@ -383,7 +422,7 @@ impl<'a> ApplyState<'a> {
         Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
         validate_index_segment_sets(&indices, &touched_index_names)?;
 
-        Transaction::normalize_fragments(&mut fragments)?;
+        Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::Rejected)?;
         check_required_fields_are_stored(current_manifest, &schema, &fragments)?;
 
         // Applied once the final index list is known, so it sees exactly the
@@ -396,7 +435,8 @@ impl<'a> ApplyState<'a> {
                 segments_before,
                 read_version_state,
                 new_version,
-            )?;
+            )
+            .map_err(ApplyError::Internal)?;
         }
 
         // Compared before assembly, which may promote a blob to v2 on its own,
@@ -408,28 +448,34 @@ impl<'a> ApplyState<'a> {
         } else {
             Ok(())
         };
-        let mut manifest = transaction.assemble_manifest(
-            Some(current_manifest),
-            schema,
-            fragments,
-            &indices,
-            HashMap::new(),
-            false,
-            // The actions do not yet say which fragments they leave untouched.
-            None,
-            config,
-        )?;
+        let mut manifest = transaction
+            .assemble_manifest(
+                Some(current_manifest),
+                schema,
+                fragments,
+                &indices,
+                HashMap::new(),
+                false,
+                // The actions do not yet say which fragments they leave untouched.
+                None,
+                config,
+            )
+            .map_err(ApplyError::Rejected)?;
         // After assembly, which may promote a blob to v2.
-        check_blob_nesting(&manifest, Some(current_manifest))?;
-        decoding_check?;
+        check_blob_nesting(&manifest, Some(current_manifest)).map_err(ApplyError::Rejected)?;
+        decoding_check.map_err(ApplyError::Rejected)?;
         // Checked on the final schema because several actions shape the key: a
         // ConfigUpdate declares it, an AlterField can loosen a key column's
         // nullability. A table whose key was invalid before this check existed
         // stays committable.
         if current_manifest.schema.verify_primary_key().is_ok() {
-            manifest.schema.verify_primary_key()?;
+            manifest
+                .schema
+                .verify_primary_key()
+                .map_err(ApplyError::Rejected)?;
         }
-        inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
+        inherit_sticky_feature_flags(&mut manifest, current_manifest)
+            .map_err(ApplyError::Internal)?;
         apply_index_object_metadata_flag(&mut manifest, &indices);
         if publishes_frag_reuse {
             frag_reuse_history::set_feature_flags(&mut manifest, &indices);
@@ -446,15 +492,17 @@ impl<'a> ApplyState<'a> {
         if auto_cleanup_settings(&current_manifest.config)
             != auto_cleanup_settings(&manifest.config)
         {
-            validate_auto_cleanup_config(&manifest)?;
+            validate_auto_cleanup_config(&manifest).map_err(ApplyError::Rejected)?;
         }
         // Both read the final schema and config, so they come after those land.
-        apply_range_segments(&mut manifest, Some(current_manifest))?;
-        if managed_blobs_enabled(&manifest.schema)? {
+        apply_range_segments(&mut manifest, Some(current_manifest))
+            .map_err(ApplyError::Internal)?;
+        if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Rejected)? {
             manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
             manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
         }
-        apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)?;
+        apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)
+            .map_err(ApplyError::Rejected)?;
 
         // The assembly derives the marks from what the manifest still holds,
         // which misses ids this operation reserved or minted and then
@@ -513,9 +561,9 @@ impl<'a> ApplyState<'a> {
     /// that is already there is a mistake rather than a replacement -- swapping
     /// a segment out is a [`RemoveIndexSegment`](super::RemoveIndexSegment)
     /// followed by an add.
-    pub(super) fn add_index_segment(&mut self, segment: IndexMetadata) -> Result<()> {
+    pub(super) fn add_index_segment(&mut self, segment: IndexMetadata) -> ApplyResult<()> {
         if self.indices.iter().any(|index| index.uuid == segment.uuid) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "index segment {} is already part of the dataset; a segment is added once",
                 segment.uuid
             )));
@@ -528,9 +576,9 @@ impl<'a> ApplyState<'a> {
     /// Drop an index segment by uuid. A removal that names a segment the
     /// dataset does not have is a mistake rather than a no-op: it means the
     /// operation was planned against a different set of segments.
-    pub(super) fn remove_index_segment(&mut self, uuid: Uuid, name: &str) -> Result<()> {
+    pub(super) fn remove_index_segment(&mut self, uuid: Uuid, name: &str) -> ApplyResult<()> {
         let Some(position) = self.index_segment_position(uuid, name)? else {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "index segment {uuid} is not part of the dataset, so it cannot be removed"
             )));
         };
@@ -539,11 +587,11 @@ impl<'a> ApplyState<'a> {
     }
 
     /// Remove every segment of the index `name`.
-    pub(super) fn drop_index(&mut self, name: &str) -> Result<()> {
+    pub(super) fn drop_index(&mut self, name: &str) -> ApplyResult<()> {
         let before = self.indices.len();
         self.indices.retain(|index| index.name != name);
         if self.indices.len() == before {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "DropIndex names index '{name}', which has no segment in the dataset"
             )));
         }
@@ -556,21 +604,22 @@ impl<'a> ApplyState<'a> {
     pub(super) fn update_compacted_sstables(
         &mut self,
         compacted_sstables: Vec<CompactedSsTable>,
-    ) -> Result<()> {
+    ) -> ApplyResult<()> {
         let new_version = self.new_version();
         update_mem_wal_index_compacted_sstables(&mut self.indices, new_version, compacted_sstables)
+            .map_err(ApplyError::Rejected)
     }
 
     /// Where the segment `uuid` lives, checking on the way that it really
     /// belongs to `name`. A mismatch means the operation was planned against a
     /// different set of segments, the same way a missing segment does.
-    fn index_segment_position(&self, uuid: Uuid, name: &str) -> Result<Option<usize>> {
+    fn index_segment_position(&self, uuid: Uuid, name: &str) -> ApplyResult<Option<usize>> {
         let Some(position) = self.indices.iter().position(|index| index.uuid == uuid) else {
             return Ok(None);
         };
         let found = &self.indices[position].name;
         if found != name {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "index segment {uuid} belongs to index '{found}', but the action names it as part \
                  of index '{name}'"
             )));
@@ -582,9 +631,9 @@ impl<'a> ApplyState<'a> {
         &mut self,
         uuid: Uuid,
         name: &str,
-    ) -> Result<&mut IndexMetadata> {
+    ) -> ApplyResult<&mut IndexMetadata> {
         let Some(position) = self.index_segment_position(uuid, name)? else {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "index segment {uuid} is not part of the dataset, so it cannot be adjusted"
             )));
         };
@@ -627,9 +676,9 @@ impl<'a> ApplyState<'a> {
         parent_id: Option<i32>,
         name: &str,
         action: &str,
-    ) -> Result<()> {
+    ) -> ApplyResult<()> {
         if parent_id.is_none() && is_system_column(name) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "The column {name} is a reserved name and cannot be used in a Lance dataset"
             )));
         }
@@ -640,7 +689,7 @@ impl<'a> ApplyState<'a> {
                     .schema
                     .field_by_id(parent_id)
                     .ok_or_else(|| {
-                        Error::invalid_input(format!(
+                        ApplyError::rejected(format!(
                             "{action} names parent field {parent_id}, which does not exist"
                         ))
                     })?
@@ -648,7 +697,7 @@ impl<'a> ApplyState<'a> {
             }
         };
         if let Some(existing) = siblings.iter().find(|field| field.name == name) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "{action} names a field {name:?}, but field {} already has that name at the same \
                  level; field names are unique among siblings",
                 existing.id
@@ -675,12 +724,16 @@ impl<'a> ApplyState<'a> {
         &mut self.fragments
     }
 
-    pub(super) fn fragment_mut(&mut self, fragment_id: u64, action: &str) -> Result<&mut Fragment> {
+    pub(super) fn fragment_mut(
+        &mut self,
+        fragment_id: u64,
+        action: &str,
+    ) -> ApplyResult<&mut Fragment> {
         self.fragments
             .iter_mut()
             .find(|fragment| fragment.id == fragment_id)
             .ok_or_else(|| {
-                Error::invalid_input(format!(
+                ApplyError::rejected(format!(
                     "{action} targets fragment {fragment_id}, which does not exist"
                 ))
             })
@@ -752,14 +805,14 @@ impl<'a> ApplyState<'a> {
 
     /// The id to add a new fragment at: minted off the counter for a local
     /// token, or claimed out of a reservation for a committed id.
-    pub(super) fn add_fragment_id(&mut self, reference: Ref) -> Result<u64> {
+    pub(super) fn add_fragment_id(&mut self, reference: Ref) -> ApplyResult<u64> {
         match reference {
             Ref::Local(token) => self.mint_fragment(token),
             Ref::Committed(id) => self.claim_reserved_fragment_id(id),
         }
     }
 
-    fn mint_fragment(&mut self, token: u32) -> Result<u64> {
+    fn mint_fragment(&mut self, token: u32) -> ApplyResult<u64> {
         if self.fragment_tokens.contains_key(&token) {
             return Err(duplicate_token_err("fragment", token));
         }
@@ -784,10 +837,10 @@ impl<'a> ApplyState<'a> {
     /// table: it is an id a later mint would hand out, or one a concurrent
     /// commit reserved for its own writer. A writer that guessed rather than
     /// reserved is rejected here instead of colliding later.
-    fn claim_reserved_fragment_id(&mut self, id: u64) -> Result<u64> {
+    fn claim_reserved_fragment_id(&mut self, id: u64) -> ApplyResult<u64> {
         let unreserved = |mark: Option<u64>| mark.is_none_or(|mark| id > mark);
         if unreserved(self.read_marks.fragment) || unreserved(self.fragment_high_water) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AddFragment adds a fragment at id {id}, which no commit has reserved as of the \
                  read version: its fragment id high-water mark is {}. Reserve a range with \
                  ReserveFragmentIds and read the committed manifest's high-water mark back \
@@ -796,7 +849,7 @@ impl<'a> ApplyState<'a> {
             )));
         }
         if self.fragments.iter().any(|fragment| fragment.id == id) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AddFragment adds a fragment at id {id}, which already exists"
             )));
         }
@@ -811,7 +864,7 @@ impl<'a> ApplyState<'a> {
                     .is_some_and(|bitmap| bitmap.contains(bitmap_id))
             })
         {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AddFragment adds a fragment at id {id}, which index '{}' segment {} still lists \
                  in its coverage; reserve a fresh range rather than reuse this id",
                 index.name, index.uuid
@@ -824,12 +877,12 @@ impl<'a> ApplyState<'a> {
     /// Set `count` fragment ids aside for a later writer, on top of any this
     /// operation already reserved. A later writer names them as
     /// [`Ref::Committed`].
-    pub(super) fn reserve_fragment_ids(&mut self, count: u32) -> Result<()> {
+    pub(super) fn reserve_fragment_ids(&mut self, count: u32) -> ApplyResult<()> {
         self.reserved_fragment_ids = self
             .reserved_fragment_ids
             .checked_add(u64::from(count))
             .ok_or_else(|| {
-                Error::invalid_input(format!(
+                ApplyError::rejected(format!(
                     "reserving {count} more fragment ids on top of {} already reserved in this \
                      operation overflows the fragment id counter",
                     self.reserved_fragment_ids
@@ -840,9 +893,9 @@ impl<'a> ApplyState<'a> {
 
     /// Set `count` row ids aside for a later writer, on top of any this
     /// operation already reserved.
-    pub(super) fn reserve_row_ids(&mut self, count: u64) -> Result<()> {
+    pub(super) fn reserve_row_ids(&mut self, count: u64) -> ApplyResult<()> {
         self.reserved_row_ids = self.reserved_row_ids.checked_add(count).ok_or_else(|| {
-            Error::invalid_input(format!(
+            ApplyError::rejected(format!(
                 "reserving {count} more row ids on top of {} already reserved in this operation \
                  overflows the row id counter",
                 self.reserved_row_ids
@@ -851,7 +904,7 @@ impl<'a> ApplyState<'a> {
         Ok(())
     }
 
-    pub(super) fn mint_field(&mut self, token: u32) -> Result<i32> {
+    pub(super) fn mint_field(&mut self, token: u32) -> ApplyResult<i32> {
         if self.field_tokens.contains_key(&token) {
             return Err(duplicate_token_err("field", token));
         }
@@ -864,7 +917,7 @@ impl<'a> ApplyState<'a> {
         Ok(id)
     }
 
-    pub(super) fn mint_base(&mut self, token: u32) -> Result<u32> {
+    pub(super) fn mint_base(&mut self, token: u32) -> ApplyResult<u32> {
         if self.base_tokens.contains_key(&token) {
             return Err(duplicate_token_err("base", token));
         }
@@ -877,7 +930,7 @@ impl<'a> ApplyState<'a> {
         Ok(id)
     }
 
-    pub(super) fn resolve_fragment(&self, reference: Ref) -> Result<u64> {
+    pub(super) fn resolve_fragment(&self, reference: Ref) -> ApplyResult<u64> {
         match reference {
             Ref::Committed(id) => {
                 if self.read_marks.fragment.is_none_or(|mark| id > mark) {
@@ -899,7 +952,7 @@ impl<'a> ApplyState<'a> {
 
     /// The id of a base path: a committed one the version being committed on
     /// top of has, or one an earlier action in this operation minted.
-    pub(super) fn resolve_base(&self, reference: Ref) -> Result<u32> {
+    pub(super) fn resolve_base(&self, reference: Ref) -> ApplyResult<u32> {
         match reference {
             Ref::Committed(id) if id > u64::from(self.read_marks.base) => Err(
                 beyond_read_mark_err("base", id, self.read_marks.base.to_string()),
@@ -908,7 +961,7 @@ impl<'a> ApplyState<'a> {
                 .ok()
                 .filter(|id| self.existing_base_paths.contains_key(id))
                 .ok_or_else(|| {
-                    Error::invalid_input(format!(
+                    ApplyError::rejected(format!(
                         "base id {id} in an action names no base path of the dataset"
                     ))
                 }),
@@ -922,7 +975,7 @@ impl<'a> ApplyState<'a> {
 
     /// The reserved negative ids are not drawn from the field counter, so only
     /// a schema field id is held to the read version's mark.
-    pub(super) fn resolve_field(&self, reference: FieldRef) -> Result<FieldId> {
+    pub(super) fn resolve_field(&self, reference: FieldRef) -> ApplyResult<FieldId> {
         match reference {
             FieldRef::Committed(id) if id > self.read_marks.field => Err(beyond_read_mark_err(
                 "field",
@@ -942,10 +995,14 @@ impl<'a> ApplyState<'a> {
     /// Resolve a reference that has to name a schema field. Only
     /// [`AddDataFile`](super::AddDataFile) binds the reserved ids, which name a
     /// column of one data file rather than a field.
-    pub(super) fn resolve_schema_field(&self, reference: FieldRef, action: &str) -> Result<i32> {
+    pub(super) fn resolve_schema_field(
+        &self,
+        reference: FieldRef,
+        action: &str,
+    ) -> ApplyResult<i32> {
         let id = self.resolve_field(reference)?;
         if !id.is_schema() {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "{action} names reserved field id {id}, which is not a schema field; only \
                  AddDataFile binds a reserved id, for a row lineage column"
             )));
@@ -983,11 +1040,11 @@ impl<'a> ApplyState<'a> {
         &self,
         fragment_id: u64,
         action: &str,
-    ) -> Result<()> {
+    ) -> ApplyResult<()> {
         if !self.is_rearranged(fragment_id) {
             return Ok(());
         }
-        Err(Error::invalid_input(format!(
+        Err(ApplyError::rejected(format!(
             "{action} changes the values of fragment {fragment_id}, which this operation adds \
              with data_change = false; a fragment that only moves rows cannot also change \
              them, so add it with data_change = true, or change the rows in a later operation"
@@ -1010,7 +1067,7 @@ impl<'a> ApplyState<'a> {
         &mut self,
         fragment_id: u64,
         fields: impl IntoIterator<Item = i32>,
-    ) -> Result<()> {
+    ) -> ApplyResult<()> {
         let fields: Vec<i32> = fields.into_iter().collect();
         self.rebound_fields.push((
             fragment_id,
@@ -1058,12 +1115,12 @@ impl<'a> ApplyState<'a> {
         fragment_id: u64,
         field_id: i32,
         data_change: bool,
-    ) -> Result<()> {
+    ) -> ApplyResult<()> {
         let Some(tombstoned) = self.tombstoned_fields.get_mut(&(fragment_id, field_id)) else {
             return Ok(());
         };
         if tombstoned.data_change != data_change {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AddDataFile for fragment {fragment_id} re-binds field {field_id} with \
                  data_change {data_change}, but the TombstoneFieldData that freed it has \
                  data_change {}; a re-encode's tombstone and re-add must agree",
@@ -1078,7 +1135,7 @@ impl<'a> ApplyState<'a> {
     /// unchanged, which is what lets it keep the fields' overlays and index
     /// coverage. Without the re-add the field would read as null, a change
     /// those would still claim to describe.
-    fn check_reencodes_are_rebound(&self) -> Result<()> {
+    fn check_reencodes_are_rebound(&self) -> ApplyResult<()> {
         let mut unbound = self
             .tombstoned_fields
             .iter()
@@ -1094,7 +1151,7 @@ impl<'a> ApplyState<'a> {
             .map(|(fragment, field)| format!("field {field} in fragment {fragment}"))
             .collect::<Vec<_>>()
             .join(", ");
-        Err(Error::invalid_input(format!(
+        Err(ApplyError::rejected(format!(
             "TombstoneFieldData with data_change false leaves {unbound} without a data file; \
              a re-encode must re-bind every field it tombstones with an AddDataFile that is \
              also data_change false, or tombstone it with data_change true"
@@ -1113,7 +1170,7 @@ impl<'a> ApplyState<'a> {
     /// Any selection of the fragment's rows satisfies it, down to one row:
     /// which rows changed is exactly what the files cannot say, so the
     /// writer's selection is taken as given.
-    fn check_value_changes_are_restamped(&self) -> Result<()> {
+    fn check_value_changes_are_restamped(&self) -> ApplyResult<()> {
         if !self.uses_stable_row_ids() {
             return Ok(());
         }
@@ -1126,7 +1183,7 @@ impl<'a> ApplyState<'a> {
             return Ok(());
         }
         let unrestamped = unrestamped.join(", ");
-        Err(Error::invalid_input(format!(
+        Err(ApplyError::rejected(format!(
             "the table has stable row ids, and the operation changes values in place in \
              committed {unrestamped}, which would leave last_updated_at_version_meta stale; add \
              a RefreshRowVersionMetadata covering the changed rows of {unrestamped}"
@@ -1138,7 +1195,7 @@ impl<'a> ApplyState<'a> {
     /// read from. Checked once the operation has run, because the
     /// [`AddDataFile`](super::AddDataFile) carrying it follows the
     /// [`AddFragment`](super::AddFragment) that declares it.
-    fn check_spilled_lineage_is_bound(&self) -> Result<()> {
+    fn check_spilled_lineage_is_bound(&self) -> ApplyResult<()> {
         for fragment in &self.fragments {
             if !self.new_fragments.contains(&fragment.id) {
                 continue;
@@ -1150,14 +1207,14 @@ impl<'a> ApplyState<'a> {
                     .filter(|file| file.fields.contains(&field_id))
                     .count();
                 if carriers == 0 {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "fragment {} spills row lineage field {field_id} but no AddDataFile \
                          binds it",
                         fragment.id
                     )));
                 }
                 if carriers > 1 {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "fragment {} binds row lineage field {field_id} in more than one data \
                          file",
                         fragment.id
@@ -1174,7 +1231,7 @@ impl<'a> ApplyState<'a> {
         &mut self,
         next_row_id: &mut Option<u64>,
         new_version: u64,
-    ) -> Result<()> {
+    ) -> ApplyResult<()> {
         let Some(next_row_id) = next_row_id.as_mut() else {
             return Ok(());
         };
@@ -1187,7 +1244,8 @@ impl<'a> ApplyState<'a> {
             .drain(..)
             .partition(|fragment| minted_ids.contains(&fragment.id));
 
-        Transaction::assign_row_ids(next_row_id, minted.as_mut_slice())?;
+        Transaction::assign_row_ids(next_row_id, minted.as_mut_slice())
+            .map_err(ApplyError::Rejected)?;
         for fragment in minted.iter_mut() {
             // An action may carry its own sequences (a squashed operation
             // does); only stamp the ones it left for apply to fill.
@@ -1223,7 +1281,7 @@ impl<'a> ApplyState<'a> {
     ///
     /// A row id names one row, so an id carried twice -- by two fragments of
     /// this operation, or twice within one fragment -- is rejected too.
-    fn validate_supplied_row_ids(&self) -> Result<()> {
+    fn validate_supplied_row_ids(&self) -> ApplyResult<()> {
         let reserved_below = self.read_marks.next_row_id.unwrap_or(0);
         let mut supplied: Vec<(u64, RoaringTreemap)> = Vec::new();
         for fragment in &self.fragments {
@@ -1235,7 +1293,7 @@ impl<'a> ApplyState<'a> {
             let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
                 continue;
             };
-            let sequence = read_row_ids(data)?;
+            let sequence = read_row_ids(data).map_err(ApplyError::Rejected)?;
             let row_ids = sequence.to_treemap();
             // The treemap collapses repeats, so only a shorter treemap means a
             // repeat worth paying a second pass to name.
@@ -1243,7 +1301,7 @@ impl<'a> ApplyState<'a> {
             if row_ids.len() != sequence.len()
                 && let Some(duplicate) = sequence.iter().find(|row_id| !seen.insert(*row_id))
             {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "fragment {} carries row id {duplicate} more than once; a row id names one \
                      row",
                     fragment.id
@@ -1251,7 +1309,7 @@ impl<'a> ApplyState<'a> {
             }
             for (other, other_row_ids) in &supplied {
                 if let Some(shared) = (&row_ids & other_row_ids).min() {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "fragment {} carries row id {shared}, which fragment {other} also added in \
                          this operation carries; a row id names one row",
                         fragment.id
@@ -1263,7 +1321,7 @@ impl<'a> ApplyState<'a> {
             };
             supplied.push((fragment.id, row_ids));
             if *range.end() >= reserved_below {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "fragment {} is added carrying row id {}, which no commit has reserved as of \
                      the read version: only ids below {reserved_below} are reserved. Reserve a \
                      range with ReserveRowIds and read the committed manifest's next_row_id back \
@@ -1279,7 +1337,7 @@ impl<'a> ApplyState<'a> {
     /// Take this operation's fragment id reservation off the counter, after its
     /// own fragments have been numbered, so the reserved range is always the
     /// top `count` ids of the committed high-water mark.
-    fn take_fragment_id_reservation(&mut self) -> Result<()> {
+    fn take_fragment_id_reservation(&mut self) -> ApplyResult<()> {
         if self.reserved_fragment_ids == 0 {
             return Ok(());
         }
@@ -1296,19 +1354,19 @@ impl<'a> ApplyState<'a> {
     /// Take this operation's row id reservation off the counter, after its own
     /// fragments have been numbered, so the reserved range is always the top
     /// `count` ids of the committed watermark.
-    fn take_row_id_reservation(&self, next_row_id: &mut Option<u64>) -> Result<()> {
+    fn take_row_id_reservation(&self, next_row_id: &mut Option<u64>) -> ApplyResult<()> {
         if self.reserved_row_ids == 0 {
             return Ok(());
         }
         let Some(next_row_id) = next_row_id.as_mut() else {
-            return Err(Error::invalid_input(
+            return Err(ApplyError::rejected(
                 "ReserveRowIds needs a row id counter to reserve from, and this dataset does \
                  not use stable row ids",
             ));
         };
         let current = *next_row_id;
         *next_row_id = current.checked_add(self.reserved_row_ids).ok_or_else(|| {
-            Error::invalid_input(format!(
+            ApplyError::rejected(format!(
                 "reserving {} row ids overflows the row id counter at {current}",
                 self.reserved_row_ids
             ))
@@ -1328,9 +1386,10 @@ fn check_required_fields_are_stored(
     current_manifest: &Manifest,
     schema: &Schema,
     fragments: &[Fragment],
-) -> Result<()> {
+) -> ApplyResult<()> {
     if !required_field_ids(schema).is_subset(&required_field_ids(&current_manifest.schema)) {
-        return schema_fragments_valid(Some(current_manifest), schema, fragments);
+        return schema_fragments_valid(Some(current_manifest), schema, fragments)
+            .map_err(ApplyError::Rejected);
     }
     let files_before: HashMap<u64, &[DataFile]> = current_manifest
         .fragments
@@ -1342,7 +1401,7 @@ fn check_required_fields_are_stored(
         .filter(|fragment| files_before.get(&fragment.id) != Some(&fragment.files.as_slice()))
         .cloned()
         .collect();
-    schema_fragments_valid(Some(current_manifest), schema, &written)
+    schema_fragments_valid(Some(current_manifest), schema, &written).map_err(ApplyError::Rejected)
 }
 
 /// The ids of the fields that can never be null: non-nullable, under
@@ -1384,7 +1443,7 @@ fn prune_rebound_fields_from_indices(
     fields: &[i32],
     base_schema: &Schema,
     working_schema: &Schema,
-) -> Result<()> {
+) -> ApplyResult<()> {
     let Ok(fragment_id) = u32::try_from(fragment_id) else {
         return Ok(());
     };
@@ -1397,7 +1456,7 @@ fn prune_rebound_fields_from_indices(
             if !is_system_index(index)
                 && let Some(field) = affected_field
             {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "index '{}' has unknown coverage; migrate or rebuild it before rewriting \
                      field {field}",
                     index.name
@@ -1416,7 +1475,7 @@ fn prune_rebound_fields_from_indices(
 /// list or map has exactly one child, a struct at least one (dropping a
 /// struct's last child drops the struct on the legacy path), and any other
 /// type none.
-fn check_schema(schema: &Schema) -> Result<()> {
+fn check_schema(schema: &Schema) -> ApplyResult<()> {
     for field in schema.fields_pre_order() {
         let logical_type = &field.logical_type;
         let (fits, expected) = if logical_type.is_list()
@@ -1431,7 +1490,7 @@ fn check_schema(schema: &Schema) -> Result<()> {
             (field.children.is_empty(), "no children")
         };
         if !fits {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "field '{}' (id {}) of type {} has {} children, but its type takes {expected}",
                 field.name,
                 field.id,
@@ -1440,7 +1499,7 @@ fn check_schema(schema: &Schema) -> Result<()> {
             )));
         }
     }
-    schema.validate()
+    schema.validate().map_err(ApplyError::Rejected)
 }
 
 fn auto_cleanup_settings(config: &HashMap<String, String>) -> BTreeMap<&str, &str> {
@@ -1456,9 +1515,9 @@ fn auto_cleanup_settings(config: &HashMap<String, String>) -> BTreeMap<&str, &st
 /// merged onto the current history at every attempt -- so an index action
 /// naming it could only splice in a snapshot or drop records a concurrent
 /// writer appended.
-pub(super) fn reject_frag_reuse_history(action: &str, name: &str) -> Result<()> {
+pub(super) fn reject_frag_reuse_history(action: &str, name: &str) -> ApplyResult<()> {
     if name == FRAG_REUSE_INDEX_NAME {
-        return Err(Error::invalid_input(format!(
+        return Err(ApplyError::rejected(format!(
             "{action} names '{FRAG_REUSE_INDEX_NAME}', the fragment reuse history, which is not \
              an index an index action may change; use AppendFragReuseTransition or \
              TrimFragReuse"
@@ -1467,8 +1526,8 @@ pub(super) fn reject_frag_reuse_history(action: &str, name: &str) -> Result<()> 
     Ok(())
 }
 
-fn beyond_read_mark_err(space: &str, id: impl std::fmt::Display, mark: String) -> Error {
-    Error::invalid_input(format!(
+fn beyond_read_mark_err(space: &str, id: impl std::fmt::Display, mark: String) -> ApplyError {
+    ApplyError::rejected(format!(
         "an action names {space} {id} by a Committed ref, but the read version's high-water mark \
          for {space} ids is {mark}: the id did not exist when the operation read the table, and \
          a concurrent commit may since have minted it. Name a {space} this operation mints by \
@@ -1504,7 +1563,7 @@ fn display_mark(mark: Option<u64>) -> String {
 fn validate_index_segment_sets(
     indices: &[IndexMetadata],
     touched: &BTreeSet<String>,
-) -> Result<()> {
+) -> ApplyResult<()> {
     for name in touched {
         let mut segments = indices.iter().filter(|index| &index.name == name);
         let Some(first) = segments.next() else {
@@ -1519,7 +1578,7 @@ fn validate_index_segment_sets(
         let mut covered = first.fragment_bitmap.clone().unwrap_or_default();
         for segment in segments {
             if segment.fields != first.fields || segment.covering_fields != first.covering_fields {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "index '{name}' has segment {} over fields {:?} (carried {:?}) beside segment {} \
                      over fields {:?} (carried {:?}); the segments of one index must agree",
                     segment.uuid,
@@ -1531,7 +1590,7 @@ fn validate_index_segment_sets(
                 )));
             }
             if type_url(segment) != type_url(first) {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "index '{name}' has segment {} of type {:?} beside segment {} of type {:?}; \
                      the segments of one index must be the same type",
                     segment.uuid,
@@ -1544,7 +1603,7 @@ fn validate_index_segment_sets(
                 continue;
             };
             if let Some(fragment) = (&covered & bitmap).min() {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "index '{name}' has segment {} covering fragment {fragment}, which another \
                      segment of the index already covers; its rows would be counted twice",
                     segment.uuid
@@ -1556,21 +1615,21 @@ fn validate_index_segment_sets(
     Ok(())
 }
 
-fn unbound_token_err(space: &str, token: u32) -> Error {
-    Error::invalid_input(format!(
+fn unbound_token_err(space: &str, token: u32) -> ApplyError {
+    ApplyError::rejected(format!(
         "an action references local {space} token {token}, which no earlier action in this \
          operation minted"
     ))
 }
 
-fn exhausted_err(counter: &str, max: impl std::fmt::Display) -> Error {
-    Error::invalid_input(format!(
+fn exhausted_err(counter: &str, max: impl std::fmt::Display) -> ApplyError {
+    ApplyError::rejected(format!(
         "the {counter} counter is exhausted: this operation needs an id past the maximum, {max}"
     ))
 }
 
-fn duplicate_token_err(space: &str, token: u32) -> Error {
-    Error::invalid_input(format!(
+fn duplicate_token_err(space: &str, token: u32) -> ApplyError {
+    ApplyError::rejected(format!(
         "local {space} token {token} is minted more than once in this operation; tokens must be \
          distinct within an operation"
     ))
@@ -1606,6 +1665,7 @@ mod tests {
     };
     use crate::transaction::{DataReplacementGroup, Operation, UpdateMap};
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+    use lance_core::Result;
     use lance_core::{ROW_ADDR, ROW_ID, ROW_ID_FIELD_ID};
     use lance_file::version::ConcreteFileVersion;
     use roaring::RoaringBitmap;

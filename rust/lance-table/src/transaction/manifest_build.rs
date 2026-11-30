@@ -876,15 +876,17 @@ impl Transaction {
                      it cannot create one",
                 )
             })?;
-            return self.build_manifest_from_actions(
-                composite_operation,
-                current_manifest,
-                original_indices,
-                transaction_file_path,
-                config,
-                read_version_state,
-                &frag_reuse,
-            );
+            return self
+                .build_manifest_from_actions(
+                    composite_operation,
+                    current_manifest,
+                    original_indices,
+                    transaction_file_path,
+                    config,
+                    read_version_state,
+                    &frag_reuse,
+                )
+                .map_err(Error::from);
         }
 
         if config.use_stable_row_ids()

@@ -3,7 +3,7 @@
 
 //! Mint a new schema field.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
 use super::{Coordinate, FieldRef, Footprint};
 use crate::format::pb_actions;
@@ -59,7 +59,7 @@ impl AddField {
         &self.def
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let id = state.mint_field(self.local)?;
         let parent_id = self
             .parent
@@ -84,7 +84,7 @@ impl AddField {
                     .schema_mut()
                     .field_by_id_mut(parent_id)
                     .ok_or_else(|| {
-                        Error::invalid_input(format!(
+                        ApplyError::rejected(format!(
                             "AddField names parent field {parent_id}, which does not exist"
                         ))
                     })?;
