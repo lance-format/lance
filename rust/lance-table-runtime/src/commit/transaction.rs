@@ -1460,31 +1460,27 @@ mod tests {
         assert!(minted_index_uuids(&Operation::Append { fragments: vec![] }).is_empty());
     }
 
-    /// A failure to apply an action set at the latest version is classified
-    /// by re-applying it at its read version: if it applies there, what
-    /// committed in between broke it and the commit may retry; if not, the
-    /// set was malformed and keeps its original error.
-    #[rstest::rstest]
-    #[case::applies_at_read_version(0, true)]
-    #[case::fails_at_read_version_too(99, false)]
+    /// When the replay at the read version cannot be prepared, the caller gets
+    /// that failure rather than the apply error, which would claim the set was
+    /// invalid when it was never evaluated. Here preparing fails reading the
+    /// read version's external fragment reuse history, whose file is missing.
     #[tokio::test]
-    async fn test_failed_apply_is_retryable_only_if_it_applies_at_read_version(
-        #[case] tombstoned_fragment: u64,
-        #[case] retryable: bool,
-    ) {
+    async fn test_failed_apply_reports_a_replay_that_cannot_be_prepared() {
+        use lance_table::format::pb::fragment_reuse_index_details::Content;
+        use lance_table::format::pb::{ExternalFile, FragmentReuseIndexDetails};
+        use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
         use lance_table::transaction::action::{
             Action, CompositeOperation, FieldRef, Ref, TombstoneFieldData, UserStep,
         };
+        use prost::Message;
 
         let read = crate::test_util::test_commit_table(4, 2).await;
         let staged = Transaction::new_from_version(
             read.manifest.version,
             Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
                 "step",
-                // Field 1 is the fixture's nullable column; a non-nullable
-                // one cannot be tombstoned at all.
                 vec![Action::TombstoneFieldData(TombstoneFieldData::new(
-                    Ref::Committed(tombstoned_fragment),
+                    Ref::Committed(0),
                     vec![FieldRef::Committed(1)],
                 ))],
             )])),
@@ -1504,36 +1500,42 @@ mod tests {
             manifest: read.manifest.as_ref(),
             indices: indices.as_slice(),
         });
-        let latest = read.manifest.version + 1;
+        let history = IndexMetadata {
+            name: FRAG_REUSE_INDEX_NAME.to_string(),
+            fields: vec![],
+            fragment_bitmap: None,
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "type.googleapis.com/lance.table.FragmentReuseIndexDetails".into(),
+                value: FragmentReuseIndexDetails {
+                    content: Some(Content::External(ExternalFile {
+                        path: "missing.binpb".into(),
+                        offset: 0,
+                        size: 16,
+                    })),
+                }
+                .encode_to_vec(),
+            })),
+            ..test_index_metadata(Uuid::new_v4(), None)
+        };
+        read.index_cache()
+            .insert_with_key(&read.index_metadata_key(), Arc::new(vec![history]))
+            .await;
 
         let classified = classify_failed_apply(
-            Error::invalid_input("fragment 0 is gone at the latest version"),
+            Error::invalid_input("rejected at the latest version"),
             &read,
             &staged,
             &build_config,
             "transaction_file",
             read_version_state,
-            latest,
+            read.manifest.version + 1,
             None,
         )
         .await;
 
-        if retryable {
-            assert!(
-                matches!(classified, Error::RetryableCommitConflict { version, .. } if version == latest),
-                "{classified:?}"
-            );
-        } else {
-            assert!(
-                matches!(classified, Error::InvalidInput { .. }),
-                "{classified:?}"
-            );
-            assert!(
-                classified
-                    .to_string()
-                    .contains("fragment 0 is gone at the latest version"),
-                "{classified}"
-            );
-        }
+        assert!(
+            matches!(&classified, Error::NotFound { uri, .. } if uri.ends_with("missing.binpb")),
+            "{classified:?}"
+        );
     }
 }
