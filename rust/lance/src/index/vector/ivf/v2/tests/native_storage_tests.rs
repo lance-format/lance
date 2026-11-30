@@ -80,6 +80,13 @@ pub(super) fn result_bits(batch: &RecordBatch) -> (Vec<u64>, Vec<u32>) {
 /// A real current native index in four fragments, with explicit centroids so
 /// the fixture spends no time training IVF clusters.
 pub(super) async fn native_fixture(uri: &str) -> (Dataset, RecordBatch) {
+    native_fixture_with_stable_ids(uri, false).await
+}
+
+pub(super) async fn native_fixture_with_stable_ids(
+    uri: &str,
+    enable_stable_row_ids: bool,
+) -> (Dataset, RecordBatch) {
     let batch = gen_batch()
         .with_seed(Seed::from(42))
         .col(
@@ -94,6 +101,7 @@ pub(super) async fn native_fixture(uri: &str) -> (Dataset, RecordBatch) {
         reader,
         uri,
         Some(WriteParams {
+            enable_stable_row_ids,
             max_rows_per_file: 64,
             ..Default::default()
         }),
@@ -122,11 +130,11 @@ async fn native_index(
 ) -> IvfRq {
     let index = dataset.load_indices().await.unwrap()[0].clone();
     IvfRq::try_new(
-        dataset.object_store.clone(),
+        dataset.table_state.object_store.clone(),
         dataset.indice_files_dir(&index).unwrap(),
         index.uuid,
         None,
-        &dataset.metadata_cache,
+        &dataset.table_state.metadata_cache,
         dataset.index_cache.for_index(&index.uuid, None),
         index.file_size_map(),
         IvfOpenContext::default(),

@@ -534,7 +534,7 @@ def _build_vector_search_query(
         Whether to use the index for the search.
     ef: int, optional
         Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
-        floored at 256.
+        with a partition-size dependent floor, up to 256 for million-row graphs.
     query_parallelism: int, optional
         Maximum partition-search concurrency for a single vector query.
         The default is 0. Value 0 uses the automatic policy, which currently
@@ -752,6 +752,20 @@ class ScannerBuilder:
 
     def apply_defaults(self, default_opts: Dict[str, Any]) -> ScannerBuilder:
         for key, value in default_opts.items():
+            if key == "fragments":
+                self.with_fragments(value)
+                continue
+            if key == "index_segments":
+                self.with_index_segments(value)
+                continue
+            if key == "full_text_query":
+                # Match scanner(): None does not set a full-text query.
+                if value is None:
+                    continue
+                key = "full_text_search"
+            if key == "nearest" and isinstance(value, MinHashQuery):
+                self.minhash_search(value)
+                continue
             setter = getattr(self, key, None)
             if setter is None:
                 raise ValueError(f"Unknown option {key}")
@@ -1106,7 +1120,7 @@ class ScannerBuilder:
             is used.
         ef: int, optional
             Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
-            floored at 256.
+            with a partition-size dependent floor, up to 256 for million-row graphs.
         query_parallelism: int, optional
             Maximum partition-search concurrency for a single vector query.
             The default is 0. Value 0 uses the automatic policy, which
@@ -1334,19 +1348,26 @@ class ScannerBuilder:
         self._strict_batch_size = strict_batch_size
         return self
 
-    def order_by(self, orderings: Optional[list[ColumnOrdering]]) -> ScannerBuilder:
+    def order_by(
+        self, orderings: Optional[Iterable[ColumnOrdering | str]]
+    ) -> ScannerBuilder:
+        if isinstance(orderings, str):
+            raise TypeError(
+                "orderings must be a list of column names or ColumnOrdering"
+            )
+        normalized_orderings = None
         if orderings is not None:
-            inner_orderings = []
+            normalized_orderings = []
             for order in orderings:
-                if isinstance(order, ColumnOrdering):
-                    inner_orderings.append(order)
-                else:
+                if isinstance(order, str):
+                    order = ColumnOrdering(order)
+                if not isinstance(order, ColumnOrdering):
                     raise TypeError(
-                        f"orderings must be a list of ColumnOrdering. "
+                        f"orderings must contain column names or ColumnOrdering. "
                         f"Got {type(order)} instead."
                     )
-            orderings = inner_orderings
-        self._orderings = orderings
+                normalized_orderings.append(order)
+        self._orderings = normalized_orderings
         return self
 
     def disable_scoring_autoprojection(self, disable: bool = True) -> ScannerBuilder:
