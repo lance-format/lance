@@ -473,8 +473,20 @@ fn rebuild(
     }
     if let Some(filter) = node.downcast_ref::<FilterExec>() {
         // Predicates such as arrow_metadata read field metadata from their input.
-        let input = with_field_metadata(input, &filter.input().schema())?;
-        let predicate = reassign_expr_columns(filter.predicate().clone(), &input.schema())
+        let original = filter.input().schema();
+        let input = with_field_metadata(input, &original)?;
+        let narrowed = input.schema();
+        for column in collect_columns(filter.predicate()) {
+            let before = original.fields().get(column.index());
+            let after = narrowed.field_with_name(column.name()).ok();
+            // Reading a whole struct in place of a partial projection can
+            // change predicates that inspect the input type, even if the
+            // column is dropped before the sort.
+            if before.map(AsRef::as_ref) != after {
+                return Err(format!("narrowing changes filter column {}", column.name()));
+            }
+        }
+        let predicate = reassign_expr_columns(filter.predicate().clone(), &narrowed)
             .map_err(|e| e.to_string())?;
         let rebuilt = FilterExec::try_new(predicate, input)
             .and_then(|rebuilt| rebuilt.with_default_selectivity(filter.default_selectivity()))
@@ -623,7 +635,7 @@ mod tests {
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::execution_plan::reset_plan_states;
     use datafusion::prelude::{SessionContext, col as logical_col, lit};
-    use datafusion_functions::core::expr_fn::arrow_metadata;
+    use datafusion_functions::core::expr_fn::{arrow_metadata, arrow_typeof};
     use datafusion_physical_expr::expressions::{col, is_null};
     use rstest::rstest;
 
@@ -827,7 +839,7 @@ mod tests {
         let predicate = SessionContext::new()
             .create_physical_expr(
                 logical_col("other")
-                    .gt(lit(35))
+                    .lt(lit(80))
                     .and(arrow_metadata(vec![logical_col("other"), lit("scope")]).eq(lit("query"))),
                 &schema,
             )
@@ -847,7 +859,8 @@ mod tests {
         assert_eq!(reads(&rewritten), [["key", "other", ROW_ID]]);
         assert_eq!(rewritten.schema(), plan.schema());
         let expected = run(plan).await;
-        assert_eq!(expected.num_rows(), 3);
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![6, 5, 4]));
+        assert_eq!(&expected["wide"], &keys);
         assert_eq!(run(rewritten).await, expected);
     }
 
@@ -1125,6 +1138,33 @@ mod tests {
         .await
         .unwrap();
         Arc::new(dataset)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn declines_a_filter_on_a_partial_struct(#[values(false, true)] is_partitioned: bool) {
+        let dataset = struct_dataset().await;
+        let scan = read(&dataset, false, &["s.y", "other", "t"]);
+        let schema: DFSchema = scan.schema().as_ref().clone().try_into().unwrap();
+        let predicate = SessionContext::new()
+            .create_physical_expr(arrow_typeof(logical_col("s")).not_like(lit("%x%")), &schema)
+            .unwrap();
+        let input = Arc::new(FilterExec::try_new(predicate, scan).unwrap());
+        let input = select(input, &["other", "t"]);
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(
+            col("other", &input.schema()).unwrap(),
+            SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        )])
+        .unwrap();
+        let plan = top_k_by(input, ordering, is_partitioned);
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+
+        assert!(Arc::ptr_eq(&rewritten, &plan));
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![11, 10, 9]));
+        assert_eq!(&run(rewritten).await["other"], &keys);
     }
 
     /// The read holds only `s.y`, while a narrowed read holds whole columns.
