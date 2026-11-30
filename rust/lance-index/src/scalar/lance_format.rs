@@ -1110,8 +1110,7 @@ mod tests {
     /// Build a concrete store over `tempdir` so tests can reach the object store's
     /// IO counters and the store's scheduler.
     fn concrete_test_store(tempdir: &TempDir) -> (Arc<ObjectStore>, LanceIndexStore) {
-        let test_path = tempdir.obj_path();
-        let (object_store, test_path) = ObjectStore::from_uri(test_path.as_ref())
+        let (object_store, test_path) = ObjectStore::from_uri(&tempdir.path_str())
             .now_or_never()
             .unwrap()
             .unwrap();
