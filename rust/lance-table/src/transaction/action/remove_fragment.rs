@@ -29,14 +29,19 @@ impl RemoveFragment {
 
     /// Remove `fragment`, saying whether its rows leave the dataset.
     ///
-    /// `data_change = true` is the same as [`new`](Self::new).
+    /// `data_change = true` is the same as [`new`](Self::new): every row of the
+    /// fragment is deleted, and a change-data-capture reader sees them go.
+    /// `data_change = false` says no logical row changes, so such a reader may
+    /// skip the action.
     ///
     /// # Contract
     ///
     /// With `data_change = false` the caller certifies, and nothing downstream
     /// checks, that every row of the fragment is added back by an
-    /// [`AddFragment`](super::AddFragment) in the same operation, unchanged and
-    /// with its lineage, as a compaction does.
+    /// [`AddFragment`](super::AddFragment) with `data_change = false` in the
+    /// same operation, unchanged and with its lineage, as a compaction does.
+    /// Conflict resolution relies on this claim: it takes the removal as a move
+    /// of the whole fragment, and the added fragments as no new rows.
     pub fn new_unchecked(fragment: Ref, data_change: bool) -> Self {
         Self {
             fragment,
