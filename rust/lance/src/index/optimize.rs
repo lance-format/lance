@@ -214,10 +214,9 @@ pub(crate) fn optimizable_indices<'a>(
         // A caller that listed this index in `index_names` asked for it
         // specifically, so refuse out loud. The loop is already filtered by
         // that list, so reaching here with it set means this group was named.
-        if let Some(covered) = deltas
-            .iter()
-            .find(|index| !index.covering_fields.is_empty())
-        {
+        if let Some(covered) = deltas.iter().find(|index| {
+            !index.covering_fields.is_empty() && super::fts_covering::stored_fields(index).is_none()
+        }) {
             if options.index_names.is_none() {
                 log::warn!(
                     "Skipping index '{}': it declares covering fields {:?}, \
@@ -271,6 +270,9 @@ pub(crate) fn optimizable_indices<'a>(
             && !deltas
                 .iter()
                 .any(|index| dataset.legacy_json_requires_query_verification(index))
+            && !deltas
+                .iter()
+                .any(|s| super::fts_covering::needs_rescan(dataset, s))
             && index_group_has_no_unindexed(dataset, &deltas)
         {
             continue;
@@ -767,6 +769,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // it is none. Inverted stays unsplit under stable row ids until its
         // merge drops stale postings (issue #8085).
         let split = bounded
+            && !segments.iter().any(|s| super::fts_covering::needs_rescan(dataset, s))
             && !consolidate::is_consolidation(options)
             && segment_has_merge_primitive(last)
             && label_list_compatible
@@ -909,7 +912,11 @@ async fn unsplit_index_needs_rewrite(
     unindexed: &[Fragment],
     options: &OptimizeOptions,
 ) -> Result<bool> {
-    if !unindexed.is_empty() {
+    if !unindexed.is_empty()
+        || segments
+            .iter()
+            .any(|s| super::fts_covering::needs_rescan(dataset, s))
+    {
         return Ok(true);
     }
     let last = *segments.last().expect("an index has at least one segment");
@@ -1427,8 +1434,60 @@ impl OptimizeIndexTask {
             .into_iter()
             .map(|fragment| fragment.metadata().clone())
             .collect::<Vec<_>>();
-        let results = if self.old_segments.is_empty() && segment_has_vector_details(&self.reference)
-        {
+        // A delta containing a withdrawn live fragment can reuse stable or physical
+        // row IDs still present in its former owner's posting lists. Rebuild those
+        // owners from this snapshot before publishing another segment for the rows.
+        let stale: Vec<_> = self
+            .old_segments
+            .iter()
+            .filter(|s| super::fts_covering::needs_rescan(&dataset, s))
+            .collect();
+        let results = if !stale.is_empty() {
+            let segments: Vec<_> = self.old_segments.iter().collect();
+            let tagged = tagged_segment_coverage(&dataset, &segments, None)
+                .await?
+                .is_some();
+            let selected = if tagged {
+                segments
+            } else {
+                let mut selected = select_segments_to_merge(&dataset, &segments, &options);
+                for old in stale {
+                    if !selected.iter().any(|s| s.uuid == old.uuid) {
+                        selected.push(old);
+                    }
+                }
+                selected
+            };
+            let mut bitmap: RoaringBitmap = self.fragments.iter().copied().collect();
+            if tagged {
+                // Several source fragments can map into one destination. A tagged
+                // rebuild reads the current live fragments exactly once.
+                bitmap = dataset.fragment_bitmap().as_ref().clone();
+            } else {
+                for old in &selected {
+                    bitmap |= old.fragment_bitmap.as_ref().ok_or_else(|| {
+                        Error::index("covered FTS segment missing fragment coverage")
+                    })?;
+                }
+                bitmap &= dataset.fragment_bitmap().as_ref();
+            }
+            let (uuid, created) = super::fts_covering::rebuild_postings(
+                &dataset,
+                &self.reference,
+                &bitmap,
+                options.progress.clone(),
+            )
+            .await?;
+            Some(super::append::IndexMergeResults {
+                new_uuid: uuid,
+                removed_indices: selected,
+                new_fragment_bitmap: bitmap,
+                new_dataset_version: dataset.manifest.version,
+                new_index_version: created.index_version as i32,
+                new_index_details: created.index_details,
+                files: lance_index::scalar::index_files_to_table(created.files),
+            })
+        } else if self.old_segments.is_empty() && segment_has_vector_details(&self.reference) {
             let field = keyed_field(&dataset, &self.reference)?;
             let field_path = dataset.schema().field_path(field.id)?;
             let index = dataset
@@ -1462,16 +1521,27 @@ impl OptimizeIndexTask {
             merge_indices_with_unindexed_frags(dataset.clone(), &candidates, &fragments, &options)
                 .await?
         };
-        Ok(results.map(|results| IndexSegmentResult {
+        let Some(mut results) = results else {
+            return Ok(None);
+        };
+        if let Some(id) = super::fts_covering::stored_fields(&self.reference) {
+            let ids = results.new_fragment_bitmap.iter().collect::<Vec<_>>();
+            let payload =
+                super::fts_covering::write_fields(&dataset, results.new_uuid, id, Some(&ids))
+                    .await?;
+            results
+                .files
+                .extend(lance_index::scalar::index_files_to_table(payload));
+        }
+        let replaces = results.removed_indices.iter().map(|s| s.uuid).collect();
+        let mut segment = results.into_metadata(&self.reference);
+        super::fts_covering::record_population(&mut segment, &dataset);
+        Ok(Some(IndexSegmentResult {
             plan_id: self.plan_id,
             read_version: self.read_version,
             group: self.group,
-            replaces: results
-                .removed_indices
-                .iter()
-                .map(|segment| segment.uuid)
-                .collect(),
-            segment: results.into_metadata(&self.reference),
+            replaces,
+            segment,
         }))
     }
 }

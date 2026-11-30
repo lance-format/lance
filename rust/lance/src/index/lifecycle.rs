@@ -238,6 +238,9 @@ pub(super) async fn build_index_metadata_from_segments(
             list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
         if is_inverted_index {
             retain_committed_inverted_files(&mut files);
+            if !covering_fields.is_empty() {
+                files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            }
         }
         Ok::<_, Error>(IndexMetadata {
             uuid,
@@ -399,7 +402,8 @@ impl Dataset {
             .zip(&staged_coverage)
             .any(|(segment, staged)| &segment.fragment_bitmap != staged);
 
-        if all_rtree {
+        let covered_fts = all_inverted && !expected_covering_fields.is_empty();
+        if all_rtree || covered_fts {
             let mut source_coverage = source_segments
                 .iter()
                 .cloned()
@@ -413,11 +417,54 @@ impl Dataset {
             }
         }
 
-        let merged_dataset_version = if all_rtree || has_remapped_source_coverage {
+        let merged_dataset_version = if all_rtree || covered_fts || has_remapped_source_coverage {
             self.manifest.version
         } else {
             source_dataset_version
         };
+
+        // Promoting a lone input may keep its UUID, including an already committed
+        // immutable sidecar. Only a fresh UUID is a writable destination.
+        let source_uuid = (source_segments.len() == 1).then(|| source_segments[0].uuid);
+        let covered_rebuild = covered_fts
+            && source_segments
+                .iter()
+                .any(|s| super::fts_covering::needs_rescan(self, s));
+        // For withdrawn source populations, copying or merging stored postings can
+        // admit the withdrawn rows. Reconstruct only the selected live fragments.
+        if covered_rebuild {
+            let reference = &source_segments[0];
+            let fragments = source_segments
+                .iter()
+                .filter_map(|s| s.fragment_bitmap.as_ref())
+                .fold(RoaringBitmap::new(), |acc, b| acc | b)
+                & self.fragment_bitmap().as_ref();
+            let ids = fragments.iter().collect::<Vec<_>>();
+            let (uuid, mut created) =
+                super::fts_covering::rebuild_postings(self, reference, &fragments, progress)
+                    .await?;
+            created.files.extend(
+                super::fts_covering::write_fields(
+                    self,
+                    uuid,
+                    &expected_covering_fields,
+                    Some(&ids),
+                )
+                .await?,
+            );
+            let mut result = IndexMetadata {
+                uuid,
+                base_id: None,
+                dataset_version: self.manifest.version,
+                fragment_bitmap: Some(fragments),
+                files: Some(lance_index::scalar::index_files_to_table(created.files)),
+                index_details: Some(Arc::new(created.index_details)),
+                index_version: created.index_version as i32,
+                ..reference.clone()
+            };
+            super::fts_covering::record_population(&mut result, self);
+            return Ok(result);
+        }
 
         let staged = staged.as_ref();
         let mut merged_segment = if all_vector {
@@ -466,6 +513,28 @@ impl Dataset {
         };
         if !all_ngram && !all_fmindex {
             merged_segment.dataset_version = merged_dataset_version;
+        }
+        if covered_fts && Some(merged_segment.uuid) != source_uuid {
+            let fragments = merged_segment
+                .fragment_bitmap
+                .as_ref()
+                .ok_or_else(|| Error::internal("merged FTS missing coverage"))?;
+            // A tagged merge's bitmap can retain retired provenance.
+            let ids = (fragments & self.fragment_bitmap().as_ref())
+                .iter()
+                .collect::<Vec<_>>();
+            let files = super::fts_covering::write_fields(
+                self,
+                merged_segment.uuid,
+                &expected_covering_fields,
+                Some(&ids),
+            )
+            .await?;
+            merged_segment
+                .files
+                .get_or_insert_with(Vec::new)
+                .extend(lance_index::scalar::index_files_to_table(files));
+            super::fts_covering::record_population(&mut merged_segment, self);
         }
         Ok(merged_segment)
     }

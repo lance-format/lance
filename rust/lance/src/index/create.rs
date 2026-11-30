@@ -457,7 +457,11 @@ impl<'a> CreateIndexBuilder<'a> {
         let mut output_index_uuid = index_id;
         let observed = self.observe_build(train)?;
         let progress = observed.progress();
-        let created_index = match (self.index_type, self.params.index_name()) {
+        let covering_fields = match &inverted_params {
+            Some(params) => crate::index::fts_covering::resolve(self.dataset, &params.covering_columns)?,
+            None => vec![],
+        };
+        let mut created_index = match (self.index_type, self.params.index_name()) {
             (
                 IndexType::Bitmap
                 | IndexType::BTree
@@ -721,7 +725,12 @@ impl<'a> CreateIndexBuilder<'a> {
             }
         };
 
-        let index_metadata = IndexMetadata {
+        if train && !covering_fields.is_empty() {
+            created_index.files.extend(crate::index::fts_covering::write_fields(
+                self.dataset, output_index_uuid, &covering_fields, self.fragments.as_deref(),
+            ).await?);
+        }
+        let mut index_metadata = IndexMetadata {
             uuid: output_index_uuid,
             name: index_name,
             fields: fields_with_dependencies(
@@ -729,7 +738,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 &[field.id],
                 &created_index.index_details,
             )?,
-            covering_fields: vec![],
+            covering_fields,
             dataset_version: self.dataset.manifest.version,
             fragment_bitmap: if train {
                 match &self.fragments {
@@ -748,6 +757,7 @@ impl<'a> CreateIndexBuilder<'a> {
             clustering_id: None,
             metadata: Default::default(),
         };
+        crate::index::fts_covering::record_population(&mut index_metadata, self.dataset);
         // A generic scalar request only resolves to an implementation here.
         ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &index_metadata)?;
         Ok((index_metadata, observed))

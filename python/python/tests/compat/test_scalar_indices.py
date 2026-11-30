@@ -1385,3 +1385,43 @@ def test_keys_only_index_transactions_with_older_release(venv_factory, tmp_path)
     venv_factory.get_venv("13.0.0").execute_method(
         case, "check_commit_then_drop_transactions"
     )
+
+
+class CoveredFtsIndex(UpgradeDowngradeTest):
+    def __init__(self, path: Path):
+        self.path = path
+
+    def update_identifier(self):
+        ds = lance.dataset(self.path)
+        assert ds.to_table(columns=["id"], full_text_query="alpha")[
+            "id"
+        ].to_pylist() == ["before"]
+        ds.update({"id": "'after'"}, where="id = 'before'")
+
+
+@pytest.mark.compat
+@pytest.mark.parametrize("covered", [False, True], ids=["ordinary", "covering"])
+def test_fts_covering_with_older_writers(venv_factory, tmp_path, covered):
+    case = CoveredFtsIndex(tmp_path / "data.lance")
+    ds = lance.write_dataset(
+        pa.table({"text": ["alpha", "beta"], "id": ["before", "unmodified"]}),
+        case.path,
+        data_storage_version="2.1",
+    )
+    ds.create_scalar_index(
+        "text",
+        "FTS",
+        block_size=128,
+        format_version=2,
+        covering_columns=["id"] if covered else [],
+    )
+    old = venv_factory.get_venv("13.0.0")
+    if covered:
+        with pytest.raises(RuntimeError, match="cannot be read by this version"):
+            old.execute_method(case, "update_identifier")
+        assert lance.dataset(case.path).version == ds.version
+        old = venv_factory.get_venv("15.0.0")
+    old.execute_method(case, "update_identifier")
+    latest = lance.dataset(case.path)
+    result = latest.to_table(columns=["id"], full_text_query="alpha")
+    assert result["id"].to_pylist() == ["after"]

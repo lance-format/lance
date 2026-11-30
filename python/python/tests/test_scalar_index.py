@@ -27,6 +27,7 @@ from conftest import (
     stage_progress_values,
 )
 from lance._dataset.scanner import ScannerBuilder
+from lance.file import LanceFileReader
 from lance.indices import IndexConfig
 from lance.query import (
     BooleanQuery,
@@ -7405,3 +7406,226 @@ def test_index_scan_statistics_json_target_details(tmp_path, include_segment_sta
         assert stats.segments[0].details == stats.details
         assert "target_index_type" not in descriptions[name].details
         assert "target_index_version" not in descriptions[name].details
+
+
+@pytest.mark.parametrize("cache_bytes", [0, 16 * 1024 * 1024], ids=["zero", "warm"])
+def test_fts_covering_projection_without_table_reads(tmp_path, cache_bytes):
+    rows = pa.table(
+        {
+            "text": ["alpha paired", "beta paired paired", "unrelated"],
+            "id": pa.array(["Å", None, "Å"], pa.large_string()),
+            "tenant": pa.array([None, 2**64 - 1, 0], pa.uint64()),
+            "extra": ["keep", "skip", "irrelevant"],
+        }
+    )
+    ds = lance.write_dataset(rows, tmp_path)
+    index_type = IndexConfig("inverted", {}) if cache_bytes == 0 else "FTS"
+    ds.create_scalar_index("text", index_type, covering_columns=["id", "tenant"])
+    query = MatchQuery("paired", "text")
+    reference = ds.to_table(
+        columns=["_score"], with_row_id=True, full_text_query=query, limit=2
+    )
+    for prefilter in (False, True):
+        filtered = ds.scanner(
+            columns=["id"],
+            full_text_query=query,
+            filter="extra = 'keep'",
+            prefilter=prefilter,
+            limit=2,
+        )
+        assert ("FtsCoveringExec" in filtered.explain_plan()) == prefilter
+        assert filtered.to_table()["id"].to_pylist() == ["Å"]
+    wide = ds.scanner(columns=["tenant", "extra"], full_text_query=query, limit=2)
+    assert "FtsCoveringExec" not in wide.explain_plan()
+    assert wide.to_table().select(["tenant", "extra"]).equals(
+        rows.select(["tenant", "extra"]).take(reference["_rowid"])
+    )
+
+    # A fresh session cannot satisfy a fragment Take once these files are offline.
+    (tmp_path / "data").rename(tmp_path / "offline")
+    ds = lance.dataset(
+        tmp_path, session=lance.Session(index_cache_size_bytes=cache_bytes)
+    )
+    for columns in (["tenant", "id"], ["id"], ["tenant"]):
+        result = ds.to_table(
+            columns=columns, full_text_query=query, limit=2, with_row_id=True
+        )
+        assert [c for c in result.column_names if c in columns] == columns
+        assert result.select(["_score", "_rowid"]).equals(
+            reference.select(["_score", "_rowid"])
+        )
+        assert result.select(columns).equals(
+            rows.select(columns).take(result["_rowid"])
+        )
+
+
+@pytest.mark.parametrize("columns", [["absent"], ["id", "id"], ["nested"]])
+def test_fts_covering_rejects_invalid_fields(tmp_path, columns):
+    ds = lance.write_dataset(
+        pa.table({"text": ["alpha"], "id": [7], "nested": [[1, 2]]}), tmp_path
+    )
+    original = ds.version
+    with pytest.raises((ValueError, OSError), match=columns[-1]):
+        ds.create_scalar_index("text", "FTS", covering_columns=columns)
+    assert lance.dataset(tmp_path).version == original
+    assert ds.describe_indices() == []
+
+
+def test_fts_covering_rejects_non_fts_config(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": [7], "tenant": ["alpha"]}), tmp_path)
+    config = IndexConfig("btree", {"covering_columns": ["tenant"]})
+    with pytest.raises(ValueError, match="covering_columns requires an FTS index"):
+        ds.create_scalar_index("id", config)
+    assert ds.describe_indices() == []
+
+
+@pytest.mark.parametrize("columns", [None, []])
+def test_fts_covering_empty_declaration(tmp_path, columns):
+    ds = lance.write_dataset(pa.table({"text": ["alpha"], "id": [7]}), tmp_path)
+    ds.create_scalar_index("text", "FTS", covering_columns=columns)
+    assert ds.describe_indices()[0].segments[0].covering_fields == []
+    assert ds.to_table(columns=["id"], full_text_query="alpha")["id"].to_pylist() == [7]
+
+
+def test_fts_covering_payload_is_optional_for_scoring(tmp_path):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "text": ["alpha", "beta"],
+                "id": pa.array([None, "beta-id"], pa.large_string()),
+                "tenant": pa.array([b"\x00\xff", None], pa.binary(2)),
+            }
+        ),
+        tmp_path,
+    )
+    config = IndexConfig("inverted", {"covering_columns": ["id", "tenant"]})
+    staged = ds.create_index_uncommitted(
+        "text",
+        index_type=config,
+        fragment_ids=[f.fragment_id for f in ds.get_fragments()],
+    )
+    ds.commit_existing_index_segments("text_idx", "text", [staged])
+    fields = {field.name(): field.id() for field in ds.lance_schema.fields()}
+    segment = ds.get_transactions(1)[0].operation.new_indices[0]
+    assert segment.covering_fields == [fields["id"], fields["tenant"]]
+
+    # Simulate unavailable payload storage. Acquire a fresh session so an earlier
+    # query or open file handle cannot mask an unintended read during prewarm.
+    files = tmp_path / "_indices" / str(segment.uuid)
+    payloads = {}
+    for item in segment.files:
+        if item.path.startswith("fts_covering"):
+            path = files / item.path
+            schema = LanceFileReader(str(path)).metadata().schema
+            payloads[schema.names[0]] = path
+    assert set(payloads) == {"id", "tenant"}
+    payloads["id"].unlink()
+    (tmp_path / "data").rename(tmp_path / "offline")
+    ds = lance.dataset(tmp_path, session=lance.Session())
+    for term, value in [("alpha", b"\x00\xff"), ("beta", None)]:
+        only_tenant = ds.to_table(
+            columns=["tenant"], full_text_query=MatchQuery(term, "text")
+        )
+        assert only_tenant["tenant"].to_pylist() == [value]
+    payloads["tenant"].unlink()
+    ds = lance.dataset(tmp_path, session=lance.Session())
+    ds.prewarm_index("text_idx")
+    scan = ds.scanner(columns=["_score"], with_row_id=True, full_text_query="alpha")
+    assert "FtsCoveringExec" not in scan.explain_plan()
+    result = scan.to_table()
+    assert result["_rowid"].to_pylist() == [0]
+    assert result["_score"][0].as_py() > 0
+
+
+@pytest.mark.parametrize("stable", [False, True], ids=["addresses", "stable"])
+def test_fts_covering_lifecycle(tmp_path, stable):
+    data = pa.table(
+        {
+            "text": ["shared original", "shared deleted", "shared rejected", "filler"],
+            "id": ["old", "gone", "skip", "unused"],
+            "allowed": [True, True, False, False],
+        }
+    )
+    ds = lance.write_dataset(
+        data, tmp_path, enable_stable_row_ids=stable, max_rows_per_file=2
+    )
+    ds.create_scalar_index("text", "INVERTED", covering_columns=["id", "allowed"])
+    original = ds.version
+    ds.delete("id = 'gone'")
+    appended = pa.table({"text": ["shared tail"], "id": ["new"], "allowed": [True]})
+    ds = lance.write_dataset(appended, tmp_path, mode="append")
+
+    def visible_ids(dataset):
+        result = dataset.to_table(
+            full_text_query=MatchQuery("shared", "text"),
+            columns=["id"],
+            prefilter=True,
+            filter="allowed",
+            limit=10,
+        )
+        return sorted(result["id"].to_pylist())
+
+    assert visible_ids(ds) == ["new", "old"]
+    ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=0)
+    assert len(ds.describe_indices()[0].segments) == 2
+    assert visible_ids(ds) == ["new", "old"]
+
+    # Rewrite only the carrying column, preserving the fragment and row ID.
+    frag = ds.get_fragments()[0]
+    row_ids = frag.to_table(columns=["id"], with_row_id=True)["_rowid"]
+    changes = pa.table({"_rowid": row_ids, "id": ["changed"] * len(row_ids)})
+    replacement, modified = frag.update_columns(changes)
+    ds = lance.LanceDataset.commit(
+        tmp_path,
+        lance.LanceOperation.Update(
+            updated_fragments=[replacement], fields_modified=modified
+        ),
+        read_version=ds.version,
+    )
+    assert visible_ids(ds) == ["changed", "new"]
+    ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=0)
+    assert visible_ids(ds) == ["changed", "new"]
+    ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=10)
+    assert len(ds.describe_indices()[0].segments) == 1
+    assert visible_ids(ds) == ["changed", "new"]
+    metrics = ds.optimize.compact_files(target_rows_per_fragment=16, num_threads=1)
+    assert metrics.fragments_removed > 0
+    assert visible_ids(ds) == ["changed", "new"]
+    ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=0)
+    assert visible_ids(ds) == ["changed", "new"]
+    live = {frag.fragment_id for frag in ds.get_fragments()}
+    indexed = set().union(*(s.fragment_ids for s in ds.describe_indices()[0].segments))
+    assert live <= indexed
+    old = ds.checkout_version(original)
+    assert visible_ids(old) == ["gone", "old"]
+    old.restore()
+    assert visible_ids(lance.dataset(tmp_path)) == ["gone", "old"]
+
+
+def test_fts_covering_staged_build_racing_with_update(tmp_path):
+    data = pa.table({"text": ["kiwifruit", "papaya"], "id": ["old", "other"]})
+    builder = lance.write_dataset(data, tmp_path, max_rows_per_file=1)
+    segment = builder.create_index_uncommitted(
+        column="text",
+        index_type="FTS",
+        fragment_ids=[f.fragment_id for f in builder.get_fragments()],
+        covering_columns=["id"],
+    )
+    writer = lance.dataset(tmp_path)
+    frag = writer.get_fragments()[0]
+    row_ids = frag.to_table(columns=["id"], with_row_id=True)["_rowid"]
+    replacement, modified = frag.update_columns(
+        pa.table({"_rowid": row_ids, "id": ["changed"]})
+    )
+    writer = lance.LanceDataset.commit(
+        tmp_path,
+        lance.LanceOperation.Update(
+            updated_fragments=[replacement], fields_modified=modified
+        ),
+        read_version=writer.version,
+    )
+    # Deterministically interleave two writers at the staged segment boundary.
+    # Publishing stale staged files must preserve the current committed value.
+    ds = writer.commit_existing_index_segments("text_idx", "text", [segment])
+    result = ds.to_table(columns=["id"], full_text_query="kiwifruit")
+    assert result["id"].to_pylist() == ["changed"]

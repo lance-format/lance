@@ -257,3 +257,41 @@ def test_set_cache_capacity_rejects_unsupported_backend():
         session.set_index_cache_capacity(1024)
     # The default metadata backend still supports resizing.
     session.set_metadata_cache_capacity(1024)
+
+
+def test_fts_covering_cache_uses_decoded_fragment_bytes(tmp_path: Path):
+    # Both fields repeat the same bytes and compress well. Their decoded Arrow
+    # sizes differ enough to force demand reads only for the wide field.
+    count = 128
+    wide = "x" * (16 * 1024)
+    source = pa.table(
+        {"text": ["unique"] + ["rest"] * (count - 1),
+         "id": list(range(count)), "wide": [wide] * count}
+    )
+    ds = lance.write_dataset(source, tmp_path)
+    ds.create_scalar_index("text", "FTS", covering_columns=["id", "wide"])
+
+    session = lance.Session(index_cache_size_bytes=8 * 1024 * 1024)
+    ds = lance.dataset(tmp_path, session=session)
+
+    def resident():
+        cache = session.cache_diagnostics(refresh=True, by_type=True)["index"]
+        return cache["by_type"]["occupancy"]["types"].get("FtsCoveringColumnV1")
+
+    query = {"query": "unique", "columns": ["text"]}
+    ds.to_table(columns=["_score"], full_text_query=query)
+    assert resident() is None
+
+    assert ds.to_table(columns=["wide"], full_text_query=query)["wide"].to_pylist() == [
+        wide
+    ]
+    assert resident() is None
+    assert ds.to_table(columns=["id"], full_text_query=query)["id"].to_pylist() == [0]
+    entry = resident()
+    assert entry["num_entries"] == 1
+    assert entry["size_bytes"] >= count * 8
+
+    session.set_index_cache_capacity(0)
+    assert resident() is None
+    assert ds.to_table(columns=["id"], full_text_query=query)["id"].to_pylist() == [0]
+    assert resident() is None

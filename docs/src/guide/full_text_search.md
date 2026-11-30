@@ -128,6 +128,34 @@ Common analyzer options include:
 
 See [Tokenizers](tokenizer.md) for language models, code analysis, and token inspection with `lance.tokenize`.
 
+### Return identifiers from the index
+
+Use `covering_columns` when a row-level search regularly returns a few fields
+such as an external ID. The index stores those values alongside the postings.
+A search that needs only covered fields, the score, and optionally the row ID
+can skip fetching the winning rows from the data files.
+
+```python
+from lance.query import MatchQuery
+
+dataset.create_scalar_index("body", "FTS", covering_columns=["id", "category"])
+hits = dataset.to_table(
+    full_text_query=MatchQuery("format", "body"),
+    columns=["id", "_score"],
+    limit=10,
+)
+```
+
+Choose top-level scalar fields, including strings, integers, and binary IDs.
+Each field adds storage and build work. Queries load values for the fields they
+request. Small fields can stay in the session's index cache. A field that
+exceeds the available cache budget can still serve individual hits from the
+index. Additional projected columns, postfilters, and rows outside index
+coverage can require reads from the table.
+
+Covering fields use the dataset's independent covering metadata. Clients must
+support those manifest feature flags to open an opted-in snapshot.
+
 ## Run Keyword Searches
 
 Results are ranked by BM25, with higher `_score` values indicating stronger matches. In Python and Rust, passing a query string searches all indexed text columns:
