@@ -1446,6 +1446,72 @@ async fn standalone_conflict_on_a_large_step_names_the_step_not_its_actions() {
     assert!(message.len() < 200, "{message}");
 }
 
+/// Every conflicting step is counted, though only three are named.
+#[tokio::test]
+async fn standalone_conflict_counts_the_steps_it_does_not_name() {
+    let read = test_commit_table(4, 2).await;
+    let keys = ["a", "b", "c", "d", "e"];
+    let set_key = |key: &str| {
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![(key, Some("v")).into()],
+                replace: false,
+            },
+        ))]
+    };
+    let theirs = action_set(&read, keys.iter().flat_map(|key| set_key(key)).collect());
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(
+            keys.iter()
+                .map(|key| UserStep::new(format!("set {key}"), set_key(key)))
+                .collect(),
+        )),
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict: steps \"set a\", \"set b\", \"set c\" and 2 more conflict with a \
+         concurrent step \"step\" (version 2): config key 'a' was changed. Retry the operation."
+    );
+}
+
+/// A named operation that loses to an action set names the action set's
+/// step, not `CompositeOperation`.
+#[tokio::test]
+async fn standalone_named_operation_conflict_names_the_concurrent_step() {
+    let read = test_commit_table(4, 2).await;
+    let theirs = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "add column 'c'",
+            vec![Action::AddField(AddField::new(
+                0,
+                lance_core::datatypes::Field::try_from(ArrowField::new("c", DataType::Int32, true))
+                    .unwrap(),
+            ))],
+        )])),
+    );
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![1],
+            predicate: "a >= 2".into(),
+        },
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict: this Delete conflicts with a concurrent step \"add column 'c'\" \
+         (version 2). Retry the operation."
+    );
+}
+
 /// A set that fails at the version it read too was malformed to begin with: a
 /// concurrent commit does not turn its error into a conflict.
 #[tokio::test]

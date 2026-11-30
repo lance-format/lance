@@ -1599,19 +1599,14 @@ fn test_a_collision_is_attributed_to_the_committed_transaction() {
     assert_eq!(found.committed.map(|theirs| theirs.index), Some(0));
 }
 
-/// Up to three conflicting steps are named, the lowest first; the check
-/// stops looking once it has three.
+/// Up to three conflicting steps are named, the lowest first, and the rest
+/// are counted.
 #[test]
-fn test_a_conflict_names_at_most_three_steps() {
-    let ours = steps_writing(&["a", "b", "c", "d", "e"]);
+fn test_a_conflict_names_three_steps_and_counts_the_rest() {
+    let keys = ["a", "b", "c", "d", "e"];
 
-    let found = conflict(&ours, &steps_writing(&["a", "b", "c", "d"]));
+    let found = conflict(&steps_writing(&keys), &steps_writing(&keys));
 
-    assert_eq!(found.steps.len(), 3, "{:?}", found.steps);
-    assert!(found.steps.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(
-        found.steps.iter().all(|step| *step < 4),
-        "{:?}",
-        found.steps
-    );
+    assert_eq!(found.steps, vec![0, 1, 2]);
+    assert_eq!(found.more_steps, 2);
 }
