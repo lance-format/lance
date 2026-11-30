@@ -697,6 +697,11 @@ async fn commit_transaction_inner(
     // The next attached version follows the one the transaction read. A
     // detached version has no place in the history to follow, so this is the
     // caller's mistake rather than an exhausted version space.
+    if transaction.read_version == u64::MAX {
+        return Err(Error::invalid_input(
+            "cannot commit a transaction prepared against an uncommitted staged dataset",
+        ));
+    }
     if is_detached_version(transaction.read_version) {
         return Err(Error::invalid_input(format!(
             "cannot commit on top of detached version {}: detached versions are not part of \

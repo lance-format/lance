@@ -86,8 +86,6 @@ pub mod rowids;
 pub mod scanner;
 mod schema_evolution;
 pub mod sql;
-pub mod statistics;
-mod take;
 /// Transaction definitions for updating datasets
 ///
 /// Prior to creating a new manifest, a transaction must be created representing
@@ -103,7 +101,9 @@ mod take;
 /// For more details please refer to the
 /// [Transaction Specification](https://lance.org/format/table/transaction/#transaction-types).
 mod staged;
-pub(crate) use staged::{STAGED_VERSION, ensure_prepared_on_published};
+pub mod statistics;
+mod take;
+pub(crate) use staged::ensure_prepared_on_published;
 pub use staged::{StagedCommitBuilder, StagedTransaction};
 
 pub mod transaction {

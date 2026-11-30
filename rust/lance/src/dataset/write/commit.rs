@@ -410,7 +410,16 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_expected_latest_version(mut self, version: u64) -> Self {
+        self.inner = self.inner.with_expected_latest_version(version);
+        self
+    }
+
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
+        if let Some(dataset) = &self.dataset {
+            dataset.ensure_published()?;
+        }
+        crate::dataset::ensure_prepared_on_published(&transaction)?;
         let (inner, hook, session) = self.into_runtime();
         let table =
             Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?;
@@ -440,6 +449,12 @@ impl<'a> CommitBuilder<'a> {
     ///   will be supported in the future.
     /// </div>
     pub async fn execute_batch(self, transactions: Vec<Transaction>) -> Result<BatchCommitResult> {
+        if let Some(dataset) = &self.dataset {
+            dataset.ensure_published()?;
+        }
+        for tx in &transactions {
+            crate::dataset::ensure_prepared_on_published(tx)?;
+        }
         let (inner, hook, session) = self.into_runtime();
         let result =
             Box::pin(inner.execute_batch_with_lifecycle(transactions, Some(hook.as_ref()))).await?;

@@ -181,7 +181,7 @@ async fn test_unsupported_append_params_do_not_write(
     match field {
         "mode_create" => params.mode = WriteMode::Create,
         "mode_overwrite" => params.mode = WriteMode::Overwrite,
-        "commit_handler" => params.commit_handler = Some(dataset.commit_handler.clone()),
+        "commit_handler" => params.commit_handler = Some(dataset.commit_handler().clone()),
         "auto_cleanup" => params.auto_cleanup = Some(Default::default()),
         "transaction_properties" => params.transaction_properties = Some(Default::default()),
         "session" => params.session = Some(dataset.session.clone()),
@@ -1424,6 +1424,7 @@ async fn test_begin_transaction_requires_a_committed_mainline_snapshot(
             num_deleted_rows: Some(1),
             base_id: None,
             inline: None,
+            path: None,
         })
     },
     "deletion_file"
