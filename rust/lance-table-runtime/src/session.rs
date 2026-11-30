@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lance_core::cache::{CacheMetricsKind, LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
 use lance_io::object_store::ObjectStoreRegistry;
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
 
@@ -32,8 +32,9 @@ pub struct TableSession {
     metadata_cache: GlobalMetadataCache,
     index_cache: LanceCache,
     store_registry: Arc<ObjectStoreRegistry>,
+    pub(crate) require_manifest_etag: bool,
     unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
-    index_metadata_observer: Option<fn(&[IndexMetadata])>,
+    index_metadata_observer: Option<fn(&Manifest, &[IndexMetadata])>,
 }
 
 impl TableSession {
@@ -51,15 +52,49 @@ impl TableSession {
             metadata_cache: GlobalMetadataCache(metadata_cache),
             index_cache,
             store_registry,
+            require_manifest_etag: false,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
             index_metadata_observer: None,
         }
     }
 
-    /// Receive raw index metadata when a manifest read prefetches its index
+    /// Scope both caches to a snapshot identity. An unknown identity disables
+    /// caching for this handle, so discovery cannot evict reusable entries.
+    /// A scoped manifest read also needs an ETag to distinguish two commits
+    /// when a namespace deletes and republishes the same version.
+    ///
+    /// ```
+    /// use lance_table_runtime::session::TableSession;
+    /// let session = TableSession::default();
+    /// let branch = session.with_cache_identity(Some("generation-1"));
+    /// assert!(std::sync::Arc::ptr_eq(&session.store_registry(), &branch.store_registry()));
+    /// ```
+    pub fn with_cache_identity(&self, identity: Option<&str>) -> Self {
+        let scope = |cache: &LanceCache, role| match identity {
+            Some(key) => cache.with_key_prefix(key),
+            None => LanceCache::with_backend_and_metrics_kind(
+                Arc::new(QuickCacheBackend::with_capacity(0)),
+                role,
+            ),
+        };
+        Self {
+            require_manifest_etag: identity.is_some(),
+            metadata_cache: GlobalMetadataCache(scope(
+                self.metadata_cache.cache(),
+                CacheMetricsKind::Metadata,
+            )),
+            index_cache: scope(&self.index_cache, CacheMetricsKind::Index),
+            ..self.clone()
+        }
+    }
+
+    /// Receive the manifest and its raw index metadata when reading the index
     /// section. The runtime treats each index's implementation details as opaque.
     #[doc(hidden)]
-    pub fn with_index_metadata_observer(mut self, observer: fn(&[IndexMetadata])) -> Self {
+    pub fn with_index_metadata_observer(
+        mut self,
+        observer: fn(&Manifest, &[IndexMetadata]),
+    ) -> Self {
         self.index_metadata_observer = Some(observer);
         self
     }
@@ -68,15 +103,20 @@ impl TableSession {
         &self,
         uri: &str,
         key: &crate::caches::IndexMetadataKey<'_>,
+        manifest: &Manifest,
         indices: Vec<IndexMetadata>,
     ) {
-        if let Some(observer) = self.index_metadata_observer {
-            observer(&indices);
-        }
+        self.observe_index_metadata(manifest, &indices);
         self.index_cache
             .with_key_prefix(uri)
             .insert_with_key(key, Arc::new(indices))
             .await;
+    }
+
+    pub(crate) fn observe_index_metadata(&self, manifest: &Manifest, indices: &[IndexMetadata]) {
+        if let Some(observer) = self.index_metadata_observer {
+            observer(manifest, indices);
+        }
     }
 
     /// The shared cache for table and file metadata.
@@ -106,6 +146,23 @@ impl TableSession {
     /// The policy for external blob descriptors without a registered base.
     pub fn unregistered_external_blob_policy(&self) -> UnregisteredExternalBlobPolicy {
         self.unregistered_external_blob_policy
+    }
+}
+
+impl std::fmt::Debug for TableSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableSession")
+            .field(
+                "unregistered_external_blob_policy",
+                &self.unregistered_external_blob_policy,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsRef<Self> for TableSession {
+    fn as_ref(&self) -> &Self {
+        self
     }
 }
 

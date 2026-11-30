@@ -1888,7 +1888,7 @@ impl MergeInsertJob {
                     if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
                         match fragment.extend_deletions(*bitmap).await {
                             Ok(Some(new_fragment)) => {
-                                Ok(FragmentChange::Modified(Box::new(new_fragment.metadata)))
+                                Ok(FragmentChange::Modified(Box::new(new_fragment.into())))
                             }
                             Ok(None) => Ok(FragmentChange::Removed(fragment_id as u64)),
                             Err(e) => Err(e),
@@ -2517,7 +2517,7 @@ struct MergeInsertJobWithProvider {
     attempt_count: Arc<AtomicU32>,
 }
 
-impl RetryExecutor for MergeInsertJobWithProvider {
+impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
     type Data = UncommittedMergeInsert;
     type Result = (Arc<Dataset>, MergeStats);
 
@@ -2540,8 +2540,9 @@ impl RetryExecutor for MergeInsertJobWithProvider {
         // manifest execute_impl resolved against); keep a handle so conflict
         // cleanup resolves bases added between attempts.
         let cleanup_dataset = dataset.clone();
-        let mut commit_builder =
-            CommitBuilder::new(dataset).with_skip_auto_cleanup(self.job.params.skip_auto_cleanup);
+        let mut commit_builder = CommitBuilder::new(dataset)
+            .with_skip_auto_cleanup(self.job.params.skip_auto_cleanup)
+            .with_inserted_row_count(data.stats.num_inserted_rows);
         if let Some(commit_retries) = self.job.params.commit_retries {
             commit_builder = commit_builder.with_max_retries(commit_retries);
         }

@@ -128,8 +128,15 @@ providers. The `LANCE_IO_THREADS` environment variable can be used to override t
 threads. If you increase this variable you may also want to increase the `io_buffer_size`.
 
 The compute thread pool is used for performing computations on data. The number of threads in the
-compute thread pool is determined by the number of cores on the machine. The number of threads in
-the compute thread pool can be overridden by setting the `LANCE_CPU_THREADS` environment variable.
+compute thread pool is determined by the number of cores on the machine: it is the number of logical
+CPUs minus a reservation for I/O and control tasks, with a minimum of 1. The reservation defaults to
+a quarter of the logical CPUs, rounded down and capped at 2, so a 4-CPU machine gets 3 compute threads
+and a machine with 8 or more CPUs gets `num_cpus - 2`. The reservation can be set with the
+`LANCE_IO_CORE_RESERVATION` environment variable (`0` reserves nothing). Machines with 3 or fewer
+CPUs reserve nothing by default; small deployments that want dedicated I/O headroom can set
+`LANCE_IO_CORE_RESERVATION=1`, which holds one core back from the compute pool (a 3-CPU machine then
+gets 2 compute threads). The number of threads in the compute thread pool can be overridden by
+setting the `LANCE_CPU_THREADS` environment variable.
 This is commonly done when running multiple Lance processes on the same machine (e.g when working with
 tools like Ray). Keep in mind that decoding data is a compute intensive operation, even if a workload
 seems I/O bound (like scanning a table) it may still need quite a few compute threads to achieve peak
@@ -404,9 +411,9 @@ uppercase environment variable. The categories are `read` (GET and HEAD), `write
 | ------------------ | ------------------------------- | ------------------------------- | ------- |
 | Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000    |
 | Min rate           | `lance_aimd_min_rate`           | `LANCE_AIMD_MIN_RATE`           | 1       |
-| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (11000 for native S3 reads) |
+| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (20000 for native S3 reads) |
 | Decrease factor    | `lance_aimd_decrease_factor`    | `LANCE_AIMD_DECREASE_FACTOR`    | 0.5     |
-| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300     |
+| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300 (600 for native S3 reads) |
 
 Burst capacity and retry settings are shared across categories. Each takes its
 generic storage option first, then its uppercase environment variable, then its default.
@@ -423,12 +430,18 @@ one-second success window. Setting the max rate to `0` removes the client-side
 ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
 and store parameters share each category's budget within a process.
 
-The 11000 requests/s read ceiling applies to the built-in Amazon S3 client for
-general purpose buckets using the default AWS endpoint. S3 Express, custom S3
-endpoints, OpenDAL, GCS, and Azure use the 10000 requests/s default ceiling.
-AWS reports at least 11000 GET/HEAD requests/s per partitioned prefix. The Lance
-ceiling applies per bucket and store configuration in each process, so several
-processes can send more than one controller's ceiling to a shared prefix.
+For GET and HEAD on general purpose buckets using the built-in S3 client and
+the default AWS endpoint, the read rate grows by 600 requests/s per successful
+window, up to 20,000 requests/s. S3 Express, custom endpoints, OpenDAL, GCS,
+and Azure use the general defaults of 300 and 10,000 requests/s.
+
+AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix.
+Each process has its own controller for a given bucket and store configuration.
+Several processes reading the same prefix can therefore exceed a single
+controller's ceiling. To use the previous read settings, set
+`lance_aimd_read_additive_increment=300` and `lance_aimd_read_max_rate=11000`
+in the storage options. SDK retries can issue additional HTTP attempts under
+the same READ permit.
 See [the AWS S3 announcement](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/).
 
 ## Fragment Sizing
@@ -635,8 +648,9 @@ it), and writes the results into per-partition files on disk. This is a streamin
 memory.
 
 The input scan uses a 2 GiB I/O readahead buffer by default (configurable via `LANCE_DEFAULT_IO_BUFFER_SIZE`) and reads
-batches of 8,192 rows. Incoming batches are transformed in parallel, with `num_cpus - 2` batches in flight at a time
-(configurable via `LANCE_CPU_THREADS`). Each batch is sorted by partition ID and the slices are written directly to the
+batches of 8,192 rows. Incoming batches are transformed in parallel, with one batch in flight per compute thread (by
+default `num_cpus - min(2, num_cpus / 4)`; see [Threading Model](#threading-model) for the `LANCE_IO_CORE_RESERVATION`
+and `LANCE_CPU_THREADS` overrides). Each batch is sorted by partition ID and the slices are written directly to the
 corresponding partition file. The in-flight memory during this phase is roughly:
 
 ```

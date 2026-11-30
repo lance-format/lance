@@ -142,6 +142,41 @@ pub fn validate_fixed_size_list_dimensions(field_name: &str, data_type: &DataTyp
 pub const NEW_TABLE_FIELD_ID_LIMIT: i32 = 1 << 30;
 
 impl Schema {
+    /// Convert an Arrow schema without checking primary-key constraints.
+    ///
+    /// This is intended for derived query schemas, where a primary-key field or
+    /// its ancestors may become nullable (for example, after an outer join).
+    /// Field IDs are assigned, metadata is preserved, and structural schema
+    /// validation still runs. Use [`Self::try_from`] for dataset schemas, which
+    /// must also satisfy [`Self::verify_primary_key`].
+    ///
+    /// ```
+    /// use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    /// use lance_core::datatypes::{LANCE_UNENFORCED_PRIMARY_KEY, Schema};
+    ///
+    /// let arrow = ArrowSchema::new(vec![
+    ///     Field::new("id", DataType::Utf8, true).with_metadata(
+    ///         [(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())].into(),
+    ///     ),
+    /// ]);
+    /// let schema = Schema::try_from_arrow_without_primary_key_validation(&arrow).unwrap();
+    /// assert!(schema.field("id").unwrap().nullable);
+    /// assert!(schema.verify_primary_key().is_err());
+    /// ```
+    pub fn try_from_arrow_without_primary_key_validation(schema: &ArrowSchema) -> Result<Self> {
+        let mut schema = Self {
+            fields: schema
+                .fields
+                .iter()
+                .map(|f| Field::try_from(f.as_ref()))
+                .collect::<Result<_>>()?,
+            metadata: schema.metadata.clone(),
+        };
+        schema.try_set_field_id(None)?;
+        schema.validate()?;
+        Ok(schema)
+    }
+
     /// The unenforced primary key fields in the schema, ordered by position.
     ///
     /// Fields with explicit positions (1, 2, 3, ...) are ordered by their position value.
@@ -1133,19 +1168,8 @@ impl TryFrom<&ArrowSchema> for Schema {
     type Error = Error;
 
     fn try_from(schema: &ArrowSchema) -> Result<Self> {
-        let mut schema = Self {
-            fields: schema
-                .fields
-                .iter()
-                .map(|f| Field::try_from(f.as_ref()))
-                .collect::<Result<_>>()?,
-            metadata: schema.metadata.clone(),
-        };
-        schema.try_set_field_id(None)?;
-        schema.validate()?;
-
+        let schema = Self::try_from_arrow_without_primary_key_validation(schema)?;
         schema.verify_primary_key()?;
-
         Ok(schema)
     }
 }
@@ -1476,6 +1500,57 @@ impl Projection {
             with_row_created_at_version: false,
             blob_handling: BlobHandling::default(),
         }
+    }
+
+    /// Resolve a requested schema against the base schema by name and type.
+    ///
+    /// Fields can select a subset of the children of a nested column. System
+    /// columns are represented by projection flags. In particular, a request
+    /// for `_rowoffset` selects the row address needed to compute it.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance_core::{ROW_ADDR, datatypes::{Projection, Schema}};
+    ///
+    /// let base = Arc::new(Schema::default());
+    /// let requested = base.project_preserve_system_columns(&[ROW_ADDR])?;
+    /// let projection = Projection::from_schema(base, &requested)?;
+    /// assert!(projection.with_row_addr);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn from_schema(base: Arc<dyn Projectable>, requested: &Schema) -> Result<Self> {
+        let mut projection = Self::empty(base);
+        let mut data_fields = Vec::with_capacity(requested.fields.len());
+        for field in &requested.fields {
+            match field.name.as_str() {
+                ROW_ID => projection.with_row_id = true,
+                ROW_ADDR | ROW_OFFSET => projection.with_row_addr = true,
+                ROW_LAST_UPDATED_AT_VERSION => {
+                    projection.with_row_last_updated_at_version = true;
+                }
+                ROW_CREATED_AT_VERSION => projection.with_row_created_at_version = true,
+                name => {
+                    if projection.base_schema().field(name).is_none() {
+                        return Err(Error::invalid_input(format!(
+                            "Column '{name}' not found in schema"
+                        )));
+                    }
+                    data_fields.push(field.clone());
+                }
+            }
+        }
+        // Resolve names and types first. A schema assembled independently can
+        // contain field IDs that designate different columns in this table.
+        let data_schema = Schema {
+            fields: data_fields,
+            metadata: requested.metadata.clone(),
+        };
+        let data_schema = projection.base_schema().project_by_schema(
+            &data_schema,
+            OnMissing::Error,
+            OnTypeMismatch::Error,
+        )?;
+        Ok(projection.union_schema(&data_schema))
     }
 
     pub fn full(base: Arc<dyn Projectable>) -> Self {
@@ -3540,14 +3615,14 @@ mod tests {
         ];
 
         for (idx, case) in cases.into_iter().enumerate() {
-            let result = Schema::try_from(&case);
-            assert!(result.is_err());
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains(error_message_contains[idx])
-            );
+            let error = Schema::try_from(&case).unwrap_err();
+            assert!(matches!(error, Error::Schema { .. }));
+            assert!(error.to_string().contains(error_message_contains[idx]));
+
+            let schema = Schema::try_from_arrow_without_primary_key_validation(&case).unwrap();
+            let error = schema.verify_primary_key().unwrap_err();
+            assert!(matches!(error, Error::Schema { .. }));
+            assert!(error.to_string().contains(error_message_contains[idx]));
         }
     }
 
