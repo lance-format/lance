@@ -1161,15 +1161,18 @@ impl Scanner {
         let covered = self.fragments_covered_by_index_query(expr).await?;
         let is_covered = |fragment: &Fragment| covered.contains(fragment.id as u32);
 
-        // An open range can touch every vector read window. With mixed coverage,
-        // a second index evaluation then saves little I/O and passes small
-        // batches to the scorer. Scan and filter the tail in one pass instead.
-        let open_range = matches!(
+        // A comparison on a mixed tail can match scattered rows in every
+        // vector read window. Scan and filter it once instead of evaluating
+        // the index again and scoring the matches in many small batches.
+        let comparison = matches!(
             &filter.full_expr,
             Some(Expr::BinaryExpr(cmp))
-                if matches!(cmp.op, Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq)
+                if matches!(
+                    cmp.op,
+                    Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+                )
         );
-        if open_range && filter.is_exact_index_search() {
+        if comparison && filter.is_exact_index_search() {
             Ok(fragments.iter().all(is_covered))
         } else {
             Ok(fragments.iter().any(is_covered))
