@@ -760,8 +760,11 @@ impl MapIndexExec {
             });
         }
         let fragment_bitmap = fragment_bitmap.expect("MapIndexExec built with no lookups");
-        let deletion_mask_fut =
-            DatasetPreFilter::create_restricted_deletion_mask(dataset.clone(), fragment_bitmap);
+        let deletion_mask_fut = DatasetPreFilter::create_restricted_deletion_mask(
+            dataset.clone(),
+            fragment_bitmap,
+            false,
+        );
         let deletion_mask = if let Some(fut) = deletion_mask_fut {
             Some(fut.await?)
         } else {

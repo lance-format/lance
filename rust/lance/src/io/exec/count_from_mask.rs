@@ -304,6 +304,7 @@ impl CountFromMaskExec {
         if let Some(fut) = DatasetPreFilter::create_restricted_deletion_mask(
             dataset.clone(),
             fragments_covered.clone(),
+            false,
         ) {
             let mask = fut.await?;
             return mask.allow_list().cloned().ok_or_else(|| {

@@ -744,9 +744,15 @@ fn existing_index_sources(
                 metadata.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap),
                 metadata.deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap),
             ) else {
-                return ExistingIndex::unfiltered(index.clone());
+                return ExistingIndex::unfiltered(index.clone(), metadata.results_are_row_addrs());
             };
-            ExistingIndex::with_coverage(index.clone(), dataset.clone(), effective, deleted)
+            ExistingIndex::with_coverage(
+                index.clone(),
+                dataset.clone(),
+                effective,
+                deleted,
+                metadata.results_are_row_addrs(),
+            )
         })
         .collect()
 }

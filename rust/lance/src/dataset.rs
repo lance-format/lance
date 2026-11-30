@@ -3002,6 +3002,12 @@ impl Dataset {
             .collect())
     }
 
+    /// [`Self::filter_deleted_ids`] for row addresses, which name a physical
+    /// slot directly and so need no row-id lookup.
+    pub(crate) async fn filter_deleted_addresses(&self, addrs: &[u64]) -> Result<Vec<u64>> {
+        self.filter_addr_or_ids(addrs, addrs).await
+    }
+
     pub(crate) async fn filter_deleted_ids(&self, ids: &[u64]) -> Result<Vec<u64>> {
         let (ids, addresses) = if let Some(row_id_index) = get_row_id_index(self).await? {
             // Ids absent from the deletion-aware index are deleted; drop

@@ -151,6 +151,7 @@ pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i3
     let is_rtree_addr_domain = IndexMetadata::is_rtree_addr_domain(details, index_version);
     let is_minhash_addr_domain = IndexMetadata::is_minhash_addr_domain(details, index_version);
     let is_inverted_addr_domain = IndexMetadata::is_inverted_addr_domain(details, index_version);
+    let is_vector_addr_domain = IndexMetadata::is_vector_addr_domain(details, index_version);
     // A JSON index takes its domain from the target index it wraps. It is
     // stamped with format version 1
     // (`lance_index::scalar::json::JSON_ROW_ADDR_DOMAIN_VERSION`) exactly
@@ -168,6 +169,7 @@ pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i3
         || is_rtree_addr_domain
         || is_minhash_addr_domain
         || is_inverted_addr_domain
+        || is_vector_addr_domain
         || is_json_addr_domain
 }
 
@@ -270,9 +272,10 @@ impl IndexMetadata {
             ("lance.table" | "lance.index.pb", "invertedindexdetails") => self.index_version < 4,
             ("lance.index.pb", "rtreeindexdetails") => self.index_version < 1,
             ("lance.index.pb", "minhashlshindexdetails") => self.index_version < 1,
-            ("lance.index.pb", "vectorindexdetails" | "jsonindexdetails") => true,
-            // MemWAL flush briefly emitted this native vector identity.
-            ("lance.index", "vectorindexdetails") => true,
+            ("lance.index.pb", "jsonindexdetails") => true,
+            // MemWAL flush briefly emitted the second of these native vector
+            // identities; both name the same format.
+            ("lance.index.pb" | "lance.index", "vectorindexdetails") => self.index_version < 4,
             _ => false,
         }
     }
@@ -332,13 +335,22 @@ impl IndexMetadata {
         details.type_url.ends_with("InvertedIndexDetails") && index_version >= 4
     }
 
+    // A vector segment stores row addresses only from format version 4 onward
+    // (`lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION`). Versions 1-3 distinguished
+    // vector subtypes from one another rather than tracking a domain; every
+    // subtype migrated at once, so one threshold covers them all.
+    fn is_vector_addr_domain(details: &prost_types::Any, index_version: i32) -> bool {
+        details.type_url.ends_with("VectorIndexDetails") && index_version >= 4
+    }
+
     /// True when this index both stores row addresses ([`Self::results_are_row_addrs`])
     /// and its type actively supports being remapped in place onto a rewrite's new
     /// fragments, rather than just losing coverage of them until rebuilt.
     ///
     /// Of the address-domain types, BTree, Bitmap, LabelList, ListElement, NGram,
-    /// MinHash LSH, and Inverted's indexes support this today (`ScalarIndexPlugin::can_remap`);
-    /// ZoneMap, BloomFilter, FM and RTree cannot remap. This gate recognizes the
+    /// MinHash LSH, Inverted's and the vector indexes support this today
+    /// (`ScalarIndexPlugin::can_remap`, `VectorIndex::remap`); ZoneMap,
+    /// BloomFilter, FM and RTree cannot remap. This gate recognizes the
     /// supported built-in address-domain formats without opening index files.
     pub fn supports_eager_remap(&self) -> bool {
         self.index_details.as_ref().is_some_and(|details| {
@@ -349,6 +361,7 @@ impl IndexMetadata {
                 || Self::is_ngram_addr_domain(details, self.index_version)
                 || Self::is_minhash_addr_domain(details, self.index_version)
                 || Self::is_inverted_addr_domain(details, self.index_version)
+                || Self::is_vector_addr_domain(details, self.index_version)
         })
     }
 

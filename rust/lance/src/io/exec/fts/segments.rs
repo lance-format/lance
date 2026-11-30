@@ -28,8 +28,7 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::prefilter_may_match_segment;
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 
-/// The translation from a stored physical row address to its row id.
-pub(super) type RowAddrToRowId = dyn Fn(u64) -> Option<u64> + Send + Sync;
+pub(super) use crate::dataset::rowids::RowAddrToRowId;
 
 /// Whether `segments`' own stored identifiers are physical row addresses, for
 /// code that must pick between an address-domain and a row-id-domain

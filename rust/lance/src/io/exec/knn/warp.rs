@@ -52,6 +52,8 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::IVFIndex;
 use crate::index::vector::ivf::v2::GLOBAL_TOPK_CHUNK_BYTES;
+use crate::index::vector::vector_segments_are_address_domain;
+use crate::io::exec::knn::{translate_hits_to_row_ids, vector_segments_row_addr_to_row_id};
 use crate::io::exec::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
 use crate::{Error, Result};
 
@@ -889,6 +891,7 @@ impl ExecutionPlan for WarpExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        let address_domain = vector_segments_are_address_domain(self.indices.iter())?;
         let pre_filter = build_prefilter(
             context,
             partition,
@@ -900,6 +903,10 @@ impl ExecutionPlan for WarpExec {
                 external_mask: self.external_mask.clone(),
             },
             &self.metrics,
+            // A vector search consults the prefilter against the identifiers
+            // its partitions actually store, before anything translates them
+            // to row ids, so the mask must be in that same domain.
+            address_domain,
         )?;
         let dataset = self.dataset.clone();
         let indices = self.indices.clone();
@@ -946,6 +953,12 @@ impl ExecutionPlan for WarpExec {
                     Arc::new(UInt64Array::from(row_ids)),
                 ],
             )?;
+            // WARP scores every segment into one merged top-k, so the hits are
+            // translated once here rather than per segment.
+            let batch = match vector_segments_row_addr_to_row_id(&dataset, &indices).await? {
+                Some(lookup) => translate_hits_to_row_ids(batch, lookup.as_ref())?,
+                None => batch,
+            };
             metrics.baseline_metrics.record_output(batch.num_rows());
             metrics.baseline_metrics.done();
             Result::Ok(batch)
