@@ -306,10 +306,11 @@ typically return a lot of data. However, scanning data can use a lot of memory. 
 operation but we need enough memory to hold the data that we are scanning. The amount of memory needed is
 largely determined by the `io_buffer_size` and the `batch_size` variables.
 
-Each I/O thread should have enough memory to buffer an entire page of data. Pages today are typically between
-8 and 32 MB. This means, as a rule of thumb, you should generally have about 32MB of memory per I/O thread.
-The default `io_buffer_size` is 2GB which is enough to buffer 64 pages of data. If you increase the number
-of I/O threads you should also increase the `io_buffer_size`.
+A scheduler sizes its default read-ahead budget independently of the I/O thread count. On Linux, the default
+is 1/32 of the process's finite cgroup memory limit, between 32 MiB and 2 GiB. When the limit is unavailable,
+the default is 256 MiB. New schedulers reuse the last limit observation for up to one second. An existing
+scheduler keeps the budget it received at construction. Concurrent schedulers each receive a budget. Use `io_buffer_size` or
+`LANCE_DEFAULT_IO_BUFFER_SIZE` to set a scan's read-ahead budget explicitly.
 
 Scans will also decode data (and run any filtering or compute) in parallel on CPU threads. The amount of data
 decoded at any one time is determined by the `batch_size` and the size of your rows. Each CPU thread will
@@ -358,6 +359,11 @@ the scan:
 
 * `fragment_readahead` limits how many fragments may have reads scheduled concurrently. Set it to `1` to match
   the fragment-level I/O pattern, then increase it if the storage connection has spare bandwidth.
+  By default, an indexed scan can read more fragments ahead when their projected columns fit within the
+  byte budget. The estimate uses physical row counts and includes columns needed to recheck the filter.
+  Scans with unknown row counts or variable-width fields use the budget-based fallback. An explicit
+  `fragment_readahead` takes precedence over `LANCE_DEFAULT_FRAGMENT_READAHEAD`; either overrides automatic
+  window selection.
 * `LANCE_IO_THREADS` limits concurrent storage requests for the process. Cloud stores default to 64, which is
   intended for high-bandwidth, in-region access and can be too aggressive across regions or over the public
   internet.
@@ -647,7 +653,7 @@ The final phase scans the entire vector column, transforms each vector (assignin
 it), and writes the results into per-partition files on disk. This is a streaming operation — data is not accumulated in
 memory.
 
-The input scan uses a 2 GiB I/O readahead buffer by default (configurable via `LANCE_DEFAULT_IO_BUFFER_SIZE`) and reads
+The input scan uses the default I/O readahead budget (configurable via `LANCE_DEFAULT_IO_BUFFER_SIZE`) and reads
 batches of 8,192 rows. Incoming batches are transformed in parallel, with one batch in flight per compute thread (by
 default `num_cpus - min(2, num_cpus / 4)`; see [Threading Model](#threading-model) for the `LANCE_IO_CORE_RESERVATION`
 and `LANCE_CPU_THREADS` overrides). Each batch is sorted by partition ID and the slices are written directly to the

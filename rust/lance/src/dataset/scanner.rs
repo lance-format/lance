@@ -75,10 +75,12 @@ pub use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts}
 use lance_datafusion::substrait::parse_substrait;
 
 use lance_table_runtime::fragment::read_defaults::parse_env_var;
-pub(crate) use lance_table_runtime::fragment::read_defaults::validate_batch_size;
 pub use lance_table_runtime::fragment::read_defaults::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, DEFAULT_IO_BUFFER_SIZE,
     LEGACY_DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size, get_default_io_buffer_size_override,
+};
+pub(crate) use lance_table_runtime::fragment::read_defaults::{
+    default_io_buffer_size, validate_batch_size,
 };
 
 const DEFAULT_XTR_OVERFETCH_VALUE: u32 = 10;
@@ -981,7 +983,7 @@ mod tests {
 
     // FilteredReadExec consults this when no explicit io_buffer_size was set on
     // the scanner, so the LANCE_DEFAULT_IO_BUFFER_SIZE env var takes precedence
-    // over the max_bandwidth fallback.
+    // over the scheduler's automatic budget.
     #[rstest]
     #[case::valid(Some("4096"), Some(4096))]
     #[case::invalid(Some("not_a_number"), None)]
@@ -996,7 +998,7 @@ mod tests {
         assert_eq!(get_default_io_buffer_size_override(), expected);
         assert_eq!(
             *DEFAULT_IO_BUFFER_SIZE,
-            expected.unwrap_or(2 * 1024 * 1024 * 1024)
+            expected.unwrap_or_else(lance_io::scheduler::SchedulerConfig::default_io_buffer_bytes)
         );
     }
 
