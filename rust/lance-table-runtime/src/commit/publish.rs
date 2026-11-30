@@ -299,18 +299,19 @@ async fn try_read_manifest_at(
     }
 }
 
-/// Write a transaction to a file and return the relative path.
+/// Write a transaction to an attempt-specific file and return the relative path.
+///
+/// `attempt_id` must be unique to this attempt; a fresh UUID is generated if omitted.
+/// Reusing the transaction UUID would let a failed resubmission clean up a file
+/// that an earlier committed version still references.
 pub async fn write_transaction_file(
     object_store: &ObjectStore,
     base_path: &Path,
     transaction: &pb::Transaction,
     attempt_id: Option<uuid::Uuid>,
 ) -> Result<String> {
-    let file_name = if let Some(attempt_id) = attempt_id {
-        format!("{}-{attempt_id}.txn", transaction.read_version)
-    } else {
-        format!("{}-{}.txn", transaction.read_version, transaction.uuid)
-    };
+    let attempt_id = attempt_id.unwrap_or_else(uuid::Uuid::new_v4);
+    let file_name = format!("{}-{attempt_id}.txn", transaction.read_version);
     let path = base_path
         .clone()
         .join(TRANSACTIONS_DIR)

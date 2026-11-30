@@ -449,6 +449,75 @@ async fn standalone_conflicting_overwrite_leaves_winner() {
     );
 }
 
+#[rstest::rstest]
+#[case::attached(false)]
+#[case::detached(true)]
+#[tokio::test]
+async fn standalone_failed_resubmission_preserves_committed_transaction(#[case] is_detached: bool) {
+    let initial = test_commit_table(4, 2).await;
+    let mut staged = append_transaction(&initial, "staged.lance", &[4]).await;
+    // Force reads to use the external file rather than the inline transaction.
+    staged.transaction_properties = Some(Arc::new(HashMap::from([(
+        "payload".into(),
+        "x".repeat(super::MAX_INLINE_TRANSACTION_BYTES + 1),
+    )])));
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(is_detached)
+        .execute(staged.clone())
+        .await
+        .unwrap();
+    assert!(committed.manifest.transaction_section.is_none());
+    assert_eq!(committed.count_fragments(), 3);
+    let recorded = committed
+        .state
+        .read_transaction_from_storage(&committed.manifest, &committed.state.manifest_location)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recorded.uuid, staged.uuid);
+
+    // The resubmission writes its transaction file, then conclusively loses
+    // publication at a different version and cleans up its own file.
+    let handler = Arc::new(ConflictOnce::default());
+    let destination = if is_detached { &initial } else { &committed };
+    let error = CommitBuilder::new(Arc::new(destination.clone()))
+        .with_detached(is_detached)
+        .with_commit_handler(handler.clone())
+        .with_max_retries(1)
+        .execute(staged)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
+    assert!(error.to_string().contains("after 1 retries"), "{error}");
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        initial.latest_version_id().await.unwrap(),
+        if is_detached {
+            initial.version_id()
+        } else {
+            committed.version_id()
+        }
+    );
+    assert_eq!(
+        committed
+            .state
+            .read_transaction_from_storage(&committed.manifest, &committed.state.manifest_location)
+            .await
+            .unwrap()
+            .unwrap(),
+        recorded
+    );
+    if !is_detached {
+        let (latest, transactions) =
+            super::load_and_sort_new_transactions(&initial, super::TransactionReadSource::Storage)
+                .await
+                .unwrap();
+        assert_eq!(latest.version_id(), committed.version_id());
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(transactions[0].1.as_ref(), &recorded);
+    }
+}
+
 fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMetadata {
     IndexMetadata {
         uuid: Uuid::new_v4(),
