@@ -59,11 +59,9 @@ impl From<&RowSelection> for pb_actions::RowSelection {
     }
 }
 
-/// Decode one action's row selections, rejecting a fragment selected twice, a
-/// bitmap that does not deserialize, and a selection with no coverage.
-/// `action` names the action in the errors.
 /// Reject a fragment `rows` selects more than once, which would leave two
-/// answers for which of its rows `action` names.
+/// answers for which of its rows `action` names. `action` names the action in
+/// the error.
 pub(super) fn reject_repeated_fragments(rows: &[RowSelection], action: &str) -> Result<()> {
     let mut seen = HashSet::with_capacity(rows.len());
     for selection in rows {
@@ -77,6 +75,10 @@ pub(super) fn reject_repeated_fragments(rows: &[RowSelection], action: &str) -> 
     Ok(())
 }
 
+/// Decode one action's row selections, rejecting a bitmap that does not
+/// deserialize and a selection with no coverage. `action` names the action in
+/// the errors. Decoding does not reject a fragment selected twice; callers do
+/// that by passing the result to the action's `try_new`.
 pub(super) fn row_selections_from_proto(
     messages: Vec<pb_actions::RowSelection>,
     action: &str,
