@@ -219,6 +219,14 @@ impl Scanner {
         Ok((batches.into_iter().map(PyArrowType).collect(), matched))
     }
 
+    fn _with_fragment_id(&self) -> PyResult<(Self, String)> {
+        let mut scanner = self.clone();
+        let name = Arc::make_mut(&mut scanner.scanner)
+            .with_fragment_id()
+            .infer_error()?;
+        Ok((scanner, name))
+    }
+
     fn to_pyarrow(
         self_: PyRef<'_, Self>,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {

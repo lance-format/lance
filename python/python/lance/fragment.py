@@ -689,7 +689,7 @@ class LanceFragment(pa.dataset.Fragment):
             "_batch_readahead": batch_readahead,
             "_fragment_readahead": None,
             "_scan_in_order": True,
-            "_fragments": (self._fragment,),
+            "_fragments": (self,),
             "_with_row_id": with_row_id,
             "_with_row_address": with_row_address,
             "_use_stats": True,
