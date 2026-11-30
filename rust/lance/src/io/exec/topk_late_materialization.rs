@@ -69,8 +69,8 @@ use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion_physical_expr::{
     DynamicFilterTracking, LexOrdering, PhysicalExpr, PhysicalSortExpr,
 };
-use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_select::RowSetOps;
 
 use super::TakeExec;
@@ -173,6 +173,7 @@ impl TopKLateMaterialization {
 
         let mut chain = Vec::new();
         let mut dropped_takes = Vec::new();
+        let mut augmented_fields = HashSet::new();
         let mut current = sort.input().clone();
         loop {
             if let Some(read) = current.downcast_ref::<FilteredReadExec>() {
@@ -187,11 +188,25 @@ impl TopKLateMaterialization {
                 // Row-stream reads take every input row: their constructor
                 // rejects filters, scan ranges, and deleted rows, and the
                 // guard above excludes physical row selections and fragment scopes.
+                record_augmented_fields(&current, &mut augmented_fields);
                 dropped_takes.push(read.dataset().clone());
             } else if let Some(take) = current.downcast_ref::<TakeExec>() {
+                record_augmented_fields(&current, &mut augmented_fields);
                 dropped_takes.push(take.dataset().clone());
             } else {
                 self.check_pass_through(&current)?;
+                if let Some(projection) = current.downcast_ref::<ProjectionExec>() {
+                    for projected in projection.expr() {
+                        if augmented_fields.contains(&projected.alias)
+                            && projected
+                                .expr
+                                .downcast_ref::<Column>()
+                                .is_some_and(|column| column.name() != projected.alias)
+                        {
+                            return Err("a take adds fields to a renamed input column".into());
+                        }
+                    }
+                }
                 chain.push(current.clone());
             }
             let [child] = &current.children()[..] else {
@@ -358,7 +373,9 @@ impl TopKLateMaterialization {
                             schema
                                 .index_of(column.name())
                                 .is_ok_and(|index| index == column.index())
-                                && ((column.name() == ROW_ID) == (projected.alias == ROW_ID))
+                                && (column.name() == projected.alias
+                                    || (!matches!(column.name(), ROW_ID | ROW_ADDR)
+                                        && !matches!(projected.alias.as_str(), ROW_ID | ROW_ADDR)))
                         })
             });
             return if selects_columns {
@@ -409,6 +426,21 @@ impl TopKLateMaterialization {
             return decline("rewrites schema metadata and may reorder rows");
         }
         Ok(())
+    }
+}
+
+/// A materializer can extend a projected struct with children from storage.
+fn record_augmented_fields(node: &Arc<dyn ExecutionPlan>, names: &mut HashSet<String>) {
+    let [child] = &node.children()[..] else {
+        return;
+    };
+    let input = child.schema();
+    for field in node.schema().fields() {
+        if let Ok(before) = input.field_with_name(field.name())
+            && before.data_type() != field.data_type()
+        {
+            names.insert(field.name().clone());
+        }
     }
 }
 
@@ -862,6 +894,124 @@ mod tests {
         let keys: ArrayRef = Arc::new(Int32Array::from(vec![6, 5, 4]));
         assert_eq!(&expected["wide"], &keys);
         assert_eq!(run(rewritten).await, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn preserves_explicit_take_row_addresses(
+        #[values(false, true)] is_partitioned: bool,
+        #[values(false, true)] is_row_stream: bool,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("key", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            ("target", UInt64, [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]),
+            (
+                "wide",
+                Utf8,
+                ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+            )
+        )
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+                "memory://",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let input = read(&dataset, false, &["key", "target"]);
+        let input = project(input, [("key", "key"), ("target", ROW_ADDR)]).unwrap();
+        let wanted = dataset
+            .empty_projection()
+            .union_columns(["wide"], OnMissing::Error)
+            .unwrap();
+        let materialized: Arc<dyn ExecutionPlan> = if is_row_stream {
+            Arc::new(
+                FilteredReadExec::try_new(
+                    dataset.clone(),
+                    FilteredReadOptions::new(wanted),
+                    Some(input),
+                )
+                .unwrap(),
+            )
+        } else {
+            Arc::new(
+                TakeExec::try_new(dataset.clone(), input, wanted)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let plan = top_k(materialized, is_partitioned);
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+        assert!(Arc::ptr_eq(&rewritten, &plan));
+        let expected = run(plan).await;
+        let payload: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        assert_eq!(&expected["wide"], &payload);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn preserves_struct_fields_added_by_take(#[values(false, true)] is_partitioned: bool) {
+        let fields = Fields::from(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("y", DataType::Int32, true),
+        ]);
+        let make_struct = |offset| {
+            Arc::new(StructArray::new(
+                fields.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values((0..10).map(|i| i + offset))),
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..10).map(|i| i + offset + 10),
+                    )),
+                ],
+                None,
+            )) as ArrayRef
+        };
+        let batch = RecordBatch::try_from_iter([
+            (
+                "key",
+                Arc::new(Int32Array::from_iter_values(0..10)) as ArrayRef,
+            ),
+            ("s", make_struct(100)),
+            ("t", make_struct(200)),
+        ])
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+                "memory://",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_projection(
+            dataset
+                .empty_projection()
+                .union_columns(["key", "s.y"], OnMissing::Error)
+                .unwrap()
+                .with_row_id(),
+        );
+        let input: Arc<dyn ExecutionPlan> =
+            Arc::new(FilteredReadExec::try_new(dataset.clone(), options, None).unwrap());
+        let input = project(input, [("key", "key"), ("s", "t"), (ROW_ID, ROW_ID)]).unwrap();
+        let wanted = dataset
+            .empty_projection()
+            .union_columns(["t.x"], OnMissing::Error)
+            .unwrap();
+        let input = Arc::new(TakeExec::try_new(dataset, input, wanted).unwrap().unwrap());
+        let plan = top_k(input, is_partitioned);
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+        assert!(Arc::ptr_eq(&rewritten, &plan));
+        let expected = run(plan).await;
+        let expected_x: ArrayRef = Arc::new(Int32Array::from(vec![209, 208, 207]));
+        assert_eq!(
+            expected["t"].as_struct().column_by_name("x").unwrap(),
+            &expected_x
+        );
     }
 
     /// A take in the chain is the scanner's own late materialization of the

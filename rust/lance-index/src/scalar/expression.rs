@@ -23,8 +23,8 @@
 //! as one conjunct. Inside an AND, an OR or NOT conjunct reaches the planners
 //! whole.
 //!
-//! The rule reads the filter that [`apply_scalar_indices`] receives, which
-//! [`create_filter_plan`] passes through unchanged. The dataset scanner
+//! The rule reads the filter passed to [`apply_scalar_indices`], after
+//! balancing deep AND/OR regions. The dataset scanner
 //! optimizes the filter with `Planner::optimize_expr` before calling
 //! [`create_filter_plan`], so the root can differ from the one the user wrote.
 //! For example, the optimizer turns `NOT (a = 1 AND b = 2)` into an OR over two
@@ -60,6 +60,10 @@ use lance_datafusion_exec::expr::{column_names_in_expr, safe_coerce_scalar};
 use lance_select::{IndexExprResult, MaskDomain, NullableIndexExprResult, NullableRowAddrMask};
 use roaring::RoaringBitmap;
 use tracing::instrument;
+
+mod filter_depth;
+
+use filter_depth::{MAX_FILTER_DEPTH, normalize_filter};
 
 /// Most index searches that `a = b` / `a != b` between two predicates may
 /// expand to; see [`visit_predicate_equality`].
@@ -2967,7 +2971,15 @@ pub trait IndexInformationProvider {
 ///
 /// Returns [`Error::Internal`] when a planner returns a plan whose consumed
 /// conjuncts are empty, repeated, or not among the conjuncts it was offered.
+/// Rejects filters whose remaining nesting is too deep for recursive execution.
 pub fn apply_scalar_indices(
+    expr: Expr,
+    index_info: &dyn IndexInformationProvider,
+) -> Result<IndexedExpression> {
+    apply_normalized_scalar_indices(normalize_filter(expr)?, index_info)
+}
+
+fn apply_normalized_scalar_indices(
     expr: Expr,
     index_info: &dyn IndexInformationProvider,
 ) -> Result<IndexedExpression> {
@@ -2976,7 +2988,10 @@ pub fn apply_scalar_indices(
         None => visit_node(&expr, index_info).unwrap_or(IndexedExpression::refine_only(expr)),
     };
     if let Some(query) = result.scalar_query.as_mut() {
-        populate_fragment_bitmaps(query, index_info);
+        populate_fragment_bitmaps(query, index_info)?;
+    }
+    if let Some(refine) = result.refine_expr.take() {
+        result.refine_expr = Some(normalize_filter(refine)?);
     }
     Ok(result)
 }
@@ -3036,6 +3051,7 @@ fn apply_index_planners(
     let Some(rest) = rest else {
         return Ok(Some(planned));
     };
+    let rest = normalize_filter(rest)?;
     let rest = visit_node(&rest, index_info).unwrap_or(IndexedExpression::refine_only(rest));
     Ok(Some(planned.and(rest)))
 }
@@ -3071,14 +3087,19 @@ fn consumed_mask(conjuncts: &[Expr], plan: &ScalarIndexPlan) -> Result<Vec<bool>
 fn populate_fragment_bitmaps(
     expr: &mut ScalarIndexExpr,
     index_info: &dyn IndexInformationProvider,
-) {
-    let mut stack = vec![expr];
-    while let Some(expr) = stack.pop() {
+) -> Result<()> {
+    let mut stack = vec![(expr, 1)];
+    while let Some((expr, depth)) = stack.pop() {
+        if depth > MAX_FILTER_DEPTH {
+            return Err(Error::invalid_input(format!(
+                "scalar index expression nesting exceeds {MAX_FILTER_DEPTH} levels"
+            )));
+        }
         match expr {
-            ScalarIndexExpr::Not(inner) => stack.push(inner),
+            ScalarIndexExpr::Not(inner) => stack.push((inner, depth + 1)),
             ScalarIndexExpr::And(lhs, rhs) | ScalarIndexExpr::Or(lhs, rhs) => {
-                stack.push(rhs);
-                stack.push(lhs);
+                stack.push((rhs, depth + 1));
+                stack.push((lhs, depth + 1));
             }
             ScalarIndexExpr::Query(search) => {
                 search.fragment_bitmap =
@@ -3086,6 +3107,7 @@ fn populate_fragment_bitmaps(
             }
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Default, Debug)]
@@ -3173,8 +3195,9 @@ pub fn create_filter_plan(
     index_info: &dyn IndexInformationProvider,
     use_scalar_index: bool,
 ) -> Result<FilterPlan> {
+    let filter = normalize_filter(filter)?;
     if use_scalar_index {
-        let indexed_expr = apply_scalar_indices(filter.clone(), index_info)?;
+        let indexed_expr = apply_normalized_scalar_indices(filter.clone(), index_info)?;
         let mut skip_recheck = false;
         if let Some(scalar_query) = indexed_expr.scalar_query.as_ref() {
             skip_recheck = !scalar_query.needs_recheck();
@@ -3218,6 +3241,7 @@ mod tests {
     use crate::scalar::registry::ScalarIndexPlugin;
     use datafusion_expr::{col, lit};
 
+    use super::filter_depth::exceeds_filter_depth;
     use super::*;
 
     struct ColInfo {
@@ -3750,8 +3774,65 @@ mod tests {
             assert!(plan.refine_expr.is_none());
         } else {
             assert!(plan.scalar_query.is_none());
-            assert!(plan.refine_expr.is_some());
+            assert!(!exceeds_filter_depth(&plan.refine_expr.unwrap()).unwrap());
         }
+    }
+
+    #[test]
+    fn evaluates_deep_or_on_a_two_mib_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let index_info = MockIndexInfoProvider::new(vec![(
+                    "id",
+                    ColInfo::new(
+                        DataType::Int32,
+                        Box::new(SargableQueryParser::new(
+                            "id_idx".into(),
+                            "BTree".into(),
+                            false,
+                        )),
+                    ),
+                )]);
+                let filter = (1..=700).fold(col("id").eq(lit(0)), |expr, value| {
+                    expr.or(col("id").eq(lit(value)))
+                });
+                let query = apply_scalar_indices(filter, &index_info)
+                    .unwrap()
+                    .scalar_query
+                    .unwrap();
+                let loader = MockLoader::new(vec![(
+                    "id_idx",
+                    MockScalarIndex {
+                        domain: MaskDomain::RowAddress,
+                        matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+                    },
+                )]);
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let result = runtime
+                    .block_on(query.evaluate(&loader, &crate::metrics::NoOpMetricsCollector))
+                    .unwrap();
+                assert!(result.is_exact());
+                assert!(result.lower.selected(1));
+                assert!(!result.lower.selected(4));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_deep_non_associative_nesting() {
+        let filter = (0..700).fold(col("id").eq(lit(1)), |expr, _| Expr::Not(Box::new(expr)));
+        let error = normalize_filter(filter).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("after balancing AND/OR expressions")
+        );
     }
 
     #[test]
