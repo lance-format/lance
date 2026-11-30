@@ -651,12 +651,40 @@ impl Branches<'_> {
         let root_location = self.refs.root()?;
         let branch_file = branch_contents_path(&root_location.path, branch);
         if self.object_store().exists(&branch_file).await? {
+            if self.object_store().is_local() || self.object_store().scheme() == "file-object-store"
+            {
+                let remaining = all_branches
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|name| *name != branch)
+                    .collect_vec();
+                // A pending reservation can make an alias ambiguous. Check it while
+                // the branch is still visible so the caller can fix the path and retry.
+                for name in &remaining {
+                    let path = self.refs.base_location.find_branch(Some(name))?.path;
+                    if self
+                        .object_store()
+                        .canonicalize_local_path(&path)
+                        .await?
+                        .is_none()
+                    {
+                        self.cleanup_branch_directories(branch, &remaining, CleanupMode::Check)
+                            .await?;
+                        break;
+                    }
+                }
+            }
             self.object_store().delete(&branch_file).await?;
         }
 
-        // Callers must finish failed cleanup before reusing the branch name,
-        // since branch creation can otherwise expose retained version history.
-        self.cleanup_branch_directories(branch).await
+        // A clone may have reserved a name since the first listing.
+        let surviving = self.list().await?;
+        if !surviving.contains_key(branch) {
+            let remaining = surviving.keys().map(String::as_str).collect_vec();
+            self.cleanup_branch_directories(branch, &remaining, CleanupMode::Remove)
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn list_ordered(
@@ -677,38 +705,66 @@ impl Branches<'_> {
     }
 
     /// Remove branch files while preserving branches that share directories.
-    async fn cleanup_branch_directories(&self, branch: &str) -> Result<()> {
-        // Discover namespaces created during deletion before removing shared directories.
-        let branches = self.list().await?;
-        let remaining_branches = branches.keys().map(String::as_str).collect_vec();
+    async fn cleanup_branch_directories(
+        &self,
+        branch: &str,
+        remaining_branches: &[&str],
+        mode: CleanupMode,
+    ) -> Result<()> {
         let mut cleanup =
-            Self::get_cleanup_path(branch, &remaining_branches, &self.refs.base_location)?;
+            Self::get_cleanup_path(branch, remaining_branches, &self.refs.base_location)?;
         if matches!(cleanup, BranchCleanup::Skip) {
             return Ok(());
         }
 
-        let has_local_paths =
-            self.object_store().is_local() || self.object_store().scheme() == "file-object-store";
+        let is_file_object_store = self.object_store().scheme() == "file-object-store";
+        let has_local_paths = self.object_store().is_local() || is_file_object_store;
+        let root = self.refs.root()?.path;
+        let canonical_root = if has_local_paths {
+            self.object_store().canonicalize_local_path(&root).await?
+        } else {
+            None
+        };
+        let mut has_pending_directory = false;
+        let mut unresolved_path = None;
         let mut remaining_paths = Vec::with_capacity(remaining_branches.len() + 1);
-        for remaining in &remaining_branches {
+        for remaining in remaining_branches {
             let path = self.refs.base_location.find_branch(Some(remaining))?.path;
-            let canonical_path = self.object_store().canonicalize_local_path(&path).await?;
+            let mut canonical_path = self.object_store().canonicalize_local_path(&path).await?;
             let canonical_retained_dirs = if has_local_paths {
                 let retained_dirs = if canonical_path.is_some() {
                     self.collect_canonical_retained_dirs(&path, branch).await?
+                } else if let Some(local_root) = &canonical_root {
+                    let directory =
+                        Self::locate_reserved_directory(local_root, remaining, branch).await;
+                    if !self
+                        .object_store()
+                        .exists(&branch_contents_path(&root, remaining))
+                        .await?
+                    {
+                        continue;
+                    }
+                    match directory? {
+                        ReservedDirectory::Pending(directory) => {
+                            has_pending_directory = true;
+                            Some(vec![directory])
+                        }
+                        ReservedDirectory::Exists(directory) => {
+                            canonical_path = Some(directory);
+                            self.collect_canonical_retained_dirs(&path, branch).await?
+                        }
+                    }
                 } else {
                     None
                 };
                 let Some(retained_dirs) = retained_dirs else {
-                    let remaining_ref = branch_contents_path(&self.refs.root()?.path, remaining);
+                    let remaining_ref = branch_contents_path(&root, remaining);
                     if !self.object_store().exists(&remaining_ref).await? {
                         // Another delete finished after cleanup listed the refs.
                         continue;
                     }
-                    log::warn!(
-                        "Keeping branch directories after deleting {branch}: cannot resolve surviving local branch at {path}"
-                    );
-                    return Ok(());
+                    unresolved_path = Some(path);
+                    continue;
                 };
                 retained_dirs
             } else {
@@ -722,29 +778,51 @@ impl Branches<'_> {
             });
         }
 
+        if mode == CleanupMode::Check && !has_pending_directory {
+            return Ok(());
+        }
+
         if has_local_paths {
-            let path = self.refs.root()?.path;
-            let canonical_path = self.object_store().canonicalize_local_path(&path).await?;
+            let path = root;
+            let canonical_path = canonical_root;
             if canonical_path.is_none() {
                 log::warn!(
                     "Keeping branch directories after deleting {branch}: cannot resolve main dataset at {path}"
                 );
                 return Ok(());
             }
-            let Some(canonical_retained_dirs) =
+            if let Some(canonical_retained_dirs) =
                 self.collect_canonical_retained_dirs(&path, branch).await?
-            else {
-                log::warn!(
-                    "Keeping branch directories after deleting {branch}: cannot resolve retained main dataset storage at {path}"
-                );
-                return Ok(());
-            };
-            remaining_paths.push(RemainingBranchPath {
-                path,
-                canonical_path,
-                canonical_retained_dirs,
-                is_named_branch: false,
-            });
+            {
+                remaining_paths.push(RemainingBranchPath {
+                    path,
+                    canonical_path,
+                    canonical_retained_dirs,
+                    is_named_branch: false,
+                });
+            } else {
+                unresolved_path = Some(path);
+            }
+        }
+        if let Some(path) = unresolved_path {
+            if has_pending_directory {
+                return Err(Error::RefConflict {
+                    message: format!(
+                        "Cannot safely clean up branch {branch}: cannot resolve retained storage under {path} while another branch is reserved"
+                    ),
+                });
+            }
+            log::warn!(
+                "Keeping branch directories after deleting {branch}: cannot resolve retained storage under {path}"
+            );
+            return Ok(());
+        }
+
+        if has_pending_directory {
+            // Another creator may publish a nested branch after the ref listing.
+            // Only the target branch's own storage is safe to remove.
+            cleanup =
+                BranchCleanup::Selective(self.refs.base_location.find_branch(Some(branch))?.path);
         }
 
         if has_local_paths {
@@ -762,7 +840,7 @@ impl Branches<'_> {
             };
         }
 
-        if self.object_store().scheme() == "file-object-store" {
+        if is_file_object_store {
             cleanup = match cleanup {
                 BranchCleanup::Recursive(path) => BranchCleanup::Selective(path),
                 cleanup => cleanup,
@@ -772,18 +850,10 @@ impl Branches<'_> {
         match cleanup {
             BranchCleanup::Skip => Ok(()),
             BranchCleanup::Recursive(path) => {
-                if let Err(e) = self.object_store().remove_dir_all(path).await {
-                    match &e {
-                        Error::NotFound { .. } => {
-                            log::debug!("Branch directory already deleted");
-                        }
-                        _ => return Err(e),
-                    }
-                }
-                Ok(())
+                mode.remove_directory(self.object_store(), path).await
             }
             BranchCleanup::Selective(delete_path) => {
-                let mut pending = vec![delete_path];
+                let mut pending = vec![delete_path.clone()];
                 while let Some(path) = pending.pop() {
                     let classification = self
                         .classify_shared_branch_path(&path, &remaining_paths)
@@ -791,41 +861,41 @@ impl Branches<'_> {
                     if matches!(classification, SharedBranchPath::Remaining) {
                         continue;
                     }
-                    let traverse_unrelated =
-                        if matches!(classification, SharedBranchPath::Unrelated)
-                            && self.object_store().scheme() == "file-object-store"
-                        {
-                            self.recursive_delete_would_touch_retained_data(&path, &remaining_paths)
-                                .await?
+                    let is_pending_root = has_pending_directory && path == delete_path;
+                    if matches!(classification, SharedBranchPath::Unrelated) {
+                        let inspect_children = if has_pending_directory {
+                            // A dangling alias can acquire a target while a clone is writing.
+                            is_pending_root || is_file_object_store
                         } else {
-                            false
+                            is_file_object_store
+                                && self
+                                    .recursive_delete_would_touch_retained_data(
+                                        &path,
+                                        &remaining_paths,
+                                    )
+                                    .await?
                         };
-                    if matches!(classification, SharedBranchPath::Unrelated) && !traverse_unrelated
-                    {
-                        if let Err(e) = self.object_store().remove_dir_all(path).await {
-                            match &e {
-                                Error::NotFound { .. } => {
-                                    log::debug!("Branch directory already deleted");
-                                }
-                                _ => return Err(e),
-                            }
+                        if !inspect_children {
+                            mode.remove_directory(self.object_store(), path).await?;
+                            continue;
                         }
-                        continue;
-                    }
-                    if traverse_unrelated {
-                        log::warn!(
-                            "Inspecting branch subtree {path}: recursive deletion would reach retained dataset data"
-                        );
+                        if !has_pending_directory {
+                            log::warn!(
+                                "Inspecting branch subtree {path}: recursive deletion would reach retained dataset data"
+                            );
+                        }
                     }
                     // A shared directory must remain, but the deleted branch's own
                     // files (especially its manifests) must not remain accessible.
                     let entries = self.object_store().list_with_delimiter(Some(&path)).await?;
-                    futures::stream::iter(entries.objects.into_iter().map(Ok))
-                        .try_for_each_concurrent(
-                            self.object_store().io_parallelism(),
-                            |file| async move { self.object_store().delete(&file.location).await },
-                        )
-                        .await?;
+                    if mode == CleanupMode::Remove {
+                        futures::stream::iter(entries.objects.into_iter().map(Ok))
+                            .try_for_each_concurrent(
+                                self.object_store().io_parallelism(),
+                                |file| async move { self.object_store().delete(&file.location).await },
+                            )
+                            .await?;
+                    }
                     // Hierarchical stores may include the listed directory's marker.
                     let canonical_path = if has_local_paths {
                         self.object_store().canonicalize_local_path(&path).await?
@@ -837,17 +907,37 @@ impl Branches<'_> {
                         .into_iter()
                         .filter(|child| child != &path && child.prefix_matches(&path))
                     {
+                        if is_pending_root && !child.filename().is_some_and(is_dataset_dir) {
+                            continue;
+                        }
                         if has_local_paths {
                             let canonical_child =
                                 self.object_store().canonicalize_local_path(&child).await?;
-                            match (&canonical_path, canonical_child) {
-                                (Some(parent), Some(child)) if child.starts_with(parent) => {}
-                                _ => {
-                                    log::warn!(
-                                        "Keeping aliased branch subtree {child}: canonical path leaves parent {path}"
-                                    );
-                                    continue;
+                            let safe_to_visit = canonical_path
+                                .as_ref()
+                                .zip(canonical_child.as_ref())
+                                .is_some_and(|(parent, resolved)| {
+                                    if is_pending_root {
+                                        // An owned directory may alias a sibling where a new branch can appear.
+                                        child
+                                            .filename()
+                                            .is_some_and(|name| parent.join(name) == *resolved)
+                                    } else {
+                                        resolved != parent && resolved.starts_with(parent)
+                                    }
+                                });
+                            if !safe_to_visit {
+                                if has_pending_directory {
+                                    return Err(Error::RefConflict {
+                                        message: format!(
+                                            "Cannot safely clean up branch {branch}: local subtree {child} is missing or aliased while another branch is reserved"
+                                        ),
+                                    });
                                 }
+                                log::warn!(
+                                    "Keeping aliased branch subtree {child}: canonical path leaves parent {path}"
+                                );
+                                continue;
                             }
                         }
                         pending.push(child);
@@ -856,6 +946,42 @@ impl Branches<'_> {
                 Ok(())
             }
         }
+    }
+
+    // A reservation can precede its directory. Retain the future path as well
+    // as its ancestors, since the creator can start writing during cleanup.
+    async fn locate_reserved_directory(
+        root: &std::path::Path,
+        remaining: &str,
+        deleted: &str,
+    ) -> Result<ReservedDirectory> {
+        check_valid_branch(remaining)?;
+        let mut directory = root.to_path_buf();
+        let mut components = std::iter::once(BRANCH_DIR).chain(remaining.split('/'));
+        while let Some(component) = components.next() {
+            let next = directory.join(component);
+            match tokio::fs::symlink_metadata(&next).await {
+                Ok(metadata) if metadata.is_dir() => directory = next,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    let mut projected = tokio::fs::canonicalize(directory).await?.join(component);
+                    projected.extend(components);
+                    return Ok(ReservedDirectory::Pending(projected));
+                }
+                Ok(_) => {
+                    return Err(Error::RefConflict {
+                        message: format!(
+                            "Cannot safely clean up branch {deleted}: reserved branch {remaining} uses an alias or non-directory at {}. Check the conflicting route",
+                            next.display()
+                        ),
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // The creator materialized its directory while cleanup was inspecting it.
+        Ok(ReservedDirectory::Exists(
+            tokio::fs::canonicalize(directory).await?,
+        ))
     }
 
     async fn collect_canonical_retained_dirs(
@@ -1113,6 +1239,29 @@ struct RemainingBranchPath {
     canonical_path: Option<PathBuf>,
     canonical_retained_dirs: Vec<PathBuf>,
     is_named_branch: bool,
+}
+
+enum ReservedDirectory {
+    Pending(PathBuf),
+    Exists(PathBuf),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupMode {
+    Check,
+    Remove,
+}
+
+impl CleanupMode {
+    async fn remove_directory(self, store: &ObjectStore, path: Path) -> Result<()> {
+        if self == Self::Remove {
+            match store.remove_dir_all(path).await {
+                Err(Error::NotFound { .. }) => log::debug!("Branch directory already deleted"),
+                result => return result,
+            }
+        }
+        Ok(())
+    }
 }
 
 enum SharedBranchPath {
