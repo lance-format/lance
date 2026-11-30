@@ -142,8 +142,12 @@ impl Transaction {
         if let FragReuseUpdate::Actions(inputs) = frag_reuse {
             state.frag_reuse_inputs = inputs.clone();
         }
-        for action in composite_operation.iter_actions() {
-            action.apply(&mut state)?;
+        for (step, user_step) in composite_operation.steps.iter().enumerate() {
+            for action in &user_step.actions {
+                action
+                    .apply(&mut state)
+                    .map_err(|error| error.in_step(step))?;
+            }
         }
 
         state.into_manifest(
@@ -405,7 +409,7 @@ impl<'a> ApplyState<'a> {
         Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
         validate_index_segment_sets(&indices, &touched_index_names)?;
 
-        Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::Rejected)?;
+        Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::rejection)?;
         Transaction::check_row_lineage_carriers(&fragments).map_err(|(fragment_id, error)| {
             // The check also fails on a committed fragment that lost its carrier
             // before this set ran, which no replay can fix.
@@ -417,7 +421,7 @@ impl<'a> ApplyState<'a> {
             if committed_lost_it {
                 ApplyError::Internal(error)
             } else {
-                ApplyError::Rejected(error)
+                ApplyError::rejection(error)
             }
         })?;
         check_required_fields_are_stored(current_manifest, &schema, &fragments)?;
@@ -484,10 +488,10 @@ impl<'a> ApplyState<'a> {
                 None,
                 config,
             )
-            .map_err(ApplyError::Rejected)?;
+            .map_err(ApplyError::rejection)?;
         // After assembly, which may promote a blob to v2.
-        check_blob_nesting(&manifest, Some(current_manifest)).map_err(ApplyError::Rejected)?;
-        decoding_check.map_err(ApplyError::Rejected)?;
+        check_blob_nesting(&manifest, Some(current_manifest)).map_err(ApplyError::rejection)?;
+        decoding_check.map_err(ApplyError::rejection)?;
         // Checked on the final schema because several actions shape the key: a
         // ConfigUpdate declares it, an AlterField can loosen a key column's
         // nullability. A table whose key was invalid before this check existed
@@ -496,7 +500,7 @@ impl<'a> ApplyState<'a> {
             manifest
                 .schema
                 .verify_primary_key()
-                .map_err(ApplyError::Rejected)?;
+                .map_err(ApplyError::rejection)?;
         }
         // Fails only on the committed flags, validated above, so a failure is
         // a bug.
@@ -518,15 +522,15 @@ impl<'a> ApplyState<'a> {
         if settings_with_prefix(&current_manifest.config, AUTO_CLEANUP_CONFIG_PREFIX)
             != settings_with_prefix(&manifest.config, AUTO_CLEANUP_CONFIG_PREFIX)
         {
-            validate_auto_cleanup_config(&manifest).map_err(ApplyError::Rejected)?;
+            validate_auto_cleanup_config(&manifest).map_err(ApplyError::rejection)?;
         }
         if settings_with_prefix(&current_manifest.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX)
             != settings_with_prefix(&manifest.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX)
         {
-            validate_zone_write_seeds_config(&manifest).map_err(ApplyError::Rejected)?;
+            validate_zone_write_seeds_config(&manifest).map_err(ApplyError::rejection)?;
         }
         validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)
-            .map_err(ApplyError::Rejected)?;
+            .map_err(ApplyError::rejection)?;
         // Both read the final schema and config, so they come after those land.
         // The set's inline row ids were decoded when their AddFragment applied,
         // so a decode failure here is a committed sequence's.
@@ -538,7 +542,7 @@ impl<'a> ApplyState<'a> {
             manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
         }
         apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)
-            .map_err(ApplyError::Rejected)?;
+            .map_err(ApplyError::rejection)?;
 
         // The assembly derives the marks from what the manifest still holds,
         // which misses ids this operation reserved or minted and then
@@ -642,13 +646,13 @@ impl<'a> ApplyState<'a> {
         &mut self,
         compacted_sstables: Vec<CompactedSsTable>,
     ) -> ApplyResult<()> {
-        check_distinct_compacted_shards(&compacted_sstables).map_err(ApplyError::Rejected)?;
+        check_distinct_compacted_shards(&compacted_sstables).map_err(ApplyError::rejection)?;
         let position =
-            mem_wal_index_position_for_progress(&self.indices).map_err(ApplyError::Rejected)?;
+            mem_wal_index_position_for_progress(&self.indices).map_err(ApplyError::rejection)?;
         let mut details =
             load_mem_wal_details(&self.indices[position], &self.added_index_segments)?;
         advance_compacted_sstables(&mut details, compacted_sstables)
-            .map_err(ApplyError::Rejected)?;
+            .map_err(ApplyError::rejection)?;
         self.indices[position] =
             new_mem_wal_index_meta(self.new_version(), details).map_err(ApplyError::Internal)?;
         Ok(())
@@ -1293,7 +1297,7 @@ impl<'a> ApplyState<'a> {
             .partition(|fragment| minted_ids.contains(&fragment.id));
 
         Transaction::assign_row_ids(next_row_id, minted.as_mut_slice())
-            .map_err(ApplyError::Rejected)?;
+            .map_err(ApplyError::rejection)?;
         for fragment in minted.iter_mut() {
             // An action may carry its own sequences (a squashed operation
             // does); only stamp the ones it left for apply to fill.
@@ -1341,7 +1345,7 @@ impl<'a> ApplyState<'a> {
             let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
                 continue;
             };
-            let sequence = read_row_ids(data).map_err(ApplyError::Rejected)?;
+            let sequence = read_row_ids(data).map_err(ApplyError::rejection)?;
             let row_ids = sequence.to_treemap();
             // The treemap collapses repeats, so only a shorter treemap means a
             // repeat worth paying a second pass to name.
@@ -1437,7 +1441,7 @@ fn check_required_fields_are_stored(
 ) -> ApplyResult<()> {
     if !required_field_ids(schema).is_subset(&required_field_ids(&current_manifest.schema)) {
         return schema_fragments_valid(Some(current_manifest), schema, fragments)
-            .map_err(ApplyError::Rejected);
+            .map_err(ApplyError::rejection);
     }
     let files_before: HashMap<u64, &[DataFile]> = current_manifest
         .fragments
@@ -1449,7 +1453,7 @@ fn check_required_fields_are_stored(
         .filter(|fragment| files_before.get(&fragment.id) != Some(&fragment.files.as_slice()))
         .cloned()
         .collect();
-    schema_fragments_valid(Some(current_manifest), schema, &written).map_err(ApplyError::Rejected)
+    schema_fragments_valid(Some(current_manifest), schema, &written).map_err(ApplyError::rejection)
 }
 
 /// The ids of the fields that can never be null: non-nullable, under
@@ -1547,7 +1551,7 @@ fn check_schema(schema: &Schema) -> ApplyResult<()> {
             )));
         }
     }
-    schema.validate().map_err(ApplyError::Rejected)
+    schema.validate().map_err(ApplyError::rejection)
 }
 
 const AUTO_CLEANUP_CONFIG_PREFIX: &str = "lance.auto_cleanup.";
@@ -1685,7 +1689,7 @@ fn load_mem_wal_details(
 ) -> ApplyResult<MemWalIndexDetails> {
     load_mem_wal_index_details(segment.clone()).map_err(|error| {
         if added_index_segments.contains(&segment.uuid) {
-            ApplyError::Rejected(error)
+            ApplyError::rejection(error)
         } else {
             ApplyError::Internal(error)
         }
@@ -3129,7 +3133,7 @@ mod tests {
 
     fn variant(error: &ApplyError) -> &'static str {
         match error {
-            ApplyError::Rejected(_) => "Rejected",
+            ApplyError::Rejected { .. } => "Rejected",
             ApplyError::Unsupported(_) => "Unsupported",
             ApplyError::Internal(_) => "Internal",
         }

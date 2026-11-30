@@ -15,7 +15,12 @@ pub enum ApplyError {
     ///
     /// Also covers a set inconsistent in itself, such as one with a duplicate
     /// local token; a replay of it fails too, so is harmless.
-    Rejected(Error),
+    Rejected {
+        error: Error,
+        /// The rejected step's index, or `None` when the manifest the steps
+        /// built together was rejected.
+        step: Option<usize>,
+    },
     /// A capability apply lacks, such as an unknown data file version, an
     /// overlay or covering-index limit, or a lineage refresh that needs IO.
     Unsupported(Error),
@@ -28,14 +33,30 @@ impl ApplyError {
     /// A rejection reported as [`Error::InvalidInput`].
     #[track_caller]
     pub(in crate::transaction::action) fn rejected(message: impl Into<String>) -> Self {
-        Self::Rejected(Error::invalid_input(message))
+        Self::rejection(Error::invalid_input(message))
+    }
+
+    /// A rejection not yet attributed to a step.
+    pub(in crate::transaction::action) fn rejection(error: Error) -> Self {
+        Self::Rejected { error, step: None }
+    }
+
+    /// Attribute a rejection to `step`, the one being applied.
+    pub(in crate::transaction::action) fn in_step(self, step: usize) -> Self {
+        match self {
+            Self::Rejected { error, step: None } => Self::Rejected {
+                error,
+                step: Some(step),
+            },
+            other => other,
+        }
     }
 }
 
 impl From<ApplyError> for Error {
     fn from(error: ApplyError) -> Self {
         match error {
-            ApplyError::Rejected(error)
+            ApplyError::Rejected { error, .. }
             | ApplyError::Unsupported(error)
             | ApplyError::Internal(error) => error,
         }
@@ -51,14 +72,14 @@ mod tests {
     #[test]
     fn test_an_apply_error_hands_over_the_error_it_wraps() {
         for error in [
-            ApplyError::Rejected(Error::invalid_input("rejected")),
+            ApplyError::rejection(Error::invalid_input("rejected")),
             ApplyError::Unsupported(Error::not_supported("unsupported")),
             ApplyError::Internal(Error::internal("internal")),
         ] {
             let expected = format!(
                 "{:?}",
                 match &error {
-                    ApplyError::Rejected(inner)
+                    ApplyError::Rejected { error: inner, .. }
                     | ApplyError::Unsupported(inner)
                     | ApplyError::Internal(inner) => inner,
                 }

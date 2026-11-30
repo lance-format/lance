@@ -154,7 +154,7 @@ impl ConfigUpdate {
                     .iter()
                     .any(|entry| entry.key == MANAGED_BLOBS_META_KEY)
             {
-                managed_blobs_enabled(state.schema()).map_err(ApplyError::Rejected)?;
+                managed_blobs_enabled(state.schema()).map_err(ApplyError::rejection)?;
             }
         }
         if self.field_metadata.is_empty() {

@@ -83,7 +83,7 @@ impl AddOverlays {
             for position in 0..overlay.data_file.fields.len() {
                 covered |= overlay
                     .coverage_for_field(position)
-                    .map_err(ApplyError::Rejected)?
+                    .map_err(ApplyError::rejection)?
                     .as_ref();
             }
         }

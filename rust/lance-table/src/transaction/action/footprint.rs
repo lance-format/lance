@@ -41,7 +41,7 @@ use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::{Operation, Transaction, UpdateMap};
 use lance_core::datatypes::{Field, Schema};
 use roaring::RoaringTreemap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -55,7 +55,10 @@ use uuid::Uuid;
 ///
 /// Every field of a [`Fragment`](crate::format::Fragment) is compared by
 /// exactly one part.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Ordered by how plainly a change to it explains a conflict, the plainest
+/// first: when several changed, the first is the one reported.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Part {
     /// Whether one fragment is there at all.
     FragmentExists(u64),
@@ -100,7 +103,7 @@ pub enum Part {
 }
 
 /// One of the string maps a manifest carries.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ConfigMap {
     /// Dataset config.
     Config,
@@ -184,6 +187,40 @@ enum Forbid {
     OverlaySuperseded { fragment: u64, field: i32 },
 }
 
+impl Part {
+    /// The fragment this part is in, if it is in one.
+    fn fragment(&self) -> Option<u64> {
+        match self {
+            Self::FragmentExists(fragment)
+            | Self::DataFiles(fragment)
+            | Self::Overlays(fragment)
+            | Self::RowVersions(fragment)
+            | Self::Deletions(fragment)
+            | Self::FieldData { fragment, .. }
+            | Self::IndexedFieldData { fragment, .. }
+            | Self::Cells { fragment, .. } => Some(*fragment),
+            _ => None,
+        }
+    }
+
+    /// The field this part is about, if it is about one.
+    fn field(&self) -> Option<i32> {
+        match self {
+            Self::FieldData { field, .. }
+            | Self::IndexedFieldData { field, .. }
+            | Self::Cells { field, .. }
+            | Self::FieldExists(field)
+            | Self::FieldDefinition(field)
+            | Self::MapEntry {
+                map: ConfigMap::Field(field),
+                ..
+            }
+            | Self::Map(ConfigMap::Field(field)) => Some(*field),
+            _ => None,
+        }
+    }
+}
+
 impl Forbid {
     /// Whether `theirs` did what this forbids, relating fields through
     /// `schema`, the window's `since` schema.
@@ -230,22 +267,27 @@ impl Forbid {
         }
     }
 
-    /// What broke, for a conflict's reason.
-    fn describe(&self) -> String {
+    /// What a committed transaction did that this forbids, for a conflict's
+    /// reason.
+    fn collision(&self) -> Collision {
         match self {
-            Self::Inserts => "rows were inserted".into(),
-            Self::ValueWrites(field) => format!("values were written for field {field}"),
-            Self::CollidingKeys(_) => "a key this one asserts absent may have been inserted".into(),
-            Self::RelocationFrom(fragment) => {
-                format!("rows were moved out of fragment {fragment}, whose files this one writes")
-            }
-            Self::RowIds(_) => "a new fragment carries some of the same row ids".into(),
-            Self::IndexWrite(write) => format!("index '{}' was written", write.name),
-            Self::SegmentEdit(segment) => format!("index segment {segment} was edited"),
-            Self::OverlaySuperseded { fragment, field } => format!(
-                "new values for field {field} in fragment {fragment} tombstone the overlay \
-                 this one adds"
+            Self::Inserts => Collision::RowsInserted,
+            Self::ValueWrites(field) => Collision::ValuesWritten(*field),
+            Self::CollidingKeys(assertion) => Collision::KeysInserted(
+                assertion
+                    .key_fields
+                    .iter()
+                    .filter_map(|field| field.committed())
+                    .collect(),
             ),
+            Self::RelocationFrom(fragment) => Collision::RowsMoved(*fragment),
+            Self::RowIds(_) => Collision::RowIdsReused,
+            Self::IndexWrite(write) => Collision::IndexWritten(write.name.clone()),
+            Self::SegmentEdit(segment) => Collision::IndexSegmentEdited(*segment),
+            Self::OverlaySuperseded { fragment, field } => Collision::OverlaySuperseded {
+                fragment: *fragment,
+                field: *field,
+            },
         }
     }
 }
@@ -256,14 +298,27 @@ impl Forbid {
 /// what it did only `opaque` is read. Committed, only what it did is read.
 /// Derived at conflict time and never serialized, so the rule can change
 /// without a format change.
+///
+/// Each part and forbid keeps the index of the step that first added it, so a
+/// conflict can name the step the user knows rather than an action. Recording
+/// it costs nothing beyond the index: the footprint is built step by step
+/// anyway.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Footprint {
-    /// Every part this transaction reads or writes.
-    parts: HashSet<Part>,
+    /// Every part this transaction reads or writes, with the step that first
+    /// needed it.
+    parts: HashMap<Part, usize>,
     /// What it did that the manifests do not show.
     did: Did,
-    /// What the committed transactions must not have done.
-    forbids: Vec<Forbid>,
+    /// What the committed transactions must not have done, each with the step
+    /// that forbade it.
+    forbids: Vec<(Forbid, usize)>,
+    /// The step that made the footprint opaque, if one did.
+    opaque_step: Option<usize>,
+    /// The step the actions being recorded belong to.
+    step: usize,
+    /// How many steps the transaction has.
+    steps: usize,
 }
 
 /// A claim about which keys a transaction inserts, and over which columns.
@@ -335,7 +390,80 @@ pub enum Verdict {
     /// Nothing it depends on changed; it lands as it is.
     Compatible,
     /// It has to be planned again. Says what changed.
-    Conflict(String),
+    Conflict(Conflict),
+}
+
+/// Why a pending transaction cannot land, in terms a user can be told: which
+/// of its steps, what collided, and which committed transaction it collided
+/// with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conflict {
+    /// The pending transaction's steps that conflict, by index, lowest first.
+    /// At most [`Conflict::MAX_STEPS`]: the check stops looking once it has
+    /// that many.
+    pub steps: Vec<usize>,
+    /// How many more steps conflict beyond `steps`, when that is known: for a
+    /// conflict with the whole transaction rather than with one part of it.
+    pub more_steps: usize,
+    /// What collided. When several things did, the plainest.
+    pub cause: ConflictCause,
+    /// The committed transaction the conflict is attributed to, or `None`
+    /// when no single one can be blamed.
+    pub committed: Option<Attribution>,
+}
+
+impl Conflict {
+    /// How many conflicting steps a conflict names.
+    pub const MAX_STEPS: usize = 3;
+}
+
+/// A committed transaction a conflict is attributed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attribution {
+    /// Its index among the window's committed transactions.
+    pub index: usize,
+    /// The step of it that touched what collided, when known.
+    pub step: Option<usize>,
+}
+
+/// What collided.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictCause {
+    /// A part the pending transaction depends on changed.
+    Changed(Part),
+    /// A committed transaction did something the pending one cannot land
+    /// over.
+    Collision(Collision),
+    /// What the pending transaction touches cannot be stated.
+    Unstated,
+    /// What a committed transaction touched cannot be stated.
+    CommittedUnstated,
+    /// A committed transaction rewrote the table wholesale.
+    TableReset,
+}
+
+/// Something a committed transaction did that the manifests do not show and
+/// a pending one cannot land over.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Collision {
+    /// Rows were inserted.
+    RowsInserted,
+    /// Values were written for this field, or one related to it.
+    ValuesWritten(i32),
+    /// Rows were inserted that may carry a key, over these fields, that the
+    /// pending transaction asserts absent.
+    KeysInserted(Vec<i32>),
+    /// Rows were moved out of this fragment.
+    RowsMoved(u64),
+    /// A new fragment carries some of the same row ids.
+    RowIdsReused,
+    /// The index by this name was written.
+    IndexWritten(String),
+    /// This index segment was removed or edited.
+    IndexSegmentEdited(Uuid),
+    /// New base values for this field in this fragment tombstone the
+    /// pending transaction's overlay.
+    OverlaySuperseded { fragment: u64, field: i32 },
 }
 
 impl Footprint {
@@ -354,7 +482,11 @@ impl Footprint {
 
     /// Record that this transaction needs `part` unchanged since it read.
     pub(super) fn touch(&mut self, part: Part) {
-        self.parts.insert(part);
+        self.parts.entry(part).or_insert(self.step);
+    }
+
+    fn forbid(&mut self, forbid: Forbid) {
+        self.forbids.push((forbid, self.step));
     }
 
     /// Record that this transaction needs `fragment` still there, but
@@ -403,7 +535,7 @@ impl Footprint {
             return;
         };
         self.require_fragment(fragment);
-        self.forbids.push(Forbid::RelocationFrom(fragment));
+        self.forbid(Forbid::RelocationFrom(fragment));
         for field in fields.iter().copied() {
             self.touch(Part::FieldData { fragment, field });
         }
@@ -432,12 +564,10 @@ impl Footprint {
         }
         if let Some(fragment) = fragment.committed() {
             self.require_fragment(fragment);
-            self.forbids.push(Forbid::RelocationFrom(fragment));
-            self.forbids
-                .extend(fields.iter().map(|field| Forbid::OverlaySuperseded {
-                    fragment,
-                    field: *field,
-                }));
+            self.forbid(Forbid::RelocationFrom(fragment));
+            for field in fields.iter().copied() {
+                self.forbid(Forbid::OverlaySuperseded { fragment, field });
+            }
             self.did.wrote_values.extend(fields);
         }
     }
@@ -502,13 +632,13 @@ impl Footprint {
     /// Record row ids a fragment this transaction adds arrives carrying.
     pub(super) fn supply_row_ids(&mut self, row_ids: &RoaringTreemap) {
         self.did.supplied_row_ids |= row_ids;
-        self.forbids.push(Forbid::RowIds(row_ids.clone()));
+        self.forbid(Forbid::RowIds(row_ids.clone()));
     }
 
     /// Record that this transaction makes a column required, which rows
     /// inserted since it read may violate.
     pub(super) fn add_required_column(&mut self) {
-        self.forbids.push(Forbid::Inserts);
+        self.forbid(Forbid::Inserts);
     }
 
     /// Record that this transaction holds only if no values were written for
@@ -516,7 +646,7 @@ impl Footprint {
     /// not check.
     pub(super) fn require_no_values_written(&mut self, field: FieldRef) {
         if let Some(field) = committed_field(field) {
-            self.forbids.push(Forbid::ValueWrites(field));
+            self.forbid(Forbid::ValueWrites(field));
         }
     }
 
@@ -574,7 +704,7 @@ impl Footprint {
     /// Record that this transaction removes or edits the segment `uuid`.
     pub(super) fn write_segment(&mut self, uuid: Uuid) {
         self.did.edited_segments.insert(uuid);
-        self.forbids.push(Forbid::SegmentEdit(uuid));
+        self.forbid(Forbid::SegmentEdit(uuid));
     }
 
     /// Record that the rows this transaction inserts carry keys `filter`
@@ -592,7 +722,7 @@ impl Footprint {
             return;
         }
         let assertion = Arc::new(KeyAssertion { key_fields, filter });
-        self.forbids.push(Forbid::CollidingKeys(assertion.clone()));
+        self.forbid(Forbid::CollidingKeys(assertion.clone()));
         self.did.inserted_keys.push(assertion);
     }
 
@@ -607,7 +737,7 @@ impl Footprint {
         for fragment in fragments.iter().copied() {
             // A row-moving update changes only the deletions here and adds the
             // rows elsewhere, with new values no cell of this fragment shows.
-            self.forbids.push(Forbid::RelocationFrom(fragment));
+            self.forbid(Forbid::RelocationFrom(fragment));
             for field in fields.iter().copied() {
                 self.touch(Part::Cells { fragment, field });
             }
@@ -641,6 +771,7 @@ impl Footprint {
     /// Mark this transaction as one whose footprint cannot be stated.
     pub(super) fn mark_opaque(&mut self) {
         self.did.opaque = true;
+        self.opaque_step.get_or_insert(self.step);
     }
 
     /// Mark this transaction as rewriting the whole table.
@@ -665,7 +796,7 @@ impl Footprint {
     /// conflicts with may have landed before.
     fn write_index(&mut self, write: IndexWrite) {
         self.did.index_writes.push(write.clone());
-        self.forbids.push(Forbid::IndexWrite(write));
+        self.forbid(Forbid::IndexWrite(write));
     }
 }
 
@@ -703,8 +834,21 @@ fn committed_fragments(fragments: impl IntoIterator<Item = Ref>) -> HashSet<u64>
 
 impl From<&CompositeOperation> for Footprint {
     fn from(composite_operation: &CompositeOperation) -> Self {
-        let mut footprint = Self::default();
-        for action in composite_operation.iter_actions() {
+        let mut footprint = Self {
+            steps: composite_operation.steps.len(),
+            ..Self::default()
+        };
+        let actions = || {
+            composite_operation
+                .steps
+                .iter()
+                .enumerate()
+                .flat_map(|(step, user_step)| {
+                    user_step.actions.iter().map(move |action| (step, action))
+                })
+        };
+        for (step, action) in actions() {
+            footprint.step = step;
             action.footprint(&mut footprint);
         }
 
@@ -716,8 +860,9 @@ impl From<&CompositeOperation> for Footprint {
             .iter_actions()
             .any(|action| matches!(action, Action::AddField(_)));
         if adds_field {
-            for action in composite_operation.iter_actions() {
+            for (step, action) in actions() {
                 if let Action::DropField(drop) = action {
+                    footprint.step = step;
                     footprint.require_no_values_written(drop.field());
                 }
             }
@@ -730,17 +875,20 @@ impl From<&CompositeOperation> for Footprint {
         // rows come only from fragments removed whole with
         // `data_change = false`.
         if footprint.did.inserted_rows {
-            let deleted_from: Vec<u64> = composite_operation
-                .iter_actions()
-                .filter_map(|action| match action {
-                    Action::SetDeletionFile(set) => set.fragment().committed(),
-                    Action::RemoveFragment(remove) if remove.is_data_change() => {
-                        remove.fragment().committed()
+            let deleted_from: Vec<(usize, u64)> = actions()
+                .filter_map(|(step, action)| {
+                    match action {
+                        Action::SetDeletionFile(set) => set.fragment().committed(),
+                        Action::RemoveFragment(remove) if remove.is_data_change() => {
+                            remove.fragment().committed()
+                        }
+                        _ => None,
                     }
-                    _ => None,
+                    .map(|fragment| (step, fragment))
                 })
                 .collect();
-            for fragment in deleted_from {
+            for (step, fragment) in deleted_from {
+                footprint.step = step;
                 footprint.relocate_rows_out_of(fragment);
             }
         }

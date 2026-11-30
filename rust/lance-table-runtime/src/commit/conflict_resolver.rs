@@ -297,6 +297,7 @@ fn updates_schema_or_field_metadata(operation: &Operation) -> bool {
 mod check;
 mod finish;
 mod init;
+pub(crate) mod message;
 mod staged_update;
 
 impl<'a> TransactionRebase<'a> {
