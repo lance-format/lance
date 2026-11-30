@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 use lance_core::memory::{Component, register_component};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::parse::str_is_truthy;
+use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::{Error, Result};
 
 use crate::object_store::ObjectStore;
@@ -1245,6 +1246,7 @@ impl ScanScheduler {
             bypass_backpressure: false,
             extra_stats: None,
             metadata_read_size: None,
+            request_planner: None,
         })
     }
 
@@ -1279,6 +1281,7 @@ impl ScanScheduler {
             bypass_backpressure: false,
             extra_stats: None,
             metadata_read_size: None,
+            request_planner: None,
         }
     }
 
@@ -1549,6 +1552,9 @@ pub struct FileScheduler {
     /// scheduler's global totals.  Used to measure per-scope I/O.
     extra_stats: Option<Arc<dyn IoStatsRecorder>>,
     metadata_read_size: Option<NonZero<usize>>,
+    /// When set, a request's ranges become reads by this planner's plan
+    /// instead of by merging ranges at most `block_size` apart.
+    request_planner: Option<Arc<RequestPlanner>>,
 }
 
 fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) -> bool {
@@ -1559,6 +1565,52 @@ fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) 
 
 fn is_overlapping(range1: &Range<u64>, range2: &Range<u64>) -> bool {
     range1.start < range2.end && range2.start < range1.end
+}
+
+/// Merges sorted ranges that are at most `block_size` apart into one read.
+fn coalesce_requests(request: &[Range<u64>], block_size: u64) -> Vec<Range<u64>> {
+    let mut merged_requests = Vec::with_capacity(request.len());
+    if let Some((first, rest)) = request.split_first() {
+        let mut curr_interval = first.clone();
+        for req in rest {
+            if is_close_together(&curr_interval, req, block_size) {
+                curr_interval.end = curr_interval.end.max(req.end);
+            } else {
+                merged_requests.push(curr_interval);
+                curr_interval = req.clone();
+            }
+        }
+        merged_requests.push(curr_interval);
+    }
+    merged_requests
+}
+
+/// The reads `planner` plans for sorted ranges. Overlapping ranges share bytes
+/// at no cost, so they are planned as their union; touching ranges stay apart
+/// for the planner to decide. A request with an empty range, or one the
+/// planner rejects, falls back to [`coalesce_requests`].
+fn planned_requests(
+    planner: &RequestPlanner,
+    request: &[Range<u64>],
+    block_size: u64,
+) -> Vec<Range<u64>> {
+    if request.len() < 2 || request.iter().any(Range::is_empty) {
+        return coalesce_requests(request, block_size);
+    }
+    let mut intervals: Vec<Range<u64>> = Vec::with_capacity(request.len());
+    for range in request {
+        match intervals.last_mut() {
+            Some(last) if range.start < last.end => last.end = last.end.max(range.end),
+            _ => intervals.push(range.clone()),
+        }
+    }
+    match planner.plan(&intervals) {
+        Ok(plan) => plan.ranges,
+        Err(err) => {
+            log::warn!("request planner failed, coalescing ranges instead: {err}");
+            coalesce_requests(request, block_size)
+        }
+    }
 }
 
 impl FileScheduler {
@@ -1604,22 +1656,10 @@ impl FileScheduler {
             )))));
         }
 
-        let mut merged_requests = Vec::with_capacity(request.len());
-
-        if !request.is_empty() {
-            let mut curr_interval = request[0].clone();
-
-            for req in request.iter().skip(1) {
-                if is_close_together(&curr_interval, req, self.block_size) {
-                    curr_interval.end = curr_interval.end.max(req.end);
-                } else {
-                    merged_requests.push(curr_interval);
-                    curr_interval = req.clone();
-                }
-            }
-
-            merged_requests.push(curr_interval);
-        }
+        let merged_requests = match &self.request_planner {
+            Some(planner) => planned_requests(planner, &request, self.block_size),
+            None => coalesce_requests(&request, self.block_size),
+        };
 
         let mut updated_requests = Vec::with_capacity(merged_requests.len());
         for req in merged_requests {
@@ -1723,6 +1763,7 @@ impl FileScheduler {
             bypass_backpressure: self.bypass_backpressure,
             extra_stats: self.extra_stats.clone(),
             metadata_read_size: self.metadata_read_size,
+            request_planner: self.request_planner.clone(),
         }
     }
 
@@ -1785,6 +1826,22 @@ impl FileScheduler {
         }
     }
 
+    /// Returns a copy of this scheduler that turns the ranges of each request
+    /// into the reads `planner` plans (see
+    /// [`lance_core::utils::request_planner`]) instead of merging ranges at
+    /// most `block_size` apart.
+    ///
+    /// As with [`Self::with_block_size`], every requested range still
+    /// receives exactly its bytes; only the number and size of the reads
+    /// change. Reads larger than the object store's maximum I/O size are still
+    /// split.
+    pub fn with_request_planner(&self, planner: Arc<RequestPlanner>) -> Self {
+        Self {
+            request_planner: Some(planner),
+            ..self.clone()
+        }
+    }
+
     /// Returns a copy of this scheduler that bypasses backpressure for all requests.
     ///
     /// This should be used for indirect I/O (e.g. fetching items after decoding offsets) where
@@ -1830,6 +1887,9 @@ mod tests {
     };
 
     use futures::poll;
+    use lance_core::utils::request_planner::{
+        RequestPlannerConfig, RequestTimeModel, RequestTimeSegment,
+    };
     use lance_core::utils::tempfile::TempObjFile;
     use rand::RngCore;
     use rstest::rstest;
@@ -2267,8 +2327,56 @@ mod tests {
         }
         // The scheduler the gap was set on keeps the store's block size.
         let iops_before = scheduler.stats().iops;
-        file_scheduler.submit_request(reads, 0).await.unwrap();
+        file_scheduler
+            .submit_request(reads.clone(), 0)
+            .await
+            .unwrap();
         assert_eq!(scheduler.stats().iops - iops_before, 2);
+
+        // A request planner replaces gap coalescing. Under the S3 surrogate a
+        // read's fixed cost dwarfs 100KB of transfer, so one read wins. When
+        // each byte costs a millisecond, only the serial objective (P = 1)
+        // still merges the touching pair, which saves one fixed cost.
+        let byte_bound = RequestTimeModel::try_new(vec![RequestTimeSegment {
+            overhead_ms: 1.0,
+            ms_per_byte: 1.0,
+        }])
+        .unwrap();
+        for (config, expected_iops) in [
+            (RequestPlannerConfig::default(), 1),
+            (
+                RequestPlannerConfig {
+                    request_time: byte_bound.clone(),
+                    ..Default::default()
+                },
+                4,
+            ),
+            (
+                RequestPlannerConfig {
+                    parallelism: 1.0,
+                    request_time: byte_bound,
+                    ..Default::default()
+                },
+                3,
+            ),
+        ] {
+            let iops_before = scheduler.stats().iops;
+            let planner = Arc::new(RequestPlanner::try_new(config.clone()).unwrap());
+            let bytes = file_scheduler
+                .with_request_planner(planner)
+                .submit_request(reads.clone(), 0)
+                .await
+                .unwrap();
+            for (range, bytes) in reads.iter().zip(&bytes) {
+                let expected = &some_data[range.start as usize..range.end as usize];
+                assert_eq!(bytes, expected, "config={config:?} range={range:?}");
+            }
+            assert_eq!(
+                scheduler.stats().iops - iops_before,
+                expected_iops,
+                "config={config:?}"
+            );
+        }
     }
 
     #[rstest]
@@ -2282,6 +2390,10 @@ mod tests {
         #[case] ranges: Vec<Range<u64>>,
         #[values(0, 4, 256 * 1024, u64::MAX)] gap: u64,
         #[values(false, true)] use_lite_scheduler: bool,
+        // `Some(rate)` plans the reads with a 1 ms fixed cost and `rate` ms
+        // per byte instead of coalescing by `gap`: 0 merges every range into
+        // one read, 1 never reads a gap.
+        #[values(None, Some(0.0), Some(1.0))] planned_ms_per_byte: Option<f64>,
     ) {
         let path = Path::parse("overlapping-ranges").unwrap();
         let source = (0_u8..64).collect::<Vec<_>>();
@@ -2299,6 +2411,19 @@ mod tests {
             .await
             .unwrap()
             .with_block_size(gap);
+        if let Some(ms_per_byte) = planned_ms_per_byte {
+            let request_time = RequestTimeModel::try_new(vec![RequestTimeSegment {
+                overhead_ms: 1.0,
+                ms_per_byte,
+            }])
+            .unwrap();
+            let planner = RequestPlanner::try_new(RequestPlannerConfig {
+                request_time,
+                ..Default::default()
+            })
+            .unwrap();
+            file_scheduler = file_scheduler.with_request_planner(Arc::new(planner));
+        }
         // Preserve the production split/reassembly boundary with a tiny fixture.
         file_scheduler.max_iop_size = 16;
 

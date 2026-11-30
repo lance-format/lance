@@ -33,6 +33,7 @@ use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::cache::{CacheTier, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, ROW_ID, Result};
 use lance_encoding::decoder::FilterExpression;
@@ -53,7 +54,7 @@ use std::{
     collections::{BinaryHeap, HashMap},
     hash::Hash,
     mem::size_of,
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Range},
     sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
     time::Instant,
 };
@@ -1456,6 +1457,26 @@ fn partition_file_rows(start: usize, rows: &[u32]) -> UInt64Array {
     UInt64Array::from_iter_values(rows.iter().map(|&row| start + u64::from(row)))
 }
 
+/// Zero-copy slices of the `len` rows that start `offset` rows into the
+/// concatenation of `batches`, which may span several of them.
+fn slice_rows(batches: &[RecordBatch], mut offset: usize, mut len: usize) -> Vec<RecordBatch> {
+    let mut slices = Vec::new();
+    for batch in batches {
+        if len == 0 {
+            break;
+        }
+        if offset >= batch.num_rows() {
+            offset -= batch.num_rows();
+            continue;
+        }
+        let take = len.min(batch.num_rows() - offset);
+        slices.push(batch.slice(offset, take));
+        offset = 0;
+        len -= take;
+    }
+    slices
+}
+
 /// How stage-2 survivors address the ex rows of [`GatheredRabitEx`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExIndex {
@@ -2044,6 +2065,120 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         let batch = self
             .read_partition_batch(part_id, io_stats.as_ref())
             .await?;
+        self.storage_from_batch(batch).await
+    }
+
+    /// Load the quantization storage of each of `part_ids` (in that order),
+    /// reading every partition's rows in one request whose byte ranges
+    /// `planner` turns into reads (see
+    /// [`lance_core::utils::request_planner`]), where
+    /// [`Self::load_partition`] issues one request per partition.
+    ///
+    /// Each partition's rows are copied out of the shared read, so a cached
+    /// partition does not keep the other partitions' rows alive. A storage
+    /// that reads RaBitQ planes or keeps columns resident loads one partition
+    /// at a time instead.
+    pub async fn load_partitions(
+        &self,
+        part_ids: &[usize],
+        planner: Arc<RequestPlanner>,
+        io_stats: Option<IoStats>,
+    ) -> Result<Vec<Q::Storage>> {
+        let num_partitions = self.num_partitions();
+        if let Some(part_id) = part_ids.iter().find(|&&part_id| part_id >= num_partitions) {
+            return Err(Error::invalid_input(format!(
+                "partition id {part_id} is out of range of {num_partitions} partitions"
+            )));
+        }
+        let schema = self.schema();
+        if self.supports_rabit_planes()
+            || self
+                .resident_store(&schema, io_stats.as_ref())
+                .await?
+                .is_some()
+        {
+            let mut storages = Vec::with_capacity(part_ids.len());
+            for &part_id in part_ids {
+                storages.push(self.load_partition(part_id, io_stats.clone()).await?);
+            }
+            return Ok(storages);
+        }
+
+        // Partitions occupy disjoint row ranges, so sorting them by start
+        // gives the order the read returns their rows in.
+        let mut row_ranges: Vec<Range<u64>> = part_ids
+            .iter()
+            .map(|&part_id| {
+                let range = self.ivf.row_range(part_id);
+                range.start as u64..range.end as u64
+            })
+            .filter(|range| !range.is_empty())
+            .collect();
+        row_ranges.sort_unstable_by_key(|range| range.start);
+        row_ranges.dedup();
+        let num_rows: u64 = row_ranges.iter().map(|range| range.end - range.start).sum();
+        // The whole planned read is decoded at once, since its reads cover the
+        // partitions together. Partitions are copied straight out of the
+        // decoded batches, without first concatenating them, so the read's
+        // rows are held at most twice.
+        let batches = if row_ranges.is_empty() {
+            Vec::new()
+        } else {
+            let reader = self
+                .file_reader(io_stats.as_ref(), None)
+                .with_request_planner(planner);
+            reader
+                .read_stream(
+                    ReadBatchParams::Ranges(row_ranges.clone().into()),
+                    u32::MAX,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?
+        };
+        let rows_read: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        if rows_read as u64 != num_rows {
+            return Err(Error::internal(format!(
+                "reading {} partitions returned {rows_read} rows, expected {num_rows}",
+                row_ranges.len(),
+            )));
+        }
+        let mut offsets = Vec::with_capacity(row_ranges.len());
+        let mut offset = 0;
+        for range in &row_ranges {
+            offsets.push(offset);
+            offset += (range.end - range.start) as usize;
+        }
+
+        let mut storages = Vec::with_capacity(part_ids.len());
+        for &part_id in part_ids {
+            let range = self.ivf.row_range(part_id);
+            let batch = if range.is_empty() {
+                RecordBatch::new_empty(schema.clone())
+            } else {
+                let position = row_ranges
+                    .binary_search_by_key(&(range.start as u64), |range| range.start)
+                    .map_err(|_| {
+                        Error::internal(format!(
+                            "partition {part_id} rows {range:?} are missing from the batched read"
+                        ))
+                    })?;
+                exact_batch(
+                    &schema,
+                    &slice_rows(&batches, offsets[position], range.len()),
+                    true,
+                )?
+            };
+            storages.push(self.storage_from_batch(batch).await?);
+        }
+        Ok(storages)
+    }
+
+    /// A partition's storage from all of its rows, as [`Self::read_partition_batch`]
+    /// returns them.
+    async fn storage_from_batch(&self, batch: RecordBatch) -> Result<Q::Storage> {
         let (batch, remapper) = self.remap_partition_batch(batch).await?;
         match &self.quantizer {
             Some(quantizer) => Q::Storage::try_from_batch_with_quantizer(
@@ -3429,12 +3564,47 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
 #[cfg(test)]
 mod tests {
     use super::{
-        QueryScratchCapacity, QueryScratchPool, compact_prewarm_batches,
+        QueryScratchCapacity, QueryScratchPool, compact_prewarm_batches, slice_rows,
         spawn_prewarm_materialization,
     };
-    use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
+    use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, record_batch};
     use lance_core::deepsize::DeepSizeOf;
+    use rstest::rstest;
     use std::sync::Arc;
+
+    /// Rows 0..10 decoded as batches of 3, 0 (empty), 4 and 3 rows.
+    #[rstest]
+    #[case::within_one_batch(4, 3)]
+    #[case::across_batches(2, 6)]
+    #[case::whole_read(0, 10)]
+    #[case::last_row(9, 1)]
+    #[case::empty(5, 0)]
+    fn test_slice_rows(#[case] offset: usize, #[case] len: usize) {
+        let batches = [0..3, 3..3, 3..7, 7..10].map(|rows| {
+            record_batch!((
+                "row",
+                UInt64,
+                rows.map(|row| row as u64).collect::<Vec<_>>()
+            ))
+            .unwrap()
+        });
+        let rows: Vec<u64> = slice_rows(&batches, offset, len)
+            .iter()
+            .flat_map(|batch| {
+                assert_ne!(batch.num_rows(), 0, "empty slice");
+                batch["row"]
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            (offset as u64..(offset + len) as u64).collect::<Vec<_>>()
+        );
+    }
 
     #[tokio::test]
     async fn test_prewarm_materialization_uses_cpu_pool() {
