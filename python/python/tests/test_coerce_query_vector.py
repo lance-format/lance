@@ -64,32 +64,66 @@ QUERIES = [[1, 0], [0, 1]]
 
 @pytest.fixture(
     params=[
-        pytest.param(pa.list_(pa.int32()), id="list"),
-        pytest.param(pa.large_list(pa.float32()), id="large_list"),
-        pytest.param(pa.list_(pa.float64(), 2), id="fixed_size_list"),
+        pytest.param((query_type, layout), id=f"{type_id}-{layout}")
+        for query_type, type_id in [
+            (pa.list_(pa.int32()), "list"),
+            (pa.large_list(pa.float32()), "large_list"),
+            (pa.list_(pa.float64(), 2), "fixed_size_list"),
+        ]
+        for layout in ("array", "slice", "chunked")
+    ]
+    + [
+        pytest.param((pa.list_(pa.int32(), 2), "offset"), id="fixed_size_list-offset"),
+        pytest.param((pa.list_(pa.int32(), 2), "prefix"), id="fixed_size_list-prefix"),
     ]
 )
-def query_type(request):
-    return request.param
-
-
-@pytest.fixture(params=["array", "slice", "chunked"])
-def arrow_queries(query_type, request):
-    if request.param == "array":
+def arrow_queries(request):
+    query_type, layout = request.param
+    if layout == "array":
         return pa.array(QUERIES, type=query_type)
+    if layout == "offset":
+        return pa.array(
+            [[16777217, 0], *QUERIES, [16777217, 0]], type=query_type
+        ).slice(1, 2)
+    if layout == "prefix":
+        return pa.array([*QUERIES, [16777217, 0]], type=query_type).slice(0, 2)
 
     padded = pa.array([[9, 9], *QUERIES, [8, None]], type=query_type)
-    if request.param == "slice":
+    if layout == "slice":
         return padded.slice(1, 2)
     return pa.chunked_array([padded.slice(1, 1), padded.slice(2, 1)])
 
 
 def test_coerce_arrow_query_vectors(arrow_queries):
     result, dim = _coerce_query_vector(arrow_queries)
+    reference = pa.array(QUERIES, type=arrow_queries.type)
     assert result.type.value_type == pa.float32()
-    assert type(result.type) is type(arrow_queries.type)
-    assert result.to_pylist() == QUERIES
+    assert type(result.type) is type(reference.type)
+    if isinstance(reference, pa.FixedSizeListArray):
+        assert isinstance(result, pa.FixedSizeListArray)
+        assert result.type.list_size == 2
+    assert len(result) == 2
+    assert result.to_pylist() == reference.to_pylist()
     assert dim == 2
+
+
+def test_coerce_fixed_size_list_slice_rejects_inexact_float32():
+    query = pa.array([[1, 0], [16777217, 0]], type=pa.list_(pa.int32(), 2))
+    with pytest.raises(pa.ArrowInvalid, match="16777217"):
+        _coerce_query_vector(query.slice(1, 1))
+
+
+def test_coerce_fixed_size_list_slice_preserves_nulls_and_field():
+    field = pa.field("coordinate", pa.int32(), metadata={"unit": "pixels"})
+    query = pa.array([[9, 9], [1, 0], None, [0, 1]], type=pa.list_(field, 2))
+
+    result, dim = _coerce_query_vector(query.slice(1, 2))
+
+    assert dim == 2
+    assert result.to_pylist() == [[1, 0], None]
+    assert result.type.value_field.equals(
+        field.with_type(pa.float32()), check_metadata=True
+    )
 
 
 @pytest.fixture
@@ -110,11 +144,12 @@ def vector_dataset(tmp_path):
 
 def test_batch_search_with_arrow_queries(vector_dataset, arrow_queries):
     options = {"column": "vector", "k": 2, "use_index": False}
+    reference = pa.array(QUERIES, type=arrow_queries.type)
     expected = vector_dataset.scanner(
-        columns=["id"], nearest={**options, "q": QUERIES}
+        columns=["id"], with_row_id=True, nearest={**options, "q": reference}
     ).to_table()
     actual = vector_dataset.scanner(
-        columns=["id"], nearest={**options, "q": arrow_queries}
+        columns=["id"], with_row_id=True, nearest={**options, "q": arrow_queries}
     ).to_table()
     assert actual.equals(expected)
     assert actual["query_index"].to_pylist() == [0, 0, 1, 1]
@@ -217,11 +252,12 @@ def test_refine_with_arrow_queries(vector_dataset, arrow_queries):
         "refine_metric": "l2",
         "refine_factor": 2,
     }
+    reference = pa.array(QUERIES, type=arrow_queries.type)
     expected = vector_dataset.scanner(
-        columns=["id"], nearest={**options, "refine_q": QUERIES}
+        columns=["id"], with_row_id=True, nearest={**options, "refine_q": reference}
     ).to_table()
     actual = vector_dataset.scanner(
-        columns=["id"], nearest={**options, "refine_q": arrow_queries}
+        columns=["id"], with_row_id=True, nearest={**options, "refine_q": arrow_queries}
     ).to_table()
     assert actual.equals(expected)
     assert actual["query_index"].to_pylist() == [0, 1]
@@ -240,6 +276,13 @@ def test_refine_with_arrow_queries(vector_dataset, arrow_queries):
             pa.array([None, [1, 0]], type=pa.list_(pa.float32(), 2)),
             "vectors must be non-null",
             id="null_vector",
+        ),
+        pytest.param(
+            pa.array(
+                [[9, 9], [1, 0], None, [0, 1]], type=pa.list_(pa.int32(), 2)
+            ).slice(1, 2),
+            "vectors must be non-null",
+            id="null_vector_in_slice",
         ),
         pytest.param(
             pa.array([[1, None]], type=pa.large_list(pa.float32())),

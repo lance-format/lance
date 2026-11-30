@@ -438,7 +438,21 @@ def _coerce_query_vector(
             value_field = value_field.with_type(pa.float32())
         if isinstance(query, pa.FixedSizeListArray):
             dim = query.type.list_size
-            return query.cast(pa.list_(value_field, dim)), dim
+            if value_type == value_field.type:
+                return query, dim
+            # The child array includes values outside the query slice.
+            values = query.values.slice(query.offset * dim, len(query) * dim)
+            values = values.cast(value_field.type)
+            null_count = query.null_count
+            validity = query.is_valid().buffers()[1] if null_count else None
+            result = pa.Array.from_buffers(
+                pa.list_(value_field, dim),
+                len(query),
+                [validity],
+                null_count=null_count,
+                children=[values],
+            )
+            return result, dim
         dim = query.offsets[1].as_py() - query.offsets[0].as_py() if len(query) else 0
         query_type = (
             pa.large_list(value_field)
