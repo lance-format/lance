@@ -1259,9 +1259,7 @@ async fn test_apply_deletions_invalid_row_address() {
     // Row address format: high 32 bits = fragment_id, low 32 bits = row_offset
     // Each fragment has only 3 rows (offsets 0, 1, 2).
     //
-    // The error in extend_deletions is triggered when deletion_vector.len() >= physical_rows
-    // AND at least one row ID is >= physical_rows.
-    // So we need to add enough deletions (at least 3) with some being invalid (>= 3).
+    // extend_deletions rejects any row offset >= physical_rows.
     let mut invalid_row_addrs = RoaringTreemap::new();
     let base = (fragment_id as u64) << 32;
     // Add 4 deletions: rows 10, 11, 12, 13 (all invalid since only rows 0-2 exist)

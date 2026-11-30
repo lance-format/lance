@@ -647,8 +647,8 @@ impl FileFragment {
     /// scan), avoiding a redundant predicate evaluation.
     fn delete_rows(&self, offsets: Vec<u32>) -> PyResult<Option<Self>> {
         let old_fragment = self.fragment.clone();
-        // The core deletion path only errors once the deletion count reaches
-        // physical_rows, so out-of-range offsets must be rejected here.
+        // The core deletion path also rejects out-of-range offsets; checking
+        // here gives a message that names the offending offset.
         let updated_fragment = rt()
             .block_on(None, async {
                 let physical_rows = old_fragment.physical_rows().await?;
