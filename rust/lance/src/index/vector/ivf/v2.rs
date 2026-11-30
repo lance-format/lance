@@ -40,6 +40,7 @@ use lance_core::cache::{
     CacheLoadOrigin, KeyBuilder, LanceCache, WeakLanceCache,
 };
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::request_planner::{RequestPlanner, RequestPlannerConfig};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ID, Result};
@@ -105,6 +106,7 @@ mod partition_search;
 #[cfg(test)]
 use partition_search::balanced_query_ranges;
 pub mod rabit_scan;
+mod request_planning;
 
 use partition_search::{
     BatchPartition, NativeRabitScan, PartitionSearchRequest, PartitionSearchSource,
@@ -1540,6 +1542,11 @@ pub(crate) struct IvfOpenContext {
     /// sets one; `LANCE_RQ_RESIDENT_COLUMNS` set to `on` or `off` overrides
     /// it. See [`IVFIndex::resident_columns_at_open`].
     pub(crate) resident_columns: ResidentColumnsSetting,
+    /// How the session plans partition reads
+    /// (`Session::ivf_request_planner`), `None` to read each partition on its
+    /// own; `LANCE_IVF_REQUEST_PLANNER` overrides it. See
+    /// [`request_planning::request_planner_at_open`].
+    pub(crate) request_planner: Option<RequestPlannerConfig>,
     /// The cache pool for immutable index files, without dataset or fragment
     /// reuse translation. Physical file keys scope raw entries and charge
     /// resident stores (see [`ResidentColumns::in_index_cache`]), so snapshots
@@ -1631,6 +1638,10 @@ pub struct IVFIndex<S: IvfSubIndex + 'static, Q: Quantization + 'static> {
     /// Latency class of reads from the index's files, resolved when the
     /// index opens; the storage carries the same class.
     origin_latency: OriginLatencyClass,
+    /// Plans the reads of the partitions a search loads together, resolved
+    /// when the index opens; `None` loads each partition on its own. See
+    /// [`request_planning`].
+    request_planner: Option<Arc<RequestPlanner>>,
     _marker: PhantomData<(S, Q)>,
 }
 
@@ -1793,6 +1804,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         )))
     }
 
+    /// Load (unless `preloaded` holds it) and filter one partition for
+    /// `query`.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_partition(
         &self,
@@ -1803,6 +1816,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
         raw_query_context: Option<Arc<RabitRawQueryContext>>,
         wait_for_prefilter: bool,
+        preloaded: Option<Arc<PartitionEntry<S, Q>>>,
     ) -> Result<PreparedPartitionSearch<S, Q>> {
         let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionPrepare);
         let prefilter_ready = async {
@@ -1813,10 +1827,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 Ok(())
             }
         };
-        let (part_entry, ()) = tokio::try_join!(
-            self.load_query_partition(partition_id, metrics),
-            prefilter_ready
-        )?;
+        let load = async {
+            match preloaded {
+                Some(entry) => Ok(entry),
+                None => self.load_query_partition(partition_id, metrics).await,
+            }
+        };
+        let (part_entry, ()) = tokio::try_join!(load, prefilter_ready)?;
         let pre_filter =
             Self::prefilter_for_partition(&self.index_cache, partition_id, &part_entry, pre_filter)
                 .await?;
@@ -2044,6 +2061,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let io_parallelism = object_store.io_parallelism();
         let origin_latency =
             Self::origin_latency_at_open(&object_store, context.origin_latency_hint)?;
+        let request_planner = request_planning::request_planner_at_open(
+            io_parallelism,
+            context.request_planner.as_ref(),
+        )?;
         let uuid_str = uuid.to_string();
         let aux_path = index_dir
             .clone()
@@ -2226,6 +2247,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             prepared_partitions: Arc::default(),
             rabit_scan,
             origin_latency,
+            request_planner,
             _marker: PhantomData,
         })
     }
@@ -2277,6 +2299,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             prepared_partitions: Arc::default(),
             rabit_scan: None,
             origin_latency,
+            request_planner: None,
             _marker: PhantomData,
         })
     }
@@ -3495,6 +3518,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                 metrics,
                 raw_query_context,
                 true,
+                None,
             )
             .await?,
         ))
@@ -3540,8 +3564,23 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             index: self.clone(),
             strategy,
         });
+        // A search without early stopping scores every partition in its range,
+        // so their loads can share one planned read.
+        let source: Arc<dyn PartitionSearchSource> = if control.is_none()
+            && start_idx <= end_idx
+            && end_idx <= partitions.len()
+            && self.preloads_partitions()
+        {
+            let partition_ids = (start_idx..end_idx).map(|idx| partitions.value(idx) as usize);
+            let entries = self
+                .preload_partitions(partition_ids, metrics.as_ref())
+                .await?;
+            Arc::new(request_planning::PreloadedPartitions::new(self, entries))
+        } else {
+            self
+        };
         partition_search::search_partitions(
-            self,
+            source,
             S::supports_global_topk_heap(),
             native_rabit_scan,
             PartitionSearchRequest {
@@ -4054,6 +4093,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource 
                     metrics.as_ref(),
                     raw_query_context,
                     wait_for_prefilter,
+                    None,
                 )
                 .await?;
             Ok(Box::new(prepared) as Box<dyn PreparedPartition>)
@@ -4108,6 +4148,10 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     let io_parallelism = object_store.io_parallelism();
     let origin_latency =
         IVFIndex::<S, Q>::origin_latency_at_open(&object_store, context.origin_latency_hint)?;
+    let request_planner = request_planning::request_planner_at_open(
+        io_parallelism,
+        context.request_planner.as_ref(),
+    )?;
 
     let index_path = Path::parse(&state.index_file_path)
         .map_err(|e| Error::io(format!("invalid index path: {e}")))?;
@@ -4220,6 +4264,7 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         origin_latency,
     )?;
     index.rabit_scan = rabit_scan;
+    index.request_planner = request_planner;
     Ok(Arc::new(index))
 }
 

@@ -633,9 +633,8 @@ impl Scanner {
     /// used by the scanner.  If the buffer is full then the scanner will block until
     /// the buffer is processed.
     ///
-    /// Generally this should scale with the number of concurrent I/O threads.  If
-    /// unset, v2 scans choose a default based on the object store and
-    /// `LANCE_DEFAULT_IO_BUFFER_SIZE` can override that default.
+    /// If unset, v2 scans use `LANCE_DEFAULT_IO_BUFFER_SIZE` when specified,
+    /// then the automatic per-scheduler budget based on the cgroup memory limit.
     ///
     /// This value is not a hard cap on the amount of RAM the scanner will use.  Some
     /// space is used for the compute (which can be controlled by the batch size) and

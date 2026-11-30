@@ -70,6 +70,22 @@ pub use telemetry::{
     refresh_metrics_with_heap,
 };
 
+/// The tightest finite cgroup memory limit of this process and its ancestors
+/// in bytes. Returns `None` when unlimited, unavailable, or outside Linux.
+///
+/// Each call reads cgroupfs, so callers sizing process defaults should reuse
+/// the result across operations.
+pub fn cgroup_memory_limit_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        cgroup::read_cgroup_memory()?.limit_bytes
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Taken by every test that emits memory events. Tracing caches a callsite's
 /// interest when it is first hit, and while only one scoped subscriber exists
 /// it asks just the thread that hits it: a test emitting without a subscriber

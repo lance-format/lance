@@ -1249,6 +1249,7 @@ impl Dataset {
             rabit_scan_factory: self.session.rabit_scan_factory.clone(),
             origin_latency_hint: self.session.index_origin_latency(),
             resident_columns: self.session.index_resident_columns(),
+            request_planner: self.session.ivf_request_planner().cloned(),
             file_cache: Some(file_cache),
             resident_columns_handle,
             io_stats: metrics.io_stats(),
