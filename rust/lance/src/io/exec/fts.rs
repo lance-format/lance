@@ -1223,7 +1223,7 @@ mod tests {
         let residual = memory_input(
             record_batch!(
                 ("text", Utf8, vec!["alpha"; 4]),
-                (ROW_ID, UInt64, (100..104).collect::<Vec<u64>>())
+                (ROW_ADDR, UInt64, (100..104).collect::<Vec<u64>>())
             )
             .unwrap(),
         );

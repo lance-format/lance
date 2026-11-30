@@ -24,7 +24,7 @@ use datafusion_physical_plan::metrics::BaselineMetrics;
 use futures::stream::{self};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::iter_str_array;
-use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
+use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
@@ -1235,7 +1235,9 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     let schema = stream.schema();
                     let stream = stream.map(move |batch| {
                         let _timer = metrics.baseline_metrics.elapsed_compute().timer();
-                        apply_mask(&mask, batch?)
+                        // The mask was translated into the row-address space
+                        // above, which is what this node emits.
+                        apply_mask(&mask, batch?, ROW_ADDR)
                     });
                     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream))
                         as SendableRecordBatchStream)

@@ -59,27 +59,48 @@ impl FilterLoader for MaskAndLoader {
     }
 }
 
-/// Execution node that drops rows whose `_rowid` is not selected by `mask`.
+/// Execution node that drops rows whose identity is not selected by `mask`.
 ///
-/// The key is read from the `_rowid` column, and `mask` is keyed in that same
-/// `_rowid` space, so this is consistent whether stable row ids are enabled (the
-/// value is the stable row id) or disabled (it is the row address). Schema and
-/// ordering are preserved; only the row count changes.
+/// `identity` names the column the key is read from, and `mask` has to be keyed
+/// in that same space. It is explicit rather than inferred from which columns
+/// the batch happens to carry: a batch can hold both `_rowid` and `_rowaddr`,
+/// and under stable row ids those are different numbers for the same row, so
+/// guessing would silently filter against whichever one the batch listed.
+/// Schema and ordering are preserved; only the row count changes.
 #[derive(Debug)]
 pub struct RowAddrMaskFilterExec {
     input: Arc<dyn ExecutionPlan>,
     mask: Arc<RowAddrMask>,
+    identity: &'static str,
     properties: Arc<PlanProperties>,
 }
 
 impl RowAddrMaskFilterExec {
+    /// Filter by `_rowid`, for a `mask` in the dataset's logical row-id space --
+    /// what `Scanner::with_row_id_prefilter` takes, and what every caller but
+    /// the FTS flat branch passes.
     pub fn new(input: Arc<dyn ExecutionPlan>, mask: Arc<RowAddrMask>) -> Self {
+        Self::new_in_identity(input, mask, ROW_ID)
+    }
+
+    /// Filter by `_rowaddr`, for a `mask` already translated into the
+    /// row-address space -- the domain an FTS plan identifies its hits in.
+    pub fn new_by_row_addr(input: Arc<dyn ExecutionPlan>, mask: Arc<RowAddrMask>) -> Self {
+        Self::new_in_identity(input, mask, ROW_ADDR)
+    }
+
+    fn new_in_identity(
+        input: Arc<dyn ExecutionPlan>,
+        mask: Arc<RowAddrMask>,
+        identity: &'static str,
+    ) -> Self {
         // Filtering preserves schema, partitioning and ordering, so the input's
         // plan properties carry over unchanged.
         let properties = input.properties().clone();
         Self {
             input,
             mask,
+            identity,
             properties,
         }
     }
@@ -127,7 +148,13 @@ impl ExecutionPlan for RowAddrMaskFilterExec {
         let child = children.pop().ok_or_else(|| {
             DataFusionError::Internal("RowAddrMaskFilterExec child unavailable".to_string())
         })?;
-        Ok(Arc::new(Self::new(child, self.mask.clone())))
+        // Carry the identity across: a rebuild that reset it to the default
+        // would filter an address-identified plan against row ids.
+        Ok(Arc::new(Self::new_in_identity(
+            child,
+            self.mask.clone(),
+            self.identity,
+        )))
     }
 
     fn execute(
@@ -138,31 +165,36 @@ impl ExecutionPlan for RowAddrMaskFilterExec {
         let input_stream = self.input.execute(partition, context)?;
         let schema = input_stream.schema();
         let mask = self.mask.clone();
-        let stream = input_stream.map(move |batch| apply_mask(&mask, batch?));
+        let identity = self.identity;
+        let stream = input_stream.map(move |batch| apply_mask(&mask, batch?, identity));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 }
 
-/// Keep rows whose `_rowid` is selected by the mask (the mask is keyed in the
-/// same `_rowid` space). Null ids are dropped; they cannot be in any allow set.
-pub(super) fn apply_mask(mask: &RowAddrMask, batch: RecordBatch) -> DataFusionResult<RecordBatch> {
-    // The mask is in the identity domain of the plan it filters, so take the
-    // identity column the input actually carries: an FTS plan identifies its
-    // hits by `_rowaddr`, a vector one by `_rowid`.
-    let (name, row_id_column) = batch
-        .column_by_name(ROW_ADDR)
-        .map(|column| (ROW_ADDR, column))
-        .or_else(|| batch.column_by_name(ROW_ID).map(|column| (ROW_ID, column)))
-        .ok_or_else(|| {
-            DataFusionError::Internal(format!(
-                "RowAddrMaskFilterExec input missing {ROW_ADDR} and {ROW_ID} columns"
-            ))
-        })?;
+/// Keep rows whose `identity` column value the mask selects; `mask` must be
+/// keyed in that same space (see [`RowAddrMaskFilterExec`]). Null ids are
+/// dropped; they cannot be in any allow set.
+pub(super) fn apply_mask(
+    mask: &RowAddrMask,
+    batch: RecordBatch,
+    identity: &str,
+) -> DataFusionResult<RecordBatch> {
+    let row_id_column = batch.column_by_name(identity).ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "RowAddrMaskFilterExec input missing {identity} column; it has {:?}",
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>()
+        ))
+    })?;
     let row_ids = row_id_column
         .as_primitive_opt::<UInt64Type>()
         .ok_or_else(|| {
             DataFusionError::Internal(format!(
-                "{name} column must be UInt64 but was {:?}",
+                "{identity} column must be UInt64 but was {:?}",
                 row_id_column.data_type()
             ))
         })?;
@@ -211,7 +243,7 @@ mod tests {
     fn apply_mask_allow_keeps_only_selected() {
         let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64, 3, 5]));
         let batch = batch_with_rowids(vec![Some(1), Some(2), Some(3), Some(4), Some(5)]);
-        let out = apply_mask(&mask, batch).unwrap();
+        let out = apply_mask(&mask, batch, ROW_ID).unwrap();
         assert_eq!(kept_rowids(&out), vec![Some(1), Some(3), Some(5)]);
     }
 
@@ -219,7 +251,7 @@ mod tests {
     fn apply_mask_block_drops_selected() {
         let mask = RowAddrMask::from_block(RowAddrTreeMap::from_iter([2u64, 4]));
         let batch = batch_with_rowids(vec![Some(1), Some(2), Some(3), Some(4), Some(5)]);
-        let out = apply_mask(&mask, batch).unwrap();
+        let out = apply_mask(&mask, batch, ROW_ID).unwrap();
         assert_eq!(kept_rowids(&out), vec![Some(1), Some(3), Some(5)]);
     }
 
@@ -228,7 +260,7 @@ mod tests {
         // A null id cannot be in any allow set, so it is dropped.
         let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64, 2, 3]));
         let batch = batch_with_rowids(vec![Some(1), None, Some(3)]);
-        let out = apply_mask(&mask, batch).unwrap();
+        let out = apply_mask(&mask, batch, ROW_ID).unwrap();
         assert_eq!(kept_rowids(&out), vec![Some(1), Some(3)]);
     }
 
@@ -238,7 +270,7 @@ mod tests {
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap();
         let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64]));
-        let err = apply_mask(&mask, batch).unwrap_err();
+        let err = apply_mask(&mask, batch, ROW_ID).unwrap_err();
         assert!(matches!(err, DataFusionError::Internal(_)), "got {err:?}");
         let msg = err.to_string();
         assert!(
@@ -258,7 +290,7 @@ mod tests {
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap();
         let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64]));
-        let err = apply_mask(&mask, batch).unwrap_err();
+        let err = apply_mask(&mask, batch, ROW_ID).unwrap_err();
         assert!(matches!(err, DataFusionError::Internal(_)), "got {err:?}");
         let msg = err.to_string();
         assert!(

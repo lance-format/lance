@@ -147,88 +147,6 @@ impl PartitionTermIds<'_> {
     }
 }
 
-/// Typed identity for one modern candidate after partition-local scoring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PartitionDocId {
-    pub(super) partition_ordinal: u32,
-    pub(super) doc_id: DocId,
-}
-
-impl PartitionDocId {
-    pub(super) fn try_new(partition_ordinal: usize, doc_id: DocId) -> Result<Self> {
-        Ok(Self {
-            partition_ordinal: u32::try_from(partition_ordinal).map_err(|_| {
-                Error::index(format!(
-                    "FTS partition ordinal {partition_ordinal} exceeds candidate identity capacity"
-                ))
-            })?,
-            doc_id,
-        })
-    }
-
-    pub(super) fn partition_ordinal(self) -> usize {
-        self.partition_ordinal as usize
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ScoredPartitionDoc {
-    pub(super) document: PartitionDocId,
-    pub(super) score: OrderedFloat,
-}
-
-impl ScoredPartitionDoc {
-    fn new(document: PartitionDocId, score: f32) -> Self {
-        Self {
-            document,
-            score: OrderedFloat(score),
-        }
-    }
-}
-
-impl PartialEq for ScoredPartitionDoc {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for ScoredPartitionDoc {}
-
-impl PartialOrd for ScoredPartitionDoc {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Greater compares better: higher score, then the earlier `(partition, doc
-/// id)` coordinate.
-///
-/// The coordinate tiebreak is what makes this a total order. Score alone left a
-/// tie to heap and arrival order, and partitions are searched concurrently, so
-/// which of two equal-scoring documents a bounded search kept was not stable
-/// run to run -- and a bounded search's result has to be a *prefix* of the
-/// order the plan above emits in or paging through a tie skips and repeats
-/// rows.
-///
-/// Candidates are still coordinates here, not addresses, so the tiebreak is the
-/// coordinate rather than the address the caller finally emits. The two agree
-/// for an index built the only way `InvertedIndexBuilder` builds one: its
-/// partitions are filled in scan order, which is ascending row address, so
-/// `(partition ordinal, doc id)` ascends with the address.
-impl Ord for ScoredPartitionDoc {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score
-            .cmp(&other.score)
-            .then_with(|| {
-                other
-                    .document
-                    .partition_ordinal
-                    .cmp(&self.document.partition_ordinal)
-            })
-            .then_with(|| other.document.doc_id.cmp(&self.document.doc_id))
-    }
-}
-
 pub(super) const MAX_CONCURRENT_ADDRESS_READ_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn address_read_concurrency(io_parallelism: usize, largest_read_bytes: usize) -> usize {
@@ -270,21 +188,62 @@ pub(super) fn push_scored_key(
     }
 }
 
-pub(super) fn push_scored_partition_doc(
-    candidates: &mut BinaryHeap<Reverse<ScoredPartitionDoc>>,
-    limit: usize,
-    document: PartitionDocId,
-    score: f32,
-) {
-    if candidates.len() < limit {
-        candidates.push(Reverse(ScoredPartitionDoc::new(document, score)));
-    } else if candidates
-        .peek()
-        .is_some_and(|candidate| candidate.0.score.0 < score)
-    {
-        candidates.pop();
-        candidates.push(Reverse(ScoredPartitionDoc::new(document, score)));
+/// A [`ScoredDoc`] under the order every FTS consumer emits in: higher score
+/// first, then the lower row address, then the lower element coordinate.
+/// Greater compares better.
+///
+/// `ScoredDoc`'s own `Ord` compares the score alone, so a tie would otherwise
+/// fall to heap and arrival order -- and partitions are searched concurrently,
+/// so arrival order is not stable run to run. The cutoff has to key on the
+/// identity its consumer ranks on, or a bounded search's result is not a prefix
+/// of the order the plan above emits in and paging a tie skips and repeats rows.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RankedScoredDoc(pub(super) ScoredDoc);
+
+impl Ord for RankedScoredDoc {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .score
+            .cmp(&other.0.score)
+            .then_with(|| other.0.row_id.cmp(&self.0.row_id))
+            .then_with(|| other.0.doc_index.cmp(&self.0.doc_index))
     }
+}
+
+impl PartialOrd for RankedScoredDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Admit an address-resolved candidate into a bounded best-`limit` heap keyed
+/// on [`RankedScoredDoc`]'s order.
+pub(super) fn push_ranked_scored_doc(
+    candidates: &mut BinaryHeap<Reverse<RankedScoredDoc>>,
+    limit: usize,
+    document: ScoredDoc,
+) {
+    if limit == 0 {
+        return;
+    }
+    let document = RankedScoredDoc(document);
+    if candidates.len() < limit {
+        candidates.push(Reverse(document));
+    } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
+        candidates.pop();
+        candidates.push(Reverse(document));
+    }
+}
+
+/// The merged heap in emit order: best first.
+pub(super) fn ranked_scored_docs_in_order(
+    candidates: BinaryHeap<Reverse<RankedScoredDoc>>,
+) -> Vec<ScoredDoc> {
+    candidates
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse(RankedScoredDoc(document))| document)
+        .collect()
 }
 
 pub(super) fn rescore_partition_candidates<C>(

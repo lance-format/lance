@@ -11,6 +11,7 @@
 //! `dataset/tests/dataset_scanner_plans.rs`.
 
 use crate::io::exec::AddRowAddrExec;
+use crate::io::exec::utils::row_id_mask_to_row_addr_domain;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -2329,15 +2330,14 @@ impl Scanner {
             plan,
             Partitioning::RoundRobinBatch(1),
         )?);
-        let sort_expr = PhysicalSortExpr {
-            expr: expressions::col(SCORE_COL, plan.schema().as_ref())?,
-            options: SortOptions {
-                descending: true,
-                nulls_first: false,
-            },
-        };
+        // Both children cut their own top-k on `(score DESC, identity ASC)`, so
+        // the merge has to order on the same key: a score-only sort leaves a tie
+        // to arrival order, and the union's children are read concurrently, so
+        // the fetch below would keep a different member of the tie run to run
+        // and paging it would skip and repeat rows.
+        let sort_exprs = Self::fts_score_sort_exprs(plan.schema().as_ref())?;
         Ok(Arc::new(
-            SortExec::new([sort_expr].into(), plan).with_fetch(params.limit),
+            SortExec::new(sort_exprs.into(), plan).with_fetch(params.limit),
         ))
     }
 
@@ -2418,11 +2418,22 @@ impl Scanner {
         }
         let flat_match_plan: Arc<dyn ExecutionPlan> = Arc::new(flat_match_plan);
         // Unindexed fragments and stale rows never reach the index-side prefilter,
-        // so apply the external row-address mask to the flat FTS results here
-        // (mirrors the ANN flat branch). Applied before the caller's top-k so
-        // masked-out rows do not consume result slots.
+        // so the external mask is applied to the flat FTS results here (mirrors
+        // the ANN flat branch). Applied before the caller's top-k so masked-out
+        // rows do not consume result slots.
+        //
+        // `with_row_id_prefilter` takes the mask in the dataset's logical row-id
+        // space, while this branch emits the row addresses the FTS path ranks
+        // on, so it is translated first -- the same translation
+        // `build_prefilter_in_domain` does for the indexed sibling's copy of it.
+        // Without it a stable-row-id search would filter addresses against row
+        // ids and drop allowed rows.
         if let Some(mask) = self.external_row_mask.clone() {
-            return Ok(Arc::new(RowAddrMaskFilterExec::new(flat_match_plan, mask)));
+            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
+                flat_match_plan,
+                mask,
+            )));
         }
         Ok(flat_match_plan)
     }
@@ -2832,12 +2843,16 @@ impl Scanner {
         }
         let flat_plan: Arc<dyn ExecutionPlan> = Arc::new(flat_plan);
         // The rows this side scores never reach an index-side prefilter, so the
-        // external row-address mask is applied to its output here, as the flat
-        // MatchQuery branch does. It restricts what is emitted, not the corpus the
-        // scores are computed against, so both children of a mixed plan keep
-        // scoring against the same statistics.
+        // external mask is applied to its output here, as the flat MatchQuery
+        // branch does -- translated out of the logical row-id space
+        // `with_row_id_prefilter` takes it in, for the same reason. It restricts
+        // what is emitted, not the corpus the scores are computed against, so
+        // both children of a mixed plan keep scoring against the same statistics.
         if let Some(mask) = self.external_row_mask.clone() {
-            return Ok(Arc::new(RowAddrMaskFilterExec::new(flat_plan, mask)));
+            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
+                flat_plan, mask,
+            )));
         }
         Ok(flat_plan)
     }

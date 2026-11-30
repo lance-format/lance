@@ -566,7 +566,13 @@ impl Scanner {
         if let Some(selection) = &self.physical_row_addr_prefilter {
             physical_rows &= selection.as_ref();
         }
-        let take_projection = if self.external_row_mask.is_some() {
+        // The external mask is keyed in the dataset's logical row-id space, so
+        // the take carries a `_rowid` to filter on -- unless the caller
+        // identifies its rows by address (an FTS branch ranks on the identifier
+        // its postings store), in which case the mask is translated instead and
+        // both branches of the union keep the one identity column.
+        let masks_by_row_addr = take_projection.with_row_addr && !take_projection.with_row_id;
+        let take_projection = if self.external_row_mask.is_some() && !masks_by_row_addr {
             take_projection.with_row_id()
         } else {
             take_projection
@@ -583,7 +589,16 @@ impl Scanner {
             None,
         )?);
         if let Some(mask) = &self.external_row_mask {
-            stale_node = Arc::new(RowAddrMaskFilterExec::new(stale_node, mask.clone()));
+            stale_node = if masks_by_row_addr {
+                let mask = crate::io::exec::utils::row_id_mask_to_row_addr_domain(
+                    &self.dataset,
+                    mask.clone(),
+                )
+                .await?;
+                Arc::new(RowAddrMaskFilterExec::new_by_row_addr(stale_node, mask))
+            } else {
+                Arc::new(RowAddrMaskFilterExec::new(stale_node, mask.clone()))
+            };
         }
         let planner = Planner::new(stale_node.schema());
         let optimized_filter = planner.optimize_expr(filter.clone())?;
