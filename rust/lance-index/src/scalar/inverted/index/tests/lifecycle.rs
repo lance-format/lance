@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::progress::NoopIndexBuildProgress;
+use crate::scalar::inverted::InvertedIndexPlugin;
 use lance_core::ROW_ADDR;
 
 use crate::Index;
@@ -177,8 +179,11 @@ async fn test_update_preserves_v2_format_version() -> Result<()> {
 
     let format_version = InvertedListFormatVersion::V2;
     let posting_tail_codec = format_version.posting_tail_codec();
+    // A genuine pre-migration segment: it is loaded below as a legacy V2
+    // index, so its docs file has to carry the legacy identity column too.
     let mut partition =
-        InnerBuilder::new_with_format_version(0, false, TokenSetFormat::default(), format_version);
+        InnerBuilder::new_with_format_version(0, false, TokenSetFormat::default(), format_version)
+            .with_identity_column(lance_core::ROW_ID);
     partition.tokens.get_or_add("hello");
     let mut posting_list =
         PostingListBuilder::new_with_posting_tail_codec(false, posting_tail_codec);
@@ -267,13 +272,16 @@ async fn test_block_size_256_writes_v3_metadata_and_index_version() -> Result<()
     let format_version = params.resolved_format_version();
     assert_eq!(format_version, InvertedListFormatVersion::V3);
 
+    // Loaded below as a legacy V3 segment, so the file carries that domain's
+    // identity column.
     let mut partition = InnerBuilder::new_with_format_version_and_block_size(
         0,
         false,
         TokenSetFormat::default(),
         format_version,
         params.posting_block_size(),
-    );
+    )
+    .with_identity_column(lance_core::ROW_ID);
     partition.tokens.get_or_add("hello");
     let mut posting_list = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
         false,
@@ -645,4 +653,130 @@ async fn fts_total_hits_resident_evidence_and_overlapping_partitions() -> Result
         Some(4)
     );
     Ok(())
+}
+
+/// A segment's document identity column is derived from the `index_version` it
+/// is trained at, never chosen beside it, so the public training entry points
+/// cannot produce a row-address-domain segment that names its column `_rowid`
+/// (the shape of the batch-remap bug, and a layout the format does not allow).
+#[rstest::rstest]
+#[case::row_address_domain(false)]
+#[case::legacy(true)]
+#[tokio::test]
+async fn train_names_the_identity_column_for_its_version(#[case] legacy: bool) -> Result<()> {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let params = InvertedIndexParams::default();
+    let (expected_version, expected_column) = if legacy {
+        (
+            InvertedIndexPlugin::legacy_index_version(&params),
+            lance_core::ROW_ID,
+        )
+    } else {
+        (INVERTED_ROW_ADDR_DOMAIN_VERSION, ROW_ADDR)
+    };
+    let at_version = legacy.then_some(expected_version);
+    let created = match at_version {
+        None => {
+            InvertedIndexPlugin::train_inverted_index(
+                identity_training_stream(),
+                store.as_ref(),
+                params,
+                None,
+                Arc::new(NoopIndexBuildProgress),
+            )
+            .await?
+        }
+        Some(version) => {
+            InvertedIndexPlugin::train_inverted_index_at_version(
+                identity_training_stream(),
+                store.as_ref(),
+                params,
+                None,
+                Arc::new(NoopIndexBuildProgress),
+                version,
+            )
+            .await?
+        }
+    };
+    assert_eq!(created.index_version, expected_version);
+
+    let cache = LanceCache::no_cache();
+    let load = InvertedIndex::load(store.clone(), None, &cache);
+    let index = if expected_column == ROW_ADDR {
+        load.await?
+    } else {
+        load.in_legacy_row_id_domain().await?
+    };
+    assert_eq!(index.index_version(), expected_version);
+    // Read the column off the file rather than the loaded index, whose own
+    // name is derived from the declared version and so would agree either way.
+    for partition in &index.partitions {
+        let reader = store
+            .open_index_file(&crate::scalar::inverted::builder::doc_file_path(
+                partition.id(),
+            ))
+            .await?;
+        assert_eq!(
+            crate::scalar::inverted::documents::docs_identity_column_of(reader.as_ref())?,
+            expected_column,
+            "a segment at version {expected_version} must store identities under \
+             {expected_column}"
+        );
+    }
+    Ok(())
+}
+
+/// Training refuses a version this build does not write, rather than labelling
+/// a segment something its contents do not match.
+#[tokio::test]
+async fn train_rejects_a_version_it_does_not_write() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let result = InvertedIndexPlugin::train_inverted_index_at_version(
+        identity_training_stream(),
+        store.as_ref(),
+        InvertedIndexParams::default(),
+        None,
+        Arc::new(NoopIndexBuildProgress),
+        INVERTED_ROW_ADDR_DOMAIN_VERSION + 1,
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("a version this build does not write must be refused");
+    };
+    assert!(
+        error.to_string().contains("cannot train an FTS segment"),
+        "unexpected error: {error}"
+    );
+}
+
+fn identity_training_stream() -> SendableRecordBatchStream {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("doc", DataType::Utf8, true),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec![Some("hello world"), Some("hello")])),
+            Arc::new(UInt64Array::from(vec![
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(1, 0)),
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(1, 1)),
+            ])),
+        ],
+    )
+    .unwrap();
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::iter(vec![Ok(batch)]),
+    ))
 }

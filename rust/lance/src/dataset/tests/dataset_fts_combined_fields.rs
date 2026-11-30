@@ -2780,12 +2780,29 @@ async fn legacy_row_id_segment(
         .remap(&RowAddrRemap::direct(addr_to_row_id), &store)
         .await
         .unwrap();
-    lance_table::format::IndexMetadata {
+    // The remap inherits the source segment's identity column along with its
+    // version; relabelling to 3 also means naming that version's column, or
+    // the segment is rejected at load for contradicting itself.
+    crate::utils::test::rewrite_fts_docs_to_row_id_column(ds, &uuid)
+        .await
+        .unwrap();
+    let segment = lance_table::format::IndexMetadata {
         uuid,
         index_version: 3,
         index_details: Some(Arc::new(created.index_details)),
         files: Some(index_files_to_table(created.files)),
         ..meta
+    };
+    // The rewrite changed the files, so the recorded sizes have to follow.
+    match crate::index::scalar::inverted::finalize_segment_files_if_needed(ds, &segment)
+        .await
+        .unwrap()
+    {
+        Some(files) => lance_table::format::IndexMetadata {
+            files: Some(index_files_to_table(files)),
+            ..segment
+        },
+        None => segment,
     }
 }
 

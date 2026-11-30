@@ -5346,13 +5346,15 @@ mod tests {
         );
 
         // Relabel below `INVERTED_ROW_ADDR_DOMAIN_VERSION` so the index reads
-        // as a pre-migration one. Its postings are still addresses, which is
-        // fine here: the rebuild this test asserts discards the segment's data
-        // and rescans, so only the label is ever consulted.
-        let legacy_segment = IndexMetadata {
-            index_version: 3,
-            ..segment
-        };
+        // as a pre-migration one, rewriting its docs files to name that
+        // domain's identity column: FTS is the one type whose stored layout
+        // differs between the domains, and a segment whose file and version
+        // disagree is rejected at load. Its postings are still addresses,
+        // which is what a dataset that enabled stable row ids after the index
+        // was built would hold.
+        let legacy_segment = crate::utils::test::as_legacy_row_id_fts_segment(&dataset, segment)
+            .await
+            .unwrap();
         dataset
             .commit_existing_index_segments("body_idx", "body", vec![legacy_segment])
             .await
@@ -7001,7 +7003,16 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-            let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
+            // FTS stores its identities under a column named for its domain,
+            // so a legacy FTS segment needs its files rewritten, not just its
+            // version relabelled (see `as_legacy_row_id_fts_segment`).
+            let legacy_segment = if index_type == IndexType::Inverted {
+                crate::utils::test::as_legacy_row_id_fts_segment(&dataset, segment)
+                    .await
+                    .unwrap()
+            } else {
+                crate::utils::test::as_legacy_row_id_segment(segment)
+            };
             let name = legacy_segment.name.clone();
             dataset
                 .commit_existing_index_segments(&name, "cat", vec![legacy_segment])

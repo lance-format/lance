@@ -1255,6 +1255,11 @@ pub(super) struct PartitionDocuments {
     coordinate_rank: usize,
     persisted_total_tokens: Option<u64>,
     quantized_scoring: bool,
+    /// The column this file names its document identities with, resolved once
+    /// at load ([`docs_identity_column_of`]) so every read of the file agrees
+    /// and `InvertedIndex::load` can check it against the domain the manifest
+    /// declares.
+    identity_column: &'static str,
     /// Legacy synchronous remapper (index_version 0). Mutually exclusive with
     /// `batch_remapper`; both `None` means no translation is needed.
     remapper: Option<Arc<dyn RowIdRemapper>>,
@@ -1296,6 +1301,16 @@ impl PartitionDocumentStore {
         match self {
             Self::Legacy(docs) => docs.coordinate_rank(),
             Self::Modern(docs) => docs.coordinate_rank(),
+        }
+    }
+
+    /// The column the partition's file names its document identities with,
+    /// which `InvertedIndex::load` checks against the domain the manifest
+    /// declared for the segment.
+    pub(crate) fn identity_column(&self) -> &'static str {
+        match self {
+            Self::Legacy(docs) => docs.identity_column(),
+            Self::Modern(docs) => docs.identity_column(),
         }
     }
 
@@ -1570,6 +1585,7 @@ impl PartitionDocuments {
             .transpose()?;
         let coordinate_rank =
             document_coordinate_rank(&arrow_schema::Schema::from(reader.schema()));
+        let identity_column = docs_identity_column_of(reader)?;
         Ok(Self {
             store,
             path,
@@ -1579,6 +1595,7 @@ impl PartitionDocuments {
             coordinate_rank,
             persisted_total_tokens,
             quantized_scoring,
+            identity_column,
             remapper,
             batch_remapper: None,
             lengths: Arc::new(OnceCell::new()),
@@ -1636,6 +1653,7 @@ impl PartitionDocuments {
             coordinate_rank: self.coordinate_rank,
             persisted_total_tokens: self.persisted_total_tokens,
             quantized_scoring: self.quantized_scoring,
+            identity_column: self.identity_column,
             remapper,
             batch_remapper,
             lengths: self.lengths.clone(),
@@ -1647,6 +1665,10 @@ impl PartitionDocuments {
 
     pub(crate) fn len(&self) -> usize {
         self.num_docs
+    }
+
+    pub(crate) fn identity_column(&self) -> &'static str {
+        self.identity_column
     }
 
     /// Raw partition files are reusable only if maintenance needs neither
@@ -1728,6 +1750,7 @@ impl PartitionDocuments {
         let store = self.store.clone();
         let path = self.path.clone();
         let num_docs = self.num_docs;
+        let identity = self.identity_column;
         let cached = index_cache
             .get_or_insert_with_key(
                 DocRowIdsKey {
@@ -1735,7 +1758,6 @@ impl PartitionDocuments {
                 },
                 || async move {
                     let reader = store.open_index_file(&path).await?;
-                    let identity = docs_identity_column_of(reader.as_ref())?;
                     let batch = reader.read_range(0..num_docs, Some(&[identity])).await?;
                     let row_ids = required_u64_column(&batch, identity, &path)?;
                     if row_ids.null_count() != 0 {
@@ -2032,7 +2054,7 @@ impl PartitionDocuments {
                 })
                 .collect::<Vec<_>>();
             let reader = self.reader().await?;
-            let identity = docs_identity_column_of(reader.as_ref())?;
+            let identity = self.identity_column;
             let batch = reader
                 .read_ranges(&ranges, Some(&[identity, NUM_TOKEN_COL]))
                 .await?;
@@ -2274,7 +2296,7 @@ impl PartitionDocuments {
             .get_or_try_init(|| async {
                 if self.lengths.get().is_none() && self.projection.get().is_none() {
                     let reader = self.reader().await?;
-                    let identity = docs_identity_column_of(reader.as_ref())?;
+                    let identity = self.identity_column;
                     let batch = reader
                         .read_range(0..self.num_docs, Some(&[identity, NUM_TOKEN_COL]))
                         .await?;

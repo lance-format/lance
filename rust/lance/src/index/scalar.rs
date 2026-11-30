@@ -575,9 +575,9 @@ pub(super) async fn build_scalar_index(
     let mut training_request =
         trainer.new_training_request(params.params.as_deref().unwrap_or("{}"), &field)?;
     // Only the plugin knows whether its stored layout depends on this, and the
-    // default is a no-op. FTS uses it to name its document identity column for
-    // the `index_version` the segment will actually be committed with -- see
-    // the relabeling below.
+    // default is a no-op. FTS uses it to choose the `index_version` it trains
+    // at, which in turn names its document identity column -- the relabeling
+    // below covers the types whose version is a single fixed constant.
     training_request.set_stable_row_ids(dataset.manifest.uses_stable_row_ids());
 
     // A zone map trained from the table reuses the write seeds its fragments
@@ -700,19 +700,12 @@ pub(super) async fn build_scalar_index(
             // plugin would, so the same relabeling applies to a wrapped BTree,
             // Bitmap, or LabelList.
             lance_index::scalar::json::relabel_as_row_id_domain(&mut created_index)?;
-        } else if params
-            .index_type
-            .eq_ignore_ascii_case(BuiltinIndexType::Inverted.as_str())
-            || params.index_type.eq_ignore_ascii_case("fts")
-        {
-            // Inverted always trains on physical row addresses too, but its
-            // pre-migration version varies with the chosen posting format
-            // (and document granularity), unlike the single fixed constant
-            // `row_id_domain_version` returns for the other types above.
-            lance_index::scalar::inverted::InvertedIndexPlugin::relabel_as_row_id_domain(
-                &mut created_index,
-            )?;
         }
+        // Inverted needs nothing here: its pre-migration version varies with
+        // the chosen posting format and document granularity, so it is settled
+        // before training instead (`set_stable_row_ids` on its training
+        // request) -- which is also what makes it write that version's
+        // identity column.
     }
 
     Ok(created_index)

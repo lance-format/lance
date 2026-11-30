@@ -73,7 +73,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use lance_index::IndexType;
 use lance_index::pbold;
-use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V3;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use prost::Message as _;
@@ -3004,6 +3003,14 @@ impl FtsMemIndex {
     /// Stored documents are kept in insert order and retain their positions in
     /// the forward-written flush data file. `total_rows` is used only to
     /// validate positions.
+    /// The `index_version` a flushed segment is committed at, and so also the
+    /// column it writes document identities under. A flushed mem-WAL segment
+    /// stays in the pre-migration domain, which
+    /// [`InvertedIndexPlugin::legacy_index_version`] defines for these params.
+    pub(crate) fn flushed_index_version(&self) -> u32 {
+        lance_index::scalar::inverted::InvertedIndexPlugin::legacy_index_version(&self.params)
+    }
+
     pub fn to_index_builder(
         &self,
         partition_id: u64,
@@ -3018,6 +3025,13 @@ impl FtsMemIndex {
         let format_version = self.params.resolved_format_version();
         let posting_tail_codec = format_version.posting_tail_codec();
         let total_rows_u64 = total_rows as u64;
+        // The column follows the version this segment will be committed at, so
+        // the two cannot disagree -- `InvertedIndex::load` rejects a segment
+        // where they do.
+        let identity_column =
+            lance_index::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+                self.flushed_index_version(),
+            );
 
         // Step 1: collect (document key, num_tokens) for every doc across all
         // immutable partitions and the visible tail.
@@ -3040,7 +3054,8 @@ impl FtsMemIndex {
                 Default::default(),
                 format_version,
                 block_size,
-            ));
+            )
+            .with_identity_column(identity_column));
         }
 
         // Step 2: assign doc_ids in ascending insert-position order while
@@ -3157,7 +3172,8 @@ impl FtsMemIndex {
             Default::default(),
             format_version,
             block_size,
-        );
+        )
+        .with_identity_column(identity_column);
         builder.set_tokens(tokens);
         builder.set_docs(docs);
         builder.set_posting_lists(posting_lists);
@@ -5376,11 +5392,7 @@ impl MemIndex for FtsMemIndex {
         let details =
             prost_types::Any::from_msg(&pbold::InvertedIndexDetails::try_from(&self.params)?)
                 .map_err(|e| Error::internal(format!("failed to encode index details: {e}")))?;
-        let index_version = if self.params.get_document_granularity().is_list_element() {
-            INVERTED_INDEX_VERSION_V3
-        } else {
-            self.params.resolved_format_version().index_version()
-        };
+        let index_version = self.flushed_index_version();
         Ok(FlushOutcome::Wrote(Box::new(generation.index_metadata(
             uuid,
             vec![self.field_id],

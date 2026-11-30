@@ -178,6 +178,15 @@ pub(super) async fn open_fts_segments(
     // disagree fails loudly rather than answering from two numbering systems
     // at once.
     fts_segments_are_address_domain(dataset, segments)?;
+    // Deliberately the segment's own declared domain rather than the `true`
+    // the check just returned: that answer is about whether the *results*
+    // need translating, and it is `true` for every segment once stable row
+    // ids are off. This asks the different question of how to read the
+    // identifiers a segment stores, which is what its `index_version` says.
+    // The two agree wherever it matters -- under stable row ids the check
+    // above has already rejected any disagreement, and without them a row id
+    // and a row address are the same value, so coverage resolves identically
+    // either way.
     let row_domain = match segments.first() {
         Some(first) if first.results_are_row_addrs() => SegmentRowDomain::RowAddress,
         _ => SegmentRowDomain::RowId,

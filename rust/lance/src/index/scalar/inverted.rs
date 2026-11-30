@@ -24,7 +24,8 @@ use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::inverted::builder::{FinalizeOptions, finalize_staged_index_to};
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
-    DocumentGranularity, InvertedIndex, InvertedIndexParams, doc_index_storage_column,
+    DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams,
+    doc_index_storage_column,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
@@ -876,14 +877,17 @@ pub(crate) fn transform_fts_document_stream(
 /// Fill legacy posting-format metadata while leaving protobuf-default row
 /// document granularity untouched.
 ///
-/// `index_version` 4 ([`lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION`])
-/// marks row-address-domain segments; it is independent of the posting-list
-/// format, which every such segment already carries explicitly in
-/// `details.posting_format_version` (see `InvertedIndexPlugin::train_inverted_index`).
-/// The fallback below still maps version 4 to posting format V3, the newest
-/// format and the only one a version-4 segment is ever written with, so that a
-/// segment reaching here without the field -- which a correct writer never
-/// produces -- is read rather than rejected.
+/// Below [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] the two were one axis: a segment
+/// that predates `details.posting_format_version` has its posting format
+/// implied by its `index_version`, so that is what the fallback recovers.
+///
+/// From [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] they are independent -- the
+/// version records the identity domain and the posting format is whatever the
+/// parameters asked for, V1 included -- so there is nothing to infer. Every
+/// writer of such a segment records the field, so one arriving without it is
+/// rejected rather than guessed at: guessing would mean readers carrying a
+/// lenient fallback for the life of the format, and silently misreading any
+/// segment the guess got wrong.
 pub(crate) fn normalize_inverted_details(
     index: &IndexMetadata,
     mut details: InvertedIndexDetails,
@@ -898,8 +902,15 @@ pub(crate) fn normalize_inverted_details(
         let posting_format_version = match index.index_version {
             0 | 1 => 1,
             2 => 2,
-            3 | 4 => 3,
-            _ => unreachable!("index version was validated above"),
+            3 => 3,
+            _ => {
+                return Err(Error::invalid_input(format!(
+                    "FTS index '{}' is at index_version {} but records no \
+                     posting_format_version; from version {} the two are independent and \
+                     every writer records it",
+                    index.name, index.index_version, INVERTED_ROW_ADDR_DOMAIN_VERSION
+                )));
+            }
         };
         details.posting_format_version = Some(posting_format_version);
     }

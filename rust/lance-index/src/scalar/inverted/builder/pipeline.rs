@@ -949,7 +949,7 @@ mod tests {
             .await?;
         assert_eq!(docs.num_rows(), 384);
         let batch = docs.read_range(0..384, None).await?;
-        let mut rows = batch[lance_core::ROW_ID]
+        let mut rows = batch[lance_core::ROW_ADDR]
             .as_primitive::<arrow_array::types::UInt64Type>()
             .values()
             .to_vec();

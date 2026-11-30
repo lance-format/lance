@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use lance_core::utils::address::RowAddress;
 use lance_index::scalar::RowAddrTranslator;
-use lance_index::scalar::inverted::InvertedIndexPlugin;
+use lance_index::scalar::inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use lance_index::scalar::{CreatedIndex, index_files_to_table, table_files_to_index};
@@ -208,22 +208,36 @@ pub(crate) async fn remap_index(
                             index_id,
                             field_path
                         );
+                        // An FTS segment trains from row addresses whatever
+                        // domain it is committed in, so the scan has to carry
+                        // them -- without this the rebuilt segment would have
+                        // no identity column at all. The version follows the
+                        // dataset the same way `build_scalar_index` picks it:
+                        // row-address domain under stable row ids, and
+                        // otherwise the pre-migration version, where a row id
+                        // and a row address are the same value.
+                        let index_version = if dataset.manifest.uses_stable_row_ids() {
+                            INVERTED_ROW_ADDR_DOMAIN_VERSION
+                        } else {
+                            InvertedIndexPlugin::legacy_index_version(inverted_index.params())
+                        };
                         let training_data = load_training_data(
                             dataset,
                             &field_path,
-                            &TrainingCriteria::new(TrainingOrdering::None),
+                            &TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
                             None,
                             true, // Legacy reindexing should always train
                             None,
                             TrainingScanOptions::default(),
                         )
                         .await?;
-                        InvertedIndexPlugin::train_inverted_index(
+                        InvertedIndexPlugin::train_inverted_index_at_version(
                             training_data,
                             &new_store,
                             inverted_index.params().clone(),
                             None,
                             Arc::new(NoopIndexBuildProgress),
+                            index_version,
                         )
                         .await?
                     } else {

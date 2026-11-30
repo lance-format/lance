@@ -247,6 +247,13 @@ pub struct DocSet {
     pub(super) identity_column: &'static str,
 }
 
+impl DocSet {
+    /// The column this set's documents are (or will be) stored under.
+    pub(crate) fn identity_column(&self) -> &'static str {
+        self.identity_column
+    }
+}
+
 impl DeepSizeOf for DocSet {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         self.row_ids.deep_size_of_children(context)

@@ -225,10 +225,11 @@ pub struct InvertedIndexBuilder {
     src_store: Option<Arc<dyn IndexStore>>,
     progress: Arc<dyn IndexBuildProgress>,
     deleted_fragments: RoaringBitmap,
-    /// The column documents' identities are written under. Defaults to the
-    /// legacy `ROW_ID`; a build committed as
-    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION` sets `ROW_ADDR` via
-    /// [`Self::with_identity_column`].
+    /// The column documents' identities are written under, derived from the
+    /// `index_version` the build will be committed at (see
+    /// [`Self::at_index_version`]). Defaults to the row-address domain every
+    /// fresh build is committed in, so only a build that will be labelled a
+    /// pre-migration version has to say so.
     identity_column: &'static str,
 }
 
@@ -275,16 +276,21 @@ impl InvertedIndexBuilder {
             posting_tail_codec: format_version.posting_tail_codec(),
             progress: noop_progress(),
             deleted_fragments,
-            identity_column: ROW_ID,
+            identity_column: ROW_ADDR,
         }
     }
 
-    /// Write documents' identities under `identity_column`. Must agree with
-    /// the `index_version` the finished segment is committed with: from
-    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION` that is [`ROW_ADDR`], and a build
-    /// relabelled down to a legacy version keeps [`ROW_ID`].
-    pub fn with_identity_column(mut self, identity_column: &'static str) -> Self {
-        self.identity_column = identity_column;
+    /// Build a segment that will be committed at `index_version`, which decides
+    /// the column documents' identities are written under.
+    ///
+    /// Taking the version rather than the column is what keeps the two from
+    /// being chosen in different places and disagreeing -- see
+    /// [`InvertedIndexPlugin::identity_column_for_version`](crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version).
+    pub fn at_index_version(mut self, index_version: u32) -> Self {
+        self.identity_column =
+            crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+                index_version,
+            );
         self
     }
 
@@ -1189,10 +1195,11 @@ pub struct InnerBuilder {
     pub(super) tokens: TokenDictionary,
     pub(crate) posting_lists: Vec<PostingListBuilder>,
     pub(crate) docs: DocSet,
-    /// The column the documents' identities are written under. Defaults to
-    /// the legacy [`ROW_ID`]; a build that will be labelled
-    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`](super::INVERTED_ROW_ADDR_DOMAIN_VERSION)
-    /// sets [`ROW_ADDR`] through [`Self::with_identity_column`].
+    /// The column the documents' identities are written under, which follows
+    /// the `index_version` the build will be committed at. Defaults to
+    /// [`ROW_ADDR`] like [`InvertedIndexBuilder`]; the build sets it through
+    /// [`Self::with_identity_column`], and a partition reloaded for a rewrite
+    /// keeps the name its own file carries.
     identity_column: &'static str,
 }
 
@@ -1257,7 +1264,7 @@ impl InnerBuilder {
             tokens: TokenDictionary::default(),
             posting_lists: Vec::new(),
             docs: DocSet::default(),
-            identity_column: ROW_ID,
+            identity_column: ROW_ADDR,
         }
     }
 
@@ -1420,15 +1427,16 @@ impl InnerBuilder {
             identity_column,
         } = other;
 
-        // A merged partition writes one schema, so the name is taken from
-        // whichever side actually came from a persisted segment: a freshly
-        // built partition still carries the default until the build is told
-        // which to use, and consolidation merges those into partitions loaded
-        // from files. `write_docs` uses the accumulating builder's name, so
-        // adopting a non-default incoming one keeps a rewrite on the name its
-        // source was read under.
-        if identity_column != ROW_ID {
-            self.identity_column = identity_column;
+        // A merged partition writes one schema, and every partition in one
+        // operation is built at a single `index_version`, so the two names
+        // always agree. Checking rather than adopting one side is what stops a
+        // mismatch from being silently resolved into a segment whose column
+        // contradicts its version.
+        if self.identity_column != identity_column {
+            return Err(Error::index(format!(
+                "cannot merge partitions with mismatched document identity columns: {} vs {}",
+                self.identity_column, identity_column
+            )));
         }
 
         if self.with_position != with_position {
@@ -2586,7 +2594,7 @@ pub(crate) fn posting_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, INVERT_LIST_FILE)
 }
 
-pub(crate) fn doc_file_path(partition_id: u64) -> String {
+pub fn doc_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, DOCS_FILE)
 }
 

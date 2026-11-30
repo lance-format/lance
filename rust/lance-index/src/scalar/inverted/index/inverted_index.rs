@@ -55,10 +55,10 @@ enum InvertedLoadRemapping {
 /// builder exists only so the rare legacy load can name its domain.
 ///
 /// The domain carried here is the one the *manifest* declares through
-/// `index_version`, which the segment's own `docs.lance` identity column is
-/// then checked against. Defaulting it to row addresses -- what every build
-/// from [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] onward writes -- leaves only the
-/// legacy segments spelling their domain out.
+/// `index_version`; the load rejects a segment whose `docs.lance` names the
+/// other domain's column, so the two cannot disagree past this point. Defaulting it to row addresses -- what every
+/// build from [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] onward writes -- leaves
+/// only the legacy segments spelling their domain out.
 #[must_use = "a load does nothing until it is awaited"]
 pub struct InvertedIndexLoad<'a> {
     store: Arc<dyn IndexStore>,
@@ -139,6 +139,42 @@ impl DeepSizeOf for InvertedIndex {
 }
 
 impl InvertedIndex {
+    /// Reject a segment whose `docs.lance` names its identity column for one
+    /// domain while the manifest declares the other.
+    ///
+    /// The two are written from a single `index_version`
+    /// ([`InvertedIndexPlugin::identity_column_for_version`]), so a
+    /// disagreement means the segment was produced by something other than
+    /// that path -- and the numbers inside are `u64` either way, so without
+    /// this check the mismatch would be read as the wrong numbering system
+    /// rather than reported.
+    fn check_identity_domain(
+        partitions: &[Arc<InvertedPartition>],
+        results_are_row_addresses: bool,
+    ) -> Result<()> {
+        let expected = if results_are_row_addresses {
+            ROW_ADDR
+        } else {
+            ROW_ID
+        };
+        for partition in partitions {
+            let found = partition.docs.identity_column();
+            if found != expected {
+                return Err(Error::index(format!(
+                    "FTS partition {} stores its document identities under `{found}`, but this \
+                     segment is declared in the {} domain, whose column is `{expected}`",
+                    partition.id(),
+                    if results_are_row_addresses {
+                        "row-address"
+                    } else {
+                        "row-id"
+                    },
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn format_version(&self) -> InvertedListFormatVersion {
         self.format_version
     }
@@ -159,19 +195,6 @@ impl InvertedIndex {
         }
     }
 
-    /// The column this index's documents' identities are stored under, which
-    /// tracks [`Self::index_version`] exactly: both switch on
-    /// `results_are_row_addresses`. A segment rewritten from this one -- a
-    /// merge or a remap -- keeps this index's version, so it has to keep this
-    /// name too.
-    pub(super) fn identity_column(&self) -> &'static str {
-        if self.results_are_row_addresses {
-            ROW_ADDR
-        } else {
-            ROW_ID
-        }
-    }
-
     fn posting_tail_codec(&self) -> PostingTailCodec {
         self.partitions
             .first()
@@ -188,12 +211,12 @@ impl InvertedIndex {
     }
 
     /// Every builder derived from an opened index inherits that index's
-    /// identity column (see [`Self::identity_column`]): a rewrite keeps the
-    /// source's `index_version`, so it must keep the matching column name, and
-    /// setting it here means no rewrite path can omit it.
+    /// `index_version`: a rewrite keeps it, so it must keep the matching
+    /// identity column name, and setting it here means no rewrite path can
+    /// omit it.
     fn to_builder_with_offset(&self, fragment_mask: Option<u64>) -> InvertedIndexBuilder {
         self.to_builder_with_offset_inner(fragment_mask)
-            .with_identity_column(self.identity_column())
+            .at_index_version(self.index_version())
     }
 
     fn to_builder_with_offset_inner(&self, fragment_mask: Option<u64>) -> InvertedIndexBuilder {
@@ -351,7 +374,7 @@ impl InvertedIndex {
                 .with_progress(progress)
                 .with_token_set_format(first.token_set_format)
                 .with_format_version(first.format_version())
-                .with_identity_column(first.identity_column())
+                .at_index_version(first.index_version())
                 .update_from_segments(new_data, dest_store, segments, old_data_filters)
                 .await?
         };
@@ -802,6 +825,8 @@ impl InvertedIndex {
                     DocumentGranularity::ListElement
                 };
 
+                Self::check_identity_domain(&partitions, results_are_row_addresses)?;
+
                 let tokenizer = params.build()?;
                 Ok(Arc::new(Self {
                     params,
@@ -930,6 +955,8 @@ impl InvertedIndex {
                 } else {
                     DocumentGranularity::ListElement
                 };
+
+                Self::check_identity_domain(&partitions, results_are_row_addresses)?;
 
                 let tokenizer = params.build()?;
                 Ok(Arc::new(Self {

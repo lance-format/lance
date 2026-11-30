@@ -450,18 +450,22 @@ pub(super) async fn open_combined_fields_scan(
         // `bm25_row_stats_for_terms` compares it to the index's stored
         // identifiers, physical addresses for the address-domain index every
         // fresh build now produces (see `INVERTED_ROW_ADDR_DOMAIN_VERSION`).
+        //
+        // Translate only where the two domains can actually differ, matching
+        // `row_id_mask_to_row_addr_domain`: without stable row ids a row id is
+        // already that address, and translating anyway would reject a
+        // legitimate whole-fragment entry as a mislabelled mask. The domain is
+        // this column's own, which is what its stats are compared against; a
+        // query whose columns disagree is rejected below, where their segments
+        // are resolved together.
+        let column_is_address_domain = dataset.manifest.uses_stable_row_ids()
+            && indices
+                .first()
+                .is_some_and(|index| index.results_are_row_addresses());
         let column_stale_rows = match stale_rows.get(slot).filter(|rows| !rows.is_empty()) {
-            Some(rows)
-                if !dataset.manifest.uses_stable_row_ids()
-                    || indices
-                        .first()
-                        .is_some_and(|index| index.results_are_row_addresses()) =>
-            {
-                Some(Arc::new(
-                    crate::io::exec::utils::translate_treemap_to_row_addr_domain(dataset, rows)
-                        .await?,
-                ))
-            }
+            Some(rows) if column_is_address_domain => Some(Arc::new(
+                crate::io::exec::utils::translate_treemap_to_row_addr_domain(dataset, rows).await?,
+            )),
             other => other.cloned(),
         };
         columns.push(CombinedFieldColumn {
