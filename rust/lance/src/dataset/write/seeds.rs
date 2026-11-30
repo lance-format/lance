@@ -22,8 +22,8 @@
 //!   they do; `"false"` records none, and the seeds then only serve indexes
 //!   that store no null bitmap.
 //!
-//! Setting any of these keys to an invalid value, or any other key under
-//! `lance.zone_write_seeds.`, is rejected by the commit that sets it.
+//! Setting any of these keys to an invalid value is rejected by the commit
+//! that sets it. Other keys under `lance.zone_write_seeds.` are not validated.
 //!
 //! These keys only choose which columns are seeded. The seed format follows
 //! `lance.zone_write_seeds.version` exactly as for index-requested seeds:

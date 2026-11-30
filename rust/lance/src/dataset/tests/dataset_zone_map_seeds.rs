@@ -3178,6 +3178,35 @@ async fn test_binary_copy_declares_configured_rows_per_zone(#[case] v1: bool) {
     }
 }
 
+/// A key under the zone write seeds prefix that this build does not know is
+/// stored as is, and later changes to known keys still commit beside it.
+#[tokio::test]
+async fn test_config_keeps_unknown_zone_write_seeds_key() {
+    let dir = TempStrDir::default();
+    let mut dataset = dataset_with_config_rows(dir.as_str()).await;
+    enable_zone_write_seeds(&mut dataset, ROWS_PER_ZONE).await;
+
+    let unknown_key = "lance.zone_write_seeds.unknown";
+    dataset.update_config([(unknown_key, "1")]).await.unwrap();
+    dataset
+        .update_config([(ZONE_WRITE_SEEDS_ENABLED_KEY, "false")])
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(
+        reopened.config().get(unknown_key).map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        reopened
+            .config()
+            .get(ZONE_WRITE_SEEDS_ENABLED_KEY)
+            .map(String::as_str),
+        Some("false")
+    );
+}
+
 /// Setting an invalid zone write seed value is rejected by its commit and
 /// leaves the config as it was; unrelated config changes still commit.
 #[rstest::rstest]
@@ -3185,7 +3214,6 @@ async fn test_binary_copy_declares_configured_rows_per_zone(#[case] v1: bool) {
 #[case::rows_per_zone(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "0")]
 #[case::store_null_bitmap(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "yes")]
 #[case::version(ZONE_WRITE_SEEDS_VERSION_KEY, "2")]
-#[case::unknown_key("lance.zone_write_seeds.unknown", "1")]
 #[tokio::test]
 async fn test_config_rejects_invalid_zone_write_seeds_value(
     #[case] key: &'static str,

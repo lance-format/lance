@@ -766,7 +766,7 @@ mod tests {
         assert_ne!(with_version.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
         assert_ne!(with_version.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
 
-        let error = apply(
+        let with_unknown_key = apply(
             &backed_manifest(),
             vec![set_config(&[
                 (ZONE_WRITE_SEEDS_ENABLED_KEY, Some("true")),
@@ -774,8 +774,14 @@ mod tests {
                 ("lance.zone_write_seeds.unknown", Some("1")),
             ])],
         )
-        .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        .unwrap();
+        assert_eq!(
+            with_unknown_key
+                .config
+                .get("lance.zone_write_seeds.unknown")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]

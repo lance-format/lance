@@ -353,8 +353,10 @@ pub const ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY: &str = "lance.zone_write_seeds
 /// and `lance.zone_write_seeds.rows_per_zone` an integer in `1..=u32::MAX`:
 /// per-zone null and NaN counts are 32-bit, as are the row offsets a zone
 /// spans within a fragment. [`ZONE_WRITE_SEEDS_VERSION_KEY`] is checked by
-/// [`validate_zone_write_seeds_version_config`]. No other key may use the
-/// prefix. Call before publishing a change to these keys.
+/// [`validate_zone_write_seeds_version_config`]. Keys under the prefix that
+/// this build does not know are left alone, so settings added by later
+/// releases do not block changes here. Call before publishing a change to
+/// these keys.
 pub fn validate_zone_write_seeds_config(manifest: &Manifest) -> Result<()> {
     for (key, value) in manifest.config.iter() {
         if !key.starts_with(ZONE_WRITE_SEEDS_CONFIG_PREFIX) {
@@ -380,11 +382,7 @@ pub fn validate_zone_write_seeds_config(manifest: &Manifest) -> Result<()> {
                 }
             }
             ZONE_WRITE_SEEDS_VERSION_KEY => validate_zone_write_seeds_version_config(manifest)?,
-            _ => {
-                return Err(Error::invalid_input(format!(
-                    "Unknown zone write seeds configuration key: {key}={value:?}"
-                )));
-            }
+            _ => {}
         }
     }
     Ok(())
@@ -1277,6 +1275,11 @@ mod tests {
     #[case::no_null_bitmap(&[(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "false")])]
     #[case::unrelated_key(&[("lance.zone_write_seedsx", "1"), ("other.key", "x")])]
     #[case::version_0(&[(ZONE_WRITE_SEEDS_VERSION_KEY, "0")])]
+    #[case::unknown_key(&[("lance.zone_write_seeds.rows_per_zonee", "8")])]
+    #[case::unknown_key_with_enabled_change(&[
+        ("lance.zone_write_seeds.future_setting", "anything"),
+        (ZONE_WRITE_SEEDS_ENABLED_KEY, "false"),
+    ])]
     #[case::all_keys_with_version(&[
         (ZONE_WRITE_SEEDS_ENABLED_KEY, "true"),
         (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "16"),
@@ -1301,7 +1304,6 @@ mod tests {
     #[case::negative_size(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "-4")]
     #[case::garbage_size(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "many")]
     #[case::too_large_size(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "4294967296")]
-    #[case::unknown_key("lance.zone_write_seeds.rows_per_zonee", "8")]
     #[case::version_2(ZONE_WRITE_SEEDS_VERSION_KEY, "2")]
     #[case::version_bool(ZONE_WRITE_SEEDS_VERSION_KEY, "true")]
     fn test_zone_write_seeds_config_rejects_invalid_values(#[case] key: &str, #[case] value: &str) {
@@ -1312,6 +1314,24 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains(key), "{message}");
         assert!(message.contains(&format!("{value:?}")), "{message}");
+    }
+
+    #[test]
+    fn test_zone_write_seeds_config_rejects_invalid_value_beside_unknown_key() {
+        let mut manifest = empty_manifest();
+        manifest.config.insert(
+            "lance.zone_write_seeds.future_setting".to_string(),
+            "anything".to_string(),
+        );
+        manifest
+            .config
+            .insert(ZONE_WRITE_SEEDS_ENABLED_KEY.to_string(), "yes".to_string());
+        let error = validate_zone_write_seeds_config(&manifest).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains(ZONE_WRITE_SEEDS_ENABLED_KEY),
+            "{error}"
+        );
     }
 
     #[rstest::rstest]
