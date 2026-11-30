@@ -46,6 +46,62 @@ the key from the same document table in the same file commit. A present value
 that cannot be parsed, or that differs when `_num_tokens` is subsequently
 loaded, is file corruption.
 
+### Optional covering columns
+
+A row-level FTS segment may carry top-level dataset fields declared in
+`IndexMetadata.covering_fields`. Each carried field in a fragment has its own
+Lance file in the segment directory. An empty declaration adds no files or
+requirements. The normal postings and document file schemas remain valid for
+readers that interpret the manifest's covering-field feature flags and use the
+base table for projection.
+
+The relative file name is
+`fts_covering_v1_<field_id>_<fragment_id>_<source_digest>.lance`. The two IDs
+are unsigned decimal integers without padding. The digest identifies the
+immutable source of this field at build time. Resolve the top-level field to a
+single base data file and its physical column index. In a legacy file without a
+column-index mapping, use the field's zero-based ordinal in the file's field-ID
+list. A fragment with an overlay for this field or without a unique physical
+binding cannot supply this field from a v1 covering file.
+
+Compute the 32-byte BLAKE3 digest over the concatenation of the following
+values in order, and encode the digest as 64 lowercase hexadecimal digits.
+
+1. One byte `0` for an absent base ID, or one byte `1` followed by the
+   little-endian uint32 base ID from the data file.
+2. The length in bytes of the data file's manifest path, as a little-endian
+   uint64, followed by its UTF-8 bytes without a terminator.
+3. The physical column index as a little-endian uint32.
+
+The following schema uses the source field's Arrow type and nullability.
+`covering_field_ids` is a UTF-8 decimal field ID. Field identity survives a
+column rename. A writer may include a decimal byte estimate in the optional
+`covering_decoded_bytes` metadata for memory planning.
+
+```python
+pa.schema(
+    [pa.field(source_field.name, source_field.type, nullable=source_field.nullable)],
+    metadata={"covering_field_ids": str(field_id)},
+)
+```
+
+A file contains one value for each **physical** row offset in its fragment,
+including positions masked by deletions. Writers list completed files in the
+segment's file inventory. When reading a ranked hit, resolve a stable row ID
+against the selected snapshot to obtain a physical fragment and offset. Apply
+the snapshot's visibility and deletion rules. Check that the segment covers
+the fragment, declares the field, and lists a file matching the current source
+digest. Verify the field-ID metadata and Arrow type before selecting the value
+at that offset. A missing binding, incompatible schema, or absent inventory
+entry requires reading the field from the selected snapshot's base table.
+
+Each segment and fragment is checked independently. Rows contributed by an
+unindexed fragment can therefore be returned alongside covered rows in score
+order. Updates, rewrites and restores follow the
+[common index maintenance rules](../index.md#serving-carried-columns).
+Rebuilding a segment can create new files from its build snapshot or withdraw
+storage for some or all declared fields.
+
 ### FTS List File Schema
 
 | Column                 | Type                    | Nullable | Description                                                      |
