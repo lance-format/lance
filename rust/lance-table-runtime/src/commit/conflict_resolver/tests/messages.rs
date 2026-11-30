@@ -5,7 +5,9 @@
 //! verdict alone.
 
 use super::*;
-use crate::commit::conflict_resolver::message::{replay_conflict_message, window_conflict_message};
+use crate::commit::conflict_resolver::message::{
+    named_conflict_message, replay_conflict_message, window_conflict_message,
+};
 use lance_table::transaction::action::{
     Attribution, CompositeOperation, ConfigMap, Conflict, ConflictCause, Part, UserStep,
 };
@@ -122,8 +124,8 @@ fn test_a_window_conflict_names_several_steps_and_a_range_of_commits() {
 
     assert_eq!(
         message,
-        "Commit conflict: steps \"add column 'a'\", step 2 of 6, \"add column 'b'\" and 2 more \
-         conflict with commits in versions 6–8: config key 'owner' was changed. Retry the \
+        "Commit conflict: steps \"add column 'a'\", an unnamed step (2 of 6), \"add column 'b'\" \
+         and 2 more conflict with commits in versions 6–8: config key 'owner' was changed. Retry the \
          operation."
     );
 }
@@ -152,5 +154,35 @@ fn test_a_replay_conflict_lists_a_few_of_the_commits() {
         "Commit conflict: step \"add column 'embedding'\" no longer applies after concurrent \
          commits (version 6 Delete, version 7 \"add column 'b'\", version 8 Delete and 2 more): \
          field 'b' no longer exists. Retry the operation."
+    );
+}
+
+/// A named operation over an action set names the action set's step.
+#[test]
+fn test_a_named_operation_names_the_concurrent_step() {
+    let theirs = action_set("add column 'b'");
+
+    let message = named_conflict_message(&delete().operation, &theirs, 7);
+
+    assert_eq!(
+        message,
+        "Commit conflict: this Delete conflicts with a concurrent step \"add column 'b'\" \
+         (version 7). Retry the operation."
+    );
+}
+
+#[test]
+fn test_a_named_operation_names_several_concurrent_steps() {
+    let theirs = Transaction::new_from_version(
+        5,
+        Operation::CompositeOperation(steps(&["add column 'b'", "", "c", "d"])),
+    );
+
+    let message = named_conflict_message(&delete().operation, &theirs, 7);
+
+    assert_eq!(
+        message,
+        "Commit conflict: this Delete conflicts with concurrent steps \"add column 'b'\", an \
+         unnamed step (2 of 4), \"c\" and 1 more (version 7). Retry the operation."
     );
 }
