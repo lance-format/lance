@@ -1048,9 +1048,11 @@ async fn promote_finalized_segment(
     segment: &IndexMetadata,
     details: InvertedIndexDetails,
 ) -> Result<IndexMetadata> {
-    let files = match finalize_segment_files_if_needed(dataset, segment).await? {
-        Some(files) => files,
-        None => {
+    let mut files = match finalize_segment_files_if_needed(dataset, segment).await? {
+        Some(files) if segment.covering_fields.is_empty() => files,
+        // Finalizing a distributed partition returns the posting files it wrote.
+        // The same immutable UUID may already hold covering payload files.
+        _ => {
             let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
             store
                 .list_files_with_sizes()
@@ -1060,6 +1062,9 @@ async fn promote_finalized_segment(
                 .collect()
         }
     };
+    if !segment.covering_fields.is_empty() {
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    }
     let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
         Error::io(format!(
             "failed to encode InvertedIndexDetails payload: {error}"
