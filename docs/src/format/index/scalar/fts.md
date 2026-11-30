@@ -75,8 +75,7 @@ values in order, and encode the digest as 64 lowercase hexadecimal digits.
 
 The following schema uses the source field's Arrow type and nullability.
 `covering_field_ids` is a UTF-8 decimal field ID. Field identity survives a
-column rename. A writer may include a decimal byte estimate in the optional
-`covering_decoded_bytes` metadata for memory planning.
+column rename.
 
 ```python
 pa.schema(
