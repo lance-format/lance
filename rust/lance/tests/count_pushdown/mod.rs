@@ -126,7 +126,7 @@ async fn scoped_count_reads_only_scoped_deletions(
             &["value"],
             lance_index_type,
             None,
-            &ScalarIndexParams::for_builtin(index_type),
+            &ScalarIndexParams::for_builtin(index_type.clone()),
             true,
         )
         .await
