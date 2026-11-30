@@ -13,7 +13,7 @@ use datafusion::{
     logical_expr::{Expr, TableProviderFilterPushDown, TableType},
     physical_plan::{ExecutionPlan, SendableRecordBatchStream, streaming::PartitionStream},
 };
-use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, BLOB_META_KEY, SchemaExt};
+use lance_arrow::{BLOB_META_KEY, SchemaExt};
 use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD};
 
 use crate::Dataset;
@@ -62,16 +62,9 @@ impl LanceTableProvider {
         for (field, logical) in scan_schema.fields.iter_mut().zip(&dataset.schema().fields) {
             field.unload_blobs_recursive();
             if logical.is_blob_v2() {
-                // arrow_metadata can inspect user annotations. The logical Arrow
-                // extension itself requires a different storage type than the descriptor.
-                for (key, value) in &logical.metadata {
-                    if !matches!(key.as_str(), ARROW_EXT_NAME_KEY | ARROW_EXT_META_KEY) {
-                        field
-                            .metadata
-                            .entry(key.clone())
-                            .or_insert_with(|| value.clone());
-                    }
-                }
+                // Expressions inspect the logical field metadata even though the scan
+                // yields descriptors. Strip the write-type annotation only at Arrow export.
+                field.metadata.extend(logical.metadata.clone());
             }
         }
         let mut full_schema = Schema::from(&scan_schema);

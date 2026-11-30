@@ -540,6 +540,7 @@ impl SqlQuery {
             .create_physical_plan()
             .await
             .map_err(planning_error)?;
+        let plan = crate::io::exec::export_blob_descriptors(plan)?;
         let exec_node = execute_stream(plan, task_ctx).map_err(lance_core::Error::from)?;
         Ok(to_logical_stream(exec_node))
     }
@@ -1078,6 +1079,37 @@ mod tests {
             batches[0]["present"].as_primitive::<Int64Type>().value(0),
             2
         );
+        // Expressions see the logical metadata. Arrow consumers receive the
+        // physical descriptor, including when a query nests it in a struct.
+        let batches = dataset
+            .sql(
+                "SELECT arrow_metadata(blob, 'ARROW:extension:name') AS ext, blob, \
+                 named_struct('v', blob) AS nested FROM dataset LIMIT 1",
+            )
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let result = &batches[0];
+        assert_eq!(
+            result["ext"].as_string::<i32>().value(0),
+            lance_arrow::BLOB_V2_EXT_NAME
+        );
+        for descriptor in [
+            result.schema().field_with_name("blob").unwrap(),
+            result["nested"].as_struct().fields()[0].as_ref(),
+        ] {
+            assert!(
+                !descriptor
+                    .metadata()
+                    .contains_key(lance_arrow::ARROW_EXT_NAME_KEY)
+            );
+            assert!(
+                matches!(descriptor.data_type(), arrow_schema::DataType::Struct(children) if children.find("size").is_some())
+            );
+        }
     }
 
     #[tokio::test]

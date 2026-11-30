@@ -17,6 +17,8 @@ use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_functions::core::named_struct::NamedStructFunc;
 use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+use lance_core::datatypes::BlobV2Layout;
 
 fn get_field_func() -> Arc<ScalarUDF> {
     static GET_FIELD_FUNC: OnceLock<Arc<ScalarUDF>> = OnceLock::new();
@@ -92,6 +94,69 @@ pub fn with_field_metadata(
             field.name().clone(),
         )
     });
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        columns, input, &output,
+    )?))
+}
+
+/// A descriptor can carry its source Blob's metadata inside a SQL plan (for
+/// example for ORDER BY arrow_metadata(...)). At the Arrow boundary the logical
+/// Blob extension cannot be attached to the descriptor's different storage type.
+pub fn export_blob_descriptors(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    fn output_fields(fields: &Fields) -> Option<Fields> {
+        let mut changed = None;
+        for (index, field) in fields.iter().enumerate() {
+            if let Some(output) = output_field(field) {
+                changed.get_or_insert_with(|| fields.to_vec())[index] = output;
+            }
+        }
+        changed.map(Fields::from)
+    }
+
+    fn output_field(field: &FieldRef) -> Option<FieldRef> {
+        let data_type = match field.data_type() {
+            DataType::Struct(children)
+                if field.extension_type_name() == Some(BLOB_V2_EXT_NAME)
+                    && BlobV2Layout::classify(children) == Some(BlobV2Layout::Descriptor) =>
+            {
+                let mut output = field.as_ref().clone();
+                output.metadata_mut().remove(ARROW_EXT_NAME_KEY);
+                output.metadata_mut().remove(ARROW_EXT_META_KEY);
+                return Some(Arc::new(output));
+            }
+            DataType::Struct(fields) => DataType::Struct(output_fields(fields)?),
+            DataType::List(f) => DataType::List(output_field(f)?),
+            DataType::LargeList(f) => DataType::LargeList(output_field(f)?),
+            DataType::ListView(f) => DataType::ListView(output_field(f)?),
+            DataType::LargeListView(f) => DataType::LargeListView(output_field(f)?),
+            DataType::FixedSizeList(f, n) => DataType::FixedSizeList(output_field(f)?, *n),
+            DataType::Map(f, sorted) => DataType::Map(output_field(f)?, *sorted),
+            _ => return None,
+        };
+        Some(Arc::new(field.as_ref().clone().with_data_type(data_type)))
+    }
+
+    let schema = input.schema();
+    let Some(fields) = output_fields(schema.fields()) else {
+        return Ok(input);
+    };
+    let output = ArrowSchema::new_with_metadata(fields, schema.metadata().clone());
+    let columns = output
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let mut column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
+            if field.data_type() != schema.field(index).data_type() {
+                column = datafusion_physical_expr::expressions::cast(
+                    column,
+                    &schema,
+                    field.data_type().clone(),
+                )?;
+            }
+            Ok((column, field.name().clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
         columns, input, &output,
     )?))
