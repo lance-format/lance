@@ -1411,7 +1411,7 @@ async fn test_spilled_restore_and_deep_clone_read_own_transaction() {
     let clone_uri = TempStrDir::default();
     // Only the manifest is checked here, so skipping the file copy is fine.
     CommitBuilder::new(&clone_uri)
-        .with_deep_clone_files_copied()
+        .with_deep_clone_files_copied(None)
         .execute(clone_tx.clone())
         .await
         .unwrap();

@@ -3597,6 +3597,14 @@ impl Dataset {
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
 
+        let prepared_blob_copies = if src_ds.manifest.has_managed_blobs() {
+            Some(Arc::new(
+                blob::clone::prepare_blob_columns(&src_ds, &target_store, &target_base).await?,
+            ))
+        } else {
+            None
+        };
+
         // Record a Clone operation and commit via CommitBuilder
         let ref_name = src_ds.manifest.branch.clone();
         let ref_version = src_ds.manifest_location.version;
@@ -3614,7 +3622,7 @@ impl Dataset {
             .with_source_store(src_ds.object_store.clone())
             .with_commit_handler(self.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
-            .with_deep_clone_files_copied();
+            .with_deep_clone_files_copied(prepared_blob_copies);
         let new_ds = builder.execute(txn).await?;
         Ok(new_ds)
     }
@@ -4323,6 +4331,7 @@ pub(crate) struct ManifestWriteConfig {
     /// `cleanup_frag_reuse_index` against the current manifest entry; see
     /// `ManifestBuildConfig::tagged_frag_reuse_trim`.
     tagged_frag_reuse_trim: bool, // default false
+    prepared_blob_copies: Option<Arc<blob::clone::BlobCopies>>,
 }
 
 impl Default for ManifestWriteConfig {
@@ -4337,11 +4346,16 @@ impl Default for ManifestWriteConfig {
             migration_next_row_id: None,
             activate_non_reusable_field_ids: false,
             tagged_frag_reuse_trim: false,
+            prepared_blob_copies: None,
         }
     }
 }
 
 impl ManifestWriteConfig {
+    pub(crate) fn prepared_blob_copies(&self) -> Option<&blob::clone::BlobCopies> {
+        self.prepared_blob_copies.as_deref()
+    }
+
     pub fn disable_transaction_file(&self) -> bool {
         self.disable_transaction_file
     }

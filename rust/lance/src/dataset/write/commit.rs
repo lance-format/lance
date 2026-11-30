@@ -27,6 +27,7 @@ use crate::{
 };
 
 use super::{WriteDestination, resolve_commit_handler};
+use crate::dataset::blob::clone::BlobCopies;
 use crate::dataset::branch_location::BranchLocation;
 use lance_core::utils::tracing::{DATASET_COMMITTED_EVENT, TRACE_DATASET_EVENTS};
 use tracing::info;
@@ -57,6 +58,7 @@ pub struct CommitBuilder<'a> {
     activate_non_reusable_field_ids: bool,
     /// Set only by `Dataset::deep_clone`, after it has copied the source files.
     deep_clone_files_copied: bool,
+    deep_clone_blob_copies: Option<Arc<BlobCopies>>,
     keep_field_ids: bool,
 }
 
@@ -84,6 +86,7 @@ impl<'a> CommitBuilder<'a> {
             migration_next_row_id: None,
             activate_non_reusable_field_ids: false,
             deep_clone_files_copied: false,
+            deep_clone_blob_copies: None,
             keep_field_ids: false,
         }
     }
@@ -290,13 +293,17 @@ impl<'a> CommitBuilder<'a> {
     }
 
     /// Mark this commit as the last step of [`Dataset::deep_clone`], which has
-    /// already copied the source's data, deletion and index files to the
+    /// already copied the source's data, deletion, index and Managed Blob files to the
     /// destination.
     ///
     /// A deep `Operation::Clone` points every file at the destination but the
     /// commit itself copies nothing, so it is rejected unless this is set.
-    pub(crate) fn with_deep_clone_files_copied(mut self) -> Self {
+    pub(crate) fn with_deep_clone_files_copied(
+        mut self,
+        blob_copies: Option<Arc<BlobCopies>>,
+    ) -> Self {
         self.deep_clone_files_copied = true;
+        self.deep_clone_blob_copies = blob_copies;
         self
     }
 
@@ -463,6 +470,7 @@ impl<'a> CommitBuilder<'a> {
             storage_format: self.storage_format.map(DataStorageFormat::new),
             migration_next_row_id: self.migration_next_row_id,
             activate_non_reusable_field_ids: self.activate_non_reusable_field_ids,
+            prepared_blob_copies: self.deep_clone_blob_copies.clone(),
             ..Default::default()
         };
 
