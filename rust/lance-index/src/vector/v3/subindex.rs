@@ -99,6 +99,17 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
         query_params_from_processed(query, query_key, dist_q_c)
     }
 
+    /// Resolve search parameters against the loaded partition. Sub-indices with
+    /// partition-independent settings share the ordinary query conversion.
+    fn partition_query_params(
+        &self,
+        query: &Query,
+        query_key: &ArrayRef,
+        dist_q_c: f32,
+    ) -> Self::QueryParams {
+        Self::query_params(query, query_key, dist_q_c)
+    }
+
     /// Search the sub index for nearest neighbors.
     /// # Arguments:
     /// * `query` - The query vector
