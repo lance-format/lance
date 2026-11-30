@@ -3,6 +3,9 @@
 
 mod composition;
 
+#[path = "dataset_index_json_recovery.rs"]
+mod json_recovery;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -605,6 +608,12 @@ async fn test_btree_nullable_filters_match_unindexed_scan() {
         "value = 6.5",
         "value BETWEEN 6.5 AND 7.5",
         "value IN (6.5, 7)",
+        // So are comparisons of the column cast to a float.
+        "CAST(value AS double) > 6.5",
+        "TRY_CAST(value AS double) = 7.0",
+        "NOT (CAST(value AS double) <= 7.0)",
+        "CAST(value AS double) BETWEEN 6.5 AND 7.5",
+        "CAST(value AS double) IN (6.5, 7.0)",
     ] {
         let mut indexed_scan = dataset.scan();
         indexed_scan
@@ -1451,7 +1460,7 @@ async fn create_fragmented_fts_index_with_order(
     create_fragmented_fts_index_with_groups(dataset, column, with_position, fragment_groups).await;
 }
 
-async fn create_fragmented_fts_index_with_groups(
+pub(super) async fn create_fragmented_fts_index_with_groups(
     dataset: &mut Dataset,
     column: &str,
     with_position: bool,
@@ -2270,6 +2279,132 @@ async fn test_multimatch_shared_prefilter(
     assert_scored_rows_close("shared_multimatch_prefilter", &actual, &expected);
 }
 
+#[rstest]
+#[case::boolean(BooleanQuery::new([
+    (Occur::Must, compound_match_query("red", "t", 1.0)),
+    (Occur::MustNot, compound_match_query("blue", "t", 1.0)),
+]).into())]
+#[case::boost(BoostQuery::new(
+    compound_match_query("red", "t", 1.0),
+    compound_match_query("blue", "t", 1.0),
+    None,
+).into())]
+#[case::nested_boolean(BooleanQuery::new([
+    (Occur::Must, BooleanQuery::new([
+        (Occur::Should, compound_match_query("red", "t", 1.0)),
+        (Occur::Should, compound_match_query("green", "t", 1.0)),
+    ]).into()),
+    (Occur::MustNot, BoostQuery::new(
+        compound_match_query("blue", "t", 1.0),
+        compound_match_query("green", "t", 1.0),
+        None,
+    ).into()),
+]).into())]
+#[tokio::test]
+async fn test_compound_fts_leaves_share_prefilter(
+    #[case] query: FtsQuery,
+    // Only the mixed filter plans the prefilter as one `FilteredReadExec`
+    // with an index input, which splits its row IDs when executed twice.
+    #[values("g = 0 AND id < 100", "g = 0", "id < 100")] filter: &str,
+) {
+    let test_uri = TempStrDir::default();
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("t", Utf8, ["red blue", "red", "red green", "blue"]),
+        ("g", Int32, [0, 0, 0, 0])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema.clone()),
+        &test_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["t"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["g"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    // An unindexed fragment keeps the boolean and boost leaves off the
+    // compound scorer, so each leaf consumes the prefilter on its own.
+    let appended = arrow_array::record_batch!(
+        ("id", Int32, [10, 11]),
+        ("t", Utf8, ["red blue", "red"]),
+        ("g", Int32, [0, 0])
+    )
+    .unwrap();
+    dataset
+        .append(RecordBatchIterator::new([Ok(appended)], schema), None)
+        .await
+        .unwrap();
+
+    async fn search(
+        dataset: &Dataset,
+        query: &FtsQuery,
+        filter: &str,
+        prefilter: bool,
+    ) -> Vec<(i32, f32)> {
+        let mut scanner = dataset.scan();
+        scanner
+            .prefilter(prefilter)
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap()
+            .filter(filter)
+            .unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        batch["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                batch[SCORE_COL]
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .sorted_by_key(|(id, _)| *id)
+            .collect()
+    }
+
+    let expected = search(&dataset, &query, filter, false).await;
+    assert!(!expected.is_empty());
+    // The split depended on scheduling, so a single run could pass by chance.
+    for _ in 0..20 {
+        let actual = search(&dataset, &query, filter, true).await;
+        assert_eq!(
+            actual.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        );
+        for ((id, actual), (_, expected)) in actual.iter().zip(&expected) {
+            assert!(
+                (actual - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                "row {id}: score {actual} != {expected}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_multimatch_shared_prefilter_preserves_deletes() {
     let mut dataset = write_cross_column_compound_dataset().await;
@@ -2346,7 +2481,7 @@ async fn test_multimatch_shared_prefilter_when_first_field_is_flat_only() {
         .unwrap();
     let plan = scanner.explain_plan(false).await.unwrap();
     assert!(
-        plan.contains("FlatMatchQuery") && plan.contains("SharedMultiMatchPrefilter"),
+        plan.contains("FlatMatchQuery") && plan.contains("SharedPrefilter"),
         "the later indexed field must retain the declared shared source:\n{plan}"
     );
     scanner.try_into_batch().await.unwrap();
@@ -3272,6 +3407,7 @@ async fn test_partial_compound_hybrid_prunes_same_path_different_base_rewrite() 
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(1, replacement_file)],
+            data_change: true,
         },
         Some(read_version),
         None,
@@ -5217,10 +5353,90 @@ async fn test_fts_9058_deleted_candidates_stay_excluded(
         &[None],
     )
     .await;
-    // Deletions retain their established corpus-statistics semantics. The new
-    // restriction path must preserve live candidates and never revive postings.
+    // The shared-corpus plan also runs on tables with deletions; it must keep
+    // deleted rows out of the results.
     assert_restricted_match_membership(
         &format!("9058-deleted-{name}-stable-{stable_row_ids}.json"),
+        expected_ids,
+        &observations,
+    );
+}
+
+/// Deletes one row from the indexed fragment and one from the residual tail.
+async fn restricted_match_dataset_with_deletions(stable_row_ids: bool) -> Dataset {
+    let fragments = restricted_match_fragments(&[&[0, 1, 2], &[3, 4], &[5, 6, 7]]);
+    let mut dataset = restricted_match_dataset(&fragments, 1, stable_row_ids).await;
+    dataset.delete("id = 1 OR id = 6").await.unwrap();
+    let fragments = dataset.get_fragments();
+    assert_eq!(fragments.len(), 3);
+    assert!(fragments[0].metadata().deletion_file.is_some());
+    assert!(fragments[2].metadata().deletion_file.is_some());
+    dataset
+}
+
+#[rstest]
+#[case::unrestricted(RestrictedMatchDomain::Unrestricted, &[0, 2, 3, 4, 5, 7])]
+#[case::prefilter(RestrictedMatchDomain::Prefilter, &[0])]
+#[case::filter(RestrictedMatchDomain::Filter("id != 3"), &[0, 2, 4, 5, 7])]
+#[tokio::test]
+async fn test_fts_9058_deletions_corpus_scores(
+    #[case] domain: RestrictedMatchDomain,
+    #[case] candidate_ids: &[i32],
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let mut dataset = restricted_match_dataset_with_deletions(stable_row_ids).await;
+    let observations = restricted_match_maintenance_observations(
+        &mut dataset,
+        domain,
+        "alpha beta",
+        &[Some(1), None],
+    )
+    .await;
+    for observation in observations
+        .iter()
+        .filter(|observation| observation.stage == "before_optimize")
+    {
+        assert_contains!(observation.plan.as_ref().unwrap(), "MatchCorpus");
+    }
+    // Indexed statistics are those stored at index time, so they still count
+    // deleted row 1, and the append optimize leaves them in place; the residual
+    // scan and the new segment are deletion-aware and omit row 6.
+    let corpus: Vec<_> = RESTRICTED_MATCH_CORPUS
+        .iter()
+        .copied()
+        .filter(|(id, _)| *id != 6)
+        .collect();
+    assert_restricted_match_oracle(
+        &format!("9058-deletions-scores-{domain:?}-stable-{stable_row_ids}.json"),
+        &corpus,
+        domain,
+        candidate_ids,
+        &observations,
+    );
+}
+
+#[rstest]
+#[case::indexed_fragment("indexed-fragment", "id <= 2 OR id = 6", &[3, 4, 7])]
+#[case::residual_fragment("residual-fragment", "id >= 5 OR id = 1", &[0, 2, 3, 4])]
+#[tokio::test]
+async fn test_fts_9058_fully_deleted_fragment(
+    #[case] name: &str,
+    #[case] deletion: &str,
+    #[case] expected_ids: &[i32],
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let fragments = restricted_match_fragments(&[&[0, 1, 2], &[3, 4], &[5, 6, 7]]);
+    let mut dataset = restricted_match_dataset(&fragments, 1, stable_row_ids).await;
+    dataset.delete(deletion).await.unwrap();
+    let observations = restricted_match_maintenance_observations(
+        &mut dataset,
+        RestrictedMatchDomain::Filter("id >= 0"),
+        "alpha beta",
+        &[None],
+    )
+    .await;
+    assert_restricted_match_membership(
+        &format!("9058-fully-deleted-{name}-stable-{stable_row_ids}.json"),
         expected_ids,
         &observations,
     );
@@ -5468,11 +5684,29 @@ async fn test_fts_9058_match_planner_domains(
         }
         return;
     }
+    if matches!(control, RestrictedMatchControl::Fuzzy) {
+        // Fuzzy queries share one corpus-wide prepared vocabulary/scorer across
+        // indexed and flat arms and defer candidate filters to emission so
+        // prefilters never shift the capped expansion budget.
+        assert!(explanation.contains("MatchCorpus"), "{evidence:#}");
+        assert!(
+            !flat_child_counts.is_empty(),
+            "missing flat path: {evidence:#}"
+        );
+        assert!(
+            flat_child_counts.iter().all(|count| *count == 2),
+            "fuzzy flat path must defer candidate filtering to emission: {evidence:#}"
+        );
+        assert_eq!(batch.num_rows(), 1, "wrong candidates: {evidence:#}");
+        assert!(scores.iter().all(|score| score.is_finite()), "{evidence:#}");
+        assert!(ids.iter().all(|id| *id < 2), "filter leaked: {evidence:#}");
+        return;
+    }
     assert!(
         !explanation.contains("MatchCorpus"),
         "unrelated query acquired restricted corpus execution: {evidence:#}"
     );
-    // Fuzzy and Boolean queries keep their existing candidate filtering paths.
+    // Boolean queries keep their existing candidate filtering paths.
     assert!(
         !flat_child_counts.is_empty(),
         "missing flat path: {evidence:#}"
@@ -5614,6 +5848,63 @@ async fn test_fts_9058_phrase_corpus(
             assert_contains!(plan, "PhraseQuery:");
         }
     }
+}
+
+/// The phrase matches rows 0 and 1 in the indexed fragment and rows 5 and 8 in
+/// the unindexed tail; one of each is deleted.
+#[rstest]
+#[case::unrestricted(RestrictedMatchDomain::Unrestricted, &[0, 2, 3, 4, 6, 7, 8, 9])]
+#[case::prefilter(RestrictedMatchDomain::Prefilter, &[0])]
+#[case::residual_filter(RestrictedMatchDomain::Filter("id >= 5"), &[6, 7, 8, 9])]
+#[case::mixed_fragments(RestrictedMatchDomain::Fragments(&[0, 2]), &[0, 2, 3, 7, 8, 9])]
+#[tokio::test]
+async fn test_fts_9058_phrase_deletions_corpus_scores(
+    #[case] domain: RestrictedMatchDomain,
+    #[case] candidate_ids: &[i32],
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let mut dataset = phrase_dataset(&phrase_corpus_fragments(), 1, true, stable_row_ids).await;
+    dataset.delete("id = 1 OR id = 5").await.unwrap();
+    let fragments = dataset.get_fragments();
+    assert_eq!(fragments.len(), 3);
+    assert!(fragments[0].metadata().deletion_file.is_some());
+    assert!(fragments[1].metadata().deletion_file.is_some());
+    let mut observations = Vec::with_capacity(4);
+    for stage in ["before_optimize", "after_optimize"] {
+        if stage == "after_optimize" {
+            dataset
+                .optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+        }
+        for limit in [Some(1), None] {
+            observations.push(
+                restricted_fts_observation(&dataset, domain, stage, limit, phrase_corpus_query())
+                    .await,
+            );
+        }
+    }
+    for observation in &observations[..2] {
+        let plan = observation.plan.as_ref().unwrap();
+        assert_contains!(plan, "MatchCorpus");
+        assert_contains!(plan, "PhraseQuery:");
+    }
+    // Indexed statistics are those stored at index time, so they still count
+    // deleted row 1, and the append optimize leaves them in place; the
+    // unindexed scan and the new segment are deletion-aware and omit row 5.
+    let corpus: Vec<_> = PHRASE_CORPUS
+        .iter()
+        .copied()
+        .filter(|(id, _)| *id != 5)
+        .collect();
+    assert_restricted_oracle(
+        &format!("9058-phrase-deletions-{domain:?}-stable-{stable_row_ids}.json"),
+        &corpus,
+        raw_phrase_oracle(&corpus, "alpha beta"),
+        domain,
+        candidate_ids,
+        &observations,
+    );
 }
 
 #[tokio::test]
@@ -7679,7 +7970,11 @@ async fn test_fts_prewarm_with_serializing_backend_serves_query_with_no_io() {
         .unwrap();
 
     // Reset IO counters to isolate prewarm + query traffic from open/load.
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
 
     dataset
         .prewarm_index_with_options(
@@ -7703,7 +7998,11 @@ async fn test_fts_prewarm_with_serializing_backend_serves_query_with_no_io() {
     // After prewarm, a phrase query (which exercises both posting lists and
     // positions, deserializing them from bytes via the codec) must not hit
     // disk.
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
 
     // Project `_rowid` so the scan does not need to read a data column from
     // the dataset's parquet/lance files; the index path alone determines
@@ -7725,7 +8024,11 @@ async fn test_fts_prewarm_with_serializing_backend_serves_query_with_no_io() {
         "phrase query should still return correct results after deserialization"
     );
 
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
+    let stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -7794,7 +8097,11 @@ async fn test_btree_prewarm_with_serializing_backend_serves_query_with_no_io() {
         .unwrap();
 
     // Reset IO counters to isolate prewarm + query traffic from open/load.
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
 
     dataset.prewarm_index("value_idx").await.unwrap();
 
@@ -7834,7 +8141,11 @@ async fn test_btree_prewarm_with_serializing_backend_serves_query_with_no_io() {
     // After recreating the backend, an indexed-filter query must reconstruct
     // the index and every page it touches from serialized bytes, with no disk
     // IO. Project only `_rowid` so the scan does not read a data column.
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
 
     let result = dataset
         .scan()
@@ -7851,7 +8162,11 @@ async fn test_btree_prewarm_with_serializing_backend_serves_query_with_no_io() {
         "indexed filter should still return correct results after deserialization"
     );
 
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
+    let stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -7917,7 +8232,11 @@ async fn test_bitmap_prewarm_with_serializing_backend_serves_query_with_no_io() 
         .await
         .unwrap();
 
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     dataset.prewarm_index("value_idx").await.unwrap();
 
     let serialized_after_prewarm = backend.serialized_entry_count().await;
@@ -7927,7 +8246,11 @@ async fn test_bitmap_prewarm_with_serializing_backend_serves_query_with_no_io() 
          CacheCodec, but the serializing store was empty"
     );
 
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     let result = dataset
         .scan()
         .project(&[ROW_ID])
@@ -7944,7 +8267,11 @@ async fn test_bitmap_prewarm_with_serializing_backend_serves_query_with_no_io() 
         "indexed bitmap filter should return correct results after deserialization"
     );
 
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
+    let stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -8043,6 +8370,72 @@ async fn test_label_list_index_types(#[case] large_list: bool) {
     );
 }
 
+/// DataFusion types the literal list as Int64 and casts a narrower integer column to
+/// match, which must not stop the LabelList index from answering. Literals outside the
+/// item range must keep falling back to a scan instead of matching NULL items.
+#[tokio::test]
+async fn test_label_list_index_on_int32_items() {
+    let test_uri = TempStrDir::default();
+    let labels = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+        Some(vec![Some(1), Some(2)]),
+        Some(vec![Some(3)]),
+        Some(vec![Some(2), Some(3)]),
+        None,
+        Some(vec![None, Some(1)]),
+    ]);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("labels", labels.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])),
+            Arc::new(labels),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(reader, &test_uri, None).await.unwrap();
+    dataset
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            Some("labels_idx".to_owned()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    for (filter, expected_ids, uses_index) in [
+        ("array_has(labels, 2)", vec![0, 2], true),
+        ("array_has_any(labels, [1, 3])", vec![0, 1, 2, 4], true),
+        ("array_has_all(labels, [2, 3])", vec![2], true),
+        ("array_has(labels, 3000000000)", vec![], false),
+        ("array_has_any(labels, [3, 3000000000])", vec![1, 2], false),
+        ("array_has_all(labels, [1, 3000000000])", vec![], false),
+    ] {
+        let mut scanner = dataset.scan();
+        scanner.project(&["id"]).unwrap().filter(filter).unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        let mut ids = batch
+            .column(0)
+            .as_primitive::<Int32Type>()
+            .values()
+            .to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, expected_ids, "{filter}");
+
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(
+            plan.contains("ScalarIndexQuery") && plan.contains("LabelList"),
+            uses_index,
+            "{filter}: {plan}"
+        );
+    }
+}
+
 /// LabelList analogue: after prewarming, an `array_has_any` query against a
 /// `LabelList` index serves results without any further IO. Exercises the
 /// `LabelListIndexState` codec (which embeds the inner bitmap state and the
@@ -8107,7 +8500,11 @@ async fn test_label_list_prewarm_with_serializing_backend_serves_query_with_no_i
         .await
         .unwrap();
 
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     dataset.prewarm_index("labels_idx").await.unwrap();
 
     let serialized_after_prewarm = backend.serialized_entry_count().await;
@@ -8117,7 +8514,11 @@ async fn test_label_list_prewarm_with_serializing_backend_serves_query_with_no_i
          CacheCodec, but the serializing store was empty"
     );
 
-    dataset.object_store.as_ref().io_stats_incremental();
+    dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     let result = dataset
         .scan()
         .project(&[ROW_ID])
@@ -8133,7 +8534,11 @@ async fn test_label_list_prewarm_with_serializing_backend_serves_query_with_no_i
         "indexed label-list filter should return correct results after deserialization"
     );
 
-    let stats = dataset.object_store.as_ref().io_stats_incremental();
+    let stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -8489,6 +8894,390 @@ async fn test_json_btree_index_statistics() {
     assert_eq!(stats["num_unindexed_rows"], 0);
     assert_eq!(stats["indices"][0]["min"], "1000");
     assert_eq!(stats["indices"][0]["max"], "3000");
+}
+
+#[tokio::test]
+async fn test_json_btree_infers_types_across_fragments() {
+    use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
+
+    let batch = json_batch(vec![
+        r#"{"absent": null}"#,
+        "{}",
+        r#"{"number": null}"#,
+        r#"{"number": 8, "absent": null}"#,
+        r#"{"number": 3}"#,
+        r#"{"number": 8}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+
+    for (path, expected_type) in [
+        ("absent", JsonTargetDataType::Utf8),
+        ("number", JsonTargetDataType::Int64),
+    ] {
+        let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+            "target_index_type": "btree",
+            "path": path,
+        }));
+        let name = format!("json_{path}");
+        dataset
+            .create_index(
+                &["json"],
+                IndexType::Scalar,
+                Some(name.clone()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let indices = dataset.load_indices_by_name(&name).await.unwrap();
+        let details: JsonIndexDetails =
+            indices[0].index_details.as_ref().unwrap().to_msg().unwrap();
+        assert_eq!(details.target_data_type, expected_type as i32);
+    }
+
+    for (path, predicate, expected_ids) in [
+        (
+            "absent",
+            "json_get_string(json, 'absent') IS NULL",
+            &[0, 1, 2, 3, 4, 5][..],
+        ),
+        ("number", "json_get_int(json, 'number') = 8", &[3, 5][..]),
+        (
+            "number",
+            "json_get_int(json, 'number') >= 3 AND json_get_int(json, 'number') < 8",
+            &[4][..],
+        ),
+    ] {
+        for indexed in [true, false] {
+            let mut scan = dataset.scan();
+            scan.with_row_id()
+                .filter(predicate)
+                .unwrap()
+                .use_scalar_index(indexed);
+            if indexed {
+                let plan = scan.explain_plan(false).await.unwrap();
+                assert!(plan.contains(&format!("@json_{path}(")), "{plan}");
+            }
+            let rows = scan.try_into_batch().await.unwrap();
+            let mut ids = rows[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected_ids, "{predicate}, indexed={indexed}");
+        }
+    }
+}
+
+/// A JSON-wrapped ngram target always needs a recheck. On legacy (V1) datasets
+/// the legacy scanner rechecks by re-materializing the index expression via
+/// `JsonQuery::to_expr`, so a filtered contains-scan must plan instead of
+/// panicking, and the recheck must drop the ngram false positive.
+#[rstest]
+#[case::legacy(LanceFileVersion::Legacy)]
+#[case::stable(LanceFileVersion::Stable)]
+#[tokio::test]
+async fn test_json_ngram_recheck_scan(#[case] data_storage_version: LanceFileVersion) {
+    let test_uri = TempStrDir::default();
+    let batch = json_batch(vec![
+        r#"{"tag": "unique-bravo"}"#,
+        r#"{"tag": "alpha-charlie"}"#,
+        // Holds every trigram of "bravo" but not the word, so only the
+        // recheck removes it.
+        r#"{"tag": "brazil ravioli avocado"}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &test_uri,
+        Some(WriteParams {
+            data_storage_version: Some(data_storage_version),
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+        "target_index_type": "ngram",
+        "path": "tag",
+    }));
+    dataset
+        .create_index(
+            &["json"],
+            IndexType::Scalar,
+            Some("json_ngram_idx".to_string()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("contains(json_get_string(json, 'tag'), 'bravo')")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result.num_rows(), 1);
+    assert!(
+        result["json"]
+            .as_string::<i32>()
+            .value(0)
+            .contains("unique-bravo")
+    );
+}
+
+/// The indexed scan must agree with a scan that ignores the index for the same
+/// predicate. The expected ids are literal because the full scan is only a
+/// second check, not the source of truth.
+async fn json_filter_ids(dataset: &Dataset, filter: &str, use_scalar_index: bool) -> Vec<u64> {
+    let mut scanner = dataset.scan();
+    scanner
+        .filter(filter)
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .use_scalar_index(use_scalar_index);
+    let batch = scanner.try_into_batch().await.unwrap();
+    let mut ids = batch["id"].as_primitive::<UInt64Type>().values().to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+/// A typed accessor may only use a JSON index whose target type it produces.
+/// The index stores keys of that one type, while accessors coerce values
+/// (`json_get_int` rounds nonintegral numbers, `json_get_string` renders numbers
+/// as text), so a mismatched accessor would answer a different question. This
+/// fixture also checks that an inexact index still accelerates when the types
+/// match, and that the legacy recheck evaluates the original predicate instead
+/// of an accessor reconstructed from the index expression.
+///
+/// `record_target_type = false` removes the type from the two BTree targets'
+/// details without touching their files, which is the state a writer that
+/// predates the field left behind. The whole matrix must behave identically:
+/// the planner recovers the type from the target's persisted metadata.
+#[rstest]
+#[case::legacy_recorded(LanceFileVersion::Legacy, true)]
+#[case::legacy_recovered(LanceFileVersion::Legacy, false)]
+#[case::stable_recorded(LanceFileVersion::Stable, true)]
+#[case::stable_recovered(LanceFileVersion::Stable, false)]
+#[tokio::test]
+async fn test_json_typed_index_routing_and_recheck(
+    #[case] data_storage_version: LanceFileVersion,
+    #[case] record_target_type: bool,
+) {
+    let test_uri = TempStrDir::default();
+    let mut metadata = HashMap::new();
+    metadata.insert(
+        ARROW_EXT_NAME_KEY.to_string(),
+        ARROW_JSON_EXT_NAME.to_string(),
+    );
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::UInt64, false),
+        ArrowField::new("json", DataType::Utf8, false).with_metadata(metadata),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(UInt64Array::from_iter_values(0..6)),
+            Arc::new(StringArray::from(vec![
+                // `json_get_int` makes "many" null, but `json_get_string` does not.
+                r#"{"p":"many","n":1.5,"m":10,"tag":"alpha-charlie"}"#,
+                // Both explicit null and a missing path are null for every accessor.
+                r#"{"p":null,"n":null,"m":null,"tag":"alpha-charlie"}"#,
+                r#"{"p":"7","n":2.5,"m":20,"tag":"unique-bravo"}"#,
+                // Ngram false positive that the recheck must drop.
+                r#"{"p":"7","n":2.0,"m":30,"tag":"brazil ravioli avocado"}"#,
+                r#"{"n":3.0,"tag":"alpha-charlie"}"#,
+                // Only the exact typed-null leaf keeps this row: its tag does
+                // contain "bravo", but the ngram index cannot supply `p`.
+                r#"{"p":"many","n":4.0,"m":40,"tag":"bravo-tango"}"#,
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &test_uri,
+        Some(WriteParams {
+            data_storage_version: Some(data_storage_version),
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (name, params) in [
+        (
+            "json_p_idx",
+            ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+                "target_index_type": "btree",
+                "target_data_type": "Utf8",
+                "path": "p",
+            })),
+        ),
+        (
+            "json_n_idx",
+            ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+                "target_index_type": "btree",
+                "target_data_type": "Float64",
+                "path": "n",
+            })),
+        ),
+        (
+            "json_m_zonemap_idx",
+            ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+                "target_index_type": "zonemap",
+                "target_data_type": "Int64",
+                // Without a null bitmap the zone map is inexact for nulls and
+                // must recheck, which is what distinguishes the original
+                // `json_get_int` predicate from the string fallback.
+                "target_index_parameters": serde_json::to_string(&serde_json::json!({
+                    "rows_per_zone": 1,
+                    "store_null_bitmap": false,
+                })).unwrap(),
+                "path": "m",
+            })),
+        ),
+        (
+            "json_tag_ngram_idx",
+            ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+                "target_index_type": "ngram",
+                "path": "tag",
+            })),
+        ),
+    ] {
+        dataset
+            .create_index(
+                &["json"],
+                IndexType::Scalar,
+                Some(name.to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    if !record_target_type {
+        for name in ["json_p_idx", "json_n_idx"] {
+            json_recovery::forget_json_index_target_type(&mut dataset, name).await;
+        }
+    }
+
+    for (filter, expected_ids, used_index, unused_indexes, legacy_recheck_accessor) in [
+        (
+            "json_get_int(json, 'p') IS NULL",
+            vec![0, 1, 4, 5],
+            None,
+            &["json_p_idx"][..],
+            None,
+        ),
+        (
+            // The accessor type matches the recorded Utf8 target, so this one
+            // must still use the index.
+            "json_get_string(json, 'p') IS NULL",
+            vec![1, 4],
+            Some("json_p_idx"),
+            &[][..],
+            None,
+        ),
+        (
+            // With one OR side unindexable, the whole OR must fall back to a
+            // scan instead of intersecting candidate sets from different
+            // value domains.
+            "json_get_int(json, 'p') IS NULL OR contains(json_get_string(json, 'tag'), 'bravo')",
+            vec![0, 1, 2, 4, 5],
+            None,
+            &["json_p_idx"][..],
+            None,
+        ),
+        (
+            // The ngram branch is inexact, so the legacy scan rechecks. Row 5
+            // is only in the tag candidate set; the rejected `p` index must
+            // not remove it before the full predicate decides.
+            "json_get_int(json, 'p') IS NULL AND contains(json_get_string(json, 'tag'), 'bravo')",
+            vec![5],
+            Some("json_tag_ngram_idx"),
+            &["json_p_idx"][..],
+            None,
+        ),
+        (
+            // `json_get_int` rounds 1.5 to 2, while the Float64 index stores
+            // 1.5. Routing this to the index either misses row 0 or fails on
+            // the mismatched comparison type.
+            "json_get_int(json, 'n') = 2",
+            vec![0, 3],
+            None,
+            &["json_n_idx"][..],
+            None,
+        ),
+        (
+            // Matching Float64 accessor and target: the index must answer.
+            "json_get_float(json, 'n') = 2.0",
+            vec![3],
+            Some("json_n_idx"),
+            &[][..],
+            None,
+        ),
+        (
+            // Matching Int64 accessor and target, but an inexact zone map.
+            // The legacy recheck must use the original `json_get_int`, not
+            // the `json_get_string` fallback `JsonQuery::to_expr` produces
+            // for a null predicate.
+            "json_get_int(json, 'm') IS NULL",
+            vec![1, 4],
+            Some("json_m_zonemap_idx"),
+            &[][..],
+            Some("json_get_int"),
+        ),
+    ] {
+        let actual = json_filter_ids(&dataset, filter, true).await;
+        assert_eq!(actual, expected_ids, "indexed scan: {filter}");
+        let full = json_filter_ids(&dataset, filter, false).await;
+        assert_eq!(full, expected_ids, "full-scan oracle: {filter}");
+
+        let plan = dataset
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .explain_plan(false)
+            .await
+            .unwrap();
+        if let Some(index) = used_index {
+            assert!(plan.contains(index), "expected {index} in plan: {plan}");
+        }
+        for index in unused_indexes {
+            assert!(
+                !plan.contains(index),
+                "expected {index} to be rejected in plan: {plan}"
+            );
+        }
+        if data_storage_version == LanceFileVersion::Legacy
+            && let Some(accessor) = legacy_recheck_accessor
+        {
+            let recheck = format!("FilterExec: {accessor}");
+            assert!(
+                plan.contains(&recheck),
+                "legacy recheck must use the original {accessor}: {plan}"
+            );
+            assert!(
+                !plan.contains("FilterExec: json_get_string"),
+                "legacy recheck must not use the string fallback: {plan}"
+            );
+        }
+    }
 }
 
 #[rstest]
@@ -9727,6 +10516,46 @@ async fn test_sql_contains_tokens_custom_stop_words_on_legacy_storage() {
     assert_contains!(&plan, "MaterializeIndex");
 }
 
+/// A negated filter answered by the index on a legacy-storage dataset with
+/// stable row ids, restricted to one fragment: the index's block list spans
+/// every fragment, so it is longer than the scanned fragment.
+#[tokio::test]
+async fn test_not_equal_filter_on_fragment_subset_legacy_stable_row_ids() {
+    let reader = gen_batch()
+        .col("c", array::cycle::<UInt64Type>(vec![0, 1]))
+        .into_reader_rows(RowCount::from(100), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        reader,
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            enable_stable_row_ids: true,
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["c"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.with_fragments(vec![dataset.get_fragment(0).unwrap().metadata().clone()])
+        .filter("c != 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert_contains!(&plan, "MaterializeIndex");
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 5);
+}
+
 #[tokio::test]
 async fn test_index_take_batch_size() -> Result<()> {
     use tempfile::tempdir;
@@ -9914,8 +10743,8 @@ async fn test_index_inherits_dataset_file_version() {
     // Open the index file and check its version
     let index_path = index_dir.clone().join("index.idx");
     let scheduler = ScanScheduler::new(
-        dataset.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.object_store),
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
     );
 
     let file_handle = scheduler
@@ -9943,6 +10772,7 @@ async fn test_index_inherits_dataset_file_version() {
     // Also check the auxiliary file if it exists
     let aux_path = index_dir.clone().join("auxiliary.idx");
     if dataset
+        .table_state
         .object_store
         .exists(&aux_path)
         .await
@@ -10022,8 +10852,8 @@ async fn test_legacy_dataset_uses_v2_0_for_indexes() {
     // Open the index file and check its version
     let index_path = index_dir.clone().join("index.idx");
     let scheduler = ScanScheduler::new(
-        dataset.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.object_store),
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
     );
 
     let file_handle = scheduler
@@ -10098,7 +10928,7 @@ async fn test_manifest_read_recovers_from_stale_size() {
 
     let session = Session::default();
     let manifest = Dataset::load_manifest(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         &stale_location,
         test_uri.as_ref(),
         &session,
@@ -10107,9 +10937,13 @@ async fn test_manifest_read_recovers_from_stale_size() {
     .expect("load_manifest should recover from a stale manifest size");
     assert_eq!(manifest.version, real_location.version);
 
-    let indices = read_manifest_indexes(dataset.object_store.as_ref(), &stale_location, &manifest)
-        .await
-        .expect("read_manifest_indexes should recover from a stale manifest size");
+    let indices = read_manifest_indexes(
+        dataset.table_state.object_store.as_ref(),
+        &stale_location,
+        &manifest,
+    )
+    .await
+    .expect("read_manifest_indexes should recover from a stale manifest size");
     assert_eq!(indices.len(), 1);
     assert_eq!(indices[0].name, "id_idx");
 
@@ -10119,7 +10953,7 @@ async fn test_manifest_read_recovers_from_stale_size() {
         ..real_location.clone()
     };
     let manifest = Dataset::load_manifest(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         &short_location,
         test_uri.as_ref(),
         &session,

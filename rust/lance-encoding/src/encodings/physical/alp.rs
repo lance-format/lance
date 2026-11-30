@@ -63,6 +63,7 @@ use crate::encodings::physical::bitpacking::bitpack_out_of_line_vec;
 use crate::encodings::physical::bitpacking::{
     bitpack_out_of_line_slice_into, out_of_line_payload_byte_lengths, unpack_out_of_line,
 };
+use crate::encodings::physical::try_vec_with_capacity;
 use crate::encodings::physical::value::ValueEncoder;
 use crate::format::EncodingUtils;
 use crate::format::metadata;
@@ -398,16 +399,12 @@ pub struct AlpMiniBlockEncoder {
 }
 
 impl AlpMiniBlockEncoder {
+    // The out-of-line bitpack layout pads chunks to 1024-value blocks.
+    pub(crate) const VALUES_PER_CHUNK: u64 = 1024;
+
     pub fn new(bits_per_value: u64) -> Self {
         assert!(bits_per_value == 32 || bits_per_value == 64);
         Self { bits_per_value }
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        // The out-of-line bitpack layout pads chunks to 1024-value blocks, so
-        // smaller chunks would waste half of every block. 64-bit ALP offsets
-        // up to the 63-bit fallback threshold still fit the 8 KiB chunk budget.
-        1024
     }
 }
 
@@ -481,9 +478,10 @@ impl MiniBlockCompressor for AlpMiniBlockEncoder {
         }
 
         let raw_size = data.num_values as usize * (self.bits_per_value as usize / 8);
+        let chunk_size = Self::VALUES_PER_CHUNK as usize;
         let encoded = match self.bits_per_value {
-            32 => encode_page_f32(&data, self.max_chunk_size(), raw_size)?,
-            64 => encode_page_f64(&data, self.max_chunk_size(), raw_size)?,
+            32 => encode_page_f32(&data, chunk_size, raw_size)?,
+            64 => encode_page_f64(&data, chunk_size, raw_size)?,
             _ => unreachable!(),
         };
 
@@ -2024,7 +2022,12 @@ impl MiniBlockDecompressor for AlpMiniBlockDecompressor {
             )?;
         }
 
-        let mut out = vec![0u8; n * (self.bits_per_value as usize / 8)];
+        // A zero-width payload does not bound `n`, so the output size may come only from the file.
+        let output_bytes = num_values
+            .checked_mul(self.bits_per_value / 8)
+            .ok_or_else(|| Error::invalid_input("ALP output byte length overflows u64"))?;
+        let mut out: Vec<u8> = try_vec_with_capacity(output_bytes, "ALP output")?;
+        out.resize(output_bytes as usize, 0);
         #[cfg(feature = "bitpacking")]
         match self.bits_per_value {
             32 => self.decode_chunk32(&header, packed, n, &mut out)?,
@@ -2111,7 +2114,7 @@ impl AlpMiniBlockDecompressor {
                 block,
                 offset_count,
                 header.bit_width as usize,
-            ))
+            )?)
         };
         let offsets_buf = offsets_block
             .as_ref()
@@ -2163,7 +2166,7 @@ impl AlpMiniBlockDecompressor {
                 block,
                 offset_count,
                 header.bit_width as usize,
-            ))
+            )?)
         };
         let offsets_buf = offsets_block
             .as_ref()
@@ -2221,7 +2224,7 @@ impl AlpMiniBlockDecompressor {
                 },
                 n,
                 header.d as usize,
-            );
+            )?;
             rights_block
                 .data
                 .into_buffer()
@@ -2253,7 +2256,7 @@ impl AlpMiniBlockDecompressor {
                 },
                 n,
                 header.index_bits as usize,
-            );
+            )?;
             let indices = indices_block.data.borrow_to_typed_view::<u64>();
             for (right, &idx) in out.iter_mut().zip(indices.iter()) {
                 let Some(&raw_dict) = dict_words.get(idx as usize) else {
@@ -2404,6 +2407,37 @@ mod tests {
             assert!(matches!(error, Error::CorruptFile { .. }));
             assert!(error.to_string().contains("ALP offsets"), "{error}");
             assert!(error.to_string().contains("expected"), "{error}");
+        }
+    }
+
+    /// Zero-width offsets need no payload, so a chunk count too large to allocate must be an
+    /// error rather than a panic or an abort.
+    #[rstest]
+    fn test_zero_width_offsets_reject_unallocatable_count(#[values(32, 64)] bits: u64) {
+        let word_bytes = bits / 8;
+        let mut header = vec![MODE_DIV, 1, 0, 0];
+        header.extend_from_slice(&10i64.to_le_bytes()[..word_bytes as usize]);
+        let buffers = vec![
+            LanceBuffer::empty(),
+            LanceBuffer::from(header),
+            LanceBuffer::empty(),
+            LanceBuffer::empty(),
+        ];
+        let decompressor = AlpMiniBlockDecompressor {
+            bits_per_value: bits,
+        };
+        // Overflows u64 bytes, exceeds isize::MAX bytes, and fits isize but not any address
+        // space (1 EiB).
+        for num_values in [
+            u64::MAX - 2048,
+            isize::MAX as u64 / word_bytes + 1,
+            (1_u64 << 60) / word_bytes,
+        ] {
+            let error = decompressor
+                .decompress(buffers.clone(), num_values)
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains("ALP output"), "{error}");
         }
     }
 

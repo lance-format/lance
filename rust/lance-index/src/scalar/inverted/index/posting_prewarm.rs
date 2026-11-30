@@ -77,23 +77,31 @@ impl PostingListReader {
         }
 
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
+        let non_promoting = warm_cache.supports_non_promoting_reads();
         let mut seen_groups = BTreeSet::new();
         for token_id in 0..self.len() as u32 {
             if let Some((start, end)) = self.group_range_for_token(token_id) {
-                if seen_groups.insert((start, end))
-                    && warm_cache
-                        .get_with_key(&posting_list_group_cache_key(start, end, self.has_impacts))
-                        .await
-                        .is_none()
-                {
+                let key = posting_list_group_cache_key(start, end, self.has_impacts);
+                if seen_groups.insert((start, end)) {
+                    let entry = if non_promoting {
+                        warm_cache.get_without_promotion_with_key(&key).await
+                    } else {
+                        warm_cache.get_with_key(&key).await
+                    };
+                    if entry.is_none() {
+                        return false;
+                    }
+                }
+            } else {
+                let key = posting_list_cache_key(token_id, self.has_impacts);
+                let entry = if non_promoting {
+                    warm_cache.get_without_promotion_with_key(&key).await
+                } else {
+                    warm_cache.get_with_key(&key).await
+                };
+                if entry.is_none() {
                     return false;
                 }
-            } else if warm_cache
-                .get_with_key(&posting_list_cache_key(token_id, self.has_impacts))
-                .await
-                .is_none()
-            {
-                return false;
             }
         }
         true
@@ -114,12 +122,15 @@ impl PostingListReader {
 
     async fn positions_present_after_prewarm(&self) -> bool {
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
+        let non_promoting = warm_cache.supports_non_promoting_reads();
         for token_id in 0..self.len() as u32 {
-            if warm_cache
-                .get_with_key(&PositionKey { token_id })
-                .await
-                .is_none()
-            {
+            let key = PositionKey { token_id };
+            let entry = if non_promoting {
+                warm_cache.get_without_promotion_with_key(&key).await
+            } else {
+                warm_cache.get_with_key(&key).await
+            };
+            if entry.is_none() {
                 return false;
             }
         }
@@ -989,6 +1000,14 @@ impl PostingListReader {
                     )
                 }
                 PositionsLayout::SharedStream(codec) => {
+                    if whole_positions::enabled() && !self.is_legacy_layout() {
+                        let reader = self.reader.get().await?;
+                        if let Some(stream) = whole_positions::try_read(
+                            reader.as_ref(), token_id, codec,
+                        ).await? {
+                            return Ok(Positions(CompressedPositionStorage::SharedStream(stream)));
+                        }
+                    }
                     let batch = self
                         .reader
                         .get().await?
@@ -1001,22 +1020,18 @@ impl PostingListReader {
                             Error::Schema { .. } => Error::invalid_input("position is not found but required for phrase queries, try recreating the index with position".to_owned()),
                             e => e,
                         })?;
-                    let bytes = bytes::Bytes::from(
-                        batch[COMPRESSED_POSITION_COL]
-                            .as_binary::<i64>()
-                            .value(0)
-                            .to_vec(),
-                    );
                     let block_offsets = batch[POSITION_BLOCK_OFFSET_COL]
                         .as_list::<i32>()
                         .value(0)
                         .as_primitive::<UInt32Type>()
                         .values()
                         .to_vec();
-                    CompressedPositionStorage::SharedStream(SharedPositionStream::new(
+                    let positions = batch[COMPRESSED_POSITION_COL].as_binary::<i64>().clone();
+                    drop(batch);
+                    CompressedPositionStorage::SharedStream(SharedPositionStream::from_arrow(
                         codec,
                         block_offsets,
-                        bytes,
+                        positions,
                     ))
                 }
             };

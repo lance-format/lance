@@ -4,6 +4,7 @@
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
 use std::{
+    mem,
     ops::Bound,
     sync::{Arc, Mutex},
 };
@@ -11,22 +12,36 @@ use std::{
 use arrow_array::{Array, ArrayRef, LargeBinaryArray, RecordBatch, StructArray, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use async_trait::async_trait;
-use datafusion_common::{DataFusionError, ScalarValue, config::ConfigOptions};
-use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-use datafusion_expr::{Expr, Operator, ScalarUDF};
+use datafusion_common::{
+    Column as DFColumn, DataFusionError, ScalarValue,
+    config::ConfigOptions,
+    tree_node::{Transformed, TreeNode},
+};
+use datafusion_execution::{
+    SendableRecordBatchStream, TaskContext,
+    disk_manager::DiskManagerBuilder,
+    runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
+};
+use datafusion_expr::{Expr, Operator, ScalarUDF, expr::ScalarFunction};
 use datafusion_physical_expr::{
     PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr,
     expressions::{Column, Literal},
 };
 use datafusion_physical_plan::{
-    ExecutionPlan, projection::ProjectionExec, sorts::sort::SortExec,
+    ExecutionPlan, SpillManager,
+    metrics::{ExecutionPlanMetricsSet, SpillMetrics},
+    projection::ProjectionExec,
+    sorts::sort::SortExec,
     stream::RecordBatchStreamAdapter,
 };
-use futures::{StreamExt, stream::BoxStream};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance_arrow::json::{JsonEncoding, JsonValues, json_field};
 use lance_core::deepsize::DeepSizeOf;
 use lance_datafusion_exec::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
-use lance_datafusion_exec::udf::json::JsonbType;
+use lance_datafusion_exec::udf::json::{
+    JsonbType, json_get_bool_udf, json_get_float_udf, json_get_int_udf, json_get_string_udf,
+};
+use lance_table::format::IndexDetailsType;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -40,14 +55,15 @@ use lance_core::{
 use crate::{
     Index, IndexType,
     metrics::MetricsCollector,
+    pb::JsonTargetDataType,
     registry::IndexPluginRegistry,
     scalar::{
-        AnyQuery, CreatedIndex, IndexStore, RowIdRemapper, ScalarIndex, SearchOptions,
-        SearchResult, UpdateCriteria,
+        AnyQuery, BloomFilterQuery, CreatedIndex, IndexStore, RowIdRemapper, SargableQuery,
+        ScalarIndex, SearchOptions, SearchResult, TextQuery, UpdateCriteria,
         expression::{IndexedExpression, ScalarIndexExpr, ScalarIndexSearch, ScalarQueryParser},
         registry::{
-            BasicTrainer, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
-            TrainingRequest, VALUE_COLUMN_NAME,
+            BasicTrainer, QueryDomain, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
+            TrainingOrdering, TrainingRequest, VALUE_COLUMN_NAME,
         },
     },
 };
@@ -68,37 +84,28 @@ pub const JSON_ROW_ADDR_DOMAIN_VERSION: u32 = 1;
 
 const JSON_INDEX_VERSION: u32 = JSON_ROW_ADDR_DOMAIN_VERSION;
 
+/// Memory budget for batches retained while looking for the first non-null value.
+/// The current batch and the spill I/O buffers are additional.
+const JSON_TYPE_INFERENCE_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
+
 /// The version a build predating `JsonIndexDetails::target_index_version` used
 /// when loading the target, for the targets whose format has changed since.
 ///
 /// Those builds loaded the target at the target plugin's then-current version,
-/// which for BTree, Bitmap, and LabelList was the row-id-domain format. `None`
-/// for every other target, whose format has not changed since: its plugin's
-/// current version is still correct.
+/// which for BTree, Bitmap, LabelList, NGram, and RTree was the row-id-domain
+/// format. `None` for every other target, whose format has not changed since:
+/// its plugin's current version is still correct.
 fn legacy_target_index_version(target_details: &prost_types::Any) -> Option<u32> {
-    if target_details.type_url.ends_with("BTreeIndexDetails") {
-        Some(crate::scalar::btree::BTREE_ROW_ID_DOMAIN_VERSION)
-    } else if target_details.type_url.ends_with("BitmapIndexDetails") {
-        Some(crate::scalar::bitmap::BITMAP_ROW_ID_DOMAIN_VERSION)
-    } else if target_details.type_url.ends_with("LabelListIndexDetails") {
-        Some(crate::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION)
-    } else {
-        None
-    }
+    IndexDetailsType::from_url(&target_details.type_url)?.legacy_json_target_version()
 }
 
 /// Whether `index_details` belong to a JSON index whose freshly trained segments
-/// are [`JSON_ROW_ADDR_DOMAIN_VERSION`], so that a segment of it written before
-/// that version is classified as row-id domain while a fresh one is not.
-///
-/// That covers targets that moved from row ids to row addresses (BTree, Bitmap,
-/// LabelList), whose legacy segments really store row ids, and targets that
-/// always stored row addresses (ZoneMap, BloomFilter, FM), whose legacy
-/// segments store addresses but carry the version-0 wrapper that
-/// `IndexMetadata::results_are_row_addrs` reads as row ids. Either way such a
-/// segment cannot share a named index with a fresh one and must be rebuilt.
+/// are [`JSON_ROW_ADDR_DOMAIN_VERSION`]. These include targets that migrated
+/// from row IDs to addresses and targets that have always stored addresses.
+/// Optimization uses this to rebuild segments with the older wrapper version
+/// before combining them with a fresh address-domain segment.
 pub fn wraps_row_addr_domain_target(index_details: &prost_types::Any) -> bool {
-    index_details.type_url.ends_with("JsonIndexDetails")
+    IndexDetailsType::from_url(&index_details.type_url) == Some(IndexDetailsType::Json)
         && crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())
             .ok()
             .and_then(|details| details.target_details)
@@ -600,6 +607,70 @@ impl JsonQuery {
     pub fn target_query(&self) -> &Arc<dyn AnyQuery> {
         &self.target_query
     }
+
+    /// The type of the value at `path` that the wrapped query compares against.
+    ///
+    /// A JSON-wrapped predicate is routed from a typed accessor
+    /// (`json_get_int(json, 'count') = 7`) whose type the analyzer also used to
+    /// coerce the literal the target query carries. Recovering the type from
+    /// the wrapped query therefore rebuilds the accessor the original predicate
+    /// used, which is exactly what a recheck filter must evaluate. Returns
+    /// `None` for queries that carry no value type (e.g. `IS NULL`).
+    fn target_value_type(&self) -> Option<DataType> {
+        fn bound_value_type(bound: &Bound<ScalarValue>) -> Option<DataType> {
+            match bound {
+                Bound::Included(value) | Bound::Excluded(value) => Some(value.data_type()),
+                Bound::Unbounded => None,
+            }
+        }
+        let query = self.target_query.as_any();
+        if query.downcast_ref::<TextQuery>().is_some() {
+            // `json_get_string` is the only routable reference for a text target.
+            return Some(DataType::Utf8);
+        }
+        if let Some(query) = query.downcast_ref::<BloomFilterQuery>() {
+            return match query {
+                BloomFilterQuery::Equals(value) => Some(value.data_type()),
+                BloomFilterQuery::IsIn(values) => values.first().map(|v| v.data_type()),
+                BloomFilterQuery::IsNull() => None,
+            };
+        }
+        if let Some(query) = query.downcast_ref::<SargableQuery>() {
+            return match query {
+                SargableQuery::Equals(value) => Some(value.data_type()),
+                SargableQuery::IsIn(values) => values.first().map(|v| v.data_type()),
+                SargableQuery::LikePrefix(prefix) => Some(prefix.data_type()),
+                SargableQuery::FullTextSearch(_) => Some(DataType::Utf8),
+                SargableQuery::IsNull() => None,
+                SargableQuery::Range(low, high) => {
+                    bound_value_type(low).or_else(|| bound_value_type(high))
+                }
+            };
+        }
+        None
+    }
+
+    /// The typed accessor expression that evaluates the value this query's
+    /// target index keys on: `json_get_<type>(col, path)`.
+    fn accessor_expr(&self, col: &str) -> Expr {
+        let accessor = match self.target_value_type() {
+            Some(value_type) if value_type.is_integer() => json_get_int_udf(),
+            Some(value_type) if value_type.is_floating() => json_get_float_udf(),
+            Some(DataType::Boolean) => json_get_bool_udf(),
+            // String-typed targets, and queries with no recoverable value type
+            // (`IS NULL`), recheck through the string accessor. On the strings,
+            // numbers and booleans a scalar target indexes, it is null exactly
+            // where the value is missing or JSON null.
+            _ => json_get_string_udf(),
+        };
+        Expr::ScalarFunction(ScalarFunction {
+            func: Arc::new(accessor),
+            args: vec![
+                Expr::Column(DFColumn::new_unqualified(col.to_string())),
+                Expr::Literal(ScalarValue::Utf8(Some(self.path.clone())), None),
+            ],
+        })
+    }
 }
 
 impl PartialEq for JsonQuery {
@@ -617,8 +688,24 @@ impl AnyQuery for JsonQuery {
         format!("Json({}->{})", self.target_query.format(col), self.path)
     }
 
-    fn to_expr(&self, _col: String) -> Expr {
-        todo!()
+    fn to_expr(&self, col: String) -> Expr {
+        let target_expr = self.target_query.to_expr(col.clone());
+        let accessor = self.accessor_expr(&col);
+        // The target query's expression references the raw JSON column, but the
+        // index keys on the value at `path`: swap every unqualified reference to
+        // the column for the typed accessor so the recheck filter evaluates the
+        // same value the index searched.
+        target_expr
+            .transform_up(|node| match node {
+                Expr::Column(column) if column.relation.is_none() && column.name == col => {
+                    Ok(Transformed::yes(accessor.clone()))
+                }
+                other => Ok(Transformed::no(other)),
+            })
+            // The closure above never returns Err, so the only failure mode of
+            // `transform_up` (a closure error) cannot occur.
+            .expect("column substitution cannot fail")
+            .data
     }
 
     fn dyn_eq(&self, other: &dyn AnyQuery) -> bool {
@@ -637,6 +724,11 @@ impl AnyQuery for JsonQuery {
 pub struct JsonQueryParser {
     path: String,
     target_parser: Box<dyn ScalarQueryParser>,
+    /// The Arrow type the JSON index recorded for the value at `path`, when
+    /// known. A typed accessor only has the same meaning as the target index
+    /// when it produces this type, so a different accessor must fall back to a
+    /// scan instead of querying keys of another type.
+    recorded_target_type: Option<DataType>,
 }
 
 impl JsonQueryParser {
@@ -644,7 +736,16 @@ impl JsonQueryParser {
         Self {
             path,
             target_parser,
+            recorded_target_type: None,
         }
+    }
+
+    /// Compare typed accessors against the type this parser was built for: the
+    /// one recorded in the details, or the one recovered from the target when
+    /// the details predate the field.
+    pub(crate) fn with_recorded_target_type(mut self, target_type: Option<DataType>) -> Self {
+        self.recorded_target_type = target_type;
+        self
     }
 
     fn wrap_search(&self, target_expr: IndexedExpression) -> IndexedExpression {
@@ -776,6 +877,18 @@ impl ScalarQueryParser for JsonQueryParser {
                 // ensure that index 1 matches our path
                 match &udf.args[1] {
                     Expr::Literal(ScalarValue::Utf8(Some(path)), _) if path == &self.path => {
+                        // The accessor and the target index must decode the path into the same
+                        // type. Typed accessors coerce values (for example, `json_get_int`
+                        // rounds floats and `json_get_string` renders numbers as text), while
+                        // the index stores only the recorded target type. A predicate on a
+                        // different type cannot be answered from those keys; in particular,
+                        // `IS NULL` would disagree on values the accessor cannot convert.
+                        // Leave it to the scan so the original predicate decides.
+                        if let Some(target_type) = self.recorded_target_type.as_ref()
+                            && target_type != &value_type
+                        {
+                            return None;
+                        }
                         Some(value_type)
                     }
                     _ => None,
@@ -948,36 +1061,74 @@ impl JsonIndexPlugin {
         Ok(None)
     }
 
-    /// Extract JSON and infer the target type from the first non-null value.
-    ///
-    /// Only the prefix needed for inference is buffered. Once a type is found,
-    /// the remainder of the input stays streaming.
-    async fn extract_json_with_type_info(
-        data: SendableRecordBatchStream,
-        path: String,
+    /// Infer the type from the first non-null value and replay the consumed prefix.
+    async fn infer_json_type(
+        stream: SendableRecordBatchStream,
+        path: &str,
+        memory_limit: usize,
+        runtime: Arc<RuntimeEnv>,
     ) -> Result<(SendableRecordBatchStream, DataType)> {
-        let mut stream = Self::extract_json(data, path.clone())?;
         let schema = stream.schema();
+        let mut stream = stream.fuse();
+        let metrics = ExecutionPlanMetricsSet::new();
+        let spill_manager =
+            SpillManager::new(runtime, SpillMetrics::new(&metrics, 0), schema.clone());
         let mut buffered_batches = Vec::new();
-        let mut inferred_type = None;
+        let mut buffered_bytes = 0usize;
+        let mut spill_file = None;
 
-        while let Some(batch_result) = stream.next().await {
-            let batch = batch_result?;
-            inferred_type = Self::infer_type_from_batch(&batch, &path)?;
-            buffered_batches.push(batch);
-            if inferred_type.is_some() {
-                break;
+        let (typed_batch, inferred_type) = loop {
+            let Some(batch) = stream.try_next().await? else {
+                break (None, DataType::Utf8);
+            };
+            if let Some(data_type) = Self::infer_type_from_batch(&batch, path)? {
+                break (Some(batch), data_type);
             }
-        }
 
-        let inferred_type = inferred_type.unwrap_or(DataType::Utf8);
-        let buffered = futures::stream::iter(buffered_batches.into_iter().map(Ok));
-        let recreated_stream = Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            buffered.chain(stream),
-        )) as SendableRecordBatchStream;
+            if spill_file.is_none() {
+                buffered_bytes = buffered_bytes
+                    .saturating_add(batch.get_array_memory_size())
+                    .saturating_add(mem::size_of::<RecordBatch>())
+                    .saturating_add(mem::size_of_val(batch.columns()));
+                if buffered_bytes <= memory_limit {
+                    buffered_batches.push(batch);
+                    continue;
+                }
+            }
 
-        Ok((recreated_stream, inferred_type))
+            let manager = spill_manager.clone();
+            let file = spill_file.take();
+            let buffered = mem::take(&mut buffered_batches);
+            // The blocking task owns the file until the write completes, even on cancellation.
+            spill_file = Some(
+                tokio::task::spawn_blocking(move || {
+                    let mut file = match file {
+                        Some(file) => file,
+                        None => manager.create_in_progress_file("JSON index type inference")?,
+                    };
+                    for batch in buffered.into_iter().chain(std::iter::once(batch)) {
+                        file.append_batch(&batch)?;
+                    }
+                    Ok::<_, DataFusionError>(file)
+                })
+                .await??,
+            );
+        };
+
+        let prefix: BoxStream<'static, _> = if let Some(mut file) = spill_file {
+            let file = tokio::task::spawn_blocking(move || file.finish())
+                .await??
+                .ok_or_else(|| Error::internal("JSON inference spill contained no batches"))?;
+            spill_manager.read_spill_as_stream_unbuffered(file, None)?
+        } else {
+            futures::stream::iter(buffered_batches.into_iter().map(Ok)).boxed()
+        };
+        let typed = futures::stream::iter(typed_batch.into_iter().map(Ok));
+        let replay = prefix.chain(typed).chain(stream);
+        Ok((
+            Box::pin(RecordBatchStreamAdapter::new(schema, replay)),
+            inferred_type,
+        ))
     }
 
     fn validate_json_types(
@@ -1317,7 +1468,21 @@ impl BasicTrainer for JsonIndexPlugin {
                     DataType::from(target_data_type),
                 )
             } else {
-                Self::extract_json_with_type_info(data, path.clone()).await?
+                progress
+                    .stage_start("infer_json_type", None, "rows")
+                    .await?;
+                let disk_manager = DiskManagerBuilder::default().with_max_temp_directory_size(
+                    LanceExecutionOptions::default().max_temp_directory_size(),
+                );
+                let runtime = RuntimeEnvBuilder::new()
+                    .with_disk_manager_builder(disk_manager)
+                    .build_arc()?;
+                let stream = Self::extract_json(data, path.clone())?;
+                let extracted =
+                    Self::infer_json_type(stream, &path, JSON_TYPE_INFERENCE_MEMORY_LIMIT, runtime)
+                        .await?;
+                progress.stage_complete("infer_json_type").await?;
+                extracted
             };
 
         // Captured before `target_type` is consumed below. Recorded even when it
@@ -1397,6 +1562,61 @@ impl BasicTrainer for JsonIndexPlugin {
     }
 }
 
+/// The [`QueryDomain`] one JSON segment declares, normalized so that a type
+/// recorded in its details and the same type recovered from its target produce
+/// the same identity.
+///
+/// The identity holds every input to what a query means at `path`: the path
+/// itself, the target's kind and configuration (its serialized details), and
+/// both versions that decide how its keys and row addresses are read.
+/// `target_data_type` is deliberately not part of it: whether this build read
+/// the type from the details or recovered it from the target changes what
+/// licenses the answer, not what the answer is.
+fn canonical_query_target(
+    target: &prost_types::Any,
+    registry: &IndexPluginRegistry,
+) -> Option<prost_types::Any> {
+    let name = registry.canonical_details_type_name(&target.type_url)?;
+    let value = if IndexDetailsType::from_url(&target.type_url) == Some(IndexDetailsType::Json) {
+        let mut wrapper = crate::pb::JsonIndexDetails::decode(target.value.as_slice()).ok()?;
+        if !JsonQueryParser::path_matches_typed_accessor(&wrapper.path) {
+            return None;
+        }
+        let inner = wrapper.target_details.as_ref()?;
+        wrapper.target_index_version = Some(wrapper.effective_target_version(inner));
+        wrapper.target_details = Some(canonical_query_target(inner, registry)?);
+        wrapper.encode_to_vec()
+    } else {
+        target.value.clone()
+    };
+    Some(prost_types::Any {
+        type_url: name.to_string(),
+        value,
+    })
+}
+
+fn query_domain(
+    details: &crate::pb::JsonIndexDetails,
+    target_details: &prost_types::Any,
+    registry: &IndexPluginRegistry,
+    index_version: u32,
+    data_type: DataType,
+) -> Option<QueryDomain> {
+    let target_index_version = details.effective_target_version(target_details);
+    let normalized = crate::pb::JsonIndexDetails {
+        path: details.path.clone(),
+        target_details: Some(canonical_query_target(target_details, registry)?),
+        target_data_type: crate::pb::JsonTargetDataType::Unspecified as i32,
+        target_index_version: Some(target_index_version),
+    };
+    let mut identity = normalized.encode_to_vec();
+    identity.extend_from_slice(&index_version.to_le_bytes());
+    Some(QueryDomain {
+        data_type,
+        identity: Some(identity),
+    })
+}
+
 #[async_trait]
 impl ScalarIndexPlugin for JsonIndexPlugin {
     fn can_remap(&self, details: &prost_types::Any) -> Result<bool> {
@@ -1467,24 +1687,129 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
         index_name: String,
         index_details: &prost_types::Any,
     ) -> Option<Box<dyn ScalarQueryParser>> {
-        // TODO: Allow return Result here
-        let registry = self.registry().unwrap();
+        // Planning reaches this before it has any other chance to notice that the
+        // details are unusable, and `new_query_parser` has no error channel, so a
+        // malformed wrapper, a missing target or a target this build has no reader
+        // for all mean "no parser" here. The planner then leaves the predicate to
+        // the scan, which evaluates it without the index.
+        let registry = self.registry().ok()?;
         let json_details =
-            crate::pb::JsonIndexDetails::decode(index_details.value.as_slice()).unwrap();
-        let target_details = json_details.target_details.as_ref().expect_ok().unwrap();
-        let target_plugin = registry.get_plugin_by_details(target_details).unwrap();
-        // Older JSON-wrapped inverted indexes were never routable. Current training rejects this
-        // combination, so keep legacy metadata inert instead of enabling only part of its
-        // unsupported query path.
-        if target_plugin.name().eq_ignore_ascii_case("inverted") {
-            return None;
+            crate::pb::JsonIndexDetails::decode(index_details.value.as_slice()).ok()?;
+        let (target_details, target_plugin) = json_details.resolve_target(&registry).ok()??;
+        let target_parser =
+            json_details.target_query_parser(index_name, target_details, target_plugin)?;
+        // A recorded type is what licenses answering a typed accessor. `Unspecified`
+        // does not: planning asks `recover_query_domain` to read it from the target
+        // instead, so this parser is not used. An unrecognized value is not
+        // recoverable and stays on the scan.
+        let recorded_target_type = JsonIndexTargetType::from_pb(json_details.target_data_type)?;
+        Some(Box::new(
+            JsonQueryParser::new(json_details.path.clone(), target_parser)
+                .with_recorded_target_type(Some(DataType::from(recorded_target_type))),
+        ) as Box<dyn ScalarQueryParser>)
+    }
+
+    fn recorded_query_domain(
+        &self,
+        index_details: &prost_types::Any,
+        index_version: u32,
+    ) -> Option<QueryDomain> {
+        let json_details =
+            crate::pb::JsonIndexDetails::decode(index_details.value.as_slice()).ok()?;
+        let registry = self.registry().ok()?;
+        let (target_details, _) = json_details.resolve_target(&registry).ok()??;
+        json_details.recorded_domain(target_details, &registry, index_version)
+    }
+
+    fn query_domain_recovery_support(&self, index_details: &prost_types::Any) -> Option<bool> {
+        let Ok(json_details) = crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())
+        else {
+            return Some(false);
+        };
+        let Ok(registry) = self.registry() else {
+            return Some(false);
+        };
+        let Ok(Some((target, plugin))) = json_details.resolve_target(&registry) else {
+            return Some(false);
+        };
+        json_details.target_recovery_support(target, plugin)
+    }
+
+    async fn recover_query_domain(
+        &self,
+        index_name: String,
+        index_details: &prost_types::Any,
+        index_version: u32,
+        index_store: Arc<dyn IndexStore>,
+    ) -> Result<Option<(Box<dyn ScalarQueryParser>, QueryDomain)>> {
+        let json_details = crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())?;
+        // Only the value that means "written before the field existed" licenses a
+        // lookup. Any other number this build does not know was written by a newer
+        // build, whose meaning must not be read out of the target's files; see
+        // `JSON_TARGET_DATA_TYPE_UNSPECIFIED`.
+        if json_details.target_data_type != crate::pb::JsonTargetDataType::Unspecified as i32 {
+            return Ok(None);
         }
-        // TODO: Use something like ${index_name}_${path} for the index name?  Don't have access to path here tho
-        let target_parser = target_plugin.new_query_parser(index_name, target_details)?;
-        Some(Box::new(JsonQueryParser::new(
-            json_details.path.clone(),
-            target_parser,
-        )) as Box<dyn ScalarQueryParser>)
+        let registry = self.registry()?;
+        let Some((target_details, target_plugin)) = json_details.resolve_target(&registry)? else {
+            return Ok(None);
+        };
+        if json_details.target_recovery_support(target_details, target_plugin) == Some(false) {
+            return Ok(None);
+        }
+        // The target's own persisted version is in `target_index_version`, with the
+        // same fallback `load_index` uses for targets written before that field
+        // existed. `index_version` in the identity is the wrapper's own version.
+        let target_index_version = json_details.effective_target_version(target_details);
+        let (target_parser, target_data_type) = match target_plugin
+            .recover_query_domain(
+                index_name.clone(),
+                target_details,
+                target_index_version,
+                index_store.clone(),
+            )
+            .await?
+        {
+            Some((parser, domain)) => (parser, domain.data_type),
+            // NGram stores trigrams, never the type of the values they were built
+            // from, so its own recovery cannot answer. This wrapper is the only
+            // writer of its target: it decodes a JSON string to `Utf8` and hands
+            // that to the trainer, and NGram's trainer accepts only `Utf8` or
+            // `LargeUtf8`, so `Utf8` is the only domain it can have trained here.
+            // Opening the postings file keeps an unreadable target on the scan
+            // path, as for the targets whose schema answers directly.
+            None if target_plugin.name().eq_ignore_ascii_case("ngram") => {
+                index_store
+                    .open_index_file(crate::scalar::ngram::POSTINGS_FILENAME)
+                    .await?;
+                let Some(parser) =
+                    target_plugin.new_query_parser(index_name.clone(), target_details)
+                else {
+                    return Ok(None);
+                };
+                (parser, DataType::Utf8)
+            }
+            None => return Ok(None),
+        };
+        // The target was trained on a type no typed accessor reads (an array or
+        // object it stored as binary), so this wrapper answers no accessor.
+        let Ok(known) = JsonIndexTargetType::try_from(&target_data_type) else {
+            return Ok(None);
+        };
+        if known == JsonIndexTargetType::LargeBinary {
+            return Ok(None);
+        }
+        let data_type = DataType::from(known);
+        let parser = JsonQueryParser::new(json_details.path.clone(), target_parser)
+            .with_recorded_target_type(Some(data_type.clone()));
+        Ok(query_domain(
+            &json_details,
+            target_details,
+            &registry,
+            index_version,
+            data_type,
+        )
+        .map(|domain| (Box::new(parser) as Box<dyn ScalarQueryParser>, domain)))
     }
 
     async fn load_index(
@@ -1495,21 +1820,23 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let registry = self.registry().unwrap();
+        let registry = self.registry()?;
         let json_details = crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())?;
-        let target_details = json_details.target_details.as_ref().expect_ok()?;
-        let target_plugin = registry.get_plugin_by_details(target_details).unwrap();
-
-        // `_index_version` is this *wrapper's* version (`JSON_INDEX_VERSION`), not the
-        // target's. The target's own persisted version lives in `target_index_version`;
-        //
-        // If `target_index_version` is missing then we have to guess.  Our best guess
-        // is that this is an old index written before `target_index_version` was added.
-        // These indexes were the old versions that stored row ids and not row addresses.
-        let target_index_version = json_details
-            .target_index_version
-            .or_else(|| legacy_target_index_version(target_details))
-            .unwrap_or(0);
+        let (target_details, target_plugin) = json_details
+            .resolve_target(&registry)
+            .map_err(|error| {
+                Error::index(format!("JSON index path '{}': {error}", json_details.path))
+            })?
+            .ok_or_else(|| {
+                let target = json_details.target_details.as_ref();
+                Error::not_supported(format!(
+                    "JSON index path '{}' has no reader for target '{}' at version {:?}",
+                    json_details.path,
+                    target.map_or("", |target| target.type_url.as_str()),
+                    target.map(|target| json_details.effective_target_version(target)),
+                ))
+            })?;
+        let target_index_version = json_details.effective_target_version(target_details);
 
         let target_index = target_plugin
             .load_index(
@@ -1520,9 +1847,10 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
                 &cache.with_key_prefix("json_target"),
             )
             .await?;
+        let target_plugin_name = target_plugin.name().to_string();
         let mut index = JsonIndex::new(target_index, json_details.path)
             .with_target_data_type(json_details.target_data_type);
-        index.target_plugin_name = Some(target_plugin.name().to_string());
+        index.target_plugin_name = Some(target_plugin_name);
         Ok(Arc::new(index))
     }
 
@@ -1620,11 +1948,131 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
     }
 
     fn details_as_json(&self, details: &prost_types::Any) -> Result<serde_json::Value> {
-        let registry = self.registry().unwrap();
+        let registry = self.registry()?;
         let json_details = crate::pb::JsonIndexDetails::decode(details.value.as_slice())?;
-        let target_details = json_details.target_details.as_ref().expect_ok()?;
-        let target_plugin = registry.get_plugin_by_details(target_details).unwrap();
-        let target_details_json = target_plugin.details_as_json(target_details)?;
+        let (target, plugin) = json_details
+            .resolve_target(&registry)?
+            .ok_or_else(|| Error::not_supported("JSON index target reader is unavailable"))?;
+        Ok(json_details.render_details(plugin.details_as_json(target)?))
+    }
+}
+
+impl crate::pb::JsonIndexDetails {
+    /// Whether the recorded value type permits a typed query or legacy type recovery.
+    pub fn target_data_type_allows_query(&self) -> bool {
+        matches!(
+            JsonTargetDataType::try_from(self.target_data_type),
+            Ok(JsonTargetDataType::Unspecified
+                | JsonTargetDataType::Boolean
+                | JsonTargetDataType::Int64
+                | JsonTargetDataType::Float64
+                | JsonTargetDataType::Utf8)
+        )
+    }
+
+    /// Whether a resolved target has a scalar filter parser or supports
+    /// recovering the wrapper's omitted value type, without opening index files.
+    pub fn target_allows_query(
+        &self,
+        index_name: &str,
+        target: &prost_types::Any,
+        plugin: &dyn ScalarIndexPlugin,
+    ) -> bool {
+        if self.target_data_type == JsonTargetDataType::Unspecified as i32 {
+            self.target_recovery_support(target, plugin) == Some(true)
+        } else {
+            self.target_query_parser(index_name.to_string(), target, plugin)
+                .is_some()
+        }
+    }
+
+    fn target_query_parser(
+        &self,
+        index_name: String,
+        target: &prost_types::Any,
+        plugin: &dyn ScalarIndexPlugin,
+    ) -> Option<Box<dyn ScalarQueryParser>> {
+        // Legacy JSON-wrapped inverted indices are readable but were never routable.
+        if !JsonQueryParser::path_matches_typed_accessor(&self.path)
+            || !self.target_data_type_allows_query()
+            || self.target_data_type == JsonTargetDataType::Unspecified as i32
+            || plugin.name().eq_ignore_ascii_case("inverted")
+        {
+            return None;
+        }
+        plugin.new_query_parser(index_name, target)
+    }
+
+    fn target_recovery_support(
+        &self,
+        target: &prost_types::Any,
+        plugin: &dyn ScalarIndexPlugin,
+    ) -> Option<bool> {
+        if !JsonQueryParser::path_matches_typed_accessor(&self.path)
+            || self.target_data_type != JsonTargetDataType::Unspecified as i32
+            || plugin.name().eq_ignore_ascii_case("inverted")
+        {
+            return Some(false);
+        }
+        if plugin.name().eq_ignore_ascii_case("ngram") {
+            return Some(true);
+        }
+        plugin.query_domain_recovery_support(target)
+    }
+
+    /// The target version used by readers, including the row-ID format for
+    /// targets written before the wrapper recorded a version.
+    pub fn effective_target_version(&self, target: &prost_types::Any) -> u32 {
+        self.target_index_version
+            .or_else(|| legacy_target_index_version(target))
+            .unwrap_or(0)
+    }
+
+    /// The query domain this wrapper proves from recorded metadata for its resolved target.
+    /// An omitted type needs recovery unless the training contract fixes the type.
+    pub fn recorded_domain(
+        &self,
+        target: &prost_types::Any,
+        registry: &IndexPluginRegistry,
+        index_version: u32,
+    ) -> Option<QueryDomain> {
+        if !JsonQueryParser::path_matches_typed_accessor(&self.path)
+            || !self.target_data_type_allows_query()
+        {
+            return None;
+        }
+        let data_type = match JsonIndexTargetType::from_pb(self.target_data_type) {
+            Some(target_type) => target_type.into(),
+            None if IndexDetailsType::from_url(&target.type_url)
+                == Some(IndexDetailsType::NGram) =>
+            {
+                DataType::Utf8
+            }
+            None => return None,
+        };
+        query_domain(self, target, registry, index_version, data_type)
+    }
+
+    /// Resolve the recorded target against this registry and its supported versions.
+    /// Returns `None` when the recorded target has no compatible reader.
+    pub fn resolve_target<'a>(
+        &'a self,
+        registry: &'a IndexPluginRegistry,
+    ) -> Result<Option<(&'a prost_types::Any, &'a dyn ScalarIndexPlugin)>> {
+        let target = self
+            .target_details
+            .as_ref()
+            .ok_or_else(|| Error::index("JSON index details are missing target_details"))?;
+        if !registry.supports_details(target) {
+            return Ok(None);
+        }
+        let plugin = registry.get_plugin_by_details(target)?;
+        Ok((self.effective_target_version(target) <= plugin.version()).then_some((target, plugin)))
+    }
+
+    /// Render the wrapper and its decoded target settings for display.
+    pub fn render_details(&self, target_details_json: serde_json::Value) -> serde_json::Value {
+        let json_details = self;
         let mut details_json = serde_json::json!({
             "path": json_details.path,
             "target_details": target_details_json,
@@ -1639,7 +2087,7 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
                 .unwrap_or_else(|| format!("unknown({})", json_details.target_data_type));
             details_json["target_data_type"] = serde_json::json!(reported);
         }
-        Ok(details_json)
+        details_json
     }
 }
 
@@ -1649,8 +2097,8 @@ mod tests {
     use crate::scalar::bitmap::{BitmapIndex, BitmapIndexPlugin};
     use crate::scalar::lance_format::LanceIndexStore;
     use crate::scalar::lookup_test_util::lookup_pairs;
-    use crate::scalar::{SargableQuery, TextQuery};
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, record_batch};
+    use arrow_array::types::UInt64Type;
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, cast::AsArray, record_batch};
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempObjDir;
@@ -1658,7 +2106,10 @@ mod tests {
     use lance_io::object_store::ObjectStore;
     use rstest::rstest;
     use std::ops::Bound;
-    use std::sync::Arc;
+    use std::sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     #[derive(Debug, Clone)]
     struct RequestStore {
@@ -2114,6 +2565,63 @@ mod tests {
         assert_eq!(JsonQueryParser::path_matches_typed_accessor(path), expected);
     }
 
+    /// The recheck filter of a JSON-wrapped query must evaluate the value at the
+    /// indexed path: every reference to the raw column in the target query's
+    /// expression becomes the typed accessor the original predicate used.
+    #[rstest]
+    #[case::ngram_contains(
+        Arc::new(TextQuery::StringContains("bravo".to_string())),
+        "tag",
+        "contains(json_get_string(json, Utf8(\"tag\")), Utf8(\"bravo\"))"
+    )]
+    #[case::bloom_equals(
+        Arc::new(BloomFilterQuery::Equals(ScalarValue::Int64(Some(7)))),
+        "count",
+        "json_get_int(json, Utf8(\"count\")) = Int64(7)"
+    )]
+    #[case::is_null(
+        Arc::new(BloomFilterQuery::IsNull()),
+        "tag",
+        "json_get_string(json, Utf8(\"tag\")) IS NULL"
+    )]
+    #[case::float32_equals(
+        Arc::new(SargableQuery::Equals(ScalarValue::Float32(Some(1.5)))),
+        "score",
+        "json_get_float(json, Utf8(\"score\")) = Float32(1.5)"
+    )]
+    #[case::int32_equals(
+        Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(7)))),
+        "count",
+        "json_get_int(json, Utf8(\"count\")) = Int32(7)"
+    )]
+    #[case::bool_equals(
+        Arc::new(SargableQuery::Equals(ScalarValue::Boolean(Some(true)))),
+        "flag",
+        "json_get_bool(json, Utf8(\"flag\")) = Boolean(true)"
+    )]
+    #[case::large_utf8_prefix(
+        Arc::new(SargableQuery::LikePrefix(ScalarValue::LargeUtf8(Some("ab".to_string())))),
+        "tag",
+        "json_get_string(json, Utf8(\"tag\")) LIKE LargeUtf8(\"ab%\")"
+    )]
+    #[case::range(
+        Arc::new(SargableQuery::Range(
+            Bound::Excluded(ScalarValue::Int64(Some(3))),
+            Bound::Included(ScalarValue::Int64(Some(5))),
+        )),
+        "count",
+        "json_get_int(json, Utf8(\"count\")) > Int64(3) \
+         AND json_get_int(json, Utf8(\"count\")) <= Int64(5)"
+    )]
+    fn test_json_query_to_expr_substitutes_typed_accessor(
+        #[case] target: Arc<dyn AnyQuery>,
+        #[case] path: &str,
+        #[case] expected: &str,
+    ) {
+        let query = JsonQuery::new(target, path.to_string());
+        assert_eq!(query.to_expr("json".to_string()).to_string(), expected);
+    }
+
     /// Lookup keys are values of the indexed path, in the target index's
     /// type, and are answered by the target index, in its row domain.
     #[rstest]
@@ -2324,6 +2832,108 @@ mod tests {
         assert!(!plugin.can_remap(&details).unwrap());
     }
 
+    /// A segment that recorded its type and one whose type the planner can
+    /// recover from the same target produce the same identity; a different
+    /// path, target kind or version does not. The identity is what lets the
+    /// planner compare a name's segments without knowing about JSON.
+    #[test]
+    fn test_json_query_domain_identity_normalizes_representation_not_semantics() {
+        let registry = IndexPluginRegistry::with_default_plugins();
+        let plugin = registry.get_plugin_by_name("json").unwrap();
+        let target_details =
+            prost_types::Any::from_msg(&crate::pbold::BTreeIndexDetails::default()).unwrap();
+        let details = |path: &str, target_index_version: Option<u32>| {
+            let target_details = target_details.clone();
+            prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
+                path: path.to_string(),
+                target_details: Some(target_details),
+                target_data_type: crate::pb::JsonTargetDataType::Utf8 as i32,
+                target_index_version,
+            })
+            .unwrap()
+        };
+
+        let recorded = plugin
+            .recorded_query_domain(&details("p", Some(0)), 0)
+            .unwrap();
+        let legacy_no_version = plugin
+            .recorded_query_domain(&details("p", None), 0)
+            .unwrap();
+        assert_eq!(
+            recorded, legacy_no_version,
+            "an absent target version falls back to the one the build used"
+        );
+
+        let wrap_target = |target| {
+            prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
+                path: "outer".into(),
+                target_details: Some(target),
+                target_data_type: crate::pb::JsonTargetDataType::Utf8 as i32,
+                target_index_version: Some(0),
+            })
+            .unwrap()
+        };
+        let nested = plugin
+            .recorded_query_domain(&wrap_target(details("p", Some(0))), 0)
+            .unwrap();
+        let mut inner =
+            crate::pb::JsonIndexDetails::decode(details("p", None).value.as_slice()).unwrap();
+        inner.target_details.as_mut().unwrap().type_url =
+            "https://types.example/LANCE.INDEX.PB.btreeindexdetails".into();
+        let inner = prost_types::Any::from_msg(&inner).unwrap();
+        assert_eq!(
+            Some(nested),
+            plugin.recorded_query_domain(&wrap_target(inner), 0),
+        );
+
+        let other_path = plugin
+            .recorded_query_domain(&details("q", Some(0)), 0)
+            .unwrap();
+        assert_ne!(
+            recorded, other_path,
+            "different JSON paths answer different values"
+        );
+
+        let other_target_version = plugin
+            .recorded_query_domain(&details("p", Some(1)), 0)
+            .unwrap();
+        assert_ne!(
+            recorded, other_target_version,
+            "the target's version decides how its keys are read"
+        );
+
+        let other_wrapper_version = plugin
+            .recorded_query_domain(&details("p", Some(0)), 1)
+            .unwrap();
+        assert_ne!(
+            recorded, other_wrapper_version,
+            "the wrapper's version decides its row domain"
+        );
+
+        let zone_map_details = prost_types::Any::from_msg(&crate::pbold::ZoneMapIndexDetails {
+            rows_per_zone: Some(128),
+            use_seeds: Some(false),
+            has_null_bitmap: Some(false),
+        })
+        .unwrap();
+        let other_target_kind = plugin
+            .recorded_query_domain(
+                &prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
+                    path: "p".to_string(),
+                    target_details: Some(zone_map_details),
+                    target_data_type: crate::pb::JsonTargetDataType::Utf8 as i32,
+                    target_index_version: Some(0),
+                })
+                .unwrap(),
+                0,
+            )
+            .unwrap();
+        assert_ne!(
+            recorded, other_target_kind,
+            "different target kinds answer a predicate differently"
+        );
+    }
+
     #[test]
     fn test_json_query_parser_forwards_target_details() {
         let registry = IndexPluginRegistry::with_default_plugins();
@@ -2335,9 +2945,9 @@ mod tests {
         })
         .unwrap();
         let index_details = prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
-            path: "$.value".to_string(),
+            path: "value".to_string(),
             target_details: Some(target_details),
-            target_data_type: crate::pb::JsonTargetDataType::Unspecified as i32,
+            target_data_type: crate::pb::JsonTargetDataType::Utf8 as i32,
             target_index_version: None,
         })
         .unwrap();
@@ -2353,7 +2963,7 @@ mod tests {
         };
         assert_eq!(search.index_type, "ZoneMap");
         let query = search.query.as_any().downcast_ref::<JsonQuery>().unwrap();
-        assert_eq!(query.path(), "$.value");
+        assert_eq!(query.path(), "value");
         assert!(matches!(
             query
                 .target_query()
@@ -2380,7 +2990,7 @@ mod tests {
         })
         .unwrap();
         let index_details = prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
-            path: "$.value".to_string(),
+            path: "value".to_string(),
             target_details: Some(target_details),
             target_data_type: crate::pb::JsonTargetDataType::Unspecified as i32,
             target_index_version: None,
@@ -2395,142 +3005,301 @@ mod tests {
         );
     }
 
-    // Note: The old test_detect_json_value_type test has been removed as we now use
-    // JSONB's inherent type information instead of string-based type detection
-
-    #[tokio::test]
-    async fn test_json_extract_with_type_info() {
-        use arrow_array::{LargeBinaryArray, UInt64Array};
-        use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
-        use futures::stream;
-
-        // Create test JSONB data
-        let json_data = vec![
-            r#"{"name": "Alice", "age": 30, "active": true}"#,
-            r#"{"name": "Bob", "age": 25, "active": false}"#,
-            r#"{"name": "Charlie", "age": 35, "active": true}"#,
-        ];
-
-        // Convert JSON strings to JSONB binary format
-        let mut jsonb_values = Vec::new();
-        for json_str in &json_data {
-            let owned_jsonb: lance_jsonb::OwnedJsonb = json_str.parse().unwrap();
-            jsonb_values.push(Some(owned_jsonb.to_vec()));
-        }
-
-        // Create test batch with JSONB data
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(VALUE_COLUMN_NAME, DataType::LargeBinary, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
-        ]));
-
-        let jsonb_array = LargeBinaryArray::from(
-            jsonb_values
-                .iter()
-                .map(|v| v.as_deref())
-                .collect::<Vec<_>>(),
-        );
-        let row_ids = UInt64Array::from(vec![1, 2, 3]);
-
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(jsonb_array) as ArrayRef,
-                Arc::new(row_ids) as ArrayRef,
-            ],
+    fn json_inference_batch(doc: &str, row: u64) -> RecordBatch {
+        let jsonb: lance_jsonb::OwnedJsonb = doc.parse().unwrap();
+        record_batch!(
+            (VALUE_COLUMN_NAME, LargeBinary, [jsonb.to_vec().as_slice()]),
+            (ROW_ID, UInt64, [row]),
+            (
+                ROW_ADDR,
+                UInt64,
+                [u64::from(RowAddress::new_from_parts(3, row as u32))]
+            )
         )
-        .unwrap();
+        .unwrap()
+    }
 
-        let stream = Box::pin(RecordBatchStreamAdapter::new(
-            schema.clone(),
-            stream::iter(vec![Ok(batch)]),
-        )) as SendableRecordBatchStream;
-
-        // Test type inference for integer field
-        let (_result_stream, inferred_type) =
-            JsonIndexPlugin::extract_json_with_type_info(stream, "$.age".to_string())
-                .await
-                .unwrap();
-
-        assert_eq!(inferred_type, DataType::Int64);
-
-        // Create new test stream for boolean field
-        let batch2 = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(LargeBinaryArray::from(vec![
-                    json_data[0]
-                        .parse::<lance_jsonb::OwnedJsonb>()
-                        .ok()
-                        .map(|j| j.to_vec())
-                        .as_deref(),
-                    json_data[1]
-                        .parse::<lance_jsonb::OwnedJsonb>()
-                        .ok()
-                        .map(|j| j.to_vec())
-                        .as_deref(),
-                    json_data[2]
-                        .parse::<lance_jsonb::OwnedJsonb>()
-                        .ok()
-                        .map(|j| j.to_vec())
-                        .as_deref(),
-                ])) as ArrayRef,
-                Arc::new(UInt64Array::from(vec![1, 2, 3])) as ArrayRef,
-            ],
-        )
-        .unwrap();
-
-        let stream2 = Box::pin(RecordBatchStreamAdapter::new(
-            schema.clone(),
-            stream::iter(vec![Ok(batch2)]),
-        )) as SendableRecordBatchStream;
-
-        // Test type inference for boolean field
-        let (_, inferred_type) =
-            JsonIndexPlugin::extract_json_with_type_info(stream2, "$.active".to_string())
-                .await
-                .unwrap();
-
-        assert_eq!(inferred_type, DataType::Boolean);
-
-        // Create test stream for string field
-        let batch3 = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(LargeBinaryArray::from(vec![
-                    json_data[0]
-                        .parse::<lance_jsonb::OwnedJsonb>()
-                        .ok()
-                        .map(|j| j.to_vec())
-                        .as_deref(),
-                    json_data[1]
-                        .parse::<lance_jsonb::OwnedJsonb>()
-                        .ok()
-                        .map(|j| j.to_vec())
-                        .as_deref(),
-                    json_data[2]
-                        .parse::<lance_jsonb::OwnedJsonb>()
-                        .ok()
-                        .map(|j| j.to_vec())
-                        .as_deref(),
-                ])) as ArrayRef,
-                Arc::new(UInt64Array::from(vec![1, 2, 3])) as ArrayRef,
-            ],
-        )
-        .unwrap();
-
-        let stream3 = Box::pin(RecordBatchStreamAdapter::new(
+    fn json_inference_source(
+        batches: impl Iterator<Item = datafusion_common::Result<RecordBatch>> + Send + 'static,
+    ) -> SendableRecordBatchStream {
+        let schema = json_inference_batch("{}", 0).schema();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
             schema,
-            stream::iter(vec![Ok(batch3)]),
-        )) as SendableRecordBatchStream;
+            futures::stream::iter(batches),
+        ));
+        JsonIndexPlugin::extract_json(input, "$.value".to_string()).unwrap()
+    }
 
-        // Test type inference for string field
-        let (_, inferred_type) =
-            JsonIndexPlugin::extract_json_with_type_info(stream3, "$.name".to_string())
+    fn assert_inference_spill_released(runtime: &RuntimeEnv) {
+        let progress = runtime.disk_manager.spilling_progress();
+        assert_eq!(progress.active_files_count, 0);
+        assert_eq!(progress.current_bytes, 0);
+    }
+
+    #[rstest]
+    #[case::empty(None, DataType::Utf8)]
+    #[case::integer(Some(r#"{"value": 30}"#), DataType::Int64)]
+    #[case::boolean(Some(r#"{"value": true}"#), DataType::Boolean)]
+    #[case::string(Some(r#"{"value": "Alice"}"#), DataType::Utf8)]
+    #[tokio::test]
+    async fn test_json_inference_without_spill(
+        #[case] doc: Option<&'static str>,
+        #[case] expected_type: DataType,
+    ) {
+        let runtime = RuntimeEnvBuilder::new().build_arc().unwrap();
+        let source =
+            json_inference_source(doc.into_iter().map(|doc| Ok(json_inference_batch(doc, 0))));
+        let schema = source.schema();
+        let (output, inferred_type) =
+            JsonIndexPlugin::infer_json_type(source, "$.value", 0, runtime.clone())
+                .await
+                .unwrap();
+
+        assert_eq!(inferred_type, expected_type);
+        assert_eq!(output.schema(), schema);
+        assert!(runtime.disk_manager.temp_dir_paths().is_empty());
+        assert_eq!(
+            output.try_collect::<Vec<_>>().await.unwrap().len(),
+            usize::from(doc.is_some()),
+        );
+    }
+
+    #[rstest]
+    #[case::missing_path("{}")]
+    #[case::json_null(r#"{"value": null}"#)]
+    #[tokio::test]
+    async fn test_json_inference_spills_null_prefix(#[case] doc: &'static str) {
+        let runtime = RuntimeEnvBuilder::new().build_arc().unwrap();
+        let mut row_addresses: Vec<Weak<dyn Array>> = Vec::new();
+        let source = json_inference_source((0..64).map(move |row| {
+            row_addresses.retain(|address| address.strong_count() > 0);
+            assert!(
+                row_addresses.len() <= 8,
+                "inference retained too many batches"
+            );
+            let batch = json_inference_batch(doc, row);
+            row_addresses.push(Arc::downgrade(&batch[ROW_ADDR]));
+            Ok(batch)
+        }));
+        let schema = source.schema();
+        let (mut output, inferred_type) =
+            JsonIndexPlugin::infer_json_type(source, "$.value", 2048, runtime.clone())
                 .await
                 .unwrap();
 
         assert_eq!(inferred_type, DataType::Utf8);
+        assert_eq!(output.schema(), schema);
+        assert_eq!(
+            runtime.disk_manager.spilling_progress().active_files_count,
+            1
+        );
+        assert!(runtime.disk_manager.used_disk_space() > 0);
+        let batches = output.by_ref().try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(batches.len(), 64);
+        for (row, batch) in (0..64).zip(batches) {
+            assert_eq!(
+                batch,
+                json_inference_source(std::iter::once(Ok(json_inference_batch(doc, row))))
+                    .try_next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+        }
+        assert_inference_spill_released(&runtime);
+    }
+
+    #[rstest]
+    #[case::memory(64 * 1024, 0)]
+    #[case::spill(2048, 1)]
+    #[tokio::test]
+    async fn test_json_inference_replays_prefix_before_typed_batch_and_tail(
+        #[case] memory_limit: usize,
+        #[case] expected_spills: usize,
+    ) {
+        let runtime = RuntimeEnvBuilder::new().build_arc().unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polled = polls.clone();
+        let source = json_inference_source((0..19).map(move |row| {
+            polled.fetch_add(1, Ordering::Relaxed);
+            let doc = if row < 16 {
+                "{}".to_string()
+            } else {
+                format!(r#"{{"value": {row}}}"#)
+            };
+            Ok(json_inference_batch(&doc, row))
+        }));
+        let (output, inferred_type) =
+            JsonIndexPlugin::infer_json_type(source, "$.value", memory_limit, runtime.clone())
+                .await
+                .unwrap();
+
+        assert_eq!(inferred_type, DataType::Int64);
+        assert_eq!(polls.load(Ordering::Relaxed), 17);
+        assert_eq!(
+            runtime.disk_manager.spilling_progress().active_files_count,
+            expected_spills
+        );
+        let typed =
+            JsonIndexPlugin::convert_stream_by_type(output, inferred_type, "$.value".to_string())
+                .unwrap();
+        let batches = typed.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(batches.len(), 19);
+        for (row, batch) in (0..19).zip(batches) {
+            let value = (row >= 16).then_some(row as i64);
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(
+                batch[VALUE_COLUMN_NAME]
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+                    .next(),
+                Some(value),
+            );
+            assert_eq!(batch[ROW_ID].as_primitive::<UInt64Type>().value(0), row);
+            let addr = u64::from(RowAddress::new_from_parts(3, row as u32));
+            assert_eq!(batch[ROW_ADDR].as_primitive::<UInt64Type>().value(0), addr);
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), 19);
+        assert_inference_spill_released(&runtime);
+    }
+
+    #[tokio::test]
+    async fn test_json_inference_dropping_replay_releases_oversize_batch_spill() {
+        let runtime = RuntimeEnvBuilder::new().build_arc().unwrap();
+        let source = json_inference_source(std::iter::once(Ok(json_inference_batch("{}", 0))));
+        let (mut output, inferred_type) =
+            JsonIndexPlugin::infer_json_type(source, "$.value", 1, runtime.clone())
+                .await
+                .unwrap();
+        assert_eq!(inferred_type, DataType::Utf8);
+        assert_eq!(
+            runtime.disk_manager.spilling_progress().active_files_count,
+            1
+        );
+        assert!(output.try_next().await.unwrap().is_some());
+        assert!(runtime.disk_manager.used_disk_space() > 0);
+
+        drop(output);
+        assert_inference_spill_released(&runtime);
+    }
+
+    #[rstest]
+    #[case::array(r#"{"value":[]}"#, "Array")]
+    #[case::object(r#"{"value":{}}"#, "Object")]
+    #[tokio::test]
+    async fn test_json_inference_rejects_containers_after_spill(
+        #[case] doc: &str,
+        #[case] json_type: &str,
+    ) {
+        let runtime = RuntimeEnvBuilder::new().build_arc().unwrap();
+        let source = json_inference_source(
+            [
+                Ok(json_inference_batch("{}", 0)),
+                Ok(json_inference_batch(doc, 1)),
+            ]
+            .into_iter(),
+        );
+        let error = JsonIndexPlugin::infer_json_type(source, "$.value", 0, runtime.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("JSON path '$.value' with JSON type {json_type}"))
+        );
+        assert!(!runtime.disk_manager.temp_dir_paths().is_empty());
+        assert_inference_spill_released(&runtime);
+    }
+
+    #[rstest]
+    #[case::input(1024 * 1024, "inference input failed")]
+    #[case::quota(1, "exceeded the allowable limit")]
+    #[tokio::test]
+    async fn test_json_inference_spill_errors_release_file(
+        #[case] quota: u64,
+        #[case] expected: &str,
+    ) {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_max_temp_directory_size(quota),
+            )
+            .build_arc()
+            .unwrap();
+        let disk = runtime.disk_manager.clone();
+        let source =
+            json_inference_source(std::iter::once(Ok(json_inference_batch("{}", 0))).chain(
+                std::iter::once_with(move || {
+                    assert_eq!(disk.spilling_progress().active_files_count, 1);
+                    assert!(disk.used_disk_space() > 0);
+                    Err(DataFusionError::Execution(
+                        "inference input failed".to_string(),
+                    ))
+                }),
+            ));
+        let error = JsonIndexPlugin::infer_json_type(source, "$.value", 0, runtime.clone())
+            .await
+            .err()
+            .unwrap();
+        if quota == 1 {
+            assert!(matches!(error, Error::Arrow { .. }), "{error}");
+        } else {
+            assert!(matches!(error, Error::Execution { .. }), "{error}");
+        }
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(!runtime.disk_manager.temp_dir_paths().is_empty());
+        assert_inference_spill_released(&runtime);
+    }
+
+    #[test]
+    fn test_json_inference_cancelled_append_releases_spill() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let runtime = RuntimeEnvBuilder::new().build_arc().unwrap();
+                let (started, started_rx) = tokio::sync::oneshot::channel();
+                let (release, release_rx) = std::sync::mpsc::channel::<()>();
+                let source = json_inference_source(
+                    std::iter::once(Ok(json_inference_batch("{}", 0))).chain(std::iter::once_with(
+                        move || {
+                            // Hold the only blocking worker while the second append is queued.
+                            tokio::task::spawn_blocking(move || {
+                                started.send(()).unwrap();
+                                let _ = release_rx.recv();
+                            });
+                            Ok(json_inference_batch("{}", 1))
+                        },
+                    )),
+                );
+                let mut inference = Box::pin(JsonIndexPlugin::infer_json_type(
+                    source,
+                    "$.value",
+                    0,
+                    runtime.clone(),
+                ));
+                tokio::select! {
+                    biased;
+                    _ = &mut inference => panic!("the second append should be queued"),
+                    result = started_rx => result.unwrap(),
+                }
+
+                drop(inference);
+                assert_eq!(
+                    runtime.disk_manager.spilling_progress().active_files_count,
+                    1
+                );
+                assert!(runtime.disk_manager.used_disk_space() > 0);
+                release.send(()).unwrap();
+                // Wait behind the cancelled build's append on the sole blocking worker.
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
+                assert_inference_spill_released(&runtime);
+            });
     }
 
     /// Trains a JSON-path index of `target_index_type` over `json_docs` (fed to the
@@ -3334,7 +4103,7 @@ mod tests {
     #[case::btree("btree", TrainingOrdering::None, &[r#"{"v": 1}"#, r#"{"v": 2}"#], true)]
     #[case::bitmap("bitmap", TrainingOrdering::None, &[r#"{"v": 1}"#, r#"{"v": 2}"#], true)]
     #[case::zonemap("zonemap", TrainingOrdering::Addresses, &[r#"{"v": 1}"#, r#"{"v": 2}"#], true)]
-    #[case::ngram("ngram", TrainingOrdering::None, &[r#"{"v": "alpha"}"#, r#"{"v": "bravo"}"#], false)]
+    #[case::ngram("ngram", TrainingOrdering::None, &[r#"{"v": "alpha"}"#, r#"{"v": "bravo"}"#], true)]
     #[tokio::test]
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
     async fn test_json_index_version_tracks_target_domain(
@@ -3432,13 +4201,17 @@ mod tests {
             prost_types::Any::from_msg(&crate::pbold::BitmapIndexDetails::default()).unwrap();
         let ngram =
             prost_types::Any::from_msg(&crate::pbold::NGramIndexDetails::default()).unwrap();
+        let rtree = prost_types::Any::from_msg(&crate::pb::RTreeIndexDetails::default()).unwrap();
         let zonemap =
             prost_types::Any::from_msg(&crate::pbold::ZoneMapIndexDetails::default()).unwrap();
 
         assert!(wraps_row_addr_domain_target(&json_over(btree.clone())));
         assert!(wraps_row_addr_domain_target(&json_over(bitmap)));
         assert!(wraps_row_addr_domain_target(&json_over(zonemap)));
-        assert!(!wraps_row_addr_domain_target(&json_over(ngram)));
+        // NGram and RTree also moved from row ids to row addresses, so a JSON
+        // wrapper over either must be treated the same as one over BTree.
+        assert!(wraps_row_addr_domain_target(&json_over(ngram)));
+        assert!(wraps_row_addr_domain_target(&json_over(rtree)));
         assert!(!wraps_row_addr_domain_target(&btree));
     }
 
@@ -3660,9 +4433,11 @@ mod tests {
             .search(&json_query, &NoOpMetricsCollector)
             .await
             .unwrap();
+        // Row 2's address is fragment 1, offset 0 (`RowAddress::new_from_parts(1, 0)`),
+        // not the row index 2: `needs_row_addrs` test data is address-domain.
         assert_eq!(
             result,
-            SearchResult::at_most(RowAddrTreeMap::from_iter([2u64])),
+            SearchResult::at_most(RowAddrTreeMap::from_iter([1u64 << 32])),
         );
     }
 }

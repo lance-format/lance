@@ -558,6 +558,7 @@ Currently, Lance supports a growing list of expressions.
 * `IN`
 * `LIKE`, `NOT LIKE`
 * `regexp_match(column, pattern)`
+* `~`, `~*`, `!~`, `!~*` (regular-expression match, `*` for case-insensitive)
 * `any_element(list_column, 'predicate')` (experimental), see [below](#filtering-on-elements-of-a-list-of-structs)
 * `CAST`
 
@@ -761,8 +762,9 @@ ordering of the data will be preserved.
 
 !!! note
 
-    Compaction creates a new version of the table. It does not delete the old
-    version of the table and the files referenced by it.
+    Compaction creates a new version of the table, or two when it both
+    rewrites fragments and repacks columns (see below). It does not delete the
+    old versions of the table and the files referenced by them.
 
 === "Python"
 
@@ -814,6 +816,44 @@ Run `compact_files()` before `optimize_indices()` or index rebuilds so Lance can
 secondary indices against the compacted fragments (see [Compaction and Rebuilding](indexing.md#compaction-and-rebuilding)).
 If your application needs logical row identifiers that remain constant across updates and compaction,
 enable [Stable Row IDs](row_ids.md).
+
+#### Repack columns
+
+Each `add_columns` backfill gives every fragment one more data file, and no
+compaction trigger counts data files, so those files pile up and slow down
+scans and random reads. Compaction can repack a fragment's columns into
+fewer data files instead. A repack moves no rows, so fragment ids, row
+addresses, deletions, data overlays and index coverage stay as they are.
+
+Repacking is off by default. Set `max_data_files_per_fragment`, as a
+`compact_files` argument or as the table config key
+`lance.compaction.max_data_files_per_fragment`, to repack a fragment that holds
+its columns in more files than this. The file count is the only thing that
+triggers a repack.
+
+`scope` limits a run to one kind of work: `"rewrite_fragments"`,
+`"repack_columns"`, or `"all"` (the default). `scope="repack_columns"` is
+refused without `max_data_files_per_fragment` or with the `force_binary_copy`
+compaction mode, since such a run could plan nothing. Repack tasks come after
+the rewrite tasks, so `max_source_fragments`, `max_source_rows` and
+`max_source_bytes` reach them only once the rewrites fit; use
+`scope="repack_columns"` to budget repacks on their own.
+
+```python
+dataset.optimize.compact_files(max_data_files_per_fragment=2)
+
+# Only repack.
+dataset.optimize.compact_files(max_data_files_per_fragment=1, scope="repack_columns")
+
+# Per fragment: live data files, file sizes, fields per file, dead-slot ratio,
+# overlay count.
+dataset.stats.column_layout_stats()
+```
+
+A repack only merges files it can empty. Files holding a blob column, a column
+only partly present in the fragment, or spilled row lineage stay as they are,
+so a fragment can stay above the limit. Fragments with legacy (V1) data files
+are not repacked.
 
 ### Cleanup old versions
 
@@ -910,9 +950,10 @@ Existing cleanup calls and defaults continue to work. The single-window shorthan
 `older_than=timedelta(days=7), keep_one=KeepOne(timedelta(days=1), timedelta(days=2))`
 is also supported. Do not combine `policy` with `older_than` or `keep_one`.
 
-Rust uses `cleanup::retention::CleanupPolicy::new(Vec<CleanupRule>)` through
-`.with_retention_policy(...)`; the legacy `cleanup::CleanupPolicy` remains
-available for version and file-cleanup filters. Java accepts
+Rust uses `cleanup::RetentionPolicy::new(Vec<CleanupRule>)` through
+`.with_retention_policy(...)`; the old `cleanup::retention::CleanupPolicy`
+name remains as a deprecated alias. The dataset-level `cleanup::CleanupPolicy`
+remains available for version and file-cleanup filters. Java accepts
 `dataset.cleanup(new CleanupPolicy(rules))`, using
 `CleanupRule.keepOne(perInterval, olderThan)` and
 `CleanupRule.removeAll(olderThan)`. Existing native policy filters still apply.
@@ -1071,6 +1112,14 @@ write path entirely, avoiding any impact to write latency, but requires setting
 up and maintaining additional infrastructure.
 
 ## Choosing a data file version
+
+When writing 2.2 files, Lance can try a bounded dictionary for scalar pages
+whose sample contains repeats but predicts too many distinct values. This can
+reduce the size of interleaved categorical and numeric columns. The writer
+limits each extra attempt to 16,384 entries and 512 KiB of distinct value data,
+with up to four simultaneous attempts per process. Set
+`LANCE_ENCODING_BOUNDED_DICT=0` in each writer process to skip these extra
+attempts. Existing files use the encoding selected when they were written.
 
 `data_storage_version` selects the format of newly written data files. For an
 existing V2 dataset, an operation can select `"2.0"`, `"2.1"`, `"2.2"`, or `"2.3"`

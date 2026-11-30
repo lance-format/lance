@@ -35,6 +35,7 @@ use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::Fragment;
+use lance_table::utils::stream::ReadBatchFut;
 use log::debug;
 use tracing::Instrument;
 
@@ -46,6 +47,7 @@ use crate::dataset::scanner::{
 };
 use crate::datatypes::Schema;
 
+use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
 use super::utils::{
     IoMetrics, buffered_fragment_opens, estimated_bytes_per_row, estimated_total_byte_size,
@@ -137,6 +139,7 @@ pub struct LanceStream {
     projection: Arc<Schema>,
 
     config: LanceScanConfig,
+    fragment_id_column: Option<FragmentIdColumn>,
 
     scan_metrics: ScanMetrics,
 
@@ -173,10 +176,19 @@ impl LanceStream {
         config: LanceScanConfig,
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
+        fragment_id_column: Option<FragmentIdColumn>,
     ) -> Result<Self> {
         let version = dataset.manifest().data_storage_format.lance_file_format();
         crate::dataset::versions::create_scan_stream(
-            version, dataset, fragments, offsets, projection, config, metrics, partition,
+            version,
+            dataset,
+            fragments,
+            offsets,
+            projection,
+            config,
+            metrics,
+            partition,
+            fragment_id_column,
         )
     }
 
@@ -222,7 +234,7 @@ impl LanceStream {
         } else {
             projection.clone()
         };
-        let io_parallelism = dataset.object_store.io_parallelism();
+        let io_parallelism = dataset.table_state.object_store.io_parallelism();
         // First, use the value specified by the user in the call
         // Second, use the default from the environment variable, if specified
         // Finally, use a default based on the io_parallelism
@@ -246,11 +258,15 @@ impl LanceStream {
             frag_parallelism
         );
 
+        let table = Arc::new(dataset.table_view().to_table());
         let mut file_fragments = fragments
             .iter()
-            .map(|fragment| FileFragment::new(dataset.clone(), fragment.clone()))
             .map(|fragment| FragmentWithRange {
-                fragment,
+                fragment: FileFragment::from_table(
+                    dataset.clone(),
+                    table.clone(),
+                    fragment.clone(),
+                ),
                 range: None,
             })
             .collect::<Vec<_>>();
@@ -298,7 +314,7 @@ impl LanceStream {
         }
 
         let scan_scheduler = ScanScheduler::new(
-            dataset.object_store.clone(),
+            dataset.table_state.object_store.clone(),
             SchedulerConfig::new(config.io_buffer_size),
         );
         // Shared for this scan so every base file reuses one scheduler per base
@@ -434,6 +450,7 @@ impl LanceStream {
             inner_stream,
             projection,
             config,
+            fragment_id_column: None,
             scan_metrics,
             scan_scheduler: Some(scan_scheduler_clone),
         })
@@ -448,6 +465,7 @@ impl LanceStream {
         config: LanceScanConfig,
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
+        fragment_id_column: Option<FragmentIdColumn>,
     ) -> Result<Self> {
         let scan_metrics = ScanMetrics::new(metrics, partition);
         let timer = scan_metrics.baseline_metrics.elapsed_compute().timer();
@@ -464,38 +482,57 @@ impl LanceStream {
             fragment_readahead, batch_readahead
         );
 
+        let table = Arc::new(dataset.table_view().to_table());
         let file_fragments = fragments
             .iter()
-            .map(|fragment| FileFragment::new(dataset.clone(), fragment.clone()))
+            .map(|fragment| {
+                FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone())
+            })
             .collect::<Vec<_>>();
 
+        let readers = buffered_fragment_opens(
+            stream::iter(file_fragments),
+            fragment_readahead,
+            move |file_fragment| {
+                let fragment_id = file_fragment.id();
+                let reader = open_file(
+                    file_fragment,
+                    project_schema.clone(),
+                    FragReadConfig::default()
+                        .with_row_id(config.with_row_id)
+                        .with_row_address(config.with_row_address)
+                        .with_row_last_updated_at_version(config.with_row_last_updated_at_version)
+                        .with_row_created_at_version(config.with_row_created_at_version),
+                    config.with_make_deletions_null,
+                    None,
+                );
+                async move { Ok((reader.await?, fragment_id)) }
+            },
+        );
+        let source_column = fragment_id_column.clone();
+        let tasks = readers.and_then(move |(reader, fragment_id)| {
+            let source_column = source_column.clone();
+            async move {
+                let tasks = reader.read_all(config.batch_size as u32).await?;
+                let tasks: BoxStream<'static, lance_core::Result<ReadBatchFut>> =
+                    if let Some(column) = source_column {
+                        tasks
+                            .map(move |task| {
+                                let column = column.clone();
+                                Ok(task
+                                    .and_then(move |batch| async move {
+                                        column.add_to_batch(&batch, fragment_id)
+                                    })
+                                    .boxed())
+                            })
+                            .boxed()
+                    } else {
+                        tasks.map(Ok).boxed()
+                    };
+                Ok(tasks)
+            }
+        });
         let batches = if config.ordered_output {
-            let readers = buffered_fragment_opens(
-                stream::iter(file_fragments),
-                fragment_readahead,
-                move |file_fragment| {
-                    open_file(
-                        file_fragment,
-                        project_schema.clone(),
-                        FragReadConfig::default()
-                            .with_row_id(config.with_row_id)
-                            .with_row_address(config.with_row_address)
-                            .with_row_last_updated_at_version(
-                                config.with_row_last_updated_at_version,
-                            )
-                            .with_row_created_at_version(config.with_row_created_at_version),
-                        config.with_make_deletions_null,
-                        None,
-                    )
-                },
-            );
-            let tasks = readers.and_then(move |reader| async move {
-                reader
-                    .read_all(config.batch_size as u32)
-                    .await
-                    .map(|task_stream| task_stream.map(Ok))
-                    .map_err(DataFusionError::from)
-            });
             tasks
                 // We must be waiting to finish a file before moving onto thenext. That's an issue.
                 .try_flatten()
@@ -504,32 +541,6 @@ impl LanceStream {
                 .stream_in_current_span()
                 .boxed()
         } else {
-            let readers = buffered_fragment_opens(
-                stream::iter(file_fragments),
-                fragment_readahead,
-                move |file_fragment| {
-                    open_file(
-                        file_fragment,
-                        project_schema.clone(),
-                        FragReadConfig::default()
-                            .with_row_id(config.with_row_id)
-                            .with_row_address(config.with_row_address)
-                            .with_row_last_updated_at_version(
-                                config.with_row_last_updated_at_version,
-                            )
-                            .with_row_created_at_version(config.with_row_created_at_version),
-                        config.with_make_deletions_null,
-                        None,
-                    )
-                },
-            );
-            let tasks = readers.and_then(move |reader| async move {
-                reader
-                    .read_all(config.batch_size as u32)
-                    .await
-                    .map(|task_stream| task_stream.map(Ok))
-                    .map_err(DataFusionError::from)
-            });
             // When we flatten the streams (one stream per fragment), we allow
             // `fragment_readahead` stream to be read concurrently.
             tasks
@@ -548,6 +559,7 @@ impl LanceStream {
             inner_stream,
             projection,
             config,
+            fragment_id_column,
             scan_metrics,
             scan_scheduler: None,
         })
@@ -584,6 +596,9 @@ impl RecordBatchStream for LanceStream {
             schema = schema
                 .try_with_column((*lance_core::ROW_CREATED_AT_VERSION_FIELD).clone())
                 .unwrap();
+        }
+        if let Some(column) = &self.fragment_id_column {
+            schema = column.add_to_schema(&schema);
         }
         Arc::new(schema)
     }
@@ -648,6 +663,7 @@ pub struct LanceScanExec {
     bytes_per_row: Option<f64>,
     properties: Arc<PlanProperties>,
     config: LanceScanConfig,
+    fragment_id_column: Option<FragmentIdColumn>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -709,6 +725,7 @@ impl LanceScanExec {
             output_schema: self.output_schema.clone(),
             properties: self.properties.clone(),
             config: self.config.clone(),
+            fragment_id_column: self.fragment_id_column.clone(),
             // Shared: the rewritten node stands in for this one, so execution
             // must report through the metrics handle the caller already holds.
             metrics: self.metrics.clone(),
@@ -721,6 +738,17 @@ impl LanceScanExec {
         range: Option<Range<u64>>,
         projection: Arc<Schema>,
         config: LanceScanConfig,
+    ) -> Self {
+        Self::new_with_fragment_id(dataset, fragments, range, projection, config, None)
+    }
+
+    pub(crate) fn new_with_fragment_id(
+        dataset: Arc<Dataset>,
+        fragments: Arc<Vec<Fragment>>,
+        range: Option<Range<u64>>,
+        projection: Arc<Schema>,
+        config: LanceScanConfig,
+        fragment_id_column: Option<FragmentIdColumn>,
     ) -> Self {
         let output_projection =
             crate::dataset::blob::public_blob_v2_binary_output_schema(projection.as_ref());
@@ -744,6 +772,9 @@ impl LanceScanExec {
                 .try_with_column((*lance_core::ROW_CREATED_AT_VERSION_FIELD).clone())
                 .unwrap();
         }
+        if let Some(column) = &fragment_id_column {
+            output_schema = column.add_to_schema(&output_schema);
+        }
         let output_schema = Arc::new(output_schema);
         let bytes_per_row = estimated_bytes_per_row(
             output_schema.as_ref(),
@@ -766,6 +797,7 @@ impl LanceScanExec {
             bytes_per_row,
             properties,
             config,
+            fragment_id_column,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -845,10 +877,18 @@ impl ExecutionPlan for LanceScanExec {
             ..self.config.clone()
         };
         let metrics = self.metrics.clone();
+        let fragment_id_column = self.fragment_id_column.clone();
 
         let lance_fut_stream = stream::once(async move {
             LanceStream::try_new(
-                dataset, fragments, range, projection, config, &metrics, partition,
+                dataset,
+                fragments,
+                range,
+                projection,
+                config,
+                &metrics,
+                partition,
+                fragment_id_column,
             )
         });
         let lance_stream = lance_fut_stream.try_flatten();
@@ -863,9 +903,10 @@ impl ExecutionPlan for LanceScanExec {
             && !self.config.with_make_deletions_null;
         let measured_stream = column_width::measuring(
             lance_stream.boxed(),
-            self.dataset.metadata_cache.clone(),
+            self.dataset.table_state.metadata_cache.clone(),
             self.dataset.manifest().version,
             self.dataset
+                .table_state
                 .manifest_location
                 .e_tag
                 .clone()
@@ -1337,6 +1378,7 @@ mod tests {
         let name: &arrow_schema::Schema = &schema;
         let name = name.field_with_name("name").unwrap();
         let generation = dataset
+            .table_state
             .manifest_location
             .e_tag
             .as_deref()
@@ -1349,7 +1391,12 @@ mod tests {
         };
 
         assert!(
-            dataset.metadata_cache.get_with_key(&key).await.is_none(),
+            dataset
+                .table_state
+                .metadata_cache
+                .get_with_key(&key)
+                .await
+                .is_none(),
             "nothing is measured before the scan runs"
         );
 
@@ -1365,7 +1412,7 @@ mod tests {
         let emitted: usize = batches.iter().map(|batch| batch.num_rows()).sum();
         assert_eq!(emitted, 100, "fixture no longer emits what it claims");
 
-        let measured = dataset.metadata_cache.get_with_key(&key).await;
+        let measured = dataset.table_state.metadata_cache.get_with_key(&key).await;
         let width = measured.expect("the drained scan must record a width").0;
         assert!(
             width > 0.0,
@@ -1415,9 +1462,9 @@ mod tests {
         };
         let resolve = || {
             column_width::resolve(
-                &dataset.metadata_cache,
+                &dataset.table_state.metadata_cache,
                 dataset.version().version,
-                dataset.manifest_location.e_tag.as_deref(),
+                dataset.table_state.manifest_location.e_tag.as_deref(),
                 [name].into_iter(),
             )
         };
@@ -1508,9 +1555,9 @@ mod tests {
         let _: Vec<_> = stream.try_collect().await.unwrap();
 
         let measured = column_width::resolve(
-            &dataset.metadata_cache,
+            &dataset.table_state.metadata_cache,
             version,
-            dataset.manifest_location.e_tag.as_deref(),
+            dataset.table_state.manifest_location.e_tag.as_deref(),
             build().schema().fields().iter().map(|f| f.as_ref()),
         )
         .await;

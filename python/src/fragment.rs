@@ -244,6 +244,20 @@ impl FileFragment {
         })
     }
 
+    /// On-disk bytes for each current-schema field, as ``(field_id, bytes)``
+    /// sorted by field id.
+    ///
+    /// Fields with no bytes in this fragment are included as ``0``. Dropped
+    /// ids and tombstoned slots are omitted. A field stored in more than one
+    /// data file is reported once, with the sizes added together.
+    fn storage_stats(&self) -> PyResult<Vec<(u32, u64)>> {
+        // Release the GIL before waiting. A Python namespace refreshes expired
+        // credentials on a worker via `Python::attach`; holding the GIL here
+        // deadlocks that refresh and the call never returns.
+        rt().block_on(None, self.fragment.storage_stats())?
+            .infer_error()
+    }
+
     #[pyo3(signature=(columns=None, with_row_address=None))]
     fn open_session(
         self_: PyRef<'_, Self>,
@@ -275,19 +289,32 @@ impl FileFragment {
     #[pyo3(signature=(row_indices, columns=None))]
     fn take<'py>(
         self_: PyRef<'py, Self>,
-        row_indices: Vec<usize>,
+        row_indices: Vec<u64>,
         columns: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        // Fragment offsets are u32; reject larger values instead of letting
+        // them wrap around to a different, valid row.
+        let indices = row_indices
+            .iter()
+            .map(|&offset| {
+                u32::try_from(offset).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "Fragment offset {offset} is out of range (maximum is {})",
+                        u32::MAX
+                    ))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+
         let dataset_schema = self_.fragment.dataset().schema();
         let projection = if let Some(columns) = columns {
             dataset_schema
-                .project(&columns)
+                .project_preserve_system_columns(&columns)
                 .map_err(|e| PyIOError::new_err(e.to_string()))?
         } else {
             dataset_schema.clone()
         };
 
-        let indices = row_indices.iter().map(|v| *v as u32).collect::<Vec<_>>();
         let fragment = self_.fragment.clone();
         let batch = rt()
             .spawn(Some(self_.py()), async move {
@@ -634,8 +661,8 @@ impl FileFragment {
     /// scan), avoiding a redundant predicate evaluation.
     fn delete_rows(&self, offsets: Vec<u32>) -> PyResult<Option<Self>> {
         let old_fragment = self.fragment.clone();
-        // The core deletion path only errors once the deletion count reaches
-        // physical_rows, so out-of-range offsets must be rejected here.
+        // The core deletion path also rejects out-of-range offsets; checking
+        // here gives a message that names the offending offset.
         let updated_fragment = rt()
             .block_on(None, async {
                 let physical_rows = old_fragment.physical_rows().await?;
@@ -862,7 +889,7 @@ pub struct PyDeletionFile(pub DeletionFile);
 #[pymethods]
 impl PyDeletionFile {
     #[new]
-    #[pyo3(signature = (read_version, id, file_type, num_deleted_rows, base_id=None, inline=None))]
+    #[pyo3(signature = (read_version, id, file_type, num_deleted_rows, base_id=None, inline=None, path=None))]
     fn new(
         read_version: u64,
         id: u64,
@@ -870,6 +897,7 @@ impl PyDeletionFile {
         num_deleted_rows: usize,
         base_id: Option<u32>,
         inline: Option<Vec<u8>>,
+        path: Option<String>,
     ) -> PyResult<Self> {
         let inline = inline.map(bytes::Bytes::from);
         let file_type = match file_type {
@@ -882,14 +910,19 @@ impl PyDeletionFile {
                 )));
             }
         };
-        Ok(Self(DeletionFile {
+        let deletion_file = DeletionFile {
             read_version,
             id,
             file_type,
             num_deleted_rows: Some(num_deleted_rows),
             base_id,
+            path,
             inline,
-        }))
+        };
+        deletion_file
+            .validate_location()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self(deletion_file))
     }
 
     fn asdict(slf: PyRef<'_, Self>) -> PyResult<Bound<'_, PyDict>> {
@@ -903,6 +936,7 @@ impl PyDeletionFile {
             slf.0.num_deleted_rows,
         )?;
         dict.set_item(intern!(slf.py(), "base_id"), slf.0.base_id)?;
+        dict.set_item(intern!(slf.py(), "path"), &slf.0.path)?;
         // A list of ints rather than bytes, so the dict stays JSON-serializable.
         let inline = match &slf.0.inline {
             Some(bytes) => PyList::new(slf.py(), bytes.iter().copied())?
@@ -951,6 +985,12 @@ impl PyDeletionFile {
     #[getter]
     fn base_id(&self) -> &Option<u32> {
         &self.0.base_id
+    }
+
+    /// The stored relative deletion file path when explicitly set, else None.
+    #[getter]
+    fn stored_path(&self) -> Option<&str> {
+        self.0.path.as_deref()
     }
 
     /// The serialized deletion bitmap when it is stored in the manifest, else None.

@@ -6,16 +6,16 @@
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index::scalar::RowAddrTranslator;
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
 use async_trait::async_trait;
-use futures::StreamExt;
-use futures::future::try_join_all;
 use futures::stream::{self, BoxStream};
+use futures::{Stream, StreamExt, TryStreamExt};
 use lance_core::deepsize::{Context, DeepSizeOf};
-use lance_core::{Error, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index::metrics::MetricsCollector;
 use lance_index::scalar::{
     AnyQuery, CreatedIndex, ScalarIndex, SearchOptions, SearchResult, UpdateCriteria,
@@ -27,9 +27,9 @@ use roaring::RoaringBitmap;
 use serde_json::json;
 
 use crate::dataset::Dataset;
-use crate::index::scalar::fetch_index_details;
+use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::scalar::{fetch_index_details, index_details_type_matches};
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
-use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
 
 /// Query-time view that exposes several physical scalar index segments as a single [`ScalarIndex`].
 ///
@@ -45,9 +45,10 @@ use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
 /// containing `AtLeast` results yields `AtLeast`. Combining `AtMost` and `AtLeast` segments in
 /// the same query is not supported.
 ///
-/// Under stable row ids each segment's row-id hits (and lookup matches) are restricted to
-/// the live rows currently stored in its own fragments before the results are combined (see
-/// `SegmentCoverage`).
+/// A segment's files can still hold entries for fragments it no longer covers, so each
+/// segment's hits (and lookup matches) are restricted to the fragments it covers (row-id
+/// segments under stable row ids: to the live rows stored in them) before the results are
+/// combined (see `SegmentCoverage`).
 ///
 /// This is a read-only wrapper. [`ScalarIndex::remap`] and [`ScalarIndex::update`] both return
 /// an error — callers must rebuild the index to consolidate segments before mutating it.
@@ -58,13 +59,88 @@ pub struct LogicalScalarIndex {
     index_type: IndexType,
     segments: Vec<Arc<dyn ScalarIndex>>,
     coverage: Option<SegmentCoverage>,
+    fanout: SegmentFanout,
+}
+
+// Keep original ordinals for coverage and metadata. All local bases share a
+// descriptor budget; remote work can progress while the local lane is full.
+#[derive(Debug, Default, DeepSizeOf)]
+struct SegmentFanout {
+    local: Vec<usize>,
+    remote: Vec<usize>,
+    local_limit: usize,
+}
+
+impl SegmentFanout {
+    async fn resolve<'a>(
+        dataset: &Dataset,
+        indices: impl Iterator<Item = &'a IndexMetadata>,
+    ) -> Result<Self> {
+        let mut plan = Self {
+            local_limit: usize::MAX,
+            ..Self::default()
+        };
+        let mut by_base = HashMap::new();
+        for (i, index) in indices.enumerate() {
+            let limit = match by_base.entry(index.base_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let store = dataset.object_store_for_index(index).await?;
+                    *entry.insert(store.is_local().then(|| store.io_parallelism()))
+                }
+            };
+            if let Some(limit) = limit {
+                plan.local_limit = plan.local_limit.min(limit);
+                plan.local.push(i);
+            } else {
+                plan.remote.push(i);
+            }
+        }
+        Ok(plan)
+    }
+
+    fn run<F: Future>(&self, op: impl Fn(usize) -> F + Copy) -> impl Stream<Item = F::Output> {
+        stream::select(
+            stream::iter(self.local.iter().copied())
+                .map(op)
+                .buffer_unordered(self.local_limit),
+            stream::iter(self.remote.iter().copied())
+                .map(op)
+                .buffer_unordered(self.remote.len().max(1)),
+        )
+    }
+
+    fn lookup<'a>(
+        &self,
+        open: impl Fn(usize) -> Result<BoxStream<'a, Result<RecordBatch>>>,
+    ) -> Result<BoxStream<'a, Result<RecordBatch>>> {
+        let local = self
+            .local
+            .iter()
+            .copied()
+            .map(&open)
+            .collect::<Result<Vec<_>>>()?;
+        let remote = self
+            .remote
+            .iter()
+            .copied()
+            .map(open)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(stream::select(
+            stream::iter(local).flatten_unordered(self.local_limit),
+            stream::select_all(remote),
+        )
+        .boxed())
+    }
 }
 
 impl LogicalScalarIndex {
     /// Merge several already-opened segments of one scalar index into a single
     /// searchable [`ScalarIndex`].
     ///
-    /// Under stable row ids every segment must carry a fragment bitmap (see `SegmentCoverage`).
+    /// With more than one segment, each segment's hits are limited to its coverage, so the
+    /// metadata must come from `dataset`'s own listing (see [`load_named_scalar_segments`]):
+    /// every segment needs a fragment bitmap, and on a tagged history one the listing serves.
     ///
     /// Used internally by `open_named_scalar_index`, and exposed so a
     /// distributed query engine can open an explicit subset of a scalar
@@ -74,6 +150,17 @@ impl LogicalScalarIndex {
         name: String,
         column: String,
         segments: Vec<(IndexMetadata, Arc<dyn ScalarIndex>)>,
+    ) -> Result<Self> {
+        let fanout = SegmentFanout::resolve(dataset, segments.iter().map(|(meta, _)| meta)).await?;
+        Self::with_fanout(dataset, name, column, segments, fanout).await
+    }
+
+    async fn with_fanout(
+        dataset: &Dataset,
+        name: String,
+        column: String,
+        segments: Vec<(IndexMetadata, Arc<dyn ScalarIndex>)>,
+        fanout: SegmentFanout,
     ) -> Result<Self> {
         let Some((_, first)) = segments.first() else {
             return Err(Error::invalid_input(format!(
@@ -101,11 +188,13 @@ impl LogicalScalarIndex {
             )));
         }
 
-        let row_domain = if first.results_are_row_addresses() {
-            SegmentRowDomain::RowAddress
-        } else {
-            SegmentRowDomain::RowId
-        };
+        // Without stable row ids a row id is the row's address.
+        let row_domain =
+            if first.results_are_row_addresses() || !dataset.manifest.uses_stable_row_ids() {
+                SegmentRowDomain::RowAddress
+            } else {
+                SegmentRowDomain::RowId
+            };
         let metadata = segments
             .iter()
             .map(|(metadata, _)| metadata)
@@ -116,6 +205,7 @@ impl LogicalScalarIndex {
             name,
             column,
             index_type,
+            fanout,
             segments: segments.into_iter().map(|(_, segment)| segment).collect(),
             coverage,
         })
@@ -127,6 +217,7 @@ impl DeepSizeOf for LogicalScalarIndex {
         self.name.deep_size_of_children(context)
             + self.column.deep_size_of_children(context)
             + self.segments.deep_size_of_children(context)
+            + self.fanout.deep_size_of_children(context)
             + self
                 .coverage
                 .as_ref()
@@ -154,8 +245,10 @@ impl Index for LogicalScalarIndex {
     }
 
     async fn prewarm(&self) -> Result<()> {
-        try_join_all(self.segments.iter().map(|segment| segment.prewarm())).await?;
-        Ok(())
+        self.fanout
+            .run(|i| self.segments[i].prewarm())
+            .try_collect::<()>()
+            .await
     }
 
     fn index_type(&self) -> IndexType {
@@ -163,15 +256,12 @@ impl Index for LogicalScalarIndex {
     }
 
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
-        let fragment_sets = try_join_all(
-            self.segments
-                .iter()
-                .map(|segment| segment.calculate_included_frags()),
-        )
-        .await?;
+        let mut sets = self
+            .fanout
+            .run(|i| self.segments[i].calculate_included_frags());
         let mut combined = RoaringBitmap::new();
-        for fragment_set in fragment_sets {
-            combined |= fragment_set;
+        while let Some(set) = sets.try_next().await? {
+            combined |= set;
         }
         Ok(combined)
     }
@@ -194,16 +284,19 @@ impl ScalarIndex for LogicalScalarIndex {
         options: SearchOptions,
         metrics: &dyn MetricsCollector,
     ) -> Result<SearchResult> {
-        let results = try_join_all(self.segments.iter().enumerate().map(
-            |(i, segment)| async move {
-                let result = segment.search_with_options(query, options, metrics).await?;
+        let results = self
+            .fanout
+            .run(|i| async move {
+                let result = self.segments[i]
+                    .search_with_options(query, options, metrics)
+                    .await?;
                 match &self.coverage {
                     Some(coverage) => coverage.restrict(i, result).await,
                     None => Ok(result),
                 }
-            },
-        ))
-        .await?;
+            })
+            .try_collect()
+            .await?;
         combine_search_results(results)
     }
 
@@ -212,19 +305,19 @@ impl ScalarIndex for LogicalScalarIndex {
         keys: ArrayRef,
         metrics: &'a dyn MetricsCollector,
     ) -> Result<BoxStream<'a, Result<RecordBatch>>> {
-        let segments = self
-            .segments
-            .iter()
-            .enumerate()
-            .map(|(i, segment)| {
-                let matches = segment.lookup(keys.clone(), metrics)?;
-                Ok(match &self.coverage {
-                    Some(coverage) => coverage.restrict_lookup(i, matches),
-                    None => matches,
-                })
+        // See `lance_index::scalar::lookup_schema`.
+        let row_column = if self.results_are_row_addresses() {
+            ROW_ADDR
+        } else {
+            ROW_ID
+        };
+        self.fanout.lookup(|i| {
+            let matches = self.segments[i].lookup(keys.clone(), metrics)?;
+            Ok(match &self.coverage {
+                Some(coverage) => coverage.restrict_lookup(i, row_column, matches),
+                None => matches,
             })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(stream::select_all(segments).boxed())
+        })
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -315,10 +408,9 @@ fn combine_search_results(results: Vec<SearchResult>) -> Result<SearchResult> {
 }
 
 fn index_intersects_dataset(index: &IndexMetadata, dataset: &Dataset) -> bool {
-    index
-        .fragment_bitmap
-        .as_ref()
-        .is_some_and(|index_bitmap| index_bitmap.intersection_len(&dataset.fragment_bitmap) > 0)
+    index.fragment_bitmap.as_ref().is_some_and(|index_bitmap| {
+        index_bitmap.intersection_len(&dataset.table_state.fragment_bitmap) > 0
+    })
 }
 
 /// List the committed, dataset-intersecting segments of a named scalar index.
@@ -334,7 +426,7 @@ pub async fn load_named_scalar_segments(
     index_name: &str,
 ) -> Result<Vec<IndexMetadata>> {
     let usable_indices = dataset
-        .load_indices_by_name(index_name)
+        .load_indices_with_verified_legacy_json_coverage(index_name)
         .await?
         .into_iter()
         .filter(|index| index_intersects_dataset(index, dataset))
@@ -353,7 +445,7 @@ pub async fn load_named_scalar_segments(
             }
         };
         match &index_type_url {
-            Some(expected) if expected != &segment_type_url => {
+            Some(expected) if !index_details_type_matches(expected, &segment_type_url) => {
                 return Err(Error::invalid_input(format!(
                     "Scalar index '{}' on column '{}' mixes incompatible segment types",
                     index_name, column
@@ -442,6 +534,14 @@ pub async fn open_scalar_index_segments(
                 .is_none_or(|coverage| coverage.intersection_len(fragments) > 0)
         });
     }
+    if metrics.records_index_segments() {
+        metrics.record_index_segments(
+            &indices
+                .iter()
+                .map(|index| index.uuid.to_string())
+                .collect::<Vec<_>>(),
+        );
+    }
     match indices.len() {
         0 => Err(Error::internal(format!(
             "Scanner created plan for index query on index {} for column {} but no usable index exists with that name",
@@ -453,19 +553,33 @@ pub async fn open_scalar_index_segments(
                 .await
         }
         _ => {
-            let segments = try_join_all(indices.iter().map(|index| async move {
-                dataset
-                    .open_scalar_index(column, &index.uuid, metrics)
-                    .await
-            }))
-            .await?;
-
+            let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
+            let mut opened: Vec<_> = fanout
+                .run(|i| {
+                    let index = &indices[i];
+                    async move {
+                        Ok::<_, Error>((
+                            i,
+                            dataset
+                                .open_scalar_index(column, &index.uuid, metrics)
+                                .await?,
+                        ))
+                    }
+                })
+                .try_collect()
+                .await?;
+            opened.sort_unstable_by_key(|(i, _)| *i);
+            let segments = indices
+                .into_iter()
+                .zip(opened.into_iter().map(|(_, s)| s))
+                .collect();
             Ok(Arc::new(
-                LogicalScalarIndex::try_new(
+                LogicalScalarIndex::with_fanout(
                     dataset,
                     index_name.to_string(),
                     column.to_string(),
-                    indices.into_iter().zip(segments).collect(),
+                    segments,
+                    fanout,
                 )
                 .await?,
             ) as Arc<dyn ScalarIndex>)
@@ -501,7 +615,8 @@ mod tests {
     use crate::dataset::WriteParams;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::write::WriteMode;
-    use crate::index::create::CreateIndexBuilder;
+    use crate::dataset::{MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched};
+    use crate::index::{DatasetIndexExt, create::CreateIndexBuilder};
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_data_to_tmp};
 
     use super::*;
@@ -564,10 +679,10 @@ mod tests {
     }
 
     /// A legacy row-id segment still maps a value to a row that an update moved
-    /// out of its fragments, keeping its stable row id. Lookup, like search, must
-    /// not report that row for its old value.
+    /// out of its fragments, keeping its stable row id. Neither search nor lookup
+    /// may report that row for its old value.
     #[tokio::test]
-    async fn test_lookup_drops_rows_moved_out_of_legacy_row_id_segments() {
+    async fn test_search_and_lookup_drop_rows_moved_out_of_legacy_row_id_segments() {
         let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
         let dataset = Dataset::open(&dir.path_str()).await.unwrap();
         let dataset = UpdateBuilder::new(Arc::new(dataset))
@@ -587,6 +702,20 @@ mod tests {
                 .await
                 .unwrap();
         assert!(!logical.results_are_row_addresses());
+        for (value, matches) in [(9, 0), (10, 1)] {
+            let result = logical
+                .search(
+                    &SargableQuery::Equals(ScalarValue::Int32(Some(value))),
+                    &NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                result.row_addrs().selected_rows().len(),
+                Some(matches),
+                "value = {value}"
+            );
+        }
         let keys = Arc::new(arrow_array::Int32Array::from(vec![9, 10]));
         let batches: Vec<RecordBatch> = logical
             .lookup(keys, &NoOpMetricsCollector)
@@ -813,14 +942,213 @@ mod tests {
                 .unwrap();
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.fragment_bitmap.as_ref().clone()
+            dataset.table_state.fragment_bitmap.as_ref().clone()
         );
 
         let combined_bitmap = scalar_index_fragment_bitmap(&dataset, "value", "value_zonemap")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(combined_bitmap, dataset.fragment_bitmap.as_ref().clone());
+        assert_eq!(
+            combined_bitmap,
+            dataset.table_state.fragment_bitmap.as_ref().clone()
+        );
+    }
+
+    #[rstest]
+    #[case::local_source(true)]
+    #[case::local_clone(false)]
+    #[tokio::test]
+    async fn shallow_clone_schedules_segments_on_their_backing_store(
+        #[case] local_source: bool,
+    ) -> Result<()> {
+        let dir = TempStrDir::default();
+        let (source_uri, clone_uri) = if local_source {
+            (dir.as_str(), "memory:///fanout-clone")
+        } else {
+            ("memory:///fanout-source", dir.as_str())
+        };
+        // The memory provider creates a fresh store on open. Give the clone
+        // the same source store when it resolves the inherited index base.
+        let mut params = WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        };
+        if !local_source {
+            #[allow(deprecated)]
+            let store = lance_io::object_store::ObjectStoreParams {
+                object_store: Some((
+                    Arc::new(object_store::memory::InMemory::new()),
+                    lance_io::object_store::uri_to_url(source_uri)?,
+                )),
+                ..Default::default()
+            };
+            params.store_params = Some(store);
+            params.commit_handler = Some(Arc::new(
+                lance_table::io::commit::ConditionalPutCommitHandler,
+            ));
+        }
+        let keys = arrow_array::Int32Array::from(vec![1, 1]);
+        let batch = RecordBatch::try_from_iter([("key", Arc::new(keys) as ArrayRef)])?;
+        let schema = batch.schema();
+        let mut source = Dataset::write(
+            arrow_array::RecordBatchIterator::new([Ok(batch)], schema),
+            source_uri,
+            Some(params),
+        )
+        .await?;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let mut segments = Vec::new();
+        for fragment in source.get_fragments() {
+            segments.push(
+                source
+                    .create_index_builder(&["key"], IndexType::BTree, &params)
+                    .name("key_idx".into())
+                    .fragments(vec![fragment.id() as u32])
+                    .execute_uncommitted()
+                    .await?,
+            );
+        }
+        source
+            .commit_existing_index_segments("key_idx", "key", segments)
+            .await?;
+        let clone = source
+            .shallow_clone(clone_uri, source.version_id(), Some(Default::default()))
+            .await?;
+        let index =
+            open_named_scalar_index(&clone, "key", "key_idx", &NoOpMetricsCollector).await?;
+        let logical = index.as_any().downcast_ref::<LogicalScalarIndex>().unwrap();
+        let plan = &logical.fanout;
+        assert_eq!(clone.table_state.object_store.is_local(), !local_source);
+        if local_source {
+            assert_eq!(plan.local, [0, 1]);
+            assert_eq!(
+                plan.local_limit,
+                source.table_state.object_store.io_parallelism()
+            );
+            assert!(plan.remote.is_empty());
+        } else {
+            assert_eq!(plan.remote, [0, 1]);
+            assert!(plan.local.is_empty());
+        }
+        let hits = index
+            .search(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(1))),
+                &NoOpMetricsCollector,
+            )
+            .await?;
+        assert_eq!(hits.row_addrs().selected_rows().len(), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_lookup_holds_local_slots_until_the_child_stream_finishes() {
+        use futures::FutureExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polled = [const { AtomicUsize::new(0) }; 4];
+        let plan = SegmentFanout {
+            local: vec![0, 1],
+            remote: vec![2, 3],
+            local_limit: 1,
+        };
+        let polled = &polled;
+        let mut lookup = plan
+            .lookup(|i| {
+                Ok(stream::poll_fn(move |_| {
+                    polled[i].fetch_add(1, Ordering::Relaxed);
+                    std::task::Poll::Pending
+                })
+                .boxed())
+            })
+            .unwrap();
+        assert!(lookup.next().now_or_never().is_none());
+        assert!(polled[0].load(Ordering::Relaxed) > 0);
+        assert_eq!(polled[1].load(Ordering::Relaxed), 0);
+        assert!(polled[2].load(Ordering::Relaxed) > 0);
+        assert!(polled[3].load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn test_wide_local_btree_search_and_lookup() -> Result<()> {
+        // Lower only the child test's descriptor limit; sibling tests share this process.
+        #[cfg(unix)]
+        if std::env::var_os("LANCE_TEST_WIDE_BTREE_CHILD").is_none() {
+            const TEST: &str =
+                "index::scalar_logical::tests::test_wide_local_btree_search_and_lookup";
+            let output = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    r#"ulimit -S -n 64 && exec "$0" --exact "$1" --nocapture"#,
+                ])
+                .arg(std::env::current_exe()?)
+                .arg(TEST)
+                .env("LANCE_TEST_WIDE_BTREE_CHILD", "1")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return Ok(());
+        }
+        const SEGMENTS: usize = 96;
+        let dir = TempStrDir::default();
+        let keys =
+            arrow_array::StringArray::from_iter_values((0..1024).map(|i| format!("key-{i:08}")));
+        let batch = RecordBatch::try_from_iter([("key", Arc::new(keys) as ArrayRef)])?;
+        let reader = arrow_array::RecordBatchIterator::new(
+            std::iter::repeat_n(batch.clone(), SEGMENTS).map(Ok),
+            batch.schema(),
+        );
+        let mut dataset = Dataset::write(
+            reader,
+            dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: batch.num_rows(),
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let mut segments = Vec::new();
+        for fragment in dataset.get_fragments() {
+            segments.push(
+                CreateIndexBuilder::new(&mut dataset, &["key"], IndexType::BTree, &params)
+                    .name("key_idx".to_owned())
+                    .fragments(vec![fragment.id() as u32])
+                    .execute_uncommitted()
+                    .await?,
+            );
+        }
+        assert_eq!(segments.len(), SEGMENTS);
+        dataset
+            .commit_existing_index_segments("key_idx", "key", segments)
+            .await?;
+
+        // Each probe starts with a cold session. Every segment contains this key.
+        let key = "key-00000512";
+        let metrics = NoOpMetricsCollector;
+        let open = || async {
+            let dataset = Dataset::open(dir.as_str()).await?;
+            open_named_scalar_index(&dataset, "key", "key_idx", &metrics).await
+        };
+        let hits = open()
+            .await?
+            .search(&SargableQuery::Equals(ScalarValue::from(key)), &metrics)
+            .await?;
+        assert_eq!(
+            hits.row_addrs().selected_rows().len(),
+            Some(SEGMENTS as u64)
+        );
+        let index = open().await?;
+        let keys = Arc::new(arrow_array::StringArray::from(vec![key]));
+        let rows: Vec<_> = index.lookup(keys, &metrics)?.try_collect().await?;
+        assert_eq!(
+            rows.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            SEGMENTS
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -883,7 +1211,7 @@ mod tests {
         assert_eq!(logical.index_type(), IndexType::BTree);
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.fragment_bitmap.as_ref().clone()
+            dataset.table_state.fragment_bitmap.as_ref().clone()
         );
 
         let query = SargableQuery::Equals(ScalarValue::Int32(Some(99)));
@@ -908,7 +1236,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(combined_bitmap, dataset.fragment_bitmap.as_ref().clone());
+        assert_eq!(
+            combined_bitmap,
+            dataset.table_state.fragment_bitmap.as_ref().clone()
+        );
     }
 
     #[tokio::test]
@@ -1194,7 +1525,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            dataset.fragment_bitmap.as_ref().clone()
+            dataset.table_state.fragment_bitmap.as_ref().clone()
         );
 
         let logical =
@@ -1364,7 +1695,7 @@ mod tests {
         );
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.fragment_bitmap.as_ref().clone()
+            dataset.table_state.fragment_bitmap.as_ref().clone()
         );
 
         let query = SargableQuery::Range(
@@ -1461,7 +1792,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let live_frags = dataset.fragment_bitmap.as_ref().clone();
+        let live_frags = dataset.table_state.fragment_bitmap.as_ref().clone();
         assert!(!live_frags.contains(0), "compaction should retire frag 0");
 
         let merged = dataset
@@ -1555,7 +1886,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let live_frags = dataset.fragment_bitmap.as_ref().clone();
+        let live_frags = dataset.table_state.fragment_bitmap.as_ref().clone();
         assert!(!live_frags.contains(0), "compaction should retire frag 0");
 
         let merged = dataset
@@ -1694,7 +2025,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            dataset.fragment_bitmap.as_ref().clone()
+            dataset.table_state.fragment_bitmap.as_ref().clone()
         );
     }
 
@@ -1798,7 +2129,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            dataset.fragment_bitmap.as_ref().clone()
+            dataset.table_state.fragment_bitmap.as_ref().clone()
         );
     }
 
@@ -2173,7 +2504,7 @@ mod tests {
         assert_eq!(committed[0].dataset_version, rebuild_version);
         assert_eq!(
             committed[0].fragment_bitmap.as_ref().unwrap(),
-            dataset.fragment_bitmap.as_ref()
+            dataset.table_state.fragment_bitmap.as_ref()
         );
 
         let logical =
@@ -2660,6 +2991,240 @@ mod tests {
             }
             matches.sort_unstable();
             assert_eq!(matches, vec![(0, true), (1, false)]);
+        }
+    }
+
+    /// Sorted `id`s of the rows matching `filter`, with or without the scalar index.
+    async fn matching_ids(dataset: &Dataset, filter: &str, use_index: bool) -> Vec<i32> {
+        let mut scan = dataset.scan();
+        scan.project(&["id"])
+            .unwrap()
+            .use_scalar_index(use_index)
+            .filter(filter)
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        ids
+    }
+
+    async fn value_idx_coverage(dataset: &Dataset, uuid: uuid::Uuid) -> RoaringBitmap {
+        dataset
+            .load_indices_by_name("value_idx")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|segment| segment.uuid == uuid)
+            .and_then(|segment| segment.fragment_bitmap)
+            .unwrap()
+    }
+
+    /// A `RewriteColumns` merge_insert gives ids 5 (a null) and 6 of fragment 1 new values in
+    /// place: the rows keep their addresses, and the commit takes fragment 1 out of segment
+    /// A's coverage while A's files keep the old entries. Once an optimize indexes fragment 1
+    /// into another segment, the union of coverage spans it again, so only restricting each
+    /// segment to its own coverage keeps A's old entries out of the answer.
+    #[rstest]
+    #[tokio::test]
+    async fn stale_entries_after_in_place_rewrite(
+        #[values(
+            IndexType::BTree,
+            IndexType::Bitmap,
+            IndexType::BloomFilter,
+            IndexType::ZoneMap
+        )]
+        index_type: IndexType,
+        #[values(false, true)] stable_row_ids: bool,
+        #[values(false, true)] append_optimize: bool,
+    ) {
+        let first = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            (
+                "value",
+                Int32,
+                [
+                    Some(0),
+                    None,
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    None,
+                    Some(6),
+                    Some(7)
+                ]
+            ),
+            ("other", Utf8, ["a", "b", "c", "d", "e", "f", "g", "h"])
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(first.clone())], first.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["value"],
+                index_type,
+                Some("value_idx".into()),
+                &ScalarIndexParams::for_builtin(index_type.try_into().unwrap()),
+                false,
+            )
+            .await
+            .unwrap();
+        let segment_a = dataset.load_indices_by_name("value_idx").await.unwrap()[0].uuid;
+        let second = arrow_array::record_batch!(
+            ("id", Int32, [8, 9, 10, 11]),
+            ("value", Int32, [Some(8), None, Some(10), Some(11)]),
+            ("other", Utf8, ["i", "j", "k", "l"])
+        )
+        .unwrap();
+        dataset
+            .append(
+                arrow_array::RecordBatchIterator::new(vec![Ok(second.clone())], second.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset
+                .load_indices_by_name("value_idx")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            value_idx_coverage(&dataset, segment_a).await,
+            RoaringBitmap::from_iter([0, 1])
+        );
+
+        let source =
+            arrow_array::record_batch!(("id", Int32, [5, 6]), ("value", Int32, [500, 600]))
+                .unwrap();
+        let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_owned()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = dataset.as_ref().clone();
+        assert_eq!(
+            dataset
+                .fragments()
+                .iter()
+                .map(|fragment| fragment.id)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "the rewrite patches fragment 1 in place"
+        );
+        assert_eq!(
+            value_idx_coverage(&dataset, segment_a).await,
+            RoaringBitmap::from_iter([0])
+        );
+
+        let options = if append_optimize {
+            OptimizeOptions::append()
+        } else {
+            OptimizeOptions::default()
+        };
+        dataset.optimize_indices(&options).await.unwrap();
+        let segments = dataset.load_indices_by_name("value_idx").await.unwrap();
+        assert_eq!(segments.len(), if append_optimize { 3 } else { 2 });
+        assert_eq!(
+            value_idx_coverage(&dataset, segment_a).await,
+            RoaringBitmap::from_iter([0]),
+            "segment A is left as it was"
+        );
+        assert!(
+            segments.iter().any(|segment| segment.uuid != segment_a
+                && segment.fragment_bitmap.as_ref().unwrap().contains(1)),
+            "another segment indexes fragment 1 again"
+        );
+        assert_eq!(
+            segments[0].results_are_row_addrs(),
+            stable_row_ids || matches!(index_type, IndexType::BloomFilter | IndexType::ZoneMap),
+            "without stable row ids BTree and Bitmap segments are labeled row-id domain"
+        );
+
+        assert_eq!(
+            matching_ids(&dataset, "value IS NULL", true).await,
+            vec![1, 9]
+        );
+        assert_eq!(
+            matching_ids(&dataset, "value = 6", true).await,
+            Vec::<i32>::new()
+        );
+        // Zone map and bloom filter answers are rechecked, so they cannot serve a NOT.
+        let serves_not = matches!(index_type, IndexType::BTree | IndexType::Bitmap);
+        for filter in [
+            "value IS NULL",
+            "NOT (value IS NULL)",
+            "value = 6",
+            "NOT (value = 6)",
+            "value = 600",
+        ] {
+            if serves_not || !filter.starts_with("NOT") {
+                let mut scan = dataset.scan();
+                scan.filter(filter).unwrap();
+                let plan = scan.explain_plan(false).await.unwrap();
+                assert!(plan.contains("@value_idx"), "{filter}: {plan}");
+            }
+            assert_eq!(
+                matching_ids(&dataset, filter, true).await,
+                matching_ids(&dataset, filter, false).await,
+                "{filter}"
+            );
+        }
+
+        if matches!(index_type, IndexType::BTree | IndexType::Bitmap) {
+            let logical =
+                open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+            let keys = Arc::new(arrow_array::Int32Array::from(vec![6, 600]));
+            let batches: Vec<RecordBatch> = logical
+                .lookup(keys, &NoOpMetricsCollector)
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let row_column = if stable_row_ids { ROW_ADDR } else { ROW_ID };
+            assert!(
+                batches
+                    .iter()
+                    .all(|batch| batch.schema().field(1).name() == row_column)
+            );
+            let matches = batches
+                .iter()
+                .flat_map(|batch| {
+                    let key_indices = batch.column(0).as_primitive::<UInt32Type>();
+                    let rows = batch.column(1).as_primitive::<UInt64Type>();
+                    key_indices
+                        .values()
+                        .iter()
+                        .copied()
+                        .zip(rows.values().iter().copied())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                matches,
+                vec![(1, u64::from(RowAddress::new_from_parts(1, 2)))]
+            );
         }
     }
 }

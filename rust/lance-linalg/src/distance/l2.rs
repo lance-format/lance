@@ -13,13 +13,11 @@ use argminmax::ArgMinMax;
 use arrow_array::{Array, FixedSizeListArray, Float32Array};
 use half::{bf16, f16};
 use lance_core::deepsize::DeepSizeOf;
-use lance_core::utils::cpu::SIMD_SUPPORT;
 use num_traits::{AsPrimitive, Num};
 
 use crate::distance::{
-    BatchKernel, HALF_KERNELS_COMPILED, HalfBackend, HalfType, PairKernel,
-    U8_U32_ACCUMULATOR_MAX_LEN, assert_batch_output_layout, assert_equal_lengths, half_backend,
-    x86_half_features,
+    BatchKernel, PairKernel, U8_U32_ACCUMULATOR_MAX_LEN, assert_batch_output_layout,
+    assert_equal_lengths,
 };
 
 /// Calculate the L2 distance between two vectors.
@@ -48,6 +46,15 @@ pub trait L2: Num {
     /// `x.len() != dimension`, if `batch.len()` is not a multiple of
     /// `dimension`, or if `output.len() != batch.len() / dimension`.
     fn l2_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = Self::l2(x, y);
+        }
+    }
+
+    /// Score a batch with the rounding of the pair kernel, including on hosts
+    /// where the throughput-oriented batch kernel selects another SIMD tier.
+    fn l2_pair_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
         for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
             *distance = Self::l2(x, y);
@@ -181,25 +188,9 @@ impl L2 for u8 {
         assert_equal_lengths(x.len(), y.len());
         super::l2_u8::l2_u8_u64(x, y) as f32
     }
-}
 
-#[cfg(feature = "fp16kernels")]
-mod bf16_kernel {
-    use half::bf16;
-
-    // These are the `l2_bf16` function in bf16.c. Our build.rs script compiles
-    // a version of this file for each SIMD level with different suffixes.
-    unsafe extern "C" {
-        #[cfg(target_arch = "aarch64")]
-        pub fn l2_bf16_neon(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
-        pub fn l2_bf16_avx512(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-        #[cfg(target_arch = "x86_64")]
-        pub fn l2_bf16_avx2(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-        #[cfg(target_arch = "loongarch64")]
-        pub fn l2_bf16_lsx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-        #[cfg(target_arch = "loongarch64")]
-        pub fn l2_bf16_lasx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+    fn l2_pair_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        super::l2_u8::l2_u8_batch_into(x, batch, dimension, output);
     }
 }
 
@@ -207,144 +198,262 @@ impl L2 for bf16 {
     #[inline]
     fn l2(x: &[Self], y: &[Self]) -> f32 {
         assert_equal_lengths(x.len(), y.len());
-        match half_backend(
-            *SIMD_SUPPORT,
-            HalfType::Bf16,
-            HALF_KERNELS_COMPILED,
-            cfg!(all(kernel_support = "avx512_bf16", target_arch = "x86_64")),
-            x86_half_features(),
-        ) {
-            #[cfg(all(feature = "fp16kernels", target_arch = "aarch64"))]
-            HalfBackend::Neon => unsafe {
-                bf16_kernel::l2_bf16_neon(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(
-                feature = "fp16kernels",
-                kernel_support = "avx512_bf16",
-                target_arch = "x86_64"
-            ))]
-            HalfBackend::Avx512 => unsafe {
-                bf16_kernel::l2_bf16_avx512(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(feature = "fp16kernels", target_arch = "x86_64"))]
-            HalfBackend::Avx2 => unsafe {
-                bf16_kernel::l2_bf16_avx2(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(feature = "fp16kernels", target_arch = "loongarch64"))]
-            HalfBackend::Lasx => unsafe {
-                bf16_kernel::l2_bf16_lasx(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(feature = "fp16kernels", target_arch = "loongarch64"))]
-            HalfBackend::Lsx => unsafe {
-                bf16_kernel::l2_bf16_lsx(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            // SimdSupport::AvxFma and SimdSupport::Avx fall through here:
-            // the bf16 C kernels are compiled with `-march=haswell` minimum
-            // (AVX2), so they cannot run on AVX-only or AVX+FMA hosts.
-            _ => l2_scalar::<Self, f32, 16>(x, y),
-        }
+        L2_BF16.get().call(x, y)
     }
-}
-
-#[cfg(feature = "fp16kernels")]
-mod kernel {
-    use super::*;
-
-    // These are the `l2_f16` function in f16.c. Our build.rs script compiles
-    // a version of this file for each SIMD level with different suffixes.
-    unsafe extern "C" {
-        #[cfg(target_arch = "aarch64")]
-        pub fn l2_f16_neon(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
-        #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
-        pub fn l2_f16_avx512(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
-        #[cfg(target_arch = "x86_64")]
-        pub fn l2_f16_avx2(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
-        #[cfg(target_arch = "loongarch64")]
-        pub fn l2_f16_lsx(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
-        #[cfg(target_arch = "loongarch64")]
-        pub fn l2_f16_lasx(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
-    }
-}
-
-fn f16_backend() -> HalfBackend {
-    half_backend(
-        *SIMD_SUPPORT,
-        HalfType::F16,
-        HALF_KERNELS_COMPILED,
-        cfg!(all(kernel_support = "avx512_f16", target_arch = "x86_64")),
-        x86_half_features(),
-    )
 }
 
 impl L2 for f16 {
     #[inline]
     fn l2(x: &[Self], y: &[Self]) -> f32 {
         assert_equal_lengths(x.len(), y.len());
-        l2_f16_with(f16_backend(), x, y)
+        L2_F16.get().call(x, y)
     }
 
     fn l2_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
-        // Selecting the backend reads several runtime feature flags, which
-        // costs as much as a dimension-8 distance, so select it once per batch.
-        // The scalar backend converts the query to f32 once, instead of once
-        // per vector, and gets its own loop so the scalar kernel inlines.
-        // Interim: f16 still selects through `half_backend`, not `Dispatch`;
-        // it moves onto `Dispatch` batch candidates later in #10083, which
-        // must keep the convert-the-query-once step.
-        let backend = f16_backend();
-        #[cfg(all(feature = "fp16kernels", target_arch = "aarch64"))]
-        if backend == HalfBackend::Neon {
-            return l2_f16_batch_neon(x, batch, dimension, output);
-        }
-        if backend == HalfBackend::Scalar {
-            let x: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
-            for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
-                *distance = l2_scalar_mixed::<f32, Self, f32, 16>(&x, y);
-            }
-        } else {
-            for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
-                *distance = l2_f16_with(backend, x, y);
-            }
+        L2_F16_BATCH.get().call(x, batch, dimension, output);
+    }
+}
+
+lance_core::dispatch! {
+    static L2_F16: Dispatch<PairKernel<f16>> = &[
+        #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
+        half_c::L2_F16_AVX512,
+        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
+        half_c::L2_F16_AVX2,
+        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
+        half_c::L2_F16_NEON,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_F16_LASX,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_F16_LSX,
+        L2_F16_SCALAR,
+    ];
+}
+
+lance_core::dispatch! {
+    /// Each batch candidate loops over its tier's `L2_F16` kernel. Selecting
+    /// once per batch matters: at dimension 8 a selection costs about as much
+    /// as a distance.
+    static L2_F16_BATCH: Dispatch<BatchKernel<f16>> = &[
+        #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
+        half_c::L2_F16_BATCH_AVX512,
+        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
+        half_c::L2_F16_BATCH_AVX2,
+        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
+        half_c::L2_F16_BATCH_NEON,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_F16_BATCH_LASX,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_F16_BATCH_LSX,
+        L2_F16_BATCH_SCALAR,
+    ];
+}
+
+lance_core::dispatch! {
+    static L2_BF16: Dispatch<PairKernel<bf16>> = &[
+        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+        half_c::L2_BF16_AVX512,
+        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
+        half_c::L2_BF16_AVX2,
+        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
+        half_c::L2_BF16_NEON,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_BF16_LASX,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_BF16_LSX,
+        L2_BF16_SCALAR,
+    ];
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(L2_F16_SCALAR: PairKernel<f16>)]
+    fn l2_f16_scalar(x: &[f16], y: &[f16]) -> f32 {
+        l2_scalar::<f16, f32, 16>(x, y)
+    }
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(L2_F16_BATCH_SCALAR: BatchKernel<f16>)]
+    /// Converts the query to f32 once instead of once per vector, with the
+    /// same results as `l2_f16_scalar`.
+    fn l2_batch_f16_scalar(x: &[f16], batch: &[f16], dimension: usize, output: &mut [f32]) {
+        let x: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = l2_scalar_mixed::<f32, f16, f32, 16>(&x, y);
         }
     }
 }
 
-/// Out of line so the loop gets registers of its own: inlined into
-/// `l2_batch_into`, LLVM spilled the batch pointer to the stack, which put a
-/// store-to-load round trip on every dimension-8 distance.
-#[cfg(all(feature = "fp16kernels", target_arch = "aarch64"))]
-#[inline(never)]
-fn l2_f16_batch_neon(x: &[f16], batch: &[f16], dimension: usize, output: &mut [f32]) {
-    for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
-        *distance = l2_f16_with(HalfBackend::Neon, x, y);
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(L2_BF16_SCALAR: PairKernel<bf16>)]
+    fn l2_bf16_scalar(x: &[bf16], y: &[bf16]) -> f32 {
+        l2_scalar::<bf16, f32, 16>(x, y)
     }
 }
 
-#[inline(always)]
-fn l2_f16_with(backend: HalfBackend, x: &[f16], y: &[f16]) -> f32 {
-    match backend {
-        #[cfg(all(feature = "fp16kernels", target_arch = "aarch64"))]
-        HalfBackend::Neon => unsafe { kernel::l2_f16_neon(x.as_ptr(), y.as_ptr(), x.len() as u32) },
-        #[cfg(all(
-            feature = "fp16kernels",
-            kernel_support = "avx512_f16",
-            target_arch = "x86_64"
-        ))]
-        HalfBackend::Avx512 => unsafe {
-            kernel::l2_f16_avx512(x.as_ptr(), y.as_ptr(), x.len() as u32)
-        },
-        #[cfg(all(feature = "fp16kernels", target_arch = "x86_64"))]
-        HalfBackend::Avx2 => unsafe { kernel::l2_f16_avx2(x.as_ptr(), y.as_ptr(), x.len() as u32) },
-        #[cfg(all(feature = "fp16kernels", target_arch = "loongarch64"))]
-        HalfBackend::Lasx => unsafe { kernel::l2_f16_lasx(x.as_ptr(), y.as_ptr(), x.len() as u32) },
-        #[cfg(all(feature = "fp16kernels", target_arch = "loongarch64"))]
-        HalfBackend::Lsx => unsafe { kernel::l2_f16_lsx(x.as_ptr(), y.as_ptr(), x.len() as u32) },
-        // SimdSupport::AvxFma and SimdSupport::Avx retain their scalar
-        // route; this fallback only extends the tiers the C kernel already
-        // served to Avx512FP16 after checking F16C and FMA.
-        _ => l2_scalar::<f16, f32, 16>(x, y),
+/// The `l2_f16` and `l2_bf16` functions in f16.c and bf16.c. build.rs compiles
+/// each file once per SIMD level, suffixing the symbols with the level.
+#[cfg(kernel_support = "half")]
+mod half_c {
+    use half::{bf16, f16};
+
+    use crate::distance::{BatchKernel, PairKernel};
+
+    mod ffi {
+        use half::{bf16, f16};
+
+        unsafe extern "C" {
+            #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
+            pub fn l2_f16_avx512(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+            #[cfg(target_arch = "x86_64")]
+            pub fn l2_f16_avx2(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+            #[cfg(target_arch = "aarch64")]
+            pub fn l2_f16_neon(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+            #[cfg(target_arch = "loongarch64")]
+            pub fn l2_f16_lasx(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+            #[cfg(target_arch = "loongarch64")]
+            pub fn l2_f16_lsx(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+
+            #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+            pub fn l2_bf16_avx512(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+            #[cfg(target_arch = "x86_64")]
+            pub fn l2_bf16_avx2(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+            #[cfg(target_arch = "aarch64")]
+            pub fn l2_bf16_neon(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+            #[cfg(target_arch = "loongarch64")]
+            pub fn l2_bf16_lasx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+            #[cfg(target_arch = "loongarch64")]
+            pub fn l2_bf16_lsx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+        }
     }
+
+    half_c_kernels! {
+        fn (x: &[f16], y: &[f16]) -> f32 => (x.as_ptr(), y.as_ptr(), x.len().min(y.len()) as u32);
+        #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
+        L2_F16_AVX512: PairKernel<f16> = l2_f16_avx512("avx512fp16");
+        #[cfg(target_arch = "x86_64")]
+        L2_F16_AVX2: PairKernel<f16> = l2_f16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
+        #[cfg(target_arch = "aarch64")]
+        L2_F16_NEON: PairKernel<f16> = l2_f16_neon("neon", "fp16");
+        #[cfg(target_arch = "loongarch64")]
+        L2_F16_LASX: PairKernel<f16> = l2_f16_lasx("lasx");
+        #[cfg(target_arch = "loongarch64")]
+        L2_F16_LSX: PairKernel<f16> = l2_f16_lsx("lsx");
+    }
+
+    /// Declares a batch candidate that loops over a pair kernel with the same
+    /// features.
+    macro_rules! batch_kernels {
+        ($(
+            $(#[$attr:meta])*
+            $candidate:ident = $name:ident($pair:ident; $($feature:literal),*);
+        )*) => {
+            $(
+                $(#[$attr])*
+                lance_core::target_kernel! {
+                    #[target_features($($feature),*)]
+                    #[candidate(pub(super) $candidate: BatchKernel<f16>)]
+                    /// Out of line even where the dispatch resolves at compile
+                    /// time, so the loop gets registers of its own: inlined into
+                    /// `l2_batch_into` on aarch64, LLVM spilled the batch pointer
+                    /// to the stack, a store-to-load round trip on every
+                    /// dimension-8 distance. Other tiers share it for uniformity.
+                    #[inline(never)]
+                    fn $name(x: &[f16], batch: &[f16], dimension: usize, output: &mut [f32]) {
+                        // A pointer walk rather than `zip` with `chunks_exact`:
+                        // the zip kept a row index, its successor and the row
+                        // count live across the C call, more values than x86
+                        // has callee-saved registers, so two of them were
+                        // reloaded from the stack on every row.
+                        let batch = &batch[..output.len() * dimension];
+                        let mut y = batch.as_ptr();
+                        for distance in output.iter_mut() {
+                            // SAFETY: `batch` holds `output.len()` vectors of
+                            // `dimension` elements.
+                            unsafe {
+                                *distance = $pair(x, std::slice::from_raw_parts(y, dimension));
+                                y = y.add(dimension);
+                            }
+                        }
+                    }
+                }
+            )*
+        };
+    }
+
+    batch_kernels! {
+        #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
+        L2_F16_BATCH_AVX512 = l2_batch_f16_avx512(l2_f16_avx512; "avx512fp16");
+        #[cfg(target_arch = "x86_64")]
+        L2_F16_BATCH_AVX2 = l2_batch_f16_avx2(l2_f16_avx2; "avx2", "fma", "f16c", "bmi1", "bmi2");
+        #[cfg(target_arch = "aarch64")]
+        L2_F16_BATCH_NEON = l2_batch_f16_neon(l2_f16_neon; "neon", "fp16");
+        #[cfg(target_arch = "loongarch64")]
+        L2_F16_BATCH_LASX = l2_batch_f16_lasx(l2_f16_lasx; "lasx");
+        #[cfg(target_arch = "loongarch64")]
+        L2_F16_BATCH_LSX = l2_batch_f16_lsx(l2_f16_lsx; "lsx");
+    }
+
+    half_c_kernels! {
+        fn (x: &[bf16], y: &[bf16]) -> f32 => (x.as_ptr(), y.as_ptr(), x.len().min(y.len()) as u32);
+        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+        L2_BF16_AVX512: PairKernel<bf16> = l2_bf16_avx512("avx512fp16", "avx512bf16");
+        #[cfg(target_arch = "x86_64")]
+        L2_BF16_AVX2: PairKernel<bf16> = l2_bf16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
+        #[cfg(target_arch = "aarch64")]
+        L2_BF16_NEON: PairKernel<bf16> = l2_bf16_neon("neon", "fp16");
+        #[cfg(target_arch = "loongarch64")]
+        L2_BF16_LASX: PairKernel<bf16> = l2_bf16_lasx("lasx");
+        #[cfg(target_arch = "loongarch64")]
+        L2_BF16_LSX: PairKernel<bf16> = l2_bf16_lsx("lsx");
+    }
+
+    // Each candidate must require what build.rs compiled its object for.
+    #[cfg(target_arch = "x86_64")]
+    const _: () = {
+        use crate::distance::half_c_objects::{HASWELL, same_features};
+        assert!(same_features(L2_F16_AVX2.features(), HASWELL));
+        assert!(same_features(L2_F16_BATCH_AVX2.features(), HASWELL));
+        assert!(same_features(L2_BF16_AVX2.features(), HASWELL));
+    };
+    #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_f16"))]
+    const _: () = {
+        use crate::distance::half_c_objects::{SAPPHIRE_RAPIDS_F16, same_features};
+        assert!(same_features(L2_F16_AVX512.features(), SAPPHIRE_RAPIDS_F16));
+        assert!(same_features(
+            L2_F16_BATCH_AVX512.features(),
+            SAPPHIRE_RAPIDS_F16
+        ));
+    };
+    #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_bf16"))]
+    const _: () = {
+        use crate::distance::half_c_objects::{SAPPHIRE_RAPIDS_BF16, same_features};
+        assert!(same_features(
+            L2_BF16_AVX512.features(),
+            SAPPHIRE_RAPIDS_BF16
+        ));
+    };
+    #[cfg(target_arch = "aarch64")]
+    const _: () = {
+        use crate::distance::half_c_objects::{ARMV8_2_FP16, same_features};
+        assert!(same_features(L2_F16_NEON.features(), ARMV8_2_FP16));
+        assert!(same_features(L2_F16_BATCH_NEON.features(), ARMV8_2_FP16));
+        assert!(same_features(L2_BF16_NEON.features(), ARMV8_2_FP16));
+    };
+    #[cfg(target_arch = "loongarch64")]
+    const _: () = {
+        use crate::distance::half_c_objects::{LASX, LSX, same_features};
+        assert!(same_features(L2_F16_LASX.features(), LASX));
+        assert!(same_features(L2_F16_BATCH_LASX.features(), LASX));
+        assert!(same_features(L2_BF16_LASX.features(), LASX));
+        assert!(same_features(L2_F16_LSX.features(), LSX));
+        assert!(same_features(L2_F16_BATCH_LSX.features(), LSX));
+        assert!(same_features(L2_BF16_LSX.features(), LSX));
+    };
 }
 
 impl L2 for f32 {
@@ -357,6 +466,14 @@ impl L2 for f32 {
     fn l2_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
         L2_F32_BATCH.get().call(x, batch, dimension, output);
+    }
+
+    fn l2_pair_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        let kernel = L2_F32.get();
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = kernel.call(x, y);
+        }
     }
 }
 
@@ -960,6 +1077,124 @@ mod x86 {
             sum + tail
         }
     }
+
+    /// Targets whose sums one block of the prepared L2 kernels holds in
+    /// registers across every dimension: 4 AVX-512 or 8 AVX registers.
+    const PREPARED_BLOCK: usize = 64;
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f", "fma")]
+        #[candidate(pub(super) L2_PREPARED_AVX512: super::PreparedKernel)]
+        pub(super) fn l2_prepared_avx512(
+            transposed: &[f32],
+            query: &[f32],
+            num_targets: usize,
+            out: &mut [f32],
+        ) {
+            let wide_end = num_targets / PREPARED_BLOCK * PREPARED_BLOCK;
+            let narrow_end = num_targets / 16 * 16;
+            prepared_blocks_avx512::<{ PREPARED_BLOCK / 16 }>(transposed, query, num_targets, 0..wide_end, out);
+            prepared_blocks_avx512::<1>(transposed, query, num_targets, wide_end..narrow_end, out);
+            prepared_tail_fma(transposed, query, num_targets, narrow_end, out);
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx", "fma")]
+        #[candidate(pub(super) L2_PREPARED_AVX_FMA: super::PreparedKernel)]
+        pub(super) fn l2_prepared_avx_fma(
+            transposed: &[f32],
+            query: &[f32],
+            num_targets: usize,
+            out: &mut [f32],
+        ) {
+            let wide_end = num_targets / PREPARED_BLOCK * PREPARED_BLOCK;
+            let narrow_end = num_targets / 8 * 8;
+            prepared_blocks_avx::<{ PREPARED_BLOCK / 8 }>(transposed, query, num_targets, 0..wide_end, out);
+            prepared_blocks_avx::<1>(transposed, query, num_targets, wide_end..narrow_end, out);
+            prepared_tail_fma(transposed, query, num_targets, narrow_end, out);
+        }
+    }
+
+    /// Writes the distances of `targets`, whose length is a multiple of
+    /// `REGS * 16`, keeping each block's sums in `REGS` registers.
+    #[target_feature(enable = "avx512f,fma")]
+    #[inline]
+    fn prepared_blocks_avx512<const REGS: usize>(
+        transposed: &[f32],
+        query: &[f32],
+        num_targets: usize,
+        targets: std::ops::Range<usize>,
+        out: &mut [f32],
+    ) {
+        for start in targets.step_by(REGS * 16) {
+            let mut sums = [_mm512_setzero_ps(); REGS];
+            for (d, &q) in query.iter().enumerate() {
+                let q = _mm512_set1_ps(q);
+                let row = &transposed[d * num_targets + start..][..REGS * 16];
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    // SAFETY: `row` holds `REGS * 16` values.
+                    let diff =
+                        _mm512_sub_ps(q, unsafe { _mm512_loadu_ps(row.as_ptr().add(i * 16)) });
+                    *sum = _mm512_fmadd_ps(diff, diff, *sum);
+                }
+            }
+            let block = &mut out[start..][..REGS * 16];
+            for (i, sum) in sums.iter().enumerate() {
+                // SAFETY: `block` holds `REGS * 16` values.
+                unsafe { _mm512_storeu_ps(block.as_mut_ptr().add(i * 16), *sum) };
+            }
+        }
+    }
+
+    /// [`prepared_blocks_avx512`] with 8-lane AVX registers.
+    #[target_feature(enable = "avx,fma")]
+    #[inline]
+    fn prepared_blocks_avx<const REGS: usize>(
+        transposed: &[f32],
+        query: &[f32],
+        num_targets: usize,
+        targets: std::ops::Range<usize>,
+        out: &mut [f32],
+    ) {
+        for start in targets.step_by(REGS * 8) {
+            let mut sums = [_mm256_setzero_ps(); REGS];
+            for (d, &q) in query.iter().enumerate() {
+                let q = _mm256_set1_ps(q);
+                let row = &transposed[d * num_targets + start..][..REGS * 8];
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    // SAFETY: `row` holds `REGS * 8` values.
+                    let diff =
+                        _mm256_sub_ps(q, unsafe { _mm256_loadu_ps(row.as_ptr().add(i * 8)) });
+                    *sum = _mm256_fmadd_ps(diff, diff, *sum);
+                }
+            }
+            let block = &mut out[start..][..REGS * 8];
+            for (i, sum) in sums.iter().enumerate() {
+                // SAFETY: `block` holds `REGS * 8` values.
+                unsafe { _mm256_storeu_ps(block.as_mut_ptr().add(i * 8), *sum) };
+            }
+        }
+    }
+
+    /// The distances of the targets from `start` on, one at a time, with the
+    /// same fused sums as the register blocks.
+    #[target_feature(enable = "fma")]
+    #[inline]
+    fn prepared_tail_fma(
+        transposed: &[f32],
+        query: &[f32],
+        num_targets: usize,
+        start: usize,
+        out: &mut [f32],
+    ) {
+        for (target, distance) in out.iter_mut().enumerate().take(num_targets).skip(start) {
+            *distance = query.iter().enumerate().fold(0.0, |sum, (d, &q)| {
+                let diff = q - transposed[d * num_targets + target];
+                diff.mul_add(diff, sum)
+            });
+        }
+    }
 }
 
 /// Accumulate squared differences for one dimension into per-target results.
@@ -972,6 +1207,42 @@ fn accumulate_l2_dimension(q: f32, row: &[f32], result: &mut [f32]) {
     for (dist, &target) in result.iter_mut().zip(row.iter()) {
         let diff = q - target;
         *dist += diff * diff;
+    }
+}
+
+/// Writes the L2 distance from `query` to each of `num_targets` targets into
+/// `out`, from targets stored as `query.len()` rows of `num_targets` values.
+type PreparedKernel = unsafe fn(&[f32], &[f32], usize, &mut [f32]);
+
+lance_core::dispatch! {
+    /// The x86 kernels hold a block of targets' sums in registers across all
+    /// dimensions and fuse each square into its sum; the portable kernel adds
+    /// separately rounded squares, one dimension at a time.
+    static L2_PREPARED: Dispatch<PreparedKernel> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                x86::L2_PREPARED_AVX512,
+                x86::L2_PREPARED_AVX_FMA,
+                L2_PREPARED_PORTABLE,
+            ]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[L2_PREPARED_PORTABLE]
+        }
+    };
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(L2_PREPARED_PORTABLE: PreparedKernel)]
+    fn l2_prepared_portable(transposed: &[f32], query: &[f32], num_targets: usize, out: &mut [f32]) {
+        out.fill(0.0);
+        for (d, &q) in query.iter().enumerate() {
+            let row = &transposed[d * num_targets..][..num_targets];
+            accumulate_l2_dimension(q, row, out);
+        }
     }
 }
 
@@ -1035,11 +1306,9 @@ impl L2Prepared {
         debug_assert_eq!(query.len(), self.dimension);
         debug_assert_eq!(out.len(), self.num_targets);
 
-        out.fill(0.0);
-        for (d, &q) in query.iter().enumerate() {
-            let row = &self.transposed[d * self.num_targets..][..self.num_targets];
-            accumulate_l2_dimension(q, row, out);
-        }
+        L2_PREPARED
+            .get()
+            .call(&self.transposed, query, self.num_targets, out);
     }
 
     /// Compute L2 distances from `query` to every target.
@@ -1153,6 +1422,7 @@ mod tests {
     use arrow_array::{cast::AsArray, types::Float32Type};
 
     use approx::assert_relative_eq;
+    use lance_core::utils::cpu::Dispatch;
     use num_traits::ToPrimitive;
     use proptest::prelude::*;
 
@@ -1499,6 +1769,130 @@ mod tests {
         }
     }
 
+    /// Every host-supported half-precision kernel must agree with an f64
+    /// reference.
+    fn check_half_l2_kernels<T: ToPrimitive + Copy>(
+        dispatch: &Dispatch<PairKernel<T>>,
+        x: &[T],
+        y: &[T],
+    ) -> std::result::Result<(), TestCaseError> {
+        let x_f64 = x.iter().map(|v| v.to_f64().unwrap()).collect::<Vec<_>>();
+        let y_f64 = y.iter().map(|v| v.to_f64().unwrap()).collect::<Vec<_>>();
+        let want = l2_distance_reference(&x_f64, &y_f64) as f32;
+        for candidate in dispatch.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let got = kernel.call(x, y);
+            prop_assert!(
+                approx::relative_eq!(got, want, max_relative = 1e-6),
+                "{} at dim {}: {got} != {want}",
+                candidate.name(),
+                x.len()
+            );
+            // The C candidates' safe wrappers clamp the length to the shorter
+            // slice, so extra elements on either side must not change the
+            // result. The scalar candidate is the one without features.
+            if candidate.features().is_empty() {
+                continue;
+            }
+            for (x, y) in [(x, &[y, x].concat()[..]), (&[x, y].concat()[..], y)] {
+                let clamped = kernel.call(x, y);
+                prop_assert!(
+                    clamped.to_bits() == got.to_bits(),
+                    "{} at lengths {} and {}: {clamped} != {got}",
+                    candidate.name(),
+                    x.len(),
+                    y.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Also checks that each f16 batch kernel matches its tier's pair kernel
+    /// bit for bit.
+    #[rstest::rstest]
+    fn test_l2_f16_kernels_match_reference(
+        #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] shard: usize,
+    ) {
+        run_vector_pair_proptest(arbitrary_f16, dimension_shard(shard), |x, y| {
+            check_half_l2_kernels(&L2_F16, &x, &y)?;
+            let batch = [&y[..], &x[..]].concat();
+            for (pair, batch_candidate) in L2_F16.candidates().iter().zip(L2_F16_BATCH.candidates())
+            {
+                let (Some(pair_kernel), Some(batch_kernel)) =
+                    (pair.kernel(), batch_candidate.kernel())
+                else {
+                    continue;
+                };
+                let mut got = [f32::NAN; 2];
+                batch_kernel.call(&x, &batch, x.len(), &mut got);
+                let want = [pair_kernel.call(&x, &y), pair_kernel.call(&x, &x)];
+                prop_assert!(
+                    got.map(f32::to_bits) == want.map(f32::to_bits),
+                    "{} at dim {}: {got:?} != {want:?}",
+                    batch_candidate.name(),
+                    x.len()
+                );
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_l2_half_kernels_short_lengths() {
+        run_vector_pair_proptest(arbitrary_f16, 0..4, |x, y| {
+            check_half_l2_kernels(&L2_F16, &x, &y)
+        });
+        run_vector_pair_proptest(arbitrary_bf16, 0..4, |x, y| {
+            check_half_l2_kernels(&L2_BF16, &x, &y)
+        });
+    }
+
+    /// With `fp16kernels` on a target build.rs supports, the C kernels must
+    /// be candidates; otherwise every candidate test passes on scalar alone.
+    #[cfg(all(
+        feature = "fp16kernels",
+        not(target_os = "windows"),
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    #[test]
+    fn test_half_c_kernels_are_candidates() {
+        assert!(L2_F16.candidates().len() > 1);
+        assert!(L2_F16_BATCH.candidates().len() > 1);
+        assert!(L2_BF16.candidates().len() > 1);
+    }
+
+    #[test]
+    fn test_l2_f16_batch_candidates_mirror_pair_candidates() {
+        let pairs = L2_F16.candidates();
+        let batches = L2_F16_BATCH.candidates();
+        assert_eq!(pairs.len(), batches.len());
+        for (pair, batch) in pairs.iter().zip(batches) {
+            assert_eq!(
+                pair.features(),
+                batch.features(),
+                "{} vs {}",
+                pair.name(),
+                batch.name()
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    fn test_l2_bf16_kernels_match_reference(
+        #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] shard: usize,
+    ) {
+        run_vector_pair_proptest(arbitrary_bf16, dimension_shard(shard), |x, y| {
+            check_half_l2_kernels(&L2_BF16, &x, &y)
+        });
+    }
+
     // Test L2 distance over different types.
     // * L2 is valid over the entire range of f16.
     // * L2 is valid over f32 and bf16 in the range of +-1e12.
@@ -1644,6 +2038,63 @@ mod tests {
     fn test_l2_targets_nearest(#[case] targets: Vec<f32>, #[case] expected: Option<u32>) {
         let prepared = L2Prepared::new(&targets, 1);
         assert_eq!(prepared.nearest(&[0.0]), expected);
+    }
+
+    /// Every prepared kernel the host runs matches an f64 reference, at target
+    /// counts that fill whole register blocks, leave a partial block, or leave
+    /// targets for the scalar tail, and keeps NaN and infinite distances.
+    #[rstest::rstest]
+    fn test_l2_prepared_kernels_match_reference(
+        #[values(1, 3, 8, 16)] dimension: usize,
+        #[values(1, 7, 8, 15, 16, 17, 64, 65, 100, 256, 258)] num_targets: usize,
+    ) {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (dimension * 1000 + num_targets) as u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 * 4.0 - 2.0
+        };
+        let query: Vec<f32> = (0..dimension).map(|_| next()).collect();
+        let mut targets: Vec<f32> = (0..dimension * num_targets).map(|_| next()).collect();
+        if num_targets > 2 {
+            targets[dimension] = f32::NAN;
+            targets[2 * dimension] = f32::INFINITY;
+        }
+        let want: Vec<f64> = targets
+            .chunks_exact(dimension)
+            .map(|target| {
+                target
+                    .iter()
+                    .zip(&query)
+                    .map(|(&t, &q)| (q as f64 - t as f64).powi(2))
+                    .sum()
+            })
+            .collect();
+        let prepared = L2Prepared::new(&targets, dimension);
+
+        for candidate in L2_PREPARED.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            // Distances are never negative, so a slot left unwritten fails.
+            let mut got = vec![-1.0f32; num_targets];
+            kernel.call(&prepared.transposed, &query, num_targets, &mut got);
+            for (target, (&got, &want)) in got.iter().zip(&want).enumerate() {
+                let matches = if want.is_nan() {
+                    got.is_nan()
+                } else if want.is_infinite() {
+                    got == want as f32
+                } else {
+                    approx::relative_eq!(got, want as f32, max_relative = 1e-5)
+                };
+                assert!(
+                    matches,
+                    "{} at dimension {dimension}, target {target} of {num_targets}: {got} != {want}",
+                    candidate.name()
+                );
+            }
+        }
     }
 
     /// `l2_batch_into` must agree with the per-vector `l2` for the f32 batch

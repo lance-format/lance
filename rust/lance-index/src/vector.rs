@@ -46,6 +46,7 @@ pub mod storage;
 pub mod transform;
 pub mod utils;
 pub mod v3;
+pub mod warp;
 
 use super::pb;
 use crate::metrics::MetricsCollector;
@@ -106,6 +107,22 @@ pub enum ApproxMode {
 
     /// Prefer higher recall, which can increase query latency.
     Accurate,
+}
+
+/// How an HNSW search over RQ codes (`IVF_HNSW_RQ`) scores the nodes it visits.
+///
+/// Other index types ignore this setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RqGraphScoring {
+    /// Score every visited node with the full multi-bit RQ estimator.
+    #[default]
+    MultiBit,
+
+    /// Walk the graph with the 1-bit sign codes embedded in every RQ code and a
+    /// 4-bit query, then rescore only the `ef` finalists with the full
+    /// multi-bit codes. Faster per query, but the walk's coarser scores can
+    /// steer it away from some true neighbors, lowering recall at a given `ef`.
+    OneBitRerank,
 }
 
 /// Caller-supplied IVF probe parameters before defaults and precedence are resolved.
@@ -195,8 +212,8 @@ pub struct Query {
 
     /// The number of candidates to reserve while searching.
     /// this is an optional parameter for HNSW related index types.
-    /// Unset defaults to `1.5 * k * refine_factor`, floored at
-    /// [`crate::vector::hnsw::builder::DEFAULT_MIN_EF`].
+    /// Unset defaults to `1.5 * k * refine_factor` with a partition-size
+    /// dependent floor, up to 256 for million-row graphs.
     pub ef: Option<usize>,
 
     /// If presented, apply a refine step.
@@ -232,6 +249,10 @@ pub struct Query {
     /// prefilter or deletions), where `Fast` enables the ACORN traversal. Other
     /// index types ignore this setting.
     pub approx_mode: ApproxMode,
+
+    /// How an `IVF_HNSW_RQ` graph search scores visited nodes. Other index
+    /// types ignore this setting.
+    pub rq_graph_scoring: RqGraphScoring,
 }
 
 impl Query {
@@ -295,6 +316,36 @@ impl From<DistanceType> for pb::VectorMetricType {
 ///
 /// We use one trait for both the top-level and the sub-indices.  Typically the top-level
 /// search is a partition-aware search and all sub-indices are whole-index searches.
+/// A partition prepared by [`VectorIndex::prepare_partition_rows`].
+pub struct PreparedPartitionRows {
+    /// Bytes of partition storage the preparation keeps alive until it is
+    /// scored, so callers can bound how much they hold at once.
+    pub size_bytes: usize,
+    /// Index-specific state consumed by
+    /// [`VectorIndex::score_prepared_partition_rows`].
+    pub handle: PreparedPartitionSearchHandle,
+}
+
+impl std::fmt::Debug for PreparedPartitionRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedPartitionRows")
+            .field("size_bytes", &self.size_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every row of one partition scored against several queries, see
+/// [`VectorIndex::score_prepared_partition_rows`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PartitionRowDistances {
+    /// Rows with at least one vector in the partition that passes the
+    /// pre-filter, strictly ascending.
+    pub row_ids: Arc<[u64]>,
+    /// `distances[j][r]` is the smallest distance between query `j` and the
+    /// vectors of row `row_ids[r]` in the partition.
+    pub distances: Vec<Vec<f32>>,
+}
+
 #[async_trait]
 #[allow(clippy::redundant_pub_crate)]
 pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
@@ -334,6 +385,31 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     /// Get the total number of partitions in the index.
     fn total_partitions(&self) -> usize;
 
+    /// Prewarm the selected physical partition IDs using the query cache keys.
+    ///
+    /// An empty selection does nothing. Duplicate IDs are warmed once. Supported
+    /// implementations reject out-of-range IDs before loading partition data.
+    /// Opening the index may still load shared metadata or resident columns.
+    /// Implementations without selective warming return [`Error::NotSupported`]
+    /// for a nonempty selection rather than warming the whole index.
+    ///
+    /// ```
+    /// # use lance_index::vector::VectorIndex;
+    /// # async fn example(index: &dyn VectorIndex) -> lance_core::Result<()> {
+    /// index.prewarm_partitions(&[0, 2]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn prewarm_partitions(&self, partition_ids: &[usize]) -> Result<()> {
+        if partition_ids.is_empty() {
+            return Ok(());
+        }
+        Err(Error::not_supported(format!(
+            "selective partition prewarm is not supported for {:?}",
+            self.index_type()
+        )))
+    }
+
     /// Search a single partition for nearest neighbors.
     ///
     /// This method should return the same results as [`VectorIndex::search`] method except
@@ -349,7 +425,7 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     /// Search one partition and preserve the local offsets of emitted rows.
     ///
     /// Implementations may reject this operation. Quantized refinement uses it
-    /// only for flat IVF_RQ sub-indices.
+    /// for flat IVF_RQ and IVF_HNSW_SQ sub-indices.
     async fn search_in_partition_with_candidates(
         &self,
         _partition_id: usize,
@@ -375,6 +451,43 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         _metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
         Err(Error::not_supported("score_partition_candidates"))
+    }
+
+    /// Prepare scoring every vector of one partition against each of
+    /// `queries`: load the partition and wait for the pre-filter, leaving only
+    /// CPU work for [`VectorIndex::score_prepared_partition_rows`].
+    ///
+    /// Unlike [`VectorIndex::search_in_partition`], the scoring ignores `k`,
+    /// `ef`, `refine_factor` and distance bounds and needs no heap or sort by
+    /// distance: it is for callers that consume every row of a partition, such
+    /// as WARP multivector search, and can batch many prepared partitions into
+    /// one CPU task.
+    ///
+    /// The default implementation rejects the operation.
+    async fn prepare_partition_rows(
+        &self,
+        _partition_id: usize,
+        _queries: &[Query],
+        _pre_filter: Arc<dyn PreFilter>,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<PreparedPartitionRows> {
+        Err(Error::not_supported(
+            "scoring every row of a partition is not supported for this index",
+        ))
+    }
+
+    /// Score a partition prepared by [`VectorIndex::prepare_partition_rows`]:
+    /// every vector against each query, reduced to the closest vector of each
+    /// row. Rows the pre-filter removes are omitted. Runs synchronously, so
+    /// call it from a CPU task.
+    fn score_prepared_partition_rows(
+        &self,
+        _prepared: PreparedPartitionRows,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<PartitionRowDistances> {
+        Err(Error::not_supported(
+            "scoring every row of a partition is not supported for this index",
+        ))
     }
 
     /// Asynchronously prepare a single-partition search so the CPU-heavy portion
@@ -680,6 +793,13 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     fn ivf_model(&self) -> &IvfModel;
     fn quantizer(&self) -> Quantizer;
     fn partition_size(&self, part_id: usize) -> usize;
+
+    /// Return the stored vector entry counts in IVF partition order, including empty partitions.
+    ///
+    /// Return `None` if this handle does not expose an IVF layout.
+    fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
 
     /// the index type of this vector index.
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType);

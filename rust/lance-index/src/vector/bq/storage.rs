@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use lance_core::utils::cpu::Kernel;
 use lance_core::utils::parse::str_is_truthy;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use std::borrow::Cow;
@@ -37,6 +38,7 @@ use lance_linalg::simd::{
     target_arch = "loongarch64"
 ))]
 use lance_linalg::simd::{SIMD, f32::f32x16};
+use lance_select::RowAddrMask;
 use lance_table::utils::LanceIteratorExtension;
 use num_traits::AsPrimitive;
 use prost::Message;
@@ -51,7 +53,7 @@ use crate::vector::bq::dist_table_quant::{
     DistTableDequant, quantize_dist_table_into, quantize_dist_table_u16_into,
 };
 use crate::vector::bq::ex_dot::{
-    EX_DOT_BLOCK_DIMS, ExDotFn, blocked_ex_code_bytes, ex_dot_kernel, pad_query_into,
+    EX_DOT_BLOCK_DIMS, ExDotKernelFn, blocked_ex_code_bytes, ex_dot_kernel, pad_query_into,
     padded_query_len, repack_sequential_row, sequential_matches_blocked,
 };
 use crate::vector::bq::pairwise::{RQKernel, RQPairScorer};
@@ -599,6 +601,9 @@ pub struct RabitQuantizationStorage {
 
     // helper fields
     row_ids: UInt64Array,
+    /// A directly constructed sign view can retain deleted slots. The Fast
+    /// loader clears this after checking its translated partition layout.
+    pub(in crate::vector) sign_rows_may_have_tombstones: bool,
     codes: FixedSizeListArray,
     add_factors: Float32Array,
     scale_factors: Float32Array,
@@ -791,7 +796,7 @@ impl RabitQuantizationStorage {
         );
         calculator.add_factor_scale = query_factors.add_scale;
         calculator.add_factor_offset = query_factors.add_offset;
-        if self.ex_codes.is_none() && self.metadata.num_bits > 1 {
+        if self.sign_rows_may_have_tombstones {
             calculator.sign_row_ids = Some(self.row_ids.values());
         }
         calculator.with_raw_query_context(raw_query)
@@ -999,6 +1004,29 @@ struct RawQueryTopkContext<'a> {
     query_upper_bound: f32,
 }
 
+/// Consume selected offsets in storage order, returning one eligibility word
+/// for the current group. A full contiguous group only needs its last offset
+/// checked because the caller proved the offsets strictly increasing.
+fn take_eligible_lanes(offsets: &mut &[u32], group: usize) -> u16 {
+    let end = (group + 1) * PRUNE_LANES;
+    if offsets
+        .get(PRUNE_LANES - 1)
+        .is_some_and(|&id| (id as usize) < end)
+    {
+        *offsets = &offsets[PRUNE_LANES..];
+        return u16::MAX;
+    }
+    let mut lanes = 0;
+    while let Some((&id, rest)) = offsets.split_first() {
+        if id as usize >= end {
+            break;
+        }
+        lanes |= 1 << (id as usize % PRUNE_LANES);
+        *offsets = rest;
+    }
+    lanes
+}
+
 /// Pick the query slice the ex-dot kernels consume: the rotated query itself
 /// when the dim is block-aligned, otherwise a zero-padded copy.
 fn kernel_query<'a>(rotated_query: &'a [f32], padded: &'a [f32]) -> &'a [f32] {
@@ -1027,7 +1055,7 @@ pub struct RabitDistCalculator<'a> {
     // the rotated query, zero-padded to a 64-dim multiple when needed; also
     // the source for the FastScan ex LUT on the legacy bypass path
     ex_query: Cow<'a, [f32]>,
-    ex_dot: Option<ExDotFn>,
+    ex_dot: Option<Kernel<ExDotKernelFn>>,
     add_factors: &'a [f32],
     scale_factors: &'a [f32],
     error_factors: Option<&'a [f32]>,
@@ -1119,7 +1147,7 @@ impl<'a> RabitDistCalculator<'a> {
         let ex_dot = self
             .ex_dot
             .expect("raw-query multi-bit RQ requires an ex-dot kernel");
-        ex_dot(
+        ex_dot.call(
             self.ex_query.as_ref(),
             &ex_codes[id * self.ex_code_len..(id + 1) * self.ex_code_len],
         )
@@ -1583,7 +1611,17 @@ impl<'a> RabitDistCalculator<'a> {
             hacc_quantized_dists,
         );
 
-        Some(RawQueryTopkContext {
+        Some(self.raw_query_topk_parameters(k, lower_bound, upper_bound, n))
+    }
+
+    fn raw_query_topk_parameters(
+        &self,
+        k: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        n: usize,
+    ) -> RawQueryTopkContext<'_> {
+        RawQueryTopkContext {
             n,
             k,
             ex_bits: self.num_bits - 1,
@@ -1598,7 +1636,7 @@ impl<'a> RabitDistCalculator<'a> {
                 .expect("raw-query multi-bit RQ requires ex scale factors"),
             query_lower_bound: lower_bound.unwrap_or(f32::MIN),
             query_upper_bound: upper_bound.unwrap_or(f32::MAX),
-        })
+        }
     }
 
     /// Process one candidate row given its lower bound: the bound checks,
@@ -1610,7 +1648,7 @@ impl<'a> RabitDistCalculator<'a> {
         &self,
         ctx: &RawQueryTopkContext<'_>,
         id: usize,
-        row_id: u64,
+        row_id: impl FnOnce() -> Option<u64>,
         binary_ip: f32,
         raw_lower_bound: f32,
         res: &mut BinaryHeap<OrderedNode<u64>>,
@@ -1626,6 +1664,9 @@ impl<'a> RabitDistCalculator<'a> {
             return;
         }
 
+        let Some(row_id) = row_id() else {
+            return;
+        };
         counters.exact += 1;
         let dist = self.raw_query_multi_bit_exact_distance(
             id,
@@ -1668,23 +1709,63 @@ impl<'a> RabitDistCalculator<'a> {
         quantized_dists_table: &mut Vec<u8>,
         hacc_quantized_dists: &mut Vec<u32>,
     ) {
-        let Some(ctx) = self.raw_query_multi_bit_topk_context(
-            k,
-            lower_bound,
-            upper_bound,
-            dists,
-            quantized_dists,
-            quantized_dists_table,
-            hacc_quantized_dists,
-        ) else {
-            return;
+        let code_len = rabit_binary_code_bytes(self.dim);
+        let n = self.codes.len() / code_len;
+        let sparse = (n > 0
+            && self.approx_mode == ApproxMode::Normal
+            && self.sign_row_ids.is_none()
+            && row_ids.size_hint().1.is_some_and(|count| count <= n / 16))
+        .then(|| self.raw_query.map(|query| query.normal_lut()))
+        .flatten()
+        .and_then(|lut| match lut.dequant {
+            DistTableDequant::Affine { qmin, qmax } => Some((
+                lut.table.as_slice(),
+                (qmax - qmin) / 255.0,
+                lut.num_tables as f32 * qmin,
+            )),
+            DistTableDequant::Exact => None,
+        });
+        let ctx = if sparse.is_some() {
+            dists.clear();
+            quantized_dists.clear();
+            hacc_quantized_dists.clear();
+            self.raw_query_topk_parameters(k, lower_bound, upper_bound, n)
+        } else {
+            let Some(ctx) = self.raw_query_multi_bit_topk_context(
+                k,
+                lower_bound,
+                upper_bound,
+                dists,
+                quantized_dists,
+                quantized_dists_table,
+                hacc_quantized_dists,
+            ) else {
+                return;
+            };
+            ctx
         };
         let mut max_dist = res.peek().map(|node| node.dist);
         let mut counters = RabitPruneCounters::default();
 
         for (id, row_id) in row_ids {
-            let Some(binary_ip) = dists.get(id).copied() else {
+            if id >= ctx.n {
                 continue;
+            }
+            let binary_ip = if let Some((table, range, sum_min)) = sparse {
+                if id < n - n % BATCH_SIZE {
+                    let sum: u32 = get_rq_code(self.codes, id, n, code_len)
+                        .enumerate()
+                        .map(|(byte, code)| {
+                            u32::from(table[byte * 32 + usize::from(code & 15)])
+                                + u32::from(table[byte * 32 + 16 + usize::from(code >> 4)])
+                        })
+                        .sum();
+                    sum as f32 * range + sum_min
+                } else {
+                    compute_single_rq_distance(self.codes, id, n, code_len, &self.dist_table)
+                }
+            } else {
+                dists[id]
             };
             counters.candidates += 1;
             let Some(raw_lower_bound) = self.raw_query_lower_bound(id, binary_ip) else {
@@ -1693,7 +1774,7 @@ impl<'a> RabitDistCalculator<'a> {
             self.accumulate_raw_query_multi_bit_row(
                 &ctx,
                 id,
-                row_id,
+                || Some(row_id),
                 binary_ip,
                 raw_lower_bound,
                 res,
@@ -1713,7 +1794,8 @@ impl<'a> RabitDistCalculator<'a> {
         k: usize,
         lower_bound: Option<f32>,
         upper_bound: Option<f32>,
-        row_id: impl Fn(u32) -> u64,
+        mut eligible_lanes: impl FnMut(usize) -> u16,
+        row_id: impl Fn(u32) -> Option<u64>,
         res: &mut BinaryHeap<OrderedNode<u64>>,
         dists: &mut Vec<f32>,
         quantized_dists: &mut Vec<u16>,
@@ -1761,7 +1843,11 @@ impl<'a> RabitDistCalculator<'a> {
         for (group, (dist16, scale16, add16, error16)) in
             izip!(dist_groups, scale_groups, add_groups, error_groups).enumerate()
         {
-            counters.candidates += PRUNE_LANES;
+            let eligible = eligible_lanes(group);
+            if eligible == 0 {
+                continue;
+            }
+            counters.candidates += eligible.count_ones() as usize;
             // The heap threshold only ever tightens, so this group-start
             // snapshot can only over-select survivors (which the per-row
             // processing below re-checks against live values), never prune a
@@ -1769,18 +1855,23 @@ impl<'a> RabitDistCalculator<'a> {
             let heap_threshold = (res.len() >= ctx.k)
                 .then(|| max_dist.map(|max_dist| max_dist.0))
                 .flatten();
-            let (pruned_upper_bound, pruned_heap) = prune_masks(
+            let (pruned_upper_bound, pruned_heap) = prune_masks.call(
                 dist16,
                 scale16,
                 add16,
                 error16,
-                terms,
+                &terms,
                 ctx.query_upper_bound,
                 heap_threshold,
             );
+            let (pruned_upper_bound, pruned_heap) = if eligible == u16::MAX {
+                (pruned_upper_bound, pruned_heap)
+            } else {
+                (eligible & pruned_upper_bound, eligible & pruned_heap)
+            };
             counters.pruned_upper_bound += pruned_upper_bound.count_ones() as usize;
             counters.pruned_heap += pruned_heap.count_ones() as usize;
-            let mut survivors = !(pruned_upper_bound | pruned_heap);
+            let mut survivors = eligible & !(pruned_upper_bound | pruned_heap);
             while survivors != 0 {
                 let lane = survivors.trailing_zeros() as usize;
                 survivors &= survivors - 1;
@@ -1789,7 +1880,7 @@ impl<'a> RabitDistCalculator<'a> {
                 self.accumulate_raw_query_multi_bit_row(
                     &ctx,
                     id,
-                    row_id(id as u32),
+                    || row_id(id as u32),
                     binary_ip,
                     lower_bound_of(id, binary_ip),
                     res,
@@ -1800,13 +1891,17 @@ impl<'a> RabitDistCalculator<'a> {
         }
 
         let tail_start = ctx.n - dist_tail.len();
+        let tail_lanes = eligible_lanes(dist_groups.len());
         for (offset, binary_ip) in dist_tail.iter().copied().enumerate() {
+            if tail_lanes & (1 << offset) == 0 {
+                continue;
+            }
             let id = tail_start + offset;
             counters.candidates += 1;
             self.accumulate_raw_query_multi_bit_row(
                 &ctx,
                 id,
-                row_id(id as u32),
+                || row_id(id as u32),
                 binary_ip,
                 lower_bound_of(id, binary_ip),
                 res,
@@ -2252,12 +2347,13 @@ impl DistCalculator for RabitDistCalculator<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn accumulate_topk_with_scratch(
+    fn accumulate_topk_with_mask(
         &self,
         k: usize,
         lower_bound: Option<f32>,
         upper_bound: Option<f32>,
         row_id: impl Fn(u32) -> u64,
+        mask: Option<&RowAddrMask>,
         res: &mut BinaryHeap<OrderedNode<u64>>,
         dists: &mut Vec<f32>,
         quantized_dists: &mut Vec<u16>,
@@ -2267,6 +2363,11 @@ impl DistCalculator for RabitDistCalculator<'_> {
         if k == 0 {
             return;
         }
+        let eligible_row = |id| {
+            let address = row_id(id);
+            mask.is_none_or(|mask| mask.selected(address))
+                .then_some(address)
+        };
         if let Some(reason) = self.raw_query_lower_bound_gating_disabled_reason() {
             record_rabit_prune_bypass(reason);
             self.distance_all_with_scratch(
@@ -2276,7 +2377,7 @@ impl DistCalculator for RabitDistCalculator<'_> {
                 quantized_dists_table,
                 hacc_quantized_dists,
             );
-            accumulate_distances_into_heap(k, lower_bound, upper_bound, row_id, res, dists);
+            accumulate_distances_into_heap(k, lower_bound, upper_bound, eligible_row, res, dists);
             return;
         }
 
@@ -2284,12 +2385,99 @@ impl DistCalculator for RabitDistCalculator<'_> {
             k,
             lower_bound,
             upper_bound,
-            row_id,
+            |_| u16::MAX,
+            eligible_row,
             res,
             dists,
             quantized_dists,
             quantized_dists_table,
             hacc_quantized_dists,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_selected_topk_with_scratch(
+        &self,
+        k: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        offsets: &[u32],
+        row_id: impl Fn(u32) -> u64,
+        res: &mut BinaryHeap<OrderedNode<u64>>,
+        dists: &mut Vec<f32>,
+        u16_scratch: &mut Vec<u16>,
+        u8_scratch: &mut Vec<u8>,
+        u32_scratch: &mut Vec<u32>,
+    ) {
+        if k == 0 {
+            return;
+        }
+        let n = self.codes.len() / rabit_binary_code_bytes(self.dim);
+        let bypass = self.raw_query_lower_bound_gating_disabled_reason();
+        if offsets.is_empty() {
+            if let Some(reason) = bypass {
+                record_rabit_prune_bypass(reason);
+            } else if n != 0 {
+                record_rabit_prune_stats(&RabitPruneCounters::default());
+            }
+            return;
+        }
+        if bypass.is_none()
+            && offsets.len() > n / PRUNE_LANES
+            && offsets.last().is_some_and(|&last| (last as usize) < n)
+            && offsets.is_sorted_by(|a, b| a < b)
+        {
+            // These unique offsets are the exact visibility result in this
+            // partition, including deletions and ownership. Equal cardinality
+            // proves all-pass without a second lookup of the partition IDs.
+            if offsets.len() == n {
+                self.accumulate_topk_with_scratch(
+                    k,
+                    lower_bound,
+                    upper_bound,
+                    row_id,
+                    res,
+                    dists,
+                    u16_scratch,
+                    u8_scratch,
+                    u32_scratch,
+                );
+                return;
+            }
+            // At the same selectivity, clustered matches can fill SIMD groups
+            // while scattered matches leave only one or two lanes per group.
+            let occupied_groups = 1 + offsets
+                .windows(2)
+                .filter(|pair| pair[0] / PRUNE_LANES as u32 != pair[1] / PRUNE_LANES as u32)
+                .count();
+            if offsets.len() / occupied_groups >= 4 {
+                let mut remaining = offsets;
+                self.accumulate_raw_query_multi_bit_topk_dense_with_scratch(
+                    k,
+                    lower_bound,
+                    upper_bound,
+                    |group| take_eligible_lanes(&mut remaining, group),
+                    |offset| Some(row_id(offset)),
+                    res,
+                    dists,
+                    u16_scratch,
+                    u8_scratch,
+                    u32_scratch,
+                );
+                return;
+            }
+        }
+        self.accumulate_filtered_topk_with_scratch(
+            k,
+            lower_bound,
+            upper_bound,
+            offsets.iter().map(|&offset| (offset, row_id(offset))),
+            |_| true,
+            res,
+            dists,
+            u16_scratch,
+            u8_scratch,
+            u32_scratch,
         );
     }
 
@@ -2351,7 +2539,7 @@ fn accumulate_distances_into_heap(
     k: usize,
     lower_bound: Option<f32>,
     upper_bound: Option<f32>,
-    row_id: impl Fn(u32) -> u64,
+    row_id: impl Fn(u32) -> Option<u64>,
     res: &mut BinaryHeap<OrderedNode<u64>>,
     dists: &[f32],
 ) {
@@ -2364,14 +2552,20 @@ fn accumulate_distances_into_heap(
             continue;
         }
         if res.len() < k {
-            res.push(OrderedNode::new(row_id(id as u32), dist));
+            let Some(row_id) = row_id(id as u32) else {
+                continue;
+            };
+            res.push(OrderedNode::new(row_id, dist));
             if res.len() == k {
                 max_dist = res.peek().map(|node| node.dist);
             }
         } else if max_dist.is_some_and(|max_dist| max_dist > dist) {
+            let Some(row_id) = row_id(id as u32) else {
+                continue;
+            };
             {
                 let mut top = res.peek_mut().unwrap();
-                top.id = row_id(id as u32);
+                top.id = row_id;
                 top.dist = dist;
             }
             max_dist = res.peek().map(|node| node.dist);
@@ -2447,6 +2641,10 @@ impl VectorStore for RabitQuantizationStorage {
 
     fn row_ids(&self) -> impl Iterator<Item = &u64> {
         self.row_ids.values().iter()
+    }
+
+    fn row_ids_slice(&self) -> Option<&[u64]> {
+        Some(self.row_ids.values().as_ref())
     }
 
     fn distance_type(&self) -> DistanceType {
@@ -3021,6 +3219,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
             packed_ex_codes,
             ex_add_factors,
             ex_scale_factors,
+            sign_rows_may_have_tombstones: false,
             walk_signs: None,
             pairs: None,
         };
@@ -3128,6 +3327,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
             ex_add_factors,
             ex_scale_factors,
             row_ids: new_row_ids,
+            sign_rows_may_have_tombstones: false,
             walk_signs: None,
             pairs: None,
         })
@@ -3261,9 +3461,10 @@ mod tests {
     use crate::vector::hnsw::HNSW;
     use crate::vector::hnsw::builder::{HnswBuildParams, HnswQueryParams};
     use crate::vector::quantizer::{Quantization, QuantizerStorage};
+    use crate::vector::storage::QueryScratch;
     use crate::vector::transform::Transformer;
     use crate::vector::v3::subindex::IvfSubIndex;
-    use crate::vector::{CENTROID_DIST_COLUMN, DIST_COL, PART_ID_COLUMN};
+    use crate::vector::{CENTROID_DIST_COLUMN, DIST_COL, PART_ID_COLUMN, RqGraphScoring};
 
     fn build_dist_table_not_optimized<T: ArrowFloatType>(
         sub_vec: &[T::Native],
@@ -3593,6 +3794,55 @@ mod tests {
                 &mut Vec::new(),
             )
             .unwrap();
+            let mut scalar = SignStage::default();
+            calc.filtered_partition_sign_stage_with_scratch(
+                &mut scalar,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            for pattern in 0..4 {
+                let accept = (0..storage.len())
+                    .map(|row| match pattern {
+                        0 => false,
+                        1 => true,
+                        2 => {
+                            row % 3 == 1 && storage.row_id(row as u32) != RowAddress::TOMBSTONE_ROW
+                        }
+                        _ => row + 1 == storage.len(),
+                    })
+                    .collect::<Vec<_>>();
+                let mut masked = SignStage::default();
+                calc.filtered_partition_sign_stage_for_mask(&mut masked, &accept)
+                    .unwrap();
+                for (row, &accepted) in accept.iter().enumerate() {
+                    if accepted {
+                        assert_eq!(
+                            masked.binary_ips[row].to_bits(),
+                            scalar.binary_ips[row].to_bits()
+                        );
+                        assert_eq!(
+                            masked.lower_bounds[row].to_bits(),
+                            scalar.lower_bounds[row].to_bits()
+                        );
+                    } else {
+                        assert_eq!(masked.binary_ips[row], 0.0);
+                        assert_eq!(masked.lower_bounds[row], f32::INFINITY);
+                    }
+                }
+                let before_ips = masked.binary_ips.clone();
+                let before_bounds = masked.lower_bounds.clone();
+                assert_eq!(
+                    calc.filtered_partition_sign_stage_for_mask(
+                        &mut masked,
+                        &vec![true; storage.len() + 1]
+                    ),
+                    Err("mask_length")
+                );
+                assert_eq!(masked.binary_ips, before_ips);
+                assert_eq!(masked.lower_bounds, before_bounds);
+            }
             stage
         };
         let actual = prepare(&sign);
@@ -4159,6 +4409,16 @@ mod tests {
             calc.raw_query_lower_bound_gating_disabled_reason(),
             Some("approx_mode_fast")
         );
+        let mut stage = SignStage {
+            binary_ips: vec![7.0],
+            lower_bounds: vec![8.0],
+        };
+        assert_eq!(
+            calc.filtered_partition_sign_stage_for_mask(&mut stage, &[true, false]),
+            Err("approx_mode_fast")
+        );
+        assert_eq!(stage.binary_ips, vec![7.0]);
+        assert_eq!(stage.lower_bounds, vec![8.0]);
     }
 
     #[test]
@@ -4760,6 +5020,189 @@ mod tests {
         rows
     }
 
+    #[rstest]
+    fn test_filtered_sparse_binary_ips_match_bulk(
+        #[values(ApproxMode::Normal, ApproxMode::Accurate)] approx_mode: ApproxMode,
+        #[values(false, true)] sign_planes: bool,
+    ) {
+        for n in [0usize, 17, 33, 65, 129] {
+            let mut rng = SmallRng::seed_from_u64(771 + n as u64);
+            let exact = (0..n)
+                .map(|_| rng.random_range(0.0..20.0))
+                .collect::<Vec<_>>();
+            let mut data = CraftedTopkData::new(&exact, &vec![1.0; n], vec![0.7; n], &mut rng);
+            data.scale_factors.fill(0.3);
+            data.ex_scale_factors.fill(0.2);
+            let raw = RabitRawQueryContext::new(
+                CRAFTED_TOPK_DIM,
+                CRAFTED_TOPK_NUM_BITS - 1,
+                data.ex_query.clone(),
+                data.dist_table.clone(),
+                Vec::new(),
+                0.7,
+            );
+            let row_ids = (0..n as u64).collect::<Vec<_>>();
+            let mut calc = data.calculator(approx_mode);
+            calc.raw_query = Some(&raw);
+            calc.sign_row_ids = sign_planes.then_some(row_ids.as_slice());
+            let selections = if n == 0 {
+                vec![Vec::new()]
+            } else {
+                vec![
+                    vec![],
+                    vec![0],
+                    vec![n - 1],
+                    vec![0, n / 2, n - 1],
+                    vec![0, 0, n - 1],
+                    vec![n + 1, 0],
+                    (0..n).step_by(3).collect(),
+                ]
+            };
+            for selected in selections {
+                for k in [1, 3] {
+                    for (lower, upper) in [(None, None), (Some(-1.0), Some(100.0))] {
+                        let mut sparse_heap = BinaryHeap::new();
+                        let mut bulk_heap = BinaryHeap::new();
+                        let mut dists = vec![123.0];
+                        let mut u16_scratch = Vec::new();
+                        let mut u8_scratch = Vec::new();
+                        let mut u32_scratch = Vec::new();
+                        for pass in 0..2u64 {
+                            calc.accumulate_filtered_topk_with_scratch(
+                                k,
+                                lower,
+                                upper,
+                                selected
+                                    .iter()
+                                    .map(|&id| (id as u32, id as u64 + pass * 1000)),
+                                |_| true,
+                                &mut sparse_heap,
+                                &mut dists,
+                                &mut u16_scratch,
+                                &mut u8_scratch,
+                                &mut u32_scratch,
+                            );
+                            if n > 0
+                                && approx_mode == ApproxMode::Normal
+                                && !sign_planes
+                                && selected.len() <= n / 16
+                            {
+                                assert!(dists.is_empty());
+                            } else {
+                                assert_eq!(dists.len(), n);
+                            }
+                            let mut iter = selected.iter();
+                            let unknown_length = std::iter::from_fn(|| {
+                                iter.next().map(|&id| (id as u32, id as u64 + pass * 1000))
+                            });
+                            calc.accumulate_filtered_topk_with_scratch(
+                                k,
+                                lower,
+                                upper,
+                                unknown_length,
+                                |_| true,
+                                &mut bulk_heap,
+                                &mut dists,
+                                &mut u16_scratch,
+                                &mut u8_scratch,
+                                &mut u32_scratch,
+                            );
+                            assert_eq!(dists.len(), n);
+                        }
+                        assert_eq!(
+                            canonical_heap_rows(sparse_heap),
+                            canonical_heap_rows(bulk_heap),
+                            "n={n} selected={selected:?} k={k} mode={approx_mode:?} planes={sign_planes}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    fn test_selected_topk_matches_scalar(
+        #[values(ApproxMode::Normal, ApproxMode::Accurate)] mode: ApproxMode,
+    ) {
+        const ROWS: usize = 117;
+        let mut rng = SmallRng::seed_from_u64(962);
+        let distances = (0..ROWS)
+            .map(|i| ((i * 17) % 23) as f32)
+            .collect::<Vec<_>>();
+        let mut data = CraftedTopkData::new(&distances, &[0.0; ROWS], vec![0.0; ROWS], &mut rng);
+        // NaN bounds must fall through to exact scoring on either side of a
+        // SIMD boundary. NaN exact scores keep the scalar heap's ordering.
+        data.add_factors[15] = f32::NAN;
+        data.add_factors[16] = f32::NAN;
+        data.ex_add_factors[17] = f32::NAN;
+        let calc = data.calculator(mode);
+        // Offsets, including those of reused/deleted rows, are in storage
+        // order. Returned IDs can be non-monotonic and above the u32 range.
+        let row_id = |offset: u32| u64::from(offset.reverse_bits()) + (1 << 36);
+        let all = (0..ROWS as u32).collect::<Vec<_>>();
+        let mut duplicate = all.clone();
+        duplicate[1] = 0;
+        let mut reordered = all.clone();
+        reordered.swap(0, 1);
+        for selected in [
+            vec![],
+            (0..ROWS as u32).step_by(16).collect(),
+            (0..ROWS as u32).step_by(6).collect(),
+            // Alternating mixed, full, empty and mixed groups plus a partial tail.
+            all.iter()
+                .copied()
+                .filter(|i| match (i / 16) % 4 {
+                    0 => i % 3 != 0,
+                    1 => true,
+                    2 => false,
+                    _ => i % 2 == 0,
+                })
+                .collect(),
+            duplicate,
+            reordered,
+            all,
+        ] {
+            for k in [1, 7, ROWS + 1] {
+                for (lower, upper) in [(None, None), (Some(2.0), Some(16.0))] {
+                    let seed = BinaryHeap::from([OrderedNode::new(99, OrderedFloat(13.0))]);
+                    let mut scalar = seed.clone();
+                    let mut actual = seed;
+                    let mut scratch = QueryScratch::new();
+                    take_captured_prune_counters();
+                    calc.accumulate_filtered_topk_with_scratch(
+                        k,
+                        lower,
+                        upper,
+                        selected.iter().map(|&id| (id, row_id(id))),
+                        |_| true,
+                        &mut scalar,
+                        &mut scratch.distances,
+                        &mut scratch.u16,
+                        &mut scratch.u8,
+                        &mut scratch.u32,
+                    );
+                    let scalar_counters = take_captured_prune_counters();
+                    calc.accumulate_selected_topk_with_scratch(
+                        k,
+                        lower,
+                        upper,
+                        &selected,
+                        row_id,
+                        &mut actual,
+                        &mut scratch.distances,
+                        &mut scratch.u16,
+                        &mut scratch.u8,
+                        &mut scratch.u32,
+                    );
+                    assert_eq!(canonical_heap_rows(actual), canonical_heap_rows(scalar));
+                    let counters = take_captured_prune_counters();
+                    assert_eq!(counters, scalar_counters);
+                    assert_eq!(counters[0].candidates, selected.len());
+                }
+            }
+        }
+    }
+
     /// The dense (SIMD-pruned) scan must reproduce the sparse scalar scan
     /// exactly: identical heap contents including row ids, and the k smallest
     /// in-bounds exact distances overall.
@@ -5195,12 +5638,12 @@ mod tests {
         if perturbation > 0.0 {
             let threshold = (binary_distance as f64 - margin * 0.5) as f32;
             assert!(bound < threshold);
-            let masks = scaled_prune_mask_kernel()(
+            let masks = scaled_prune_mask_kernel().call(
                 &[binary_ip; PRUNE_LANES],
                 &[calc.scale_factors[0]; PRUNE_LANES],
                 &[calc.add_factors[0]; PRUNE_LANES],
                 &[calc.error_factors.unwrap()[0]; PRUNE_LANES],
-                ScaledLowerBoundTerms {
+                &ScaledLowerBoundTerms {
                     half_sum_q: 0.5 * calc.sum_q,
                     add_factor_scale: calc.add_factor_scale,
                     add_factor_offset: calc.add_factor_offset,
@@ -5717,6 +6160,32 @@ mod tests {
         }
     }
 
+    /// A multi-bit search scores visited nodes with the full multi-bit
+    /// estimator and a reranking search with the 1-bit walk.
+    #[test]
+    fn test_rq_graph_scoring_selects_search_calculator() {
+        let num_rows = 32;
+        let storage = hnsw_partition(5, DistanceType::L2, num_rows as usize);
+        let (query, dist_q_c) = residual_query_array(storage.code_dim());
+        let full = storage.dist_calculator(query.clone(), dist_q_c);
+        let walk = storage.graph_dist_calculator(query.clone(), dist_q_c);
+        let params = |rq_graph_scoring| HnswQueryParams {
+            ef: num_rows as usize,
+            lower_bound: None,
+            upper_bound: None,
+            dist_q_c,
+            use_acorn: false,
+            rq_graph_scoring,
+        };
+        let multi_bit = params(RqGraphScoring::MultiBit).dist_calculator(&storage, query.clone());
+        let one_bit = params(RqGraphScoring::OneBitRerank).dist_calculator(&storage, query);
+        for id in 0..num_rows {
+            assert_eq!(multi_bit.distance(id), full.distance(id), "row {id}");
+            assert_eq!(one_bit.distance(id), walk.distance(id), "row {id}");
+        }
+        assert!((0..num_rows).any(|id| full.distance(id) != walk.distance(id)));
+    }
+
     #[derive(Clone, Copy)]
     enum RangeSearchPath {
         Graph,
@@ -5725,7 +6194,8 @@ mod tests {
     }
 
     /// HNSW range bounds judge the reranked score, not the walk score, on the
-    /// graph search, the sparse-mask flat scan and the ACORN search. 32 rows
+    /// graph search, the sparse-mask flat scan and the ACORN search, and the
+    /// full multi-bit score when the search never walks. 32 rows
     /// put a one-row mask below HNSW's 10% flat-scan threshold.
     #[rstest]
     #[case::graph_drops_reranked_out(RangeSearchPath::Graph, false)]
@@ -5738,6 +6208,8 @@ mod tests {
         #[case] path: RangeSearchPath,
         #[case] reranked_in_range: bool,
         #[values(1, 5)] num_bits: u8,
+        #[values(RqGraphScoring::MultiBit, RqGraphScoring::OneBitRerank)]
+        rq_graph_scoring: RqGraphScoring,
     ) {
         let num_rows = 32u64;
         let storage = hnsw_partition(num_bits, DistanceType::L2, num_rows as usize);
@@ -5779,6 +6251,7 @@ mod tests {
             upper_bound: upper,
             dist_q_c,
             use_acorn: matches!(path, RangeSearchPath::Acorn),
+            rq_graph_scoring,
         };
         let batch = hnsw
             .search(
