@@ -38,8 +38,8 @@ pub fn window_conflict_message(
     });
     let theirs = match attribution.and_then(|theirs| Some((theirs, committed.get(theirs.index)?))) {
         Some((attribution, (version, transaction))) => format!(
-            "a concurrent {} (version {version})",
-            concurrent_label(transaction, attribution.step)
+            "{} (version {version})",
+            concurrent(transaction, attribution.step)
         ),
         None => match (committed.first(), committed.last()) {
             (Some((first, _)), Some((last, _))) => format!("commits in versions {first}–{last}"),
@@ -54,6 +54,17 @@ pub fn window_conflict_message(
     format!(
         "Commit conflict: {steps} {verb} with {theirs}: {}. Retry the operation.",
         cause_sentence(&conflict.cause, read_schema, steps.subject())
+    )
+}
+
+/// The message for a named operation, `ours`, that conflicts with
+/// `theirs`, an action set committed as `version`. What the named operation
+/// touched cannot be stated, so there is no cause to give.
+pub fn named_conflict_message(ours: &Operation, theirs: &Transaction, version: u64) -> String {
+    format!(
+        "Commit conflict: this {} conflicts with {} (version {version}). Retry the operation.",
+        ours.name(),
+        concurrent(theirs, None)
     )
 }
 
@@ -145,7 +156,11 @@ impl std::fmt::Display for Steps<'_> {
             .iter()
             .map(|index| match description(self.operation, *index) {
                 Some(description) => format!("\"{description}\""),
-                None => step_label(self.operation, *index),
+                None => format!(
+                    "an unnamed step ({} of {})",
+                    index + 1,
+                    self.operation.steps.len()
+                ),
             })
             .collect();
         write!(f, "steps ")?;
@@ -206,17 +221,22 @@ fn step_label(operation: &CompositeOperation, index: usize) -> String {
     }
 }
 
-/// A concurrent commit, by its step when it was an action set and the step is
-/// known or the only one, else by its operation.
-fn concurrent_label(transaction: &Transaction, step: Option<usize>) -> String {
+/// A concurrent commit: an action set by the step that collided when that is
+/// known, else by its steps; anything else by its operation.
+fn concurrent(transaction: &Transaction, step: Option<usize>) -> String {
     match &transaction.operation {
         Operation::CompositeOperation(operation) => {
-            match step.or((operation.steps.len() == 1).then_some(0)) {
-                Some(step) => step_label(operation, step),
-                None => format!("operation of {} steps", operation.steps.len()),
+            let steps = match step {
+                Some(step) => Steps::named(operation, &[step], 0),
+                None => Steps::named(operation, &[], 0),
+            };
+            if steps.plural() {
+                format!("concurrent {steps}")
+            } else {
+                format!("a concurrent {steps}")
             }
         }
-        operation => operation.name().to_string(),
+        operation => format!("a concurrent {}", operation.name()),
     }
 }
 
