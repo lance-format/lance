@@ -17,7 +17,7 @@ use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, SortOptions};
 use async_recursion::async_recursion;
 use datafusion::common::DFSchema;
-use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::logical_expr::{Expr, Operator, col, lit};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -1030,15 +1030,10 @@ impl Scanner {
         // Flat KNN for unindexed (new-data) fragments.
         if has_fallback {
             let fragments = Arc::new(fallback_fragments);
-            let has_scalar_coverage = if let Some(expr) = &filter_plan.index_query {
-                let covered = self.fragments_covered_by_index_query(expr).await?;
-                fragments
-                    .iter()
-                    .any(|fragment| covered.contains(fragment.id as u32))
-            } else {
-                false
-            };
-            let scan_node = if has_scalar_coverage {
+            let scan_node = if self
+                .use_scalar_index_for_residual(filter_plan, &fragments)
+                .await?
+            {
                 let projection = self
                     .dataset
                     .empty_projection()
@@ -1056,8 +1051,6 @@ impl Scanner {
                 .await?
                 .plan
             } else {
-                // Fresh appends often have neither scalar nor vector coverage.
-                // Avoid evaluating the index again when it cannot prune this arm.
                 let mut columns = vec![q.column.clone()];
                 if let Some(expr) = &filter_plan.full_expr {
                     columns.extend(Planner::column_names_in_expr(expr));
@@ -1154,6 +1147,32 @@ impl Scanner {
             Self::sorted_top_k(unioned, q.k, parallel)
         } else {
             self.flat_knn(unioned, &q).await
+        }
+    }
+
+    async fn use_scalar_index_for_residual(
+        &self,
+        filter: &ExprFilterPlan,
+        fragments: &[Fragment],
+    ) -> Result<bool> {
+        let Some(expr) = &filter.index_query else {
+            return Ok(false);
+        };
+        let covered = self.fragments_covered_by_index_query(expr).await?;
+        let is_covered = |fragment: &Fragment| covered.contains(fragment.id as u32);
+
+        // An open range can touch every vector read window. With mixed coverage,
+        // a second index evaluation then saves little I/O and passes small
+        // batches to the scorer. Scan and filter the tail in one pass instead.
+        let open_range = matches!(
+            &filter.full_expr,
+            Some(Expr::BinaryExpr(cmp))
+                if matches!(cmp.op, Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq)
+        );
+        if open_range && filter.is_exact_index_search() {
+            Ok(fragments.iter().all(is_covered))
+        } else {
+            Ok(fragments.iter().any(is_covered))
         }
     }
 

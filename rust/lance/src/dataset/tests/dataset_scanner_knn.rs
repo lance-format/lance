@@ -2098,7 +2098,7 @@ async fn test_knn_residual_partial_scalar_coverage(#[values(false, true)] stable
     let mut ds = TestVectorDataset::new(LanceFileVersion::Stable, stable_ids)
         .await
         .unwrap();
-    ds.make_vector_index().await.unwrap();
+    ds.make_rq_vector_index(4).await.unwrap();
     ds.append_new_data().await.unwrap();
     ds.make_scalar_index().await.unwrap();
     ds.append_data_with_range(420, 430).await.unwrap();
@@ -2140,6 +2140,26 @@ async fn test_knn_residual_partial_scalar_coverage(#[values(false, true)] stable
     let mut ids = batch["i"].as_primitive::<Int32Type>().values().to_vec();
     ids.sort_unstable();
     assert_eq!(ids, [1, 402, 407, 421, 422]);
+
+    // An open range over the same mixed tail scans both residual fragments.
+    // Only the ANN branch should evaluate the scalar index.
+    let mut scan = ds.dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 9)
+        .unwrap()
+        .nprobes(2)
+        .refine(1)
+        .filter("i < 425")
+        .unwrap()
+        .prefilter(true)
+        .project(&["i"])
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert_eq!(plan.matches("ScalarIndexQuery").count(), 1, "{plan}");
+    assert!(plan.contains("LanceScan:"), "{plan}");
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut ids = batch["i"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [400, 401, 402, 404, 420, 421, 422, 423, 424]);
 }
 
 #[rstest]
