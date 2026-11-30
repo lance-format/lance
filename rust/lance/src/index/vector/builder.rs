@@ -42,7 +42,7 @@ use lance_index::scalar::RowIdRemapper;
 use lance_index::vector::bq::storage::{RABIT_CODE_COLUMN, unpack_codes};
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::hnsw::merge::{
-    DeltaMergeStrategy, PartitionGraph, choose_merge_strategy, merge_deltas_with,
+    DeltaMergeStrategy, PartitionGraph, choose_merge_strategy_for_rows, merge_deltas_with,
 };
 use lance_index::vector::hnsw::remap::{remap_graph_batch, remap_graph_repair};
 use lance_index::vector::kmeans::KMeansParams;
@@ -51,6 +51,7 @@ use lance_index::vector::quantizer::{
     QuantizationMetadata, QuantizationType, Quantizer, QuantizerBuildParams,
 };
 use lance_index::vector::quantizer::{QuantizerMetadata, QuantizerStorage};
+use lance_index::vector::segment_ef::SegmentRows;
 use lance_index::vector::shared::{SupportedIvfIndexType, write_unified_ivf_and_index_metadata};
 use lance_index::vector::storage::STORAGE_METADATA_KEY;
 use lance_index::vector::transform::Flatten;
@@ -532,6 +533,36 @@ struct QuantizerMetadataWriter {
 struct OldPartitionGraph {
     row_ids: Vec<Option<u64>>,
     graph: RecordBatch,
+}
+
+/// The position in the partition's rows that each node of each old graph
+/// keeps, by the node's (remapped) row id in `old_row_ids`, or `None` when the
+/// node is deleted.
+///
+/// A row id held by several old nodes, the subvectors of one multivector row,
+/// cannot tell which node's vector a split kept here, so none of those nodes
+/// keeps a position and the row is indexed again.
+fn claim_old_nodes(
+    old_row_ids: &[Vec<Option<u64>>],
+    row_positions: &HashMap<u64, u32>,
+) -> Vec<Vec<Option<u32>>> {
+    let mut holders: HashMap<u64, usize> = HashMap::new();
+    for row_id in old_row_ids.iter().flatten().flatten() {
+        *holders.entry(*row_id).or_default() += 1;
+    }
+    old_row_ids
+        .iter()
+        .map(|row_ids| {
+            row_ids
+                .iter()
+                .map(|row_id| {
+                    row_id
+                        .filter(|id| holders[id] == 1)
+                        .and_then(|id| row_positions.get(&id).copied())
+                })
+                .collect()
+        })
+        .collect()
 }
 
 struct FreshPartitionInput {
@@ -1481,7 +1512,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     /// Old graph nodes whose rows are not in `batches`, because a split moved
     /// them away or their segment may no longer contribute them, count as
     /// deleted, and rows of `batches` in no old graph are indexed as one more
-    /// delta graph. [`choose_merge_strategy`] then either rebuilds the partition
+    /// delta graph. [`choose_merge_strategy_for_rows`] then either rebuilds the partition
     /// from scratch or repairs the deleted nodes out of the largest old graph and
     /// batch inserts the live rows of the others into it.
     ///
@@ -1542,12 +1573,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             return rebuild(batches);
         }
 
-        // Node `i` of graph `g` holds row `positions[g][i]` of `rows`; deleted
-        // nodes keep a placeholder so node ids stay aligned.
-        let mut claimed = vec![false; rows.num_rows()];
         let mut graphs = Vec::with_capacity(old_graphs.len() + 1);
-        let mut positions: Vec<Vec<u32>> = Vec::with_capacity(old_graphs.len() + 1);
-        let mut deleted = Vec::with_capacity(old_graphs.len() + 1);
         for old in &old_graphs {
             let graph = HNSW::load(old.graph.clone())?;
             if graph.len() != old.row_ids.len() {
@@ -1558,46 +1584,78 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 );
                 return rebuild(batches);
             }
+            graphs.push(graph);
+        }
+        let old_row_ids: Vec<Vec<Option<u64>>> = old_graphs
+            .iter()
+            .map(|old| match &remapper {
+                Some(remapper) => old
+                    .row_ids
+                    .iter()
+                    .map(|row_id| row_id.and_then(|id| remapper.remap_row_id(id)))
+                    .collect(),
+                None => old.row_ids.clone(),
+            })
+            .collect();
+
+        // Node `i` of graph `g` holds row `positions[g][i]` of `rows`; deleted
+        // nodes keep a placeholder so node ids stay aligned.
+        let mut claimed = vec![false; rows.num_rows()];
+        let mut positions: Vec<Vec<u32>> = Vec::with_capacity(old_graphs.len() + 1);
+        let mut deleted = Vec::with_capacity(old_graphs.len() + 1);
+        for graph_positions in claim_old_nodes(&old_row_ids, &row_positions) {
             let mut graph_deleted = RoaringBitmap::new();
-            let graph_positions = old
-                .row_ids
-                .iter()
+            let graph_positions = graph_positions
+                .into_iter()
                 .enumerate()
-                .map(|(node, row_id)| {
-                    let row_id = match &remapper {
-                        Some(remapper) => row_id.and_then(|id| remapper.remap_row_id(id)),
-                        None => *row_id,
-                    };
-                    match row_id.and_then(|id| row_positions.get(&id)) {
-                        Some(&position) if !claimed[position as usize] => {
-                            claimed[position as usize] = true;
-                            position
-                        }
-                        _ => {
-                            graph_deleted.insert(node as u32);
-                            u32::MAX
-                        }
+                .map(|(node, position)| match position {
+                    Some(position) => {
+                        claimed[position as usize] = true;
+                        position
+                    }
+                    None => {
+                        graph_deleted.insert(node as u32);
+                        u32::MAX
                     }
                 })
                 .collect();
-            graphs.push(graph);
             positions.push(graph_positions);
             deleted.push(graph_deleted);
         }
         let new_positions: Vec<u32> = (0..rows.num_rows() as u32)
             .filter(|position| !claimed[*position as usize])
             .collect();
+
+        // The old graph with the most live rows is the base.
+        let live = |g: usize| graphs[g].len() - deleted[g].len() as usize;
+        let base = (0..old_graphs.len())
+            .max_by_key(|g| live(*g))
+            .expect("old_graphs is not empty");
+        // The strategy depends only on row counts, so a rebuild is chosen
+        // before the new rows are indexed as a graph it would discard.
+        let mut delta_rows = SegmentRows {
+            rows: new_positions.len(),
+            dead_rows: 0,
+        };
+        for g in (0..old_graphs.len()).filter(|g| *g != base) {
+            delta_rows.rows += graphs[g].len();
+            delta_rows.dead_rows += deleted[g].len() as usize;
+        }
+        let base_rows = SegmentRows {
+            rows: graphs[base].len(),
+            dead_rows: deleted[base].len() as usize,
+        };
+        let strategy = choose_merge_strategy_for_rows(base_rows, delta_rows, &mut rand::rng());
+        if strategy == DeltaMergeStrategy::Rebuild {
+            return rebuild(batches);
+        }
+
         if !new_positions.is_empty() {
             let new_graph = S::index_vectors(&storage_of(&new_positions)?, sub_index_params)?;
             graphs.push(HNSW::load(new_graph.to_batch()?)?);
             positions.push(new_positions);
             deleted.push(RoaringBitmap::new());
         }
-
-        // The old graph with the most live rows is the base.
-        let base = (0..old_graphs.len())
-            .max_by_key(|g| graphs[*g].len() - deleted[*g].len() as usize)
-            .expect("old_graphs is not empty");
         graphs.swap(0, base);
         positions.swap(0, base);
         deleted.swap(0, base);
@@ -1607,7 +1665,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             .zip(&deleted)
             .map(|(graph, deleted)| PartitionGraph { graph, deleted })
             .collect();
-        let strategy = choose_merge_strategy(&partition[0], &partition[1..], &mut rand::rng())?;
 
         // A batched insert keeps the base's deleted nodes, but these rows are
         // gone from the partition, so they are repaired out first.
@@ -4622,6 +4679,26 @@ mod tests {
             .count();
         let queries = final_rows.step_by(10).count();
         assert!(found * 10 >= queries * 9, "found {found} of {queries}");
+    }
+
+    /// Subvectors A (node 0) and B (node 1) of row 7 started in this partition,
+    /// and a split left one of them; which one is unknown, so neither old node
+    /// keeps the row, while row 9 (node 2) keeps its position. A row id the
+    /// remapper dropped and one no longer in the partition are deleted.
+    #[test]
+    fn test_claim_old_nodes_reindexes_ambiguous_multivector_rows() {
+        let row_positions = HashMap::from([(7, 0), (9, 1), (11, 2)]);
+        let claims = claim_old_nodes(
+            &[
+                vec![Some(7), Some(7), Some(9), None],
+                vec![Some(11), Some(13)],
+            ],
+            &row_positions,
+        );
+        assert_eq!(
+            claims,
+            vec![vec![None, None, Some(1), None], vec![Some(2), None]]
+        );
     }
 
     /// A dataset of `clusters` (first id, rows, center) with an IVF_HNSW_FLAT

@@ -127,7 +127,17 @@ pub fn choose_merge_strategy(
         delta_rows.rows += rows.rows;
         delta_rows.dead_rows += rows.dead_rows;
     }
-    Ok(strategy_for(base_rows, delta_rows, rng.random()))
+    Ok(choose_merge_strategy_for_rows(base_rows, delta_rows, rng))
+}
+
+/// [`choose_merge_strategy`] from the row counts of the base and of all deltas
+/// together, so a caller can choose before it builds the delta graphs.
+pub fn choose_merge_strategy_for_rows(
+    base: SegmentRows,
+    deltas: SegmentRows,
+    rng: &mut impl Rng,
+) -> DeltaMergeStrategy {
+    strategy_for(base, deltas, rng.random())
 }
 
 /// The strategy for a base and the sum of its deltas, given a uniform draw
@@ -584,6 +594,9 @@ impl HNSW {
                                 .graph
                                 .neighbors_at(level, source_id)
                                 .into_iter()
+                                .filter(|neighbor| {
+                                    inserted[graph].graph.node_num_levels(*neighbor) > level
+                                })
                                 .filter_map(|neighbor| new_ids[graph][neighbor as usize])
                                 .map(|id| OrderedNode::new(id, dist_calc.distance(id).into())),
                         );
@@ -674,6 +687,13 @@ impl HNSW {
                 let mut node = GraphBuilderNode::new(id, levels);
                 for level in 0..levels {
                     for neighbor in self.neighbors_at(level, id) {
+                        // Releases such as 0.24.1 could write an upper-level
+                        // edge to a node that is not on that level. Search
+                        // tolerates it, but an insert walking it would reach
+                        // a node with no adjacency there.
+                        if self.node_num_levels(neighbor) <= level {
+                            continue;
+                        }
                         node.add_neighbor(
                             neighbor,
                             storage.dist_between(id, neighbor).into(),

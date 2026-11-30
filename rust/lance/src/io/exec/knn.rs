@@ -1949,6 +1949,10 @@ async fn segment_ownership_mask(
 /// The `ef` of each segment of `indices` that `query.segment_ef` searches with
 /// less than the query's `ef`, by segment uuid.
 ///
+/// Shares come from each segment's live rows over the whole dataset, not from
+/// the probed partitions, so every partition of a segment gets the same `ef`;
+/// see [`SegmentEfPolicy::Proportional`] for what partition skew does to it.
+///
 /// Empty, so every segment keeps the query's `ef`, for a single segment, the
 /// uniform policy, or when the manifest cannot tell how many rows (or deleted
 /// rows) some segment covers: a segment without a fragment bitmap, or a fragment

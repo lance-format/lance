@@ -15,8 +15,8 @@ use all_asserts::{assert_ge, assert_lt};
 use arrow::datatypes::{Float64Type, Int32Type, UInt8Type, UInt32Type, UInt64Type};
 use arrow::{array::AsArray, datatypes::Float32Type};
 use arrow_array::{
-    Array, ArrayRef, ArrowPrimitiveType, FixedSizeListArray, Float32Array, Int64Array, ListArray,
-    PrimitiveArray, RecordBatch, RecordBatchIterator, UInt32Array, UInt64Array,
+    Array, ArrayRef, ArrowPrimitiveType, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
+    ListArray, PrimitiveArray, RecordBatch, RecordBatchIterator, UInt32Array, UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -8172,6 +8172,74 @@ async fn test_pre_0_25_ivf_hnsw_pq_search(#[case] fixture: &str) {
     }
     let recall = found as f32 / expected as f32;
     assert!(recall >= 0.5, "recall {recall} over {expected} neighbors");
+}
+
+/// The 0.24.1 graphs hold upper-level edges to nodes missing from that level,
+/// which merging new rows into them, with or without first repairing deleted
+/// nodes out, must not walk into.
+#[rstest]
+#[case::append(None)]
+#[case::delete_and_append(Some("i < 40"))]
+#[tokio::test]
+async fn test_v0_24_1_ivf_hnsw_pq_optimize_merges_graphs(#[case] delete: Option<&str>) {
+    let test_dir = copy_test_data_to_tmp("v0.24.1/ivf_hnsw_pq").unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    if let Some(predicate) = delete {
+        dataset.delete(predicate).await.unwrap();
+    }
+    let new_rows = 64;
+    let vectors = generate_random_array_with_seed::<Float32Type>(new_rows * 8, [7; 32]);
+    let batch = RecordBatch::try_new(
+        Arc::new(dataset.schema().into()),
+        vec![
+            Arc::new(Int32Array::from_iter_values(256..256 + new_rows as i32)),
+            Arc::new(FixedSizeListArray::try_new_from_values(vectors, 8).unwrap()),
+        ],
+    )
+    .unwrap();
+    let mut dataset = InsertBuilder::new(Arc::new(dataset))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::merge(1))
+        .await
+        .unwrap();
+    assert_eq!(dataset.load_indices().await.unwrap().len(), 1);
+
+    let rows = dataset
+        .scan()
+        .project(&["i", "vector"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = rows["i"].as_primitive::<Int32Type>();
+    let vectors = rows["vector"].as_fixed_size_list();
+    let mut found = 0;
+    let mut queries = 0;
+    for row in (0..rows.num_rows()).step_by(8) {
+        let results = dataset
+            .scan()
+            .project(&["i"])
+            .unwrap()
+            .nearest("vector", vectors.value(row).as_ref(), 10)
+            .unwrap()
+            .minimum_nprobes(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        found += results["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .contains(&ids.value(row)) as usize;
+        queries += 1;
+    }
+    assert!(found * 10 >= queries * 9, "found {found} of {queries}");
 }
 
 /// Legacy (0,2) IVF_HNSW_PQ files from releases before 0.25 are refused with a
