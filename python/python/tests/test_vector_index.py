@@ -20,7 +20,12 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from conftest import ProgressRecorder, progress_event_tags, stage_progress_values
+from conftest import (
+    ProgressRecorder,
+    assert_progress_memory,
+    progress_event_tags,
+    stage_progress_values,
+)
 from lance import LanceDataset, LanceFragment
 from lance._dataset.index import VectorIndexReader
 from lance._dataset.scanner import ScannerBuilder, VectorSearchQuery
@@ -954,7 +959,9 @@ def test_ann(indexed_dataset):
 
 
 def test_create_index_progress_callback_vector(tmp_path):
-    ds = _make_sample_dataset_base(tmp_path, "vector_progress", 1500, 128)
+    ds = _make_sample_dataset_base(
+        tmp_path, "vector_progress", 1024, 16, max_rows_per_file=512
+    )
     recorder = ProgressRecorder()
 
     ds.create_index(
@@ -986,6 +993,22 @@ def test_create_index_progress_callback_vector(tmp_path):
     merge_progress = stage_progress_values(recorder.events, "merge_partitions")
     assert merge_progress
     assert merge_progress[-1] == 4
+    assert_progress_memory(recorder.events)
+
+    vectors = np.asarray(ds.to_table(columns=["vector"])["vector"].to_pylist())
+    query = vectors[0]
+    expected = set(np.argsort(np.linalg.norm(vectors - query, axis=1))[:10])
+    actual = ds.to_table(
+        columns=["id"],
+        nearest={
+            "column": "vector",
+            "q": query,
+            "k": 10,
+            "nprobes": 4,
+            "refine_factor": 4,
+        },
+    )["id"].to_pylist()
+    assert len(expected.intersection(actual)) / 10 >= 0.5
 
 
 def test_create_index_progress_callback_error_before_completion_propagates(tmp_path):
@@ -1005,6 +1028,7 @@ def test_create_index_progress_callback_error_before_completion_propagates(tmp_p
 
     tags = progress_event_tags(recorder.events)
     assert tags == ["start:train_ivf"]
+    assert_progress_memory(recorder.events)
     assert not ds.has_index
     assert ds.describe_indices() == []
 

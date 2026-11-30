@@ -20,7 +20,12 @@ import lance
 import numpy as np
 import pyarrow as pa
 import pytest
-from conftest import ProgressRecorder, progress_event_tags, stage_progress_values
+from conftest import (
+    ProgressRecorder,
+    assert_progress_memory,
+    progress_event_tags,
+    stage_progress_values,
+)
 from lance._dataset.scanner import ScannerBuilder
 from lance.indices import IndexConfig
 from lance.query import (
@@ -448,6 +453,7 @@ def test_create_inverted_index_progress_callback(tmp_path):
     assert "progress:copy_partitions" in tags
     assert "progress:write_metadata" in tags
     assert "start:merge_partitions" not in tags
+    assert_progress_memory(progress_recorder.events)
 
 
 def test_merge_index_metadata_inverted_index_progress_callback(tmp_path):
@@ -493,6 +499,7 @@ def test_merge_index_metadata_inverted_index_progress_callback(tmp_path):
     assert metadata_progress[-1] == len(ds.get_fragments())
     assert "progress:remap_partition_files" in tags
     assert "progress:write_merged_metadata" in tags
+    assert_progress_memory(progress_recorder.events)
 
 
 def test_create_inverted_index_progress_callback_error_after_completion_is_ignored(
@@ -512,6 +519,7 @@ def test_create_inverted_index_progress_callback_error_after_completion_is_ignor
 
     tags = progress_event_tags(progress_recorder.events)
     assert tags[-1] == "complete:write_metadata"
+    assert_progress_memory(progress_recorder.events)
     assert any(idx.index_type == "Inverted" for idx in ds.describe_indices())
 
 

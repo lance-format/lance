@@ -18,6 +18,10 @@
 //!   feature, as the peak of every stage and of the whole operation next to
 //!   gauges for the process and its cgroup.
 //!
+//! Index progress consumers can also request [`MemorySnapshot`] values at stage
+//! boundaries and during progress, independently of the `metrics` feature or a
+//! recorder. Intermediate readings share a cache for up to 100 ms.
+//!
 //! Process and cgroup readings come from `/proc` and cgroupfs, so they are
 //! available on Linux only. The Python and Java bridges additionally pass
 //! [`read_glibc_heap`] to [`refresh_metrics_with_heap`] to report allocator
@@ -56,7 +60,7 @@ pub use components::{Component, register_component};
 pub use heap::{HeapMemory, HeapProvider, read_glibc_heap};
 #[doc(hidden)]
 pub use ivf::IvfPartitionCopies;
-pub use observer::{MemoryObserver, OBSERVE_ENV_VAR, StageWindow, set_observation};
+pub use observer::{MemoryObserver, MemorySnapshot, OBSERVE_ENV_VAR, StageWindow, set_observation};
 pub use report::OperationReport;
 pub use scope::{ObservedOperation, OperationScope, Stage, StageReporter};
 pub use telemetry::{

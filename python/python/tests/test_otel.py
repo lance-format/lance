@@ -4,13 +4,126 @@
 import os
 import subprocess
 import sys
+from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import lance
 import pyarrow as pa
 import pytest
+from lance.progress import IndexProgress, MemorySnapshot
 
 # The metrics recorder is process-global and installed once, so the whole
 # bridge is exercised in a single test to avoid cross-test global-state coupling.
+
+
+def test_index_progress_memory_dataclasses():
+    event = IndexProgress("progress", "shuffle", 2, 4, "rows")
+    assert event.memory is None
+    assert event.fraction == 0.5
+    snapshot = MemorySnapshot(1024, None, 4096, None)
+    assert MemorySnapshot() == MemorySnapshot(None, None, None, None)
+    assert IndexProgress("start", "shuffle", memory=snapshot).memory is snapshot
+    with pytest.raises(FrozenInstanceError):
+        snapshot.rss_bytes = 2048
+    with pytest.raises(FrozenInstanceError):
+        event.memory = snapshot
+
+
+@pytest.mark.parametrize(
+    "module,test",
+    [
+        ("test_scalar_index", "test_create_inverted_index_progress_callback"),
+        (
+            "test_scalar_index",
+            "test_merge_index_metadata_inverted_index_progress_callback",
+        ),
+        (
+            "test_scalar_index",
+            "test_create_inverted_index_progress_callback_error_after_completion_is_ignored",
+        ),
+        ("test_vector_index", "test_create_index_progress_callback_vector"),
+        (
+            "test_vector_index",
+            "test_create_index_progress_callback_error_before_completion_propagates",
+        ),
+    ],
+)
+def test_index_progress_memory_in_observed_subprocess(tmp_path, module, test):
+    # Reuse the existing multi-fragment, event-order and callback-error tests.
+    # Isolation keeps the global switch out of the parent test process.
+    script = """
+import importlib
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+getattr(importlib.import_module(sys.argv[2]), sys.argv[3])(Path(sys.argv[4]))
+assert "opentelemetry" not in sys.modules
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(Path(__file__).parent),
+            module,
+            test,
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LANCE_MEMORY_OBSERVE": "1"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+_PROGRESS_MEMORY_SWITCH = """
+import sys
+
+import lance
+import pyarrow as pa
+from conftest import assert_progress_memory
+from lance.otel import set_memory_observation
+
+dataset = lance.write_dataset(pa.table({"text": ["one two", "two three"]}), sys.argv[1])
+
+for enabled in (False, True, False, True):
+    set_memory_observation(enabled)
+    events = []
+
+    def callback(event):
+        events.append(event)
+        # The operation keeps the decision it made before its first stage,
+        # including when its callback changes the switch while it runs.
+        set_memory_observation(not enabled)
+
+    dataset.create_scalar_index("text", "INVERTED", progress_callback=callback)
+    assert {event.event for event in events} == {"start", "progress", "complete"}
+    assert_progress_memory(events, enabled)
+
+set_memory_observation(True)
+definition_events = []
+dataset.create_scalar_index(
+    "text", "BTREE", name="text_btree", train=False,
+    progress_callback=definition_events.append,
+)
+assert_progress_memory(definition_events, observed=False)
+assert "opentelemetry" not in sys.modules
+"""
+
+
+def test_index_progress_memory_switch_is_captured_per_operation(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-c", _PROGRESS_MEMORY_SWITCH, str(tmp_path / "switch.lance")],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "LANCE_MEMORY_OBSERVE": "0",
+            "PYTHONPATH": str(Path(__file__).parent),
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _metrics_by_name(reader):
