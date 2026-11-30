@@ -51,8 +51,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Field as ArrowField, Schema, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
 use async_trait::async_trait;
-use datafusion::physical_plan::SendableRecordBatchStream;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::{StreamExt, TryStreamExt};
 use lance_arrow::{BLOB_META_KEY, FixedSizeListArrayExt};
 use lance_core::Error;
 use lance_core::ROW_ID;
@@ -104,6 +103,38 @@ use std::io::Cursor;
 use std::ops::Range;
 use std::sync::Arc;
 use uuid::Uuid;
+
+pub(super) async fn rewrite_files(
+    dataset: Cow<'_, Dataset>,
+    task: TaskData,
+    options: &CompactionOptions,
+) -> Result<RewriteResult> {
+    CompactionTask {
+        task,
+        read_version: dataset.manifest.version,
+        options: options.clone(),
+    }
+    .execute(&dataset)
+    .await
+}
+
+async fn can_use_binary_copy(
+    dataset: &Dataset,
+    options: &CompactionOptions,
+    fragments: &[Fragment],
+) -> bool {
+    runtime::execution::can_use_binary_copy(&dataset.table_view().to_table(), options, fragments)
+        .await
+}
+
+struct SavedCompactionPlan(CompactionPlan);
+
+#[async_trait]
+impl CompactionPlanner for SavedCompactionPlan {
+    async fn plan(&self, _dataset: &Dataset) -> Result<CompactionPlan> {
+        Ok(self.0.clone())
+    }
+}
 
 fn sample_data() -> RecordBatch {
     let schema = Schema::new(vec![Field::new("a", DataType::Int64, false)]);
@@ -439,10 +470,23 @@ async fn frag_reuse_watermarks(dataset: &Dataset) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// Names of the immediate children of `_indices`, i.e. one entry per stored
+/// index directory.
+async fn index_dir_names(dataset: &Dataset) -> HashSet<String> {
+    dataset
+        .table_state
+        .object_store
+        .read_dir(dataset.indices_dir())
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
 async fn stored_index(dataset: &Dataset, name: &str) -> IndexMetadata {
     read_manifest_indexes(
-        &dataset.object_store,
-        &dataset.manifest_location,
+        &dataset.table_state.object_store,
+        &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
     .await
@@ -462,6 +506,9 @@ async fn rows_found_through_index(dataset: &Dataset) -> usize {
 #[derive(Clone, Copy, Debug)]
 enum Race {
     Append,
+    /// Deletes rows from a fragment the rewrite is about to publish, so the
+    /// retry's conflict check rejects the rewrite.
+    Delete,
     BuildIndex,
     /// From another session, so the rebase reads its rewrite from the transaction file.
     CompactElsewhere {
@@ -471,6 +518,8 @@ enum Race {
     CompactEagerlyElsewhere {
         excluded: &'static [u32],
     },
+    DeleteThenError,
+    ConflictWithoutWrite,
 }
 
 #[derive(Debug, Default)]
@@ -489,6 +538,12 @@ impl RaceBeforeRewrite {
 
 #[async_trait]
 impl CommitHandler for RaceBeforeRewrite {
+    // Every real write goes through the built-in conditional put handler, whose
+    // "version not found" is definitive.
+    fn is_version_not_found_definitive(&self) -> bool {
+        true
+    }
+
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -522,6 +577,9 @@ impl CommitHandler for RaceBeforeRewrite {
                         .await
                         .unwrap();
                 }
+                Race::Delete => {
+                    handle.delete("i < 10").await.unwrap();
+                }
                 Race::BuildIndex => {
                     let index = handle
                         .create_index_builder(
@@ -550,6 +608,13 @@ impl CommitHandler for RaceBeforeRewrite {
                     compact_files(&mut elsewhere, eager_compaction_excluding(excluded), None)
                         .await
                         .unwrap();
+                }
+                Race::ConflictWithoutWrite => return Err(CommitError::CommitConflict),
+                Race::DeleteThenError => {
+                    handle.delete("i < 10").await.unwrap();
+                    return Err(CommitError::OtherError(Error::io(
+                        "injected rewrite commit failure",
+                    )));
                 }
             }
         }
@@ -1153,10 +1218,11 @@ enum FirstCommitSeenAs {
 
 async fn listed_manifest(rebasing: &Dataset, version: u64) -> ManifestLocation {
     let listed = rebasing
+        .table_state
         .commit_handler
         .list_manifest_locations_since(
-            &rebasing.base,
-            rebasing.object_store.as_ref(),
+            &rebasing.table_state.base,
+            rebasing.table_state.object_store.as_ref(),
             rebasing.manifest.version,
         )
         .try_filter(|location| std::future::ready(location.version == version))
@@ -1255,9 +1321,10 @@ async fn assert_vector_index_coverage(dataset: &Dataset) {
 /// The deletion path is the interesting one: materialized deletions drop
 /// rows from the quantization storage at load time, which shifts storage
 /// positions. Flat storage (FLAT/PQ/SQ/RQ) is scanned linearly so this is
-/// fine, but the HNSW graph addresses storage positionally and is not
-/// frag-reuse aware, so a desync would surface here as recall collapse or a
-/// resurrected/again-deleted row.
+/// fine, but the HNSW graph addresses storage positionally and is realigned
+/// as it loads, so a desync would surface here as a load error, recall
+/// collapse or a resurrected/again-deleted row. `prewarm` loads the
+/// partitions through the prewarm path before querying instead.
 /// Top-k `id`s for a KNN query against the `vec` column.
 async fn vector_knn_ids(dataset: &Dataset, query: &[f32], k: usize) -> Vec<i32> {
     use arrow_array::cast::AsArray;
@@ -1286,6 +1353,7 @@ async fn check_vector_defer_compaction(
     delete_predicate: Option<&str>,
     k: usize,
     min_overlap: usize,
+    prewarm: bool,
 ) {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, Int32Type};
@@ -1390,6 +1458,10 @@ async fn check_vector_defer_compaction(
         "index must not be physically remapped yet (FRI window)"
     );
 
+    if prewarm {
+        dataset.prewarm_index("vec_idx").await.unwrap();
+    }
+
     // During the FRI window: no deleted rows, and stable vs the baseline.
     for (i, (_, q)) in queries.iter().enumerate() {
         let after = vector_knn_ids(&dataset, q, k).await;
@@ -1415,12 +1487,6 @@ fn small_ivf() -> lance_index::vector::ivf::IvfBuildParams {
         ..Default::default()
     }
 }
-
-// NOTE: IVF_HNSW_* under materialized deletions is a known gap (lance#3993,
-// HNSW auto-remap not implemented) — the HNSW graph isn't realigned after the
-// frag-reuse drop. Deferred remap is gated off for HNSW tables, so there is
-// no lance-level reproducer here; the gate is tested in the data plane.
-// Merge-only HNSW is covered (see the *_remap_and_trim tests).
 
 /// Merge-only deferred compaction, then a PHYSICAL remap + FRI trim. Asserts
 /// the index is rebuilt with its details kept, the fragment-reuse index
@@ -1816,8 +1882,18 @@ async fn commit_overlay(
     let read_version = dataset.version().version;
     let overlay_schema = dataset.schema().project_by_ids(fields, true);
     let filename = format!("{}.lance", Uuid::new_v4());
-    let path = dataset.base.clone().join(DATA_DIR).join(filename.as_str());
-    let obj_writer = dataset.object_store.create(&path).await.unwrap();
+    let path = dataset
+        .table_state
+        .base
+        .clone()
+        .join(DATA_DIR)
+        .join(filename.as_str());
+    let obj_writer = dataset
+        .table_state
+        .object_store
+        .create(&path)
+        .await
+        .unwrap();
     let file_version = LanceFileVersion::Stable.resolve();
     let mut writer = lance_file::versions::create_writer(
         file_version,

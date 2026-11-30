@@ -950,9 +950,10 @@ Existing cleanup calls and defaults continue to work. The single-window shorthan
 `older_than=timedelta(days=7), keep_one=KeepOne(timedelta(days=1), timedelta(days=2))`
 is also supported. Do not combine `policy` with `older_than` or `keep_one`.
 
-Rust uses `cleanup::retention::CleanupPolicy::new(Vec<CleanupRule>)` through
-`.with_retention_policy(...)`; the legacy `cleanup::CleanupPolicy` remains
-available for version and file-cleanup filters. Java accepts
+Rust uses `cleanup::RetentionPolicy::new(Vec<CleanupRule>)` through
+`.with_retention_policy(...)`; the old `cleanup::retention::CleanupPolicy`
+name remains as a deprecated alias. The dataset-level `cleanup::CleanupPolicy`
+remains available for version and file-cleanup filters. Java accepts
 `dataset.cleanup(new CleanupPolicy(rules))`, using
 `CleanupRule.keepOne(perInterval, olderThan)` and
 `CleanupRule.removeAll(olderThan)`. Existing native policy filters still apply.
@@ -1111,6 +1112,14 @@ write path entirely, avoiding any impact to write latency, but requires setting
 up and maintaining additional infrastructure.
 
 ## Choosing a data file version
+
+When writing 2.2 files, Lance can try a bounded dictionary for scalar pages
+whose sample contains repeats but predicts too many distinct values. This can
+reduce the size of interleaved categorical and numeric columns. The writer
+limits each extra attempt to 16,384 entries and 512 KiB of distinct value data,
+with up to four simultaneous attempts per process. Set
+`LANCE_ENCODING_BOUNDED_DICT=0` in each writer process to skip these extra
+attempts. Existing files use the encoding selected when they were written.
 
 `data_storage_version` selects the format of newly written data files. For an
 existing V2 dataset, an operation can select `"2.0"`, `"2.1"`, `"2.2"`, or `"2.3"`

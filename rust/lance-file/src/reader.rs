@@ -11,18 +11,20 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::RecordBatchReader;
+use arrow_array::{RecordBatchIterator, RecordBatchReader};
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt, stream::BoxStream};
+use lance_arrow::RecordBatchExt;
 use lance_core::deepsize::{Context, DeepSizeOf};
+pub use lance_encoding::decoder::FilterExpression;
 use lance_encoding::{
     EncodingsIo,
     decoder::{
-        ColumnInfo, DecoderConfig, DecoderPlugins, FilterExpression, PageEncoding, ReadBatchTask,
-        RequestedRows, SchedulerDecoderConfig, schedule_and_decode, schedule_and_decode_blocking,
+        ColumnInfo, DecoderConfig, DecoderPlugins, PageEncoding, ReadBatchTask, RequestedRows,
+        SchedulerDecoderConfig, schedule_and_decode, schedule_and_decode_blocking,
     },
     encoder::EncodedBatch,
 };
@@ -52,6 +54,7 @@ use crate::{
 };
 
 mod binary_slices;
+mod observed_tail;
 pub(crate) mod structural;
 
 /// Default chunk size for reading large pages (8MiB)
@@ -729,6 +732,25 @@ impl FileReader {
         }
     }
 
+    /// Returns a clone of this reader whose I/O turns the byte ranges of each
+    /// request into the reads `planner` plans (see
+    /// [`lance_core::utils::request_planner`]), instead of merging ranges
+    /// within the object store's block size.
+    ///
+    /// Reads return the same data as before; only the number and size of
+    /// the requests change. All cached metadata is shared with `self`. If the
+    /// underlying I/O service does not coalesce requests (e.g. an in-memory
+    /// scheduler), the returned reader is an ordinary clone.
+    pub fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Self {
+        match self.core.scheduler.with_request_planner(planner) {
+            Some(scheduler) => self.with_scheduler(scheduler),
+            None => self.clone(),
+        }
+    }
+
     pub fn num_rows(&self) -> u64 {
         self.core.num_rows()
     }
@@ -808,6 +830,7 @@ impl FileReader {
         }
         let begin = file_size.saturating_sub(read_size as u64);
         let tail_bytes = scheduler.submit_single(begin..file_size, 0).await?;
+        scheduler.observe_file_tail(file_size, &tail_bytes);
         Ok((tail_bytes, file_size))
     }
 
@@ -1288,39 +1311,84 @@ impl FileReader {
         })
     }
 
+    async fn read_schema_buffer(
+        scheduler: &FileScheduler,
+        tail: &Bytes,
+        file_len: u64,
+        buffer: &BufferDescriptor,
+    ) -> Result<(u64, Schema)> {
+        let bytes = Self::read_range_from_tail_or_scheduler(
+            tail,
+            file_len - tail.len() as u64,
+            scheduler,
+            buffer.checked_range(0, file_len)?,
+        )
+        .await?;
+        Self::decode_schema(bytes)
+    }
+
+    async fn read_current_footer(
+        scheduler: &FileScheduler,
+        tail: &Bytes,
+        file_len: u64,
+    ) -> Result<(Footer, ConcreteFileVersion, Vec<BufferDescriptor>)> {
+        let footer = Self::decode_footer(tail).map_err(|error| {
+            Error::corrupt_file(scheduler.reader().path().clone(), error.to_string())
+        })?;
+        let version = Self::current_file_version(&footer)?;
+        Self::validate_footer(&footer, file_len)?;
+        let buffers = Self::decode_gbo_table(tail, file_len, scheduler, &footer, version).await?;
+        if buffers.is_empty() {
+            return Err(Error::internal(
+                "File did not contain any global buffers, schema expected".to_string(),
+            ));
+        }
+        Ok((footer, version, buffers))
+    }
+
+    /// Reads only the file schema, without loading column metadata or user global
+    /// buffers. Returns a version conflict for a legacy file.
+    pub async fn read_schema(scheduler: &FileScheduler) -> Result<Schema> {
+        Ok(Self::read_schema_and_global_buffers(scheduler).await?.0)
+    }
+
+    /// Reads the schema and the validated locations of the global buffers in one
+    /// footer lookup. A caller can range-read part of a buffer without opening
+    /// the file's columns. Buffer zero describes the schema itself.
+    pub async fn read_schema_and_global_buffers(
+        scheduler: &FileScheduler,
+    ) -> Result<(Schema, Vec<BufferDescriptor>)> {
+        let (tail, file_len) = Self::read_tail(scheduler).await?;
+        // A short legacy file may not even have room for a current-format footer.
+        if tail.len() < FOOTER_LEN
+            && tail.ends_with(MAGIC)
+            && let (0, minor @ 0..=2) = lance_io::utils::read_version(&tail)?
+        {
+            return Err(Error::version_conflict(
+                "Cannot read a legacy file schema with the current-format reader".to_string(),
+                0,
+                minor,
+            ));
+        }
+        let (_, _, buffers) = Self::read_current_footer(scheduler, &tail, file_len).await?;
+        let (_, schema) = Self::read_schema_buffer(scheduler, &tail, file_len, &buffers[0]).await?;
+        Ok((schema, buffers))
+    }
+
     async fn read_raw_metadata_index_with_known_schema(
         scheduler: &FileScheduler,
         known_schema: Option<(Arc<Schema>, u64)>,
     ) -> Result<FileMetadataIndex> {
         let (tail_bytes, file_len) = Self::read_tail(scheduler).await?;
         let tail_offset = file_len - tail_bytes.len() as u64;
-        let footer = Self::decode_footer(&tail_bytes).map_err(|error| {
-            Error::corrupt_file(scheduler.reader().path().clone(), error.to_string())
-        })?;
-
-        let file_version = Self::current_file_version(&footer)?;
-        Self::validate_footer(&footer, file_len)?;
-
-        let gbo_table =
-            Self::decode_gbo_table(&tail_bytes, file_len, scheduler, &footer, file_version).await?;
-        if gbo_table.is_empty() {
-            return Err(Error::internal(
-                "File did not contain any global buffers, schema expected".to_string(),
-            ));
-        }
+        let (footer, file_version, gbo_table) =
+            Self::read_current_footer(scheduler, &tail_bytes, file_len).await?;
         let (file_schema, num_rows) = match known_schema {
             Some((file_schema, num_rows)) => (file_schema, num_rows),
             None => {
-                let schema_buffer = &gbo_table[0];
-                let schema_range = schema_buffer.checked_range(0, file_len)?;
-                let schema_bytes = Self::read_range_from_tail_or_scheduler(
-                    &tail_bytes,
-                    tail_offset,
-                    scheduler,
-                    schema_range,
-                )
-                .await?;
-                let (num_rows, schema) = Self::decode_schema(schema_bytes)?;
+                let (num_rows, schema) =
+                    Self::read_schema_buffer(scheduler, &tail_bytes, file_len, &gbo_table[0])
+                        .await?;
                 (Arc::new(schema), num_rows)
             }
         };
@@ -2397,10 +2465,24 @@ impl FileReader {
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
-        let projection = projection.unwrap_or_else(|| self.base_projection().clone());
+        let mut projection = projection.unwrap_or_else(|| self.base_projection().clone());
+        let output = projection.expand_blob_descriptors(self.schema())?;
         let (prepared, read_len) = self.prepare(projection).await?;
-        self.read_prepared_tasks(params, batch_size, prepared, read_len, filter)
-            .await
+        let tasks = self
+            .read_prepared_tasks(params, batch_size, prepared, read_len, filter)
+            .await?;
+        let Some(output) = output else {
+            return Ok(tasks);
+        };
+        Ok(tasks
+            .map(move |task| {
+                let output = output.clone();
+                ReadBatchTask {
+                    num_rows: task.num_rows,
+                    task: Box::pin(async move { Ok(task.task.await?.project_by_schema(&output)?) }),
+                }
+            })
+            .boxed())
     }
 
     pub async fn read_stream_projected(
@@ -2425,11 +2507,20 @@ impl FileReader {
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
-        let projection = projection.unwrap_or_else(|| self.base_projection().clone());
+        let mut projection = projection.unwrap_or_else(|| self.base_projection().clone());
+        let output = projection.expand_blob_descriptors(self.schema())?;
         Self::validate_projection(&projection, self.metadata())?;
         let prepared = self.full_projection(projection);
         let read_len = self.core.read_projection.read_length(&prepared)?;
-        self.read_prepared_blocking(params, batch_size, prepared, read_len, filter)
+        let reader = self.read_prepared_blocking(params, batch_size, prepared, read_len, filter)?;
+        let Some(output) = output else {
+            return Ok(reader);
+        };
+        let schema = output.clone();
+        Ok(Box::new(RecordBatchIterator::new(
+            reader.map(move |batch| batch?.project_by_schema(&output)),
+            schema,
+        )))
     }
 
     pub async fn read_stream(
@@ -3538,7 +3629,9 @@ mod tests {
                 } else {
                     assert!(matches!(
                         offsets,
-                        Some(metadata::compressive_encoding::Compression::Delta(_))
+                        Some(metadata::compressive_encoding::Compression::MonotonicDelta(
+                            _
+                        ))
                     ));
                 }
             }
@@ -6329,6 +6422,87 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::non_contiguous("blob_b", vec!["kind", "size"], [Some(6), Some(5), None])]
+    #[case::nested_reordered("info.payload", vec!["size", "kind"], [Some(8), None, Some(8)])]
+    #[case::size_only("blob_a", vec!["size"], [Some(5), None, Some(0)])]
+    #[tokio::test]
+    async fn test_raw_reader_projects_blob_descriptor_subfields(
+        #[case] field: &str,
+        #[case] children: Vec<&str>,
+        #[case] expected_sizes: [Option<u64>; 3],
+        #[values(false, true)] blocking: bool,
+    ) {
+        let fs = FsFixture::default();
+        write_blob_v2_raw_file(&fs, false, true).await;
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            scheduler,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let paths: Vec<_> = std::iter::once("id".to_owned())
+            .chain(children.iter().map(|child| format!("{field}.{child}")))
+            .collect();
+        let projection = versions::reader_projection_from_column_names(
+            ConcreteFileVersion::V2_2,
+            reader.schema(),
+            &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::from(projection.schema.as_ref()));
+        let params = lance_io::ReadBatchParams::RangeFull;
+        let batches = if blocking {
+            tokio::task::spawn_blocking(move || {
+                reader
+                    .read_stream_projected_blocking(
+                        params,
+                        2,
+                        Some(projection),
+                        FilterExpression::no_filter(),
+                    )
+                    .unwrap()
+                    .collect::<ArrowResult<Vec<_>>>()
+                    .unwrap()
+            })
+            .await
+            .unwrap()
+        } else {
+            reader
+                .read_stream_projected(params, 2, 1, projection, FilterExpression::no_filter())
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        };
+        let batch = concat_batches(&schema, &batches).unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[1, 2, 3]
+        );
+        let blob = batch.column_by_qualified_name(field).unwrap().as_struct();
+        assert_eq!(blob.column_names(), children);
+        assert_eq!(descriptor_sizes(blob), expected_sizes);
+        for (row, size) in expected_sizes.iter().enumerate() {
+            assert_eq!(blob.is_null(row), size.is_none());
+        }
+        if children.contains(&"kind") {
+            assert_eq!(
+                descriptor_kinds(blob),
+                expected_sizes.map(|size| size.map(|_| 0))
+            );
+        }
+    }
+
     #[test]
     fn test_decode_schema_rejects_missing_schema() {
         use prost::Message;
@@ -6370,6 +6544,7 @@ mod tests {
     enum MetadataReadPath {
         Full,
         Indexed,
+        Schema,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -6380,6 +6555,11 @@ mod tests {
     }
 
     #[rstest]
+    #[case::schema_past_eof(
+        MetadataReadPath::Schema,
+        InvalidGboDescriptor::PastEof,
+        "outside file"
+    )]
     #[case::full_unaligned(MetadataReadPath::Full, InvalidGboDescriptor::Unaligned, "not aligned")]
     #[case::full_past_eof(MetadataReadPath::Full, InvalidGboDescriptor::PastEof, "outside file")]
     #[case::full_overflowing(
@@ -6439,6 +6619,7 @@ mod tests {
             .await
             .unwrap();
         let error = match read_path {
+            MetadataReadPath::Schema => FileReader::read_schema(&scheduler).await.map(|_| ()),
             MetadataReadPath::Full => FileReader::read_all_metadata(&scheduler).await.map(|_| ()),
             MetadataReadPath::Indexed => FileReader::read_metadata_index(&scheduler)
                 .await

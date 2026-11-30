@@ -279,7 +279,11 @@ result = dataset.to_table(filter="json_get_int(data, 'x') = 10")
     The JSON index matches queries by path literal. For example, if the index is built
     with `path="x"`, then the filter should also use `"x"` with a function such as
     `json_get_int(data, 'x')`. If the index is built with `path="$.user.name"`, then
-    the filter should use `json_extract(data, '$.user.name')`.
+    a filter such as `json_extract(data, '$.user.name') = '"Alice"'` can look up the
+    decoded string key `Alice`. Equality and `IN` can use canonical JSON string,
+    integer, or boolean literals that match the index type. The path may include
+    nested object keys and individual array positions. Range comparisons use
+    serialized text order, so they are evaluated on the rows.
 
 ### Full-Text Search on JSON Documents
 

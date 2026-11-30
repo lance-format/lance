@@ -204,6 +204,33 @@ public class OptimizeIndicesTest {
     }
   }
 
+  /** The option crosses JNI: Rust rejects it together with an append-only merge count. */
+  @Test
+  void testPartitionRebalancingRejectsAppendOnlyMerge(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("dataset").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      Dataset.create(allocator, path, SCHEMA, new WriteParams.Builder().build()).close();
+      appendFragments(allocator, path, 1, 0, 1, 100);
+      try (Dataset dataset = Dataset.open(path)) {
+        dataset.createIndex(
+            List.of(VECTOR_COLUMN),
+            IndexType.IVF_FLAT,
+            Optional.of(INDEX_NAME),
+            IndexParams.builder()
+                .setVectorIndexParams(VectorIndexParams.ivfFlat(2, DistanceType.L2))
+                .build(),
+            true);
+        OptimizeOptions options =
+            OptimizeOptions.builder().numIndicesToMerge(0).enablePartitionRebalancing(true).build();
+        assertTrue(options.isEnablePartitionRebalancing());
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> dataset.optimizeIndices(options));
+        assertTrue(error.getMessage().contains("enable_partition_rebalancing"));
+        dataset.optimizeIndices(OptimizeOptions.builder().numIndicesToMerge(0).build());
+      }
+    }
+  }
+
   /** A worker gets the unit as the engine shipped it: through Java serialization. */
   private static <T extends Serializable> T ship(T unit) {
     return SerializationUtils.clone(unit);

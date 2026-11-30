@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::object_store::copy_diagnostics::{
+    CopyOperationEvent, credential_lock_acquired, record_current,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 #[cfg(test)]
@@ -88,10 +92,14 @@ impl ResolvedS3StorageOptions {
         if is_s3_express || use_opendal || self.effective_endpoint().is_some() {
             return defaults;
         }
-        // AWS general-purpose S3 sustains at least 11,000 GET/HEAD requests/s
-        // per partitioned prefix. Preserve the existing startup rate for
-        // independent processes that may be reading the same prefix.
-        defaults.with_read_aimd(AimdConfig::default().with_max_rate(11_000.0))
+        // A bucket may spread reads across several partitioned prefixes. Keep
+        // the initial pressure per process and let healthy windows probe above
+        // the single-prefix request rate. A throttled window halves the rate.
+        defaults.with_read_aimd(
+            AimdConfig::default()
+                .with_additive_increment(600.0)
+                .with_max_rate(20_000.0),
+        )
     }
 
     fn requires_constant_size_upload_parts(&self) -> bool {
@@ -690,6 +698,9 @@ pub struct AwsCredentialAdapter {
     // The cached credential, if any.
     credentials: RwLock<Option<Arc<aws_credential_types::Credentials>>>,
 
+    // Process-local identity shared by all operations using this cache.
+    cache_id: u64,
+
     // Serialize refreshes without holding the cache lock during network requests.
     refresh_lock: Mutex<()>,
 
@@ -704,6 +715,10 @@ impl AwsCredentialAdapter {
     ) -> Self {
         Self {
             inner: provider,
+            cache_id: {
+                static NEXT_CACHE: AtomicU64 = AtomicU64::new(1);
+                NEXT_CACHE.fetch_add(1, Ordering::Relaxed)
+            },
             credentials: RwLock::new(None),
             refresh_lock: Mutex::new(()),
             credentials_refresh_offset,
@@ -766,7 +781,11 @@ impl AwsCredentialAdapter {
 
     /// Wait for an in-flight refresh, or fetch credentials ourselves.
     async fn must_refresh(&self) -> ObjectStoreResult<Arc<aws_credential_types::Credentials>> {
+        record_current(|| CopyOperationEvent::CredentialLockWaiting {
+            cache: self.cache_id,
+        });
         let _lock = self.refresh_lock.lock().await;
+        let _owner = credential_lock_acquired(self.cache_id);
         if let Some(credentials) = self.credentials.read().await.clone()
             && !self.check_staleness(&credentials).0
         {
@@ -783,6 +802,7 @@ impl AwsCredentialAdapter {
         let Ok(_lock) = self.refresh_lock.try_lock() else {
             return Ok(old_credentials);
         };
+        let _owner = credential_lock_acquired(self.cache_id);
         if let Some(credentials) = self.credentials.read().await.clone()
             && !Arc::ptr_eq(&credentials, &old_credentials)
             && !self.check_staleness(&credentials).0
@@ -798,11 +818,16 @@ impl AwsCredentialAdapter {
     }
 
     async fn do_refresh(&self) -> ObjectStoreResult<Arc<aws_credential_types::Credentials>> {
+        record_current(|| CopyOperationEvent::CredentialRefreshStarted {
+            cache: self.cache_id,
+        });
+        let result = self.inner.provide_credentials().await;
+        record_current(|| CopyOperationEvent::CredentialRefreshReturned {
+            cache: self.cache_id,
+            success: result.is_ok(),
+        });
         let credentials = Arc::new(
-            self.inner
-                .provide_credentials()
-                .await
-                .map_err(|e| Error::io(format!("Failed to get AWS credentials: {:?}", e)))?,
+            result.map_err(|e| Error::io(format!("Failed to get AWS credentials: {:?}", e)))?,
         );
         *self.credentials.write().await = Some(credentials.clone());
         Ok(credentials)
@@ -1086,7 +1111,42 @@ mod tests {
         let inner = Arc::new(RefreshingAwsCredentialsProvider::default());
         let provider = AwsCredentialAdapter::new(inner.clone(), Duration::from_secs(60));
 
-        let (first, second) = tokio::join!(provider.get_credential(), provider.get_credential());
+        use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation};
+        let (owner, owner_events) = CopyDiagnostics::recording();
+        let (waiter, waiter_events) = CopyDiagnostics::recording();
+        let first = owner.run(CopyOperation::SourceMetadata, provider.get_credential());
+        let second = waiter.run(
+            CopyOperation::DestinationMetadata,
+            provider.get_credential(),
+        );
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        {
+            let owner = owner_events.lock().unwrap();
+            let waiter = waiter_events.lock().unwrap();
+            let cache = provider.cache_id;
+            assert_ne!(owner[0].id, waiter[0].id);
+            assert!(
+                owner
+                    .iter()
+                    .any(|e| e.event == (CopyOperationEvent::CredentialRefreshStarted { cache }))
+            );
+            assert_eq!(
+                waiter.last().unwrap().event,
+                CopyOperationEvent::CredentialLockWaiting { cache }
+            );
+        }
+        let (first, second) = tokio::join!(first, second);
+        assert!(owner_events.lock().unwrap().iter().any(|e| e.event
+            == (CopyOperationEvent::CredentialRefreshReturned {
+                cache: provider.cache_id,
+                success: true
+            })));
+        assert!(waiter_events.lock().unwrap().iter().any(|e| e.event
+            == (CopyOperationEvent::CredentialLockAcquired {
+                cache: provider.cache_id
+            })));
         assert_eq!(first.unwrap().key_id, "key-0");
         assert_eq!(second.unwrap().key_id, "key-0");
         assert_eq!(inner.calls.load(Ordering::Relaxed), 1);
@@ -1429,8 +1489,17 @@ mod tests {
     fn test_s3_read_rate_defaults() {
         let native = ResolvedS3StorageOptions::new(HashMap::new(), None, None);
         let defaults = native.throttle_defaults(false, false);
-        assert_eq!(defaults.read.max_rate, 11_000.0);
+        assert_eq!(
+            defaults.read.initial_rate,
+            AimdConfig::default().initial_rate
+        );
+        assert_eq!(defaults.read.additive_increment, 600.0);
+        assert_eq!(defaults.read.max_rate, 20_000.0);
         for category in [defaults.write, defaults.delete, defaults.list] {
+            assert_eq!(
+                category.additive_increment,
+                AimdConfig::default().additive_increment
+            );
             assert_eq!(category.max_rate, AimdConfig::default().max_rate);
         }
         let custom = ResolvedS3StorageOptions::new(
@@ -1446,6 +1515,10 @@ mod tests {
             native.throttle_defaults(false, true),
             custom.throttle_defaults(false, false),
         ] {
+            assert_eq!(
+                config.read.additive_increment,
+                AimdConfig::default().additive_increment
+            );
             assert_eq!(config.read.max_rate, AimdConfig::default().max_rate);
         }
     }

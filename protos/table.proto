@@ -165,6 +165,14 @@ message Manifest {
    *   derived snapshots, including clone and restore, because data files may
    *   retain version 1 seeds. Legacy seeds may coexist and must be decoded
    *   with their original semantics.
+   * * 1 << 23: the schema contains, or a snapshot this one derives from
+   *   contained, a "decimal:32" or "decimal:64" field, or a fixed_size_list,
+   *   possibly nested, of them. Such a field requires data storage version
+   *   2.3 or later. Both feature words carry the bit, set in every commit
+   *   whose schema has such a field and kept in derived snapshots, including
+   *   clone and restore. Readers and writers that do not implement these
+   *   logical types must refuse the dataset. Reserved until readers and
+   *   writers implement these logical types.
    */
   uint64 reader_feature_flags = 9;
 
@@ -182,6 +190,8 @@ message Manifest {
    * * 1 << 16: paired with the reader bit for version 1 zone-level statistics
    *   seeds. Writers must preserve the seed contract and the required bits
    *   during data writes, index maintenance, cleanup, clone, and restore.
+   * * 1 << 23: paired with the reader bit for "decimal:32" and "decimal:64"
+   *   fields.
    */
   uint64 writer_feature_flags = 10;
 
@@ -363,7 +373,7 @@ message IndexMetadata {
    */
   repeated int32 fields = 2;
 
-  // Index name. Must be unique within one dataset version.
+  // Logical index name shared by all segments of the index.
   string name = 3;
 
   // The version of the dataset this index was built from.
@@ -401,7 +411,7 @@ message IndexMetadata {
    */
   google.protobuf.Any index_details = 6;
 
-  // The minimum lance version that this index is compatible with.
+  // Index format version for this segment. If unset, use version 0.
   optional int32 index_version = 7;
 
   /* Timestamp when the index was created (UTC timestamp in milliseconds since epoch)
@@ -411,9 +421,7 @@ message IndexMetadata {
    */
   optional uint64 created_at = 8;
 
-  /* The base path index of the data file. Used when the file is imported or referred from another dataset.
-   * Lance use it as key of the base_paths field in Manifest to determine the actual base path of the data file.
-   */
+  // Base path ID for the index files. If unset, use the dataset base path.
   optional uint32 base_id = 9;
 
   /* List of files and their sizes for this index segment.
