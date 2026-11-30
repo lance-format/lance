@@ -14,6 +14,15 @@ pub mod metrics;
 pub mod remapping;
 pub mod scalar;
 
+/// The vector index version from which a segment stores physical row addresses
+/// (`fragment_id << 32 | offset`) rather than the dataset's logical row ids.
+///
+/// Every vector subtype moved to the row-address domain together, so this is
+/// also the current [`IndexType::version`] of all of them. A build on a dataset
+/// without stable row ids keeps its subtype's [`IndexType::row_id_domain_version`]
+/// instead: the two domains coincide there, so an older reader can still read it.
+pub const VECTOR_ROW_ADDR_DOMAIN_VERSION: u32 = 4;
+
 /// Generic methods common across all types of secondary indices
 ///
 #[async_trait]
@@ -263,6 +272,37 @@ impl IndexType {
             // changed. Compatibility filtering currently cannot distinguish vector
             // subtypes from details-only metadata, so vector versions effectively
             // share one global monotonic compatibility level.
+            //
+            // The row-address migration changed every subtype at once, so they
+            // share one version here. The per-subtype numbers they used to carry
+            // live on in [`Self::row_id_domain_version`], which a build without
+            // stable row ids still stamps.
+            Self::Vector
+            | Self::IvfFlat
+            | Self::IvfSq
+            | Self::IvfPq
+            | Self::IvfHnswSq
+            | Self::IvfHnswPq
+            | Self::IvfHnswFlat
+            | Self::IvfRq
+            | Self::IvfHnswRq => VECTOR_ROW_ADDR_DOMAIN_VERSION as i32,
+        }
+    }
+
+    /// The version a segment of this type is stamped with when it stores row
+    /// ids rather than row addresses.
+    ///
+    /// A dataset without stable row ids gives a row the same number for its id
+    /// and its address, so a segment built there is readable by any release
+    /// that understood the subtype and is labelled with the version it had
+    /// before the row-address migration. Only vector types differ from
+    /// [`Self::version`]; every other type answers the same as that.
+    pub fn row_id_domain_version(&self) -> i32 {
+        match self {
+            // Released readers accept vector versions up to 2 and cannot tell
+            // subtypes apart, so 3 makes them skip IVF_HNSW_RQ.
+            Self::IvfHnswRq => 3,
+            Self::IvfRq => 2,
             Self::Vector
             | Self::IvfFlat
             | Self::IvfSq
@@ -270,10 +310,7 @@ impl IndexType {
             | Self::IvfHnswSq
             | Self::IvfHnswPq
             | Self::IvfHnswFlat => 1,
-            Self::IvfRq => 2,
-            // Released readers accept vector versions up to 2 and cannot tell
-            // subtypes apart, so 3 makes them skip IVF_HNSW_RQ.
-            Self::IvfHnswRq => 3,
+            other => other.version(),
         }
     }
 

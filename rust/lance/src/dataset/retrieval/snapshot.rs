@@ -279,7 +279,7 @@ impl ResolvedVectorTarget {
                 .iter()
                 .all(|segment| segment.ownership_mask.is_some());
         let mut prefilter = if let Some(fragments) = &self.requested_fragments {
-            DatasetPreFilter::new_restricted_to_fragments_in_domain(
+            DatasetPreFilter::new_restricted_to_fragments(
                 dataset.clone(),
                 fragments.clone(),
                 filter,
@@ -296,12 +296,7 @@ impl ResolvedVectorTarget {
                 .iter()
                 .map(|segment| segment.metadata.clone())
                 .collect();
-            DatasetPreFilter::new_with_filter_future_in_domain(
-                dataset.clone(),
-                &indices,
-                filter,
-                false,
-            )
+            DatasetPreFilter::new_with_filter_future(dataset.clone(), &indices, filter, false)
         };
         if let Some(stale) = self.coverage.stale_overlay_addrs() {
             let stale = if stable_row_ids {

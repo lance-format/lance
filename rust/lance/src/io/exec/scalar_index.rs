@@ -1383,6 +1383,7 @@ impl MapIndexExec {
                 let deletion_mask_fut = DatasetPreFilter::create_restricted_deletion_mask(
                     dataset.clone(),
                     fragment_bitmap,
+                    /*address_domain=*/ false,
                 );
                 let deletion_mask = if let Some(fut) = deletion_mask_fut {
                     Some(fut.await?)

@@ -36,7 +36,7 @@ use rustc_hash::FxHashSet;
 use crate::Dataset;
 use crate::dataset::mem_wal::index::{QueryLocalFtsIndex, QueryLocalFtsStats};
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
@@ -954,7 +954,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     let stream = input.execute(0, context.clone())?;
                     return collect_bounded_fts_input(stream, limit).await;
                 }
-                let prefilter = build_prefilter_in_domain(
+                let prefilter = build_prefilter(
                     context,
                     partition,
                     &PreFilterSource::None,
@@ -968,8 +968,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     // The masks pushed into the index's own search are read in
                     // whichever domain its postings store.
                     address_domain,
-                )
-                .await?;
+                )?;
                 let (row_ids, scores) = if stable_bounded {
                     let rank_key = indexed_stable_row_id_resolver(
                         dataset.clone(),
@@ -1441,7 +1440,7 @@ impl ExecutionPlan for CompoundQueryExec {
                 let snapshot = tokenize_compound_query(&query, first_index.as_ref())?;
                 tokenized_query.get_or_init(|| snapshot);
             }
-            let mut prefilter = build_prefilter_in_domain(
+            let mut prefilter = build_prefilter(
                 context.clone(),
                 partition,
                 &prefilter_source,
@@ -1456,8 +1455,7 @@ impl ExecutionPlan for CompoundQueryExec {
                 // (`fts_segments_are_address_domain`), so the masks pushed into the
                 // index's own search are read in that domain.
                 address_domain,
-            )
-            .await?;
+            )?;
             let deleted_fragments =
                 indices
                     .iter()
@@ -2208,7 +2206,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             // DatasetPreFilter starts its deletion and filter prerequisites in
             // the background. Construct it before opening index segments so
             // both I/O paths can make progress concurrently.
-            let mut prefilter = build_prefilter_in_domain(
+            let mut prefilter = build_prefilter(
                 context,
                 partition,
                 &prefilter_source,
@@ -2223,8 +2221,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 // (`fts_segments_are_address_domain`), so the masks pushed into the
                 // index's own search are read in that domain.
                 address_domain,
-            )
-            .await?;
+            )?;
             let opened_columns = try_join_all(columns.iter().cloned().map(|selection| {
                 let dataset = dataset.clone();
                 let metrics = metrics.clone();

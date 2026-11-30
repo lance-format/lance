@@ -796,7 +796,7 @@ mod tests {
         .unwrap();
 
         let layout =
-            pipeline::merge_layout::<FlatIndex, FlatQuantizer>(&quantizer, Some(&()), true)
+            pipeline::merge_layout::<FlatIndex, FlatQuantizer>(&quantizer, Some(&()), true, false)
                 .unwrap();
         let target = MergeTarget {
             store: &store,
@@ -1546,6 +1546,7 @@ mod tests {
                 &rq1_quantizer,
                 Some(&()),
                 true,
+                false,
             )
             .unwrap();
             let target = MergeTarget {
@@ -1681,6 +1682,7 @@ mod tests {
                 &bad_rq1_quantizer,
                 Some(&()),
                 true,
+                false,
             )
             .unwrap();
             let target = MergeTarget {
@@ -2133,7 +2135,7 @@ mod tests {
         )
         .unwrap();
         let layout =
-            pipeline::merge_layout::<FlatIndex, FlatQuantizer>(&quantizer, Some(&()), false)
+            pipeline::merge_layout::<FlatIndex, FlatQuantizer>(&quantizer, Some(&()), false, false)
                 .unwrap();
         let target = MergeTarget {
             store: &store,
@@ -2708,6 +2710,7 @@ mod tests {
                 &quantizer,
                 Some(&()),
                 transpose_codes,
+                false,
             )
             .unwrap();
             let target = MergeTarget {
@@ -2887,9 +2890,13 @@ mod tests {
                 Some(stream_oversized),
             )
             .unwrap();
-            let layout =
-                pipeline::merge_layout::<FlatIndex, Q>(quantizer, Some(&()), transpose_codes)
-                    .unwrap();
+            let layout = pipeline::merge_layout::<FlatIndex, Q>(
+                quantizer,
+                Some(&()),
+                transpose_codes,
+                false,
+            )
+            .unwrap();
             let target = MergeTarget {
                 store: &store,
                 index_dir: &index_dir,
@@ -3233,7 +3240,7 @@ mod tests {
             )
             .unwrap();
             let layout =
-                pipeline::merge_layout::<FlatIndex, ScalarQuantizer>(&sq, Some(&()), false)
+                pipeline::merge_layout::<FlatIndex, ScalarQuantizer>(&sq, Some(&()), false, false)
                     .unwrap();
             let target = MergeTarget {
                 store: &store,

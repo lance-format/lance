@@ -427,14 +427,14 @@ pub async fn search_prepared_fts_segments(
         .map(|segment| segment.metadata.clone())
         .collect();
     let mut prefilter = if let Some(scope) = &target.indexed_fragments {
-        DatasetPreFilter::new_restricted_to_fragments_in_domain(
+        DatasetPreFilter::new_restricted_to_fragments(
             dataset.clone(),
             scope.clone(),
             filter,
             target.address_domain,
         )
     } else {
-        DatasetPreFilter::new_with_filter_future_in_domain(
+        DatasetPreFilter::new_with_filter_future(
             dataset.clone(),
             &metadata,
             filter,

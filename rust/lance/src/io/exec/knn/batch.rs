@@ -39,6 +39,8 @@ use super::{
 use crate::dataset::Dataset;
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::index::vector::ivf::search_memory::{PartitionSearchMemory, SegmentSearchMemory};
+use crate::index::vector::vector_segments_are_address_domain;
+use crate::io::exec::knn::{translate_hits_to_row_ids, vector_segments_row_addr_to_row_id};
 use crate::{Error, Result};
 
 /// Build a batch (multi-query) indexed vector search plan.
@@ -405,6 +407,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
 
         // All segments and late probe rounds share one admission budget.
         let memory = PartitionSearchMemory::for_pool(context.memory_pool());
+        let address_domain = vector_segments_are_address_domain(indices.iter())?;
         let pre_filter = build_prefilter(
             context,
             partition,
@@ -417,6 +420,10 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 external_mask: None,
             },
             &self.metrics,
+            // A vector search consults the prefilter against the identifiers
+            // its partitions actually store, before anything translates them
+            // to row ids, so the mask must be in that same domain.
+            address_domain,
         )?;
 
         // Same per-segment ownership gate as `ANNIvfSubIndexExec`: only restrict
@@ -560,6 +567,12 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     Arc::new(row_id_builder.finish()),
                 ],
             )?;
+            // Every query's hits are merged across deltas into this one batch,
+            // so the hits are translated once here rather than per segment.
+            let batch = match vector_segments_row_addr_to_row_id(&ds, &indices).await? {
+                Some(lookup) => translate_hits_to_row_ids(batch, lookup.as_ref())?,
+                None => batch,
+            };
             metrics.baseline_metrics.record_output(batch.num_rows());
             DataFusionResult::Ok(batch)
         };

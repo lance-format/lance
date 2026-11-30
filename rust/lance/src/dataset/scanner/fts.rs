@@ -2398,7 +2398,7 @@ impl Scanner {
         // `with_row_id_prefilter` takes the mask in the dataset's logical row-id
         // space, while this branch emits the row addresses the FTS path ranks
         // on, so it is translated first -- the same translation
-        // `build_prefilter_in_domain` does for the indexed sibling's copy of it.
+        // `build_prefilter` does for the indexed sibling's copy of it.
         // Without it a stable-row-id search would filter addresses against row
         // ids and drop allowed rows.
         if let Some(mask) = self.external_row_mask.clone() {

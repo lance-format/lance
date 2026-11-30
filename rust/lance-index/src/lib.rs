@@ -60,7 +60,7 @@ macro_rules! arch_dispatch {
 pub(crate) use arch_dispatch;
 
 // Re-export core traits from lance-index-core
-pub use lance_index_core::{Index, IndexParams, IndexType};
+pub use lance_index_core::{Index, IndexParams, IndexType, VECTOR_ROW_ADDR_DOMAIN_VERSION};
 
 pub const INDEX_FILE_NAME: &str = "index.idx";
 /// The name of the auxiliary index file.
@@ -70,12 +70,14 @@ pub const INDEX_FILE_NAME: &str = "index.idx";
 pub const INDEX_AUXILIARY_FILE_NAME: &str = "auxiliary.idx";
 pub const INDEX_METADATA_SCHEMA_KEY: &str = "lance:index";
 
-/// Default version for vector index metadata.
+/// Version stamped on a row-id-domain segment of the common vector index types.
 ///
-/// Most vector indices should use this version unless they need to bump for a
-/// format change.
+/// A segment only carries this version when it was built before the
+/// row-address migration, or on a dataset without stable row ids, where a row
+/// id and a row address are the same number. A current build on a stable-row-id
+/// dataset stamps [`VECTOR_ROW_ADDR_DOMAIN_VERSION`] instead.
 pub const VECTOR_INDEX_VERSION: u32 = 1;
-/// Version for IVF_RQ indices.
+/// [`VECTOR_INDEX_VERSION`] for row-id-domain IVF_RQ indices.
 pub const IVF_RQ_INDEX_VERSION: u32 = 2;
 
 /// The factor of threshold to trigger split / join for vector index.
@@ -130,18 +132,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ivf_rq_has_dedicated_index_version() {
-        assert!(IndexType::IvfRq.version() > IndexType::IvfPq.version());
-        assert_eq!(IndexType::IvfRq.version() as u32, IVF_RQ_INDEX_VERSION);
+    fn test_ivf_rq_has_dedicated_row_id_domain_version() {
+        assert!(
+            IndexType::IvfRq.row_id_domain_version() > IndexType::IvfPq.row_id_domain_version()
+        );
+        assert_eq!(
+            IndexType::IvfRq.row_id_domain_version() as u32,
+            IVF_RQ_INDEX_VERSION
+        );
+        assert_eq!(
+            IndexType::IvfPq.row_id_domain_version() as u32,
+            VECTOR_INDEX_VERSION
+        );
     }
 
     #[test]
     fn test_max_vector_version_tracks_highest_supported() {
-        assert!(IndexType::IvfHnswRq.version() as u32 > IVF_RQ_INDEX_VERSION);
+        assert!(IndexType::IvfHnswRq.row_id_domain_version() as u32 > IVF_RQ_INDEX_VERSION);
         assert_eq!(
             IndexType::max_vector_version(),
-            IndexType::IvfHnswRq.version() as u32
+            VECTOR_ROW_ADDR_DOMAIN_VERSION
         );
+    }
+
+    /// Every vector subtype moved to the row-address domain together, so a
+    /// reader cannot tell them apart by version any more -- and must not, or
+    /// one subtype's segments would be skipped while another's were read.
+    #[test]
+    fn test_every_vector_subtype_shares_the_row_addr_domain_version() {
+        for index_type in [
+            IndexType::Vector,
+            IndexType::IvfFlat,
+            IndexType::IvfSq,
+            IndexType::IvfPq,
+            IndexType::IvfHnswSq,
+            IndexType::IvfHnswPq,
+            IndexType::IvfHnswFlat,
+            IndexType::IvfRq,
+            IndexType::IvfHnswRq,
+        ] {
+            assert_eq!(
+                index_type.version() as u32,
+                VECTOR_ROW_ADDR_DOMAIN_VERSION,
+                "{index_type:?}"
+            );
+            assert!(
+                index_type.row_id_domain_version() < index_type.version(),
+                "{index_type:?}"
+            );
+        }
     }
 
     #[test]
