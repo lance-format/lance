@@ -396,7 +396,8 @@ public class Query {
 
     /**
      * Sets the number of candidates to reserve while searching. This is an optional parameter for
-     * HNSW related index types. Defaults to {@code 1.5 * k * refineFactor}, floored at 256.
+     * HNSW related index types. Defaults to {@code 1.5 * k * refineFactor} with a partition-size
+     * dependent floor, up to 256 for million-row graphs.
      *
      * @param ef The number of candidates to reserve.
      * @return The Builder instance for method chaining.

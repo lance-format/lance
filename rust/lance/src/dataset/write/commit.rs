@@ -231,10 +231,55 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Whether to store the transaction only inline in the manifest, skipping the
+    /// separate file under `_transactions/` and saving one object write. The
+    /// transaction is inlined regardless of its size, up to `u32::MAX` bytes.
+    ///
+    /// The new manifest gets a writer feature flag, so Lance releases older than
+    /// v1.0.0 refuse to write to that version. Later commits that do not set this
+    /// write the transaction file again and drop the flag.
+    ///
+    /// Readers older than Lance 14.0 return no transaction for such a version
+    /// and cannot rebase a concurrent commit across it. Keep the transaction
+    /// file when clients older than 14.0 read transaction history or commit
+    /// concurrently.
+    ///
+    /// **Default is false.**
+    ///
+    /// ```
+    /// use lance::dataset::CommitBuilder;
+    ///
+    /// let _builder = CommitBuilder::new("memory://dataset").with_disable_transaction_file(true);
+    /// ```
+    pub fn with_disable_transaction_file(mut self, disable_transaction_file: bool) -> Self {
+        self.inner = self
+            .inner
+            .with_disable_transaction_file(disable_transaction_file);
+        self
+    }
+
     /// Provide the set of row addresses that were deleted or updated. This is
     /// used to perform fast conflict resolution.
     pub fn with_affected_rows(mut self, affected_rows: RowAddrTreeMap) -> Self {
         self.inner = self.inner.with_affected_rows(affected_rows);
+        self
+    }
+
+    /// Supply the number of newly inserted logical rows observed by this writer.
+    /// A zero count lets the resolver distinguish updates from unencoded insert keys.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result, dataset::{CommitBuilder, write::merge_insert::UncommittedMergeInsert}};
+    /// # async fn commit(uri: &str, staged: UncommittedMergeInsert) -> Result<Dataset> {
+    /// let mut builder = CommitBuilder::new(uri).with_inserted_row_count(staged.stats.num_inserted_rows);
+    /// if let Some(rows) = staged.affected_rows {
+    ///     builder = builder.with_affected_rows(rows);
+    /// }
+    /// builder.execute(staged.transaction).await
+    /// # }
+    /// ```
+    pub fn with_inserted_row_count(mut self, count: u64) -> Self {
+        self.inner = self.inner.with_inserted_row_count(count);
         self
     }
 

@@ -53,6 +53,7 @@ use crate::{
 };
 
 mod binary_slices;
+mod observed_tail;
 pub(crate) mod structural;
 
 /// Default chunk size for reading large pages (8MiB)
@@ -809,6 +810,7 @@ impl FileReader {
         }
         let begin = file_size.saturating_sub(read_size as u64);
         let tail_bytes = scheduler.submit_single(begin..file_size, 0).await?;
+        scheduler.observe_file_tail(file_size, &tail_bytes);
         Ok((tail_bytes, file_size))
     }
 
@@ -3584,7 +3586,9 @@ mod tests {
                 } else {
                     assert!(matches!(
                         offsets,
-                        Some(metadata::compressive_encoding::Compression::Delta(_))
+                        Some(metadata::compressive_encoding::Compression::MonotonicDelta(
+                            _
+                        ))
                     ));
                 }
             }
