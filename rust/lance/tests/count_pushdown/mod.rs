@@ -45,6 +45,7 @@ use lance::io::exec::count_pushdown::CountPushdown;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_index::IndexType;
+use lance_index::scalar::BuiltinIndexType::{BTree, ZoneMap};
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::utils::tracking_store::IOTracker;
@@ -52,26 +53,27 @@ use lance_table::io::deletion::relative_deletion_file_path;
 use rstest::rstest;
 
 #[rstest]
-#[case::selected("value >= 0", vec![1], 2, false)]
-#[case::negation("NOT (value < 7)", vec![1], 1, false)]
-#[case::nulls("value IS NULL", vec![1], 1, false)]
-#[case::nullable_union("value >= 0 OR value IS NULL", vec![1], 3, false)]
-#[case::no_matches("value < 0", vec![1], 0, false)]
-#[case::matches_outside_scope("value < 4", vec![1], 0, false)]
-#[case::disjoint_fragments("value >= 0", vec![0, 2], 4, false)]
-#[case::disjoint_nulls("value IS NULL", vec![0, 2], 2, false)]
-#[case::disjoint_negation("NOT (value < 7)", vec![0, 2], 2, false)]
-#[case::empty_scope("value >= 0", vec![], 0, false)]
-#[case::whole_scope("value >= 0", vec![0, 1, 2], 6, false)]
-#[case::all_null("value IS NULL", vec![1], 3, true)]
-#[case::all_null_negation("NOT (value < 7)", vec![1], 0, true)]
+#[case::selected("value >= 0", vec![1], 2, false, &[])]
+#[case::negation("NOT (value < 7)", vec![1], 1, false, &[])]
+#[case::nulls("value IS NULL", vec![1], 1, false, &[])]
+#[case::nullable_union("value >= 0 OR value IS NULL", vec![1], 3, false, &[BTree])]
+#[case::no_matches("value < 0", vec![1], 0, false, &[])]
+#[case::matches_outside_scope("value < 4", vec![1], 0, false, &[])]
+#[case::disjoint_fragments("value >= 0", vec![0, 2], 4, false, &[])]
+#[case::disjoint_nulls("value IS NULL", vec![0, 2], 2, false, &[])]
+#[case::disjoint_negation("NOT (value < 7)", vec![0, 2], 2, false, &[])]
+#[case::empty_scope("value >= 0", vec![], 0, false, &[])]
+#[case::whole_scope("value >= 0", vec![0, 1, 2], 6, false, &[])]
+#[case::all_null("value IS NULL", vec![1], 3, true, &[BTree, ZoneMap])]
+#[case::all_null_negation("NOT (value < 7)", vec![1], 0, true, &[])]
 #[tokio::test]
 async fn scoped_count_reads_only_scoped_deletions(
     #[case] filter: &str,
     #[case] fragment_ids: Vec<usize>,
     #[case] expected: u64,
     #[case] all_null: bool,
-    #[values(BuiltinIndexType::BTree, BuiltinIndexType::ZoneMap)] index_type: BuiltinIndexType,
+    #[case] metadata_only_indices: &[BuiltinIndexType],
+    #[values(BTree, ZoneMap)] index_type: BuiltinIndexType,
     #[values(false, true)] partial_index: bool,
 ) {
     let tmp = TempStrDir::default();
@@ -191,9 +193,12 @@ async fn scoped_count_reads_only_scoped_deletions(
         .filter(|request| request.path.as_ref().contains("/_deletions/"))
         .collect::<Vec<_>>();
     if expected > 0 {
-        assert!(
-            !deletion_reads.is_empty(),
-            "deletion I/O must be observable"
+        // A full-fragment match can use the live count from metadata. BTree
+        // proves the nullable union, while ZoneMap must recheck it.
+        assert_eq!(
+            deletion_reads.is_empty(),
+            metadata_only_indices.contains(&index_type),
+            "unexpected deletion reads for {filter} with {index_type:?}: {deletion_reads:?}"
         );
     }
     assert!(
