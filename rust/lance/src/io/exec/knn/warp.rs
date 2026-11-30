@@ -614,6 +614,7 @@ fn partition_query(
         approx_mode: selection.approx_mode,
         rq_graph_scoring: Default::default(),
         segment_ef: Default::default(),
+        partition_efs: None,
     }
 }
 

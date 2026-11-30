@@ -25,12 +25,11 @@ pub enum SegmentEfPolicy {
     /// A delta holding a share `f` of the live rows is searched with
     /// `ef * min(1, multiplier * f)`.
     ///
-    /// A scan estimates `f` from each segment's live rows across the whole
-    /// dataset, since the manifest records no per-partition counts, and
-    /// searches every probed partition of a segment with that one `ef`. A delta
-    /// whose rows cluster in a few partitions holds a larger share of those
-    /// partitions than its estimate, so it is searched there with too narrow a
-    /// beam. Use [`Self::Uniform`] when deltas are skewed across partitions.
+    /// A scan takes `f` in each probed IVF partition from the rows every
+    /// segment holds in that partition, so a delta whose rows cluster in a few
+    /// partitions keeps a wide beam there and narrows only where it is small.
+    /// Deleted rows are estimated per segment, from its deleted fraction of all
+    /// its rows.
     ///
     /// Measured on 384-d embeddings (m = 20, 1M and 4M row bases, 1 to 32
     /// deltas holding 1.6% to 100% of the base, 0 to 50% deleted rows, ef 64 to

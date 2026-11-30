@@ -394,6 +394,7 @@ pub fn get_query(env: &mut JNIEnv, query_obj: JObject) -> Result<Option<Query>> 
             query_parallelism,
             approx_mode,
             segment_ef: Default::default(),
+            partition_efs: None,
             // Java does not expose `rq_graph_scoring` yet.
             rq_graph_scoring: Default::default(),
         };

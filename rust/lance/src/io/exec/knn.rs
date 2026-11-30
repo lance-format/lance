@@ -1946,24 +1946,25 @@ async fn segment_ownership_mask(
     Ok((*mask).clone())
 }
 
-/// The `ef` of each segment of `indices` that `query.segment_ef` searches with
-/// less than the query's `ef`, by segment uuid.
+/// Each segment's deleted fraction of its rows, by segment uuid, when
+/// `query.segment_ef` may search some segment with less than the query's `ef`.
 ///
-/// Shares come from each segment's live rows over the whole dataset, not from
-/// the probed partitions, so every partition of a segment gets the same `ef`;
-/// see [`SegmentEfPolicy::Proportional`] for what partition skew does to it.
-///
-/// Empty, so every segment keeps the query's `ef`, for a single segment, the
-/// uniform policy, or when the manifest cannot tell how many rows (or deleted
-/// rows) some segment covers: a segment without a fragment bitmap, or a fragment
-/// without a recorded row count.
-fn delta_segment_efs(
+/// `None`, so every segment keeps the query's `ef`, for a single segment, the
+/// uniform policy, an `ef` below `k * refine_factor` (the search itself rejects
+/// it), or when the manifest cannot tell how many rows (or deleted rows) some
+/// segment covers: a segment without a fragment bitmap, or a fragment without a
+/// recorded row count.
+fn segment_dead_fractions(
     dataset: &Dataset,
     indices: &[IndexMetadata],
     query: &Query,
-) -> DataFusionResult<HashMap<Uuid, usize>> {
+) -> Option<HashMap<Uuid, f64>> {
     if indices.len() < 2 || query.segment_ef.policy == SegmentEfPolicy::Uniform {
-        return Ok(HashMap::new());
+        return None;
+    }
+    let k = query.k * query.refine_factor.unwrap_or(1) as usize;
+    if HnswQueryParams::from(query).ef < k {
+        return None;
     }
     let fragments: HashMap<u64, _> = dataset
         .manifest
@@ -1971,46 +1972,110 @@ fn delta_segment_efs(
         .iter()
         .map(|fragment| (fragment.id, fragment))
         .collect();
-    let mut segments = Vec::with_capacity(indices.len());
+    let mut dead_fractions = HashMap::with_capacity(indices.len());
     for index in indices {
-        let Some(bitmap) = index.fragment_bitmap.as_ref() else {
-            return Ok(HashMap::new());
-        };
-        let mut segment = SegmentRows {
-            rows: 0,
-            dead_rows: 0,
-        };
-        for fragment_id in bitmap.iter() {
+        let mut rows = 0;
+        let mut dead_rows = 0;
+        for fragment_id in index.fragment_bitmap.as_ref()?.iter() {
             // A fragment retired from the dataset holds no live rows.
             let Some(fragment) = fragments.get(&u64::from(fragment_id)) else {
                 continue;
             };
             let deleted = match &fragment.deletion_file {
-                None => Some(0),
-                Some(deletion_file) => deletion_file.num_deleted_rows,
+                None => 0,
+                Some(deletion_file) => deletion_file.num_deleted_rows?,
             };
-            let (Some(rows), Some(deleted)) = (fragment.physical_rows, deleted) else {
-                return Ok(HashMap::new());
-            };
-            segment.rows += rows;
-            segment.dead_rows += deleted.min(rows);
+            let fragment_rows = fragment.physical_rows?;
+            rows += fragment_rows;
+            dead_rows += deleted.min(fragment_rows);
         }
-        segments.push(segment);
+        let dead_fraction = if rows == 0 {
+            0.0
+        } else {
+            dead_rows as f64 / rows as f64
+        };
+        dead_fractions.insert(index.uuid, dead_fraction);
     }
+    Some(dead_fractions)
+}
 
+/// The `ef` of each partition of `partitions` that `query.segment_ef` searches
+/// `segment` with, by partition id, where that is less than the query's `ef`.
+///
+/// Each partition is split among the segments by the rows each holds in it
+/// ([`VectorIndex::partition_size`]), less the segment's deleted fraction of
+/// them (the manifest records deletions per fragment, not per partition). A
+/// segment counts in a partition only when its centroid there equals
+/// `segment`'s, since segments with different IVF models share no partitions;
+/// a partition no other segment shares keeps the query's `ef`.
+fn partition_efs(
+    segment: (&dyn VectorIndex, f64),
+    others: &[(Arc<dyn VectorIndex>, f64)],
+    partitions: &UInt32Array,
+    query: &Query,
+) -> Result<HashMap<usize, usize>> {
     let ef = HnswQueryParams::from(query).ef;
     let k = query.k * query.refine_factor.unwrap_or(1) as usize;
-    if ef < k {
-        // The search itself rejects this ef; leave every segment to report it.
-        return Ok(HashMap::new());
+    let rows_in = |index: &dyn VectorIndex, dead_fraction: f64, partition: usize| {
+        let rows = index.partition_size(partition);
+        SegmentRows {
+            rows,
+            dead_rows: ((rows as f64 * dead_fraction).round() as usize).min(rows),
+        }
+    };
+    let mut efs = HashMap::new();
+    let mut segments = Vec::with_capacity(others.len() + 1);
+    for partition in partitions.values().iter().map(|&p| p as usize) {
+        let Some(centroid) = segment.0.ivf_model().centroid(partition) else {
+            continue;
+        };
+        segments.clear();
+        // First, so a segment tied for the most rows keeps the full `ef`.
+        segments.push(rows_in(segment.0, segment.1, partition));
+        for (other, dead_fraction) in others {
+            let model = other.ivf_model();
+            if partition < model.num_partitions()
+                && model
+                    .centroid(partition)
+                    .is_some_and(|other| other.to_data() == centroid.to_data())
+            {
+                segments.push(rows_in(other.as_ref(), *dead_fraction, partition));
+            }
+        }
+        let partition_ef = segment_efs(ef, k, &segments, &query.segment_ef)?[0];
+        if partition_ef != ef {
+            efs.insert(partition, partition_ef);
+        }
     }
-    let efs = segment_efs(ef, k, &segments, &query.segment_ef)?;
-    Ok(indices
-        .iter()
-        .zip(efs)
-        .filter(|(_, segment_ef)| *segment_ef != ef)
-        .map(|(index, segment_ef)| (index.uuid, segment_ef))
-        .collect())
+    Ok(efs)
+}
+
+/// [`partition_efs`] of the segment `segment_uuid`, opening the other segments
+/// of `dead_fractions` to read their partition sizes.
+#[allow(clippy::too_many_arguments)]
+async fn segment_partition_efs(
+    dataset: &Dataset,
+    column: &str,
+    segment_uuid: Uuid,
+    segment: &dyn VectorIndex,
+    dead_fractions: &HashMap<Uuid, f64>,
+    partitions: &UInt32Array,
+    query: &Query,
+    metrics: &IndexMetrics,
+) -> Result<Option<Arc<HashMap<usize, usize>>>> {
+    let others = future::try_join_all(
+        dead_fractions
+            .iter()
+            .filter(|(uuid, _)| **uuid != segment_uuid)
+            .map(|(uuid, dead_fraction)| async move {
+                let index = dataset.open_vector_index(column, uuid, metrics).await?;
+                Result::Ok((index, *dead_fraction))
+            }),
+    )
+    .await?;
+    let dead_fraction = dead_fractions.get(&segment_uuid).copied().unwrap_or(0.0);
+    let efs = partition_efs((segment, dead_fraction), &others, partitions, query)?;
+    Ok((!efs.is_empty()).then(|| Arc::new(efs)))
 }
 
 async fn prefilter_for_segment(
@@ -2833,7 +2898,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         );
 
         let state = Arc::new(ANNIvfEarlySearchResults::new(indices.len(), query.k));
-        let delta_efs = Arc::new(delta_segment_efs(ds.as_ref(), &indices, &query)?);
+        let dead_fractions = segment_dead_fractions(ds.as_ref(), &indices, &query).map(Arc::new);
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
@@ -2848,9 +2913,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     let restricted_segments = restricted_segments.clone();
                     let quantized_refine_factor = quantized_refine_factor;
                     let mut query = query.clone();
-                    if let Some(ef) = delta_efs.get(&index_uuid) {
-                        query.ef = Some(*ef);
-                    }
+                    let dead_fractions = dead_fractions.clone();
                     async move {
                         let index_metadata = indices_by_uuid.get(&index_uuid).ok_or_else(|| {
                             DataFusionError::Execution(format!(
@@ -2867,6 +2930,19 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             let _open_timer = IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
                             ds.open_vector_index(&column, &index_uuid, &metrics.index_metrics).await?
                         };
+                        if let Some(dead_fractions) = dead_fractions.as_deref() {
+                            query.partition_efs = segment_partition_efs(
+                                &ds,
+                                &column,
+                                index_uuid,
+                                raw_index.as_ref(),
+                                dead_fractions,
+                                &part_ids,
+                                &query,
+                                &metrics.index_metrics,
+                            )
+                            .await?;
+                        }
                         let result_cache = if let Some(options) = cache_options.filter(|_| cache_eligible && raw_index.index_type() == IndexType::IvfRq) {
                             QuantizedRefinementCache::for_segment(&ds, index_metadata, &query, options).await?
                         } else { None };
@@ -3221,6 +3297,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: Default::default(),
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: Default::default(),
         }
     }
@@ -5478,6 +5555,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: Default::default(),
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: Default::default(),
         };
 
@@ -6236,10 +6314,10 @@ mod tests {
         }
     }
 
-    /// The delta segments' `ef` comes from the rows the manifest records for
-    /// each segment's fragments; the base keeps the query's `ef`.
+    /// Each segment's deleted fraction comes from the rows the manifest
+    /// records for its fragments.
     #[tokio::test]
-    async fn test_delta_segment_efs_from_manifest_rows() {
+    async fn test_segment_dead_fractions_from_manifest_rows() {
         let reader = lance_datagen::gen_batch()
             .col("x", array::step::<arrow_array::types::Int32Type>())
             .into_reader_rows(RowCount::from(100), BatchCount::from(10));
@@ -6260,7 +6338,14 @@ mod tests {
         let small = segment_over(&dataset, Some(RoaringBitmap::from_iter([8])));
         // Half of this fragment is deleted.
         let half_dead = segment_over(&dataset, Some(RoaringBitmap::from_iter([9])));
-        let indices = [small.clone(), base.clone(), half_dead.clone()];
+        // A fragment retired from the dataset counts no rows.
+        let retired = segment_over(&dataset, Some(RoaringBitmap::from_iter([9, 42])));
+        let indices = [
+            small.clone(),
+            base.clone(),
+            half_dead.clone(),
+            retired.clone(),
+        ];
 
         let mut query = base_query();
         query.ef = Some(128);
@@ -6269,46 +6354,39 @@ mod tests {
             floor: 20,
             scale_floor_by_dead: false,
         };
-        // Live shares: 100 / 950 and 50 / 950 of the rows.
-        let efs = delta_segment_efs(&dataset, &indices, &query).unwrap();
-        assert_eq!(efs, HashMap::from([(small.uuid, 54), (half_dead.uuid, 27)]));
+        assert_eq!(
+            segment_dead_fractions(&dataset, &indices, &query),
+            Some(HashMap::from([
+                (small.uuid, 0.0),
+                (base.uuid, 0.0),
+                (half_dead.uuid, 0.5),
+                (retired.uuid, 0.5),
+            ]))
+        );
 
-        // The default ef (1.5 * k, floored) is what the deltas scale from.
-        query.ef = None;
-        let default_ef = HnswQueryParams::from(&query).ef;
-        let efs = delta_segment_efs(&dataset, &indices, &query).unwrap();
-        assert!(efs.values().all(|ef| *ef < default_ef));
-        assert!(!efs.contains_key(&base.uuid));
-
-        // Nothing changes under the uniform policy or a single segment.
+        // Nothing narrows under the uniform policy, a single segment, or an
+        // ef the search rejects.
         query.segment_ef.policy = SegmentEfPolicy::Uniform;
-        assert!(
-            delta_segment_efs(&dataset, &indices, &query)
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(segment_dead_fractions(&dataset, &indices, &query), None);
         query.segment_ef.policy = SegmentEfPolicy::Capped { divisor: 4 };
-        assert!(
-            delta_segment_efs(&dataset, std::slice::from_ref(&base), &query)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            segment_dead_fractions(&dataset, std::slice::from_ref(&base), &query),
+            None
         );
+        query.ef = Some(query.k - 1);
+        assert_eq!(segment_dead_fractions(&dataset, &indices, &query), None);
+        query.ef = Some(128);
 
         // Without a fragment bitmap the segment's rows are unknown.
         let unknown = segment_over(&dataset, None);
-        assert!(
-            delta_segment_efs(&dataset, &[base, unknown], &query)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            segment_dead_fractions(&dataset, &[base, unknown], &query),
+            None
         );
         let mut uncounted = dataset.clone();
         Arc::make_mut(&mut Arc::make_mut(&mut uncounted.manifest).fragments)[8].physical_rows =
             None;
-        assert!(
-            delta_segment_efs(&uncounted, &indices, &query)
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(segment_dead_fractions(&uncounted, &indices, &query), None);
     }
 
     struct FixedPreFilter(Arc<RowAddrMask>);

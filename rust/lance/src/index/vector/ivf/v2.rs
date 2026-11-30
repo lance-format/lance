@@ -1839,6 +1839,15 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         raw_query_context: Option<Arc<RabitRawQueryContext>>,
         part_entry: Arc<PartitionEntry<S, Q>>,
     ) -> PreparedPartitionSearch<S, Q> {
+        let partition_ef = query.partition_ef(partition_id);
+        let query = if partition_ef == query.ef {
+            query
+        } else {
+            Arc::new(Query {
+                ef: partition_ef,
+                ..(*query).clone()
+            })
+        };
         PreparedPartitionSearch {
             query,
             dist_q_c,
@@ -1887,15 +1896,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         partition_centroid: Option<&ArrayRef>,
         query: &Query,
     ) -> Result<Query> {
-        let mut query = query.clone();
-        query.key = Self::preprocess_partition_query_key(
+        Self::preprocess_partition_query_owned(
             use_query_residual,
             use_residual_scratch,
             partition_id,
             partition_centroid,
-            query.key,
-        )?;
-        Ok(query)
+            query.clone(),
+        )
     }
 
     fn preprocess_partition_query_owned(
@@ -1912,6 +1919,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             partition_centroid,
             query.key,
         )?;
+        query.ef = query.partition_ef(partition_id);
         Ok(query)
     }
 

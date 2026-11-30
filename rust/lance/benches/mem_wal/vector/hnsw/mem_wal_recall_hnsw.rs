@@ -598,6 +598,7 @@ async fn run_checkpoint(
                     dist_q_c: 0.0,
                     approx_mode: Default::default(),
                     segment_ef: Default::default(),
+                    partition_efs: None,
                     rq_graph_scoring: Default::default(),
                 };
                 // IVFIndex::search is intentionally unimplemented (top-level does

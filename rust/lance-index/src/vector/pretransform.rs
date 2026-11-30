@@ -626,6 +626,7 @@ mod tests {
             dist_q_c: 1.25,
             approx_mode: super::super::ApproxMode::Accurate,
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: Default::default(),
         }
     }

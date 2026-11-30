@@ -3260,6 +3260,7 @@ async fn test_quantized_refinement_cache_snapshot_identity(#[case] change: fn(&m
         approx_mode: ApproxMode::Normal,
         rq_graph_scoring: Default::default(),
         segment_ef: Default::default(),
+        partition_efs: None,
     };
     let options = QuantizedRefinementOptions {
         result_count: 10,

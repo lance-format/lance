@@ -299,6 +299,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: Default::default(),
         };
 

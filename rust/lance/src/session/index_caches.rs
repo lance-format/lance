@@ -239,6 +239,8 @@ impl QuantizedRefinementKey {
             approx_mode,
             rq_graph_scoring,
             segment_ef,
+            // Derived from `segment_ef` and the segments, both already in the key.
+            partition_efs: _,
             column: _,
             key: _,
         } = query;
@@ -604,6 +606,7 @@ mod tests {
             approx_mode: ApproxMode::Normal,
             rq_graph_scoring: Default::default(),
             segment_ef: Default::default(),
+            partition_efs: None,
         }
     }
 

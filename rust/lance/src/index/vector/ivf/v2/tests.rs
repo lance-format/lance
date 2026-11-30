@@ -502,6 +502,160 @@ async fn test_segment_ef_policies_keep_top1_across_delta_segments() {
     }
 }
 
+/// `dim`-dimensional rows of `id_start..`, scattered with unit noise around
+/// the point whose every coordinate is `center`.
+fn clustered_rows(
+    rng: &mut StdRng,
+    id_start: u64,
+    num_rows: usize,
+    center: f32,
+    dim: usize,
+) -> impl arrow_array::RecordBatchReader + Send + 'static {
+    let values = (0..num_rows * dim)
+        .map(|_| center + rng.random_range(-1.0_f32..1.0))
+        .collect::<Vec<_>>();
+    let vectors =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(values), dim as i32).unwrap();
+    let ids = UInt64Array::from_iter_values(id_start..id_start + num_rows as u64);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("vector", vectors.data_type().clone(), false),
+    ]));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vectors)]).unwrap();
+    RecordBatchIterator::new(vec![Ok(batch)], schema)
+}
+
+/// A delta segment holding a sliver of the dataset but most of one partition
+/// keeps the full beam there under `Proportional`, so its recall@10 stays
+/// within 0.009 of `Uniform` (the bound `SegmentEfPolicy::Proportional`
+/// documents). A share taken over the whole dataset (400 of 5420 rows) would
+/// search that partition of the delta with the floor of 20, which loses recall.
+#[tokio::test]
+async fn test_proportional_segment_ef_follows_partition_shares() {
+    const DIM: usize = 64;
+    const BASE_ROWS: usize = 5000;
+    const DELTA_ROWS: usize = 400;
+    let test_dir = TempStrDir::default();
+    let mut rng = StdRng::seed_from_u64(11);
+    // Partition 0 holds the base rows and partition 1 the delta rows, apart
+    // from a few base rows near the delta.
+    let mut dataset = Dataset::write(
+        clustered_rows(&mut rng, 0, BASE_ROWS, 0.0, DIM),
+        test_dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 1000,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .append(
+            clustered_rows(&mut rng, BASE_ROWS as u64, 20, 10.0, DIM),
+            None,
+        )
+        .await
+        .unwrap();
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from([vec![0.0_f32; DIM], vec![10.0_f32; DIM]].concat()),
+            DIM as i32,
+        )
+        .unwrap(),
+    );
+    let params = VectorIndexParams::ivf_hnsw(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(2, centroids).unwrap(),
+        HnswBuildParams::default().num_edges(4).ef_construction(16),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    dataset
+        .append(
+            clustered_rows(&mut rng, BASE_ROWS as u64 + 20, DELTA_ROWS, 10.0, DIM),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset
+            .load_indices_by_name("vector_idx")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let queries = (0..20)
+        .map(|_| {
+            Float32Array::from_iter_values((0..DIM).map(|_| 10.0 + rng.random_range(-1.0_f32..1.0)))
+        })
+        .collect::<Vec<_>>();
+    let top10 = |query: &Float32Array, ef: usize, segment_ef: Option<SegmentEfPolicy>| {
+        let dataset = dataset.clone();
+        let query = query.clone();
+        async move {
+            let mut scan = dataset.scan();
+            scan.nearest("vector", &query, 10)
+                .unwrap()
+                .minimum_nprobes(1)
+                .maximum_nprobes(1)
+                .ef(ef);
+            match segment_ef {
+                Some(policy) => {
+                    scan.segment_ef(SegmentEfParams {
+                        policy,
+                        floor: 20,
+                        scale_floor_by_dead: false,
+                    })
+                    .unwrap();
+                }
+                None => {
+                    scan.use_index(false);
+                }
+            }
+            let batch = scan.try_into_batch().await.unwrap();
+            batch["id"]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>()
+        }
+    };
+    let mut recall = HashMap::new();
+    for query in &queries {
+        let truth = top10(query, 64, None).await;
+        for (name, ef, policy) in [
+            ("uniform", 64, SegmentEfPolicy::Uniform),
+            (
+                "proportional",
+                64,
+                SegmentEfPolicy::Proportional { multiplier: 4.0 },
+            ),
+            ("floor", 20, SegmentEfPolicy::Uniform),
+        ] {
+            let found = top10(query, ef, Some(policy)).await;
+            *recall.entry(name).or_insert(0.0) +=
+                found.intersection(&truth).count() as f64 / (10 * queries.len()) as f64;
+        }
+    }
+    let uniform = recall["uniform"];
+    let proportional = recall["proportional"];
+    let floor = recall["floor"];
+    assert_ge!(uniform, 0.5, "{recall:?}");
+    assert_ge!(proportional, uniform - 0.009, "{recall:?}");
+    // The partition is hard enough that the floor loses recall.
+    assert_lt!(floor, uniform - 0.009, "{recall:?}");
+}
+
 #[tokio::test]
 async fn test_partition_coverage_cache_does_not_retain_transient_storage() {
     let entry = |num_rows: usize| {
@@ -723,6 +877,7 @@ async fn test_batch_partition_prefilter_preserves_bulk_scoring(#[case] bits: Opt
         dist_q_c: 0.0,
         approx_mode: Default::default(),
         segment_ef: Default::default(),
+        partition_efs: None,
         rq_graph_scoring: Default::default(),
     };
     let mut dataset = Dataset::write(
@@ -5914,6 +6069,7 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
         approx_mode: ApproxMode::Fast,
         rq_graph_scoring: Default::default(),
         segment_ef: Default::default(),
+        partition_efs: None,
     };
     let (partition_ids, centroid_distances) = index.find_partitions(&query).unwrap();
     let partition_position = (0..partition_ids.len())
@@ -6125,6 +6281,7 @@ async fn test_selected_scoring_excludes_null_and_non_finite_stored_vectors(#[cas
         approx_mode: ApproxMode::Accurate,
         rq_graph_scoring: Default::default(),
         segment_ef: Default::default(),
+        partition_efs: None,
     };
     let scored = index
         .score_partition_candidates(0, &query, &[0, 1, 2, 3], &NoOpMetricsCollector)
@@ -7481,6 +7638,7 @@ async fn test_global_topk_search_bounds_in_flight_prepared_partitions() {
         dist_q_c: 0.0,
         approx_mode: Default::default(),
         segment_ef: Default::default(),
+        partition_efs: None,
         rq_graph_scoring: Default::default(),
     };
     let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
@@ -9446,6 +9604,7 @@ async fn test_prewarm_selected_vector_partitions(#[case] params: VectorIndexPara
         approx_mode: ApproxMode::Accurate,
         rq_graph_scoring: Default::default(),
         segment_ef: Default::default(),
+        partition_efs: None,
     };
     let (partitions, centroid_distances) = index.find_partitions(&query).unwrap();
     let before_query = dataset.session().cache_diagnostics();

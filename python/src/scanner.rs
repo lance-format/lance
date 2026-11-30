@@ -668,6 +668,7 @@ impl PySearchFilter {
             rq_graph_scoring,
             search_effort,
             segment_ef: Default::default(),
+            partition_efs: None,
         };
         vector_query
             .validate_search_effort()

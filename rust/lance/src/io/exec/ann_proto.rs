@@ -222,6 +222,8 @@ pub fn query_from_proto(proto: pb::VectorQueryProto) -> Result<Query> {
         dist_q_c: proto.dist_q_c.unwrap_or(0.0),
         approx_mode: approx_mode_from_proto(proto.approx_mode),
         segment_ef: segment_ef_from_proto(proto.segment_ef)?,
+        // Derived from `segment_ef` by the sub-index scan on whichever node runs it.
+        partition_efs: None,
         rq_graph_scoring: rq_graph_scoring_from_proto(proto.rq_graph_scoring)?,
     };
     query.validate_search_effort()?;
@@ -433,6 +435,7 @@ mod tests {
             dist_q_c: 0.42,
             approx_mode: ApproxMode::Accurate,
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: RqGraphScoring::OneBitRerank,
         };
 
@@ -522,6 +525,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: Default::default(),
         };
 
@@ -624,6 +628,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: Default::default(),
         };
 
@@ -675,6 +680,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: Default::default(),
         };
 
@@ -742,6 +748,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: Default::default(),
         };
         let input: Arc<dyn datafusion::physical_plan::ExecutionPlan> =

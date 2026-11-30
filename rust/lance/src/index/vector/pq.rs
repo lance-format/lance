@@ -1082,6 +1082,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: Default::default(),
             segment_ef: Default::default(),
+            partition_efs: None,
             rq_graph_scoring: Default::default(),
         };
         let is_empty_threads = Arc::new(Mutex::new(Vec::new()));

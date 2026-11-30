@@ -953,6 +953,7 @@ impl Scanner {
             approx_mode: Default::default(),
             rq_graph_scoring: Default::default(),
             segment_ef: Default::default(),
+            partition_efs: None,
         });
         self.quantized_refine_factor = None;
         self.nearest_refine = None;

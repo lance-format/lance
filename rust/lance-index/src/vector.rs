@@ -8,6 +8,7 @@ use self::segment_ef::SegmentEfParams;
 use crate::scalar::{RowAddrTranslator, materialize_remap};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -260,12 +261,29 @@ pub struct Query {
     /// a delta's beam may be. The default searches every segment with `ef`.
     /// Only HNSW sub-indexes read `ef`.
     pub segment_ef: SegmentEfParams,
+    /// `ef` for single IVF partitions, by partition id, used there in place of
+    /// `ef`.
+    ///
+    /// The scan derives these from `segment_ef` for each delta segment, since
+    /// a delta's share of the live rows differs from partition to partition.
+    /// IVF indexes in the current format apply them; leave this `None` and set
+    /// `ef` to search every partition alike.
+    pub partition_efs: Option<Arc<HashMap<usize, usize>>>,
     /// How an `IVF_HNSW_RQ` graph search scores visited nodes. Other index
     /// types ignore this setting.
     pub rq_graph_scoring: RqGraphScoring,
 }
 
 impl Query {
+    /// The `ef` to search `partition_id` with: its entry in
+    /// [`Self::partition_efs`], else [`Self::ef`].
+    pub fn partition_ef(&self, partition_id: usize) -> Option<usize> {
+        self.partition_efs
+            .as_ref()
+            .and_then(|efs| efs.get(&partition_id).copied())
+            .or(self.ef)
+    }
+
     /// Validate the resolved effort range.
     pub fn validate_search_effort(&self) -> Result<()> {
         if !self.search_effort.is_finite() || !(0.0..=1.0).contains(&self.search_effort) {
