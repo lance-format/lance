@@ -258,6 +258,20 @@ pub enum Operation {
         new_bases: Vec<BasePath>,
     },
 
+    /// A commit that changes nothing but the version.
+    ///
+    /// The table's logical contents do not change: the same rows, schema,
+    /// indices, config and table metadata. This is not a promise that the
+    /// manifest bytes are identical. Committing is when Lance performs deferred
+    /// metadata maintenance -- filling a fragment's `physical_rows`, repairing
+    /// an index segment's `fragment_bitmap` -- and this arm asks for a version
+    /// bump while permitting that work. See the transaction specification for
+    /// the full contract.
+    ///
+    /// Nothing produces this operation yet; the commit-mode implementation is
+    /// a follow-up.
+    Noop,
+
     /// An operation written by a newer version of Lance that this version does
     /// not recognize. It can be read but never re-encoded or committed, and it
     /// is assumed to conflict with everything.
@@ -322,6 +336,7 @@ impl std::fmt::Display for Operation {
             Self::Clone { .. } => write!(f, "Clone"),
             Self::UpdateMemWalState { .. } => write!(f, "UpdateMemWalState"),
             Self::UpdateBases { .. } => write!(f, "UpdateBases"),
+            Self::Noop => write!(f, "Noop"),
             Self::CompositeOperation(_) => write!(f, "CompositeOperation"),
         }
     }
@@ -455,6 +470,7 @@ impl Operation {
             Self::UpdateMemWalState { .. } => "UpdateMemWalState",
             Self::Clone { .. } => "Clone",
             Self::UpdateBases { .. } => "UpdateBases",
+            Self::Noop => "Noop",
             Self::CompositeOperation(_) => "CompositeOperation",
         }
     }

@@ -422,6 +422,7 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // than being silently treated as a no-op. Do NOT make this lenient.
                 Operation::CompositeOperation(CompositeOperation::try_from(composite_operation)?)
             }
+            Some(pb::transaction::Operation::Noop(_)) => Operation::Noop,
             // prost drops unrecognized oneof fields, so an operation from a
             // newer writer is indistinguishable from a missing one.
             None => Operation::Unknown {},
@@ -739,6 +740,7 @@ impl TryFrom<&Transaction> for pb::Transaction {
                         .collect::<Vec<pb::BasePath>>(),
                 })
             }
+            Operation::Noop => pb::transaction::Operation::Noop(pb::transaction::Noop {}),
             Operation::Unknown { .. } => {
                 return Err(Error::not_supported(format!(
                     "Transaction {} has an operation written by a newer version of Lance \
@@ -1061,6 +1063,26 @@ mod tests {
             }
             other => panic!("expected DataOverlay, got {other:?}"),
         }
+    }
+
+    /// The Noop arm decodes from tag 117 and encodes back to it.
+    #[test]
+    fn test_noop_operation_roundtrips() {
+        let transaction = Transaction::new(1, Operation::Noop, None);
+        let message = pb::Transaction::try_from(&transaction).unwrap();
+        assert!(matches!(
+            message.operation,
+            Some(pb::transaction::Operation::Noop(_))
+        ));
+
+        let decoded = Transaction::try_from(message.clone()).unwrap();
+        assert_eq!(decoded.operation, Operation::Noop);
+
+        let from_wire = pb::Transaction::decode(message.encode_to_vec().as_slice()).unwrap();
+        assert!(matches!(
+            from_wire.operation,
+            Some(pb::transaction::Operation::Noop(_))
+        ));
     }
 
     /// `data_change` survives the round trip, and a transaction written

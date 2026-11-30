@@ -1036,10 +1036,19 @@ impl Transaction {
                     "Clone operation should not enter build_manifest.".to_string(),
                 ));
             }
+            // Nothing produces this operation yet; the commit-mode
+            // implementation is a follow-up. Until then it is refused rather
+            // than silently applied as a no-op, so a writer cannot publish one
+            // expecting the documented behaviour.
+            Operation::Noop => {
+                return Err(Error::not_supported(format!(
+                    "Transaction {}: committing a Noop operation is not supported",
+                    self.uuid
+                )));
+            }
             Operation::Unknown { .. } => {
                 return Err(Error::not_supported(format!(
-                    "Transaction {} has an operation written by a newer version of Lance \
-                     and cannot be committed by this version",
+                    "Transaction {} carries an operation written by a newer version of Lance",
                     self.uuid
                 )));
             }
@@ -2531,6 +2540,7 @@ impl Transaction {
             | Operation::Restore { .. }
             | Operation::Clone { .. }
             | Operation::CompositeOperation(_)
+            | Operation::Noop
             | Operation::Unknown { .. } => None,
         }
     }

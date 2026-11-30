@@ -484,6 +484,16 @@ fn test_conflicts() {
             result
         );
 
+        // A Noop changes nothing, so it conflicts with no operation.
+        let noop = Transaction::new(0, Operation::Noop, None);
+        let result = rebase.check_txn(&noop, 1);
+        assert!(
+            result.is_ok(),
+            "Transaction {:?} should be compatible with a Noop, but was {:?}",
+            operation,
+            result
+        );
+
         for (other, expected_conflict) in other_transactions.iter().zip(expected_conflicts) {
             match expected_conflict {
                 Compatible => {

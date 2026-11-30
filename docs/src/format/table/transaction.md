@@ -625,6 +625,44 @@ An UpdateBases operation only modifies the base paths. As a result, it only conf
 UpdateBases operations and even then only conflicts if the two operations have base paths with the
 same id, name, or path.
 
+### Noop
+
+Advances the table version without changing the table's logical contents.
+
+This is the operation for maintenance that is recorded by the act of committing rather than by
+what the operation carries: landing a deferred index remap, recomputing a manifest's fragment
+encoding, or advancing the version so an already-loaded reader reopens into it.
+
+<details>
+<summary>Noop protobuf message</summary>
+
+```protobuf
+%%% proto.message.Noop %%%
+```
+
+</details>
+
+The message carries no fields.
+
+#### What a Noop Commit Must Not Change
+
+A Noop commit **must not** change the table's rows, their fragments or row ids, the schema, the
+indices or the rows they cover, the config, or the table metadata. A reader that reopens the new
+version must see the parent's table, and a take or scan over it must return the same rows with
+the same row ids.
+
+It **may** change other persisted manifest metadata only as deferred maintenance: for example,
+filling in a fragment's missing `physical_rows` or a data file's size, or recomputing an index
+segment's `fragment_bitmap`. That maintenance **must** be derived from the manifest the commit
+lands on, not from the version the writer read. A Noop commit that is rebased onto a newer
+version therefore repairs the newer manifest, and may produce different metadata than the same
+commit would have produced on its read version. What a reader sees does not change either way.
+
+#### Noop Compatibility
+
+A conflict resolver **must not** report a conflict between a Noop and any concurrent operation,
+including another Noop, in either commit order.
+
 ## Action-Based Transactions (Transaction V2)
 
 !!! note "Readers before v14.0.0 fail on a `CompositeOperation`"

@@ -1969,7 +1969,7 @@ pub struct Transaction {
     /// a newer writer, and must treat it as unknown rather than fail.
     #[prost(
         oneof = "transaction::Operation",
-        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116"
+        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117"
     )]
     pub operation: ::core::option::Option<transaction::Operation>,
 }
@@ -2555,6 +2555,19 @@ pub mod transaction {
             "/lance.table.Transaction.UpdateBases".into()
         }
     }
+    /// A commit that changes nothing but the version.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct Noop {}
+    impl ::prost::Name for Noop {
+        const NAME: &'static str = "Noop";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.Transaction.Noop".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.Transaction.Noop".into()
+        }
+    }
     /// The mode of update operation
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
     #[repr(i32)]
@@ -2635,6 +2648,20 @@ pub mod transaction {
         /// manifest field it ignores (#9482).
         #[prost(message, tag = "116")]
         CompositeOperation(crate::format::pb_actions::CompositeOperation),
+        /// Advances the version without changing the table's logical contents:
+        /// the same rows, schema, indices, config and table metadata.
+        ///
+        /// It does not promise the manifest bytes are identical. Committing is when
+        /// Lance performs deferred metadata maintenance -- filling a fragment's
+        /// physical_rows or a data file's size, repairing an index segment's
+        /// fragment_bitmap -- and this arm asks for a version bump while permitting
+        /// that work. Such repairs are derived from the manifest the commit actually
+        /// lands on, so a rebased commit repairs the newer manifest.
+        ///
+        /// Before this arm existed the only way to express that was an empty
+        /// `delete` with a `false` predicate, which reads as a deletion.
+        #[prost(message, tag = "117")]
+        Noop(Noop),
     }
 }
 impl ::prost::Name for Transaction {

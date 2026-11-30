@@ -12,6 +12,12 @@ impl<'a> TransactionRebase<'a> {
         // Either order: the claim was checked without the write's data.
         let ours = &self.transaction.operation;
         let theirs = &other_transaction.operation;
+        // A Noop changes nothing, in either commit order: it cannot invalidate
+        // a concurrent operation, and a concurrent operation cannot invalidate
+        // it. See "Noop Compatibility" in the transaction format spec.
+        if matches!(ours, Operation::Noop) || matches!(theirs, Operation::Noop) {
+            return Ok(());
+        }
         if (may_alter_nullability(ours) && supplies_values(theirs))
             || (supplies_values(ours) && may_alter_nullability(theirs))
         {
@@ -92,6 +98,8 @@ impl<'a> TransactionRebase<'a> {
             Operation::UpdateBases { .. } => {
                 self.check_add_bases_txn(other_transaction, other_version)
             }
+            // A Noop is handled above: it conflicts with nothing.
+            Operation::Noop => Ok(()),
             // An unrecognized operation cannot be checked: assume it conflicts.
             Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
@@ -209,7 +217,8 @@ impl<'a> TransactionRebase<'a> {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
                 }
                 // An unrecognized operation may touch anything: assume it conflicts.
-                Operation::Unknown { .. } => Err(self.incompatible_conflict_err(other_transaction, other_version)),
+                Operation::Noop
+                | Operation::Unknown { .. } => Err(self.incompatible_conflict_err(other_transaction, other_version)),
             }
         } else {
             Err(wrong_operation_err(&self.transaction.operation))
@@ -480,7 +489,7 @@ impl<'a> TransactionRebase<'a> {
                     other_version,
                 ),
                 // An unrecognized operation may touch anything: assume it conflicts.
-                Operation::Unknown { .. } => {
+                Operation::Noop | Operation::Unknown { .. } => {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
                 }
             }
@@ -540,7 +549,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Project { .. }
             | Operation::UpdateBases { .. } => Ok(()),
             // An unrecognized operation may touch anything: assume it conflicts.
-            Operation::Unknown { .. } => {
+            Operation::Noop | Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
         }
@@ -594,7 +603,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::DataReplacement { .. }
             | Operation::DataOverlay { .. } => Ok(()),
             // An unrecognized operation may touch anything: assume it conflicts.
-            Operation::Unknown { .. } => {
+            Operation::Noop | Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
         }
@@ -771,7 +780,8 @@ impl<'a> TransactionRebase<'a> {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
                 }
                 // An unrecognized operation may touch anything: assume it conflicts.
-                Operation::Unknown { .. } => Err(self.incompatible_conflict_err(other_transaction, other_version)),
+                Operation::Noop
+                | Operation::Unknown { .. } => Err(self.incompatible_conflict_err(other_transaction, other_version)),
             }
         } else {
             Err(wrong_operation_err(&self.transaction.operation))
@@ -915,7 +925,7 @@ impl<'a> TransactionRebase<'a> {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
             // An unrecognized operation may touch anything: assume it conflicts.
-            Operation::Unknown { .. } => {
+            Operation::Noop | Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
         }
@@ -960,7 +970,7 @@ impl<'a> TransactionRebase<'a> {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
             // An unrecognized operation may touch anything: assume it conflicts.
-            Operation::Unknown { .. } => {
+            Operation::Noop | Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
         }
@@ -995,7 +1005,7 @@ impl<'a> TransactionRebase<'a> {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
             // An unrecognized operation may touch anything: assume it conflicts.
-            Operation::Unknown { .. } => {
+            Operation::Noop | Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
         }
@@ -1029,7 +1039,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::UpdateMemWalState { .. }
             | Operation::UpdateBases { .. } => Ok(()),
             // An unrecognized operation may touch anything: assume it conflicts.
-            Operation::Unknown { .. } => {
+            Operation::Noop | Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
         }
@@ -1067,7 +1077,7 @@ impl<'a> TransactionRebase<'a> {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
             // An unrecognized operation may touch anything: assume it conflicts.
-            Operation::Unknown { .. } => {
+            Operation::Noop | Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
         }
@@ -1134,7 +1144,7 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::UpdateMemWalState { .. }
                 | Operation::UpdateBases { .. } => Ok(()),
                 // An unrecognized operation may touch anything: assume it conflicts.
-                Operation::Unknown { .. } => {
+                Operation::Noop | Operation::Unknown { .. } => {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
                 }
             }
@@ -1218,7 +1228,7 @@ impl<'a> TransactionRebase<'a> {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
                 }
                 // An unrecognized operation may touch anything: assume it conflicts.
-                Operation::Unknown { .. } => {
+                Operation::Noop | Operation::Unknown { .. } => {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
                 }
             }
@@ -1282,6 +1292,7 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Clone { .. }
                 | Operation::UpdateConfig { .. }
                 | Operation::UpdateMemWalState { .. }
+                | Operation::Noop
                 | Operation::Unknown { .. } => Ok(()),
             }
         } else {

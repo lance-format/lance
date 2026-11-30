@@ -63,6 +63,10 @@ impl<'a> TransactionRebase<'a> {
             // whichever manifest they land on, and its committed references
             // name coordinates that do not move.
             | Operation::CompositeOperation(_) => Ok(self.transaction),
+            Operation::Noop => Err(Error::not_supported(format!(
+                "Transaction {}: committing a Noop operation is not supported",
+                self.transaction.uuid
+            ))),
             Operation::Unknown { .. } => Err(Error::not_supported(format!(
                 "Transaction {} has an operation written by a newer version of Lance \
                  and cannot be committed by this version",

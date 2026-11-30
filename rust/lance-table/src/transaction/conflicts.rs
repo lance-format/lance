@@ -26,6 +26,11 @@ impl PartialEq for Operation {
             a.len() == b.len() && a.iter().all(|f| b.contains(f))
         }
         match (self, other) {
+            // A no-op carries nothing that could differ, so two of them are
+            // always equal and neither equals anything else. Listed first so
+            // the pairs below need no `Noop` case of their own.
+            (Self::Noop, Self::Noop) => true,
+            (Self::Noop, _) | (_, Self::Noop) => false,
             (Self::Append { fragments: a }, Self::Append { fragments: b }) => compare_vec(a, b),
             (
                 Self::Clone {

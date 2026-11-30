@@ -294,7 +294,12 @@ impl<'a> TransactionRebase<'a> {
                     staged_replay: false,
                 })
             }
-            // An unrecognized operation cannot be rebased: we don't know what it touches.
+            // Noop has no commit path yet, and an unrecognized operation cannot
+            // be rebased: we don't know what it touches.
+            Operation::Noop => Err(Error::not_supported(format!(
+                "Transaction {}: rebasing a Noop operation is not supported",
+                transaction.uuid
+            ))),
             Operation::Unknown { .. } => Err(Error::not_supported(format!(
                 "Transaction {} has an operation written by a newer version of Lance \
                  and cannot be rebased by this version",
