@@ -247,16 +247,7 @@ fn run_uring_thread(
         }
 
         // Requests only enter the SQ while it has room; the rest wait here or in the channel.
-        while !ring.submission().is_full() {
-            let Some(request) = retries.pop_front() else {
-                break;
-            };
-            if let Err(e) = push_to_sq(&mut ring, &mut pending, request) {
-                log::error!("Failed to resubmit short read: {}", e);
-            } else {
-                needs_submit = true;
-            }
-        }
+        needs_submit |= push_retries_to_sq(&mut ring, &mut pending, &mut retries);
 
         min_in_flight = min_in_flight.min(pending.len());
 
@@ -473,6 +464,26 @@ struct CompletionResult {
     retries: Vec<Arc<IoRequest>>,
 }
 
+/// Moves short-read retries into the SQ, oldest first, while it has room; returns whether any moved.
+fn push_retries_to_sq(
+    ring: &mut IoUring,
+    pending: &mut PendingRequests,
+    retries: &mut VecDeque<Arc<IoRequest>>,
+) -> bool {
+    let mut pushed = false;
+    while !ring.submission().is_full() {
+        let Some(request) = retries.pop_front() else {
+            break;
+        };
+        if let Err(e) = push_to_sq(ring, pending, request) {
+            log::error!("Failed to resubmit short read: {}", e);
+        } else {
+            pushed = true;
+        }
+    }
+    pushed
+}
+
 /// Process all available completions from the io_uring.
 ///
 /// This iterates through the completion queue, matches completions to requests,
@@ -571,8 +582,8 @@ fn process_completions(
 #[cfg(test)]
 mod tests {
     use super::{
-        QueuedRequest, process_completions, push_to_sq, run_uring_thread, shutdown_with_error,
-        start_uring_thread, submit_all,
+        QueuedRequest, process_completions, push_retries_to_sq, push_to_sq, run_uring_thread,
+        shutdown_with_error, start_uring_thread, submit_all,
     };
     use crate::uring::requests::{IoRequest, PendingRequests, RequestState};
     use bytes::BytesMut;
@@ -591,19 +602,43 @@ mod tests {
     }
 
     fn read_request(file: &Arc<File>, offset: u64) -> Arc<IoRequest> {
+        read_range(file, offset, 1)
+    }
+
+    fn read_range(file: &Arc<File>, offset: u64, length: usize) -> Arc<IoRequest> {
         Arc::new(IoRequest {
             file: Arc::clone(file),
             offset,
-            length: 1,
+            length,
             thread_id: thread::current().id(),
             state: Mutex::new(RequestState {
                 completed: false,
                 waker: None,
                 err: None,
-                buffer: BytesMut::zeroed(1),
+                buffer: BytesMut::zeroed(length),
                 bytes_read: 0,
             }),
         })
+    }
+
+    /// A ring with `entries` SQ slots, or `None` when the host has no usable io_uring.
+    ///
+    /// CI jobs on io_uring-capable runners set `LANCE_TEST_REQUIRE_IO_URING`, which turns that
+    /// skip into a failure so a passing job means the kernel-dependent assertions ran.
+    fn test_ring(entries: u32) -> Option<IoUring> {
+        match IoUring::new(entries) {
+            Ok(ring) if ring.params().is_feature_nodrop() => Some(ring),
+            Ok(_) => skip_without_uring("kernel lacks IORING_FEAT_NODROP"),
+            Err(error) => skip_without_uring(&format!("io_uring setup failed: {error}")),
+        }
+    }
+
+    fn skip_without_uring(reason: &str) -> Option<IoUring> {
+        assert!(
+            std::env::var_os("LANCE_TEST_REQUIRE_IO_URING").is_none(),
+            "LANCE_TEST_REQUIRE_IO_URING is set but {reason}"
+        );
+        None
     }
 
     /// A file whose byte at offset `i` is `i % 256`.
@@ -623,8 +658,8 @@ mod tests {
 
     #[test]
     fn test_process_completions_reaps_overflowed_completions() {
-        // Queue depth 1 gives a 2-entry CQ.
-        let Ok(mut ring) = IoUring::new(1) else {
+        // Queue depth 1 gives a 2-entry CQ; NODROP keeps the third completion on the overflow list.
+        let Some(mut ring) = test_ring(1) else {
             return;
         };
         let file = data_file(3);
@@ -656,7 +691,7 @@ mod tests {
 
     #[test]
     fn test_worker_queues_requests_beyond_queue_depth() {
-        let Ok(ring) = IoUring::new(1) else {
+        let Some(ring) = test_ring(1) else {
             return;
         };
         let file = data_file(64);
@@ -686,6 +721,49 @@ mod tests {
         }
         drop(request_tx);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn test_short_read_retries_wait_for_sq_capacity() {
+        let Some(mut ring) = test_ring(1) else {
+            return;
+        };
+        let file = data_file(1);
+        // Each 2-byte read of a 1-byte file returns 1 byte and is queued for a retry.
+        let requests: Vec<_> = (0..3).map(|_| read_range(&file, 0, 2)).collect();
+        let mut pending = PendingRequests::default();
+        let mut retries = VecDeque::new();
+        for request in &requests {
+            push_to_sq(&mut ring, &mut pending, Arc::clone(request)).unwrap();
+            ring.submit_and_wait(1).unwrap();
+            let result = process_completions(&mut ring, &mut pending).unwrap();
+            assert_eq!(result.retries.len(), 1);
+            retries.extend(result.retries);
+        }
+        // Grow the file so the retries can finish, then fill the SQ.
+        (&*file).write_all(&[1]).unwrap();
+        push_to_sq(&mut ring, &mut pending, read_request(&file, 0)).unwrap();
+
+        assert!(!push_retries_to_sq(&mut ring, &mut pending, &mut retries));
+        assert_eq!(retries.len(), requests.len());
+        ring.submit_and_wait(1).unwrap();
+        process_completions(&mut ring, &mut pending).unwrap();
+
+        for remaining in (0..requests.len()).rev() {
+            assert!(push_retries_to_sq(&mut ring, &mut pending, &mut retries));
+            assert_eq!(retries.len(), remaining);
+            ring.submit_and_wait(1).unwrap();
+            let result = process_completions(&mut ring, &mut pending).unwrap();
+            assert!(result.retries.is_empty());
+        }
+        assert!(pending.is_empty());
+        for request in &requests {
+            let state = request.state.lock().unwrap();
+            assert!(state.completed);
+            assert!(state.err.is_none(), "{:?}", state.err);
+            assert_eq!(state.bytes_read, 2);
+            assert_eq!(state.buffer.as_ref(), &[0, 1]);
+        }
     }
 
     #[test]
@@ -750,8 +828,7 @@ mod tests {
 
     #[test]
     fn test_shutdown_with_error_fails_and_leaks_pending_requests() {
-        // Without io_uring support there is no ring to shut down.
-        let Ok(ring) = IoUring::new(2) else {
+        let Some(ring) = test_ring(2) else {
             return;
         };
         let request = new_request();
