@@ -84,7 +84,9 @@ pub(super) async fn build_config_for_attempt(
 }
 
 /// Decides how the commit reports `error`, the [`ApplyError::Rejected`] raised
-/// when `staged` was applied to the latest version, `latest`.
+/// when `staged`'s step `step` was applied to the latest version, `latest`.
+/// `commits` are the transactions committed since `staged` read, in version
+/// order.
 ///
 /// An action set the latest version rejects after its own read version
 /// accepted it failed because of what committed in between: a fragment or
@@ -97,6 +99,8 @@ pub(super) async fn build_config_for_attempt(
 #[allow(clippy::too_many_arguments)]
 async fn classify_failed_apply(
     error: Error,
+    step: Option<usize>,
+    commits: &[(u64, Arc<Transaction>)],
     read: &Table,
     staged: &Transaction,
     build_config: &ManifestBuildConfig,
@@ -129,17 +133,25 @@ async fn classify_failed_apply(
     };
     match replayed {
         Ok(_) => {}
-        Err(ApplyError::Rejected(_)) => return error,
+        Err(ApplyError::Rejected { .. }) => return error,
         Err(replay_error) => return replay_error.into(),
     }
+    let Operation::CompositeOperation(operation) = &staged.operation else {
+        return error;
+    };
+    let reason = match &error {
+        Error::InvalidInput { source, .. } => source.to_string(),
+        Error::Schema { message, .. } => message.clone(),
+        other => other.to_string(),
+    };
+    let commits: Vec<(u64, &Transaction)> = commits
+        .iter()
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
+        .collect();
     Error::retryable_commit_conflict_source(
         latest,
-        format!(
-            "this action set applies to the version it read, {}, but not to the latest, \
-             {latest}: {error}",
-            read.manifest.version
-        )
-        .into(),
+        conflict_resolver::message::replay_conflict_message(step, operation, &commits, &reason)
+            .into(),
     )
 }
 
@@ -896,6 +908,10 @@ async fn commit_transaction_inner(
     // be at a later, activated version.
     let identity_fence = clustering_identity_fence(&read_version_dataset, build_config);
 
+    // What committed since the read version, kept across attempts so an
+    // action set the latest version rejects can say what landed in between.
+    let mut committed_since_read: Vec<(u64, Arc<Transaction>)> = Vec::new();
+
     while backoff.attempt() < num_attempts {
         let mut latest_location = None;
         // We are pessimistic here and assume there may be other transactions
@@ -939,6 +955,17 @@ async fn commit_transaction_inner(
             .await?;
             dataset = loaded_dataset;
             latest_location = location;
+
+            if matches!(
+                submitted_transaction.operation,
+                Operation::CompositeOperation(_)
+            ) {
+                committed_since_read.extend(
+                    other_transactions
+                        .iter()
+                        .map(|(version, transaction, _)| (*version, transaction.clone())),
+                );
+            }
 
             if row_write && checked_since != read_version && !other_transactions.is_empty() {
                 rebase.recheck_fragment_removals(submitted_transaction);
@@ -1075,11 +1102,13 @@ async fn commit_transaction_inner(
                 // Boxed whole, the failed build's error included, so nothing
                 // it holds sits in the commit future across the await.
                 let built = match built {
-                    Err(ApplyError::Rejected(error))
+                    Err(ApplyError::Rejected { error, step })
                         if dataset.manifest.version != read_version_dataset.manifest.version =>
                     {
                         Err(Box::pin(classify_failed_apply(
                             error,
+                            step,
+                            &committed_since_read,
                             &read_version_dataset,
                             // The question is whether the set as written was
                             // valid where it was written, so the replay takes
@@ -1530,6 +1559,8 @@ mod tests {
 
         let classified = classify_failed_apply(
             Error::invalid_input("rejected at the latest version"),
+            None,
+            &[],
             &read,
             &staged,
             &build_config,
@@ -1574,6 +1605,8 @@ mod tests {
 
         let classified = classify_failed_apply(
             Error::invalid_input("rejected at the latest version"),
+            None,
+            &[],
             &read,
             &staged,
             &build_config,

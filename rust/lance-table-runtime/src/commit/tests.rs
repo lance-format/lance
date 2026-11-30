@@ -761,7 +761,7 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
     assert!(
         error
             .to_string()
-            .contains("applies to the version it read, 1, but not to the latest, 2"),
+            .contains("no longer applies after concurrent commits (version 2 \"step\")"),
         "{error}"
     );
 }
@@ -805,9 +805,9 @@ async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits(
         "{error:?}"
     );
     assert!(
-        error
-            .to_string()
-            .contains("applies to the version it read, 1, but not to the latest, 3"),
+        error.to_string().contains(
+            "no longer applies after concurrent commits (version 2 \"step\", version 3 \"step\")"
+        ),
         "{error}"
     );
 }
