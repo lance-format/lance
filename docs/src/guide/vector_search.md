@@ -270,11 +270,17 @@ Measure these settings on representative queries before choosing one.
 
 Effort is continuous in `[0, 1]`; budgets interpolate between the listed anchors.
 Zero starts at the caller minimum, with at least one available partition.
-Above `k=100000`, L2, cosine and dot extrapolate from their final probe profiles.
-A countable prefilter can increase this initial budget. Recall targets have not
-been calibrated for these larger queries or for Hamming. An explicit effort overrides `nprobes`; explicit
-`minimum_nprobes` and `maximum_nprobes` still apply. Filters can trigger more
-probing to obtain `k` rows, so the initial budget is not a total-work limit.
+For L2, cosine and dot, Auto uses the calibrated profiles through `k=100000`
+on unfiltered data. Above `k=10000`, a filter or deletions can increase the
+initial probe budget. When the filter provides a segment-local row count,
+Auto uses the eligible fraction to estimate the work needed for additional
+matches. With deletions alone, L2 also accounts for the query's centroid
+distances. Above `k=100000`, Auto extrapolates the float-metric probe cap
+from its last two calibrated endpoints.
+
+An explicit effort overrides `nprobes`. Explicit `minimum_nprobes` and
+`maximum_nprobes` still apply. Filters can trigger further probing to fill
+the result within those bounds.
 
 Use `nprobes` and `refine_factor` to trade recall for query work:
 
