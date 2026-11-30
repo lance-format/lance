@@ -9769,6 +9769,180 @@ async fn test_shallow_clone_ivf_rq_uses_resolved_index_directory() {
     assert_ge!(recall, 0.5);
 }
 
+/// Searches that plan their partition reads with WaRP return what loading
+/// each partition on its own returns, from fewer reads, and cache the
+/// partitions they load. The build may train fewer partitions than asked
+/// for so few rows; every search probes all of them.
+#[rstest]
+#[case::ivf_pq(VectorIndexParams::ivf_pq(16, 8, 4, DistanceType::L2, 2))]
+#[case::ivf_sq(VectorIndexParams::with_ivf_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(16),
+    SQBuildParams::default(),
+))]
+#[case::ivf_flat(VectorIndexParams::ivf_flat(16, DistanceType::L2))]
+#[tokio::test]
+async fn test_request_planner_preloads_partitions(
+    #[case] params: VectorIndexParams,
+    #[values(false, true)] filtered: bool,
+) {
+    struct IoMetrics(lance_io::scheduler::IoStats);
+    impl lance_index::metrics::MetricsCollector for IoMetrics {
+        fn record_parts_loaded(&self, _: usize) {}
+        fn record_index_loads(&self, _: usize) {}
+        fn record_comparisons(&self, _: usize) {}
+        fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
+            Some(self.0.clone())
+        }
+    }
+    const NUM_PARTITIONS: usize = 16;
+    const K: usize = 10;
+    let dir = TempStrDir::default();
+    let mut dataset = gen_batch()
+        .col("id", array::step::<arrow::datatypes::Int64Type>())
+        .col(
+            "vector",
+            array::rand_vec::<Float32Type>(Dimension::from(32)),
+        )
+        .into_dataset(
+            dir.as_str(),
+            FragmentCount::from(3),
+            FragmentRowCount::from(1000),
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("idx".to_owned()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    let planned_session = || {
+        crate::session::Session::default()
+            .with_ivf_request_planner(Some(crate::session::RequestPlannerConfig::default()))
+    };
+    let query_vector = Float32Array::from_iter_values((0..32).map(|i| (i % 7) as f32 / 7.0));
+
+    // The full query pipeline returns the same rows and distances.
+    let search = |dataset: Dataset, use_index: bool| {
+        let query_vector = query_vector.clone();
+        async move {
+            let mut scan = dataset.scan();
+            scan.nearest("vector", &query_vector, K)
+                .unwrap()
+                .minimum_nprobes(NUM_PARTITIONS)
+                .use_index(use_index)
+                // 4 PQ sub-vectors of random 32-dim vectors rank poorly on
+                // their own; reranking keeps the recall check meaningful.
+                .refine(5)
+                .with_row_id()
+                .project(&["id"])
+                .unwrap();
+            if filtered {
+                scan.prefilter(true).filter("id % 3 = 0").unwrap();
+            }
+            scan.try_into_batch().await.unwrap()
+        }
+    };
+    let expected = search(dataset.clone(), true).await;
+    let planned = search(
+        native_resident_tests::open_with_session(dir.as_str(), planned_session()).await,
+        true,
+    )
+    .await;
+    assert_eq!(expected.num_rows(), K);
+    assert_eq!(planned, expected);
+    let row_ids = |batch: &RecordBatch| -> HashSet<u64> {
+        batch[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect()
+    };
+    let exact = row_ids(&search(dataset.clone(), false).await);
+    let recall = row_ids(&planned).intersection(&exact).count() as f32 / K as f32;
+    assert_ge!(recall, 0.5);
+
+    // Searching every partition of a freshly opened index reads each one
+    // with its own request unless the reads are planned.
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let search_partitions = |session: crate::session::Session| {
+        let query_vector = query_vector.clone();
+        let uri = dir.as_str().to_owned();
+        async move {
+            let dataset = native_resident_tests::open_with_session(&uri, session).await;
+            let index = dataset
+                .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let query = Query {
+                column: "vector".to_string(),
+                key: Arc::new(query_vector),
+                k: K,
+                lower_bound: None,
+                upper_bound: None,
+                minimum_nprobes: NUM_PARTITIONS,
+                maximum_nprobes: Some(NUM_PARTITIONS),
+                search_effort: 0.5,
+                ef: None,
+                refine_factor: None,
+                metric_type: Some(DistanceType::L2),
+                use_index: true,
+                query_parallelism: DEFAULT_QUERY_PARALLELISM,
+                dist_q_c: 0.0,
+                approx_mode: Default::default(),
+                rq_graph_scoring: Default::default(),
+            };
+            let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
+            let num_partitions = partitions.len();
+            let (partitions, q_c_dists) = (Arc::new(partitions), Arc::new(q_c_dists));
+            let mut runs = Vec::new();
+            for _ in 0..2 {
+                let io_stats = lance_io::scheduler::IoStats::new();
+                let results = index
+                    .clone()
+                    .search_partitions(
+                        query.clone(),
+                        partitions.clone(),
+                        q_c_dists.clone(),
+                        0,
+                        num_partitions,
+                        Arc::new(NoFilter),
+                        None,
+                        Arc::new(IoMetrics(io_stats.clone())),
+                    )
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                runs.push((results, io_stats.snapshot()));
+            }
+            (num_partitions, runs)
+        }
+    };
+    let (num_partitions, baseline) = search_partitions(crate::session::Session::default()).await;
+    let (_, planned) = search_partitions(planned_session()).await;
+    assert_ge!(num_partitions, NUM_PARTITIONS / 2);
+    for ((baseline_results, _), (planned_results, _)) in baseline.iter().zip(&planned) {
+        assert_eq!(planned_results, baseline_results);
+    }
+    let (baseline_cold, planned_cold) = (&baseline[0].1, &planned[0].1);
+    assert_ge!(baseline_cold.iops, num_partitions as u64);
+    assert_lt!(
+        planned_cold.iops * 4,
+        baseline_cold.iops,
+        "planned {planned_cold:?}, per partition {baseline_cold:?}"
+    );
+    // The planned search cached every partition it loaded.
+    assert_eq!(planned[1].1.iops, 0, "{:?}", planned[1].1);
+}
+
 mod native_prewarm_tests;
 mod native_resident_tests;
 mod native_scan_tests;

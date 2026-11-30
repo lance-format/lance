@@ -3512,6 +3512,13 @@ impl EncodingsIo for RequestBatch {
     fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
         self.shared.inner.with_coalesce_gap(gap)
     }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.shared.inner.with_request_planner(planner)
+    }
 }
 
 pub struct SchedulerContext {
