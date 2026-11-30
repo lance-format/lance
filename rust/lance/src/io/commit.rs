@@ -602,6 +602,11 @@ async fn do_commit_new_dataset(
             new_manifest.fragments = Arc::new(new_frags);
 
             if source_manifest.has_managed_blobs() {
+                let blob_copies = write_config.prepared_blob_copies().ok_or_else(|| {
+                    Error::invalid_input(
+                        "Managed Blob payloads must be copied before committing a deep clone",
+                    )
+                })?;
                 let source_store = source_store.unwrap_or(object_store);
                 let source = Dataset::checkout_manifest(
                     Arc::new(source_store.clone()),
@@ -615,12 +620,13 @@ async fn do_commit_new_dataset(
                     None,
                     None,
                 )?;
-                crate::dataset::blob::clone::copy_blob_columns(
+                crate::dataset::blob::clone::rewrite_copied_blob_columns(
                     Arc::new(source),
                     Arc::new(object_store.clone()),
                     base_path.clone(),
                     uri,
                     &mut new_manifest,
+                    blob_copies,
                 )
                 .boxed()
                 .await?;

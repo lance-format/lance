@@ -207,6 +207,28 @@ fn deep_clone_copy_parallelism(
     }
 }
 
+fn deep_clone_copy_parallelism_for_stores(
+    source: &ObjectStore,
+    target: &ObjectStore,
+) -> Result<usize> {
+    let uses_streaming_copy = !(source.has_direct_local_paths() && target.has_direct_local_paths());
+    let stream_copy_parallelism = match std::env::var("LANCE_DEEP_CLONE_STREAM_CONCURRENCY") {
+        Ok(value) => Some(parse_deep_clone_stream_concurrency(&value)?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            return Err(Error::invalid_input(format!(
+                "LANCE_DEEP_CLONE_STREAM_CONCURRENCY must be valid UTF-8 and a positive \
+                 integer, got {value:?}"
+            )));
+        }
+    };
+    Ok(deep_clone_copy_parallelism(
+        source.io_parallelism(),
+        uses_streaming_copy,
+        stream_copy_parallelism,
+    ))
+}
+
 // We default to 6GB for the index cache, since indices are often large but
 // worth caching.
 pub const DEFAULT_INDEX_CACHE_SIZE: usize = 6 * 1024 * 1024 * 1024;
@@ -3505,6 +3527,7 @@ impl Dataset {
     /// supported (see <https://github.com/lance-format/lance/issues/6093>).
     /// Object-store streaming defaults to at most four concurrent file copies;
     /// `LANCE_DEEP_CLONE_STREAM_CONCURRENCY` overrides that limit for this operation.
+    /// The same bound applies to Managed Blob sidecar copies.
     pub async fn deep_clone(
         &mut self,
         target_path: &str,
@@ -3549,28 +3572,8 @@ impl Dataset {
             path
         };
 
-        let configured_io_parallelism = src_ds.object_store.io_parallelism();
-        // Provider-native copy can fall back to streaming for large objects, so every
-        // non-direct-local transfer stays within the bounded file-copy window.
-        let uses_streaming_copy = !(src_ds.object_store.has_direct_local_paths()
-            && target_store.has_direct_local_paths());
-        let stream_copy_parallelism = match std::env::var("LANCE_DEEP_CLONE_STREAM_CONCURRENCY") {
-            Ok(value) => Some(parse_deep_clone_stream_concurrency(&value)?),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(value)) => {
-                return Err(Error::invalid_input(format!(
-                    "LANCE_DEEP_CLONE_STREAM_CONCURRENCY must be valid UTF-8 and a positive \
-                     integer, got {value:?}"
-                )));
-            }
-        };
-        // Limit the number of concurrently buffered transfers by default while
-        // preserving efficient local copies and the operation-specific override.
-        let io_parallelism = deep_clone_copy_parallelism(
-            configured_io_parallelism,
-            uses_streaming_copy,
-            stream_copy_parallelism,
-        );
+        let io_parallelism =
+            deep_clone_copy_parallelism_for_stores(&src_ds.object_store, &target_store)?;
         let copy_futures = src_paths
             .iter()
             .map(|(relative_path, base)| {
@@ -3594,6 +3597,14 @@ impl Dataset {
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
 
+        let prepared_blob_copies = if src_ds.manifest.has_managed_blobs() {
+            Some(Arc::new(
+                blob::clone::prepare_blob_columns(&src_ds, &target_store, &target_base).await?,
+            ))
+        } else {
+            None
+        };
+
         // Record a Clone operation and commit via CommitBuilder
         let ref_name = src_ds.manifest.branch.clone();
         let ref_version = src_ds.manifest_location.version;
@@ -3611,7 +3622,7 @@ impl Dataset {
             .with_source_store(src_ds.object_store.clone())
             .with_commit_handler(self.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
-            .with_deep_clone_files_copied();
+            .with_deep_clone_files_copied(prepared_blob_copies);
         let new_ds = builder.execute(txn).await?;
         Ok(new_ds)
     }
@@ -4320,6 +4331,7 @@ pub(crate) struct ManifestWriteConfig {
     /// `cleanup_frag_reuse_index` against the current manifest entry; see
     /// `ManifestBuildConfig::tagged_frag_reuse_trim`.
     tagged_frag_reuse_trim: bool, // default false
+    prepared_blob_copies: Option<Arc<blob::clone::BlobCopies>>,
 }
 
 impl Default for ManifestWriteConfig {
@@ -4334,11 +4346,16 @@ impl Default for ManifestWriteConfig {
             migration_next_row_id: None,
             activate_non_reusable_field_ids: false,
             tagged_frag_reuse_trim: false,
+            prepared_blob_copies: None,
         }
     }
 }
 
 impl ManifestWriteConfig {
+    pub(crate) fn prepared_blob_copies(&self) -> Option<&blob::clone::BlobCopies> {
+        self.prepared_blob_copies.as_deref()
+    }
+
     pub fn disable_transaction_file(&self) -> bool {
         self.disable_transaction_file
     }
