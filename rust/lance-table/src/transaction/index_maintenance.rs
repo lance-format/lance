@@ -2273,17 +2273,50 @@ mod tests {
     }
 
     #[rstest]
-    #[case::inverted("lance.table.InvertedIndexDetails", 3)]
-    #[case::vector("lance.index.pb.VectorIndexDetails", 3)]
-    #[case::json("lance.index.pb.JsonIndexDetails", 0)]
-    fn test_pure_row_rewrite_preserves_only_supported_versions(
+    #[case::inverted("lance.table.InvertedIndexDetails", 3, None, true)]
+    #[case::vector("lance.index.pb.VectorIndexDetails", 3, None, true)]
+    #[case::json_stable_target(
+        "lance.index.pb.JsonIndexDetails",
+        0,
+        Some("lance.table.BTreeIndexDetails"),
+        true
+    )]
+    #[case::json_address_target(
+        "lance.index.pb.JsonIndexDetails",
+        0,
+        Some("lance.index.pb.BloomFilterIndexDetails"),
+        false
+    )]
+    #[case::json_unknown_target(
+        "lance.index.pb.JsonIndexDetails",
+        0,
+        Some("example.IndexDetails"),
+        false
+    )]
+    #[case::json_missing_target("lance.index.pb.JsonIndexDetails", 0, None, false)]
+    fn test_pure_row_rewrite_requires_supported_stable_row_ids(
         #[case] details_type: &str,
         #[case] supported_version: i32,
+        #[case] target_details_type: Option<&str>,
+        #[case] has_stable_ids: bool,
     ) {
         let mut supported = create_test_index("idx", 1, 2, Some(RoaringBitmap::from([0, 1])), true);
+        let mut value = Vec::new();
+        if let Some(target_details_type) = target_details_type {
+            // The generated JsonIndexDetails belongs to lance-index, which
+            // depends on this crate. Encode its target_details field directly.
+            prost::encoding::message::encode(
+                2,
+                &prost_types::Any {
+                    type_url: format!("type.googleapis.com/{target_details_type}"),
+                    value: Vec::new(),
+                },
+                &mut value,
+            );
+        }
         supported.index_details = Some(Arc::new(prost_types::Any {
             type_url: format!("type.googleapis.com/{details_type}"),
-            value: vec![],
+            value,
         }));
         supported.index_version = supported_version;
         let mut future = supported.clone();
@@ -2302,7 +2335,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             indices[0].fragment_bitmap,
-            Some(RoaringBitmap::from([0, 1, 2]))
+            Some(if has_stable_ids {
+                RoaringBitmap::from([0, 1, 2])
+            } else {
+                RoaringBitmap::from([0, 1])
+            })
         );
         assert_eq!(indices[1], before);
     }
