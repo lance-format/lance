@@ -2005,7 +2005,12 @@ impl Words {
 
     pub fn from_bytes(bytes: Bytes, has_large_chunk: bool) -> Result<Self> {
         let bytes_per_value = if has_large_chunk { 4 } else { 2 };
-        assert_eq!(bytes.len() % bytes_per_value, 0);
+        if !bytes.len().is_multiple_of(bytes_per_value) {
+            return Err(Error::corrupt_file_named(
+                "miniblock_metadata",
+                "invalid metadata word length",
+            ));
+        }
         let buffer = LanceBuffer::from_bytes(bytes, bytes_per_value as u64);
         if has_large_chunk {
             Ok(Self::U32(buffer.borrow_to_typed_slice::<u32>()))

@@ -41,6 +41,7 @@ use tokio::sync::OnceCell;
 
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 
+use super::partition_search::PreparedPartition;
 use super::{
     IVFIndex, PartitionEntry, PreparedPartitionGuard, PreparedPartitionSearch,
     global_heap_to_batch, rotated_partition_centroid_slice,
@@ -316,12 +317,60 @@ impl RabitScanContext {
         !self.index.use_query_residual && self.raw_query.is_some()
     }
 
+    /// Build the ordinary Fast scorer from its sign plane. Compaction can
+    /// remove physical offsets from eager storage. Keep its native reader
+    /// for those partitions so the filtered path and heap order stay exact.
+    async fn prepare_fast_signs(
+        &self,
+        partition_id: usize,
+        dist_q_c: f32,
+    ) -> Result<Option<PreparedPartitionSearch<FlatIndex, RabitQuantizer>>> {
+        if self.query.approx_mode != ApproxMode::Fast
+            || !self.index.uses_rabit_plane_cache()
+            || !self.storage().supports_candidate_reads()
+            || !self.has_raw_query_bounds()
+        {
+            return Ok(None);
+        }
+        let _prepare_timer = IndexTimer::new(self.metrics.as_ref(), IndexTiming::PartitionPrepare);
+        self.pre_filter.wait_for_ready().await?;
+        let io = self.metrics.io_stats();
+        let (index, sign) = tokio::try_join!(
+            self.index.load_sub_index(partition_id, io.clone()),
+            self.storage()
+                .load_fast_sign_stage(partition_id, self.cache(), io),
+        )?;
+        let Some(sign) = sign else {
+            return Ok(None);
+        };
+        let mut entry = PartitionEntry::new(index, sign);
+        entry.cache_whole_partition = false;
+        let entry = Arc::new(entry);
+        let filter = RabitIndex::prefilter_for_partition(
+            &self.index.index_cache,
+            partition_id,
+            &entry,
+            self.pre_filter.clone(),
+        )
+        .await?;
+        let mut query = self.query.clone();
+        query.dist_q_c = dist_q_c;
+        Ok(Some(self.index.prepared_search(
+            partition_id,
+            Arc::new(query),
+            dist_q_c,
+            filter,
+            self.raw_query.clone(),
+            entry,
+        )))
+    }
+
     /// Prepare whole ex codes with the same address view as candidate gathers.
     ///
     /// With the plane cache layout, current native Full/Accurate storage keeps
     /// encoded rows in file order; FRI only translates the sign view's addresses.
-    /// Partition cache layouts, other encodings and Fast mode retain their
-    /// ordinary partition reader so preparation uses the same entries as prewarm.
+    /// Fast scoring needs only the sign plane when its rows retain eager order.
+    /// Other layouts retain the ordinary partition reader.
     /// Wait for the query filter before preparing either representation.
     ///
     /// ```
@@ -340,6 +389,11 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RabitPreparedPartition> {
+        if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
+            return Ok(RabitPreparedPartition(PreparedRabitPartition::Ordinary(
+                signs,
+            )));
+        }
         if self.index.uses_rabit_plane_cache()
             && self.storage().supports_candidate_reads()
             && self.has_raw_query_bounds()
@@ -541,6 +595,16 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RecordBatch> {
+        if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
+            let metrics = self.metrics.clone();
+            let pool = self.index.scratch_pool.clone();
+            let queued = Instant::now();
+            return lance_core::utils::tokio::spawn_cpu(move || {
+                metrics.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
+                pool.with_scratch(|scratch| Box::new(signs).search(metrics.as_ref(), scratch))
+            })
+            .await;
+        }
         let mut query = self.query.clone();
         query.dist_q_c = dist_q_c;
         self.index
