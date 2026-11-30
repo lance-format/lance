@@ -23,7 +23,7 @@ use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
 use log::error;
 use object_store::path::Path;
-use pyo3::exceptions::{PyStopIteration, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyStopIteration, PyTypeError};
 use pyo3::types::{PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{
@@ -41,7 +41,7 @@ use lance::dataset::refs::{Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
-    MaterializationStyle, RowAddrMask,
+    MaterializationStyle, RowAddrMask, RowAddrTreeMap,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{ColumnAlteration, ProjectionRequest, validate_dataset_root_for_drop};
@@ -317,6 +317,22 @@ pub struct Dataset {
     pub(crate) ds: Arc<LanceDataset>,
 }
 
+/// Point the handle at `new_ds` after a commit that has already landed.
+///
+/// Another thread may be inside a method of the same handle. Then the handle stays
+/// at its previous version, as it would after a commit by another writer, instead of
+/// failing after the commit went through.
+pub(crate) fn set_committed_dataset(dataset: &Bound<'_, Dataset>, new_ds: Arc<LanceDataset>) {
+    match dataset.try_borrow_mut() {
+        Ok(mut handle) => handle.ds = new_ds,
+        Err(_) => log::warn!(
+            "Committed version {}, but another thread is using this dataset handle, so it \
+             stays at its previous version",
+            new_ds.version().version
+        ),
+    }
+}
+
 impl Dataset {
     #[allow(clippy::too_many_arguments)]
     async fn cleanup_operation(
@@ -331,6 +347,12 @@ impl Dataset {
     ) -> lance_core::Result<lance::dataset::cleanup::CleanupOperation<'_>> {
         let mut builder = CleanupPolicyBuilder::default();
         if let Some(v) = older_than_micros {
+            if v < 0 {
+                // A negative age moves the cutoff into the future.
+                return Err(lance::Error::invalid_input(format!(
+                    "older_than must be non-negative, got {v} microseconds"
+                )));
+            }
             let older_than = Duration::microseconds(v);
             builder = builder.before_timestamp(Utc::now() - older_than);
         }
@@ -398,6 +420,12 @@ fn expire_versions_policy(
 ) -> PyResult<lance::dataset::expire::ExpireVersionsPolicy> {
     let mut builder = lance::dataset::expire::ExpireVersionsPolicyBuilder::default();
     if let Some(micros) = before_micros {
+        if micros < 0 {
+            // A negative age moves the cutoff into the future.
+            return Err(PyValueError::new_err(format!(
+                "before must be non-negative, got {micros} microseconds"
+            )));
+        }
         // A duration, not an absolute time, matching `cleanup_policy`: the caller says
         // "older than this" and the cutoff is computed here against one clock.
         builder = builder.before_timestamp(Utc::now() - Duration::microseconds(micros));
@@ -3186,6 +3214,21 @@ impl Dataset {
             .with_max_retries(max_retries.unwrap_or(20))
             .with_timeout(commit_timeout);
 
+        match transaction.getattr("_staged_merge_write") {
+            Ok(write) if !write.is_none() => {
+                let (rows, count): (Option<Bound<'_, PyBytes>>, u64) = write.extract()?;
+                builder = builder.with_inserted_row_count(count);
+                if let Some(rows) = rows {
+                    builder = builder.with_affected_rows(
+                        RowAddrTreeMap::deserialize_from(rows.as_bytes()).infer_error()?,
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.is_instance_of::<PyAttributeError>(transaction.py()) => {}
+            Err(err) => return Err(err),
+        }
+
         if let Some(enable) = enable_stable_row_ids {
             builder = builder.use_stable_row_ids(enable);
         }
@@ -3286,6 +3329,14 @@ impl Dataset {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.migrate_manifest_paths_v2())?
             .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    fn migrate_to_stable_row_ids(&mut self) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.migrate_to_stable_row_ids())?
+            .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }

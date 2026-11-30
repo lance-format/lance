@@ -564,7 +564,7 @@ def _build_vector_search_query(
         Whether to use the index for the search.
     ef: int, optional
         Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
-        floored at 256.
+        with a partition-size dependent floor, up to 256 for million-row graphs.
     query_parallelism: int, optional
         Maximum partition-search concurrency for a single vector query.
         The default is 0. Value 0 uses the automatic policy, which currently
@@ -1150,7 +1150,7 @@ class ScannerBuilder:
             is used.
         ef: int, optional
             Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
-            floored at 256.
+            with a partition-size dependent floor, up to 256 for million-row graphs.
         query_parallelism: int, optional
             Maximum partition-search concurrency for a single vector query.
             The default is 0. Value 0 uses the automatic policy, which

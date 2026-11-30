@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
@@ -30,14 +29,19 @@ struct InlineRowIdRange {
 
 struct InlineRowIdRangesKey<'a> {
     version: u64,
-    e_tag: &'a str,
+    e_tag: Option<&'a str>,
 }
 
 impl CacheKey for InlineRowIdRangesKey<'_> {
     type ValueType = Option<Vec<InlineRowIdRange>>;
 
     fn key(&self) -> Cow<'_, str> {
-        format!("inline_row_id_ranges/{}/{}", self.version, self.e_tag).into()
+        format!(
+            "inline_row_id_ranges/{}/{}",
+            self.version,
+            self.e_tag.unwrap_or_default()
+        )
+        .into()
     }
 
     fn type_name() -> &'static str {
@@ -50,7 +54,7 @@ impl CacheKey for InlineRowIdRangesKey<'_> {
 
     fn write_key(&self, builder: &mut KeyBuilder) {
         builder.write_u64(self.version);
-        builder.write_str(self.e_tag);
+        builder.write_str(self.e_tag.unwrap_or_default());
     }
 }
 
@@ -104,19 +108,14 @@ async fn lookup_inline_row_id(
     with_deletions: bool,
     cache: &LanceCache,
 ) -> Result<Option<Option<RowAddress>>> {
-    let ranges = if let Some(e_tag) = table.state.manifest_location.e_tag.as_deref() {
-        let key = InlineRowIdRangesKey {
-            version: table.manifest.version,
-            e_tag,
-        };
-        cache
-            .get_or_insert_with_key(key, || async { inline_row_id_ranges(table) })
-            .await?
-    } else {
-        // As with RowIdIndex, an unversioned cache identity cannot be shared
-        // across a drop and recreate at the same URI.
-        Arc::new(inline_row_id_ranges(table)?)
+    let (cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
+    let key = InlineRowIdRangesKey {
+        version: table.manifest.version,
+        e_tag,
     };
+    let ranges = cache
+        .get_or_insert_with_key(key, || async { inline_row_id_ranges(table) })
+        .await?;
     let Some(ranges) = ranges.as_ref() else {
         return Ok(None);
     };
@@ -177,14 +176,14 @@ pub async fn resolve_take_row_ids(
         .index_cache()
         .with_key_prefix(table.uri());
     if let [id] = row_ids {
-        if let Some(e_tag) = table.state.manifest_location.e_tag.as_deref()
-            && let Some(index) = cache
-                .get_with_key(&RowIdIndexKey {
-                    version: table.manifest.version,
-                    with_deletions,
-                    e_tag: Some(e_tag),
-                })
-                .await
+        let (scoped_cache, e_tag) = table.state.row_visibility_cache(&table.manifest, &cache);
+        if let Some(index) = scoped_cache
+            .get_with_key(&RowIdIndexKey {
+                version: table.manifest.version,
+                with_deletions,
+                e_tag,
+            })
+            .await
         {
             return Ok(Some(vec![index.get(*id)?]));
         }

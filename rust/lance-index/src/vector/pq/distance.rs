@@ -274,14 +274,34 @@ pub(super) fn compute_pq_distance_8bit_rows(
     );
     let tables = &distance_table.as_chunks::<NUM_CENTROIDS>().0[..num_sub_vectors];
     let distances = &mut distances[..ids.len()];
-    for (ids, distances) in ids.chunks(LANES).zip(distances.chunks_mut(LANES)) {
-        let mut sums = [-0.0f32; LANES];
-        for (column, table) in code.chunks_exact(num_vectors).zip(tables) {
-            for (sum, &id) in sums.iter_mut().zip(ids) {
-                *sum += table[column[id as usize] as usize];
+    // Scan contiguous lanes for a dense selection. Start from the same
+    // signed zero as the gathered kernel to preserve even signed-zero ties.
+    for (ids, distances) in ids.chunks(64).zip(distances.chunks_mut(64)) {
+        let min = *ids.iter().min().unwrap() as usize;
+        let max = *ids.iter().max().unwrap() as usize;
+        let span = max - min + 1;
+        if span <= ids.len() + ids.len() / 4 {
+            let mut sums = [-0.0f32; 80];
+            let sums = &mut sums[..span];
+            for (column, table) in code.chunks_exact(num_vectors).zip(tables) {
+                for (sum, &index) in sums.iter_mut().zip(&column[min..=max]) {
+                    *sum += table[index as usize];
+                }
             }
+            for (&id, distance) in ids.iter().zip(distances) {
+                *distance = sums[id as usize - min];
+            }
+            continue;
         }
-        distances.copy_from_slice(&sums[..ids.len()]);
+        for (ids, distances) in ids.chunks(LANES).zip(distances.chunks_mut(LANES)) {
+            let mut sums = [-0.0f32; LANES];
+            for (column, table) in code.chunks_exact(num_vectors).zip(tables) {
+                for (sum, &id) in sums.iter_mut().zip(ids) {
+                    *sum += table[column[id as usize] as usize];
+                }
+            }
+            distances.copy_from_slice(&sums[..ids.len()]);
+        }
     }
 }
 

@@ -1004,12 +1004,16 @@ impl FromStr for SchedulerErrorMode {
 /// Note: The 2.X file readers already do this so this is only a concern if you are
 /// using the ScanScheduler directly.
 pub struct ScanScheduler {
+    tail_observer: Option<Arc<FileTailObserver>>,
     object_store: Arc<ObjectStore>,
     io_queue: IoQueueType,
     stats: IoStats,
     error_mode: SchedulerErrorMode,
     io_buffer_size: u64,
 }
+
+/// Observe a footer read which the caller has already completed.
+pub type FileTailObserver = dyn Fn(&Path, u64, &Bytes) + Send + Sync;
 
 impl Debug for ScanScheduler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1112,7 +1116,7 @@ impl ScanScheduler {
     /// the option is absent. Fail-fast cancellation is scoped to the physical
     /// tasks of one logical request and does not affect other requests.
     pub fn new(object_store: Arc<ObjectStore>, config: SchedulerConfig) -> Arc<Self> {
-        Self::new_inner(object_store, config, None)
+        Self::new_inner(object_store, config, None, None)
     }
 
     /// Create a scheduler with a caller-supplied request concurrency limit.
@@ -1124,13 +1128,25 @@ impl ScanScheduler {
         config: SchedulerConfig,
         io_parallelism: NonZeroU32,
     ) -> Arc<Self> {
-        Self::new_inner(object_store, config, Some(io_parallelism))
+        Self::new_inner(object_store, config, Some(io_parallelism), None)
+    }
+
+    /// Observe the suffix fetched by an ordinary file-metadata read in this scan.
+    /// The observer runs synchronously on the reader's task. A metadata-cache hit
+    /// can skip the read, so callers must handle files for which it never runs.
+    pub fn new_with_file_tail_observer(
+        object_store: Arc<ObjectStore>,
+        config: SchedulerConfig,
+        observer: Arc<FileTailObserver>,
+    ) -> Arc<Self> {
+        Self::new_inner(object_store, config, None, Some(observer))
     }
 
     fn new_inner(
         object_store: Arc<ObjectStore>,
         config: SchedulerConfig,
         io_parallelism: Option<NonZeroU32>,
+        tail_observer: Option<Arc<FileTailObserver>>,
     ) -> Arc<Self> {
         let error_mode = object_store.scheduler_error_mode();
         let io_capacity = io_parallelism
@@ -1162,6 +1178,7 @@ impl ScanScheduler {
             IoQueueType::Standard(io_queue)
         };
         let scheduler = Arc::new(Self {
+            tail_observer,
             object_store,
             io_queue,
             stats,
@@ -1545,6 +1562,13 @@ fn is_overlapping(range1: &Range<u64>, range2: &Range<u64>) -> bool {
 }
 
 impl FileScheduler {
+    /// Forward a completed footer read to the optional scan-scoped observer.
+    pub fn observe_file_tail(&self, size: u64, tail: &Bytes) {
+        if let Some(observer) = &self.root.tail_observer {
+            observer(self.reader.path(), size, tail);
+        }
+    }
+
     /// Submit a batch of I/O requests to the reader
     ///
     /// The requests will be queued in a FIFO manner and, when all requests
