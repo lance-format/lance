@@ -31,7 +31,7 @@ pub use combined_fields::CombinedFieldsQueryExec;
 pub use compound::{CompoundQueryExec, CrossColumnCompoundQueryExec, HybridCompoundQueryExec};
 pub(crate) use corpus::SharedFtsScorer;
 pub use corpus::{FtsCorpusBinding, SharedFtsScorerExec};
-pub(crate) use covering::{fts_doc_location, with_fts_doc_locations};
+pub(crate) use covering::{FTS_DOC_LOCATION, fts_doc_location, with_fts_doc_locations};
 pub use document::FtsDocumentExec;
 pub use flat_combined_fields::{FlatCombinedFieldsExec, FlatStatsCoverage, FlatStatsScope};
 pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentBinding};

@@ -34,7 +34,7 @@ use super::{
     selection::FtsIndexMetrics,
 };
 
-pub(super) const FTS_DOC_LOCATION: &str = "__lance_fts_doc_location";
+pub const FTS_DOC_LOCATION: &str = "__lance_fts_doc_location";
 const WIDTH: usize = 28;
 
 pub(super) fn location_schema() -> SchemaRef {

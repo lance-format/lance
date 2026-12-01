@@ -835,6 +835,9 @@ impl ExecutionPlan for FtsCoveringExec {
         context: Arc<TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
         let source = self.input.execute(partition, context.clone())?;
+        let source =
+            lance_datafusion::chunker::break_stream(source, context.session_config().batch_size())
+                .map_err(datafusion::error::DataFusionError::from);
         let schema = self.schema();
         let payload = self.payload.clone();
         let metrics = self.metrics.clone();
