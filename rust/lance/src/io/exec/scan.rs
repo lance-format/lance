@@ -466,7 +466,9 @@ impl LanceStream {
                 materialize_blob_v2_binary,
                 ScanBudget::new(
                     budget_reader,
-                    metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                    super::budget_wait_time(
+                        metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                    ),
                 ),
             )
         } else {

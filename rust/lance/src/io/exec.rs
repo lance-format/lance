@@ -29,7 +29,14 @@ pub mod ordered_index_scan;
 mod prefilter_union;
 mod projection;
 mod pushdown_scan;
-pub(crate) mod read_budget;
+pub(crate) use lance_table_runtime::read_budget;
+
+/// The read budget's wait time, recorded into a plan's metrics.
+pub(crate) fn budget_wait_time(
+    time: datafusion::physical_plan::metrics::Time,
+) -> read_budget::WaitTime {
+    read_budget::WaitTime::new(move |waited| time.add_duration(waited))
+}
 pub(crate) mod row_addr_mask;
 mod rowids;
 pub mod scalar_index;

@@ -30,6 +30,7 @@ use rstest::rstest;
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::fragment::FragReadConfig;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{ProjectionRequest, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
@@ -411,6 +412,33 @@ async fn test_budgeted_reads_match_unbudgeted(
             "reads reserved {peak} bytes under a limit of {limit}"
         );
     }
+    assert_released(&dataset);
+}
+
+/// Compaction under a limit admits each fragment it rewrites, whether every
+/// fragment overdraws or they fit, and writes the same rows.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_budgeted_compaction(#[values(1, 4 * 1024 * 1024)] limit: u64) {
+    let dir = TempStrDir::default();
+    let rows = write(&dir, LanceFileVersion::V2_2, Shape::VarBinary, 8, None).await;
+    let expected = read(&open(&dir, None).await, Read::Scan, 1024, rows).await;
+    let dataset = open(&dir, Some(limit)).await;
+    let budget = dataset.session.read_budget().unwrap().clone();
+    let mut dataset = (*dataset).clone();
+    within(
+        300,
+        compact_files(&mut dataset, CompactionOptions::default(), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 1);
+    assert!(
+        budget.stats().peak_reserved_bytes > 0,
+        "compaction read without admission"
+    );
+    let dataset = Arc::new(dataset);
+    assert_eq!(read(&dataset, Read::Scan, 1024, rows).await, expected);
     assert_released(&dataset);
 }
 

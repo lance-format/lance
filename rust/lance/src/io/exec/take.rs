@@ -874,8 +874,10 @@ impl ExecutionPlan for TakeExec {
         let scan_budget = self.dataset.session.read_budget().map(|budget| {
             ScanBudget::new(
                 budget.reader(QueryId::of(&context)),
-                self.metrics
-                    .new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                super::budget_wait_time(
+                    self.metrics
+                        .new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                ),
             )
         });
         let input_stream = self.input.execute(partition, context)?;

@@ -3696,7 +3696,9 @@ impl FilteredReadExec {
                 let scan_budget = dataset.session.read_budget().map(|budget| {
                     ScanBudget::new(
                         budget.reader(QueryId::of(&context)),
-                        metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                        super::budget_wait_time(
+                            metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                        ),
                     )
                 });
                 let new_running_stream = FilteredReadStream::try_new(
@@ -3937,7 +3939,9 @@ impl RowStreamRead {
             scan_budget: dataset_budget.map(|budget| {
                 ScanBudget::whole_read(
                     budget.reader(query),
-                    metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                    super::budget_wait_time(
+                        metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                    ),
                 )
             }),
         }

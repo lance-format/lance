@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-use datafusion::physical_plan::metrics::Time;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_encoding::constants::COMPRESSION_META_KEY;
@@ -125,7 +124,7 @@ async fn read_budgeted_chunks(dataset: &Arc<Dataset>, chunks: u64) -> Vec<(u64, 
         .unwrap();
     let rows = fragment.physical_rows().await.unwrap() as u64;
     let budget = Arc::new(ReadMemoryBudget::new(u64::MAX));
-    let scan = ScanBudget::new(budget.reader(QueryId::unique()), Time::new());
+    let scan = ScanBudget::new(budget.reader(QueryId::unique()), Default::default());
     let mut reads = Vec::new();
     for chunk in 0..chunks {
         let ranges: Arc<[Range<u64>]> =

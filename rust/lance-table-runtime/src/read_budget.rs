@@ -19,13 +19,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
-use datafusion::physical_plan::metrics::Time;
 use lance_core::Result;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_file::reader::ReadEstimate;
 use lance_io::read_budget::{Admission, BudgetReader, Reservation};
 
-use crate::dataset::fragment::FragmentReader;
+use crate::FragmentReader;
 
 /// How far one smaller batch moves a scan's learned decoded size toward its
 /// own. A larger batch replaces it at once, since under-reserving can overrun
@@ -38,7 +37,7 @@ const DECODED_FALL_WEIGHT: f64 = 0.25;
 const UNMEASURED_DECODED_PER_RAW: f64 = 4.0;
 
 /// Ranges of one fragment that a budgeted scan admits and reads together.
-pub(super) struct ReadChunk {
+pub struct ReadChunk {
     pub ranges: Vec<Range<u64>>,
     pub estimate: ReadEstimate,
 }
@@ -51,7 +50,7 @@ impl ReadChunk {
 
 /// Splits sorted `ranges` into consecutive groups of `rows_per_chunk` rows (the
 /// last group may be smaller).
-pub(super) fn split_ranges(ranges: &[Range<u64>], rows_per_chunk: u64) -> Vec<Vec<Range<u64>>> {
+pub fn split_ranges(ranges: &[Range<u64>], rows_per_chunk: u64) -> Vec<Vec<Range<u64>>> {
     let mut chunks = Vec::new();
     let mut chunk = Vec::new();
     let mut chunk_rows = 0;
@@ -76,7 +75,7 @@ pub(super) fn split_ranges(ranges: &[Range<u64>], rows_per_chunk: u64) -> Vec<Ve
 
 /// Splits `ranges` of `reader` into chunks of about one `chunk_size` of
 /// memory each.
-pub(super) async fn plan_chunks(
+pub async fn plan_chunks(
     reader: &FragmentReader,
     ranges: &[Range<u64>],
     batch_size: u32,
@@ -108,6 +107,37 @@ pub(super) async fn plan_chunks(
         },
     ))
     .await
+}
+
+/// Where a reader adds the time it waited for the budget, such as a query's
+/// metrics. Does nothing when empty.
+#[derive(Clone, Default)]
+pub struct WaitTime(Option<Arc<dyn Fn(std::time::Duration) + Send + Sync>>);
+
+impl WaitTime {
+    pub fn new(record: impl Fn(std::time::Duration) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(record)))
+    }
+
+    fn timer(&self) -> WaitTimer<'_> {
+        WaitTimer {
+            wait_time: self,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+struct WaitTimer<'a> {
+    wait_time: &'a WaitTime,
+    started: std::time::Instant,
+}
+
+impl Drop for WaitTimer<'_> {
+    fn drop(&mut self) {
+        if let Some(record) = &self.wait_time.0 {
+            record(self.started.elapsed());
+        }
+    }
 }
 
 /// What the bytes whose decoded size the metadata does not give decode to,
@@ -221,11 +251,11 @@ pub struct ScanBudget {
     decoded: Arc<DecodedSize>,
     gate: Arc<StartGate>,
     /// Where the scan's reads add the time they waited for the budget.
-    wait_time: Time,
+    wait_time: WaitTime,
 }
 
 impl ScanBudget {
-    pub fn new(reader: BudgetReader, wait_time: Time) -> Self {
+    pub fn new(reader: BudgetReader, wait_time: WaitTime) -> Self {
         Self {
             reader,
             whole_read: false,
@@ -238,7 +268,7 @@ impl ScanBudget {
     /// A budget that reserves a whole read at once: its consumer collects all
     /// of the read before using any, so reserving it in chunks would make it
     /// wait for itself.
-    pub fn whole_read(reader: BudgetReader, wait_time: Time) -> Self {
+    pub fn whole_read(reader: BudgetReader, wait_time: WaitTime) -> Self {
         Self {
             whole_read: true,
             ..Self::new(reader, wait_time)
@@ -309,7 +339,7 @@ pub struct ChunkAdmission {
     decoded: Arc<DecodedSize>,
     gate: Arc<StartGate>,
     chunk_bytes: u64,
-    wait_time: Time,
+    wait_time: WaitTime,
 }
 
 impl ChunkAdmission {
@@ -497,7 +527,7 @@ mod tests {
 
     fn scan_budget() -> (Arc<ReadMemoryBudget>, ScanBudget) {
         let budget = Arc::new(ReadMemoryBudget::new(1 << 30));
-        let scan = ScanBudget::new(budget.reader(QueryId::unique()), Time::new());
+        let scan = ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default());
         (budget, scan)
     }
 

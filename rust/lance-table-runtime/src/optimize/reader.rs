@@ -4,12 +4,13 @@
 use std::sync::{Arc, mpsc};
 
 use arrow_schema::Schema as ArrowSchema;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, stream};
 use lance_core::datatypes::BlobHandling;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn};
 use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_io::read_budget::QueryId;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::format::Fragment;
@@ -20,6 +21,7 @@ use crate::fragment::read_defaults::{
     fragment_readahead_for_budget, get_default_batch_size, get_default_io_buffer_size_override,
     validate_batch_size,
 };
+use crate::read_budget::{ScanBudget, WaitTime};
 use crate::rowids::{CapturedRowIds, make_rowid_capture_stream};
 use crate::{BaseSchedulers, FileFragment, FragReadConfig, Table};
 
@@ -126,6 +128,13 @@ pub(super) fn prepare_reader(
         }
     }
 
+    // Under a read memory limit each fragment is one unit: the rewrite reads
+    // whole fragments and keeps their batch size, so a fragment larger than
+    // the limit is read alone through the overdraft.
+    let scan_budget = table
+        .session()
+        .read_budget()
+        .map(|budget| ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default()));
     let table = Arc::new(table.clone());
     let projection = Arc::new(projection);
     let reads = stream::iter(fragments.to_vec())
@@ -136,9 +145,29 @@ pub(super) fn prepare_reader(
                 let fragment = FileFragment::new(table.clone(), fragment);
                 let projection = projection.clone();
                 let config = config.clone().with_reader_priority(priority as u32);
+                // Taken here, in fragment order, the order the rewrite consumes them.
+                let admission = scan_budget.as_ref().map(ScanBudget::admission);
                 let open = spawn(async move {
                     let reader = fragment.open(&projection, config).await?;
-                    reader.read_all(batch_size).await
+                    let Some(admission) = admission else {
+                        return reader.read_all(batch_size).await;
+                    };
+                    let rows = fragment.physical_rows().await? as u64;
+                    let estimate = reader.estimate_read(vec![0..rows].into()).await?;
+                    let unit = admission.reserve(rows, estimate).await;
+                    let tasks = reader
+                        .with_io_stats(unit.clone())
+                        .read_all(batch_size)
+                        .await?;
+                    // Each batch measures the unit, which is released once the
+                    // fragment's last batch is decoded.
+                    Ok(tasks
+                        .map(move |task| {
+                            let unit = unit.clone();
+                            task.inspect_ok(move |batch| unit.observe_decoded(batch))
+                                .boxed()
+                        })
+                        .boxed())
                 });
                 async move { open.await? }
             }
