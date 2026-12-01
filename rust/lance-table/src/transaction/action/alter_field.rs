@@ -103,7 +103,7 @@ impl AlterField {
     /// through a struct, in an ancestor or descendant, so it holds only if no
     /// values were written for any of those and no rows were inserted. Values
     /// written for unrelated fields leave it valid. Landing first, it changes
-    /// [`Part::NewRowSchema`](super::Part::NewRowSchema), which fences a stale
+    /// [`Part::NewRowSchema`](super::footprint::Part::NewRowSchema), which fences a stale
     /// writer of values whether or not that writer names the field.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.write_field_definition(self.field);
