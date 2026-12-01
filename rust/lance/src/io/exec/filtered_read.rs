@@ -3949,8 +3949,10 @@ impl RowStreamRead {
 
     /// Under a read memory budget, the rows per batch that keep one batch's
     /// read to about one chunk, estimated from single rows spread over the
-    /// first fragment since a stream's rows are scattered. Falls back to
-    /// `batch_rows` if the estimate fails.
+    /// first fragment, as if the stream's rows were scattered. A dense stream
+    /// then gets smaller batches than it needs; that costs batches, not
+    /// memory, since each batch's read is reserved from its own rows. Falls
+    /// back to `batch_rows`, with a debug log, if the estimate fails.
     async fn budgeted_batch_rows(&self, batch_rows: usize) -> usize {
         let Some(scan_budget) = &self.scan_budget else {
             return batch_rows;
@@ -3972,8 +3974,12 @@ impl RowStreamRead {
         let schema = crate::dataset::blob::blob_v2_descriptor_schema(
             &self.source.read_options.projection.to_bare_schema(),
         );
-        let Ok(reader) = fragment.open(&schema, FragReadConfig::default()).await else {
-            return batch_rows;
+        let reader = match fragment.open(&schema, FragReadConfig::default()).await {
+            Ok(reader) => reader,
+            Err(err) => {
+                log::debug!("Row-stream batch sizing kept {batch_rows} rows: {err}");
+                return batch_rows;
+            }
         };
         let step = (physical_rows / SAMPLED_ROWS).max(1);
         let sample: Vec<Range<u64>> = (0..physical_rows)
@@ -3981,8 +3987,12 @@ impl RowStreamRead {
             .map(|row| row..row + 1)
             .collect();
         let rows = sample.len() as u64;
-        let Ok(estimate) = reader.estimate_read(sample.into()).await else {
-            return batch_rows;
+        let estimate = match reader.estimate_read(sample.into()).await {
+            Ok(estimate) => estimate,
+            Err(err) => {
+                log::debug!("Row-stream batch sizing kept {batch_rows} rows: {err}");
+                return batch_rows;
+            }
         };
         let chunk_size = scan_budget.chunk_size();
         let memory_per_row = (chunk_size.memory(estimate) / rows as f64).max(1.0);
