@@ -60,6 +60,30 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Whether a dataset this commit creates uses non-reusable field IDs: a
+    /// field added after another is dropped gets an ID above every ID the
+    /// dataset has used.
+    ///
+    /// This is only used for new datasets, which have no older writers that
+    /// could discard the high-water mark. Existing datasets keep their setting;
+    /// to enable it later, use [`Dataset::migrate_to_non_reusable_field_ids`].
+    /// Set this when committing a create staged with
+    /// [`super::InsertBuilder::execute_uncommitted`].
+    ///
+    /// **Default is false.**
+    ///
+    /// ```
+    /// use lance::dataset::CommitBuilder;
+    ///
+    /// let _builder = CommitBuilder::new("memory://dataset").use_non_reusable_field_ids(true);
+    /// ```
+    pub fn use_non_reusable_field_ids(mut self, use_non_reusable_field_ids: bool) -> Self {
+        self.inner = self
+            .inner
+            .use_non_reusable_field_ids(use_non_reusable_field_ids);
+        self
+    }
+
     /// Pass the storage format to use for the dataset.
     ///
     /// On creation, this sets the default storage version. If omitted, the version

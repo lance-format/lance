@@ -596,6 +596,72 @@ mod tests {
         assert_eq!(c.id, if expect_active { 2 } else { 1 });
     }
 
+    /// A staged create commits through the public `CommitBuilder`, so the
+    /// opt-in goes on the commit. On the staged `WriteParams` it is rejected
+    /// before any data file is written, rather than lost.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_staged_create_with_non_reusable_field_ids(#[values(false, true)] stream: bool) {
+        use crate::dataset::{CommitBuilder, InsertBuilder, NewColumnTransform};
+
+        let tmp = TempStrDir::default();
+        let uri = tmp.as_str();
+        let batch = || {
+            gen_batch()
+                .col("id", array::step::<arrow_array::types::Int32Type>())
+                .col("b", array::step::<arrow_array::types::Int32Type>())
+                .into_batch_rows(RowCount::from(3))
+                .unwrap()
+        };
+        let stage = |params: WriteParams| async move {
+            let builder = InsertBuilder::new(uri).with_params(&params);
+            if stream {
+                let batch = batch();
+                let schema = batch.schema();
+                builder
+                    .execute_uncommitted_stream(RecordBatchIterator::new([Ok(batch)], schema))
+                    .await
+            } else {
+                builder.execute_uncommitted(vec![batch()]).await
+            }
+        };
+
+        let err = stage(WriteParams {
+            enable_non_reusable_field_ids: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(
+            !std::path::Path::new(uri).join(DATA_DIR).exists(),
+            "a rejected staged create must not leave data files behind"
+        );
+
+        let transaction = stage(WriteParams::default()).await.unwrap();
+        CommitBuilder::new(uri)
+            .use_non_reusable_field_ids(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+
+        // Drop the highest-ID column and add another: it gets a fresh ID.
+        let mut dataset = Dataset::open(uri).await.unwrap();
+        assert!(dataset.manifest.uses_non_reusable_field_ids());
+        assert_eq!(dataset.schema().field("b").unwrap().id, 1);
+        dataset.drop_columns(&["b"]).await.unwrap();
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("c".into(), "id * 2".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let reopened = Dataset::open(uri).await.unwrap();
+        assert_eq!(reopened.schema().field("c").unwrap().id, 2);
+    }
+
     #[tokio::test]
     async fn test_disable_transaction_file_applies_to_its_commit_only() {
         use crate::dataset::transaction::Operation;
