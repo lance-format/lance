@@ -117,6 +117,13 @@ fn boolean_comparison_link(mut expr: &SQLExpr) -> Option<&SQLExpr> {
     }
 }
 
+fn parenthesized(expr: SQLExpr) -> Box<SQLExpr> {
+    Box::new(match expr {
+        SQLExpr::Nested(_) => expr,
+        other => SQLExpr::Nested(Box::new(other)),
+    })
+}
+
 /// For Boolean operands, `(a >= b) >= c` is `a >= (b AND c)` with strict
 /// NULL propagation. Implement strict AND as `b > NOT c` so NULL on either
 /// side produces NULL, even when the other side is false.
@@ -145,20 +152,22 @@ fn balance_boolean_comparison_chain(expr: &mut SQLExpr) {
         }
     }
 
+    // Lambda bodies are printed as SQL and parsed again by any_element.
+    // sqlparser's Display only emits parentheses represented by Nested nodes.
     let rhs = balance_operands(operands, |left, right| SQLExpr::BinaryOp {
-        left: Box::new(left),
+        left: parenthesized(left),
         op: BinaryOperator::Gt,
-        right: Box::new(SQLExpr::UnaryOp {
+        right: parenthesized(SQLExpr::UnaryOp {
             op: UnaryOperator::Not,
-            expr: Box::new(right),
+            expr: parenthesized(right),
         }),
     });
     *expr = match rhs {
-        Some(rhs) => SQLExpr::BinaryOp {
-            left: Box::new(leftmost),
+        Some(rhs) => SQLExpr::Nested(Box::new(SQLExpr::BinaryOp {
+            left: parenthesized(leftmost),
             op: BinaryOperator::GtEq,
-            right: Box::new(rhs),
-        },
+            right: parenthesized(rhs),
+        })),
         None => leftmost,
     };
 }
