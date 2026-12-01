@@ -150,8 +150,9 @@ Choose top-level scalar fields, including strings, integers, and binary IDs.
 Each field adds storage and build work. Queries load values for the fields they
 request. Small fields can stay in the session's index cache. A field that
 exceeds the available cache budget can still serve individual hits from the
-index. Additional projected columns, postfilters, and rows outside index
-coverage can require reads from the table.
+index when its pages support bounded point reads. Other page encodings,
+additional projected columns, postfilters, and rows outside index coverage
+can require reads from the table.
 
 Enabling `covering_columns` activates independent covering metadata for the
 dataset snapshot. Lance v14.0.3 and earlier releases that lack this feature
