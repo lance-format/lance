@@ -17,6 +17,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use futures::Future;
 use pyo3::{PyResult, Python, exceptions::PyRuntimeError};
 
+use crate::cancel::CancelScope;
+
 pub const SIGNAL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn is_python314_or_later(py: Option<Python<'_>>) -> bool {
@@ -79,6 +81,10 @@ impl BackgroundExecutor {
         T: Future + Send + 'static,
         T::Output: Send + 'static,
     {
+        // Capture tokens from the calling Python context.
+        let cancel = CancelScope::current()?;
+        cancel.check()?;
+
         let (tx, rx) = std::sync::mpsc::channel::<T::Output>();
 
         let fut = Box::pin(async move {
@@ -106,6 +112,14 @@ impl BackgroundExecutor {
                     handle.abort();
                     return Err(err);
                 }
+            }
+            if let Err(err) = cancel.check() {
+                // A result that is already there wins over the cancel.
+                if let Ok(output) = rx.try_recv() {
+                    return Ok(output);
+                }
+                handle.abort();
+                return Err(err);
             }
             // Wait for 100ms before checking signals again
             match rx.recv_timeout(SIGNAL_CHECK_INTERVAL) {
@@ -160,7 +174,10 @@ impl BackgroundExecutor {
     where
         F::Output: Send,
     {
-        let future = Self::result_or_interrupt(future);
+        // Capture tokens from the calling Python context.
+        let cancel = CancelScope::current()?;
+        cancel.check()?;
+        let future = Self::result_or_interrupt(future, cancel);
         if let Some(py) = py {
             py.detach(move || self.runtime.block_on(future))
         } else {
@@ -202,6 +219,8 @@ impl BackgroundExecutor {
         let should_propagate_on_completion = is_python314_or_later(py);
 
         let mut future = std::pin::pin!(future);
+        // Capture tokens from the calling Python context.
+        let cancel = CancelScope::current()?;
 
         loop {
             pump()?;
@@ -211,6 +230,7 @@ impl BackgroundExecutor {
                 None => Ok(()),
             };
             signal_check?;
+            cancel.check()?;
 
             let maybe_output = if let Some(py) = py {
                 py.detach(|| {
@@ -264,7 +284,7 @@ impl BackgroundExecutor {
         }
     }
 
-    async fn result_or_interrupt<F>(future: F) -> PyResult<F::Output>
+    async fn result_or_interrupt<F>(future: F, cancel: CancelScope) -> PyResult<F::Output>
     where
         F: Future + Send,
         F::Output: Send,
@@ -280,6 +300,9 @@ impl BackgroundExecutor {
                 };
                 match signal_check {
                     Ok(_) => {
+                        // A cancelled token ends the call like an interrupt: the
+                        // select below drops `future`, which aborts its work.
+                        cancel.check()?;
                         // Wait for 100ms before checking signals again
                         tokio::time::sleep(SIGNAL_CHECK_INTERVAL).await;
                     }
