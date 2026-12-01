@@ -8,7 +8,7 @@ use crate::index::vector::ivf::compaction_vector_segment_merge_groups;
 use crate::index::{LogicalVectorIndex, loading::DatasetIndexInternalExt};
 use futures::{StreamExt, stream};
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::pb::vector_index_details::Compression;
+use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
 use lance_table::format::IndexMetadata;
 use lance_table::transaction::RewriteGroup;
 use roaring::RoaringBitmap;
@@ -133,11 +133,8 @@ pub fn is_merge_candidate(segment: &IndexMetadata) -> bool {
         && segment
             .index_details
             .as_ref()
-            .and_then(|details| {
-                crate::index::vector::details::decode_vector_details(details)
-                    .ok()
-                    .flatten()
-            })
+            .filter(|details| details.type_url.ends_with("VectorIndexDetails"))
+            .and_then(|details| details.to_msg::<VectorIndexDetails>().ok())
             .is_some_and(|details| {
                 details.hnsw_index_config.is_none()
                     && matches!(

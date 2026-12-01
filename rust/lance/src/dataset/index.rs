@@ -174,9 +174,11 @@ impl DatasetIndexRemapper {
     ) -> Result<Option<Vec<RemappedIndex>>> {
         if segments.len() < 2
             || segments.iter().any(|segment| {
-                !segment.index_details.as_ref().is_some_and(|details| {
-                    crate::index::vector::details::is_vector_details_type(&details.type_url)
-                }) || segment.fragment_bitmap.is_none()
+                !segment
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("VectorIndexDetails"))
+                    || segment.fragment_bitmap.is_none()
             })
         {
             return Ok(None);
