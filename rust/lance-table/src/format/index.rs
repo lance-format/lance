@@ -648,7 +648,13 @@ impl IndexMetadata {
     ///
     /// A commit caches its index list in this shape, so the session that wrote
     /// a manifest reads the same entries a fresh reader would.
+    /// The caller must exclude timestamps outside the manifest decoder's
+    /// unsigned millisecond domain before caching the listing.
     pub fn into_stored_shape(mut self, contract: CoveringContract) -> Self {
+        self.created_at = self
+            .created_at
+            .and_then(|created_at| DateTime::from_timestamp_millis(created_at.timestamp_millis()));
+        self.files = self.files.filter(|files| !files.is_empty());
         if contract == CoveringContract::Independent {
             if let Some(key_count) = suffix_layout_key_count(&self.fields, &self.covering_fields) {
                 self.fields.truncate(key_count);
@@ -1225,15 +1231,38 @@ mod tests {
         #[case] fields: Vec<i32>,
         #[case] covering_fields: Vec<i32>,
         #[case] stored_fields: Vec<i32>,
+        #[values(None, Some(0), Some(1))] file_count: Option<usize>,
     ) {
-        let original = index_metadata_with(fields, covering_fields);
+        let mut original = index_metadata_with(fields, covering_fields);
+        original.created_at = Some(DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap());
+        original.files = file_count.map(|count| {
+            vec![
+                IndexFile {
+                    path: "lookup.lance".to_owned(),
+                    size_bytes: 4096,
+                    file_metadata_size_bytes: NonZero::new(1024),
+                };
+                count
+            ]
+        });
+        if file_count == Some(0) {
+            original.fragment_bitmap = Some(RoaringBitmap::new());
+        }
 
         let proto = original.to_manifest_proto(contract).unwrap();
         assert_eq!(proto.fields, stored_fields);
         assert_eq!(proto.covering_fields, vec![11, 13]);
 
         let recovered = IndexMetadata::from_manifest_proto(proto, contract).unwrap();
-        assert_eq!(recovered, original);
+        assert_eq!(
+            recovered.created_at.unwrap().timestamp_subsec_nanos(),
+            123_000_000
+        );
+        assert_eq!(recovered.fragment_bitmap, original.fragment_bitmap);
+        assert_eq!(
+            recovered.files,
+            original.files.clone().filter(|files| !files.is_empty())
+        );
         assert_eq!(original.into_stored_shape(contract), recovered);
     }
 

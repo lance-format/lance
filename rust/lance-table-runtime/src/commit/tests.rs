@@ -565,6 +565,36 @@ async fn standalone_append_preserves_unknown_index_entries(#[case] has_v0_fri: b
 }
 
 #[tokio::test]
+async fn standalone_commit_does_not_cache_unreadable_index_timestamps() {
+    let table = test_commit_table(4, 2).await;
+    let valid = opaque_segment("valid", Some(RoaringBitmap::from_iter([0])));
+    let mut invalid = opaque_segment("invalid", Some(RoaringBitmap::from_iter([1])));
+    invalid.created_at = chrono::DateTime::from_timestamp_millis(-1);
+    let committed = CommitBuilder::new(Arc::new(table))
+        .execute(Transaction::new(
+            1,
+            Operation::CreateIndex {
+                new_indices: vec![valid, invalid],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(committed.version_id(), 2);
+    assert!(
+        committed
+            .index_cache()
+            .get_with_key(&committed.index_metadata_key())
+            .await
+            .is_none()
+    );
+    let error = committed.load_index_metadata().await.unwrap_err();
+    assert!(matches!(error, Error::CorruptFile { .. }));
+    assert!(error.to_string().contains("invalid created_at timestamp"));
+}
+
+#[tokio::test]
 async fn standalone_refuses_multisegment_vector_validation_without_index_hook() {
     let schema = ArrowSchema::new(vec![ArrowField::new(
         "vector",
