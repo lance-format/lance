@@ -679,7 +679,7 @@ impl FtsCoveringExec {
         query: &FullTextSearchQuery,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if dataset.manifest().reader_feature_flags
-            & lance_table::feature_flags::FLAG_COVERED_INDEX_METADATA
+            & lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS
             == 0
             || input.schema().column_with_name(ROW_ID).is_none()
         {

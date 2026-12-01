@@ -153,8 +153,11 @@ exceeds the available cache budget can still serve individual hits from the
 index. Additional projected columns, postfilters, and rows outside index
 coverage can require reads from the table.
 
-Covering fields use the dataset's independent covering metadata. Clients must
-support those manifest feature flags to open an opted-in snapshot.
+Enabling `covering_columns` activates independent covering metadata for the
+dataset snapshot. Lance v14.0.3 and earlier releases that lack this feature
+cannot open that snapshot, even for an ordinary table scan. Before enabling
+it, upgrade every reader and writer that needs to open the new version.
+Earlier snapshots retain their original feature flags.
 
 ## Run Keyword Searches
 
