@@ -506,8 +506,9 @@ impl ZoneMapIndex {
                 return None;
             }
             for zone in seg.zones.iter() {
-                // Legacy Decimal zones can contain comparable values even though their
-                // extrema were never written, so skipping them would produce a subset.
+                // Legacy Decimal and FixedSizeBinary zones can contain comparable values
+                // even though their extrema were never written, so skipping them would
+                // produce a subset.
                 if Self::zone_has_missing_extrema(zone) && Self::zone_has_comparable_values(zone) {
                     return None;
                 }

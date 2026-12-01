@@ -7174,6 +7174,54 @@ fn test_seed_v1_round_trip_and_validation() {
     assert!(err.to_string().contains("not supported"));
 }
 
+/// A FixedSizeBinary seed carries non-null bounds in unsigned byte order, so
+/// reuse accepts it instead of rejecting it as unbounded.
+#[test]
+fn test_seed_fixed_size_binary_bounds_are_reusable() {
+    let data_type = DataType::FixedSizeBinary(2);
+    // Records of two rows: [80 00, 7F FF], [FF 00, null], [00 01, FF FF].
+    let values = arrow_array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        [
+            Some([0x80_u8, 0x00]),
+            Some([0x7F, 0xFF]),
+            Some([0xFF, 0x00]),
+            None,
+            Some([0x00, 0x01]),
+            Some([0xFF, 0xFF]),
+        ]
+        .into_iter(),
+        2,
+    )
+    .unwrap();
+    let seed = seed_of(5, 2, values);
+
+    let validated = super::validate_seed(&seed, Some(6), &data_type, true)
+        .unwrap()
+        .expect("a FixedSizeBinary seed must be reusable");
+    let scalar = |bytes: [u8; 2]| ScalarValue::FixedSizeBinary(2, Some(bytes.to_vec()));
+    let bounds: Vec<(ScalarValue, ScalarValue)> = validated
+        .records
+        .iter()
+        .map(|record| (record.min.clone(), record.max.clone()))
+        .collect();
+    assert_eq!(
+        bounds,
+        vec![
+            (scalar([0x7F, 0xFF]), scalar([0x80, 0x00])),
+            (scalar([0xFF, 0x00]), scalar([0xFF, 0x00])),
+            (scalar([0x00, 0x01]), scalar([0xFF, 0xFF])),
+        ]
+    );
+    assert_eq!(
+        validated
+            .records
+            .iter()
+            .map(|record| record.null_count)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 0]
+    );
+}
+
 /// Version 0 seeds (no version metadata) keep their legacy semantics:
 /// split unknown, and a legacy +NaN max marker is preserved as data.
 #[test]
