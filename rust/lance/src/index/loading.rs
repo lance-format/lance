@@ -21,7 +21,7 @@ use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::tracing::{
     IO_TYPE_OPEN_FRAG_REUSE, IO_TYPE_OPEN_MEM_WAL, IO_TYPE_OPEN_VECTOR, TRACE_IO_EVENTS,
 };
-use lance_file::reader::FileReaderOptions;
+use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::expression::{
@@ -1601,6 +1601,23 @@ impl Dataset {
         index_file: &object_store::path::Path,
         file_sizes: &HashMap<String, u64>,
     ) -> Result<lance_index::IndexMetadata> {
+        let reader = self
+            .open_vector_index_metadata_reader(object_store, index_file, file_sizes)
+            .await?;
+        let index_metadata = reader
+            .schema()
+            .metadata
+            .get(INDEX_METADATA_SCHEMA_KEY)
+            .ok_or(Error::index("Index Metadata not found".to_owned()))?;
+        Ok(serde_json::from_str(index_metadata)?)
+    }
+
+    pub(super) async fn open_vector_index_metadata_reader(
+        &self,
+        object_store: &Arc<lance_io::object_store::ObjectStore>,
+        index_file: &object_store::path::Path,
+        file_sizes: &HashMap<String, u64>,
+    ) -> Result<FileReader> {
         let scheduler = ScanScheduler::new(
             object_store.clone(),
             SchedulerConfig::max_bandwidth(object_store),
@@ -1610,7 +1627,7 @@ impl Dataset {
             .map(|&size| CachedFileSize::new(size))
             .unwrap_or_else(CachedFileSize::unknown);
         let file = scheduler.open_file(index_file, &cached_size).await?;
-        let reader = lance_file::reader::FileReader::try_open(
+        FileReader::try_open(
             file,
             None,
             Default::default(),
@@ -1620,13 +1637,7 @@ impl Dataset {
                 .file_metadata_cache(index_file),
             FileReaderOptions::default(),
         )
-        .await?;
-        let index_metadata = reader
-            .schema()
-            .metadata
-            .get(INDEX_METADATA_SCHEMA_KEY)
-            .ok_or(Error::index("Index Metadata not found".to_owned()))?;
-        Ok(serde_json::from_str(index_metadata)?)
+        .await
     }
 }
 

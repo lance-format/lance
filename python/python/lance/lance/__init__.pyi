@@ -517,6 +517,7 @@ class _Dataset:
         resolve_data_file_sizes: bool = False,
         include_scalar_stats: bool = False,
         include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
     ) -> IndexScanStatistics: ...
     def index_scan_statistics_many(
         self,
@@ -526,6 +527,7 @@ class _Dataset:
         resolve_data_file_sizes: bool = False,
         include_scalar_stats: bool = False,
         include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
     ) -> list[IndexScanStatistics]: ...
     def index_term_statistics(
         self, index_name: str, terms: Sequence[str]

@@ -589,12 +589,14 @@ fn index_scan_options(
     resolve_data_file_sizes: bool,
     include_scalar_stats: bool,
     include_fts_stats: bool,
+    include_hnsw_stats: bool,
 ) -> IndexScanStatisticsOptions {
     IndexScanStatisticsOptions::default()
         .with_segment_stats(include_segment_stats)
         .with_data_file_size_resolution(resolve_data_file_sizes)
         .with_scalar_stats(include_scalar_stats)
         .with_fts_stats(include_fts_stats)
+        .with_hnsw_stats(include_hnsw_stats)
 }
 
 fn scan_statistics_error<T>(result: lance::Result<T>) -> PyResult<T> {
@@ -964,7 +966,7 @@ impl Dataset {
         self.ds.manifest().uses_stable_row_ids()
     }
 
-    #[pyo3(signature = (index_name, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false))]
+    #[pyo3(signature = (index_name, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false))]
     fn index_scan_statistics(
         &self,
         index_name: &str,
@@ -972,12 +974,14 @@ impl Dataset {
         resolve_data_file_sizes: bool,
         include_scalar_stats: bool,
         include_fts_stats: bool,
+        include_hnsw_stats: bool,
     ) -> PyResult<PyIndexScanStatistics> {
         let options = index_scan_options(
             include_segment_stats,
             resolve_data_file_sizes,
             include_scalar_stats,
             include_fts_stats,
+            include_hnsw_stats,
         );
         scan_statistics_error(
             rt().block_on(None, self.ds.index_scan_statistics(index_name, options))?,
@@ -985,7 +989,7 @@ impl Dataset {
         .map(Into::into)
     }
 
-    #[pyo3(signature = (index_names, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false))]
+    #[pyo3(signature = (index_names, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false))]
     fn index_scan_statistics_many(
         &self,
         index_names: Vec<String>,
@@ -993,12 +997,14 @@ impl Dataset {
         resolve_data_file_sizes: bool,
         include_scalar_stats: bool,
         include_fts_stats: bool,
+        include_hnsw_stats: bool,
     ) -> PyResult<Vec<PyIndexScanStatistics>> {
         let options = index_scan_options(
             include_segment_stats,
             resolve_data_file_sizes,
             include_scalar_stats,
             include_fts_stats,
+            include_hnsw_stats,
         );
         scan_statistics_error(rt().block_on(
             None,
