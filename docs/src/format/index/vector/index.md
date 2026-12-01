@@ -53,11 +53,11 @@ The Lance vector index format has gone through 3 versions so far.
 This document currently only records version 3 which is the latest version.
 The specific version of the vector index is recorded in the `index_version` field of the generic [index metadata](../index.md#loading-an-index).
 
-`index_version` also tracks the row domain of the auxiliary file's `_rowid`
-or `_rowaddr` column. From version 3 onward, a segment stores the physical row
-address (`fragment_id << 32 | offset`) of each vector in `_rowaddr` instead of the
-dataset's logical row id in `_rowid`. A segment persisted below version 3 stores
-row ids throughout, and merging never combines segments of differing domain.
+A segment persisted below version 3 stores logical row IDs in `_rowid`.
+Segments using the row-address format introduced in version 3 store physical
+row addresses (`fragment_id << 32 | offset`) in `_rowaddr`. Merging requires
+compatible row domains. Using version 4 for RabitQ padding does not itself
+convert postings to row addresses.
 
 ## PCA Pre-transform
 
@@ -73,9 +73,9 @@ An `IVF_RQ` index may store one PCA pre-transform. The index metric must be
 L2. Cosine and dot are not defined for this pre-transform. Both indexed vectors
 and query vectors are projected by the stored model before IVF and quantization.
 An index that uses the pre-transform records index metadata version 4 so readers
-that do not support PCA skip it. Version 4 retains the row-address domain
-introduced by version 3. IVF_RQ indices without PCA keep their existing index
-metadata version and perform IVF partitioning in the original dimension. The IVF_RQ
+that do not support PCA skip it. PCA segments retain the row-address domain
+introduced by version 3. IVF_RQ indices without PCA perform IVF partitioning
+in the original dimension. The IVF_RQ
 quantization format itself is unchanged. The source dataset is not rewritten;
 dropping the feature only requires rebuilding the index.
 
@@ -119,10 +119,9 @@ index and for query vectors. The file stores that matrix directly and does not
 store a separate rotation matrix. Rows of `A` are not rescaled, so this
 version does not whiten the projection.
 
-Index metadata version 4 requires the `lance:pca` metadata key and the model
-buffer, and the physical index type must be `IVF_RQ`. Any other index metadata
-version must not contain `lance:pca` or the model buffer. A mismatch is a corrupt
-index.
+A segment using PCA must have index metadata version 4, physical index type
+`IVF_RQ`, the `lance:pca` metadata key and the model buffer. A segment using
+only RabitQ padding has no PCA model or `lance:pca` key.
 
 ## Storage Layout (V3)
 
@@ -364,14 +363,17 @@ For **RabitQ (RQ)**:
 
 The input width, `input_dim`, is the positive number of coordinates in an IVF
 centroid after any PCA projection. Readers derive it from the stored IVF model.
-If the width is divisible by eight, the manifest uses `VectorIndexDetails`
-and the rotated width `code_dim` equals `input_dim`.
+The manifest uses the existing `lance.index.pb.VectorIndexDetails` type
+with RabitQ compression for both aligned and padded segments. When
+`input_dim` is divisible by eight, `code_dim` equals `input_dim`. An ordinary
+aligned `IVF_RQ` segment continues to use `index_version = 2`.
 
-For every other width, the manifest's `index_details` is a protobuf `Any` of
-type `lance.index.pb.PaddedRabitIndexDetails`. Its `vector` field must be
-present and must select RabitQ compression. A reader that does not recognize
-this type skips the segment and scans its uncovered fragments under the [index compatibility rules](../index.md#index-compatibility).
-Padding preserves the segment's existing `index_version` and row-address domain.
+A segment that requires zero-padding before rotation must use
+`index_version = 4`. Readers whose maximum supported vector index version
+is less than 4 skip the segment and scan its uncovered fragments under the
+[index compatibility rules](../index.md#index-compatibility). Readers that
+support v4 must also support every feature required by the segment before
+selecting it for indexed search.
 
 For a padded segment, the existing `code_dim` in the RabitQ metadata must equal
 `8 * ceil(input_dim / 8)`. IVF stores centroids and assigns partitions at
