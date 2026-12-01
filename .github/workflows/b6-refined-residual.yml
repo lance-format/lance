@@ -1,0 +1,25 @@
+name: B6 refined residual distance reuse
+on:
+  push:
+    branches: [diag/b6-refined-residual-8ef8640d1]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04-8x
+    timeout-minutes: 75
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions-rust-lang/setup-rust-toolchain@a0b538fa0b742a6aa35d6e2c169b4bd06d225a98
+      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc,cargo-nextest
+      - name: Check refined scoring, deterministic ties and residual plans
+        run: |
+          cargo nextest run --cargo-profile ci --locked -p lance --lib \
+            -E 'test(dataset_scanner_knn) | test(dataset_scanner_plans)'
