@@ -22,9 +22,7 @@
 use std::sync::Arc;
 
 use lance_io::object_store::ObjectStore;
-use lance_table::format::Manifest;
-#[cfg(test)]
-use lance_table::format::ManifestBuildConfig;
+use lance_table::format::{Manifest, ManifestBuildConfig};
 #[cfg(test)]
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
@@ -44,7 +42,10 @@ pub(crate) use hooks::LanceCommitHook;
 pub use lance_table_runtime::namespace_manifest;
 pub(crate) use runtime::TransactionReadSource;
 pub use runtime::manifest_needs_migration;
-pub(crate) use runtime::{CommitTransactionOptions, detect_overlapping_fragments, fix_schema};
+pub(crate) use runtime::{
+    CommitTransactionOptions, ConcurrentVersion, ReclaimOnLoss, commit_attempt_budget,
+    detect_overlapping_fragments, fix_schema,
+};
 #[cfg(test)]
 pub(crate) use runtime::{read_transaction_file, write_transaction_file};
 
@@ -81,6 +82,28 @@ pub(crate) async fn load_and_sort_new_transactions(
         dataset.index_cache.clone(),
     );
     Ok((dataset, transactions))
+}
+
+/// Checks `transaction`, read from `dataset`, against every version
+/// committed since by the rules [`commit_transaction`] applies before it
+/// rebases, and returns the latest dataset those checks covered. Writes
+/// nothing.
+pub(crate) async fn check_versions_since_read(
+    dataset: &Dataset,
+    transaction: &Transaction,
+    build_config: &ManifestBuildConfig,
+) -> Result<Dataset> {
+    let table = runtime::check_versions_since_read(
+        &dataset.table_view().to_table(),
+        transaction,
+        build_config,
+    )
+    .await?;
+    Ok(Dataset::from_table_with_index_cache(
+        table,
+        dataset.session.clone(),
+        dataset.index_cache.clone(),
+    ))
 }
 
 #[cfg(test)]

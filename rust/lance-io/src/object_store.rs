@@ -82,6 +82,31 @@ use crate::{object_reader::CloudObjectReader, object_writer::ObjectWriter, trait
 use lance_core::{Error, Result};
 use local_staging::{LocalStagingPaths, remove_local_staging_file};
 
+/// The OpenDAL adapter decoded these filenames for directory display.
+#[derive(Clone)]
+struct DecodedFileNames {
+    encode_for_read: bool,
+}
+
+/// Rewrite the listed files of `dir` to locations that reopen them.
+///
+/// PrefixStore may have removed only part of the displayed parent, and file reads use the
+/// directory that the caller passed to this store.
+fn restore_file_locations(result: &mut ListResult, dir: &Path) {
+    let Some(names) = result.extensions.remove::<DecodedFileNames>() else {
+        return;
+    };
+    for file in &mut result.objects {
+        if let Some(name) = file.location.parts().next_back() {
+            file.location = if names.encode_for_read {
+                dir.clone().join(name.as_ref())
+            } else {
+                dir.clone().join(name)
+            };
+        }
+    }
+}
+
 // Local disks tend to do fine with a few threads
 // Note: the number of threads here also impacts the number of files
 // we need to read in some situations.  So keeping this at 8 keeps the
@@ -2198,6 +2223,8 @@ impl ObjectStore {
             .unwrap_or(usize::MAX)
             .max(1);
         Span::current().record("read_chunk_size", read_chunk_size as u64);
+        let uses_object_writer =
+            destination_store.scheme != "file" || !destination_store.has_direct_local_paths();
         let mut bytes_transferred = 0usize;
         if source_size > 0 {
             let first_range = 0..read_chunk_size.min(source_size);
@@ -2241,7 +2268,15 @@ impl ObjectStore {
                             CopyOperation::Write {
                                 offset: current_range.start,
                             },
-                            writer.write_all(&current_bytes),
+                            async {
+                                writer.write_all(&current_bytes).await?;
+                                // Keep polling multipart creation while the next read is in flight.
+                                // ObjectWriter::flush lets already spawned parts continue in parallel.
+                                if bytes_transferred < source_size && uses_object_writer {
+                                    writer.flush().await?;
+                                }
+                                Ok::<_, std::io::Error>(())
+                            },
                         )
                         .await
                         .map_err(|source| {
@@ -2415,7 +2450,9 @@ impl ObjectStore {
     /// [`ListResult::common_prefixes`] and the direct child files as
     /// [`ListResult::objects`].
     pub async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        Ok(self.inner.list_with_delimiter(prefix).await?)
+        let mut result = self.inner.list_with_delimiter(prefix).await?;
+        restore_file_locations(&mut result, prefix.unwrap_or(&Path::default()));
+        Ok(result)
     }
 
     /// List objects recursively. On unordered stores, a retryable failure after
@@ -4589,6 +4626,8 @@ mod tests {
             location: &Path,
             opts: PutMultipartOptions,
         ) -> OSResult<Box<dyn MultipartUpload>> {
+            // Model an asynchronous create even though the backing store is in memory.
+            tokio::task::yield_now().await;
             let inner = self.inner.put_multipart_opts(location, opts).await?;
             Ok(Box::new(ObservedMultipartUpload {
                 inner,
@@ -5234,7 +5273,8 @@ mod tests {
     #[tokio::test]
     async fn test_bulk_copy_reports_bytes_while_multipart_completion_is_pending() {
         let mut source_store = ObjectStore::memory();
-        source_store.max_iop_size = 1024 * 1024;
+        // End the first write exactly at the multipart boundary.
+        source_store.max_iop_size = crate::object_writer::initial_upload_size() as u64;
         let observations = Arc::new(MultipartObservations {
             pause_first_part: Some(Default::default()),
             pause_completion: Some(Default::default()),
@@ -5359,7 +5399,14 @@ mod tests {
                 .map(|op| op.operation)
                 .collect();
             assert_eq!(finished.first(), Some(&CopyOperation::SourceMetadata));
-            assert!(finished.contains(&CopyOperation::CreateMultipart));
+            let first_write = finished
+                .iter()
+                .position(|op| *op == CopyOperation::Write { offset: 0 })
+                .unwrap();
+            assert!(
+                finished[..first_write].contains(&CopyOperation::CreateMultipart),
+                "the first chunk should drive multipart creation to completion"
+            );
             assert!(finished.contains(&CopyOperation::ReadRange {
                 start: 0,
                 end: source_store.max_iop_size() as usize

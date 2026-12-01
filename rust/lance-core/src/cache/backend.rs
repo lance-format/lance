@@ -158,6 +158,13 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// Whether non-promoting reads can query every tier that [`get`](Self::get)
+    /// can serve. Returning true makes a non-promoting miss definitive; the
+    /// default resident-only fallback does not satisfy this contract.
+    fn supports_non_promoting_reads(&self) -> bool {
+        false
+    }
+
     /// Read an entry without admitting a persistent hit into RAM.
     /// Backends without this capability safely fall back to resident entries.
     async fn get_without_promotion(
