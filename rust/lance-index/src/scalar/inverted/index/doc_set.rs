@@ -480,12 +480,11 @@ impl DocSet {
     // Its row IDs, lengths, and element coordinates never require stored payloads.
     async fn read_scoring_columns(reader: &dyn IndexReader) -> Result<RecordBatch> {
         let mut columns = vec![ROW_ID, NUM_TOKEN_COL];
-        for rank in 0.. {
-            let Some(field) = reader.schema().field(&doc_index_storage_column(rank)) else {
-                break;
-            };
-            columns.push(field.name.as_str());
-        }
+        columns.extend(
+            super::super::stored_document_coordinates(reader.schema())
+                .iter()
+                .map(|field| field.name.as_str()),
+        );
         reader
             .read_range(0..reader.num_rows(), Some(&columns))
             .await

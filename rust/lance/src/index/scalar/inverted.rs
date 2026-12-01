@@ -84,11 +84,6 @@ pub(crate) fn bind_document_columns(
         return Ok(store);
     }
     let mut fields = Vec::with_capacity(ids.len());
-    let mut names = std::collections::HashSet::from([
-        "_rowid".to_owned(),
-        "_rowaddr".to_owned(),
-        "_num_tokens".to_owned(),
-    ]);
     for id in ids {
         let field = dataset
             .schema()
@@ -98,11 +93,21 @@ pub(crate) fn bind_document_columns(
             .ok_or_else(|| Error::invalid_input(format!("no top-level covering field {id}")))?;
         // Merges can keep a tombstoned ordinal; its payload is null.
         let mut name = field.name.clone();
-        if name.is_empty() || name.contains(['.', '`']) {
+        if name.is_empty()
+            || name.contains(['.', '`'])
+            || lance_index::scalar::inverted::is_reserved_document_column(&name)
+        {
             name = format!("__covering_{id}");
-        }
-        while !names.insert(name.clone()) {
-            name.push('_');
+            // Keep valid source names, even when one already uses our alias.
+            // Distinct field IDs also make generated base aliases distinct.
+            while dataset
+                .schema()
+                .fields
+                .iter()
+                .any(|field| field.name == name)
+            {
+                name.push('_');
+            }
         }
         let stored = ArrowField::new(name, field.data_type(), true);
         fields.push((field.name.clone(), Arc::new(stored)));
