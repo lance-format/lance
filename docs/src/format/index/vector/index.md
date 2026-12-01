@@ -53,11 +53,16 @@ The manifest records a segment’s compatibility version in the generic
 [index metadata](../index.md#loading-an-index). The index file and auxiliary
 file also have their own physical formats.
 
-A segment persisted below version 3 stores logical row IDs in `_rowid`.
-Segments using the row-address format introduced in version 3 store physical
-row addresses (`fragment_id << 32 | offset`) in `_rowaddr`. Merging requires
-compatible row domains. Using version 4 for RabitQ padding does not itself
-convert postings to row addresses.
+Readers must identify the segment layout before interpreting its postings.
+Released aligned `IVF_RQ` v2 and aligned `IVF_HNSW_RQ` v3 store logical
+row IDs in `_rowid`. Padding-only RabitQ v4 uses the same column and domain.
+These IDs are stable across fragment rewrites on a dataset with stable row IDs.
+
+In a row-address layout, each posting stores the physical address
+`fragment_id << 32 | offset`. The auxiliary schema specifies the identity
+column for each quantizer. In particular, the RQ row-address layout retains
+the column name `_rowid`. A version threshold alone cannot identify the domain.
+Merging requires compatible row domains.
 
 ## PCA Pre-transform
 
@@ -73,10 +78,10 @@ An `IVF_RQ` index may store one PCA pre-transform. The index metric must be
 L2. Cosine and dot are not defined for this pre-transform. Both indexed vectors
 and query vectors are projected by the stored model before IVF and quantization.
 An index that uses the pre-transform records index metadata version 4 so readers
-that do not support PCA skip it. PCA segments retain the row-address domain
-introduced by version 3. IVF_RQ indices without PCA perform IVF partitioning
-in the original dimension. The IVF_RQ
-quantization format itself is unchanged. The source dataset is not rewritten;
+that do not support PCA skip it. The PCA layout stores physical row addresses
+in the RQ auxiliary file's `_rowid` column. IVF_RQ indices without PCA perform
+IVF partitioning in the original dimension. The IVF_RQ quantization format
+itself is unchanged. The source dataset is not rewritten;
 dropping the feature only requires rebuilding the index.
 
 ### Model file
@@ -280,7 +285,8 @@ Compresses vectors using RabitQ with random rotation and binary quantization for
 
 | Column               | Type                                             | Nullable | Present when                | Description                                                     |
 | -------------------- | ------------------------------------------------ | -------- | --------------------------- | --------------------------------------------------------------- |
-| `_rowid`             | uint64                                           | true     | always                      | Row identifier (a physical row address from 3 onward; a row id in a segment persisted at version <= 2) |
+| `_rowid`             | uint64                                           | true     | aligned `IVF_RQ` v2, aligned `IVF_HNSW_RQ` v3, or padding-only v4 | Logical row ID |
+| `_rowid`             | uint64                                           | true     | RQ row-address layout, including PCA v4 | Physical row address |
 | `_rabit_codes`       | list<uint8>[ceil(code_dim / 8)]                  | true     | always                      | Binary quantized codes (1 bit per dimension, packed into bytes) |
 | `__add_factors`      | float32                                          | true     | always                      | Additive correction factors for distance computation            |
 | `__scale_factors`    | float32                                          | true     | always                      | Scale correction factors for distance computation               |
