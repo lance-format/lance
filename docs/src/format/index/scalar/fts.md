@@ -48,67 +48,61 @@ loaded, is file corruption.
 
 ### Optional covering columns
 
-A manifest using [independent covering declarations](../index.md#activating-independent-declarations)
-may declare optional carried fields for a row-level FTS segment. The manifest
-sets both covering feature flags in its reader and writer feature words.
-Earlier snapshots keep their own feature requirements.
+An FTS segment that indexes each dataset row as a single document
+(`InvertedIndexDetails.document_granularity = ROW`) can carry additional columns.
+Its manifest declares their dataset field IDs in `IndexMetadata.covering_fields`
+and sets both covering flags in the reader and writer feature words as required
+for [independent covering declarations](../index.md#activating-independent-declarations).
 
-This layout supports top-level scalar fields of the following Arrow types:
-numeric and temporal primitives, Boolean, Utf8, LargeUtf8, Binary,
-LargeBinary and FixedSizeBinary. A blob descriptor, a nested or other
-unsupported type, or a field on a list-element index has no carried-value
-capability under this specification. A reader obtains those values through
-ordinary snapshot materialization.
+Eligible fields are top-level Arrow numeric and temporal primitives, Boolean,
+Utf8, LargeUtf8, Binary, LargeBinary and FixedSizeBinary. Blob descriptors,
+nested fields and indexes with one document per list element are ineligible.
 
-In each `part_<id>_docs.lance`, the document address and token count remain the first
-two columns. Writers append one column per carried field, using its dataset
-Arrow type. A writer may make the physical field nullable to represent an
-invisible document retained until maintenance. Every visible document must
-preserve its source value, including nulls. Document ordinal `i` in the
-partition's postings selects row `i` of every column in that document file.
+In `part_<id>_docs.lance`, the document address and token count remain the
+first two columns. Each carried column follows in document order and has the
+same Arrow type as the dataset field. A writer may make the column nullable
+to fill a deleted row's position with null. Readers determine which rows to
+return from the dataset version's [fragment and deletion metadata](../index.md#handling-deleted-and-invalidated-rows).
+For a visible row, a stored null is the field's value and must be returned.
 
-Use the schema metadata key `covering_field_ids` for the comma-separated
-decimal dataset field IDs in physical column order after the two system
-columns. Physical field names must be unique. The document address, token
-count and all Lance system column names are reserved, together with `_score`,
-`_doc_index` and **every name beginning with `_doc_index_`**. In a list-element
-index that prefix identifies document coordinates. Readers of a row-level
-covering index project only its address and token count for scoring.
+The schema metadata key `covering_field_ids` lists the comma-separated decimal
+dataset field IDs in the order of the appended columns. Give each column a
+distinct physical name so a reader can project it by name. Within this file,
+Lance system column names, `_num_tokens`, `_score`, `_doc_index` and names
+starting with `_doc_index_` are reserved for index or system use. Readers of
+list-element indexes use the latter prefix to find document coordinates.
 
-A writer carrying a logical field such as `_doc_index_0` must give it a
-unique physical alias outside the reserved namespace. It records the original
-dataset field ID at the alias's ordinal. A reader checks the roles of the
-system columns and rejects a carried binding that uses a reserved physical
-name. This example carries dataset field 3 (`id`) and field 7 (a business
-field named `_doc_index_0`) in a row-ID document file.
+If a dataset field has a reserved name, the writer gives the physical column
+an alias and records its original field ID. For example, the following document
+file carries field 3 (`id`) and field 7 (a dataset field named `_doc_index_0`).
 
-```text
-_rowid: uint64
-_num_tokens: uint32
-id: utf8
-__covering_7: uint32
-schema metadata: covering_field_ids="3,7"
+```python
+pa.schema(
+    [
+        pa.field("_rowid", pa.uint64(), nullable=False),
+        pa.field("_num_tokens", pa.uint32(), nullable=False),
+        pa.field("id", pa.string()),
+        pa.field("__covering_7", pa.uint32()),
+    ],
+    metadata={"covering_field_ids": "3,7"},
+)
 ```
 
-An ordinary document file has only its existing system columns and omits
-`covering_field_ids`. Scoring and row-ID retrieval project the required
-system columns. A reader serving a carried value must verify the file's
-ordered field-ID binding, its declaration in the selected segment, and the
-requested Arrow type against the pinned dataset schema. An absent, ambiguous
-or incompatible binding requires a table take for the affected winners.
-Readers bind by logical ID across dataset column renames.
+An ordinary document file omits `covering_field_ids`. Scoring and row-ID
+retrieval project only the required system columns. To read a carried field,
+locate the document file by segment and partition and use the hit's document
+ordinal as its row number. Check the system columns, each carried column's name
+and ordered field-ID binding, the segment declaration and the field type in the
+queried dataset version. Binding by ID preserves access across field renames.
+If a binding is absent, ambiguous, uses a reserved name or has an incompatible
+type, take the value from the table. An unindexed scan supplies its values
+from the same dataset version. Combine the hits in rank order.
 
-The segment, partition and document ordinal of a ranked hit identify its
-value directly. A document ordinal is local to that physical partition.
-Apply the usual visibility and deletion filters. Rows returned by an
-unindexed scan or a segment without verified coverage obtain their values
-from the same dataset snapshot. Combining the results preserves rank order.
-
-Writers that move or filter documents during indexing, partition merge or
-compaction must apply the same permutation or selection to the carried
-columns and postings. Remapping only the row address preserves the carried
-values. A writer may withdraw physical coverage when it cannot maintain
-these invariants. Updates, overlays, schema evolution and restore follow
+When merging partitions, write each document's carried values at the new
+document ordinal used in its postings. If compaction removes a document,
+drop its row from every carried column. If only its row address changes,
+keep its carried values. A writer that cannot preserve this correspondence
+may withdraw coverage. Updates, overlays, schema evolution and restore follow
 the [common rules for serving carried columns](../index.md#serving-carried-columns).
 
 ### FTS List File Schema
