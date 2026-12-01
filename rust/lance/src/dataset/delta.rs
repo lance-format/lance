@@ -97,6 +97,11 @@ pub struct DatasetDeltaBuilder {
     end_version: Option<u64>,
     begin_timestamp: Option<DateTime<Utc>>,
     end_timestamp: Option<DateTime<Utc>>,
+    /// Caller bounds from a microsecond-precision binding, before that binding
+    /// expands the bucket. Chronology uses these. The scan uses
+    /// [`Self::begin_timestamp`] and [`Self::end_timestamp`].
+    caller_begin_timestamp: Option<DateTime<Utc>>,
+    caller_end_timestamp: Option<DateTime<Utc>>,
 }
 
 impl DatasetDeltaBuilder {
@@ -109,6 +114,8 @@ impl DatasetDeltaBuilder {
             end_version: None,
             begin_timestamp: None,
             end_timestamp: None,
+            caller_begin_timestamp: None,
+            caller_end_timestamp: None,
         }
     }
 
@@ -161,6 +168,28 @@ impl DatasetDeltaBuilder {
     /// Cannot be used together with `compared_against_version` or explicit version range.
     pub fn with_end_date(mut self, timestamp: DateTime<Utc>) -> Self {
         self.end_timestamp = Some(timestamp);
+        self
+    }
+
+    /// Record the caller's begin date, before a binding expands it.
+    ///
+    /// Python datetimes are microseconds. The binding stores the expanded
+    /// cutoff with [`Self::with_begin_date`] and the original instant here, so
+    /// [`DatasetDelta`] can reject a reversed window on the caller's values.
+    /// Equal dates stay ordered: expanding them first would make the exclusive
+    /// begin one nanosecond past the inclusive end.
+    #[doc(hidden)]
+    pub fn with_caller_begin_date(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.caller_begin_timestamp = Some(timestamp);
+        self
+    }
+
+    /// Record the caller's end date, before a binding expands it.
+    ///
+    /// Pair with [`Self::with_caller_begin_date`].
+    #[doc(hidden)]
+    pub fn with_caller_end_date(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.caller_end_timestamp = Some(timestamp);
         self
     }
 
@@ -234,6 +263,8 @@ impl DatasetDeltaBuilder {
             base_dataset: self.dataset,
             begin_timestamp: begin_ts,
             end_timestamp: end_ts,
+            caller_begin_timestamp: self.caller_begin_timestamp,
+            caller_end_timestamp: self.caller_end_timestamp,
         })
     }
 }
@@ -283,6 +314,8 @@ pub struct DatasetDelta {
     pub(crate) base_dataset: Dataset,
     pub(crate) begin_timestamp: Option<DateTime<Utc>>,
     pub(crate) end_timestamp: Option<DateTime<Utc>>,
+    caller_begin_timestamp: Option<DateTime<Utc>>,
+    caller_end_timestamp: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -297,17 +330,37 @@ impl DatasetDelta {
     ///
     /// If a date window is set (`begin_timestamp` and `end_timestamp` provided), this lazily
     /// maps timestamps to version ids by scanning dataset versions. Both comparisons use the
-    /// full timestamp, including sub-microsecond digits. Commit times and the caller's bound
-    /// are not floored here:
+    /// full timestamp, including sub-microsecond digits. Commit times and a direct
+    /// [`DateTime<Utc>`] bound are not floored here. A binding may record the
+    /// caller's original dates; those are compared for chronology before this
+    /// scan, and the stored cutoffs are not checked again:
     /// - Begin is exclusive: pick the greatest version with `timestamp < begin_timestamp`.
     /// - End is inclusive:  pick the greatest version with `timestamp <= end_timestamp`.
     ///
     /// If no date window is set, returns the explicit `begin_version`/`end_version` stored on
     /// the struct.
     async fn resolve_range(&self) -> Result<(u64, u64)> {
+        // A microsecond binding expands equal caller dates to
+        // (t + 1000ns, t + 999ns). Compare the original pair first so that
+        // window is empty, and so a reversed pair names the caller's dates.
+        if let (Some(begin_ts), Some(end_ts)) =
+            (self.caller_begin_timestamp, self.caller_end_timestamp)
+        {
+            if begin_ts > end_ts {
+                return Err(Error::invalid_input(format!(
+                    "begin date {begin_ts} is newer than end date {end_ts}"
+                )));
+            }
+        }
         let dates = (self.begin_timestamp, self.end_timestamp);
         let (begin_version, end_version) = if let (Some(begin_ts), Some(end_ts)) = dates {
-            if begin_ts > end_ts {
+            // Direct `DateTime<Utc>` callers have no pre-expansion pair.
+            // Skip this once caller bounds were accepted: their expanded
+            // cutoffs can be one nanosecond out of order.
+            if self.caller_begin_timestamp.is_none()
+                && self.caller_end_timestamp.is_none()
+                && begin_ts > end_ts
+            {
                 return Err(Error::invalid_input(format!(
                     "begin date {begin_ts} is newer than end date {end_ts}"
                 )));
@@ -2913,6 +2966,47 @@ mod tests {
             assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
             assert!(err.to_string().contains(message), "{err}");
         }
+    }
+
+    /// Equal Python dates expand to a one-nanosecond reversal. Chronology uses
+    /// the original pair, so the window is empty and `build` does not fail.
+    #[tokio::test]
+    async fn test_equal_caller_dates_are_empty_after_microsecond_expansion() {
+        let dataset = create_test_dataset(1, 1, "v1", true).await;
+        let caller = chrono::DateTime::<chrono::Utc>::from_timestamp(10, 0).unwrap();
+        let expanded_begin = super::exclusive_begin_for_microsecond(caller);
+        let expanded_end = super::inclusive_end_for_microsecond(caller);
+        assert!(expanded_begin > expanded_end);
+
+        let delta = dataset
+            .delta()
+            .with_caller_begin_date(caller)
+            .with_caller_end_date(caller)
+            .with_begin_date(expanded_begin)
+            .with_end_date(expanded_end)
+            .build()
+            .unwrap();
+        assert!(delta.list_transactions().await.unwrap().is_empty());
+        let upserted = collect_stream(delta.get_upserted_rows().await.unwrap()).await;
+        assert_eq!(upserted.num_rows(), 0);
+        assert!(collect_deleted(&delta).await.is_empty());
+
+        let begin = caller + chrono::Duration::microseconds(1);
+        let reversed = dataset
+            .delta()
+            .with_caller_begin_date(begin)
+            .with_caller_end_date(caller)
+            .with_begin_date(super::exclusive_begin_for_microsecond(begin))
+            .with_end_date(expanded_end)
+            .build()
+            .unwrap();
+        let err = reversed.list_transactions().await.unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "begin date {begin} is newer than end date {caller}"
+            )),
+            "{err}"
+        );
     }
 
     /// A window opening before v1 resolves begin to the version-0 sentinel:

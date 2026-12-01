@@ -122,22 +122,32 @@ impl DatasetDeltaBuilder {
 
     #[pyo3(signature = (timestamp))]
     fn with_begin_date(&self, timestamp: DateTime<Utc>) -> Self {
-        // Python datetime is microseconds. Map that bucket onto the
-        // full-precision resolver before calling it: the next microsecond is
-        // the exclusive start, so every commit in this one is dropped.
-        let timestamp = lance::dataset::delta::exclusive_begin_for_microsecond(timestamp);
+        // Chronology uses the caller's instant. Expanding first would turn
+        // equal dates into (t + 1000ns, t + 999ns) and the range check would
+        // reject that window. The next microsecond is the exclusive start, so
+        // every commit in this one is dropped.
+        let expanded = lance::dataset::delta::exclusive_begin_for_microsecond(timestamp);
         Self {
-            builder: self.builder.clone().with_begin_date(timestamp),
+            builder: self
+                .builder
+                .clone()
+                .with_caller_begin_date(timestamp)
+                .with_begin_date(expanded),
         }
     }
 
     #[pyo3(signature = (timestamp))]
     fn with_end_date(&self, timestamp: DateTime<Utc>) -> Self {
-        // One nanosecond before the next microsecond keeps every commit in
-        // this one. Python datetime cannot represent that nanosecond.
-        let timestamp = lance::dataset::delta::inclusive_end_for_microsecond(timestamp);
+        // Same order as `with_begin_date`. One nanosecond before the next
+        // microsecond keeps every commit in this one. Python datetime cannot
+        // represent that nanosecond.
+        let expanded = lance::dataset::delta::inclusive_end_for_microsecond(timestamp);
         Self {
-            builder: self.builder.clone().with_end_date(timestamp),
+            builder: self
+                .builder
+                .clone()
+                .with_caller_end_date(timestamp)
+                .with_end_date(expanded),
         }
     }
 

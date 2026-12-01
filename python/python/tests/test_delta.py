@@ -311,6 +311,24 @@ def test_delta_with_dates():
     assert inserted.column("id").to_pylist() == [3]
 
 
+def test_delta_equal_date_bounds_are_empty():
+    ds = write_dataset(pa.table({"id": [1]}), "memory://", enable_stable_row_ids=True)
+    stamp = ds.get_version()["timestamp"]
+    delta = ds.delta(begin_date=stamp, end_date=stamp.astimezone(timezone.utc))
+    assert delta.list_transactions() == []
+    assert delta.get_upserted_rows().read_all().num_rows == 0
+    assert delta.get_deleted_row_ids().read_all().num_rows == 0
+
+
+def test_delta_rejects_reversed_date_range():
+    ds = write_dataset(pa.table({"id": [1]}), "memory://")
+    end = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    begin = end + timedelta(microseconds=1)
+    delta = ds.delta(begin_date=begin, end_date=end)
+    with pytest.raises(ValueError, match="begin date .* is newer than end date"):
+        delta.list_transactions()
+
+
 def test_date_delta_after_external_append(tmp_path):
     uri = tmp_path / "data.lance"
     original = write_dataset(pa.table({"id": [1]}), uri, enable_stable_row_ids=True)
