@@ -930,8 +930,12 @@ async fn test_add_nested_child_reads_null_then_round_trips(
 /// only the property, and `region` keeps only the metadata.
 #[tokio::test]
 async fn test_alter_columns_cast_keeps_key_columns() -> crate::Result<()> {
-    let key =
-        |name: &str, position: &str| HashMap::from([(name.to_string(), position.to_string())]);
+    let key = |name: &str, position: &str| {
+        HashMap::from([
+            (name.to_string(), position.to_string()),
+            ("comment".to_string(), "key column".to_string()),
+        ])
+    };
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("tenant", DataType::Int32, false)
             .with_metadata(key(LANCE_UNENFORCED_PRIMARY_KEY_POSITION, "1")),
@@ -967,12 +971,10 @@ async fn test_alter_columns_cast_keeps_key_columns() -> crate::Result<()> {
     // only the field property remains, and drop the property from `region` so
     // only the metadata remains.
     let fields = &mut Arc::make_mut(&mut dataset.manifest).schema.fields;
-    fields
-        .iter_mut()
-        .find(|field| field.name == "id")
-        .unwrap()
-        .metadata
-        .clear();
+    let id = fields.iter_mut().find(|field| field.name == "id").unwrap();
+    id.metadata.clear();
+    id.metadata
+        .insert("comment".to_string(), "key column".to_string());
     fields
         .iter_mut()
         .find(|field| field.name == "region")
@@ -1039,7 +1041,13 @@ async fn test_alter_columns_cast_keeps_key_columns() -> crate::Result<()> {
     for dataset in [&dataset, &reopened] {
         let schema = dataset.schema();
         for name in ["tenant", "id", "region"] {
-            assert_eq!(schema.field(name).unwrap().data_type(), DataType::Int64);
+            let field = schema.field(name).unwrap();
+            assert_eq!(field.data_type(), DataType::Int64);
+            assert_eq!(
+                field.metadata.get("comment").map(String::as_str),
+                Some("key column"),
+                "ordinary field metadata missing after cast"
+            );
         }
         assert_eq!(
             schema
