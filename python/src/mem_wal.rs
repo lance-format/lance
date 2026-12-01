@@ -1309,7 +1309,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interrupted_close_is_reported_by_the_next_close() {
+    fn interrupted_close_is_reported_only_after_it_took_the_writer() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let primary_key = HashMap::from([(
@@ -1347,6 +1347,21 @@ mod tests {
             let inner = Arc::new(TokioMutex::new(Some(writer)));
             let closed_state = Arc::new(TokioMutex::new(None));
             let close_error = Arc::new(TokioMutex::new(None));
+
+            // A close dropped while another call holds the writer has not started:
+            // it records nothing and leaves the writer for the next close.
+            let busy = inner.lock().await;
+            let mut close = Box::pin(PyShardWriter::close_and_record(
+                inner.clone(),
+                closed_state.clone(),
+                close_error.clone(),
+            ));
+            assert!(futures::poll!(close.as_mut()).is_pending());
+            drop(close);
+            assert!(busy.is_some());
+            drop(busy);
+            assert!(close_error.lock().await.is_none());
+
             // Holding closed_state parks the close after it has taken the writer.
             let held = closed_state.lock().await;
             // Boxed so that dropping it below drops the future, not only a reference to it.
