@@ -6233,6 +6233,42 @@ def _commit_competing_write(uri, conflict_kind="update"):
     assert competing.version == 2
 
 
+class _ArrowStream:
+    def __init__(self, data):
+        self._reader = data.to_reader(max_chunksize=1)
+        self.requested_schemas = []
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        self.requested_schemas.append(requested_schema)
+        return self._reader.__arrow_c_stream__(requested_schema)
+
+
+@pytest.mark.parametrize("pass_schema", [False, True], ids=["inferred", "requested"])
+def test_write_dataset_arrow_pycapsule_stream(tmp_path: Path, pass_schema: bool):
+    schema = pa.schema(
+        [pa.field("id", pa.int64(), metadata={"field": "metadata"})],
+        metadata={"schema": "metadata"},
+    )
+    data = pa.table({"id": [0, 1, 2]}, schema=schema)
+    source = _ArrowStream(data)
+    if pass_schema:
+        dataset = lance.write_dataset(source, tmp_path, schema=schema)
+    else:
+        dataset = lance.write_dataset(source, tmp_path)
+
+    assert dataset.to_table().equals(data, check_metadata=True)
+    assert len(source.requested_schemas) == 1
+    assert (source.requested_schemas[0] is not None) == pass_schema
+
+
+def test_write_dataset_arrow_pycapsule_stream_without_from_stream(tmp_path: Path):
+    source = _ArrowStream(pa.table({"id": [0]}))
+    with mock.patch("lance.types.pa.RecordBatchReader", object):
+        with pytest.raises(TypeError, match="pyarrow>=15.0"):
+            lance.write_dataset(source, tmp_path)
+    assert source.requested_schemas == []
+
+
 @pytest.mark.parametrize(
     "source_kind",
     [
@@ -6244,6 +6280,7 @@ def _commit_competing_write(uri, conflict_kind="update"):
         "arrow_scanner",
         "arrow_scanner_factory",
         "batches",
+        "pycapsule",
         "table",
     ],
 )
@@ -6280,13 +6317,15 @@ def test_merge_insert_source_retry(
                 columns=["value", "id"], filter=pc.field("id") >= 0, batch_size=1
             )
             source = _WriteSource(scanner.projected_schema, scanner.to_reader)
+    elif source_kind == "pycapsule":
+        source = _ArrowStream(data)
     elif source_kind == "batches":
         source = pa_ds.Scanner.from_batches(iter(data.to_batches()), schema=data.schema)
     else:
         source = data
 
     # Coercion must not consume one-shot scanners.
-    if source_kind not in ("arrow_scanner", "batches"):
+    if source_kind not in ("arrow_scanner", "batches", "pycapsule"):
         expected_mode = "materialized" if source_kind == "table" else "replayable"
         assert _coerce_source(source).mode == expected_mode
 
@@ -6311,6 +6350,8 @@ def test_merge_insert_source_retry(
         assert latest.to_table().sort_by("id") == pa.table(
             {"id": expected_ids, "value": [-2] * len(expected_ids)}
         )
+        if source_kind == "pycapsule":
+            assert source.requested_schemas == [None]
         return
 
     stats = builder.execute(source)
@@ -6318,6 +6359,8 @@ def test_merge_insert_source_retry(
     assert lance.dataset(target_uri).version == 3
     assert target.to_table().sort_by("id") == data
     check_merge_stats(stats, (2, 2, 0) if conflict_kind == "upsert" else (3, 1, 0))
+    if source_kind == "pycapsule":
+        assert source.requested_schemas == [None]
 
 
 def test_write_source_registry_is_internal():
