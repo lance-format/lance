@@ -1654,16 +1654,22 @@ impl InvertedPartition {
         }
     }
 
+    /// Load this partition into a builder using the source posting file's format.
+    /// Use [`Self::into_builder_for_format`] to select a target format explicitly.
+    #[deprecated(note = "use into_builder_for_format(format_version)")]
+    pub async fn into_builder(self) -> Result<InnerBuilder> {
+        let source_format = self.inverted_list.reader.format_version()?;
+        self.into_builder_for_format(source_format).await
+    }
+
     /// Load this partition into a builder using a target posting format compatible
     /// with its encoded postings.
     ///
-    /// ```
-    /// # use lance_index::scalar::inverted::{InvertedListFormatVersion, InvertedPartition};
-    /// # async fn rewrite(partition: InvertedPartition, format: InvertedListFormatVersion) -> lance_core::Result<()> {
-    /// let builder = partition.into_builder_for_format(format).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// # Errors
+    ///
+    /// Returns an error if the target format does not support the partition's
+    /// block size or requires a different posting tail codec. For example,
+    /// a V1 partition cannot be rewritten as V2 because their tail codecs differ.
     pub async fn into_builder_for_format(
         self,
         format_version: InvertedListFormatVersion,
