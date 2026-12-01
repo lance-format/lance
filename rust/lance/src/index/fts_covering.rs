@@ -44,6 +44,22 @@ use crate::{
     io::exec::fts::{fts_doc_location, with_fts_doc_locations},
 };
 
+fn supports_covering_field(field: &lance_core::datatypes::Field) -> bool {
+    use arrow_schema::DataType;
+    let ty = field.data_type();
+    !field.is_blob()
+        && (ty.is_primitive()
+            || matches!(
+                ty,
+                DataType::Boolean
+                    | DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::FixedSizeBinary(_)
+            ))
+}
+
 pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
@@ -57,21 +73,10 @@ pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
                     "covering_columns contains missing top-level field {name:?}"
                 ))
             })?;
-        let ty = field.data_type();
-        if field.is_blob()
-            || !(ty.is_primitive()
-                || matches!(
-                    ty,
-                    arrow_schema::DataType::Boolean
-                        | arrow_schema::DataType::Utf8
-                        | arrow_schema::DataType::LargeUtf8
-                        | arrow_schema::DataType::Binary
-                        | arrow_schema::DataType::LargeBinary
-                        | arrow_schema::DataType::FixedSizeBinary(_)
-                ))
-        {
+        if !supports_covering_field(field) {
             return Err(Error::invalid_input(format!(
-                "unsupported covering_columns field {name:?} of type {ty}"
+                "unsupported covering_columns field {name:?} of type {}",
+                field.data_type()
             )));
         }
         if matches!(
@@ -707,7 +712,9 @@ impl FtsCoveringExec {
             }
             // A partial nested projection or a blob descriptor needs the scanner's
             // own materialization rules.
-            if dataset.schema().field_by_id(field.id) != Some(&field) {
+            if !supports_covering_field(&field)
+                || dataset.schema().field_by_id(field.id) != Some(&field)
+            {
                 return Ok(input);
             }
             let segments: Vec<_> = indices
