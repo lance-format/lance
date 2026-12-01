@@ -173,11 +173,18 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
         return Ok(());
     }
 
-    if index::fts_covering::stored_fields(&curr_index_meta).is_some() {
-        let coverage = bitmap_after_remap.ok_or_else(|| {
-            Error::index("cannot remap covered FTS without known fragment ownership")
-        })?;
-        return rebuild_fts_after_remap(dataset, curr_index_meta, coverage).await;
+    if let Some(bitmap) = &mut bitmap_after_remap
+        && index::fts_covering::stored_fields(&curr_index_meta).is_some()
+    {
+        // Validate both indexed and carried columns on each side of every
+        // compact. Withdraw destinations whose source files changed in place.
+        let fresh = index::provenance::fresh_fragments(
+            dataset,
+            &frag_reuse_index,
+            std::slice::from_ref(&curr_index_meta),
+        )
+        .await?;
+        *bitmap &= fresh;
     }
 
     // Apply the compact version chain directly while rebuilding the index. The
@@ -876,10 +883,6 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         }
     }
 
-    if index::fts_covering::stored_fields(&curr_index_meta).is_some() {
-        return rebuild_fts_after_remap(dataset, curr_index_meta, coverage).await;
-    }
-
     // Overlays committed after the source index was built are not
     // incorporated by the remap; exclude those fragments so queries scan
     // their current values instead (mirrors the v0 path).
@@ -991,37 +994,6 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await?;
 
-    Ok(())
-}
-
-/// Source row offsets cannot address a compacted payload. Re-read just this
-/// segment's verified destinations (including their current overlay values),
-/// then atomically replace it. Unrelated indices and unindexed tails keep their
-/// own coverage. Concurrent changes follow the normal CreateIndex rebase rules.
-async fn rebuild_fts_after_remap(
-    dataset: &mut Dataset,
-    previous: IndexMetadata,
-    coverage: RoaringBitmap,
-) -> Result<()> {
-    let live = coverage & dataset.fragment_bitmap().as_ref();
-    let replacement = index::fts_covering::rebuild_segment(
-        dataset,
-        &previous,
-        live,
-        lance_index::progress::noop_progress(),
-    )
-    .await?;
-    let transaction = Transaction::new(
-        dataset.manifest.version,
-        Operation::CreateIndex {
-            new_indices: vec![replacement],
-            removed_indices: vec![previous],
-        },
-        None,
-    );
-    dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
-        .await?;
     Ok(())
 }
 

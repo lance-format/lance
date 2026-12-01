@@ -203,8 +203,18 @@ pub(super) async fn build_index_metadata_from_segments(
         covered_fragments |= segment.fragment_bitmap().clone();
     }
 
-    prune_stale_segment_coverage(dataset, &mut segments, false, &RoaringBitmap::new(), false)
-        .await?;
+    let covered_fts = segments.first().is_some_and(|segment| {
+        !segment.covering_fields().is_empty()
+            && is_inverted_details_type(&segment.index_details().type_url)
+    });
+    prune_stale_segment_coverage(
+        dataset,
+        &mut segments,
+        covered_fts,
+        &RoaringBitmap::new(),
+        covered_fts,
+    )
+    .await?;
 
     let new_indices = futures::stream::iter(segments.into_iter().map(|segment| async move {
         let clustering_id = segment.clustering_id();

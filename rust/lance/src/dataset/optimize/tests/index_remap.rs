@@ -1304,9 +1304,10 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
     let tail = batch.slice(0, 1);
     let schema_ref = batch.schema();
     let stream = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema_ref);
+    let dir = TempStrDir::default();
     let mut dataset = Dataset::write(
         stream,
-        "memory://test/table",
+        &dir,
         Some(WriteParams {
             max_rows_per_file: 200, // 6 fragments
             ..Default::default()
@@ -1413,11 +1414,18 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
             .unwrap();
         expected.insert(0, 0);
     }
+    // On the covered path, prove that remapping uses only the stored payload.
+    let base = std::path::Path::new(dir.as_str());
+    if covered {
+        std::fs::rename(base.join("data"), base.join("offline")).unwrap();
+        dataset = Dataset::open(dir.as_str()).await.unwrap();
+    }
     // Physical remap + trim: must still be correct.
     remapping::remap_column_index(&mut dataset, &["doc"], Some("doc_idx".into()))
         .await
         .unwrap();
     if let Some(sibling) = sibling {
+        std::fs::rename(base.join("offline"), base.join("data")).unwrap();
         let after = dataset
             .load_index_by_name("doc_idx")
             .await
