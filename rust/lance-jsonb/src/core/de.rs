@@ -474,7 +474,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         V: Visitor<'de>,
     {
         let s = self.read_string()?;
-        if s.len() != 1 {
+        if s.chars().count() != 1 {
             return Err(Error::Message("invalid string length for char".into()));
         }
         visitor.visit_char(s.chars().next().unwrap())

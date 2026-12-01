@@ -927,3 +927,23 @@ fn test_to_string() {
         assert_eq!(res, expect);
     }
 }
+
+/// `char` is one character, not one byte: a single non-ASCII character is a
+/// valid `char`.
+#[test]
+fn test_deserialize_char_counts_characters() {
+    for (json, expected) in [
+        (r#""a""#, Some('a')),
+        (r#""é""#, Some('é')),
+        (r#""中""#, Some('中')),
+        (r#""ab""#, None),
+        (r#""""#, None),
+    ] {
+        let owned = json.parse::<OwnedJsonb>().unwrap();
+        assert_eq!(
+            from_raw_jsonb::<char>(&owned.as_raw()).ok(),
+            expected,
+            "{json}"
+        );
+    }
+}
