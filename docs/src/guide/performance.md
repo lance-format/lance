@@ -436,8 +436,12 @@ one-second success window. Setting the max rate to `0` removes the client-side
 ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
 and store parameters share each category's budget within a process.
 
-For stores using per-object DELETE, `LANCE_IO_THREADS` sets the maximum number
-of pending paths per delete stream (64 by default). Zero selects one. Values
+For generic AIMD DELETE streams, `LANCE_IO_THREADS` sets the maximum number
+of pending paths per stream (64 by default). The built-in S3, GCS, and Azure
+providers use this path when both `use_opendal=true` and AIMD are enabled.
+Applications can also use it by wrapping a store with `AimdThrottledStore::new`.
+Native providers manage their own delete concurrency, including native S3 with
+bulk deletion disabled. In the generic wrapper, zero selects one. Values
 above 128 use 128, and invalid values use 64, with a warning. First attempts
 and retries wait for tokens from the shared delete bucket.
 Dropping a stream cancels pending admission. An already issued delete can take effect. Native
