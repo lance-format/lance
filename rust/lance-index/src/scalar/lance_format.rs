@@ -1191,6 +1191,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn all_miniblock_covering_buffers_cannot_serve_points() -> Result<()> {
+        use lance_encoding::constants::{
+            STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+        };
+        for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_3] {
+            let dir = TempDir::default();
+            let (_, mut store) = concrete_test_store(&dir);
+            store.format_version = version;
+            let historical = Field::new("legacy", DataType::Utf8, true).with_metadata(
+                [(
+                    STRUCTURAL_ENCODING_META_KEY.into(),
+                    STRUCTURAL_ENCODING_MINIBLOCK.into(),
+                )]
+                .into(),
+            );
+            let current = CoveringFile::stored_field("current".into(), DataType::Utf8);
+            let schema = Arc::new(ArrowSchema::new(vec![historical, current]));
+            let ids = Arc::new(StringArray::from_iter_values(
+                (0..4096).map(|i| format!("id-{}", i % 32)),
+            ));
+            let batch = RecordBatch::try_new(schema.clone(), vec![ids.clone(), ids])?;
+            let name = "stored.lance";
+            let mut writer = store.new_index_file(name, schema).await?;
+            writer.write_record_batch(batch).await?;
+            let written = writer.finish().await?;
+            let file = store.open_covering_file(name, written.size_bytes).await?;
+            assert!(file.column_buffers("legacy")?.unwrap().miniblock_only());
+            assert!(!file.column_buffers("current")?.unwrap().miniblock_only());
+            let reader = file.points();
+            let legacy = reader.column_index("legacy")?.unwrap();
+            assert!(
+                reader
+                    .read(legacy, 10, &DataType::Utf8, |_| panic!(
+                        "MiniBlock body read"
+                    ))
+                    .await?
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn covering_index_file_validates_inventory_before_scheduling_ranges() -> Result<()> {
         let tempdir = TempDir::default();
         let (_, store) = concrete_test_store(&tempdir);

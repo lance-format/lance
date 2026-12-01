@@ -6,7 +6,11 @@ use std::{ops::Range, sync::Arc};
 use bytes::Bytes;
 use futures::{FutureExt, future::BoxFuture};
 use lance_core::{Error, Result, cache::LanceCache, deepsize::DeepSizeOf};
-use lance_encoding::EncodingsIo;
+use lance_encoding::{
+    EncodingsIo,
+    decoder::PageEncoding,
+    format::{metadata::page_layout::Layout, pb23::value_plane::Codec},
+};
 use lance_file::{
     LanceEncodingsIo,
     reader::{CachedFileMetadata, FileReader, FileReaderOptions},
@@ -33,9 +37,15 @@ pub struct CoveringFile {
 pub struct ColumnBuffers {
     ranges: Vec<Range<u64>>,
     bytes: usize,
+    miniblock_only: bool,
 }
 
 impl ColumnBuffers {
+    /// The bounded point reader cannot serve any winner from an all-MiniBlock column.
+    pub fn miniblock_only(&self) -> bool {
+        self.miniblock_only
+    }
+
     pub fn size(&self) -> usize {
         self.bytes
     }
@@ -104,12 +114,26 @@ impl CoveringFile {
         )?;
         let mut ranges = Vec::new();
         let mut bytes = 0usize;
+        let mut miniblock_only = true;
         for index in projection.column_indices {
             let column = self
                 .metadata
                 .column_infos
                 .get(index as usize)
                 .ok_or_else(|| Error::corrupt_file(self.path.clone(), "missing column metadata"))?;
+            miniblock_only &= column.page_infos.iter().all(|page| match &page.encoding {
+                PageEncoding::Structural(layout) => {
+                    matches!(layout.layout, Some(Layout::MiniBlockLayout(_)))
+                }
+                PageEncoding::Planar(layout) => matches!(
+                    layout
+                        .values
+                        .as_ref()
+                        .and_then(|plane| plane.codec.as_ref()),
+                    Some(Codec::Chunked(_))
+                ),
+                _ => false,
+            });
             let buffers = column.buffer_offsets_and_sizes.iter().chain(
                 column
                     .page_infos
@@ -140,7 +164,11 @@ impl CoveringFile {
         if ranges.is_empty() || ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
             return Ok(None);
         }
-        Ok(Some(ColumnBuffers { ranges, bytes }))
+        Ok(Some(ColumnBuffers {
+            ranges,
+            bytes,
+            miniblock_only,
+        }))
     }
 
     pub async fn buffer_column(&self, buffers: ColumnBuffers) -> Result<BufferedIndexColumn> {

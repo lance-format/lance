@@ -515,6 +515,7 @@ impl Payload {
             let mut resident = None;
             if cache.max_entry_bytes().is_some_and(|n| n > 0)
                 && let Some(buffers) = docs.column_buffers(physical)?
+                && !buffers.miniblock_only()
                 && CoveringFill::should_fill(cache, &key, buffers.size(), remote).await?
             {
                 let file = docs.clone();
