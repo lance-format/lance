@@ -6553,6 +6553,28 @@ mod composite {
             scan.try_into_batch().await.unwrap().num_rows()
         }
 
+        /// Only a rejection is replayed at the read version. The overlay
+        /// applies to the version it read, but a concurrent compaction tags the
+        /// fragment reuse history, and overlays are unsupported on a tagged
+        /// table: a retry would meet the same refusal, so it is not a conflict.
+        #[tokio::test]
+        async fn test_an_overlay_unsupported_after_a_concurrent_compaction_is_not_retryable() {
+            let dataset = four_fragments().await;
+            let stale = Arc::new(dataset.clone());
+            let overlay = vec![overlay_action(&dataset, 3)];
+            let compact = compaction(&dataset, &[0, 1], true).await;
+            let dataset = commit(dataset, compact).await;
+            drop(dataset);
+
+            let error = commit_from_stale(stale, overlay).await.unwrap_err();
+
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("tagged fragment reuse history"),
+                "{error}"
+            );
+        }
+
         /// Removal isn't staleness: an index build and a compaction of the
         /// fragments it covers both commit, in either order, with or without
         /// a transition. With one the segment translates onto the
