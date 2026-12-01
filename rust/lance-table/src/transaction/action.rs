@@ -16,7 +16,7 @@
 //! load rather than skipped.
 //!
 //! Each action lives in its own module and owns everything about itself: its
-//! definition, how it is applied, which coordinates it writes, and its wire
+//! definition, how it is applied, which parts it touches, and its wire
 //! encoding. This module holds the shared vocabulary and dispatches to them.
 //!
 //! ```text
@@ -454,7 +454,7 @@ macro_rules! define_action {
                 }
             }
 
-            /// Record the coordinates this action writes.
+            /// Record the parts this action touches.
             fn footprint(&self, footprint: &mut Footprint) {
                 match self {
                     $(Self::$variant(action) => action.footprint(footprint),)*

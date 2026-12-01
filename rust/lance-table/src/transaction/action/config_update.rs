@@ -26,8 +26,9 @@ use lance_core::{Error, Result};
 /// [`UpdateMap`]: a list of keys to set or delete, or a wholesale replacement.
 /// Absent means "leave this map alone", which is why every field is optional.
 ///
-/// This is reference-stable rather than a delta -- config keys and field ids are
-/// stable coordinates -- so two operations editing different keys commute.
+/// This is reference-stable rather than a delta -- config keys and field ids
+/// name the same part in every version -- so two operations editing different
+/// keys commute.
 ///
 /// Every update is safe to build: apply checks it against the table it lands
 /// on, including the reserved key rules. Start from
