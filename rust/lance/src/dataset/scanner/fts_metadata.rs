@@ -300,12 +300,20 @@ impl Scanner {
         scope.project(&[column])?;
         let plan = scope.create_plan().await?;
         let mut stream = execute_plan_with_context(plan, scope.execution_options(), context)?;
+        // A fully prefetched stream can remain ready across many batches. Give
+        // other queries and cancellation a turn between documents in that case.
+        let mut text_bytes = 0usize;
         let mut count = 0;
         while let Some(batch) = stream.try_next().await? {
             let texts = batch
                 .column_by_name(column)
                 .ok_or_else(|| Error::internal("missing lexical residual text"))?;
             for text in iter_str_array(texts.as_ref()).flatten() {
+                if text_bytes >= 64 * 1024 {
+                    tokio::task::yield_now().await;
+                    text_bytes = 0;
+                }
+                text_bytes = text_bytes.saturating_add(text.len().max(1));
                 let mut tokens = tokenizer.token_stream_for_doc(text);
                 while let Some(token) = tokens.try_next().map_err(Error::invalid_input)? {
                     if terms.contains(&token.text) {
