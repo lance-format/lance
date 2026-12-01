@@ -905,7 +905,7 @@ mod test {
         let error = dataset.take(&[6], projection.clone()).await.unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(
-            error.to_string().contains("non-existent fragment"),
+            error.to_string().contains("take index 6 is out of bounds"),
             "{error}"
         );
 
@@ -961,8 +961,12 @@ mod test {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(error.to_string().contains("fragment"), "{error}");
-        assert!(error.to_string().contains("4294967295"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("take index 6 is out of bounds for a table with 6 rows"),
+            "{error}"
+        );
     }
 
     #[rstest]
