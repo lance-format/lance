@@ -138,8 +138,6 @@ impl TryFrom<pb_actions::AssertUniqueKeys> for AssertUniqueKeys {
                 filter.field_ids
             )));
         }
-        // A committed transaction file carries the certification of the
-        // writer that staged it.
         Self::try_new_unchecked(key_fields, KeyExistenceFilter::try_from(&filter)?)
     }
 }

@@ -154,7 +154,7 @@ impl TombstoneFieldData {
 
     /// Whether the fields' values change. See
     /// [`new_unchecked`](Self::new_unchecked).
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         self.data_change
     }
 
@@ -272,15 +272,14 @@ mod tests {
 
         let result = apply(
             &manifest,
-            vec![Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(0),
-                field_ids: tombstoned
+            vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+                Ref::Committed(0),
+                tombstoned
                     .iter()
                     .copied()
                     .map(FieldRef::Committed)
                     .collect(),
-                data_change: true,
-            })],
+            ))],
         );
 
         match expected {

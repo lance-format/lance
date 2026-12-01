@@ -159,7 +159,7 @@ impl AddFragment {
     }
 
     /// See [`AddFragmentParts::data_change`].
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         self.parts.data_change
     }
 
@@ -262,8 +262,6 @@ impl TryFrom<pb_actions::AddFragment> for AddFragment {
     type Error = lance_core::Error;
 
     fn try_from(message: pb_actions::AddFragment) -> Result<Self> {
-        // A committed transaction file carries the certification of the
-        // writer that staged it.
         Ok(Self::new_unchecked(AddFragmentParts {
             id: required(message.id, "AddFragment.id")?.try_into()?,
             physical_rows: message.physical_rows,

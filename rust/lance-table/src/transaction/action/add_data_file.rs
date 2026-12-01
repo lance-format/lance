@@ -10,7 +10,6 @@ use crate::format::{DataFile, pb, pb_actions};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use std::collections::HashMap;
-use std::fmt::Debug;
 use std::hash::Hash;
 
 /// Add a data file to a fragment.
@@ -76,30 +75,35 @@ impl AddDataFile {
     ) -> Result<Self> {
         if !file.fields.is_empty() {
             return Err(Error::invalid_input(format!(
-                "AddDataFile for fragment {fragment:?} carries file.fields {:?}; \
-                 file.fields must be empty, since field_ids is the file's field list",
+                "AddDataFile for {} carries file.fields {:?}; file.fields must be empty, since \
+                 field_ids is the file's field list",
+                fragment.display("fragment"),
                 file.fields
             )));
         }
         if let Some(base_id) = file.base_id {
             return Err(Error::invalid_input(format!(
-                "AddDataFile for fragment {fragment:?} carries file.base_id {base_id}; \
-                 file.base_id must be unset, since the action's base names where the file lives"
+                "AddDataFile for {} carries file.base_id {base_id}; file.base_id must be unset, \
+                 since the action's base names where the file lives",
+                fragment.display("fragment")
             )));
         }
         if !file.column_indices.is_empty() && file.column_indices.len() != field_ids.len() {
             return Err(Error::invalid_input(format!(
-                "AddDataFile for fragment {fragment:?} lists {} field ids but the file has {} \
-                 columns",
+                "AddDataFile for {} lists {} field ids but the file has {} columns",
+                fragment.display("fragment"),
                 field_ids.len(),
                 file.column_indices.len()
             )));
         }
-        reject_repeat(fragment, "field", &field_ids, |_| true)?;
+        reject_repeat(fragment, &field_ids, |_| true, FieldRef::to_string)?;
         // -1 marks a field with no top-level column of its own, so it may repeat.
-        reject_repeat(fragment, "column", &file.column_indices, |column| {
-            *column >= 0
-        })?;
+        reject_repeat(
+            fragment,
+            &file.column_indices,
+            |column| *column >= 0,
+            |column| format!("column {column}"),
+        )?;
         Ok(Self {
             fragment,
             file,
@@ -237,7 +241,7 @@ impl AddDataFile {
     }
 
     /// Whether the file changes the values its fields hold.
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         self.data_change
     }
 
@@ -254,11 +258,11 @@ impl AddDataFile {
 
 /// Reject a value that appears twice among the `values` that `counts`, naming
 /// both positions so the writer can find the pair.
-fn reject_repeat<T: Copy + Eq + Hash + Debug>(
+fn reject_repeat<T: Copy + Eq + Hash>(
     fragment: Ref,
-    what: &str,
     values: &[T],
     counts: impl Fn(&T) -> bool,
+    describe: impl Fn(&T) -> String,
 ) -> Result<()> {
     let mut first_seen = HashMap::with_capacity(values.len());
     for (position, value) in values.iter().enumerate() {
@@ -267,8 +271,10 @@ fn reject_repeat<T: Copy + Eq + Hash + Debug>(
         }
         if let Some(first) = first_seen.insert(*value, position) {
             return Err(Error::invalid_input(format!(
-                "AddDataFile for fragment {fragment:?} binds {what} {value:?} at positions \
-                 {first} and {position}; each {what} is bound at most once per file"
+                "AddDataFile for {} binds {} at positions {first} and {position}; each field \
+                 and column is bound at most once per file",
+                fragment.display("fragment"),
+                describe(value)
             )));
         }
     }
@@ -291,8 +297,6 @@ impl TryFrom<pb_actions::AddDataFile> for AddDataFile {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddDataFile) -> Result<Self> {
-        // A committed transaction file carries the certification of the
-        // writer that staged it.
         Self::try_new_unchecked(
             required(message.fragment, "AddDataFile.fragment")?.try_into()?,
             DataFile::try_from(required(message.file, "AddDataFile.file")?)?,
@@ -555,7 +559,7 @@ mod tests {
     /// has no column indices at all.
     #[rstest]
     #[case::distinct(&[0, 1], &[0, 1], None)]
-    #[case::repeated_field(&[0, 0], &[0, 1], Some("binds field Committed(0) at positions 0 and 1"))]
+    #[case::repeated_field(&[0, 0], &[0, 1], Some("binds field 0 at positions 0 and 1"))]
     #[case::repeated_column(&[0, 1], &[2, 2], Some("binds column 2 at positions 0 and 1"))]
     #[case::repeated_unplaced_column(&[0, 1], &[-1, -1], None)]
     #[case::no_column_indices(&[0, 1], &[], None)]

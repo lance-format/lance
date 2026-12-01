@@ -5740,6 +5740,7 @@ mod composite {
                     vec![DataOverlayFile {
                         data_file: overlay_file,
                         coverage: OverlayCoverage::dense([0u32, 2].into_iter().collect()),
+                        // Left for the commit to stamp.
                         committed_version: 0,
                     }],
                 )),

@@ -154,8 +154,6 @@ impl TryFrom<pb_actions::AppendFragReuseTransition> for AppendFragReuseTransitio
                 .map(Ref::try_from)
                 .collect::<Result<Vec<_>>>()
         };
-        // A committed transaction file carries the certification of the
-        // writer that staged it.
         Self::try_new_unchecked(
             refs(message.sources)?,
             refs(message.destinations)?,

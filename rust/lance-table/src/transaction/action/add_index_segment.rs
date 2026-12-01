@@ -296,7 +296,7 @@ impl AddIndexSegment {
     /// Left to the writer. An index is derived state, so building one normally
     /// changes nothing a reader sees -- but the MemWAL index holds real
     /// unflushed rows, so the answer is not the same for every segment.
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         self.parts.data_change
     }
 
@@ -446,8 +446,6 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
             })
             .transpose()?;
 
-        // A committed transaction file carries the certification of the
-        // writer that staged it.
         Self::try_new_unchecked(AddIndexSegmentParts {
             uuid: Uuid::try_from(&required(message.uuid, "AddIndexSegment.uuid")?)?,
             name: message.name,

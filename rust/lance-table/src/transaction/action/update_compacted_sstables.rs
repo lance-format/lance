@@ -88,8 +88,6 @@ impl TryFrom<pb_actions::UpdateCompactedSsTables> for UpdateCompactedSsTables {
     type Error = Error;
 
     fn try_from(message: pb_actions::UpdateCompactedSsTables) -> Result<Self> {
-        // A committed transaction file carries the certification of the
-        // writer that staged it.
         Self::try_new_unchecked(
             message
                 .compacted_sstables

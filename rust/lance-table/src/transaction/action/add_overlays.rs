@@ -126,7 +126,7 @@ impl AddOverlays {
     }
 
     /// An overlay supplies new cell values, so it changes what a reader sees.
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         true
     }
 
@@ -210,8 +210,6 @@ impl TryFrom<pb_actions::AddOverlays> for AddOverlays {
                  the flag would only hide the change from consumers that skip non-data commits",
             ));
         }
-        // A committed transaction file carries the certification of the
-        // writer that staged it.
         Ok(Self::new_unchecked(
             required(message.fragment, "AddOverlays.fragment")?.try_into()?,
             message

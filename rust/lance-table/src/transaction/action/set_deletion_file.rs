@@ -45,7 +45,7 @@ impl SetDeletionFile {
     /// * `base` is the base path the file lives under: committed, or one minted
     ///   earlier in the same operation. `None` for the dataset's own directory.
     /// * `data_change` says whether a reader sees rows leave. See
-    ///   [`AddFragment`](super::AddFragment).
+    ///   [`AddFragmentParts::data_change`](super::AddFragmentParts::data_change).
     ///
     /// # Contract
     ///
@@ -76,15 +76,17 @@ impl SetDeletionFile {
         if fragment.local().is_some() && deletion_file.path.is_none() && !deletion_file.is_inline()
         {
             return Err(Error::invalid_input(format!(
-                "SetDeletionFile for local fragment {fragment:?} cannot use a derived path; \
-                 a deletion file on a minted fragment must set an explicit path or inline vector"
+                "SetDeletionFile for {} cannot use a derived path; a deletion file on a \
+                 minted fragment must set an explicit path or inline vector",
+                fragment.display("fragment")
             )));
         }
         if let Some(base_id) = deletion_file.base_id {
             return Err(Error::invalid_input(format!(
-                "SetDeletionFile for fragment {fragment:?} carries deletion_file.base_id \
-                 {base_id}; deletion_file.base_id must be unset, since the action's base names \
-                 where the file lives"
+                "SetDeletionFile for {} carries deletion_file.base_id {base_id}; \
+                 deletion_file.base_id must be unset, since the action's base names where the \
+                 file lives",
+                fragment.display("fragment")
             )));
         }
         Ok(Self {
@@ -136,7 +138,7 @@ impl SetDeletionFile {
     }
 
     /// Whether a reader sees rows leave.
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         self.data_change
     }
 
@@ -164,8 +166,6 @@ impl TryFrom<pb_actions::SetDeletionFile> for SetDeletionFile {
     type Error = Error;
 
     fn try_from(message: pb_actions::SetDeletionFile) -> Result<Self> {
-        // A committed transaction file carries the certification of the
-        // writer that staged it.
         Self::try_new_unchecked(
             required(message.fragment, "SetDeletionFile.fragment")?.try_into()?,
             DeletionFile::try_from(required(

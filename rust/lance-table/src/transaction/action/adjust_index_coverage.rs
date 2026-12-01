@@ -67,7 +67,9 @@ pub struct AdjustIndexCoverageParts {
 /// widening an existing one.
 ///
 /// Widening coverage is a claim about the segment's files, so it can only be
-/// built with [`try_new_unchecked`](Self::try_new_unchecked).
+/// built with [`try_new_unchecked`](Self::try_new_unchecked). A removal-only
+/// adjustment claims nothing but is built the same way, to keep one
+/// constructor per action.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct AdjustIndexCoverage {
     parts: AdjustIndexCoverageParts,
@@ -172,7 +174,7 @@ impl AdjustIndexCoverage {
 
     /// Coverage says which fragments an index describes, never what any of them
     /// hold, so adjusting it cannot change a row a reader sees.
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         false
     }
 
@@ -258,8 +260,6 @@ impl TryFrom<pb_actions::AdjustIndexCoverage> for AdjustIndexCoverage {
     type Error = Error;
 
     fn try_from(message: pb_actions::AdjustIndexCoverage) -> Result<Self> {
-        // A committed transaction file carries the certification of the
-        // writer that staged it.
         Self::try_new_unchecked(AdjustIndexCoverageParts {
             uuid: Uuid::try_from(&required(message.uuid, "AdjustIndexCoverage.uuid")?)?,
             name: message.name,

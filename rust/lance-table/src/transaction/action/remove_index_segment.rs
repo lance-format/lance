@@ -82,7 +82,7 @@ impl RemoveIndexSegment {
     /// reason as [`AddIndexSegment`](super::AddIndexSegment): an index is
     /// normally derived state, but the MemWAL index holds rows a reader can
     /// see.
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         self.data_change
     }
 

@@ -98,7 +98,7 @@ impl AssertCellsUnchanged {
 
     /// A precondition on what a concurrent set wrote, at fragment granularity:
     /// the declared fields in the selected fragments. A minted field names
-    /// nothing a concurrent set could write, and apply rejects it anyway.
+    /// nothing a concurrent set could write, and `try_new` rejects it anyway.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.assert_cells_unchanged(
             self.fields
@@ -164,10 +164,10 @@ mod tests {
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
     use crate::transaction::action::SelectedRows;
     use crate::transaction::action::test_support::{
-        added_field, any_deletion_file, apply, backed_manifest, footprint,
+        any_deletion_file, apply, backed_manifest, footprint,
     };
     use crate::transaction::action::{
-        Action, AddDataFile, AddField, AddOverlays, AlterField, DropField, Ref, RemoveFragment,
+        Action, AddDataFile, AddOverlays, AlterField, DropField, Ref, RemoveFragment,
         SetDeletionFile, TombstoneFieldData,
     };
     use arrow_schema::{DataType, Field as ArrowField, Fields};
@@ -333,11 +333,7 @@ mod tests {
         #[case] assertion: Action,
         #[case] expected_error: Option<&str>,
     ) {
-        let actions = vec![
-            Action::AddField(AddField::new(0, added_field("fresh"))),
-            assertion,
-        ];
-        let result = apply(&nested_manifest(), actions);
+        let result = apply(&nested_manifest(), vec![assertion]);
         match expected_error {
             None => {
                 result.unwrap();

@@ -61,7 +61,7 @@ impl RemoveFragment {
 
     /// Whether the fragment's rows leave the dataset. See
     /// [`new_unchecked`](Self::new_unchecked).
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         self.data_change
     }
 

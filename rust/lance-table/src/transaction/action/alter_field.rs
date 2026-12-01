@@ -193,11 +193,9 @@ mod tests {
 
         let error = apply(
             &keyed,
-            vec![Action::AlterField(AlterField {
-                field: FieldRef::Committed(0),
-                name: None,
-                nullable: Some(true),
-            })],
+            vec![Action::AlterField(
+                AlterField::new(FieldRef::Committed(0)).with_nullable(true),
+            )],
         )
         .unwrap_err();
 

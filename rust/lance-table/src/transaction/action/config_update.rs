@@ -487,13 +487,10 @@ mod tests {
     }
 
     fn promote_to_blob_v2(field: i32) -> Action {
-        Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field: FieldRef::Committed(field),
-                updates: merge(&[(ARROW_EXT_NAME_KEY, Some(BLOB_V2_EXT_NAME))]),
-            }],
-            ..Default::default()
-        })
+        Action::ConfigUpdate(ConfigUpdate::default().with_field_metadata(
+            FieldRef::Committed(field),
+            merge(&[(ARROW_EXT_NAME_KEY, Some(BLOB_V2_EXT_NAME))]),
+        ))
     }
 
     /// Readers cannot scan a Blob v2 field nested in a Map, so the action path
@@ -524,10 +521,9 @@ mod tests {
 
         let next = apply(
             &manifest,
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                schema_metadata: Some(merge(&[("note", Some("kept"))])),
-                ..Default::default()
-            })],
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_schema_metadata(merge(&[("note", Some("kept"))])),
+            )],
         )
         .unwrap();
 
@@ -608,10 +604,9 @@ mod tests {
 
         apply(
             &manifest,
-            vec![Action::ConfigUpdate(ConfigUpdate {
-                schema_metadata: Some(merge(&[("note", Some("unrelated"))])),
-                ..Default::default()
-            })],
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_schema_metadata(merge(&[("note", Some("unrelated"))])),
+            )],
         )
         .unwrap();
     }
@@ -638,10 +633,7 @@ mod tests {
     }
 
     fn set_config(entries: &[(&str, Option<&str>)]) -> Action {
-        Action::ConfigUpdate(ConfigUpdate {
-            config: Some(merge(entries)),
-            ..Default::default()
-        })
+        Action::ConfigUpdate(ConfigUpdate::default().with_config(merge(entries)))
     }
 
     /// Each update alone is valid; together they name both the retention

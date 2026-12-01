@@ -27,6 +27,25 @@
 //! action::proto         the envelope around the per-action encodings
 //! ```
 //!
+//! # Building actions
+//!
+//! Actions are built through constructors, whose names say what the caller
+//! takes on:
+//!
+//! * `_unchecked`: the caller certifies claims about bytes in storage that
+//!   apply cannot verify, listed under each constructor's `# Contract`. It is
+//!   deliberately not `unsafe`: a broken claim corrupts the table but is not
+//!   undefined behavior.
+//! * `try_`: the constructor runs the structural checks that need no manifest.
+//! * Wide certified actions, such as [`AddFragment`] and [`AddIndexSegment`],
+//!   take a `*Parts` struct of public fields. To change one, take its parts
+//!   with `parts()` or `into_parts()` and certify again.
+//! * `data_change = false` is a trusted claim apply does not enforce, so it
+//!   only appears on `_unchecked` constructors.
+//!
+//! Decoding goes through the same constructors, since a committed transaction
+//! file carries the certification of the writer that staged it.
+//!
 //! # Stability
 //!
 //! Transaction V2 is experimental for now: the Rust API here may change, and
@@ -202,6 +221,15 @@ impl Ref {
             Self::Committed(_) => None,
         }
     }
+
+    /// Names this reference in an error, e.g. "fragment 3" or "local fragment
+    /// token 0". A `Ref` does not know its id space, so the caller names it.
+    pub(super) fn display(self, space: &'static str) -> impl std::fmt::Display {
+        std::fmt::from_fn(move |f| match self {
+            Self::Committed(id) => write!(f, "{space} {id}"),
+            Self::Local(token) => write!(f, "local {space} token {token}"),
+        })
+    }
 }
 
 /// A reference to a field id that may not have been assigned yet: the field-id
@@ -242,6 +270,15 @@ impl FieldRef {
         match self {
             Self::Local(token) => Some(*token),
             Self::Committed(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for FieldRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Committed(id) => write!(f, "field {id}"),
+            Self::Local(token) => write!(f, "local field token {token}"),
         }
     }
 }
