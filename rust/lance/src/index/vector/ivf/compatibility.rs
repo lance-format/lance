@@ -88,6 +88,33 @@ impl std::fmt::Display for VectorQueryContract {
     }
 }
 
+/// A legacy RQ declaration on an unaligned column can name a mislabeled padded
+/// file. Column width only selects the check; the physical IVF model decides.
+fn check_rq_geometry_at_commit(dataset: &Dataset, segment: &TableIndexMetadata) -> bool {
+    let Some(details) = segment.index_details.as_deref() else {
+        return false;
+    };
+    if segment.index_version >= lance_table::format::PADDED_RQ_INDEX_VERSION as i32 {
+        return segment.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32
+            && crate::index::vector::details::is_padded_rq_details(details);
+    }
+    segment
+        .fields
+        .first()
+        .and_then(|id| dataset.schema().field_by_id(*id))
+        .and_then(|field| infer_vector_dim(&field.data_type()).ok())
+        .is_some_and(|dim| !dim.is_multiple_of(8))
+        && crate::index::vector::details::decode_vector_details(details)
+            .ok()
+            .flatten()
+            .is_some_and(|v| {
+                matches!(
+                    v.compression,
+                    Some(lance_index::pb::vector_index_details::Compression::Rq(_))
+                )
+            })
+}
+
 /// Refuses an index addition that would leave the segments of one index name
 /// keyed on different columns, or its vector segments under different query
 /// contracts. The index APIs compare the contracts of opened segments with
@@ -160,7 +187,10 @@ pub async fn validate_committed_vector_segments(
                     .is_some_and(crate::index::vector::details::is_padded_rq_details)
         };
         if !keyed_on_a_vector_column
-            || (segments.len() < 2 && !segments.iter().any(declares_padding))
+            || (segments.len() < 2
+                && !segments
+                    .iter()
+                    .any(|s| check_rq_geometry_at_commit(dataset, s)))
         {
             continue;
         }
@@ -421,12 +451,7 @@ pub(super) async fn vector_segment_contract(
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(error),
     };
-    let padded = segment.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32
-        && segment
-            .index_details
-            .as_deref()
-            .is_some_and(crate::index::vector::details::is_padded_rq_details);
-    if !padded && matches!(version, (0, 3) | (2, _)) {
+    if !check_rq_geometry_at_commit(dataset, segment) && matches!(version, (0, 3) | (2, _)) {
         let metadata = dataset
             .read_vector_index_metadata(&object_store, &index_file, &file_sizes)
             .await?;

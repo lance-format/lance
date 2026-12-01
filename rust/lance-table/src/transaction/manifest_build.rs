@@ -1518,11 +1518,7 @@ impl Transaction {
                 });
                 for new_index in new_indices {
                     new_index.validate_covering_fields()?;
-                    if new_index.has_unversioned_rabit_padding() {
-                        return Err(Error::invalid_input(
-                            "RabitQ zero-padding requires index version 4",
-                        ));
-                    }
+                    new_index.validate_rabit_padding_version()?;
                 }
                 // Every entry is a segment this commit publishes, whether a new
                 // build, a delta, a merge or a remap carrying its source's

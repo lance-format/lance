@@ -419,6 +419,15 @@ impl IndexMetadata {
                 .is_some_and(declares_rabit_zero_pad)
     }
 
+    pub(crate) fn validate_rabit_padding_version(&self) -> Result<()> {
+        if self.has_unversioned_rabit_padding() {
+            return Err(Error::invalid_input(
+                "RabitQ zero-padding requires index version 4",
+            ));
+        }
+        Ok(())
+    }
+
     /// A future vector encoding can share a type URL and version with a
     /// supported encoding while using a different identifier domain.
     pub(crate) fn row_id_domain_matches(&self, other: &Self) -> bool {
