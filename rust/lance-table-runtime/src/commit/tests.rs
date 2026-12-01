@@ -752,11 +752,63 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
     let error = commit_after(read, theirs, ours).await.unwrap_err();
 
     assert!(
-        matches!(error, Error::RetryableCommitConflict { .. }),
+        matches!(error, Error::RetryableCommitConflict { version: 2, .. }),
         "{error:?}"
     );
     // Raised by applying the set, not by the conflict check before it.
     assert!(error.to_string().contains(apply_error), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("applies to the version it read, 1, but not to the latest, 2"),
+        "{error}"
+    );
+}
+
+/// The replay runs at the version the set read, not at one of the versions
+/// committed since. Each concurrent commit drops one child of `s`; only the
+/// two together leave ours dropping the last one, so a replay at version 2
+/// would reject the set too, and keep the error.
+#[tokio::test]
+async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits() {
+    let read = Arc::new(nested_table(true, &["k1", "k2", "k3"]).await);
+    let drop_child = |table: &Table, field| {
+        action_set(
+            table,
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                field,
+            )))],
+        )
+    };
+    let ours = drop_child(&read, 4);
+    let mut latest = read.clone();
+    for field in [2, 3] {
+        let theirs = drop_child(&latest, field);
+        latest = Arc::new(
+            CommitBuilder::new(latest)
+                .with_experimental_composite_operations(true)
+                .execute(theirs)
+                .await
+                .unwrap(),
+        );
+    }
+
+    let error = CommitBuilder::new(read)
+        .with_experimental_composite_operations(true)
+        .execute(ours)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("applies to the version it read, 1, but not to the latest, 3"),
+        "{error}"
+    );
 }
 
 #[derive(Debug)]
