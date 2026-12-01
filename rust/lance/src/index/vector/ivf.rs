@@ -146,6 +146,7 @@ mod compatibility;
 mod coreset_algo;
 pub mod io;
 mod partition_serde;
+mod shape;
 mod streaming_hamming;
 pub mod v2;
 
@@ -204,6 +205,21 @@ pub struct IVFIndex {
 
     index_cache: WeakLanceCache,
     partition_rows: Vec<OnceLock<Arc<RowAddrTreeMap>>>,
+}
+
+impl IVFIndex {
+    /// Legacy HNSW stores graph offsets in the main IVF model and vector
+    /// lengths in the auxiliary storage. Keep graph offsets for traversal.
+    fn auxiliary_vector_partition_lengths(&self) -> Option<&[u32]> {
+        let sub_index = self.sub_index.as_any();
+        if let Some(index) = sub_index.downcast_ref::<HNSWIndex<ScalarQuantizer>>() {
+            Some(index.vector_partition_lengths())
+        } else {
+            sub_index
+                .downcast_ref::<HNSWIndex<ProductQuantizer>>()
+                .map(HNSWIndex::vector_partition_lengths)
+        }
+    }
 }
 
 impl DeepSizeOf for IVFIndex {
@@ -740,8 +756,8 @@ fn existing_index_sources(
         .segments()
         .map(|(metadata, index)| {
             let (Some(effective), Some(deleted)) = (
-                metadata.effective_fragment_bitmap(&dataset.fragment_bitmap),
-                metadata.deleted_fragment_bitmap(&dataset.fragment_bitmap),
+                metadata.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap),
+                metadata.deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap),
             ) else {
                 return ExistingIndex::unfiltered(index.clone());
             };
@@ -831,7 +847,7 @@ pub(crate) async fn optimize_vector_indices(
     }
 
     let new_uuid = Uuid::new_v4();
-    let object_store = dataset.object_store.as_ref();
+    let object_store = dataset.table_state.object_store.as_ref();
     let index_file = dataset
         .indices_dir()
         .join(new_uuid.to_string())
@@ -1541,6 +1557,20 @@ impl VectorIndex for IVFIndex {
         self.ivf.partition_size(part_id)
     }
 
+    fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        let lengths = self
+            .auxiliary_vector_partition_lengths()
+            .unwrap_or(&self.ivf.lengths);
+        let partitions = self.ivf.num_partitions();
+        if lengths.len() != partitions {
+            return Err(Error::index(format!(
+                "IVF model has {partitions} partitions but vector storage has {}",
+                lengths.len()
+            )));
+        }
+        Ok(Some(lengths.iter().copied().map(u64::from).collect()))
+    }
+
     /// the index type of this vector index.
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {
         self.sub_index.sub_index_type()
@@ -1703,7 +1733,6 @@ fn sanity_check_params(ivf: &IvfBuildParams, pq: &PQBuildParams) -> Result<()> {
 /// - IVF model.
 ///
 /// Visibility: pub(super) for testing
-#[instrument(level = "debug", skip_all, name = "build_ivf_model")]
 pub async fn build_ivf_model(
     dataset: &Dataset,
     column: &str,
@@ -1713,6 +1742,49 @@ pub async fn build_ivf_model(
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IvfModel> {
+    build_ivf_model_with_sample_loss(
+        dataset,
+        column,
+        dim,
+        metric_type,
+        params,
+        fragment_ids,
+        progress,
+        SampleLoss::Measure,
+    )
+    .await
+}
+
+/// Whether IVF training from a sample measures the k-means loss over that
+/// sample, which takes one more assignment of every sampled vector to every
+/// centroid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SampleLoss {
+    Measure,
+    /// For an index build, whose merge replaces the model's loss with the one
+    /// its shuffle measured over every row.
+    Skip,
+}
+
+/// [`build_ivf_model`] that measures the training loss only when
+/// `sample_loss` asks for it. Streaming training always reports its loss.
+#[allow(clippy::too_many_arguments)]
+#[instrument(level = "debug", skip_all, name = "build_ivf_model")]
+pub(crate) async fn build_ivf_model_with_sample_loss(
+    dataset: &Dataset,
+    column: &str,
+    dim: usize,
+    metric_type: MetricType,
+    params: &IvfBuildParams,
+    fragment_ids: Option<&[u32]>,
+    progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    sample_loss: SampleLoss,
+) -> Result<IvfModel> {
+    // Checked before supplied centroids skip training, so the request is
+    // rejected either way.
+    params
+        .kmeans_algorithm
+        .validate_metric(metric_type, "IVF")?;
     let num_partitions = params.num_partitions.unwrap();
     let centroids = params.centroids.clone();
     if let (Some(centroids), false) = (centroids.as_deref(), params.retrain) {
@@ -1783,7 +1855,8 @@ pub async fn build_ivf_model(
         "Finished loading training data in {:02} seconds",
         start.elapsed().as_secs_f32()
     );
-    train_ivf_model_from_sample(training_data, metric_type, params, progress).await
+    train_ivf_model_from_sample_with_loss(training_data, metric_type, params, progress, sample_loss)
+        .await
 }
 
 /// Train an in-memory IVF model from caller-supplied vector samples.
@@ -1826,6 +1899,23 @@ pub async fn train_ivf_model_from_sample(
     metric_type: MetricType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+) -> Result<IvfModel> {
+    train_ivf_model_from_sample_with_loss(
+        training_data,
+        metric_type,
+        params,
+        progress,
+        SampleLoss::Measure,
+    )
+    .await
+}
+
+async fn train_ivf_model_from_sample_with_loss(
+    training_data: FixedSizeListArray,
+    metric_type: MetricType,
+    params: &IvfBuildParams,
+    progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    sample_loss: SampleLoss,
 ) -> Result<IvfModel> {
     let num_partitions = params.num_partitions.filter(|&k| k > 0).ok_or_else(|| {
         Error::invalid_input(format!(
@@ -1875,6 +1965,9 @@ pub async fn train_ivf_model_from_sample(
             metric_type
         )));
     }
+    params
+        .kmeans_algorithm
+        .validate_metric(metric_type, "IVF")?;
     if let Some(centroids) = &params.centroids {
         if !params.retrain {
             return Err(Error::invalid_input(
@@ -1931,6 +2024,7 @@ pub async fn train_ivf_model_from_sample(
         mt,
         params,
         progress,
+        sample_loss,
     )
     .await?;
     info!(
@@ -2039,7 +2133,7 @@ pub async fn build_ivf_pq_index(
     let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
 
     let file = write_ivf_pq_file(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         dataset.indices_dir(),
         column,
         index_name,
@@ -2332,7 +2426,7 @@ pub(crate) async fn remap_index_file(
     column: String,
     transforms: Vec<pb::Transform>,
 ) -> Result<IndexFile> {
-    let object_store = dataset.object_store.as_ref();
+    let object_store = dataset.table_state.object_store.as_ref();
     let old_path = dataset
         .indices_dir()
         .join(old_uuid.to_string())
@@ -2480,7 +2574,9 @@ pub async fn write_ivf_pq_file_from_existing_index(
     pq: ProductQuantizer,
     streams: Vec<impl Stream<Item = Result<RecordBatch>>>,
 ) -> Result<()> {
-    let obj_store = dataset.object_store.as_ref();
+    super::reject_hamming_metric(IndexType::IvfPq, pq.distance_type)?;
+
+    let obj_store = dataset.table_state.object_store.as_ref();
     let path = dataset
         .indices_dir()
         .join(index_id.to_string())
@@ -2522,7 +2618,7 @@ async fn write_ivf_hnsw_file(
     shuffle_partition_concurrency: usize,
     precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
 ) -> Result<()> {
-    let object_store = dataset.object_store.as_ref();
+    let object_store = dataset.table_state.object_store.as_ref();
     let path = dataset
         .indices_dir()
         .join(uuid.to_string())
@@ -2660,7 +2756,7 @@ pub(crate) async fn merge_segments(
         );
     }
     merge_segments_inner(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         &dataset.indices_dir(),
         segments,
         Some(row_filters),
@@ -2676,7 +2772,7 @@ pub(crate) async fn merge_remapped_segments(
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
     merge_segments_inner(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         &dataset.indices_dir(),
         segments,
         None,
@@ -3401,6 +3497,7 @@ async fn do_train_ivf_model<T: ArrowPrimitiveType>(
     metric_type: MetricType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    sample_loss: SampleLoss,
 ) -> Result<IvfModel>
 where
     <T as ArrowPrimitiveType>::Native: Dot + L2 + Normalize,
@@ -3431,6 +3528,7 @@ where
     };
     let kmeans_params = KMeansParams::new(centroids, params.max_iters as u32, REDOS, metric_type)
         .with_balance_factor(1.0)
+        .with_hierarchical_node_algorithm(params.kmeans_algorithm.clone())
         .with_on_progress(on_progress);
     let kmeans = lance_index::vector::kmeans::train_kmeans::<T>(
         data,
@@ -3442,14 +3540,19 @@ where
     drop(progress_tx);
     progress_worker.await??;
     let kmeans = kmeans?;
-    let training_data = FixedSizeListArray::try_new_from_values(
-        Arc::new(data.clone()) as ArrayRef,
-        dimension as i32,
-    )?;
-    let loss = kmeans.compute_loss(&training_data)?;
+    let loss = match sample_loss {
+        SampleLoss::Measure => {
+            let training_data = FixedSizeListArray::try_new_from_values(
+                Arc::new(data.clone()) as ArrayRef,
+                dimension as i32,
+            )?;
+            Some(kmeans.compute_loss(&training_data)?)
+        }
+        SampleLoss::Skip => None,
+    };
     Ok(IvfModel::new(
         FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
-        Some(loss),
+        loss,
     ))
 }
 
@@ -5471,7 +5574,7 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
         generate_fixed_training_ranges(
             selection_rows,
             selection_rows.min(requested_rows),
-            dataset.object_store.as_ref().block_size(),
+            dataset.table_state.object_store.as_ref().block_size(),
             sampler.byte_width,
         )
     });
@@ -5821,6 +5924,7 @@ async fn train_ivf_model(
     distance_type: DistanceType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    sample_loss: SampleLoss,
 ) -> Result<IvfModel> {
     assert!(
         distance_type != DistanceType::Cosine,
@@ -5837,6 +5941,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                sample_loss,
             )
             .await
         }
@@ -5848,6 +5953,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                sample_loss,
             )
             .await
         }
@@ -5859,6 +5965,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                sample_loss,
             )
             .await
         }
@@ -5874,6 +5981,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                sample_loss,
             )
             .await
         }
@@ -5885,6 +5993,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                sample_loss,
             )
             .await
         }
@@ -5900,6 +6009,7 @@ async fn train_ivf_model(
 mod tests {
     use super::*;
     use lance_core::utils::row_addr_remap::RowAddrRemap;
+    use lance_index::vector::kmeans::KMeansAlgorithm;
 
     use std::collections::HashSet;
     use std::f32::consts::TAU;
@@ -5943,7 +6053,7 @@ mod tests {
     use crate::index::{
         DatasetIndexExt, loading::DatasetIndexInternalExt, vector::VectorIndexParams,
     };
-    use crate::utils::test::copy_test_data_to_tmp;
+    use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
     mod optimize;
 
@@ -6036,69 +6146,36 @@ mod tests {
     }
 
     // Verifies LANCE_INCLUDE_VECTOR_CENTROIDS env var is honored by
-    // maybe_centroids_for_stats. The env var is process-global, so this test
-    // is serialized against any other test that touches the same key.
-    #[test]
-    #[serial_test::serial(LANCE_INCLUDE_VECTOR_CENTROIDS)]
-    fn test_maybe_centroids_for_stats_env_var() {
+    // maybe_centroids_for_stats: unset or truthy values include the centroids
+    // (unset also logs a one-time warning), and falsy values omit them.
+    #[rstest]
+    #[case::unset(None, true)]
+    #[case::one(Some("1"), true)]
+    #[case::true_lowercase(Some("true"), true)]
+    #[case::true_uppercase(Some("TRUE"), true)]
+    #[case::on(Some("on"), true)]
+    #[case::yes(Some("yes"), true)]
+    #[case::y(Some("y"), true)]
+    #[case::zero(Some("0"), false)]
+    #[case::false_lowercase(Some("false"), false)]
+    #[case::false_uppercase(Some("FALSE"), false)]
+    #[case::no(Some("no"), false)]
+    #[case::off(Some("off"), false)]
+    fn test_maybe_centroids_for_stats_env_var(#[case] value: Option<&str>, #[case] included: bool) {
+        if rerun_in_child_process(&[(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, value)]) {
+            return;
+        }
         let centroids = Float32Array::from(vec![1.0_f32, 2.0, 3.0, 4.0]);
         let centroids = FixedSizeListArray::try_new_from_values(centroids, 2).unwrap();
-        let expected = Some(vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
-
-        // Save the original value so we can restore it afterwards.
-        let original = std::env::var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV).ok();
-
-        // Unset → centroids included (with one-time warning).
-        unsafe {
-            std::env::remove_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV);
-        }
+        let expected = included.then(|| vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
         assert_eq!(maybe_centroids_for_stats(&centroids).unwrap(), expected);
-
-        // Truthy values → centroids included.
-        for truthy in ["1", "true", "TRUE", "on", "yes", "y"] {
-            unsafe {
-                std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, truthy);
-            }
-            assert_eq!(
-                maybe_centroids_for_stats(&centroids).unwrap(),
-                expected,
-                "expected centroids to be included for {truthy:?}",
-            );
-        }
-
-        // Non-truthy values → centroids omitted.
-        for falsy in ["0", "false", "FALSE", "no", "off"] {
-            unsafe {
-                std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, falsy);
-            }
-            assert_eq!(
-                maybe_centroids_for_stats(&centroids).unwrap(),
-                None,
-                "expected centroids to be omitted for {falsy:?}",
-            );
-        }
-
-        // Restore original value.
-        unsafe {
-            match original {
-                Some(v) => std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, v),
-                None => std::env::remove_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV),
-            }
-        }
     }
 
-    // Verifies that when centroids are omitted via the env var, the
-    // serialized stats JSON does not contain the `centroids` field at all
-    // (instead of an explicit null), since downstream code distinguishes
-    // missing from null.
+    // Verifies that when centroids are omitted, the serialized stats JSON does
+    // not contain the `centroids` field at all (instead of an explicit null),
+    // since downstream code distinguishes missing from null.
     #[test]
-    #[serial_test::serial(LANCE_INCLUDE_VECTOR_CENTROIDS)]
     fn test_stats_centroids_omitted_when_disabled() {
-        let original = std::env::var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV).ok();
-
-        unsafe {
-            std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, "false");
-        }
         let stats = IvfIndexStatistics {
             index_type: "IVF_PQ".to_string(),
             uuid: "uuid".to_string(),
@@ -6113,13 +6190,6 @@ mod tests {
         };
         let json = serde_json::to_value(&stats).unwrap();
         assert!(json.get("centroids").is_none());
-
-        unsafe {
-            match original {
-                Some(v) => std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, v),
-                None => std::env::remove_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV),
-            }
-        }
     }
 
     /// This goal of this function is to generate data that behaves in a very deterministic way so that
@@ -6307,6 +6377,7 @@ mod tests {
                     query_parallelism: lance_index::vector::DEFAULT_QUERY_PARALLELISM,
                     dist_q_c: 0.0,
                     approx_mode: Default::default(),
+                    segment_ef: Default::default(),
                     rq_graph_scoring: Default::default(),
                 };
                 let (partitions, _) = index.find_partitions(&query).unwrap();
@@ -6634,7 +6705,7 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: INDEX_NAME.to_string(),
-            fragment_bitmap: Some(dataset.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -6738,7 +6809,7 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: format!("{}_remapped", INDEX_NAME),
-            fragment_bitmap: Some(dataset_mut.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(dataset_mut.table_state.fragment_bitmap.as_ref().clone()),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -7197,6 +7268,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn train_ivf_from_sample_defaults_to_lloyd_and_rejects_emeans_for_dot() {
+        let sample = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]),
+            2,
+        )
+        .unwrap();
+        let lloyd = IvfBuildParams::new(1);
+        train_ivf_model_from_sample(sample.clone(), MetricType::Dot, &lloyd, noop_progress())
+            .await
+            .unwrap();
+        let params = IvfBuildParams {
+            kmeans_algorithm: KMeansAlgorithm::EMeans(Default::default()),
+            ..lloyd
+        };
+        let error = train_ivf_model_from_sample(sample, MetricType::Dot, &params, noop_progress())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("e-means supports only the l2 and cosine metrics, got dot"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn train_ivf_from_sample_retrains_initial_centroids() {
         let sample = FixedSizeListArray::try_new_from_values(
             Float32Array::from(vec![3.0, 4.0, 5.0, 6.0]),
@@ -7225,6 +7323,61 @@ mod tests {
                 .values()
                 .as_ref(),
             &[4.0, 5.0]
+        );
+    }
+
+    #[rstest]
+    #[case::lloyd(KMeansAlgorithm::Lloyd)]
+    #[case::emeans(KMeansAlgorithm::EMeans(Default::default()))]
+    #[tokio::test]
+    async fn train_ivf_from_sample_retrains_many_initial_centroids(
+        #[case] kmeans_algorithm: KMeansAlgorithm,
+    ) {
+        // Above 256 partitions, training without seeds would build a hierarchy;
+        // supplied seeds must still get exactly one Lloyd update.
+        const NUM_PARTITIONS: usize = 257;
+        let seeds = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(
+                (0..NUM_PARTITIONS)
+                    .flat_map(|i| [10.0 * i as f32, 0.0])
+                    .collect::<Vec<_>>(),
+            ),
+            2,
+        )
+        .unwrap();
+        let sample = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(
+                (0..NUM_PARTITIONS)
+                    .flat_map(|i| {
+                        let x = 10.0 * i as f32;
+                        [x - 1.0, 2.0, x + 3.0, 2.0]
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            2,
+        )
+        .unwrap();
+        let mut params =
+            IvfBuildParams::try_with_centroids(NUM_PARTITIONS, Arc::new(seeds)).unwrap();
+        params.retrain = true;
+        params.max_iters = 1;
+        params.kmeans_algorithm = kmeans_algorithm;
+        let model = train_ivf_model_from_sample(sample, MetricType::L2, &params, noop_progress())
+            .await
+            .unwrap();
+        let expected = (0..NUM_PARTITIONS)
+            .flat_map(|i| [10.0 * i as f32 + 1.0, 2.0])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            model
+                .centroids
+                .as_ref()
+                .unwrap()
+                .values()
+                .as_primitive::<Float32Type>()
+                .values()
+                .as_ref(),
+            expected.as_slice()
         );
     }
 
@@ -7331,6 +7484,7 @@ mod tests {
         assert_eq!(2, ivf_model.centroids.as_ref().unwrap().len());
         assert_eq!(32, ivf_model.centroids.as_ref().unwrap().value_length());
         assert_eq!(2, ivf_model.num_partitions());
+        assert!(ivf_model.loss().is_some_and(|loss| loss > 0.0));
 
         // All centroids values should be in the range [1000, 1100]
         ivf_model
@@ -7343,6 +7497,22 @@ mod tests {
             .for_each(|v| {
                 assert!((1000.0..1100.0).contains(v));
             });
+
+        // An index build skips the sample loss its shuffle replaces.
+        let without_loss = build_ivf_model_with_sample_loss(
+            &dataset,
+            "vector",
+            DIM,
+            MetricType::L2,
+            &ivf_params,
+            None,
+            lance_index::progress::noop_progress(),
+            SampleLoss::Skip,
+        )
+        .await
+        .unwrap();
+        assert_eq!(2, without_loss.num_partitions());
+        assert!(without_loss.loss().is_none());
     }
 
     #[tokio::test]
@@ -9676,8 +9846,11 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::unit_scale(1.0)]
+    #[case::large_values(1000.0)]
     #[tokio::test]
-    async fn test_create_ivf_flat_f16() {
+    async fn test_create_ivf_flat_f16(#[case] magnitude: f32) {
         let test_dir = TempStrDir::default();
         let test_uri = test_dir.as_str();
 
@@ -9691,32 +9864,82 @@ mod tests {
             true,
         )]));
 
-        let arr = generate_random_array_with_seed::<Float16Type>(1000 * DIM, [22; 32]);
+        let arr = generate_random_array_with_seed::<Float16Type>(1024 * DIM, [22; 32]);
+        let arr = Float16Array::from_iter_values(
+            arr.values()
+                .iter()
+                .map(|v| f16::from_f32(v.to_f32() * magnitude)),
+        );
         let fsl = FixedSizeListArray::try_new_from_values(arr, DIM as i32).unwrap();
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap();
         let batches = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema.clone());
-        let mut dataset = Dataset::write(batches, test_uri, None).await.unwrap();
+        let mut dataset = Dataset::write(
+            batches,
+            test_uri,
+            Some(WriteParams {
+                max_rows_per_file: 512,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
 
-        let params = VectorIndexParams::ivf_flat(2, MetricType::L2);
+        let mut ivf_params = IvfBuildParams::new(2);
+        ivf_params.max_iters = 2;
+        let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf_params);
         dataset
             .create_index(&["vector"], IndexType::Vector, None, &params, false)
             .await
             .unwrap();
 
-        let query = Float16Array::from_iter_values(repeat_n(f16::from_f32(0.5), DIM));
-        let results = dataset
-            .scan()
-            .nearest("vector", &query, 5)
-            .unwrap()
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
+        let indices = dataset.load_indices().await.unwrap();
+        let index = dataset
+            .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].num_rows(), 5);
-        let schema = results[0].schema();
+        let centroids = index.ivf_model().centroids.as_ref().unwrap();
+        assert!(
+            centroids
+                .values()
+                .as_primitive::<Float16Type>()
+                .values()
+                .iter()
+                .all(|v| v.is_finite() && v.to_f32() > 0.0 && v.to_f32() <= magnitude)
+        );
+
+        let query = Float16Array::from_iter_values(repeat_n(f16::from_f32(0.5 * magnitude), DIM));
+        let results = dataset
+            .scan()
+            .with_row_id()
+            .nearest("vector", &query, 5)
+            .unwrap()
+            .minimum_nprobes(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(results.num_rows(), 5);
+        assert!(
+            results["_distance"]
+                .as_primitive::<Float32Type>()
+                .values()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+        let ground_truth = dataset
+            .scan()
+            .with_row_id()
+            .nearest("vector", &query, 5)
+            .unwrap()
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = results[ROW_ID].as_primitive::<UInt64Type>().values();
+        let expected_ids = ground_truth[ROW_ID].as_primitive::<UInt64Type>().values();
+        let recall = ids.iter().filter(|id| expected_ids.contains(id)).count() as f32 / 5.0;
+        assert!(recall >= 0.5, "recall: {recall}");
+        let schema = results.schema();
         let field = schema.field(0);
         let DataType::FixedSizeList(item, _) = field.data_type() else {
             panic!("vector column should remain fixed size list");
@@ -10251,11 +10474,19 @@ mod tests {
             .unwrap();
 
         // Reset IO stats after index creation
-        dataset.object_store.as_ref().io_stats_incremental();
+        dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
 
         // Prewarm should perform IO to load all partitions into cache
         dataset.prewarm_index("my_idx").await.unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert!(
             stats.read_iops > 0,
             "prewarm should have read from disk, but read_iops was 0"
@@ -10272,7 +10503,11 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert_io_eq!(
             stats,
             read_iops,
@@ -10282,7 +10517,11 @@ mod tests {
 
         // Second prewarm should not need IO (already cached)
         dataset.prewarm_index("my_idx").await.unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
     }
 
@@ -10404,11 +10643,19 @@ mod tests {
             .clone();
 
         // Reset IO stats after migration and sampling.
-        dataset.object_store.as_ref().io_stats_incremental();
+        dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
 
         // Prewarm should perform IO to load all index deltas into cache.
         dataset.prewarm_index("vector_idx").await.unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert!(
             stats.read_iops > 0,
             "prewarm should have read from disk, but read_iops was 0"
@@ -10424,7 +10671,11 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert_io_eq!(
             stats,
             read_iops,
@@ -10434,7 +10685,11 @@ mod tests {
 
         // Second prewarm should not need IO (already cached).
         dataset.prewarm_index("vector_idx").await.unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
     }
 }

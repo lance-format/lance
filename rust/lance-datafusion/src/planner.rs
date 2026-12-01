@@ -458,6 +458,10 @@ impl Planner {
             BinaryOperator::Or => Operator::Or,
             BinaryOperator::PGBitwiseShiftLeft => Operator::BitwiseShiftLeft,
             BinaryOperator::PGBitwiseShiftRight => Operator::BitwiseShiftRight,
+            BinaryOperator::PGRegexMatch => Operator::RegexMatch,
+            BinaryOperator::PGRegexIMatch => Operator::RegexIMatch,
+            BinaryOperator::PGRegexNotMatch => Operator::RegexNotMatch,
+            BinaryOperator::PGRegexNotIMatch => Operator::RegexNotIMatch,
             _ => {
                 return Err(Error::invalid_input(format!(
                     "Operator {op} is not supported"
@@ -1210,7 +1214,7 @@ impl Planner {
     /// Note: the returned expression must be passed through `optimize_expr()`
     /// before being passed to `create_physical_expr()`.
     pub fn parse_filter(&self, filter: &str) -> Result<Expr> {
-        let schema = Schema::try_from(self.schema.as_ref())?;
+        let schema = Schema::try_from_arrow_without_primary_key_validation(self.schema.as_ref())?;
         self.parse_filter_with_schema(filter, &schema)
     }
 
@@ -1275,7 +1279,7 @@ impl Planner {
         // Parse as SQL expression
         let ast_expr = parse_sql_expr(expr)?;
         let expr = self.parse_sql_expr(&ast_expr)?;
-        let schema = Schema::try_from(self.schema.as_ref())?;
+        let schema = Schema::try_from_arrow_without_primary_key_validation(self.schema.as_ref())?;
         let resolved = resolve_expr(&expr, &schema)?;
         Ok(resolved)
     }
@@ -1469,6 +1473,7 @@ mod tests {
         prelude::{array_element, get_field},
     };
     use datafusion_functions::core::expr_ext::FieldAccessor;
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
     use rstest::rstest;
 
     /// Literal spellings the planner has no mapping for, such as placeholders
@@ -2283,6 +2288,29 @@ mod tests {
         assert_eq!(
             predicates.into_array(batch.num_rows()).unwrap().as_ref(),
             &BooleanArray::from(vec![Some(true), Some(false), None, None])
+        );
+    }
+
+    #[rstest]
+    #[case::nullable_key(true, false)]
+    #[case::nullable_ancestor(false, true)]
+    fn test_plan_expression_with_nullable_primary_key(
+        #[case] is_key_nullable: bool,
+        #[case] is_ancestor_nullable: bool,
+    ) {
+        let key = Field::new("id", DataType::Utf8, is_key_nullable)
+            .with_metadata([(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())].into());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "info",
+            DataType::Struct(Fields::from(vec![key])),
+            is_ancestor_nullable,
+        )]));
+        let planner = Planner::new(schema);
+        let key_expr = get_field(col("info"), "id");
+        assert_eq!(planner.parse_expr("info.id").unwrap(), key_expr);
+        assert_eq!(
+            planner.parse_filter("info.id = 'a'").unwrap(),
+            key_expr.eq(lit("a"))
         );
     }
 
@@ -3579,20 +3607,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_columns_in_expr() {
+    #[rstest]
+    #[case::plain("st", "st.s1", "st.st.s2")]
+    #[case::backtick("st`x", "`st``x`.s1", "`st``x`.st.s2")]
+    fn test_columns_in_expr(#[case] root: &str, #[case] child: &str, #[case] nested: &str) {
         let expr = col("s0").gt(lit("value")).and(
-            col("st")
+            Expr::Column(Column::from_name(root))
                 .field("st")
                 .field("s2")
                 .eq(lit("value"))
-                .or(col("st")
+                .or(Expr::Column(Column::from_name(root))
                     .field("s1")
                     .in_list(vec![lit("value 1"), lit("value 2")], false)),
         );
 
         let columns = Planner::column_names_in_expr(&expr);
-        assert_eq!(columns, vec!["s0", "st.s1", "st.st.s2"]);
+        let mut expected = vec!["s0", child, nested];
+        expected.sort_unstable();
+        assert_eq!(columns, expected);
     }
 
     #[test]
@@ -3781,6 +3813,35 @@ mod tests {
         let expr = planner.parse_filter(filter).unwrap();
         let physical_expr = planner.create_physical_expr(&expr).unwrap();
         let result = physical_expr.evaluate(&batch).unwrap();
+
+        assert_eq!(
+            result.into_array(batch.num_rows()).unwrap().as_ref(),
+            &BooleanArray::from(expected.to_vec())
+        );
+    }
+
+    #[rstest]
+    #[case::matches("name ~ 'e[12]'", [Some(false), Some(true), Some(false), None])]
+    #[case::imatches("name ~* 'e[12]'", [Some(false), Some(true), Some(true), None])]
+    #[case::not_matches("name !~ 'e[12]'", [Some(true), Some(false), Some(true), None])]
+    #[case::not_imatches("name !~* 'e[12]'", [Some(true), Some(false), Some(false), None])]
+    #[case::negated("NOT name ~ 'e[12]'", [Some(true), Some(false), Some(true), None])]
+    fn test_regex_operators(#[case] filter: &str, #[case] expected: [Option<bool>; 4]) {
+        let batch = arrow_array::record_batch!((
+            "name",
+            Utf8,
+            [Some("name0"), Some("name1"), Some("NAME2"), None]
+        ))
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_filter(filter).unwrap())
+            .unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap();
 
         assert_eq!(
             result.into_array(batch.num_rows()).unwrap().as_ref(),

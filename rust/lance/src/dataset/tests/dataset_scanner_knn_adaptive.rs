@@ -258,6 +258,37 @@ async fn test_batch_knn_adaptive_nprobes_matches_single(
     }
 }
 
+#[tokio::test]
+async fn test_rq_batch_probe_routing_with_filtered_deletions() {
+    let mut dataset = adaptive_batch_dataset("IVF_RQ", false, MetricType::L2).await;
+    let values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(values[..2 * ADAPTIVE_DIM].to_vec()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    dataset.delete("i = 3").await.unwrap();
+
+    for minimum in [1, 16] {
+        let mut scan = dataset.scan();
+        configure_adaptive_scan(&mut scan, &queries, 10, Some("i < 8"), Some(16), true);
+        scan.minimum_nprobes(minimum).query_parallelism(1).refine(1);
+        let plan = scan.explain_plan(false).await.unwrap();
+        let fixed = minimum == 16;
+        assert_eq!(plan.contains("ANNIvfBatch"), fixed, "{plan}");
+        assert_eq!(plan.contains("ANNSubIndex"), !fixed, "{plan}");
+
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), 14);
+        for query_index in 0..2 {
+            let rows = rows_for_query(&batch, query_index);
+            let mut ids = rows["i"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, [0, 1, 2, 4, 5, 6, 7]);
+        }
+    }
+}
+
 /// Distance ranges are applied while scoring each partition, so with adaptive
 /// probing a narrow range leaves queries short of `k` rows and sends them into
 /// late search. The shared node must still return the single-query rows.
@@ -309,6 +340,80 @@ async fn test_batch_knn_adaptive_distance_range_matches_single(
             single[DIST_COL].as_primitive::<Float32Type>().values(),
             "{index_type} {range:?} {filter:?} query {query_index}: distances must match"
         );
+    }
+}
+
+/// When the prefilter allows `k` rows or fewer, late search can return the
+/// allowed rows it has not reached at an infinite distance instead of probing
+/// further. Those rows are never scored, so a distance range cannot drop them,
+/// and a query with a range must probe for them instead.
+#[rstest]
+#[case::upper_bound(None, Some(0.01))]
+#[case::lower_bound(Some(0.5), None)]
+#[tokio::test]
+async fn test_knn_adaptive_fewer_than_k_match_keeps_distance_range(
+    #[case] lower: Option<f32>,
+    #[case] upper: Option<f32>,
+    #[values(false, true)] is_batch: bool,
+) {
+    let dataset = adaptive_batch_dataset("IVF_FLAT", false, MetricType::L2).await;
+    let query_values = adaptive_batch_queries(&dataset).await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 10;
+    // Only 5 rows match, fewer than k.
+    let filter = Some("i < 5");
+
+    let batch = if is_batch {
+        let mut scan = dataset.scan();
+        configure_adaptive_scan(&mut scan, &queries, k, filter, None, true);
+        scan.distance_range(lower, upper);
+        Some(scan.try_into_batch().await.unwrap())
+    } else {
+        None
+    };
+
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let query = Float32Array::from(
+            query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+        );
+        let indexed = match &batch {
+            Some(batch) => rows_for_query(batch, query_index),
+            None => {
+                let mut scan = dataset.scan();
+                configure_adaptive_scan(&mut scan, &query, k, filter, None, true);
+                scan.distance_range(lower, upper);
+                scan.try_into_batch().await.unwrap()
+            }
+        };
+        let mut flat_scan = dataset.scan();
+        configure_adaptive_scan(&mut flat_scan, &query, k, filter, None, false);
+        flat_scan.distance_range(lower, upper);
+        let flat = flat_scan.try_into_batch().await.unwrap();
+
+        let rows = |batch: &RecordBatch| {
+            let mut rows = batch["i"].as_primitive::<Int32Type>().values().to_vec();
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(
+            rows(&indexed),
+            rows(&flat),
+            "{lower:?}..{upper:?} batch={is_batch} query {query_index}: \
+             indexed rows must match a flat search, got distances {:?}",
+            indexed[DIST_COL].as_primitive::<Float32Type>().values()
+        );
+        for distance in indexed[DIST_COL].as_primitive::<Float32Type>().values() {
+            assert!(
+                lower.is_none_or(|lower| *distance >= lower)
+                    && upper.is_none_or(|upper| *distance < upper),
+                "{lower:?}..{upper:?} batch={is_batch} query {query_index}: \
+                 distance {distance} is outside the range"
+            );
+        }
     }
 }
 

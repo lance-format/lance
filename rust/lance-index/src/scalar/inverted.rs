@@ -24,6 +24,8 @@ mod wand;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_index_core::remapping::BatchRowIdRemapper;
+use lance_table::format::IndexDetailsType;
+use prost::Message;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
@@ -32,10 +34,13 @@ use async_trait::async_trait;
 pub use builder::InvertedIndexBuilder;
 pub use combined::{
     CombinedCorpusStats, CombinedFieldColumn, FlatFieldStats, build_combined_bm25_scorer,
-    combined_fields_search, flat_combined_fields_search_stream, validate_combined_tokenizers,
+    build_combined_bm25_scorer_from_totals, collect_flat_combined_field_stats,
+    combined_fields_search, flat_combined_fields_search_stream,
+    flat_combined_fields_search_with_scorer_stream, validate_combined_tokenizers,
 };
 pub use compound::{
     PreparedFtsGlobalStatistics, PreparedFtsQueryLeaf, compound_search,
+    compound_search_prepared_leaves, compound_search_prepared_leaves_with_score_floor,
     compound_search_prepared_match, compound_search_prepared_match_with_score_floor,
     compound_search_with_base_scorer, compound_search_with_base_scorer_and_score_floor,
     exclusive_scaled_score_floor, materialized_compound_top_k, prepare_fts_global_statistics,
@@ -642,9 +647,9 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
     fn new_query_parser(
         &self,
         index_name: String,
-        _index_details: &prost_types::Any,
+        index_details: &prost_types::Any,
     ) -> Option<Box<dyn ScalarQueryParser>> {
-        let Ok(index_details) = _index_details.to_msg::<pbold::InvertedIndexDetails>() else {
+        let Ok(index_details) = decode_inverted_details(index_details) else {
             return None;
         };
 
@@ -672,7 +677,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let index = InvertedIndex::load(index_store, frag_reuse_index, cache).await?;
-        let details = index_details.to_msg::<pbold::InvertedIndexDetails>()?;
+        let details = decode_inverted_details(index_details)?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
         if physical_granularity != expected_granularity {
@@ -697,7 +702,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
     ) -> Result<Arc<dyn ScalarIndex>> {
         let index =
             InvertedIndex::load_with_remapping(index_store, frag_reuse_index, cache).await?;
-        let details = index_details.to_msg::<pbold::InvertedIndexDetails>()?;
+        let details = decode_inverted_details(index_details)?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
         if physical_granularity != expected_granularity {
@@ -800,10 +805,27 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
     }
 
     fn details_as_json(&self, details: &prost_types::Any) -> Result<serde_json::Value> {
-        let index_details = details.to_msg::<pbold::InvertedIndexDetails>()?;
+        let index_details = decode_inverted_details(details)?;
         let index_params = InvertedIndexParams::try_from(&index_details)?;
         Ok(index_params.to_details_json()?)
     }
+}
+
+/// Whether the URL identifies a registered inverted index details message.
+pub fn is_inverted_details_type(type_url: &str) -> bool {
+    IndexDetailsType::from_url(type_url) == Some(IndexDetailsType::Inverted)
+}
+
+fn decode_inverted_details(details: &prost_types::Any) -> Result<pbold::InvertedIndexDetails> {
+    if !is_inverted_details_type(&details.type_url) {
+        return Err(Error::invalid_input(format!(
+            "Unrecognized inverted index details type {}",
+            details.type_url
+        )));
+    }
+    Ok(pbold::InvertedIndexDetails::decode(
+        details.value.as_slice(),
+    )?)
 }
 
 #[cfg(test)]

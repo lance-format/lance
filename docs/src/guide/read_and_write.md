@@ -543,6 +543,45 @@ for batch in ds.to_batches(columns=["image"], filter="label = 10"):
 Unsurprisingly, `lance.LanceDataset.to_batches` takes the same parameters
 as `lance.LanceDataset.to_table` function.
 
+### Count matches while reading a page in Rust
+
+Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
+and the number of matching rows. Both refer to the same dataset version.
+The count covers distinct visible rows before projection, offset and limit.
+For example, a page past the end can be empty and still report a positive total.
+
+```rust
+use std::num::NonZeroU64;
+use futures::TryStreamExt;
+use lance::dataset::scanner::{MetadataRequest, TrackTotalHits};
+
+let cap = NonZeroU64::new(10_000).unwrap();
+let request = MetadataRequest::new().track_total_hits(TrackTotalHits::UpTo(cap));
+let mut page = ds.scan()
+    .filter("label = 2")?
+    .limit(Some(20), Some(100))?
+    .try_into_stream_with_metadata(request)
+    .await?;
+
+while let Some(batch) = page.try_next().await? {
+    compute_on_batch(batch);
+}
+if let Some(hits) = page.metadata()?.total_hits {
+    println!("{} {}", hits.relation.as_str(), hits.value);
+}
+```
+
+With this cap, 9,999 matches produce `eq 9999`. A count of 10,000 or more
+produces `gte 10000`. Use `TrackTotalHits::Exact` for a full count. Tracking
+defaults to `Off`. Explicit counts support scalar scans with deterministic
+filters and single-column row-level full-text term or positive OR searches.
+An unsupported query returns `UnsupportedMetadata` when opening the stream.
+
+Batches arrive as the data plan produces them. The final poll drives remaining
+count work and can still return an error after the last batch. `metadata()`
+returns immediately with `Pending` until successful EOF or a terminal error.
+Closing or dropping an unfinished stream cancels remaining work.
+
 ### Filter push-down
 
 Lance embraces the utilization of standard SQL expressions as predicates for dataset filtering.
@@ -558,6 +597,7 @@ Currently, Lance supports a growing list of expressions.
 * `IN`
 * `LIKE`, `NOT LIKE`
 * `regexp_match(column, pattern)`
+* `~`, `~*`, `!~`, `!~*` (regular-expression match, `*` for case-insensitive)
 * `any_element(list_column, 'predicate')` (experimental), see [below](#filtering-on-elements-of-a-list-of-structs)
 * `CAST`
 
@@ -949,9 +989,10 @@ Existing cleanup calls and defaults continue to work. The single-window shorthan
 `older_than=timedelta(days=7), keep_one=KeepOne(timedelta(days=1), timedelta(days=2))`
 is also supported. Do not combine `policy` with `older_than` or `keep_one`.
 
-Rust uses `cleanup::retention::CleanupPolicy::new(Vec<CleanupRule>)` through
-`.with_retention_policy(...)`; the legacy `cleanup::CleanupPolicy` remains
-available for version and file-cleanup filters. Java accepts
+Rust uses `cleanup::RetentionPolicy::new(Vec<CleanupRule>)` through
+`.with_retention_policy(...)`; the old `cleanup::retention::CleanupPolicy`
+name remains as a deprecated alias. The dataset-level `cleanup::CleanupPolicy`
+remains available for version and file-cleanup filters. Java accepts
 `dataset.cleanup(new CleanupPolicy(rules))`, using
 `CleanupRule.keepOne(perInterval, olderThan)` and
 `CleanupRule.removeAll(olderThan)`. Existing native policy filters still apply.
@@ -1110,6 +1151,14 @@ write path entirely, avoiding any impact to write latency, but requires setting
 up and maintaining additional infrastructure.
 
 ## Choosing a data file version
+
+When writing 2.2 files, Lance can try a bounded dictionary for scalar pages
+whose sample contains repeats but predicts too many distinct values. This can
+reduce the size of interleaved categorical and numeric columns. The writer
+limits each extra attempt to 16,384 entries and 512 KiB of distinct value data,
+with up to four simultaneous attempts per process. Set
+`LANCE_ENCODING_BOUNDED_DICT=0` in each writer process to skip these extra
+attempts. Existing files use the encoding selected when they were written.
 
 `data_storage_version` selects the format of newly written data files. For an
 existing V2 dataset, an operation can select `"2.0"`, `"2.1"`, `"2.2"`, or `"2.3"`

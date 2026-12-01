@@ -10,7 +10,7 @@
 //! is needed in the encoding description.
 
 use arrow_array::OffsetSizeTrait;
-use arrow_buffer::ToByteSlice;
+use arrow_buffer::{ArrowNativeType, ScalarBuffer, ToByteSlice};
 use byteorder::{ByteOrder, LittleEndian};
 use prost::Message;
 
@@ -317,7 +317,7 @@ fn serialized_variable_cost(
 }
 
 // Compare complete layouts, including value-buffer alignment. Pricing offsets
-// alone can select Delta(Flat) just for omitting its first offset, then lose all
+// alone can select MonotonicDelta(Flat) just for omitting its first offset, then lose all
 // those bytes again to the second buffer's header and padding.
 fn offset_layout_costs<N: OffsetSizeTrait>(
     offsets: &[N],
@@ -642,6 +642,9 @@ enum BinaryMiniBlockLayout {
     },
 }
 
+mod range_read;
+pub use range_read::{BinaryValueLocation, PreparedBinaryValue};
+
 impl BinaryMiniBlockDecompressor {
     pub fn new(bits_per_offset: u8) -> Result<Self> {
         if !matches!(bits_per_offset, 32 | 64) {
@@ -867,6 +870,99 @@ fn chunk_offset_violation_error<T: Copy + Into<u64>>(offsets: &[T], chunk_len: u
     )
 }
 
+/// Read and validate chunk-relative offsets for a whole chunk or a decoded prefix.
+fn checked_legacy_offsets<T: ArrowNativeType + Into<u64> + Ord>(
+    data: &LanceBuffer,
+    num_values: u64,
+) -> Result<ScalarBuffer<T>> {
+    let width = size_of::<T>();
+    if !data.len().is_multiple_of(width) {
+        return Err(Error::corrupt_file_named(
+            "binary mini-block",
+            format!(
+                "chunk size {} is not a multiple of the {width}-byte offset width",
+                data.len()
+            ),
+        ));
+    }
+    let count = usize::try_from(num_values)
+        .ok()
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| {
+            Error::corrupt_file_named(
+                "binary mini-block",
+                format!("cannot decode {num_values} values from a single chunk"),
+            )
+        })?;
+    if data.len() / width < count {
+        return Err(Error::corrupt_file_named(
+            "binary mini-block",
+            format!(
+                "chunk of {} bytes holds {} offsets but decoding {num_values} values requires {count}",
+                data.len(),
+                data.len() / width
+            ),
+        ));
+    }
+    let table_bytes = count * width;
+    let offsets = data
+        .slice_with_length(0, table_bytes)
+        .borrow_to_typed_slice::<T>();
+    let first: u64 = offsets[0].into();
+    // A prefix read can leave other offsets between the prefix and the values.
+    if first < table_bytes as u64 {
+        return Err(Error::corrupt_file_named(
+            "binary mini-block",
+            format!(
+                "value region starts at offset {first} which overlaps the {count} requested offsets ({table_bytes} bytes)"
+            ),
+        ));
+    }
+    let mut previous = offsets[0];
+    let mut is_monotonic = true;
+    for &offset in &offsets[1..] {
+        is_monotonic &= previous <= offset;
+        previous = offset;
+    }
+    let last: u64 = previous.into();
+    if !is_monotonic || last > data.len() as u64 {
+        return Err(chunk_offset_violation_error(&offsets, data.len()));
+    }
+    Ok(offsets)
+}
+
+impl BinaryMiniBlockDecompressor {
+    /// Width evidence for a complete raw Flat32 chunk, including its alignment padding.
+    pub(crate) fn observed_widths_fit(
+        &self,
+        data: &LanceBuffer,
+        num_values: u64,
+        limit: usize,
+    ) -> Option<bool> {
+        if !matches!(
+            self.layout,
+            BinaryMiniBlockLayout::Legacy {
+                bits_per_offset: 32
+            }
+        ) || num_values == 0
+        {
+            return None;
+        }
+        let offsets = checked_legacy_offsets::<u32>(data, num_values).ok()?;
+        if offsets[0] as usize != std::mem::size_of_val(offsets.as_ref())
+            || data.len() - *offsets.last()? as usize
+                >= crate::encodings::logical::primitive::MINIBLOCK_ALIGNMENT
+        {
+            return None;
+        }
+        Some(
+            offsets
+                .windows(2)
+                .all(|pair| (pair[1] - pair[0]) as usize <= limit),
+        )
+    }
+}
+
 impl MiniBlockDecompressor for BinaryMiniBlockDecompressor {
     fn num_buffers(&self) -> usize {
         match self.layout {
@@ -979,74 +1075,13 @@ impl MiniBlockDecompressor for BinaryMiniBlockDecompressor {
         }
         let data = data.into_iter().next().expect("buffer count was checked");
 
-        let bytes_per_offset = bits_per_offset as usize / 8;
-        if !data.len().is_multiple_of(bytes_per_offset) {
-            return Err(Error::corrupt_file_named(
-                "binary mini-block",
-                format!(
-                    "chunk size {} is not a multiple of the {}-byte offset width",
-                    data.len(),
-                    bytes_per_offset
-                ),
-            ));
-        }
-        let num_offsets = (num_values as usize).checked_add(1).ok_or_else(|| {
-            Error::corrupt_file_named(
-                "binary mini-block",
-                format!("cannot decode {num_values} values from a single chunk"),
-            )
-        })?;
-        if data.len() / bytes_per_offset < num_offsets {
-            return Err(Error::corrupt_file_named(
-                "binary mini-block",
-                format!(
-                    "chunk of {} bytes holds {} offsets but decoding {} values requires {}",
-                    data.len(),
-                    data.len() / bytes_per_offset,
-                    num_values,
-                    num_offsets
-                ),
-            ));
-        }
-
-        // The value region must start past the offsets being decoded, otherwise
-        // the offset table itself aliases into the value bytes.  A lower bound
-        // (not equality) because a prefix read of the chunk legitimately leaves
-        // unrequested offsets between the requested prefix and the values.
-        let min_value_region_start = num_offsets * bytes_per_offset;
-        let value_region_overlap_error = |first: u64| {
-            Error::corrupt_file_named(
-                "binary mini-block",
-                format!(
-                    "value region starts at offset {first} which overlaps the {num_offsets} \
-                     requested offsets ({min_value_region_start} bytes)"
-                ),
-            )
-        };
-
         let sel_start = range.start as usize;
         let sel_end = range.end as usize;
         let selected_values = range.end - range.start;
 
         if bits_per_offset == 64 {
-            let offsets_buffer = data.borrow_to_typed_slice::<u64>();
-            let offsets = &offsets_buffer.as_ref()[..num_offsets];
-
-            let first = offsets[0];
-            if first < min_value_region_start as u64 {
-                return Err(value_region_overlap_error(first));
-            }
-            let mut previous = first;
-            let mut is_monotonic = true;
-            for &offset in &offsets[1..] {
-                is_monotonic &= previous <= offset;
-                previous = offset;
-            }
-            let last = offsets[num_offsets - 1];
-            if !is_monotonic || last as usize > data.len() {
-                return Err(chunk_offset_violation_error(offsets, data.len()));
-            }
-
+            let offsets_buffer = checked_legacy_offsets::<u64>(&data, num_values)?;
+            let offsets = offsets_buffer.as_ref();
             let sub_first = offsets[sel_start];
             let sub_last = offsets[sel_end];
             if sub_last - sub_first > i64::MAX as u64 {
@@ -1072,24 +1107,8 @@ impl MiniBlockDecompressor for BinaryMiniBlockDecompressor {
                 block_info: BlockInfo::new(),
             }))
         } else {
-            let offsets_buffer = data.borrow_to_typed_slice::<u32>();
-            let offsets = &offsets_buffer.as_ref()[..num_offsets];
-
-            let first = offsets[0];
-            if (first as u64) < min_value_region_start as u64 {
-                return Err(value_region_overlap_error(first as u64));
-            }
-            let mut previous = first;
-            let mut is_monotonic = true;
-            for &offset in &offsets[1..] {
-                is_monotonic &= previous <= offset;
-                previous = offset;
-            }
-            let last = offsets[num_offsets - 1];
-            if !is_monotonic || last as usize > data.len() {
-                return Err(chunk_offset_violation_error(offsets, data.len()));
-            }
-
+            let offsets_buffer = checked_legacy_offsets::<u32>(&data, num_values)?;
+            let offsets = offsets_buffer.as_ref();
             let sub_first = offsets[sel_start];
             let sub_last = offsets[sel_end];
             if sub_last - sub_first > i32::MAX as u32 {
@@ -1537,7 +1556,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_offsets_use_delta_payload() {
+    fn generic_offsets_use_monotonic_delta_payload() {
         let lengths = (0..4_096)
             .map(|index| [1_usize, 7, 2, 5][index % 4])
             .collect::<Vec<_>>();
@@ -1559,7 +1578,7 @@ mod tests {
                 .offsets
                 .as_deref()
                 .and_then(|offsets| offsets.compression.as_ref()),
-            Some(Compression::Delta(_))
+            Some(Compression::MonotonicDelta(_))
         ));
         assert_eq!(compressed.data.len(), 2);
         assert!(
@@ -1694,7 +1713,7 @@ mod tests {
 
     #[rstest]
     #[case::range([16_usize; 4], "range")]
-    #[case::delta([4_usize, 10, 5, 8], "delta")]
+    #[case::monotonic_delta([4_usize, 10, 5, 8], "monotonic_delta")]
     #[test_log::test(tokio::test)]
     async fn generic_offsets_support_scan_range_take(
         #[case] lengths: [usize; 4],
