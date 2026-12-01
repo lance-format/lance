@@ -32,7 +32,8 @@ use tokio::sync::Notify;
 
 /// Identifies the query a reader belongs to. It holds the object that
 /// identifies the query, so no other query can take its place while a reader
-/// of it is alive.
+/// of it is alive. Internal to Lance's readers; not part of the stable API.
+#[doc(hidden)]
 #[derive(Clone)]
 pub struct QueryId(Arc<dyn Any + Send + Sync>);
 
@@ -116,14 +117,43 @@ impl std::fmt::Debug for ReadMemoryBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadMemoryBudget")
             .field("limit", &self.limit)
-            .field("reserved", &self.state.lock().unwrap().reserved)
+            .field("reserved", &self.state.lock().unwrap().reserved())
             .finish()
     }
 }
 
+/// Where the budget's reserved bytes are counted. The admission rules read
+/// the total and add or remove bytes only through it, under the budget's lock,
+/// so another counter, such as one shared with a query engine's memory pool,
+/// can stand in without changing the rules.
+trait ByteCounter: Send {
+    fn total(&self) -> u64;
+    fn add(&mut self, bytes: u64);
+    fn remove(&mut self, bytes: u64);
+}
+
+/// Counts the bytes reserved under this budget alone.
 #[derive(Default)]
+struct LocalCounter {
+    bytes: u64,
+}
+
+impl ByteCounter for LocalCounter {
+    fn total(&self) -> u64 {
+        self.bytes
+    }
+
+    fn add(&mut self, bytes: u64) {
+        self.bytes += bytes;
+    }
+
+    fn remove(&mut self, bytes: u64) {
+        self.bytes -= bytes;
+    }
+}
+
 struct BudgetState {
-    reserved: u64,
+    counter: Box<dyn ByteCounter>,
     peak_reserved: u64,
     /// The query holding the overdraft and the number of its reservations it covers.
     overdraft: Option<(QueryId, usize)>,
@@ -136,6 +166,19 @@ struct BudgetState {
     waiters: usize,
 }
 
+impl Default for BudgetState {
+    fn default() -> Self {
+        Self {
+            counter: Box::new(LocalCounter::default()),
+            peak_reserved: 0,
+            overdraft: None,
+            stuck: VecDeque::new(),
+            next_stuck_id: 0,
+            waiters: 0,
+        }
+    }
+}
+
 struct StuckReader {
     id: u64,
     query: QueryId,
@@ -146,7 +189,7 @@ impl BudgetState {
     /// Whether a unit of `bytes` of `query`'s reader holding nothing can be
     /// admitted now: under the limit, or through the overdraft.
     fn admits_first_unit(&self, limit: u64, query: &QueryId, bytes: u64) -> bool {
-        self.reserved.saturating_add(bytes) <= limit
+        self.reserved().saturating_add(bytes) <= limit
             || self
                 .overdraft
                 .as_ref()
@@ -180,9 +223,17 @@ impl BudgetState {
         self.overdraft = Some((query.clone(), covered + 1));
     }
 
+    fn reserved(&self) -> u64 {
+        self.counter.total()
+    }
+
     fn add(&mut self, bytes: u64) {
-        self.reserved += bytes;
-        self.peak_reserved = self.peak_reserved.max(self.reserved);
+        self.counter.add(bytes);
+        self.peak_reserved = self.peak_reserved.max(self.reserved());
+    }
+
+    fn remove(&mut self, bytes: u64) {
+        self.counter.remove(bytes);
     }
 }
 
@@ -214,7 +265,7 @@ impl ReadMemoryBudget {
     /// the peak of one stretch of work.
     pub fn reset_peak(&self) {
         let mut state = self.state.lock().unwrap();
-        state.peak_reserved = state.reserved;
+        state.peak_reserved = state.reserved();
     }
 
     /// Splits reads into chunks of about `1 / chunks_per_limit` of the limit
@@ -232,17 +283,20 @@ impl ReadMemoryBudget {
     }
 
     /// The size reads are split into, counting what they load and decode.
+    #[doc(hidden)]
     pub fn chunk_bytes(&self) -> u64 {
         (self.limit / self.chunks_per_limit).max(MIN_CHUNK_BYTES)
     }
 
     /// Bytes currently reserved by readers.
+    #[doc(hidden)]
     pub fn reserved_bytes(&self) -> u64 {
-        self.state.lock().unwrap().reserved
+        self.state.lock().unwrap().reserved()
     }
 
     /// A reader of `query`. Each independent stream of reads (for example one
     /// scan) needs its own reader.
+    #[doc(hidden)]
     pub fn reader(self: &Arc<Self>, query: QueryId) -> BudgetReader {
         BudgetReader(Arc::new(ReaderState {
             budget: self.clone(),
@@ -284,7 +338,9 @@ impl ReaderQueue {
     }
 }
 
-/// One stream of reads drawing on a [`ReadMemoryBudget`].
+/// One stream of reads drawing on a [`ReadMemoryBudget`]. Internal to Lance's
+/// readers; not part of the stable API.
+#[doc(hidden)]
 #[derive(Clone)]
 pub struct BudgetReader(Arc<ReaderState>);
 
@@ -363,7 +419,9 @@ impl BudgetReader {
     }
 }
 
-/// A queued request for a unit of work's memory.
+/// A queued request for a unit of work's memory. Internal to Lance's readers;
+/// not part of the stable API.
+#[doc(hidden)]
 pub struct Admission {
     reader: BudgetReader,
     ticket: u64,
@@ -403,7 +461,7 @@ impl Admission {
                 if let Some(sized) = sized {
                     bytes = sized;
                 }
-                let total = state.reserved.saturating_add(bytes);
+                let total = state.reserved().saturating_add(bytes);
                 let grant = if sized.is_none() {
                     None
                 } else if queue.held == 0 {
@@ -487,7 +545,7 @@ impl Admission {
                      {} of {} bytes reserved, this reader holds {held}, {} readers holding \
                      nothing are waiting, overdraft held by {}",
                     since.elapsed(),
-                    state.reserved,
+                    state.reserved(),
                     budget.limit,
                     state.stuck.len(),
                     match &state.overdraft {
@@ -536,7 +594,9 @@ impl Drop for Admission {
     }
 }
 
-/// Memory reserved by a reader; released when dropped.
+/// Memory reserved by a reader; released when dropped. Internal to Lance's
+/// readers; not part of the stable API.
+#[doc(hidden)]
 pub struct Reservation {
     reader: BudgetReader,
     // Only changed under the budget's state lock.
@@ -558,7 +618,7 @@ impl Reservation {
         let mut queue = reader.0.queue.lock().unwrap();
         let moved = self.bytes().saturating_sub(keep).min(bytes);
         self.bytes.fetch_sub(moved, Ordering::Relaxed);
-        state.reserved -= moved;
+        state.remove(moved);
         queue.held -= moved;
         reader.reserve_locked(&mut state, &mut queue, bytes, self.overdraft)
     }
@@ -570,7 +630,7 @@ impl Reservation {
         let mut state = reader.budget.state.lock().unwrap();
         let mut queue = reader.queue.lock().unwrap();
         let old = self.bytes.swap(bytes, Ordering::Relaxed);
-        state.reserved -= old;
+        state.remove(old);
         state.add(bytes);
         queue.held = queue.held - old + bytes;
         if bytes > old {
@@ -608,7 +668,7 @@ impl Drop for Reservation {
         let reader = &self.reader.0;
         let mut state = reader.budget.state.lock().unwrap();
         let bytes = self.bytes.load(Ordering::Relaxed);
-        state.reserved -= bytes;
+        state.remove(bytes);
         reader.queue.lock().unwrap().held -= bytes;
         if self.overdraft {
             state.overdraft = match state.overdraft.take() {
