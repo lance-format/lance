@@ -161,12 +161,10 @@ impl TryFrom<pb_actions::AssertCellsUnchanged> for AssertCellsUnchanged {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::transaction::action::Action;
     use crate::transaction::action::SelectedRows;
     use crate::transaction::action::test_support::{apply, backed_manifest};
     use arrow_schema::{DataType, Field as ArrowField, Fields};
-
     use rstest::rstest;
     use std::sync::Arc;
 

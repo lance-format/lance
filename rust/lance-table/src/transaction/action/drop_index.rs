@@ -90,7 +90,6 @@ mod tests {
     use crate::transaction::action::{Action, CompositeOperation, UserStep};
     use crate::transaction::test_support::{default_build_config, sample_index_metadata};
     use crate::transaction::{Operation, ReadVersionState, Transaction};
-
     use rstest::rstest;
 
     fn drop_index(name: &str) -> Action {

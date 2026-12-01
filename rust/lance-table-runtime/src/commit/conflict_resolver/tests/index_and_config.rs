@@ -569,7 +569,6 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
             reuse: Default::default(),
 
             staged_replay: false,
-
             footprint_basis: Default::default(),
         };
         // Disjoint from the rewritten fragment, so this only exercises the
@@ -699,7 +698,7 @@ async fn assert_conflict(dataset: &Table, a: Transaction, b: Transaction, expect
 }
 
 #[tokio::test]
-async fn test_action_txns_on_disjoint_coordinates_do_not_conflict() {
+async fn test_action_txns_on_disjoint_parts_do_not_conflict() {
     let dataset = test_dataset(10, 2).await;
     assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(1, 0), false).await;
     assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(0, 1), false).await;

@@ -35,7 +35,6 @@ use crate::format::key_existence::KeyExistenceFilter;
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::{Operation, Transaction, UpdateMap};
 use lance_core::datatypes::{Field, Schema};
-
 use roaring::RoaringTreemap;
 use std::collections::HashSet;
 use std::sync::Arc;

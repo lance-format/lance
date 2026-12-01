@@ -4089,7 +4089,7 @@ mod composite {
     }
 
     #[tokio::test]
-    async fn test_two_action_sets_on_disjoint_coordinates_both_commit() {
+    async fn test_two_action_sets_on_disjoint_parts_both_commit() {
         let dataset = Arc::new(test_dataset(false).await);
         let read_version = dataset.version().version;
 

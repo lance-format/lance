@@ -145,12 +145,9 @@ impl TryFrom<pb_actions::AssertUniqueKeys> for AssertUniqueKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::format::key_existence::FilterType;
-
     use crate::transaction::action::Action;
     use crate::transaction::action::test_support::{apply, backed_manifest};
-
     use std::sync::Arc;
 
     fn assertion(key_fields: Vec<FieldRef>, hashes: &[u64]) -> Action {
