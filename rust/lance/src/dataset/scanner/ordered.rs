@@ -656,6 +656,12 @@ mod tests {
     #[case::vector_search(|scanner: &mut Scanner| {
         scanner.nearest("vec", &Float32Array::from(vec![10.0, 10.0]), 30).unwrap();
     })]
+    #[case::vector_search_unordered_results(|scanner: &mut Scanner| {
+        scanner
+            .nearest("vec", &Float32Array::from(vec![10.0, 10.0]), 30)
+            .unwrap()
+            .ordered_results(false);
+    })]
     #[tokio::test]
     async fn test_ordered_read_declines_scan_options(#[case] decline: fn(&mut Scanner)) {
         let dataset = dataset(WriteParams::default()).await;
@@ -777,7 +783,7 @@ mod tests {
         LegacyStorage,
         NewerKeyOverlay,
         MissingIndexFiles,
-        FullTextSearch,
+        FullTextSearch { ordered_results: bool },
         StableRowIdsClaimingAnUpdatedFragment,
     }
 
@@ -836,7 +842,8 @@ mod tests {
             IndexShape::LegacyStorage,
             IndexShape::NewerKeyOverlay,
             IndexShape::MissingIndexFiles,
-            IndexShape::FullTextSearch,
+            IndexShape::FullTextSearch { ordered_results: true },
+            IndexShape::FullTextSearch { ordered_results: false },
             IndexShape::StableRowIdsClaimingAnUpdatedFragment
         )]
         shape: IndexShape,
@@ -932,7 +939,7 @@ mod tests {
                     .unwrap();
                 Dataset::open(tempdir.as_str()).await.unwrap()
             }
-            IndexShape::FullTextSearch => {
+            IndexShape::FullTextSearch { ordered_results } => {
                 let mut dataset = dataset(WriteParams::default()).await;
                 dataset
                     .create_index(
@@ -944,7 +951,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                full_text_query = Some(FullTextSearchQuery::new("even".into()));
+                full_text_query = Some((FullTextSearchQuery::new("even".into()), ordered_results));
                 dataset
             }
             IndexShape::StableRowIdsClaimingAnUpdatedFragment => claim_updated_fragment().await,
@@ -959,8 +966,11 @@ mod tests {
                 .unwrap()
                 .limit(Some(10), None)
                 .unwrap();
-            if let Some(query) = &full_text_query {
-                scanner.full_text_search(query.clone()).unwrap();
+            if let Some((query, ordered_results)) = &full_text_query {
+                scanner
+                    .full_text_search(query.clone())
+                    .unwrap()
+                    .ordered_results(*ordered_results);
             }
         };
         let rows = assert_ordered_read(&dataset, configure, Expect::Sort).await;
