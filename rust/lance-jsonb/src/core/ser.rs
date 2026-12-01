@@ -15,6 +15,7 @@ use serde::ser::SerializeSeq;
 use super::constants::*;
 use super::jentry::JEntry;
 use crate::RawJsonb;
+use crate::constants::enter_container;
 use crate::extension::ExtensionValue;
 use crate::number::Number;
 use crate::value::Object;
@@ -26,15 +27,59 @@ impl Serialize for RawJsonb<'_> {
     where
         S: serde::Serializer,
     {
+        NestedJsonb {
+            raw: *self,
+            depth: 0,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// A `RawJsonb` with the number of containers enclosing it, so that
+/// serializing deeply nested data fails instead of overflowing the stack.
+///
+/// serde takes the elements of a sequence or map as values that implement
+/// `Serialize`, so the depth travels with the value rather than as an
+/// argument.
+struct NestedJsonb<'a> {
+    raw: RawJsonb<'a>,
+    depth: usize,
+}
+
+impl<'a> NestedJsonb<'a> {
+    /// The depth inside this value, which is an array or an object; an error
+    /// once that is deeper than `MAX_NESTING_DEPTH`. The top-level value
+    /// starts at depth 0, so a document nests as deep as the parser accepts.
+    fn entered<S: serde::Serializer>(&self) -> core::result::Result<usize, S::Error> {
+        enter_container(self.depth)
+            .ok_or_else(|| ser::Error::custom("JSONB nested deeper than the limit"))
+    }
+
+    /// The container stored in `payload`, which this value encloses, for a
+    /// value nested at `depth`.
+    fn nested(payload: &'a [u8], depth: usize) -> Self {
+        Self {
+            raw: RawJsonb::new(payload),
+            depth,
+        }
+    }
+}
+
+impl Serialize for NestedJsonb<'_> {
+    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let raw = &self.raw;
         let mut index = 0;
-        let (header_type, header_len) = self
+        let (header_type, header_len) = raw
             .read_header(index)
             .map_err(|e| ser::Error::custom(format!("{e}")))?;
         index += 4;
 
         match header_type {
             SCALAR_CONTAINER_TAG => {
-                let jentry = self
+                let jentry = raw
                     .read_jentry(index)
                     .map_err(|e| ser::Error::custom(format!("{e}")))?;
                 index += 4;
@@ -46,18 +91,23 @@ impl Serialize for RawJsonb<'_> {
                     TRUE_TAG => serializer.serialize_bool(true),
                     FALSE_TAG => serializer.serialize_bool(false),
                     NUMBER_TAG => {
-                        let num = Number::decode(&self.data[payload_start..payload_end])
-                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                        let num =
+                            Number::decode(raw.serialize_payload::<S>(payload_start, payload_end)?)
+                                .map_err(|e| ser::Error::custom(format!("{e}")))?;
                         num.serialize(serializer)
                     }
                     STRING_TAG => {
-                        let s = std::str::from_utf8(&self.data[payload_start..payload_end])
-                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                        let s = std::str::from_utf8(
+                            raw.serialize_payload::<S>(payload_start, payload_end)?,
+                        )
+                        .map_err(|e| ser::Error::custom(format!("{e}")))?;
                         serializer.serialize_str(s)
                     }
                     EXTENSION_TAG => {
-                        let val = ExtensionValue::decode(&self.data[payload_start..payload_end])
-                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                        let val = ExtensionValue::decode(
+                            raw.serialize_payload::<S>(payload_start, payload_end)?,
+                        )
+                        .map_err(|e| ser::Error::custom(format!("{e}")))?;
                         let s = format!("{}", val);
                         serializer.serialize_str(&s)
                     }
@@ -69,11 +119,12 @@ impl Serialize for RawJsonb<'_> {
                 }
             }
             ARRAY_CONTAINER_TAG => {
+                let depth = self.entered::<S>()?;
                 let mut serialize_seq = serializer.serialize_seq(Some(header_len))?;
 
                 let mut payload_start = index + 4 * header_len;
                 for _ in 0..header_len {
-                    let jentry = self
+                    let jentry = raw
                         .read_jentry(index)
                         .map_err(|e| ser::Error::custom(format!("{e}")))?;
                     index += 4;
@@ -84,26 +135,33 @@ impl Serialize for RawJsonb<'_> {
                         TRUE_TAG => serialize_seq.serialize_element(&true)?,
                         FALSE_TAG => serialize_seq.serialize_element(&false)?,
                         NUMBER_TAG => {
-                            let num = Number::decode(&self.data[payload_start..payload_end])
-                                .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                            let num = Number::decode(
+                                raw.serialize_payload::<S>(payload_start, payload_end)?,
+                            )
+                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
                             serialize_seq.serialize_element(&num)?;
                         }
                         STRING_TAG => {
-                            let s = std::str::from_utf8(&self.data[payload_start..payload_end])
-                                .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                            let s = std::str::from_utf8(
+                                raw.serialize_payload::<S>(payload_start, payload_end)?,
+                            )
+                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
                             serialize_seq.serialize_element(&s)?;
                         }
                         EXTENSION_TAG => {
-                            let val =
-                                ExtensionValue::decode(&self.data[payload_start..payload_end])
-                                    .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                            let val = ExtensionValue::decode(
+                                raw.serialize_payload::<S>(payload_start, payload_end)?,
+                            )
+                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
                             let s = format!("{}", val);
                             serialize_seq.serialize_element(&s)?;
                         }
                         CONTAINER_TAG => {
-                            let inner_raw_jsonb =
-                                RawJsonb::new(&self.data[payload_start..payload_end]);
-                            serialize_seq.serialize_element(&inner_raw_jsonb)?;
+                            let inner = NestedJsonb::nested(
+                                raw.serialize_payload::<S>(payload_start, payload_end)?,
+                                depth,
+                            );
+                            serialize_seq.serialize_element(&inner)?;
                         }
                         _ => {
                             return Err(ser::Error::custom("Invalid jsonb".to_string()));
@@ -114,12 +172,13 @@ impl Serialize for RawJsonb<'_> {
                 serialize_seq.end()
             }
             OBJECT_CONTAINER_TAG => {
+                let depth = self.entered::<S>()?;
                 let mut serialize_map = serializer.serialize_map(Some(header_len))?;
 
                 let mut keys = VecDeque::with_capacity(header_len);
                 let mut payload_start = index + 8 * header_len;
                 for _ in 0..header_len {
-                    let jentry = self
+                    let jentry = raw
                         .read_jentry(index)
                         .map_err(|e| ser::Error::custom(format!("{e}")))?;
                     index += 4;
@@ -127,8 +186,10 @@ impl Serialize for RawJsonb<'_> {
                     let payload_end = payload_start + jentry.length as usize;
                     match jentry.type_code {
                         STRING_TAG => {
-                            let s = std::str::from_utf8(&self.data[payload_start..payload_end])
-                                .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                            let s = std::str::from_utf8(
+                                raw.serialize_payload::<S>(payload_start, payload_end)?,
+                            )
+                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
                             keys.push_back(s);
                         }
                         _ => {
@@ -139,7 +200,7 @@ impl Serialize for RawJsonb<'_> {
                 }
 
                 for _ in 0..header_len {
-                    let jentry = self
+                    let jentry = raw
                         .read_jentry(index)
                         .map_err(|e| ser::Error::custom(format!("{e}")))?;
                     index += 4;
@@ -151,26 +212,33 @@ impl Serialize for RawJsonb<'_> {
                         TRUE_TAG => serialize_map.serialize_entry(&k, &true)?,
                         FALSE_TAG => serialize_map.serialize_entry(&k, &false)?,
                         NUMBER_TAG => {
-                            let num = Number::decode(&self.data[payload_start..payload_end])
-                                .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                            let num = Number::decode(
+                                raw.serialize_payload::<S>(payload_start, payload_end)?,
+                            )
+                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
                             serialize_map.serialize_entry(&k, &num)?;
                         }
                         STRING_TAG => {
-                            let s = std::str::from_utf8(&self.data[payload_start..payload_end])
-                                .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                            let s = std::str::from_utf8(
+                                raw.serialize_payload::<S>(payload_start, payload_end)?,
+                            )
+                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
                             serialize_map.serialize_entry(&k, &s)?;
                         }
                         EXTENSION_TAG => {
-                            let val =
-                                ExtensionValue::decode(&self.data[payload_start..payload_end])
-                                    .map_err(|e| ser::Error::custom(format!("{e}")))?;
+                            let val = ExtensionValue::decode(
+                                raw.serialize_payload::<S>(payload_start, payload_end)?,
+                            )
+                            .map_err(|e| ser::Error::custom(format!("{e}")))?;
                             let s = format!("{}", val);
                             serialize_map.serialize_entry(&k, &s)?;
                         }
                         CONTAINER_TAG => {
-                            let inner_raw_jsonb =
-                                RawJsonb::new(&self.data[payload_start..payload_end]);
-                            serialize_map.serialize_entry(&k, &inner_raw_jsonb)?;
+                            let inner = NestedJsonb::nested(
+                                raw.serialize_payload::<S>(payload_start, payload_end)?,
+                                depth,
+                            );
+                            serialize_map.serialize_entry(&k, &inner)?;
                         }
                         _ => {
                             return Err(ser::Error::custom("Invalid jsonb".to_string()));

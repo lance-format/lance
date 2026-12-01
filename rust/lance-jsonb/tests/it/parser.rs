@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use lance_jsonb::{Number, Object, Value, parse_value};
+use lance_jsonb::{Error, Number, Object, OwnedJsonb, Value, parse_value};
 
 fn test_parse_err(errors: &[(&str, &'static str)]) {
     for &(s, err) in errors {
@@ -482,4 +482,43 @@ fn test_parse_object() {
         ("{_test123中文 :6}", Value::Object(obj6)),
     ];
     test_parse_ok(extended_tests);
+}
+
+/// Mirrors the crate's nesting limit. JSON nested deeper is rejected by the
+/// parser instead of overflowing the stack, there and again when the tree is
+/// converted, encoded and dropped.
+const MAX_NESTING_DEPTH: usize = 127;
+
+fn nested_arrays(depth: usize) -> String {
+    format!("{}null{}", "[".repeat(depth), "]".repeat(depth))
+}
+
+fn nested_objects(depth: usize) -> String {
+    format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth))
+}
+
+#[rstest::rstest]
+#[case::arrays(nested_arrays(MAX_NESTING_DEPTH + 1))]
+#[case::objects(nested_objects(MAX_NESTING_DEPTH + 1))]
+#[case::unterminated("[".repeat(MAX_NESTING_DEPTH + 1))]
+#[case::far_too_deep(nested_arrays(50_000))]
+fn test_parse_rejects_nesting_past_the_limit(#[case] json: String) {
+    let error = parse_value(json.as_bytes()).unwrap_err();
+    assert!(matches!(error, Error::Syntax(_, _)), "{error}");
+    assert!(
+        error.to_string().starts_with("recursion limit exceeded"),
+        "{error}"
+    );
+    assert!(json.parse::<OwnedJsonb>().is_err());
+}
+
+#[test]
+fn test_parse_accepts_nesting_up_to_the_limit() {
+    for json in [
+        nested_arrays(MAX_NESTING_DEPTH),
+        nested_objects(MAX_NESTING_DEPTH),
+    ] {
+        let owned = json.parse::<OwnedJsonb>().unwrap();
+        assert_eq!(owned.as_raw().to_string(), json);
+    }
 }

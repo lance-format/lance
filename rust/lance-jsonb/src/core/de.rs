@@ -16,6 +16,7 @@ use serde::de::Visitor;
 use super::constants::*;
 use super::jentry::JEntry;
 use crate::RawJsonb;
+use crate::constants::enter_container;
 use crate::error::Error;
 use crate::error::Result;
 use crate::extension::ExtensionValue;
@@ -28,6 +29,8 @@ pub struct Deserializer<'de> {
     index: usize,
     current_jentry: Option<JEntry>,
     raw: &'de RawJsonb<'de>,
+    /// Number of arrays and objects entered and not left yet
+    depth: usize,
 }
 
 impl<'de> Deserializer<'de> {
@@ -43,6 +46,7 @@ impl<'de> Deserializer<'de> {
             index: 0,
             current_jentry: None,
             raw: raw_jsonb,
+            depth: 0,
         }
     }
 
@@ -52,6 +56,17 @@ impl<'de> Deserializer<'de> {
     /// the `RawJsonb` data, indicating that all data has been processed.
     pub(crate) fn end(&self) -> bool {
         self.index == self.raw.len()
+    }
+
+    /// Counts one more array or object entered, or fails once the nesting
+    /// exceeds `MAX_NESTING_DEPTH`: without a bound, stored bytes nested
+    /// deeply enough overflow the stack in the visitor's recursion.
+    /// An error ends the whole deserialization, so the count only needs
+    /// restoring on success.
+    fn enter_container(&mut self) -> Result<()> {
+        self.depth = enter_container(self.depth)
+            .ok_or_else(|| <Error as de::Error>::custom("JSONB nested deeper than the limit"))?;
+        Ok(())
     }
 
     fn read_header(&mut self) -> Result<(u32, usize)> {
@@ -365,7 +380,10 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 }
                 ARRAY_CONTAINER_TAG => {
                     let jentries = self.read_array_jentries(header_len)?;
-                    visitor.visit_seq(ArrayDeserializer::new(self, jentries))
+                    self.enter_container()?;
+                    let value = visitor.visit_seq(ArrayDeserializer::new(self, jentries));
+                    self.depth -= 1;
+                    value
                 }
                 OBJECT_CONTAINER_TAG => {
                     let (key_jentries, value_jentries) = self.read_object_jentries(header_len)?;
@@ -377,6 +395,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                     let key_payload_offset = self.index;
                     let value_payload_offset = self.index + key_length;
 
+                    self.enter_container()?;
                     let value = visitor.visit_map(ObjectDeserializer::new(
                         self,
                         key_payload_offset,
@@ -384,6 +403,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                         value_payload_offset,
                         value_jentries,
                     ))?;
+                    self.depth -= 1;
                     self.index = origin_index + key_length + value_length;
                     Ok(value)
                 }
@@ -551,7 +571,10 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         match header_type {
             ARRAY_CONTAINER_TAG => {
                 let jentries = self.read_array_jentries(header_len)?;
-                visitor.visit_seq(ArrayDeserializer::new(self, jentries))
+                self.enter_container()?;
+                let value = visitor.visit_seq(ArrayDeserializer::new(self, jentries));
+                self.depth -= 1;
+                value
             }
             SCALAR_CONTAINER_TAG | OBJECT_CONTAINER_TAG => Err(Error::UnexpectedType),
             _ => Err(Error::InvalidJsonb),
@@ -592,6 +615,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 let key_payload_offset = self.index;
                 let value_payload_offset = self.index + key_length;
 
+                self.enter_container()?;
                 let value = visitor.visit_map(ObjectDeserializer::new(
                     self,
                     key_payload_offset,
@@ -599,6 +623,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                     value_payload_offset,
                     value_jentries,
                 ))?;
+                self.depth -= 1;
                 self.index = origin_index + key_length + value_length;
                 Ok(value)
             }
@@ -850,7 +875,10 @@ impl<'de> de::VariantAccess<'de> for EnumDeserializer<'_, 'de> {
             match header_type {
                 ARRAY_CONTAINER_TAG => {
                     let jentries = self.de.read_array_jentries(header_len)?;
-                    visitor.visit_seq(ArrayDeserializer::new(self.de, jentries))
+                    self.de.enter_container()?;
+                    let value = visitor.visit_seq(ArrayDeserializer::new(self.de, jentries));
+                    self.de.depth -= 1;
+                    value
                 }
                 SCALAR_CONTAINER_TAG | OBJECT_CONTAINER_TAG => Err(Error::UnexpectedType),
                 _ => Err(Error::InvalidJsonb),
@@ -880,6 +908,7 @@ impl<'de> de::VariantAccess<'de> for EnumDeserializer<'_, 'de> {
                     let key_payload_offset = self.de.index;
                     let value_payload_offset = self.de.index + key_length;
 
+                    self.de.enter_container()?;
                     let value = visitor.visit_map(ObjectDeserializer::new(
                         self.de,
                         key_payload_offset,
@@ -887,6 +916,7 @@ impl<'de> de::VariantAccess<'de> for EnumDeserializer<'_, 'de> {
                         value_payload_offset,
                         value_jentries,
                     ))?;
+                    self.de.depth -= 1;
                     self.de.index = origin_index + key_length + value_length;
                     Ok(value)
                 }
