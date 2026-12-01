@@ -4790,6 +4790,15 @@ fn prepare_vector_index_params(
     let mut skip_transpose = false;
 
     if let Some(kwargs) = kwargs {
+        if matches!(index_type, "IVF_RQ" | "IVF_HNSW_RQ") {
+            for key in ["pca", "pca_dimension"] {
+                if kwargs.get_item(key)?.is_some_and(|value| !value.is_none()) {
+                    return Err(PyValueError::new_err(
+                        "Building an RQ index with a PCA projection is unsupported",
+                    ));
+                }
+            }
+        }
         // Parse metric type
         if let Some(mt) = kwargs.get_item("metric_type")? {
             m_type = MetricType::try_from(mt.to_string().to_lowercase().as_str())
