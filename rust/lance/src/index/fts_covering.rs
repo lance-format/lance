@@ -652,13 +652,18 @@ impl PayloadFiles {
 #[derive(Debug)]
 pub struct FtsCoveringExec {
     input: Arc<dyn ExecutionPlan>,
+    fallback: Arc<dyn ExecutionPlan>,
     payload: Arc<Payload>,
     properties: Arc<PlanProperties>,
     metrics: Arc<CoveringMetrics>,
 }
 
 impl FtsCoveringExec {
-    fn new(input: Arc<dyn ExecutionPlan>, payload: Arc<Payload>) -> Self {
+    fn new(
+        input: Arc<dyn ExecutionPlan>,
+        fallback: Arc<dyn ExecutionPlan>,
+        payload: Arc<Payload>,
+    ) -> Self {
         let input_schema = input.schema();
         let mut fields = input_schema.fields().to_vec();
         fields.push(Arc::new(payload.field.clone()));
