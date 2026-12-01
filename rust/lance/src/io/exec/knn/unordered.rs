@@ -185,7 +185,7 @@ impl ExecutionPlan for UnorderedAnnTopK {
         let bytes = self
             .k
             .checked_mul(2 * std::mem::size_of::<Candidate>() + 16);
-        let mut reservation = MemoryConsumer::new(self.name()).register(context.memory_pool());
+        let reservation = MemoryConsumer::new(self.name()).register(context.memory_pool());
         if !bytes.is_some_and(|bytes| reservation.try_grow(bytes).is_ok()) {
             return SortExec::new(self.ordering.clone(), self.input.clone())
                 .with_fetch(Some(self.k))
