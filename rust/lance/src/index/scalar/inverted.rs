@@ -109,7 +109,8 @@ pub(crate) fn bind_document_columns(
                 name.push('_');
             }
         }
-        let stored = ArrowField::new(name, field.data_type(), true);
+        let stored =
+            lance_index::scalar::lance_format::CoveringFile::stored_field(name, field.data_type());
         fields.push((field.name.clone(), Arc::new(stored)));
     }
     Ok(

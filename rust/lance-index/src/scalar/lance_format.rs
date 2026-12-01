@@ -1118,6 +1118,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn covering_points_admit_checked_physical_values() -> Result<()> {
+        use arrow_array::{Array, ArrayRef, BinaryArray, Int64Array};
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+
+        let tempdir = TempDir::default();
+        let (_, mut store) = concrete_test_store(&tempdir);
+        store.format_version = ConcreteFileVersion::V2_1;
+        let big = "x".repeat(65536);
+        let strings = StringArray::from(vec![Some(""), None, Some(big.as_str()), Some("short")]);
+        let same = StringArray::from(vec![Some(big.as_str()); 4]);
+        let binary = BinaryArray::from(vec![
+            Some(&b"aa"[..]),
+            Some(&b"x"[..]),
+            None,
+            Some(&b"qz"[..]),
+        ]);
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(strings),
+            Arc::new(same),
+            Arc::new(binary),
+            Arc::new(Int64Array::from(vec![Some(12), None, Some(-29), Some(888)])),
+        ];
+        let fields = arrays
+            .iter()
+            .enumerate()
+            .map(|(i, a)| CoveringFile::stored_field(format!("field_{i}"), a.data_type().clone()))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let batch = RecordBatch::try_new(schema.clone(), arrays)?;
+        let name = "points.lance";
+        let mut writer = store.new_index_file(name, schema).await?;
+        writer.write_record_batch(batch.clone()).await?;
+        let written = writer.finish().await?;
+        let docs = store.open_covering_file(name, written.size_bytes).await?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        for (i, expected) in batch.columns().iter().enumerate() {
+            let name = format!("field_{i}");
+            let mut readers = vec![docs.points()];
+            if let Some(buffers) = docs.column_buffers(&name)? {
+                readers.push(docs.buffer_column(buffers).await?.points());
+            }
+            for reader in readers {
+                let col = reader.column_index(&name)?.unwrap();
+                for row in [2, 0, 1, 3] {
+                    let reservation = MemoryConsumer::new("point test").register(&pool);
+                    let read = reader
+                        .read(col, row, expected.data_type(), |n| {
+                            reservation.try_grow(n)?;
+                            Ok(())
+                        })
+                        .await;
+                    if i == 1 || (i == 0 && row == 2) {
+                        let error = read.unwrap_err();
+                        assert!(
+                            error.to_string().contains("Resources exhausted")
+                                || error.to_string().contains("memory"),
+                            "{error}"
+                        );
+                    } else {
+                        assert_eq!(
+                            read?.expect("supported scalar layout").to_data(),
+                            expected.slice(row as usize, 1).to_data(),
+                            "field {i}, row {row}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn covering_index_file_validates_inventory_before_scheduling_ranges() -> Result<()> {
         let tempdir = TempDir::default();
         let (_, store) = concrete_test_store(&tempdir);

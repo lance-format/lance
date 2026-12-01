@@ -20,6 +20,9 @@ use object_store::path::Path;
 
 use super::{CurrentIndexReader, IndexReader};
 
+mod point;
+pub use point::CoveringPoints;
+
 pub struct CoveringFile {
     pub(super) path: Path,
     pub(super) file: FileScheduler,
@@ -39,8 +42,36 @@ impl ColumnBuffers {
 }
 
 impl CoveringFile {
+    /// Use independently addressable standard pages for newly written payload
+    /// fields. Other producers can use any Lance encoding and retain table fallback.
+    pub fn stored_field(name: String, ty: arrow_schema::DataType) -> arrow_schema::Field {
+        use lance_encoding::constants::{
+            COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY, STRUCTURAL_ENCODING_FULLZIP,
+            STRUCTURAL_ENCODING_META_KEY,
+        };
+        arrow_schema::Field::new(name, ty, true).with_metadata(
+            [
+                (
+                    STRUCTURAL_ENCODING_META_KEY.into(),
+                    STRUCTURAL_ENCODING_FULLZIP.into(),
+                ),
+                (COMPRESSION_META_KEY.into(), "none".into()),
+                // A page cannot reach this minimum cardinality; never choose a dictionary.
+                (DICT_DIVISOR_META_KEY.into(), u64::MAX.to_string()),
+            ]
+            .into(),
+        )
+    }
+
     pub fn schema(&self) -> &lance_core::datatypes::Schema {
         &self.metadata.file_schema
+    }
+
+    pub fn points(&self) -> CoveringPoints {
+        CoveringPoints::new(
+            self.metadata.clone(),
+            Arc::new(LanceEncodingsIo::new(self.file.clone())),
+        )
     }
 
     pub async fn point_reader(&self) -> Result<Arc<dyn IndexReader>> {
@@ -141,7 +172,9 @@ impl CoveringFile {
             file_size: self.metadata.file_size(),
         });
         Ok(BufferedIndexColumn {
+            points: CoveringPoints::new(self.metadata.clone(), io.clone()),
             reader: self.reader(io).await?,
+            encoded_bytes: buffers.bytes,
             weight,
         })
     }
@@ -165,6 +198,13 @@ impl EncodingsIo for ColumnIo {
         let mut missing = Vec::new();
         let mut indices = Vec::new();
         for (index, range) in ranges.into_iter().enumerate() {
+            if range.start > range.end || range.end > self.file_size {
+                return futures::future::ready(Err(Error::corrupt_file(
+                    self.path.clone(),
+                    "invalid covering read range",
+                )))
+                .boxed();
+            }
             if range.is_empty() {
                 continue;
             }
@@ -203,11 +243,21 @@ impl EncodingsIo for ColumnIo {
 }
 
 pub struct BufferedIndexColumn {
+    encoded_bytes: usize,
+    points: CoveringPoints,
     reader: Arc<CurrentIndexReader>,
     weight: usize,
 }
 
 impl BufferedIndexColumn {
+    pub fn encoded_bytes(&self) -> usize {
+        self.encoded_bytes
+    }
+
+    pub fn points(&self) -> CoveringPoints {
+        self.points.clone()
+    }
+
     pub fn reader(&self) -> Arc<dyn IndexReader> {
         self.reader.clone()
     }

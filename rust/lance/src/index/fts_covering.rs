@@ -10,7 +10,7 @@ use datafusion::{
     common::tree_node::TreeNodeRecursion,
     execution::{
         TaskContext,
-        memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation},
+        memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation},
     },
     physical_expr::PhysicalExpr,
 };
@@ -21,7 +21,7 @@ use datafusion_physical_plan::{
     metrics::{Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet},
     stream::RecordBatchStreamAdapter,
 };
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::TryStreamExt;
 use lance_core::datatypes::Projection;
 use lance_core::{
     ROW_ID,
@@ -248,6 +248,9 @@ struct CoveringMetrics {
     demand_rows: Count,
     take_rows: Count,
     session_fill_peak: Gauge,
+    borrowed: Gauge,
+    borrowed_peak: Gauge,
+    borrowed_total: AtomicUsize,
     output_peak: Gauge,
     output_reserved: AtomicUsize,
 }
@@ -262,6 +265,10 @@ impl Default for CoveringMetrics {
             take_rows: MetricBuilder::new(&set).global_counter("covering_take_rows"),
             session_fill_peak: MetricBuilder::new(&set)
                 .global_gauge("covering_session_fill_peak_bytes"),
+            borrowed: MetricBuilder::new(&set).global_gauge("covering_encoded_borrowed_bytes"),
+            borrowed_peak: MetricBuilder::new(&set)
+                .global_gauge("covering_encoded_borrowed_peak_bytes"),
+            borrowed_total: AtomicUsize::default(),
             output_peak: MetricBuilder::new(&set).global_gauge("covering_output_peak_bytes"),
             output_reserved: AtomicUsize::default(),
             set,
@@ -269,17 +276,45 @@ impl Default for CoveringMetrics {
     }
 }
 
-/// Sum live output reservations across all batches and partitions of this node.
-struct CoveringOutput<'a> {
-    reservation: MemoryReservation,
-    metrics: &'a CoveringMetrics,
+/// Encoded backing borrowed by active readers, including a read draining after
+/// eviction. This is a sum of reader borrows, not additional cache ownership.
+struct CoveringBorrow {
+    bytes: usize,
+    metrics: Arc<CoveringMetrics>,
 }
 
-impl<'a> CoveringOutput<'a> {
-    fn new(pool: &Arc<dyn MemoryPool>, metrics: &'a CoveringMetrics) -> Self {
+impl CoveringBorrow {
+    fn new(bytes: usize, metrics: &Arc<CoveringMetrics>) -> Arc<Self> {
+        let previous = metrics.borrowed_total.fetch_add(bytes, Ordering::Relaxed);
+        metrics.borrowed_peak.set_max(previous + bytes);
+        metrics.borrowed.add(bytes);
+        Arc::new(Self {
+            bytes,
+            metrics: metrics.clone(),
+        })
+    }
+}
+
+impl Drop for CoveringBorrow {
+    fn drop(&mut self) {
+        self.metrics
+            .borrowed_total
+            .fetch_sub(self.bytes, Ordering::Relaxed);
+        self.metrics.borrowed.sub(self.bytes);
+    }
+}
+
+/// Sum live output reservations across all batches and partitions of this node.
+struct CoveringOutput {
+    reservation: MemoryReservation,
+    metrics: Arc<CoveringMetrics>,
+}
+
+impl CoveringOutput {
+    fn new(pool: &Arc<dyn MemoryPool>, metrics: &Arc<CoveringMetrics>) -> Self {
         Self {
             reservation: MemoryConsumer::new("FtsCoveringOutput").register(pool),
-            metrics,
+            metrics: metrics.clone(),
         }
     }
 
@@ -294,7 +329,7 @@ impl<'a> CoveringOutput<'a> {
     }
 }
 
-impl Drop for CoveringOutput<'_> {
+impl Drop for CoveringOutput {
     fn drop(&mut self) {
         self.metrics
             .output_reserved
@@ -407,16 +442,20 @@ impl Payload {
         partition: u64,
         offsets: &[u64],
         pool: &Arc<dyn MemoryPool>,
-        metrics: &CoveringMetrics,
-    ) -> Result<Option<ArrayRef>> {
+        metrics: &Arc<CoveringMetrics>,
+        staging: &CoveringOutput,
+    ) -> Result<Option<Vec<ArrayRef>>> {
         let Some((segment, file)) = self.files.get(uuid, partition) else {
             return Ok(None);
         };
         let cache = &self.dataset.index_cache;
         let key = PayloadKey(format!("{uuid}/{partition}/{}", self.id));
         let mut demand = false;
-        let reader = if let Some(resident) = cache.get_with_key(&key).await {
-            resident.reader()
+        let (reader, borrow) = if let Some(resident) = cache.get_with_key(&key).await {
+            (
+                resident.points(),
+                Some(CoveringBorrow::new(resident.encoded_bytes(), metrics)),
+            )
         } else {
             let store = LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
             let docs = match store.open_covering_file(&file.path, file.size_bytes).await {
@@ -454,30 +493,57 @@ impl Payload {
                 }
             }
             if let Some(column) = resident {
-                column.reader()
+                (
+                    column.points(),
+                    Some(CoveringBorrow::new(column.encoded_bytes(), metrics)),
+                )
             } else {
                 demand = true;
-                docs.point_reader().await?
+                (docs.points(), None)
             }
         };
         let Some(physical) = self.physical_name(reader.schema()) else {
             return Ok(None);
         };
-        if offsets
-            .last()
-            .is_some_and(|&last| last >= reader.num_rows() as u64)
-        {
+        let Some(column) = reader.column_index(physical)? else {
             return Ok(None);
+        };
+        let mut values = Vec::with_capacity(offsets.len());
+        for &row in offsets {
+            let reader = reader.clone();
+            let borrow = borrow.clone();
+            let ty = self.field.data_type().clone();
+            let work = CoveringOutput::new(pool, metrics);
+            // A single point has at most a 16-byte offset pair, two Arrow value
+            // buffers and one validity bitmap, plus the scalar's fixed scaffolding.
+            work.try_grow(1024)?;
+            let (value, _work) = lance_core::utils::tokio::spawn(async move {
+                let _borrow = borrow;
+                let value = reader
+                    .read(column, row, &ty, |bytes| {
+                        // One I/O response, a possible scheduler assembly and a detached
+                        // Arrow copy. The reader rejects codecs without a physical bound.
+                        work.try_grow(bytes.checked_mul(3).ok_or_else(|| {
+                            Error::invalid_input("covering point exceeds addressable memory")
+                        })?)
+                    })
+                    .await?;
+                Ok::<_, Error>((value, work))
+            })
+            .await
+            .map_err(|e| Error::internal(format!("covering point reader failed: {e}")))??;
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            // Transfer the Arrow scalar to batch staging before the I/O task's
+            // reservation (which also survives consumer cancellation) is released.
+            staging.try_grow(value.get_array_memory_size())?;
+            values.push(value);
         }
-        let ranges = offsets
-            .iter()
-            .map(|&v| v as usize..v as usize + 1)
-            .collect::<Vec<_>>();
-        let batch = reader.read_ranges(&ranges, Some(&[physical])).await?;
         if demand {
-            metrics.demand_rows.add(batch.num_rows());
+            metrics.demand_rows.add(values.len());
         }
-        Ok(Some(batch.column(0).clone()))
+        Ok(Some(values))
     }
 
     /// Bind physical names at write time to logical dataset fields at read time.
@@ -492,14 +558,25 @@ impl Payload {
         batch: RecordBatch,
         schema: Arc<Schema>,
         pool: &Arc<dyn MemoryPool>,
-        metrics: &CoveringMetrics,
-    ) -> Result<RecordBatch> {
+        metrics: &Arc<CoveringMetrics>,
+    ) -> Result<Option<RecordBatch>> {
         let logical = batch
             .column_by_name(ROW_ID)
             .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
             .ok_or_else(|| Error::internal("FTS source missing row ids"))?;
-        // The ranker has already applied the pinned snapshot's live-row mask.
-        // Flat residual hits have no document ordinal and take their logical rows.
+        if !matches!(pool.memory_limit(), MemoryLimit::Infinite)
+            && batch
+                .column_by_name(crate::io::exec::fts::FTS_DOC_LOCATION)
+                .is_some_and(|locations| locations.null_count() != 0)
+        {
+            return Ok(None);
+        }
+        let staging = CoveringOutput::new(pool, metrics);
+        // The grouping map, row/slot vectors and Arrow interleave's per-input
+        // references are linear in the winning batch. Account before constructing them.
+        staging.try_grow(batch.num_rows().checked_mul(256).ok_or_else(|| {
+            Error::invalid_input("FTS winner batch exceeds addressable memory")
+        })?)?;
         let mut groups = HashMap::<Option<(Uuid, u64)>, Vec<(usize, u64, u64)>>::new();
         for (position, id) in logical.iter().enumerate() {
             let id = id.ok_or_else(|| Error::internal("null row ID in ranked FTS output"))?;
@@ -514,109 +591,72 @@ impl Payload {
                 .push((position, id, ordinal));
         }
         if groups.is_empty() {
-            return Ok(RecordBatch::new_empty(schema));
+            return Ok(Some(RecordBatch::new_empty(schema)));
         }
-        let parallelism = self
-            .dataset
-            .object_store(None)
-            .await?
-            .io_parallelism()
-            .max(1);
-        // Charge the winner arrays held while other fragments complete and the
-        // subsequent reordered copies to the caller's pool. The consumer owns the
-        // final batch once it leaves this operator, like ordinary Take.
-        let staging = CoveringOutput::new(pool, metrics);
-        let staging = &staging;
-        let materialized: Vec<_> =
-            stream::iter(groups.into_iter().map(|(location, mut rows)| async move {
-                rows.sort_unstable_by_key(|row| row.2);
-                let mut unique = rows
-                    .iter()
-                    .map(|(_, id, offset)| (*id, *offset))
-                    .collect::<Vec<_>>();
-                unique.dedup_by_key(|row| row.1);
-                let offsets = unique.iter().map(|row| row.1).collect::<Vec<_>>();
-                let stored = match location {
-                    Some((uuid, partition)) => {
-                        self.read(uuid, partition, &offsets, pool, metrics).await?
-                    }
-                    None => None,
-                };
-                let values = if let Some(values) = stored {
-                    values
-                } else {
-                    let ids = unique.iter().map(|row| row.0).collect::<Vec<_>>();
-                    let projection = self
-                        .dataset
-                        .schema()
-                        .project(&[self.field.name().as_str()])?;
-                    let batch = self.dataset.take_rows(&ids, projection).await?;
-                    metrics.take_rows.add(batch.num_rows());
-                    batch.column(0).clone()
-                };
-                if values.len() != unique.len() {
-                    return Err(Error::internal(
-                        "FTS covering materialization lost a live row",
-                    ));
-                }
-                let selected = winner_positions(rows, &offsets, &values, staging)?;
-                Ok::<_, Error>((selected, values))
-            }))
-            .buffer_unordered(parallelism)
-            .try_collect::<Vec<_>>()
-            .await?;
-        if materialized.is_empty() {
-            return Ok(RecordBatch::new_empty(schema));
-        }
-        let mut slots = Vec::new();
-        for (group, (rows, _)) in materialized.iter().enumerate() {
-            slots.extend(
-                rows.iter()
-                    .map(|&(position, within)| (position, (group, within))),
-            );
-        }
-        slots.sort_unstable_by_key(|row| row.0);
-        let mut columns = batch.columns().to_vec();
-        let arrays = materialized
-            .iter()
-            .map(|(_, values)| values.as_ref())
-            .collect::<Vec<_>>();
-        columns.push(arrow_select::interleave::interleave(
-            &arrays,
-            &slots.into_iter().map(|row| row.1).collect::<Vec<_>>(),
-        )?);
-        Ok(RecordBatch::try_new(schema, columns)?)
-    }
-}
 
-/// Reconstruct every winner in the original input, charging repeated variable-width values
-/// before interleave allocates the final output buffers.
-fn winner_positions(
-    rows: Vec<(usize, u64, u64)>,
-    offsets: &[u64],
-    values: &ArrayRef,
-    staging: &CoveringOutput<'_>,
-) -> Result<Vec<(usize, usize)>> {
-    staging.try_grow(values.get_array_memory_size())?;
-    let mut selected = Vec::with_capacity(rows.len());
-    let mut bytes = array_size(values.as_ref())?;
-    let mut within = 0;
-    for (i, (position, _, offset)) in rows.into_iter().enumerate() {
-        if i > 0 {
-            if offsets[within] == offset {
-                bytes = bytes
-                    .checked_add(array_size(values.slice(within, 1).as_ref())?)
-                    .ok_or_else(|| {
-                        Error::invalid_input("FTS covering result exceeds addressable memory")
-                    })?;
+        let mut arrays = Vec::<ArrayRef>::new();
+        let mut slots = vec![(0, 0); batch.num_rows()];
+        for (location, mut rows) in groups {
+            rows.sort_unstable_by_key(|row| row.2);
+            let mut unique = rows
+                .iter()
+                .map(|(_, id, offset)| (*id, *offset))
+                .collect::<Vec<_>>();
+            unique.dedup_by_key(|row| row.1);
+            let offsets = unique.iter().map(|row| row.1).collect::<Vec<_>>();
+            let points = match location {
+                Some((uuid, partition)) => {
+                    self.read(uuid, partition, &offsets, pool, metrics, &staging)
+                        .await?
+                }
+                None => None,
+            };
+            let base = arrays.len();
+            if let Some(points) = points {
+                arrays.extend(points);
             } else {
-                within += 1;
+                // The finite-pool caller routes the input through the scanner's
+                // same-snapshot Take. Do not run an unchecked table decode here.
+                if !matches!(pool.memory_limit(), MemoryLimit::Infinite) {
+                    return Ok(None);
+                }
+                let projection = self
+                    .dataset
+                    .schema()
+                    .project(&[self.field.name().as_str()])?;
+                for (id, _) in &unique {
+                    let taken = self
+                        .dataset
+                        .take_rows(std::slice::from_ref(id), projection.clone())
+                        .await?;
+                    if taken.num_rows() != 1 {
+                        return Err(Error::internal(
+                            "FTS covering materialization lost a live row",
+                        ));
+                    }
+                    let value = taken.column(0).clone();
+                    staging.try_grow(value.get_array_memory_size())?;
+                    arrays.push(value);
+                    metrics.take_rows.add(1);
+                }
+            }
+            for (position, _, ordinal) in rows {
+                let within = offsets
+                    .binary_search(&ordinal)
+                    .expect("ordinal present in winning rows");
+                let array = base + within;
+                // Includes repeated winners before allocating the final Arrow array.
+                staging.try_grow(array_size(arrays[array].as_ref())?)?;
+                slots[position] = (array, 0);
             }
         }
-        selected.push((position, within));
+        let mut columns = batch.columns().to_vec();
+        columns.push(arrow_select::interleave::interleave(
+            &arrays.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            &slots,
+        )?);
+        Ok(Some(RecordBatch::try_new(schema, columns)?))
     }
-    staging.try_grow(bytes)?;
-    Ok(selected)
 }
 
 /// Borrow immutable file inventories from the snapshot. Keeping only segment indices
@@ -1046,32 +1086,29 @@ mod covering_cache_tests {
         assert_eq!(pool.reserved(), 0);
     }
 
-    #[test]
-    fn restores_and_charges_repeated_winners() {
-        let large = "w".repeat(8_192);
-        let values: ArrayRef = Arc::new(arrow_array::StringArray::from(vec![
-            "first",
-            large.as_str(),
-        ]));
-        let rows = vec![(1, 7, 7), (2, 15, 15), (0, 15, 15)];
-        let offsets = [7, 15];
-        let limit = values.get_array_memory_size() + array_size(values.as_ref()).unwrap();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
-        let metrics = CoveringMetrics::default();
-        let staging = CoveringOutput::new(&pool, &metrics);
-        assert!(winner_positions(rows.clone(), &offsets, &values, &staging).is_err());
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit + 16_384));
+    #[tokio::test]
+    async fn reserved_point_survives_cancellation_and_releases_to_other_queries() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8192));
+        let metrics = Arc::new(CoveringMetrics::default());
+        let held = CoveringOutput::new(&pool, &metrics);
+        held.try_grow(6144).unwrap();
+        let (resume, wait) = tokio::sync::oneshot::channel::<()>();
+        let read = lance_core::utils::tokio::spawn(async move {
+            wait.await.unwrap();
+            drop(held);
+        });
+        drop(read);
         let other = CoveringOutput::new(&pool, &metrics);
-        let mut selection = winner_positions(rows, &offsets, &values, &other).unwrap();
-        selection.sort_by_key(|row| row.0);
-        assert_eq!(selection, [(0, 1), (1, 0), (2, 1)]);
-        assert!(pool.reserved() >= limit + large.len());
-        let peak = staging.reservation.size() + other.reservation.size();
-        assert_eq!(metrics.output_peak.value(), peak);
+        assert!(other.try_grow(4096).is_err());
+        other.try_grow(1024).unwrap();
+        resume.send(()).unwrap();
+        while pool.reserved() > 1024 {
+            tokio::task::yield_now().await;
+        }
+        other.try_grow(4096).unwrap();
+        assert_eq!(metrics.output_peak.value(), 7168);
         drop(other);
-        drop(staging);
-        assert_eq!(metrics.output_reserved.load(Ordering::Relaxed), 0);
-        assert_eq!(metrics.output_peak.value(), peak);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[test]
