@@ -62,7 +62,7 @@ use tracing::instrument;
 
 mod filter_depth;
 
-use filter_depth::{MAX_SCALAR_INDEX_DEPTH, normalize_filter};
+use filter_depth::{MAX_FILTER_DEPTH, normalize_filter};
 
 /// Most index searches that `a = b` / `a != b` between two predicates may
 /// expand to; see [`visit_predicate_equality`].
@@ -3275,9 +3275,9 @@ fn populate_fragment_bitmaps(
 ) -> Result<()> {
     let mut stack = vec![(expr, 1)];
     while let Some((expr, depth)) = stack.pop() {
-        if depth > MAX_SCALAR_INDEX_DEPTH {
+        if depth > MAX_FILTER_DEPTH {
             return Err(Error::invalid_input(format!(
-                "scalar index expression nesting exceeds {MAX_SCALAR_INDEX_DEPTH} levels"
+                "scalar index expression nesting exceeds {MAX_FILTER_DEPTH} levels"
             )));
         }
         match expr {
@@ -3440,7 +3440,7 @@ mod tests {
     use crate::{Index, IndexType};
     use datafusion_expr::{col, lit};
 
-    use super::filter_depth::{MAX_FILTER_DEPTH, exceeds_filter_depth};
+    use super::filter_depth::exceeds_filter_depth;
     use super::*;
 
     fn nullable_mask(selected: &[u64], nulls: &[u64]) -> NullableRowAddrMask {
@@ -4265,9 +4265,7 @@ mod tests {
             assert!(plan.refine_expr.is_none());
         } else {
             assert!(plan.scalar_query.is_none());
-            assert!(
-                !exceeds_filter_depth(&plan.refine_expr.unwrap(), MAX_SCALAR_INDEX_DEPTH).unwrap()
-            );
+            assert!(!exceeds_filter_depth(&plan.refine_expr.unwrap()).unwrap());
         }
     }
 
@@ -4316,17 +4314,13 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn evaluates_deep_zoned_comparisons_on_a_two_mib_stack() {
+    #[rstest]
+    #[case::rest_shape(false)]
+    #[case::mixed_nullable_operands(true)]
+    fn evaluates_deep_zoned_comparisons_on_a_two_mib_stack(#[case] mixed_operands: bool) {
         std::thread::Builder::new()
-            .name("deep-zoned-comparison".into())
             .stack_size(2 * 1024 * 1024)
-            .spawn(|| {
-                // Write directly to stderr so these markers survive a test process abort.
-                use std::io::Write;
-                let phase = |stage| {
-                    writeln!(std::io::stderr(), "deep zoned comparison: {stage}").unwrap();
-                };
+            .spawn(move || {
                 const HOUR_MICROS: i64 = 3_600_000_000;
                 const MIDNIGHT_UTC: i64 = 1_705_276_800_000_000;
                 let times = TimestampMicrosecondArray::from(vec![
@@ -4334,46 +4328,61 @@ mod tests {
                     MIDNIGHT_UTC + 8 * HOUR_MICROS,
                     MIDNIGHT_UTC,
                     MIDNIGHT_UTC + 8 * HOUR_MICROS,
+                    MIDNIGHT_UTC,
                 ])
                 .with_timezone("America/Los_Angeles");
                 let time_field = Arc::new(Field::new("at", times.data_type().clone(), false));
                 let events = StructArray::from(vec![(time_field, Arc::new(times) as ArrayRef)]);
-                let ids = Int64Array::from(vec![Some(0), Some(1), Some(-1), None]);
                 let batch = RecordBatch::try_from_iter([
-                    ("id", Arc::new(ids) as ArrayRef),
+                    (
+                        "id",
+                        Arc::new(Int64Array::from(vec![
+                            Some(0),
+                            Some(1),
+                            Some(-1),
+                            None,
+                            Some(-1),
+                        ])) as ArrayRef,
+                    ),
+                    (
+                        "other",
+                        Arc::new(Int64Array::from(vec![
+                            Some(0),
+                            Some(0),
+                            Some(0),
+                            Some(-1),
+                            None,
+                        ])) as ArrayRef,
+                    ),
                     ("ev", Arc::new(events) as ArrayRef),
                 ])
                 .unwrap();
                 let planner = Planner::new(batch.schema());
-                // Build the expression delivered to filter planning. The SQL
-                // parser has its own stack requirements and is covered by the
-                // downstream REST test.
-                let base = planner
-                    .parse_filter("ev.at >= timestamp '2024-01-15 00:00:00'")
-                    .unwrap();
-                let rhs = planner.parse_filter("id >= 0").unwrap();
-                let filter = (0..253).fold(base, |left, _| left.gt_eq(rhs.clone()));
-                phase("optimize");
+                let mut sql = String::from("ev.at >= timestamp '2024-01-15 00:00:00'");
+                if mixed_operands {
+                    sql.push_str(&" >= (id >= 0)".repeat(252));
+                    sql.push_str(" >= (other >= 0)");
+                } else {
+                    sql.push_str(&" >= (id >= 0)".repeat(253));
+                }
+                let filter = planner.parse_filter(&sql).unwrap();
+                assert!(!exceeds_filter_depth(&filter).unwrap());
                 let filter = planner.optimize_expr(filter).unwrap();
-                assert!(exceeds_filter_depth(&filter, MAX_SCALAR_INDEX_DEPTH).unwrap());
-
                 let index_info = MockIndexInfoProvider::new(vec![]);
-                phase("plan filter");
                 let plan = create_filter_plan(filter, &index_info, true).unwrap();
-                assert!(plan.index_query.is_none());
-                phase("plan physical expression");
-                let physical = planner
+                let result = planner
                     .create_physical_expr(plan.refine_expr.as_ref().unwrap())
-                    .unwrap();
-                phase("evaluate");
-                let result = physical
+                    .unwrap()
                     .evaluate(&batch)
                     .unwrap()
                     .into_array(batch.num_rows())
                     .unwrap();
-                let expected = BooleanArray::from(vec![Some(false), Some(true), Some(true), None]);
+                // Rows 3 and 4 pair a NULL comparison with a false one.
+                // SQL AND would return false for those pairs.
+                let last_row = if mixed_operands { None } else { Some(true) };
+                let expected =
+                    BooleanArray::from(vec![Some(false), Some(true), Some(true), None, last_row]);
                 assert_eq!(result.as_ref(), &expected);
-                phase("drop");
             })
             .unwrap()
             .join()
@@ -4382,8 +4391,7 @@ mod tests {
 
     #[test]
     fn rejects_deep_non_associative_nesting() {
-        let filter =
-            (2..=MAX_FILTER_DEPTH).fold(col("id").eq(lit(1)), |expr, _| Expr::Not(Box::new(expr)));
+        let filter = (0..700).fold(col("id").eq(lit(1)), |expr, _| Expr::Not(Box::new(expr)));
         let error = normalize_filter(filter).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(

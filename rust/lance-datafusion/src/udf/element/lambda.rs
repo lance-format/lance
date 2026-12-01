@@ -28,8 +28,8 @@ use arrow_schema::DataType;
 use datafusion::sql::sqlparser::ast::{
     AccessExpr, BinaryOperator, Expr as SQLExpr, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, Ident, LambdaFunction, ObjectName, ObjectNamePart,
-    OneOrManyWithParens, Subscript, Value, Visit, VisitMut, Visitor, VisitorMut, visit_expressions,
-    visit_expressions_mut,
+    OneOrManyWithParens, Subscript, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
+    visit_expressions, visit_expressions_mut,
 };
 use lance_core::{Error, Result};
 
@@ -44,11 +44,8 @@ const SUPPORTED_FORM: &str =
 /// Rewrite every `array_any_match(list, x -> predicate)` in a parsed filter to
 /// `any_element(list, 'predicate')`, and reject any other lambda.
 ///
-/// Before visiting, each chain of one logical operator (`AND` or `OR`) is
-/// regrouped into a balanced tree. The visitors below recurse over the AST,
-/// and `a AND b AND ...` parses as a chain as deep as its operand count, so
-/// balancing bounds that recursion. Only one operator is regrouped at a time,
-/// which leaves the filter's meaning unchanged.
+/// Before visiting, balance logical operator chains and Boolean `>=` chains
+/// so that the visitors and planner can recurse over their ASTs.
 ///
 /// `type_of` returns the data type of an argument, to check that it is a
 /// `list<struct>`.
@@ -56,11 +53,7 @@ pub fn rewrite_element_lambdas(
     filter: &mut SQLExpr,
     type_of: impl Fn(&SQLExpr) -> Result<DataType>,
 ) -> Result<()> {
-    // The visitors below recurse over the AST, and a filter such as
-    // `a AND b AND ...` parses as a chain as deep as its number of operands.
-    // Balance those chains first; `Planner::binary_expr` rebuilds the same
-    // chains balanced after parsing, so the result is unchanged.
-    let _ = VisitMut::visit(filter, &mut BalanceLogicalBinaryExprs);
+    let _ = VisitMut::visit(filter, &mut BalanceFilterChains);
     if let ControlFlow::Break(err) = VisitMut::visit(filter, &mut LambdaRewriter { type_of }) {
         return Err(err);
     }
@@ -80,15 +73,94 @@ pub fn rewrite_element_lambdas(
     }
 }
 
-struct BalanceLogicalBinaryExprs;
+struct BalanceFilterChains;
 
-impl VisitorMut for BalanceLogicalBinaryExprs {
+impl VisitorMut for BalanceFilterChains {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
         balance_logical_binary_expr(expr);
+        balance_boolean_comparison_chain(expr);
         ControlFlow::Continue(())
     }
+}
+
+fn is_comparison(mut expr: &SQLExpr) -> bool {
+    while let SQLExpr::Nested(inner) = expr {
+        expr = inner;
+    }
+    matches!(
+        expr,
+        SQLExpr::BinaryOp {
+            op: BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq,
+            ..
+        }
+    )
+}
+
+fn boolean_comparison_link(mut expr: &SQLExpr) -> Option<&SQLExpr> {
+    while let SQLExpr::Nested(inner) = expr {
+        expr = inner;
+    }
+    match expr {
+        SQLExpr::BinaryOp {
+            left,
+            op: BinaryOperator::GtEq,
+            right,
+        } if is_comparison(left) && is_comparison(right) => Some(left),
+        _ => None,
+    }
+}
+
+/// For Boolean operands, `(a >= b) >= c` is `a >= (b AND c)` with strict
+/// NULL propagation. Implement strict AND as `b > NOT c` so NULL on either
+/// side produces NULL, even when the other side is false.
+fn balance_boolean_comparison_chain(expr: &mut SQLExpr) {
+    if boolean_comparison_link(expr)
+        .and_then(boolean_comparison_link)
+        .is_none()
+    {
+        return;
+    }
+
+    let mut leftmost = std::mem::replace(expr, SQLExpr::value(Value::Null));
+    let mut operands = VecDeque::new();
+    loop {
+        match leftmost {
+            SQLExpr::Nested(inner) => leftmost = *inner,
+            SQLExpr::BinaryOp {
+                left,
+                op: BinaryOperator::GtEq,
+                right,
+            } if is_comparison(&left) && is_comparison(&right) => {
+                operands.push_front(*right);
+                leftmost = *left;
+            }
+            _ => break,
+        }
+    }
+
+    let rhs = balance_operands(operands, |left, right| SQLExpr::BinaryOp {
+        left: Box::new(left),
+        op: BinaryOperator::Gt,
+        right: Box::new(SQLExpr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(right),
+        }),
+    });
+    *expr = match rhs {
+        Some(rhs) => SQLExpr::BinaryOp {
+            left: Box::new(leftmost),
+            op: BinaryOperator::GtEq,
+            right: Box::new(rhs),
+        },
+        None => leftmost,
+    };
 }
 
 /// Rebuild `expr`, when it is a chain of `AND` or `OR`, as a balanced tree.
@@ -132,16 +204,25 @@ fn balance_logical_binary_expr(expr: &mut SQLExpr) {
         }
     }
 
-    let mut exprs = VecDeque::from(leaves);
+    let balanced = balance_operands(VecDeque::from(leaves), |left, right| SQLExpr::BinaryOp {
+        left: Box::new(left),
+        op: op.clone(),
+        right: Box::new(right),
+    });
+    if let Some(balanced) = balanced {
+        *expr = balanced;
+    }
+}
+
+fn balance_operands(
+    mut exprs: VecDeque<SQLExpr>,
+    combine: impl Fn(SQLExpr, SQLExpr) -> SQLExpr,
+) -> Option<SQLExpr> {
     while exprs.len() > 1 {
         let mut next = VecDeque::with_capacity(exprs.len().div_ceil(2));
         while let Some(left) = exprs.pop_front() {
             if let Some(right) = exprs.pop_front() {
-                next.push_back(SQLExpr::BinaryOp {
-                    left: Box::new(left),
-                    op: op.clone(),
-                    right: Box::new(right),
-                });
+                next.push_back(combine(left, right));
             } else {
                 next.push_back(left);
             }
@@ -149,10 +230,7 @@ fn balance_logical_binary_expr(expr: &mut SQLExpr) {
         exprs = next;
     }
 
-    debug_assert_eq!(exprs.len(), 1, "balancing keeps one expression");
-    if let Some(balanced) = exprs.pop_front() {
-        *expr = balanced;
-    }
+    exprs.pop_front()
 }
 
 struct LambdaRewriter<F> {
