@@ -8,6 +8,7 @@ mod create;
 mod detached;
 mod hooks;
 pub(crate) mod index;
+mod ivf_shape;
 mod migration;
 mod publish;
 mod transaction;
@@ -28,7 +29,9 @@ pub use create::{assign_new_table_field_ids, commit_new_dataset};
 #[doc(hidden)]
 pub use hooks::{CommitHooks, CommitLifecycleHook};
 #[doc(hidden)]
-pub use index::{load_all_indices, load_all_indices_from_metadata};
+pub use index::{load_all_indices, load_all_indices_from_metadata, read_index_root};
+#[doc(hidden)]
+pub use ivf_shape::{IvfShapeProbe, probe_ivf_shape};
 #[doc(hidden)]
 pub use migration::{
     BadFragmentBitmapError, detect_overlapping_fragments, fix_schema, manifest_needs_migration,

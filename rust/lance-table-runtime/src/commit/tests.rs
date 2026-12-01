@@ -564,6 +564,32 @@ async fn standalone_append_preserves_unknown_index_entries(#[case] has_v0_fri: b
     assert_eq!(read_stored_indices(&committed).await, stored);
 }
 
+#[rstest::rstest]
+#[case::opaque_extension(b"extension-defined bytes")]
+#[case::legacy_lance(b"\x00\x00\x01\x00LANC")]
+#[tokio::test]
+async fn standalone_preserves_non_rq_root_formats(#[case] root: &[u8]) {
+    let table = test_commit_table(4, 2).await;
+    let index = opaque_segment("custom", Some(RoaringBitmap::from_iter([0, 1])));
+    let path = table
+        .indices_dir()
+        .join(index.uuid.to_string())
+        .join("index.idx");
+    table.state.object_store.put(&path, root).await.unwrap();
+    let committed = CommitBuilder::new(Arc::new(table))
+        .execute(Transaction::new(
+            1,
+            Operation::CreateIndex {
+                new_indices: vec![index.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(read_stored_indices(&committed).await, [index]);
+}
+
 #[tokio::test]
 async fn standalone_commit_does_not_cache_unreadable_index_timestamps() {
     let table = test_commit_table(4, 2).await;

@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::DataType;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::{Error, Result};
+use lance_file::reader::{BufferDescriptor, FileReader};
+use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
+use lance_io::utils::CachedFileSize;
 use lance_table::format::{IndexMetadata, Manifest, PADDED_RQ_INDEX_VERSION};
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
@@ -247,23 +250,44 @@ pub(super) async fn validate_new_segments(
             .validate_new_segments(table, operation, candidate, indices)
             .await;
     }
-    let added_names: BTreeSet<_> = match operation {
-        Operation::CreateIndex { new_indices, .. } => new_indices
-            .iter()
-            .filter(|index| !is_system_index(index))
-            .map(|index| index.name.as_str())
-            .collect(),
+    let published: HashSet<_> = match operation {
+        Operation::CreateIndex { new_indices, .. } => {
+            new_indices.iter().map(|index| index.uuid).collect()
+        }
         Operation::CompositeOperation(composite) => composite
             .iter_actions()
             .filter_map(|action| match action {
-                Action::AddIndexSegment(index) => Some(index.name.as_str()),
+                Action::AddIndexSegment(index) => Some(index.uuid),
                 _ => None,
             })
             .collect(),
+        Operation::Rewrite {
+            rewritten_indices, ..
+        } => rewritten_indices.iter().map(|index| index.new_id).collect(),
         _ => return Ok(()),
     };
+    if published.is_empty() {
+        return Ok(());
+    }
+    let mut added_names = BTreeSet::new();
+    // A composite may register a new base for the segment in the same transaction.
+    let proposed = (candidate.base_paths != table.manifest.base_paths)
+        .then(|| table.with_manifest_view(Arc::new(candidate.clone())));
+    let table = proposed.as_ref().unwrap_or(table);
+    for index in indices
+        .iter()
+        .filter(|index| published.contains(&index.uuid))
+    {
+        validate_standalone_rq_file(table, index).await?;
+        if !is_system_index(index) {
+            added_names.insert(index.name.as_str());
+        }
+    }
+    let rewriting = matches!(operation, Operation::Rewrite { .. });
     for name in added_names {
-        let mut segments = indices.iter().filter(|index| index.name == name);
+        let mut segments = indices
+            .iter()
+            .filter(|index| index.name == name && (!rewriting || published.contains(&index.uuid)));
         IndexMetadata::validate_vector_row_domains(segments.clone())?;
         if segments.clone().any(|index| {
             index.index_version == PADDED_RQ_INDEX_VERSION as i32 && index.declares_rabit_padding()
@@ -272,7 +296,8 @@ pub(super) async fn validate_new_segments(
                 "Cannot validate the padding of index '{name}' without a commit index hook"
             )));
         }
-        if segments.clone().count() > 1
+        if !rewriting
+            && segments.clone().count() > 1
             && segments.any(|index| {
                 index
                     .fields
@@ -293,6 +318,97 @@ pub(super) async fn validate_new_segments(
         }
     }
     Ok(())
+}
+
+/// Open a staged current-format Lance index root independently of its manifest
+/// file list. Scalar and extension indices may omit this object, or use a
+/// private format for it. Legacy Lance roots predate padded RQ.
+pub async fn read_index_root(
+    scheduler: &Arc<ScanScheduler>,
+    path: &object_store::path::Path,
+) -> Result<
+    Option<(
+        FileScheduler,
+        lance_core::datatypes::Schema,
+        Vec<BufferDescriptor>,
+    )>,
+> {
+    let file = match scheduler.open_file(path, &CachedFileSize::unknown()).await {
+        Ok(file) => file,
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let (schema, buffers) = match FileReader::read_schema_and_global_buffers(&file).await {
+        Ok(metadata) => metadata,
+        Err(Error::VersionConflict {
+            major_version: 0,
+            minor_version: 0..=2,
+            ..
+        }) => return Ok(None),
+        Err(error @ Error::CorruptFile { .. }) => {
+            // Extension roots have no prescribed layout, including ones named index.idx.
+            // A current Lance root must be readable in order to classify its codec.
+            let size = file.reader().size().await?;
+            if size < 4
+                || file.reader().get_range(size - 4..size).await?.as_ref()
+                    != lance_file::format::MAGIC
+            {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Some((file, schema, buffers)))
+}
+
+/// Without an index codec the runtime can still distinguish a physical RQ root
+/// from a scalar/extension file. A modern RQ root stores its logical input width
+/// in the IVF centroid tensor, even when the manifest points at a different key.
+async fn validate_standalone_rq_file(table: &Table, index: &IndexMetadata) -> Result<()> {
+    let store = table.object_store(index.base_id).await?;
+    let path = table
+        .view()
+        .indice_files_dir(index)?
+        .join(index.uuid.to_string())
+        .join("index.idx");
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+    let Some((file, schema, buffers)) = read_index_root(&scheduler, &path).await? else {
+        return Ok(());
+    };
+    let Some(raw) = schema.metadata.get("lance:index") else {
+        return Ok(());
+    };
+    let metadata: serde_json::Value = serde_json::from_str(raw)?;
+    if !matches!(metadata["type"].as_str(), Some("IVF_RQ" | "IVF_HNSW_RQ")) {
+        return Ok(());
+    }
+    let need_hook = || {
+        Error::not_supported(format!(
+            "Publishing index '{}' with a padded or unverified RQ layout requires a commit index hook",
+            index.name,
+        ))
+    };
+    if schema.metadata.contains_key("lance:pca") {
+        return if index.index_version < PADDED_RQ_INDEX_VERSION as i32
+            || index.declares_rabit_padding()
+        {
+            Err(need_hook())
+        } else {
+            Ok(())
+        };
+    }
+    let ivf = schema
+        .metadata
+        .get("lance:ivf")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&position| position > 0)
+        .and_then(|position| buffers.get(position))
+        .ok_or_else(need_hook)?;
+    match super::probe_ivf_shape(&file, ivf).await? {
+        super::IvfShapeProbe::Tensor(header) if header.dimension.is_multiple_of(8) => Ok(()),
+        _ => Err(need_hook()),
+    }
 }
 
 #[cfg(test)]
