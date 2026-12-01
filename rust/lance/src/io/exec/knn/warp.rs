@@ -901,6 +901,9 @@ impl ExecutionPlan for WarpExec {
                 external_mask: self.external_mask.clone(),
             },
             &self.metrics,
+            // A vector index stores row ids, and the exec above it consults
+            // the mask against those, so the mask stays in row-id domain.
+            false,
         )?;
         let dataset = self.dataset.clone();
         let indices = self.indices.clone();
