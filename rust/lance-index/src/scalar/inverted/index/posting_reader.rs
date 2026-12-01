@@ -3,6 +3,62 @@
 
 use super::*;
 
+pub(super) fn stored_posting_lengths(batch: &RecordBatch) -> Result<&UInt32Array> {
+    batch
+        .column_by_name(LENGTH_COL)
+        .and_then(|column| column.as_primitive_opt::<UInt32Type>())
+        .filter(|lengths| lengths.null_count() == 0)
+        .ok_or_else(|| {
+            Error::index("FTS posting length column must contain non-null UInt32 values")
+        })
+}
+
+/// Read one token's metadata using the same projected-row path for search
+/// and physical statistics. The latter only requests the length.
+pub(super) async fn read_posting_metadata_row(
+    reader: &dyn IndexReader,
+    token_id: u32,
+    include_max_score: bool,
+) -> Result<(Option<f32>, u32)> {
+    let row = token_id as usize;
+    if row >= reader.num_rows() {
+        return Err(Error::index(format!(
+            "FTS token ID {token_id} exceeds the posting table"
+        )));
+    }
+    let columns = [LENGTH_COL, MAX_SCORE_COL];
+    let projection = if include_max_score {
+        &columns[..]
+    } else {
+        &columns[..1]
+    };
+    let batch = reader.read_range(row..row + 1, Some(projection)).await?;
+    if batch.num_rows() != 1 {
+        return Err(Error::index(format!(
+            "expected one FTS metadata row for token ID {token_id}, got {}",
+            batch.num_rows()
+        )));
+    }
+    let length = stored_posting_lengths(&batch)?.value(0);
+    let max_score = if include_max_score {
+        Some(
+            batch
+                .column_by_name(MAX_SCORE_COL)
+                .and_then(|column| column.as_primitive_opt::<Float32Type>())
+                .filter(|scores| scores.null_count() == 0)
+                .ok_or_else(|| {
+                    Error::index(
+                        "FTS posting max score column must contain non-null Float32 values",
+                    )
+                })?
+                .value(0),
+        )
+    } else {
+        None
+    };
+    Ok((max_score, length))
+}
+
 pub(super) struct PostingFileMetadata {
     schema: lance_core::datatypes::Schema,
     num_rows: usize,
@@ -98,9 +154,8 @@ pub struct PostingListReader {
     pub(super) block_size: usize,
     pub(super) positions_layout: PositionsLayout,
 
-    /// Runtime posting-list cache grouping. Non-empty v2 indexes use synthetic
-    /// fixed groups so prewarm can improve cache density without rebuilding the
-    /// index or relying on persisted grouping metadata.
+    /// Runtime cache groups. Byte boundaries are cached separately from the
+    /// immutable source index and shared by request-local reader handles.
     pub(super) grouping: PostingGrouping,
 
     /// Modern postings contain dense DocIds into the partition document table.
@@ -237,7 +292,13 @@ impl PostingListReader {
         };
 
         let is_legacy_layout = matches!(&metadata, PostingMetadata::LegacyV1 { .. });
-        let grouping = PostingGrouping::for_reader(is_legacy_layout, reader.num_rows());
+        let grouping = PostingGrouping::for_reader(
+            is_legacy_layout,
+            positions_layout,
+            reader.num_rows(),
+            index_cache,
+        )
+        .await?;
         let modern_doc_id_validations = (!is_legacy_layout).then(|| {
             (0..reader.num_rows())
                 .map(|_| AtomicBool::new(false))
@@ -445,15 +506,11 @@ impl PostingListReader {
                 let result = self
                     .index_cache
                     .get_or_insert_with_key_hit(PostingMetadataKey { token_id }, || async move {
-                        let token_id = token_id as usize;
-                        let batch = self
-                            .reader
-                            .get()
-                            .await?
-                            .read_range(token_id..token_id + 1, Some(&[MAX_SCORE_COL, LENGTH_COL]))
-                            .await?;
-                        let max_score = batch[MAX_SCORE_COL].as_primitive::<Float32Type>().value(0);
-                        let length = batch[LENGTH_COL].as_primitive::<UInt32Type>().value(0);
+                        let reader = self.reader.get().await?;
+                        let (max_score, length) =
+                            read_posting_metadata_row(reader.as_ref(), token_id, true).await?;
+                        let max_score = max_score
+                            .ok_or_else(|| Error::index("FTS posting max score missing"))?;
                         Ok(PostingMetadataValue { max_score, length })
                     })
                     .await;
@@ -491,10 +548,7 @@ impl PostingListReader {
                     .as_primitive::<Float32Type>()
                     .values()
                     .to_vec();
-                let lengths = batch[LENGTH_COL]
-                    .as_primitive::<UInt32Type>()
-                    .values()
-                    .to_vec();
+                let lengths = stored_posting_lengths(&batch)?.values().to_vec();
                 Ok::<LoadedPostingMetadata, Error>(LoadedPostingMetadata {
                     max_scores,
                     lengths,

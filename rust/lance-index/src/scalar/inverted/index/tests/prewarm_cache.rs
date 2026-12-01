@@ -9,6 +9,282 @@ use lance_core::cache::{
     CacheBackend, CacheEntry, InternalCacheKey, MokaCacheBackend, QuickCacheBackend,
 };
 
+/// Keep postings serialized so a reopened reader cannot accidentally reuse
+/// the original in-memory grouping state or posting objects.
+#[derive(Debug, Default)]
+struct SerializedPostingCache {
+    entries: Mutex<HashMap<InternalCacheKey, (bytes::Bytes, usize)>>,
+    write_barrier: Option<Arc<tokio::sync::Barrier>>,
+    position_writes: std::sync::atomic::AtomicUsize,
+    metadata: Option<QuickCacheBackend>,
+    promotions: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl CacheBackend for SerializedPostingCache {
+    async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
+        if codec.is_none() {
+            return self.metadata.as_ref()?.get(key, None).await;
+        }
+        let bytes = self.entries.lock().await.get(key)?.0.clone();
+        if let Some(metadata) = &self.metadata {
+            self.promotions.fetch_add(1, Ordering::Relaxed);
+            metadata.clear().await;
+        }
+        codec?.deserialize(&bytes).hit()
+    }
+    async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
+        self.metadata.as_ref()?.get_resident(key).await
+    }
+    fn supports_non_promoting_reads(&self) -> bool {
+        true
+    }
+    async fn get_without_promotion(
+        &self,
+        key: &InternalCacheKey,
+        codec: Option<CacheCodec>,
+    ) -> Option<CacheEntry> {
+        if codec.is_none() {
+            return self.get_resident(key).await;
+        }
+        let bytes = self.entries.lock().await.get(key)?.0.clone();
+        codec?.deserialize(&bytes).hit()
+    }
+    async fn insert(
+        &self,
+        key: &InternalCacheKey,
+        entry: CacheEntry,
+        size: usize,
+        codec: Option<CacheCodec>,
+    ) {
+        if let Some(barrier) = &self.write_barrier
+            && entry.is::<Positions>()
+            && self.position_writes.fetch_add(1, Ordering::Relaxed) < 2
+        {
+            // The first chunk must not stop the buffered stream from driving
+            // another chunk's publication while its own insertion is pending.
+            barrier.wait().await;
+        }
+        if let Some(codec) = codec {
+            if let Some(metadata) = &self.metadata {
+                metadata.clear().await;
+            }
+            let mut bytes = Vec::new();
+            codec.serialize(&entry, &mut bytes).unwrap();
+            self.entries.lock().await.insert(*key, (bytes.into(), size));
+        } else if let Some(metadata) = &self.metadata {
+            metadata.insert(key, entry, size, None).await;
+        }
+    }
+    async fn get_or_insert<'a>(
+        &self,
+        key: &InternalCacheKey,
+        loader: BoxFuture<'a, Result<(CacheEntry, usize)>>,
+        codec: Option<CacheCodec>,
+    ) -> Result<(CacheEntry, bool)> {
+        if let Some(entry) = self.get(key, codec).await {
+            return Ok((entry, true));
+        }
+        let (entry, size) = loader.await?;
+        self.insert(key, entry.clone(), size, codec).await;
+        Ok((entry, false))
+    }
+    async fn clear(&self) {
+        self.entries.lock().await.clear();
+        if let Some(metadata) = &self.metadata {
+            metadata.clear().await;
+        }
+    }
+    async fn num_entries(&self) -> usize {
+        self.entries.lock().await.len()
+            + match &self.metadata {
+                Some(metadata) => metadata.num_entries().await,
+                None => 0,
+            }
+    }
+    async fn size_bytes(&self) -> usize {
+        self.entries
+            .lock()
+            .await
+            .values()
+            .map(|(_, size)| size)
+            .sum::<usize>()
+            + match &self.metadata {
+                Some(metadata) => metadata.size_bytes().await,
+                None => 0,
+            }
+    }
+}
+
+#[rstest::rstest]
+#[case::postings(false, 1, 2, 256, false)]
+#[case::positions(true, 3, 2, 256, false)]
+#[case::whole_chunk(true, 12, 1, 256, false)]
+#[case::oversized(true, 2, 2, 1, false)]
+#[case::concurrent_publication(true, 1, 2, 1, true)]
+#[tokio::test]
+async fn test_byte_prewarm_reopens_serialized_groups(
+    #[case] with_position: bool,
+    #[case] chunk_rows: usize,
+    #[case] concurrency: usize,
+    #[case] budget: usize,
+    #[case] concurrent_publication: bool,
+) {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let format = InvertedListFormatVersion::V3;
+    let mut builder =
+        InnerBuilder::new_with_format_version(0, true, TokenSetFormat::default(), format);
+    let mut doc_id = 0u32;
+    let mut expected = Vec::new();
+    for token in 0..12u32 {
+        builder.tokens.get_or_add(&format!("term{token}"));
+        let mut posting =
+            PostingListBuilder::new_with_posting_tail_codec(true, format.posting_tail_codec());
+        let mut rows = Vec::new();
+        for _ in 0..=token % 4 {
+            posting.add(doc_id, PositionRecorder::Position(vec![1, 3].into()));
+            builder.docs.append(doc_id as u64, 2);
+            rows.push((doc_id as u64, 2));
+            doc_id += 1;
+        }
+        builder.posting_lists.push(posting);
+        expected.push(rows);
+    }
+    builder.write(store.as_ref()).await.unwrap();
+    let file = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    let backend = Arc::new(SerializedPostingCache {
+        write_barrier: concurrent_publication.then(|| Arc::new(tokio::sync::Barrier::new(2))),
+        ..Default::default()
+    });
+    let cache = LanceCache::with_backend(backend.clone());
+    let mut reader = PostingListReader::try_new(file.clone(), &cache)
+        .await
+        .unwrap();
+    reader.modern_num_docs = Some(doc_id as usize);
+
+    // Populate an old token-count entry before changing the policy. Its key
+    // must not alias any of the smaller byte ranges in the same cache.
+    reader.grouping = PostingGrouping::SyntheticFixed { group_size: 128 };
+    reader
+        .posting_list(0, false, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    reader.grouping = PostingGrouping::byte_bounded(budget);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        reader.prewarm_posting_lists_chunked(with_position, Some(chunk_rows), concurrency),
+    )
+    .await
+    .expect("prewarm must drive independent chunk publications concurrently")
+    .unwrap();
+    let ranges: Vec<_> = (0..12)
+        .map(|token| reader.group_range_for_token(token).unwrap())
+        .collect();
+    if budget > 1 {
+        assert!(ranges.iter().any(|(start, end)| end - start > 1));
+    } else {
+        assert!(ranges.iter().all(|(start, end)| end - start == 1));
+    }
+    assert!(ranges.iter().all(|(start, end)| end - start < 12));
+    assert!(
+        cache
+            .get_with_key(&posting_list_group_cache_key(0, 12, reader.has_impacts))
+            .await
+            .is_some()
+    );
+
+    // Recover the byte directory from encoded cache bytes, as after restart.
+    let key = PostingGroupBoundariesKey {
+        max_bytes: budget,
+        token_count: 12,
+    };
+    let bounds = cache.get_with_key(&key).await.unwrap();
+    let expected_ends = bounds.ends.clone();
+    drop(bounds);
+    drop(reader);
+    let mut reopened = PostingListReader::try_new(file, &cache).await.unwrap();
+    reopened.grouping = PostingGrouping::byte_bounded(budget);
+    reopened.grouping.restore(12, &cache).await;
+    reopened.modern_num_docs = Some(doc_id as usize);
+    reopened.ensure_metadata_loaded().await.unwrap();
+    for token in 0..12u32 {
+        assert_eq!(
+            reopened.group_range_for_token(token),
+            Some(ranges[token as usize])
+        );
+        let metrics = LocalMetricsCollector::default();
+        let posting = reopened
+            .posting_list_with_policy(
+                token,
+                with_position,
+                &metrics,
+                PostingReadPolicy::CacheAwareExact,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            posting
+                .iter()
+                .map(|(doc, freq, _)| (doc, freq))
+                .collect::<Vec<_>>(),
+            expected[token as usize]
+        );
+        assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 0);
+        if with_position {
+            for (_, _, positions) in posting.iter() {
+                assert_eq!(positions.unwrap().collect::<Vec<_>>(), vec![1, 3]);
+            }
+        }
+    }
+    // A different read chunk size and concurrency must reconstruct identical
+    // greedy boundaries, not duplicate groups based on I/O scheduling.
+    reopened
+        .prewarm_posting_lists_chunked(with_position, Some(2), 3)
+        .await
+        .unwrap();
+    assert_eq!(cache.get_with_key(&key).await.unwrap().ends, expected_ends);
+
+    // Rolling back to the old policy can still read the old cache entry.
+    reopened.grouping = PostingGrouping::SyntheticFixed { group_size: 128 };
+    let metrics = LocalMetricsCollector::default();
+    let posting = reopened.posting_list(5, false, &metrics).await.unwrap();
+    assert_eq!(
+        posting
+            .iter()
+            .map(|(doc, freq, _)| (doc, freq))
+            .collect::<Vec<_>>(),
+        expected[5]
+    );
+    assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 0);
+    // Losing only the directory keeps the old cold-read policy usable. The
+    // persisted small groups remain harmless entries under their range keys.
+    let directory_codec = CacheCodec::from_impl::<PostingGroupBoundaries>();
+    backend
+        .entries
+        .lock()
+        .await
+        .retain(|_, (bytes, _)| directory_codec.deserialize(bytes).hit().is_none());
+    reopened.grouping = PostingGrouping::byte_bounded(budget);
+    reopened.grouping.restore(12, &cache).await;
+    assert_eq!(reopened.group_range_for_token(5), Some((0, 12)));
+    let posting = reopened
+        .posting_list(5, false, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(
+        posting
+            .iter()
+            .map(|(doc, freq, _)| (doc, freq))
+            .collect::<Vec<_>>(),
+        expected[5]
+    );
+}
+
 #[rstest::rstest]
 #[case::quick(Arc::new(QuickCacheBackend::with_capacity(1 << 20)))]
 #[case::moka(Arc::new(MokaCacheBackend::with_capacity(1 << 20)))]
@@ -170,9 +446,11 @@ impl CacheBackend for CacheWithoutResidentProbe {
     async fn clear(&self) {
         self.0.clear().await;
     }
+
     async fn num_entries(&self) -> usize {
         self.0.num_entries().await
     }
+
     async fn size_bytes(&self) -> usize {
         self.0.size_bytes().await
     }
@@ -270,6 +548,11 @@ async fn test_posting_cache_conflict_across_partitions() {
 
     // Prewarm the inverted index (this loads posting lists into cache)
     index.prewarm().await.unwrap();
+    let diagnostics = cache.diagnostics();
+    let warm = &diagnostics.activity.warm;
+    assert!(warm.attempts > 0);
+    assert!(warm.loads_succeeded > 0);
+    assert!(warm.load_bytes > 0);
 
     let tokens = Arc::new(Tokens::new(vec!["test".to_string()], DocType::Text));
     let params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
@@ -587,7 +870,7 @@ async fn test_prewarm_streams_in_chunks_preserves_content(
 
     // One partition with enough tokens to span multiple runtime synthetic
     // groups and several docs per token.
-    let num_tokens = runtime_posting_group_tokens() as u32 + 4;
+    let num_tokens = TEST_GROUP_TOKENS as u32 + 4;
     const DOCS_PER_TOKEN: u32 = 3;
     let posting_tail_codec = format_version.posting_tail_codec();
     let mut builder = InnerBuilder::new_with_format_version_and_block_size(
@@ -732,7 +1015,7 @@ async fn test_prewarm_streams_in_chunks_with_positions(
     ));
 
     let posting_tail_codec = format_version.posting_tail_codec();
-    let num_tokens = runtime_posting_group_tokens() as u32 + 4;
+    let num_tokens = TEST_GROUP_TOKENS as u32 + 4;
     const DOCS_PER_TOKEN: u32 = 3;
     let mut builder =
         InnerBuilder::new_with_format_version(0, true, TokenSetFormat::default(), format_version);
@@ -861,9 +1144,152 @@ async fn test_prewarm_streams_in_chunks_with_positions(
             "token {token_id} posting list / positions mismatch after chunked prewarm"
         );
     }
+    let before_readiness = cache.diagnostics().activity;
+    assert_eq!(
+        inverted_list.prewarm_readiness_status(true).await,
+        (true, Some(true)),
+        "active post-prewarm verification must not treat an unavailable probe as absence"
+    );
+    let after_readiness = cache.diagnostics().activity;
+    assert_eq!(
+        (
+            after_readiness.hits - after_readiness.warm.hits,
+            after_readiness.misses,
+            after_readiness.loads_started
+        ),
+        (
+            before_readiness.hits - before_readiness.warm.hits,
+            before_readiness.misses,
+            before_readiness.loads_started
+        ),
+        "active verification is prewarm work and must not count demand activity"
+    );
+    assert!(
+        after_readiness.warm.attempts > before_readiness.warm.attempts
+            && after_readiness.warm.hits > before_readiness.warm.hits,
+        "active verification must read through a temporary warm handle"
+    );
     assert_eq!(
         inverted_list.prewarm_residency_status(true).await,
+        (false, Some(false)),
+        "a backend without a resident probe cannot prove diagnostic residency"
+    );
+
+    let probe_cache = Arc::new(LanceCache::with_backend(Arc::new(
+        QuickCacheBackend::with_capacity(1 << 20),
+    )));
+    let probe_index = InvertedIndex::load(store, None, probe_cache.as_ref())
+        .await
+        .unwrap();
+    let probe_inverted_list = &probe_index.partitions[0].inverted_list;
+    probe_inverted_list
+        .prewarm_posting_lists_chunked(true, Some(CHUNK_TOKENS), 2)
+        .await
+        .unwrap();
+    let before = probe_cache.diagnostics().activity;
+    assert_eq!(
+        probe_inverted_list.prewarm_residency_status(true).await,
         (true, Some(true))
+    );
+    let after = probe_cache.diagnostics().activity;
+    assert_eq!(
+        (after.hits, after.misses),
+        (before.hits, before.misses),
+        "residency diagnostics must not record lookups"
+    );
+    assert_eq!(
+        (
+            after.loads_started,
+            after.warm.attempts,
+            after.warm.loads_succeeded
+        ),
+        (
+            before.loads_started,
+            before.warm.attempts,
+            before.warm.loads_succeeded
+        ),
+        "residency diagnostics must not record load or warm activity"
+    );
+}
+
+#[rstest::rstest]
+#[case::postings(false)]
+#[case::positions(true)]
+#[tokio::test]
+async fn test_prewarm_restores_metadata_after_persistent_posting_pressure(
+    #[case] with_position: bool,
+) {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let params = InvertedIndexParams::default()
+        .with_position(with_position)
+        .format_version(InvertedListFormatVersion::V3);
+    let format = params.resolved_format_version();
+    for partition_id in 0..4_u64 {
+        let mut builder = InnerBuilder::new_with_format_version(
+            partition_id,
+            with_position,
+            TokenSetFormat::default(),
+            format,
+        );
+        builder.tokens.get_or_add(&format!("token_{partition_id}"));
+        let mut posting = PostingListBuilder::new_with_posting_tail_codec(
+            with_position,
+            format.posting_tail_codec(),
+        );
+        for doc_id in 0..64_u32 {
+            let positions = if with_position {
+                PositionRecorder::Position(vec![0].into())
+            } else {
+                PositionRecorder::Count(1)
+            };
+            posting.add(doc_id, positions);
+            builder.docs.append(partition_id * 1_000 + doc_id as u64, 1);
+        }
+        builder.posting_lists.push(posting);
+        builder.write(store.as_ref()).await.unwrap();
+    }
+    write_test_metadata(&store, (0..4).collect(), params).await;
+    let backend = Arc::new(SerializedPostingCache {
+        metadata: Some(QuickCacheBackend::with_capacity(64 * 1024)),
+        ..Default::default()
+    });
+    let cache = Arc::new(LanceCache::with_backend(backend.clone()));
+    let index = InvertedIndex::load(store, None, cache.as_ref())
+        .await
+        .unwrap();
+    let options = FtsPrewarmOptions {
+        with_position,
+        ..Default::default()
+    };
+    for attempt in 0..2 {
+        if attempt != 0 {
+            backend.metadata.as_ref().unwrap().clear().await;
+        }
+        let result = index.prewarm_with_options_result(&options).await.unwrap();
+        assert!(result.fully_resident);
+        assert!(index.partitions.iter().all(|part| part.docs.query_ready()));
+        let promotions = backend.promotions.load(Ordering::Relaxed);
+        assert!(
+            index
+                .prewarm_residency_result(with_position)
+                .await
+                .fully_resident
+        );
+        assert_eq!(backend.promotions.load(Ordering::Relaxed), promotions);
+        assert!(index.partitions.iter().all(|part| part.docs.query_ready()));
+        assert!(backend.metadata.as_ref().unwrap().size_bytes().await <= 64 * 1024);
+    }
+    backend.entries.lock().await.clear();
+    assert!(
+        !index
+            .prewarm_residency_result(with_position)
+            .await
+            .fully_resident
     );
 }
 

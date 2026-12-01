@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import inspect
 import json
 import multiprocessing
 import pickle
+import subprocess
+import sys
+import textwrap
 import uuid
 from pathlib import Path
 from unittest import mock
@@ -23,9 +27,257 @@ from lance import (
 )
 from lance.debug import format_fragment
 from lance.file import LanceFileReader, LanceFileWriter
-from lance.fragment import RowIdMeta, RowIdSequence, write_fragments
+from lance.fragment import DeletionFile, RowIdMeta, RowIdSequence, write_fragments
 from lance.progress import FileSystemFragmentWriteProgress
 from pyarrow.fs import FileInfo, FileType
+
+
+def test_fragment_storage_stats(tmp_path: Path):
+    table = pa.table({"x": list(range(20)), "y": ["a"] * 20})
+    dataset = write_dataset(
+        table,
+        tmp_path / "stats",
+        max_rows_per_file=10,
+        data_storage_version="2.1",
+    )
+    fragments = dataset.get_fragments()
+    assert len(fragments) == 2
+
+    totals: dict[int, int] = {}
+    for fragment in fragments:
+        pairs = fragment.storage_stats()
+        assert pairs == sorted(pairs)
+        assert pairs
+        for field_id, nbytes in pairs:
+            assert nbytes > 0
+            totals[field_id] = totals.get(field_id, 0) + nbytes
+
+    data_stats = dataset.stats.data_stats()
+    assert {field.id: field.bytes_on_disk for field in data_stats.fields} == totals
+
+
+def _schema_field_ids(dataset: LanceDataset) -> list[int]:
+    ids: list[int] = []
+
+    def walk(fields) -> None:
+        for field in fields:
+            ids.append(field.id())
+            walk(field.children())
+
+    walk(dataset.lance_schema.fields())
+    return ids
+
+
+def test_fragment_storage_stats_after_drop_and_aligned_rewrite(tmp_path: Path):
+    """Dropped ids stay out, and a rewritten neighbor does not absorb tombstones.
+
+    The untouched column's byte count is the value measured before the rewrite.
+    Comparing the two statistics APIs is not enough: they share one reader.
+    """
+    nrows = 32
+    table = pa.table(
+        {
+            "kept": list(range(nrows)),
+            "replaced_a": list(range(100, 100 + nrows)),
+            "replaced_b": list(range(200, 200 + nrows)),
+            "dropped": [f"row-{i}" for i in range(nrows)],
+        }
+    )
+    dataset_uri = tmp_path / "stats-rewrite"
+    dataset = write_dataset(
+        table,
+        dataset_uri,
+        data_storage_version="2.1",
+    )
+    fragment = dataset.get_fragments()[0]
+    assert len(fragment.data_files()) == 1
+    kept_id = dataset.lance_schema.field("kept").id()
+    replaced_a_id = dataset.lance_schema.field("replaced_a").id()
+    replaced_b_id = dataset.lance_schema.field("replaced_b").id()
+    dropped_id = dataset.lance_schema.field("dropped").id()
+    assert list(fragment.data_files()[0].fields) == [
+        kept_id,
+        replaced_a_id,
+        replaced_b_id,
+        dropped_id,
+    ]
+    kept_bytes = dict(fragment.storage_stats())[kept_id]
+    assert kept_bytes > 0
+
+    dataset.drop_columns(["dropped"])
+    fragment = dataset.get_fragments()[0]
+    # The shared file still stores the dropped id.
+    assert dropped_id in fragment.data_files()[0].fields
+
+    rows = fragment.to_table(
+        columns=["replaced_a", "replaced_b"], with_row_address=True
+    )
+    new_values = pa.table(
+        {
+            "_rowaddr": rows["_rowaddr"],
+            "replaced_a": pa.array([7] * rows.num_rows, pa.int64()),
+            "replaced_b": pa.array([8] * rows.num_rows, pa.int64()),
+        }
+    )
+    updated_fragment, fields_modified = fragment.update_columns_from_stream(new_values)
+    dataset = lance.LanceDataset.commit(
+        str(dataset_uri),
+        LanceOperation.Update(
+            updated_fragments=[updated_fragment],
+            fields_modified=fields_modified,
+            update_mode="rewrite_columns",
+        ),
+        read_version=dataset.version,
+    )
+    fragment = dataset.get_fragments()[0]
+    shared = next(
+        data_file
+        for data_file in fragment.data_files()
+        if dropped_id in data_file.fields
+    )
+    assert list(shared.fields) == [kept_id, -2, -2, dropped_id]
+
+    dataset.add_columns(pa.schema([pa.field("empty", pa.int64())]))
+    fragment = dataset.get_fragments()[0]
+    empty_id = dataset.lance_schema.field("empty").id()
+    stats = fragment.storage_stats()
+    stats_map = dict(stats)
+    schema_ids = _schema_field_ids(dataset)
+
+    assert stats == sorted(stats)
+    assert [field_id for field_id, _ in stats] == sorted(schema_ids)
+    assert dropped_id not in stats_map
+    assert (2**32 - 2) not in stats_map
+    assert stats_map[kept_id] == kept_bytes
+    assert stats_map[empty_id] == 0
+    assert stats_map[replaced_a_id] > 0
+    assert stats_map[replaced_b_id] > 0
+
+    data_stats = dataset.stats.data_stats()
+    assert {field.id: field.bytes_on_disk for field in data_stats.fields} == stats_map
+
+
+def test_fragment_storage_stats_v1_skips_data_files(tmp_path: Path):
+    """V1 has no per-field sizes, so fragment stats stay at the initialized zeros.
+
+    Dataset statistics already return those zeros without opening data files.
+    Removing the data file makes an accidental open fail.
+    """
+    dataset = write_dataset(
+        pa.table({"x": [1, 2], "y": ["a", "b"]}),
+        tmp_path / "v1",
+        data_storage_version="legacy",
+    )
+    data_dir = tmp_path / "v1" / "data"
+    removed = 0
+    for path in data_dir.glob("*.lance"):
+        path.unlink()
+        removed += 1
+    assert removed > 0
+
+    fragment = dataset.get_fragments()[0]
+    stats = fragment.storage_stats()
+    schema_ids = _schema_field_ids(dataset)
+    assert stats == sorted(stats)
+    assert [field_id for field_id, _ in stats] == sorted(schema_ids)
+    assert all(nbytes == 0 for _, nbytes in stats)
+
+    data_stats = dataset.stats.data_stats()
+    assert {field.id: field.bytes_on_disk for field in data_stats.fields} == dict(stats)
+
+
+def test_fragment_storage_stats_refreshes_expired_namespace_credentials(tmp_path: Path):
+    """Expired Python namespace credentials must not deadlock fragment stats.
+
+    Dataset statistics already release the GIL around this metadata read.
+    Fragment stats have to do the same: credential refresh calls back into
+    Python, and waiting while the GIL is held stops both sides.
+    """
+    script = textwrap.dedent(
+        """
+        import sys
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from pathlib import Path
+
+        import lance
+        import pyarrow as pa
+        from lance.namespace import LanceNamespace
+
+
+        class Namespace(LanceNamespace):
+            def namespace_id(self):
+                return "fragment-stats-gil"
+
+            def describe_table(self, request):
+                print("REFRESH_REACHED", flush=True)
+                raise RuntimeError("REFRESH_REACHED")
+
+
+        class MissingManifest(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_error(404)
+
+            def log_message(self, *args):
+                pass
+
+
+        tmp_path = Path(sys.argv[1])
+        local = lance.write_dataset(
+            pa.table({"x": [1, 2]}),
+            tmp_path / "local",
+            data_storage_version="2.1",
+        )
+        server = HTTPServer(("127.0.0.1", 0), MissingManifest)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            options = {
+                "aws_access_key_id": "test",
+                "aws_secret_access_key": "test",
+                "aws_region": "us-east-1",
+                "aws_endpoint": f"http://127.0.0.1:{server.server_port}",
+                "allow_http": "true",
+                # Valid for the open. refresh_offset 0 keeps that open from
+                # refreshing; the sleep below is what makes the stats read the
+                # one that has to call describe_table.
+                "expires_at_millis": str(int(time.time() * 1000) + 1000),
+                "refresh_offset_millis": "0",
+                "client_max_retries": "0",
+            }
+            dataset = lance.LanceDataset(
+                "s3://bucket/ds",
+                version=local.version,
+                serialized_manifest=local._ds.serialized_manifest(),
+                storage_options=options,
+                namespace_client=Namespace(),
+                table_id=["ds"],
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+        time.sleep(1.2)
+        try:
+            dataset.get_fragments()[0].storage_stats()
+        except Exception as error:
+            if "REFRESH_REACHED" not in str(error):
+                raise SystemExit(f"unexpected error: {error}") from error
+        else:
+            raise SystemExit("expected refresh error")
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "REFRESH_REACHED" in completed.stdout
 
 
 def test_write_fragment(tmp_path: Path):
@@ -84,6 +336,9 @@ def test_scan_fragment(tmp_path: Path):
     tab = pa.table({"a": range(100), "b": range(100, 200)})
     ds = write_dataset(tab, tmp_path)
     frag = ds.get_fragments()[0]
+
+    for scan in (frag.scanner, frag.to_batches):
+        assert inspect.signature(scan).parameters["batch_readahead"].default is None
 
     actual = frag.to_table(
         columns=["b"],
@@ -579,20 +834,51 @@ def test_fragment_count_rows(tmp_path: Path):
     assert fragments[0].count_rows(pc.field("a") < 200) == 200
 
 
-def test_fragment_pyarrow_expression_filter(tmp_path: Path):
+@pytest.mark.parametrize("ignored_scalar_indices", [None, ["s_btree"]])
+def test_fragment_pyarrow_expression_filter(tmp_path: Path, ignored_scalar_indices):
     data = pa.table({"id": [0, 1, 2], "s": ["C:\\temp", "plain", "other"]})
     dataset = write_dataset(data, tmp_path, max_rows_per_file=2)
+    dataset.create_scalar_index("s", "BTREE", name="s_btree")
     assert len(dataset.get_fragments()) == 2
     fragment = dataset.get_fragments()[0]
     expression = pc.field("s") != "C:\\temp"
 
     assert dataset.count_rows(filter=expression) == 2
     assert fragment.count_rows(expression) == 1
-    assert fragment.scanner(filter=expression).to_table()["id"].to_pylist() == [1]
-    assert fragment.to_table(filter=expression)["id"].to_pylist() == [1]
+    scanner = fragment.scanner(
+        filter=expression, ignored_scalar_indices=ignored_scalar_indices
+    )
+    assert ("ScalarIndexQuery" in scanner.explain_plan(True)) == (
+        ignored_scalar_indices is None
+    )
+    assert scanner.to_table()["id"].to_pylist() == [1]
+    assert fragment.to_table(
+        filter=expression, ignored_scalar_indices=ignored_scalar_indices
+    )["id"].to_pylist() == [1]
     assert fragment.to_table(filter=pc.field("s").isin(["C:\\temp"]))[
         "id"
     ].to_pylist() == [0]
+
+
+def test_fragment_to_table_preserves_positional_arguments(tmp_path: Path):
+    data = pa.table({"id": [0, 1, 2], "s": ["C:\\temp", "plain", "other"]})
+    dataset = write_dataset(data, tmp_path, max_rows_per_file=2)
+    dataset.create_scalar_index("s", "BTREE", name="s_btree")
+    fragment = dataset.get_fragments()[0]
+
+    table = fragment.to_table(
+        None,
+        pc.field("s") != "C:\\temp",
+        None,
+        None,
+        False,
+        False,
+        None,
+        None,
+        None,
+        1 << 20,
+    )
+    assert table["id"].to_pylist() == [1]
 
 
 @pytest.mark.parametrize("enable_stable_row_ids", [False, True])
@@ -663,6 +949,87 @@ def test_deletion_file_with_base_id_serialization():
     deserialized = FragmentMetadata.from_json(json.dumps(json_data))
     assert deserialized.deletion_file is not None
     assert deserialized.deletion_file.base_id == 456
+
+
+def test_deletion_file_explicit_path_json_round_trip():
+    explicit_path = f"_deletions/{uuid.uuid4()}.bin"
+    explicit = DeletionFile(
+        read_version=1,
+        id=123,
+        file_type="bitmap",
+        num_deleted_rows=1,
+        path=explicit_path,
+    )
+    assert explicit.stored_path == explicit_path
+    assert explicit.asdict()["path"] == explicit_path
+    assert explicit.path(5) == explicit.path(6) == explicit_path
+    assert (
+        explicit.path(5, "/tmp/ds")
+        == explicit.path(6, "/tmp/ds")
+        == f"tmp/ds/{explicit_path}"
+    )
+
+    fragment = FragmentMetadata(
+        id=5,
+        files=[],
+        physical_rows=10,
+        deletion_file=explicit,
+    )
+    round_tripped = FragmentMetadata.from_json(json.dumps(fragment.to_json()))
+    assert round_tripped == fragment
+    assert round_tripped.deletion_file is not None
+    assert round_tripped.deletion_file.stored_path == explicit_path
+    assert round_tripped.deletion_file.path(5) == explicit_path
+    assert round_tripped.deletion_file.path(99) == explicit_path
+
+    derived = DeletionFile(
+        read_version=1, id=123, file_type="bitmap", num_deleted_rows=1
+    )
+    assert derived.stored_path is None
+    assert derived.asdict()["path"] is None
+    derived_frag = FragmentMetadata(
+        id=5, files=[], physical_rows=10, deletion_file=derived
+    )
+    derived_rt = FragmentMetadata.from_json(json.dumps(derived_frag.to_json()))
+    assert derived_rt == derived_frag
+    assert derived_rt.deletion_file.stored_path is None
+    assert derived_rt.deletion_file.path(5) == "_deletions/5-1-123.bin"
+    assert derived_rt.deletion_file.path(99) == "_deletions/99-1-123.bin"
+
+    inline = DeletionFile(
+        read_version=1,
+        id=123,
+        file_type="bitmap",
+        num_deleted_rows=1,
+        inline=b"\x01\x02",
+    )
+    assert inline.stored_path is None
+    inline_frag = FragmentMetadata(
+        id=5, files=[], physical_rows=10, deletion_file=inline
+    )
+    inline_rt = FragmentMetadata.from_json(json.dumps(inline_frag.to_json()))
+    assert inline_rt == inline_frag
+    assert inline_rt.deletion_file.inline == b"\x01\x02"
+    assert inline_rt.deletion_file.path(5) is None
+
+    with pytest.raises(ValueError, match="both path and inline"):
+        DeletionFile(
+            read_version=1,
+            id=123,
+            file_type="bitmap",
+            num_deleted_rows=1,
+            inline=b"\x01",
+            path=explicit_path,
+        )
+    for bad_path in ("", "/_deletions/a.bin", "other/a.bin", "_deletions/a.arrow"):
+        with pytest.raises(ValueError, match="deletion file path"):
+            DeletionFile(
+                read_version=1,
+                id=123,
+                file_type="bitmap",
+                num_deleted_rows=1,
+                path=bad_path,
+            )
 
 
 def test_fragment_metadata_json_round_trips_clustering_metadata():
@@ -750,6 +1117,56 @@ def test_fragment_update_columns_basic(tmp_path):
     assert result["name"] == ["Alice_Updated", "Bob", "Charlie_Updated", "David"]
     assert result["value"] == [100, 20, 300, 40]
     assert result["id"] == [1, 2, 3, 4]  # id column should remain unchanged
+
+
+@pytest.mark.parametrize("strategy", ["auto", "hash", "sort_merge"])
+def test_fragment_update_columns_join_options(tmp_path, strategy):
+    data = pa.table({"id": [1, 2, 3], "value": [10, 20, 30]})
+    dataset_uri = tmp_path / strategy
+    dataset = lance.write_dataset(data, dataset_uri)
+    updates = pa.table({"id": [1, 3], "value": [100, 300]})
+
+    fragment = dataset.get_fragment(0)
+    updated_fragment, fields_modified = fragment.update_columns(
+        updates,
+        left_on="id",
+        right_on="id",
+        strategy=strategy,
+        max_hash_rows=1,
+        max_hash_bytes=1,
+        external_memory_pool_bytes=16 * 1024 * 1024,
+        max_temp_directory_bytes=64 * 1024 * 1024,
+    )
+
+    assert updated_fragment.id == fragment.fragment_id
+    assert fields_modified
+
+    op = LanceOperation.Update(
+        updated_fragments=[updated_fragment],
+        fields_modified=fields_modified,
+    )
+    updated_dataset = lance.LanceDataset.commit(
+        str(dataset_uri), op, read_version=dataset.version
+    )
+    result = updated_dataset.to_table().to_pydict()
+    assert result["id"] == [1, 2, 3]
+    assert result["value"] == [100, 20, 300]
+
+
+def test_fragment_update_columns_rejects_invalid_join_options(tmp_path):
+    dataset = lance.write_dataset(
+        pa.table({"id": [1], "value": [10]}), tmp_path / "invalid_options"
+    )
+    updates = pa.table({"id": [1], "value": [100]})
+    fragment = dataset.get_fragment(0)
+
+    with pytest.raises(ValueError, match="strategy must be one of"):
+        fragment.update_columns(
+            updates, left_on="id", right_on="id", strategy="nested_loop"
+        )
+
+    with pytest.raises(ValueError, match="must be specified together"):
+        fragment.update_columns(updates, left_on="id", right_on="id", max_hash_rows=1)
 
 
 def test_fragment_update_columns_with_custom_join_key(tmp_path):
@@ -1136,6 +1553,98 @@ def test_fragment_update_columns_error_on_nonexistent_column(tmp_path):
     assert "does not exist" in str(exc_info.value).lower()
 
 
+def _aligned_values(fragment, batch_size):
+    """Yield new values for every live row of ``fragment``, read in scan order."""
+    for batch in fragment.to_batches(
+        columns=["id"], with_row_address=True, batch_size=batch_size
+    ):
+        yield pa.record_batch(
+            {
+                "_rowaddr": batch["_rowaddr"],
+                "value": pc.multiply(batch["id"], 100),
+                "name": pc.binary_join_element_wise(
+                    "new", pc.cast(batch["id"], pa.string()), ""
+                ),
+            }
+        )
+
+
+def test_fragment_update_columns_from_stream(tmp_path):
+    data = pa.table(
+        {
+            "id": list(range(20)),
+            "value": [-1] * 20,
+            "name": [f"old{i}" for i in range(20)],
+        }
+    )
+    dataset_uri = tmp_path / "test_dataset_update_columns_from_stream"
+    dataset = lance.write_dataset(data, dataset_uri, enable_stable_row_ids=True)
+    dataset.delete("id < 3 OR id = 11")
+    fragment = dataset.get_fragment(0)
+
+    schema = pa.schema(
+        [
+            pa.field("_rowaddr", pa.uint64()),
+            pa.field("value", pa.int64()),
+            pa.field("name", pa.string()),
+        ]
+    )
+    reader = pa.RecordBatchReader.from_batches(schema, _aligned_values(fragment, 3))
+    updated_fragment, fields_modified, offsets = fragment.update_columns_from_stream(
+        reader, batch_size=4, with_offsets=True
+    )
+
+    updated_dataset = lance.LanceDataset.commit(
+        str(dataset_uri),
+        LanceOperation.Update(
+            updated_fragments=[updated_fragment],
+            fields_modified=fields_modified,
+            update_mode="rewrite_columns",
+            updated_fragment_offsets={updated_fragment.id: offsets},
+        ),
+        read_version=dataset.version,
+    )
+    live = [i for i in range(20) if i >= 3 and i != 11]
+    result = updated_dataset.to_table(
+        columns=["id", "value", "name", "_row_last_updated_at_version"]
+    )
+    assert result["id"].to_pylist() == live
+    assert result["value"].to_pylist() == [i * 100 for i in live]
+    assert result["name"].to_pylist() == [f"new{i}" for i in live]
+    assert set(result["_row_last_updated_at_version"].to_pylist()) == {
+        updated_dataset.version
+    }
+
+
+@pytest.mark.parametrize(
+    "drift", ["swap", "skip", "extra"], ids=["swapped", "missing", "surplus"]
+)
+def test_fragment_update_columns_from_stream_rejects_misaligned_rows(tmp_path, drift):
+    data = pa.table({"id": list(range(6)), "value": [-1] * 6})
+    dataset_uri = tmp_path / "test_dataset_update_columns_from_stream_misaligned"
+    dataset = lance.write_dataset(data, dataset_uri)
+    fragment = dataset.get_fragment(0)
+
+    addrs = fragment.to_table(columns=[], with_row_address=True)["_rowaddr"]
+    addrs = addrs.to_pylist()
+    if drift == "swap":
+        addrs[1], addrs[2] = addrs[2], addrs[1]
+    elif drift == "skip":
+        del addrs[1]
+    else:
+        addrs.append(addrs[-1] + 1)
+    new_values = pa.table(
+        {
+            "_rowaddr": pa.array(addrs, pa.uint64()),
+            "value": pa.array(range(len(addrs)), pa.int64()),
+        }
+    )
+
+    with pytest.raises(ValueError):
+        fragment.update_columns_from_stream(new_values)
+    assert lance.dataset(dataset_uri).to_table()["value"].to_pylist() == [-1] * 6
+
+
 def test_fragment_update_columns_error_on_metadata_column(tmp_path):
     """Test that updating metadata columns raises an error."""
     # Create initial dataset
@@ -1231,6 +1740,63 @@ def test_fragment_take_with_json_column(tmp_path):
     assert metas[0] == '{"val":1}'
     assert metas[1] == '{"val":4}'
     assert metas[2] == '{"val":7}'
+
+
+@pytest.mark.parametrize("with_deletion", [False, True])
+def test_fragment_take_rejects_offsets_above_u32(tmp_path: Path, with_deletion: bool):
+    # Offsets above u32::MAX used to wrap modulo 2**32 and return a real row.
+    dataset = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    if with_deletion:
+        dataset.delete("a = 0")
+    frag = dataset.get_fragment(0)
+
+    for offset in [2**32, 2**32 + 3]:
+        with pytest.raises(ValueError, match=str(offset)):
+            frag.take([offset])
+        with pytest.raises(ValueError, match=str(offset)):
+            frag.take([1, offset], columns=["a"])
+
+    # Offsets that fit in u32 but are out of range keep the Rust-side error.
+    with pytest.raises(OSError, match=str(2**32 - 1)):
+        frag.take([2**32 - 1])
+    assert frag.take([2]).to_pydict() == {"a": [3 if with_deletion else 2]}
+
+
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+def test_fragment_take_system_columns(tmp_path: Path, enable_stable_row_ids: bool):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(10)}),
+        tmp_path,
+        enable_stable_row_ids=enable_stable_row_ids,
+    )
+    dataset = lance.write_dataset(
+        pa.table({"a": range(10, 20)}), tmp_path, mode="append"
+    )
+    # A deletion makes fragment offsets, row addresses and row ids differ.
+    dataset.delete("a = 11")
+    frag = dataset.get_fragment(1)
+
+    columns = ["_rowaddr", "a", "_rowid"]
+    actual = frag.take([1, 2], columns=columns)
+    expected = dataset.take([11, 12], columns=columns)
+    assert actual.column_names == columns
+    assert actual == expected
+    assert actual["a"].to_pylist() == [12, 13]
+    assert actual["_rowaddr"].to_pylist() == [(1 << 32) + 2, (1 << 32) + 3]
+    if enable_stable_row_ids:
+        assert actual["_rowid"].to_pylist() == [12, 13]
+    else:
+        assert actual["_rowid"] == actual["_rowaddr"]
+
+    by_row_id = dataset._take_rows(actual["_rowid"].to_pylist(), columns=columns)
+    assert actual == by_row_id
+
+    # System columns alone, out of order and duplicated offsets.
+    for columns in (["_rowid"], ["_rowaddr"], ["_rowid", "_rowaddr"]):
+        actual = frag.take([3, 0, 3], columns=columns)
+        expected = dataset.take([13, 10, 13], columns=columns)
+        assert actual.column_names == columns
+        assert actual == expected
 
 
 def test_fragment_create_with_json_column(tmp_path):
@@ -1729,6 +2295,25 @@ def test_fragment_scanner_batch_size_bytes(tmp_path: Path):
     small_budget = list(fragment.to_batches(batch_size_bytes=64 * 1024))
     assert len(small_budget) > len(default_batches)
     assert pa.Table.from_batches(small_budget) == fragment.to_table()
+
+
+def test_fragment_scanner_scan_stats_callback(tmp_path: Path):
+    dataset = write_dataset(
+        pa.table({"a": range(200)}), tmp_path, max_rows_per_file=100
+    )
+    fragments = dataset.get_fragments()
+    assert len(fragments) == 2
+
+    calls = []
+
+    def scan_stats_callback(stats: lance.ScanStatistics):
+        calls.append(stats)
+
+    result = fragments[0].scanner(scan_stats_callback=scan_stats_callback).to_table()
+    assert result.num_rows == 100
+    assert len(calls) == 1, "Callback should have been called exactly once"
+    assert calls[0].bytes_read > 0, "Expected some bytes read"
+    assert calls[0].iops > 0, "Expected some I/O operations"
 
 
 @pytest.mark.parametrize("enable_stable_row_ids", [False, True])

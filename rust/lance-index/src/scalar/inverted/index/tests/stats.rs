@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 /// pulled from the posting file so we can assert that the stats path is
 /// O(1) in num_unique_tokens.
 #[derive(Debug, Default)]
-struct PostingMetadataCounter {
+pub(super) struct PostingMetadataCounter {
+    docs_opened: AtomicUsize,
     rows_read: std::sync::atomic::AtomicUsize,
     metadata_rows_read: std::sync::atomic::AtomicUsize,
     posting_rows_read: std::sync::atomic::AtomicUsize,
     impact_rows_read: std::sync::atomic::AtomicUsize,
     read_range_calls: std::sync::atomic::AtomicUsize,
+    reads_in_flight: std::sync::atomic::AtomicUsize,
+    max_reads_in_flight: std::sync::atomic::AtomicUsize,
 }
 
 impl PostingMetadataCounter {
@@ -27,7 +30,7 @@ impl PostingMetadataCounter {
         self.metadata_rows_read
             .load(std::sync::atomic::Ordering::Relaxed)
     }
-    fn posting_rows_read(&self) -> usize {
+    pub(super) fn posting_rows_read(&self) -> usize {
         self.posting_rows_read
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -37,6 +40,10 @@ impl PostingMetadataCounter {
     }
     fn read_range_calls(&self) -> usize {
         self.read_range_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn max_reads_in_flight(&self) -> usize {
+        self.max_reads_in_flight
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
@@ -90,7 +97,22 @@ impl IndexReader for CountingPostingReader {
                 .impact_rows_read
                 .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         }
-        self.inner.read_range(range, projection).await
+        let in_flight = self
+            .counter
+            .reads_in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.counter
+            .max_reads_in_flight
+            .fetch_max(in_flight, std::sync::atomic::Ordering::Relaxed);
+        // Let other reads start before this one completes, so reads issued
+        // together are observed together.
+        tokio::task::yield_now().await;
+        let result = self.inner.read_range(range, projection).await;
+        self.counter
+            .reads_in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        result
     }
     async fn num_batches(&self, batch_size: u64) -> u32 {
         self.inner.num_batches(batch_size).await
@@ -104,10 +126,10 @@ impl IndexReader for CountingPostingReader {
 }
 
 #[derive(Debug)]
-struct CountingStore {
-    inner: Arc<dyn IndexStore>,
-    posting_file: String,
-    counter: Arc<PostingMetadataCounter>,
+pub(super) struct CountingStore {
+    pub(super) inner: Arc<dyn IndexStore>,
+    pub(super) posting_file: String,
+    pub(super) counter: Arc<PostingMetadataCounter>,
 }
 
 impl DeepSizeOf for CountingStore {
@@ -154,6 +176,9 @@ impl IndexStore for CountingStore {
         self.inner.new_index_file(name, schema).await
     }
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        if name == doc_file_path(0) {
+            self.counter.docs_opened.fetch_add(1, Ordering::Relaxed);
+        }
         let reader = self.inner.open_index_file(name).await?;
         if name == self.posting_file {
             Ok(Arc::new(CountingPostingReader {
@@ -204,6 +229,15 @@ async fn load_counted_v2_index(
     num_tokens: usize,
     cache: LanceCache,
 ) -> (Arc<InvertedIndex>, Arc<PostingMetadataCounter>, TempObjDir) {
+    load_counted_v2_index_with_counter(num_tokens, cache, Arc::default()).await
+}
+
+/// [`load_counted_v2_index`] with a counter shared across several segments.
+async fn load_counted_v2_index_with_counter(
+    num_tokens: usize,
+    cache: LanceCache,
+    counter: Arc<PostingMetadataCounter>,
+) -> (Arc<InvertedIndex>, Arc<PostingMetadataCounter>, TempObjDir) {
     let tmpdir = TempObjDir::default();
     let inner_store = Arc::new(LanceIndexStore::new(
         ObjectStore::local().into(),
@@ -241,7 +275,6 @@ async fn load_counted_v2_index(
         .unwrap();
     writer.finish_with_metadata(metadata).await.unwrap();
 
-    let counter = Arc::new(PostingMetadataCounter::default());
     let counting_store: Arc<dyn IndexStore> = Arc::new(CountingStore {
         inner: inner_store,
         posting_file: posting_file_path(0),
@@ -251,6 +284,47 @@ async fn load_counted_v2_index(
         .await
         .unwrap();
     (index, counter, tmpdir)
+}
+
+/// The cold scorer path of `prepare_bm25_query` reads every segment's
+/// statistics at once instead of one segment after another.
+#[tokio::test]
+async fn test_prepare_bm25_query_fetches_segment_stats_concurrently() {
+    let counter = Arc::new(PostingMetadataCounter::default());
+    let mut indices = Vec::new();
+    let mut tmpdirs = Vec::new();
+    for _ in 0..4 {
+        let (index, _, tmpdir) =
+            load_counted_v2_index_with_counter(1, LanceCache::no_cache(), counter.clone()).await;
+        indices.push(index);
+        tmpdirs.push(tmpdir);
+    }
+
+    let prepared = crate::scalar::inverted::prepare_bm25_query(
+        &indices,
+        Tokens::new(vec!["t0".to_owned()], DocType::Text),
+        &FtsSearchParams::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let window = indices
+        .iter()
+        .map(|index| index.store.io_parallelism())
+        .max()
+        .unwrap_or(1)
+        .min(indices.len());
+    assert!(
+        counter.max_reads_in_flight() >= window.min(2),
+        "at most {} statistics reads were in flight at once",
+        counter.max_reads_in_flight()
+    );
+    let scorer = prepared.scorer();
+    assert_eq!(scorer.total_tokens, 4);
+    assert_eq!(scorer.num_docs, 4);
+    assert_eq!(scorer.token_docs["t0"], 4);
 }
 
 fn set_test_posting_group_size(index: &mut Arc<InvertedIndex>, group_size: u32) {
@@ -779,14 +853,16 @@ async fn test_grouped_posting_lists_read_one_group_per_neighborhood() {
     // K adjacent cold tokens shares a single group cache entry: one
     // read_range bounded by the group size, independent of the partition's
     // total token count.
-    let runtime_group_size = runtime_posting_group_tokens().max(1);
+    let runtime_group_size = TEST_GROUP_TOKENS.max(1);
     let queried_token_count = runtime_group_size.min(4);
     let queried_tokens = (0..queried_token_count as u32).collect::<Vec<_>>();
     let num_tokens = runtime_group_size
         .saturating_mul(2)
         .max(queried_token_count + 1)
         .min(1024);
-    let (index, counter, _tmpdir) = load_counted_v2_index(num_tokens, LanceCache::no_cache()).await;
+    let (mut index, counter, _tmpdir) =
+        load_counted_v2_index(num_tokens, LanceCache::no_cache()).await;
+    set_test_posting_group_size(&mut index, runtime_group_size as u32);
     let inverted_list = index.partitions[0].inverted_list.clone();
     assert!(
         !inverted_list.is_legacy_layout(),
@@ -1234,7 +1310,7 @@ async fn test_cache_aware_same_group_expansions_bound_read_amplification(
             Operator::Or,
             &scorer,
             &metrics,
-            PostingLoadOptions::cache_aware_exact(true),
+            PostingLoadOptions::cache_aware_exact(),
         )
         .await
         .unwrap();
@@ -1271,7 +1347,7 @@ async fn test_cache_aware_repeated_token_positions_share_one_singleton() {
             Operator::And,
             &scorer,
             &metrics,
-            PostingLoadOptions::cache_aware_exact(true),
+            PostingLoadOptions::cache_aware_exact(),
         )
         .await
         .unwrap();
@@ -1347,7 +1423,8 @@ async fn load_v2_index_with_grouped_postings(
 /// avoiding the per-member enum/array object graph of a materialized group.
 #[tokio::test]
 async fn test_packed_group_deep_size_is_smaller_than_materialized_graph() {
-    let (index, _cache) = load_v2_index_with_grouped_postings(512, 1).await;
+    let (mut index, _cache) = load_v2_index_with_grouped_postings(512, 1).await;
+    set_test_posting_group_size(&mut index, 128);
     let inverted_list = index.partitions[0].inverted_list.clone();
     assert!(!inverted_list.is_legacy_layout(), "expected v2 layout");
     assert!(
@@ -1590,4 +1667,103 @@ fn test_legacy_per_doc_positions_deep_size_counts_only_referenced_slice() {
         wrapped < full_backing / 4,
         "Positions deep_size_of {wrapped}B must not count the {full_backing}B shared buffer"
     );
+}
+
+#[rstest::rstest]
+#[case::tokens_10(10)]
+#[case::tokens_1000(1000)]
+#[tokio::test]
+async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: usize) {
+    let (index, counter, _tmpdir) = load_counted_v2_index(num_tokens, LanceCache::no_cache()).await;
+    counter.docs_opened.store(0, Ordering::Relaxed);
+    let frequencies = read_inverted_term_frequencies(index.store.as_ref(), &["t0", "T0", "absent"])
+        .await
+        .unwrap();
+    assert_eq!(frequencies, [Some(1), Some(0), Some(0)]);
+    assert_eq!(counter.read_range_calls(), 1);
+    assert_eq!(counter.rows_read(), 1);
+    assert_eq!(counter.metadata_rows_read(), 1);
+    assert_eq!(counter.posting_rows_read(), 0);
+    assert_eq!(counter.docs_opened.load(Ordering::Relaxed), 0);
+}
+
+#[rstest::rstest]
+#[case::empty(true)]
+#[case::multiple_partitions(false)]
+#[tokio::test]
+async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bool) {
+    let directory = TempObjDir::default();
+    let store = LanceIndexStore::new(
+        ObjectStore::local().into(),
+        directory.clone(),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let format = TokenSetFormat::default();
+    let partitions = [
+        (1, vec![2], vec!["shared"], vec![vec![(0, 2)]]),
+        (
+            2,
+            vec![2, 1],
+            vec!["other", "shared"],
+            vec![vec![(0, 1), (1, 1)], vec![(0, 1)]],
+        ),
+    ];
+    let partitions = partitions.into_iter().filter(|_| !is_empty);
+    let mut ids = Vec::new();
+    for (id, docs, tokens, postings) in partitions {
+        ids.push(id);
+        let mut builder = InnerBuilder::new(id, false, format);
+        for (row, len) in docs.into_iter().enumerate() {
+            builder.docs.append(row as u64, len);
+        }
+        for (token, docs) in tokens.into_iter().zip(postings) {
+            builder.tokens.get_or_add(token);
+            let mut list = PostingListBuilder::new(false);
+            for (doc, count) in docs {
+                list.add(doc, PositionRecorder::Count(count));
+            }
+            builder.posting_lists.push(list);
+        }
+        builder.write(&store).await.unwrap();
+    }
+    let mut writer = store
+        .new_index_file(METADATA_FILE, Arc::new(Schema::empty()))
+        .await
+        .unwrap();
+    writer
+        .finish_with_metadata(HashMap::from([
+            (
+                "partitions".to_owned(),
+                serde_json::to_string(&ids).unwrap(),
+            ),
+            (
+                "params".to_owned(),
+                serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+            ),
+            (TOKEN_SET_FORMAT_KEY.to_owned(), format.to_string()),
+        ]))
+        .await
+        .unwrap();
+
+    let corpus = read_inverted_scan_summary(&store).await.unwrap();
+    if is_empty {
+        assert_eq!(corpus.num_documents, 0);
+        assert_eq!(corpus.vocab_size, Some(0));
+        assert_eq!(corpus.total_postings, Some(0));
+        assert_eq!(corpus.avg_document_length, None);
+        let frequencies = read_inverted_term_frequencies(&store, &["missing"])
+            .await
+            .unwrap();
+        assert_eq!(frequencies, [Some(0)]);
+        return;
+    }
+    assert_eq!(corpus.document_granularity, Some(DocumentGranularity::Row));
+    assert_eq!(corpus.num_documents, 3);
+    assert_eq!(corpus.vocab_size, Some(2));
+    assert_eq!(corpus.total_postings, Some(4));
+    assert_eq!(corpus.avg_document_length, Some(5.0 / 3.0));
+    let frequencies = read_inverted_term_frequencies(&store, &["other", "shared", "missing"])
+        .await
+        .unwrap();
+    assert_eq!(frequencies, [Some(2), Some(2), Some(0)]);
 }

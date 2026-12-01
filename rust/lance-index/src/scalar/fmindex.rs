@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! FM-Index for exact substring search (following the Infini-gram Mini paper)
+//! FM-Index for substring search (following the Infini-gram Mini paper)
 //!
 //! The FM-Index is a compressed full-text index based on the Burrows-Wheeler Transform (BWT).
-//! It supports exact substring matching via backward search and returns exact row ids.
+//! It supports substring matching via backward search. Patterns containing spaces
+//! return candidates that require source rechecking because indexing maps NUL to space.
 //!
 //! Architecture (matching the paper):
 //!   - Huffman-shaped Wavelet Tree over BWT for entropy-compressed rank queries (~0.26N)
@@ -33,15 +34,18 @@ use datafusion_execution::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::parse::str_is_truthy;
-use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
+use lance_core::utils::tokio::{
+    get_global_num_compute_intensive_cpus, limit_compute_concurrency, spawn_cpu,
+};
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_index_core::remapping::RowAddrTranslator;
 use roaring::RoaringBitmap;
 
 use crate::metrics::MetricsCollector;
 use crate::pb;
-use crate::scalar::expression::{ScalarQueryParser, TextQueryParser};
+use crate::scalar::expression::{ContainsQuerySupport, ScalarQueryParser, TextQueryParser};
 use crate::scalar::registry::{
     BasicTrainer, DefaultTrainingRequest, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
     TrainingRequest, VALUE_COLUMN_NAME,
@@ -72,12 +76,24 @@ const DEFAULT_PREWARM_CHUNK_TARGET_BYTES: usize = 8 * 1024 * 1024;
 const FMINDEX_PARTITION_FINGERPRINT_KEY: &str = "partition_fingerprint";
 const SENTINEL_BYTE: u8 = 0xFF;
 
+fn contains_query_support(pattern: &str) -> ContainsQuerySupport {
+    // Index construction replaces NUL with space. Space matches are therefore
+    // a superset of source matches, while NUL matches cannot be recovered.
+    if pattern.as_bytes().contains(&0) {
+        ContainsQuerySupport::Unsupported
+    } else if pattern.contains(' ') {
+        ContainsQuerySupport::NeedsRecheck
+    } else {
+        ContainsQuerySupport::Exact
+    }
+}
+
 /// SA sampling rate. Store every D-th SA entry. Locate walks at most D LF steps.
 const SA_SAMPLE_RATE: usize = 32;
 
 static LANCE_FMINDEX_NUM_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
     std::env::var("LANCE_FMINDEX_NUM_WORKERS")
-        .unwrap_or_else(|_| get_num_compute_intensive_cpus().to_string())
+        .unwrap_or_else(|_| get_global_num_compute_intensive_cpus().to_string())
         .parse()
         .expect("failed to parse LANCE_FMINDEX_NUM_WORKERS")
 });
@@ -211,6 +227,22 @@ impl RankBitVec {
             }
         }
         self.superblocks.push(cum);
+    }
+
+    /// Number of set bits before `pos`, including the end position of a full block.
+    #[inline]
+    fn rank1(&self, pos: usize) -> usize {
+        let word = pos / 64;
+        let superblock = word / WORDS_PER_SUPERBLOCK;
+        let mut count = self.superblocks[superblock] as usize;
+        for w in &self.words[superblock * WORDS_PER_SUPERBLOCK..word] {
+            count += w.count_ones() as usize;
+        }
+        let bits = pos % 64;
+        if bits > 0 {
+            count += (self.words[word] & ((1u64 << bits) - 1)).count_ones() as usize;
+        }
+        count
     }
 
     fn deep_size(&self) -> usize {
@@ -416,7 +448,7 @@ const BLOCK_BITS: usize = BLOCK_WORDS * 64;
 
 struct LazyRankBitVec {
     prefix_ranks: Vec<u64>,
-    blocks: Vec<OnceLock<Vec<u64>>>,
+    blocks: Vec<OnceLock<RankBitVec>>,
     reader: Arc<dyn crate::scalar::IndexReader>,
     block_row_offset: usize,
     len: usize,
@@ -524,7 +556,7 @@ impl LazyRankBitVec {
     }
 
     #[inline]
-    fn ensure_block(&self, idx: usize) -> &[u64] {
+    fn ensure_block(&self, idx: usize) -> &RankBitVec {
         self.blocks[idx].get_or_init(|| {
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(self.load_block(idx))
@@ -533,7 +565,7 @@ impl LazyRankBitVec {
         })
     }
 
-    async fn load_block(&self, idx: usize) -> Result<Vec<u64>> {
+    async fn load_block(&self, idx: usize) -> Result<RankBitVec> {
         let row = self.block_row_offset + idx;
         let batch = self
             .reader
@@ -551,33 +583,20 @@ impl LazyRankBitVec {
             .ok_or_else(|| Error::invalid_input("expected LargeBinary words column"))
     }
 
-    fn decode_words(raw: &[u8]) -> Vec<u64> {
-        raw.as_chunks::<8>()
+    fn decode_words(raw: &[u8]) -> RankBitVec {
+        let words = raw
+            .as_chunks::<8>()
             .0
             .iter()
             .map(|c| u64::from_le_bytes(*c))
-            .collect()
-    }
-
-    fn terminal_rank1(&self) -> usize {
-        if self.len == 0 {
-            return 0;
-        }
-        let Some(last_idx) = self.blocks.len().checked_sub(1) else {
-            return 0;
+            .collect();
+        let mut block = RankBitVec {
+            words,
+            superblocks: Vec::new(),
+            len: raw.len() * 8,
         };
-        let mut count = self.prefix_ranks.get(last_idx).copied().unwrap_or(0) as usize;
-        let block = self.ensure_block(last_idx);
-        let local = self.len - last_idx * BLOCK_BITS;
-        let full_words = local / 64;
-        let trailing_bits = local % 64;
-        for w in &block[..full_words] {
-            count += w.count_ones() as usize;
-        }
-        if trailing_bits > 0 {
-            count += (block[full_words] & ((1u64 << trailing_bits) - 1)).count_ones() as usize;
-        }
-        count
+        block.build_rank_index();
+        block
     }
 
     #[inline]
@@ -592,21 +611,11 @@ impl LazyRankBitVec {
             if let Some(prefix_rank) = self.prefix_ranks.get(bi) {
                 return *prefix_rank as usize;
             }
-            if pos == self.len {
-                return self.terminal_rank1();
-            }
+            // The end of an exactly full final block has no next prefix entry.
+            return self.prefix_ranks[bi - 1] as usize
+                + self.ensure_block(bi - 1).rank1(BLOCK_BITS);
         }
-        let mut count = self.prefix_ranks[bi] as usize;
-        let block = self.ensure_block(bi);
-        let wi = local / 64;
-        let bit = local % 64;
-        for w in &block[..wi] {
-            count += w.count_ones() as usize;
-        }
-        if bit > 0 {
-            count += (block[wi] & ((1u64 << bit) - 1)).count_ones() as usize;
-        }
-        count
+        self.prefix_ranks[bi] as usize + self.ensure_block(bi).rank1(local)
     }
 
     #[inline]
@@ -620,7 +629,7 @@ impl LazyRankBitVec {
         let bi = pos / BLOCK_BITS;
         let local = pos % BLOCK_BITS;
         let block = self.ensure_block(bi);
-        (block[local / 64] >> (local % 64)) & 1 != 0
+        (block.words[local / 64] >> (local % 64)) & 1 != 0
     }
 
     fn deep_size(&self) -> usize {
@@ -628,7 +637,7 @@ impl LazyRankBitVec {
             .blocks
             .iter()
             .filter_map(|b| b.get())
-            .map(|w| w.len() * 8)
+            .map(RankBitVec::deep_size)
             .sum();
         self.prefix_ranks.len() * 8 + loaded
     }
@@ -754,10 +763,11 @@ impl LazyHuffmanWaveletTree {
         Ok(())
     }
 
+    /// The position within the leaf is the exclusive rank of the accessed byte.
     #[inline]
-    fn access(&self, mut pos: usize) -> u8 {
+    fn access_rank(&self, mut pos: usize) -> (u8, usize) {
         if self.nodes.is_empty() {
-            return 0;
+            return (0, 0);
         }
         let mut node_idx = 0;
         loop {
@@ -766,22 +776,22 @@ impl LazyHuffmanWaveletTree {
             if bit {
                 pos = self.nodes[node_idx].rank1(pos);
                 match right {
-                    WaveletChild::Leaf(b) => return *b,
+                    WaveletChild::Leaf(b) => return (*b, pos),
                     WaveletChild::Node(next) => node_idx = *next,
                 }
             } else {
                 pos = self.nodes[node_idx].rank0(pos);
                 match left {
-                    WaveletChild::Leaf(b) => return *b,
+                    WaveletChild::Leaf(b) => return (*b, pos),
                     WaveletChild::Node(next) => node_idx = *next,
                 }
             }
         }
     }
 
-    async fn access_async(&self, mut pos: usize) -> Result<u8> {
+    async fn access_rank_async(&self, mut pos: usize) -> Result<(u8, usize)> {
         if self.nodes.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let mut node_idx = 0;
         loop {
@@ -791,56 +801,17 @@ impl LazyHuffmanWaveletTree {
             if bit {
                 pos = self.nodes[node_idx].rank1(pos);
                 match right {
-                    WaveletChild::Leaf(b) => return Ok(*b),
+                    WaveletChild::Leaf(b) => return Ok((*b, pos)),
                     WaveletChild::Node(next) => node_idx = *next,
                 }
             } else {
                 pos = self.nodes[node_idx].rank0(pos);
                 match left {
-                    WaveletChild::Leaf(b) => return Ok(*b),
+                    WaveletChild::Leaf(b) => return Ok((*b, pos)),
                     WaveletChild::Node(next) => node_idx = *next,
                 }
             }
         }
-    }
-
-    #[inline]
-    fn rank(&self, c: u8, pos: usize) -> usize {
-        let code = &self.codes[c as usize];
-        if code.length == 0 {
-            return 0;
-        }
-        let (mut lo, mut hi) = (0, pos);
-        for (level, &nid) in code.node_path.iter().enumerate() {
-            if (code.bits >> (code.length - 1 - level as u8)) & 1 == 0 {
-                lo = self.nodes[nid].rank0(lo);
-                hi = self.nodes[nid].rank0(hi);
-            } else {
-                lo = self.nodes[nid].rank1(lo);
-                hi = self.nodes[nid].rank1(hi);
-            }
-        }
-        hi - lo
-    }
-
-    async fn rank_async(&self, c: u8, pos: usize) -> Result<usize> {
-        let code = &self.codes[c as usize];
-        if code.length == 0 {
-            return Ok(0);
-        }
-        let (mut lo, mut hi) = (0, pos);
-        for (level, &nid) in code.node_path.iter().enumerate() {
-            self.nodes[nid].load_block_for_rank(lo).await?;
-            self.nodes[nid].load_block_for_rank(hi).await?;
-            if (code.bits >> (code.length - 1 - level as u8)) & 1 == 0 {
-                lo = self.nodes[nid].rank0(lo);
-                hi = self.nodes[nid].rank0(hi);
-            } else {
-                lo = self.nodes[nid].rank1(lo);
-                hi = self.nodes[nid].rank1(hi);
-            }
-        }
-        Ok(hi - lo)
     }
 
     #[inline]
@@ -1139,6 +1110,7 @@ impl FMIndex {
 #[derive(Debug)]
 struct LazyFMIndex {
     wavelet: LazyHuffmanWaveletTree,
+    // Document positions must stay aligned even when remapping deletes a row.
     row_ids: Vec<u64>,
     sa_samples: Vec<u64>,
     doc_start_positions: Vec<u64>,
@@ -1200,8 +1172,8 @@ impl LazyFMIndex {
             {
                 return (self.sa_samples[pos / SA_SAMPLE_RATE] as usize + steps) % n;
             }
-            let c = self.wavelet.access(pos);
-            pos = self.c_table[c as usize] + self.wavelet.rank(c, pos);
+            let (c, rank) = self.wavelet.access_rank(pos);
+            pos = self.c_table[c as usize] + rank;
             steps += 1;
             if steps >= n {
                 log::warn!("FM-Index SA locate exceeded {n} steps, possible index corruption");
@@ -1218,8 +1190,8 @@ impl LazyFMIndex {
             {
                 return Ok((self.sa_samples[pos / SA_SAMPLE_RATE] as usize + steps) % n);
             }
-            let c = self.wavelet.access_async(pos).await?;
-            pos = self.c_table[c as usize] + self.wavelet.rank_async(c, pos).await?;
+            let (c, rank) = self.wavelet.access_rank_async(pos).await?;
+            pos = self.c_table[c as usize] + rank;
             steps += 1;
             if steps >= n {
                 log::warn!("FM-Index SA locate exceeded {n} steps, possible index corruption");
@@ -1247,7 +1219,10 @@ impl LazyFMIndex {
         for i in lo..hi {
             let text_pos = self.locate(i);
             let doc_idx = self.doc_for_position(text_pos);
-            result.insert(self.row_ids[doc_idx] as u32);
+            let row_addr = self.row_ids[doc_idx];
+            if row_addr != RowAddress::TOMBSTONE_ROW {
+                result.insert(row_addr as u32);
+            }
         }
         result
     }
@@ -1264,7 +1239,7 @@ impl LazyFMIndex {
             let text_pos = self.locate(i);
             let doc_idx = self.doc_for_position(text_pos);
             let row_addr = self.row_ids[doc_idx];
-            if seen.insert(row_addr) {
+            if row_addr != RowAddress::TOMBSTONE_ROW && seen.insert(row_addr) {
                 result.push(row_addr);
             }
         }
@@ -1282,7 +1257,7 @@ impl LazyFMIndex {
             let text_pos = self.locate_async(i).await?;
             let doc_idx = self.doc_for_position(text_pos);
             let row_addr = self.row_ids[doc_idx];
-            if seen.insert(row_addr) {
+            if row_addr != RowAddress::TOMBSTONE_ROW && seen.insert(row_addr) {
                 result.push(row_addr);
             }
         }
@@ -1511,7 +1486,7 @@ impl FMIndexScalarIndex {
 
     async fn load(
         store: Arc<dyn IndexStore>,
-        _fri: Option<Arc<dyn RowIdRemapper>>,
+        fri: Option<Arc<dyn RowIdRemapper>>,
         _cache: &LanceCache,
     ) -> Result<Arc<Self>> {
         let files = store.list_files_with_sizes().await?;
@@ -1529,8 +1504,16 @@ impl FMIndexScalarIndex {
         let mut parts = futures::stream::iter(pfiles)
             .map(|(id, name)| {
                 let store = Arc::clone(&store);
+                let fri = fri.clone();
                 async move {
-                    let partition = Self::load_partition(store.as_ref(), &name, id).await?;
+                    let mut partition = Self::load_partition(store.as_ref(), &name, id).await?;
+                    if let Some(fri) = fri {
+                        for row_id in &mut partition.fm.row_ids {
+                            *row_id = fri
+                                .remap_row_id(*row_id)
+                                .unwrap_or(RowAddress::TOMBSTONE_ROW);
+                        }
+                    }
                     Result::<_>::Ok((id, Arc::new(partition)))
                 }
             })
@@ -1561,10 +1544,19 @@ impl FMIndexScalarIndex {
         Ok(())
     }
 
-    async fn search_string_contains(&self, pattern: &[u8]) -> Result<SearchResult> {
+    async fn search_string_contains(&self, pattern: &str) -> Result<SearchResult> {
         use lance_select::RowAddrTreeMap;
 
-        let pattern: Arc<[u8]> = Arc::from(pattern);
+        let needs_recheck = match contains_query_support(pattern) {
+            ContainsQuerySupport::Exact => false,
+            ContainsQuerySupport::NeedsRecheck => true,
+            ContainsQuerySupport::Unsupported => {
+                return Err(Error::not_supported(
+                    "FM-index cannot search patterns containing NUL bytes; evaluate the predicate against source data",
+                ));
+            }
+        };
+        let pattern: Arc<[u8]> = Arc::from(pattern.as_bytes());
         let tree = futures::stream::iter(self.partitions.iter().cloned())
             .map(|partition| {
                 let pattern = Arc::clone(&pattern);
@@ -1588,10 +1580,12 @@ impl FMIndexScalarIndex {
             })
             .await?;
 
-        Ok(SearchResult::Exact(lance_select::NullableRowAddrSet::new(
-            tree,
-            Default::default(),
-        )))
+        let rows = lance_select::NullableRowAddrSet::new(tree, Default::default());
+        Ok(if needs_recheck {
+            SearchResult::AtMost(rows)
+        } else {
+            SearchResult::Exact(rows)
+        })
     }
 }
 
@@ -1621,7 +1615,9 @@ impl Index for FMIndexScalarIndex {
         let mut frags = RoaringBitmap::new();
         for p in &self.partitions {
             for &rid in &p.fm.row_ids {
-                frags.insert((rid >> 32) as u32);
+                if rid != RowAddress::TOMBSTONE_ROW {
+                    frags.insert(RowAddress::from(rid).fragment_id());
+                }
             }
         }
         Ok(frags)
@@ -1640,9 +1636,7 @@ impl ScalarIndex for FMIndexScalarIndex {
             .downcast_ref::<TextQuery>()
             .ok_or_else(|| Error::invalid_input("Fm only supports TextQuery"))?;
         match tq {
-            TextQuery::StringContains(pattern) => {
-                self.search_string_contains(pattern.as_bytes()).await
-            }
+            TextQuery::StringContains(pattern) => self.search_string_contains(pattern).await,
             // Regex queries are routed only to the ngram index (the FM-index's
             // query parser advertises `supports_regex = false`), so this is
             // unreachable in practice; reject it explicitly rather than silently.
@@ -1724,7 +1718,7 @@ impl FMIndexPartitionConfig {
 
     fn normalized(self) -> Self {
         Self {
-            num_workers: self.num_workers.max(1),
+            num_workers: limit_compute_concurrency(self.num_workers.max(1)),
             max_rows: self.max_rows.max(1),
             max_bytes: self.max_bytes.max(1),
             queue_size: self.queue_size.max(1),
@@ -1780,7 +1774,7 @@ async fn write_partitioned_fmindex_stream_with_config(
     for _ in 0..config.num_workers {
         let receiver = receiver.clone();
         let store = store.clone();
-        worker_tasks.push(tokio::task::spawn(async move {
+        worker_tasks.push(lance_core::utils::tokio::spawn(async move {
             let mut files = Vec::new();
             while let Ok(job) = receiver.recv().await {
                 files.push(
@@ -2293,9 +2287,13 @@ impl BasicTrainer for FMIndexPlugin {
         store: &dyn IndexStore,
         _req: Box<dyn TrainingRequest>,
         _fids: Option<Vec<u32>>,
-        _progress: Arc<dyn crate::progress::IndexBuildProgress>,
+        progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        progress
+            .stage_start("build_fmindex_partitions", None, "rows")
+            .await?;
         let files = write_partitioned_fmindex_stream(data, store).await?;
+        progress.stage_complete("build_fmindex_partitions").await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pb::FmIndexDetails {}).unwrap(),
             index_version: FMINDEX_INDEX_VERSION,
@@ -2318,7 +2316,8 @@ impl ScalarIndexPlugin for FMIndexPlugin {
         "Fm"
     }
     fn provides_exact_answer(&self) -> bool {
-        true
+        // Patterns containing spaces can match NUL values normalized during indexing.
+        false
     }
     fn version(&self) -> u32 {
         FMINDEX_INDEX_VERSION
@@ -2328,16 +2327,19 @@ impl ScalarIndexPlugin for FMIndexPlugin {
         index_name: String,
         _details: &prost_types::Any,
     ) -> Option<Box<dyn ScalarQueryParser>> {
-        Some(Box::new(TextQueryParser::new(
-            index_name,
-            self.name().to_string(),
-            // needs_recheck: the FM-index returns exact substring matches.
-            false,
-            // supports_regex: regex acceleration is only implemented for ngram.
-            false,
-            // min_contains_chars: the FM-index can match any non-empty needle.
-            0,
-        )))
+        Some(Box::new(
+            TextQueryParser::new(
+                index_name,
+                self.name().to_string(),
+                // needs_recheck: exactness is determined for each pattern below.
+                false,
+                // supports_regex: regex acceleration is only implemented for ngram.
+                false,
+                // min_contains_chars: the FM-index can match any non-empty needle.
+                0,
+            )
+            .with_contains_query_support(contains_query_support),
+        ))
     }
     async fn load_index(
         &self,
@@ -2365,12 +2367,14 @@ mod tests {
     use arrow_array::{BinaryArray, LargeBinaryArray, LargeStringArray, StringArray, UInt64Array};
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream;
+    use lance_core::utils::tokio::with_compute_concurrency;
     use lance_core::{ROW_ADDR, cache::LanceCache};
     use lance_io::object_store::ObjectStore;
     use object_store::path::Path;
-    use std::sync::Arc;
+    use std::{num::NonZeroUsize, sync::Arc};
 
     use crate::scalar::lance_format::LanceIndexStore;
+    use crate::scalar::lookup_test_util::CompactedToFragmentOne;
     use crate::scalar::registry::BasicTrainer;
 
     #[derive(Debug, Clone)]
@@ -2642,10 +2646,10 @@ mod tests {
             .await
             .unwrap();
         match r {
-            SearchResult::Exact(set) => {
+            SearchResult::AtMost(set) => {
                 assert_eq!(set.len(), Some(30));
             }
-            _ => panic!("expected exact result"),
+            _ => panic!("expected candidate result"),
         }
 
         let r = index
@@ -2656,10 +2660,10 @@ mod tests {
             .await
             .unwrap();
         match r {
-            SearchResult::Exact(set) => {
+            SearchResult::AtMost(set) => {
                 assert_eq!(set.len(), Some(1));
             }
-            _ => panic!("expected exact result"),
+            _ => panic!("expected candidate result"),
         }
 
         let r = index
@@ -2675,6 +2679,77 @@ mod tests {
             }
             _ => panic!("expected exact result"),
         }
+    }
+
+    #[rstest::rstest]
+    #[case::no_deletions(vec![])]
+    #[case::middle_deleted(vec![1])]
+    #[case::all_deleted(vec![0, 1, 2, 3])]
+    #[tokio::test]
+    async fn test_load_remaps_positional_row_addresses(
+        #[case] deleted: Vec<u64>,
+        #[values(false, true)] is_prewarmed: bool,
+    ) {
+        let tempdir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            Path::from_filesystem_path(tempdir.path()).unwrap(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let texts: Vec<(u64, &[u8])> = vec![
+            (0, b"alpha needle"),
+            (1, b"beta needle"),
+            (2, b"gamma needle needle"),
+            (3, b"delta needle"),
+        ];
+        for (id, texts) in texts.chunks(3).enumerate() {
+            write_fmindex(
+                &FMIndex::build(texts).unwrap(),
+                store.as_ref(),
+                &fmindex_partition_path(id as u64),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let remapper = Arc::new(CompactedToFragmentOne {
+            deleted: deleted.into_iter().collect(),
+        });
+        let index =
+            FMIndexScalarIndex::load(store, Some(remapper.clone()), &LanceCache::no_cache())
+                .await
+                .unwrap();
+        if is_prewarmed {
+            index.prewarm().await.unwrap();
+        }
+
+        for pattern in ["needle", "alpha", "beta", "gamma", "delta", "absent"] {
+            let expected: lance_select::RowAddrTreeMap = texts
+                .iter()
+                .filter(|(_, text)| text.windows(pattern.len()).any(|w| w == pattern.as_bytes()))
+                .filter_map(|(row_id, _)| remapper.remap_row_id(*row_id))
+                .collect();
+            let result = index
+                .search(
+                    &TextQuery::StringContains(pattern.to_string()),
+                    &crate::metrics::NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+            let SearchResult::Exact(rows) = result else {
+                panic!("expected exact result");
+            };
+            assert_eq!(rows.selected_rows(), &expected, "{pattern}");
+        }
+        let expected_fragments: RoaringBitmap = if remapper.deleted.len() == texts.len() {
+            RoaringBitmap::new()
+        } else {
+            [1].into_iter().collect()
+        };
+        assert_eq!(
+            index.calculate_included_frags().await.unwrap(),
+            expected_fragments
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2718,10 +2793,10 @@ mod tests {
             .await
             .unwrap();
         match r {
-            SearchResult::Exact(set) => {
+            SearchResult::AtMost(set) => {
                 assert_eq!(set.len(), Some(30));
             }
-            _ => panic!("expected exact result"),
+            _ => panic!("expected candidate result"),
         }
         assert_eq!(loaded_wavelet_blocks(index.as_ref()), total_blocks);
     }
@@ -2740,7 +2815,7 @@ mod tests {
             DataType::LargeBinary,
             false,
         )]));
-        let words = vec![u64::MAX; BLOCK_WORDS];
+        let words = vec![0x5555_5555_5555_5555; BLOCK_WORDS];
         let bytes = FMIndex::u64_to_bytes(&words);
         let batch = RecordBatch::try_new(
             schema.clone(),
@@ -2755,8 +2830,20 @@ mod tests {
         let bitvec = LazyRankBitVec::new(vec![0], 1, reader, 0, BLOCK_BITS);
         bitvec.load_block_for_rank(BLOCK_BITS).await.unwrap();
 
-        assert_eq!(bitvec.rank1(BLOCK_BITS), BLOCK_BITS);
-        assert_eq!(bitvec.rank0(BLOCK_BITS), 0);
+        for pos in [
+            0,
+            1,
+            63,
+            64,
+            SUPERBLOCK_BITS - 1,
+            SUPERBLOCK_BITS,
+            SUPERBLOCK_BITS + 1,
+            BLOCK_BITS - 1,
+            BLOCK_BITS,
+        ] {
+            assert_eq!(bitvec.rank1(pos), pos.div_ceil(2));
+            assert_eq!(bitvec.rank0(pos), pos / 2);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2801,10 +2888,10 @@ mod tests {
             .await
             .unwrap();
         match r {
-            SearchResult::Exact(set) => {
+            SearchResult::AtMost(set) => {
                 assert_eq!(set.len(), Some(1));
             }
-            _ => panic!("expected exact result"),
+            _ => panic!("expected candidate result"),
         }
 
         assert!(
@@ -2817,8 +2904,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_plugin_train_and_load() {
-        let docs = vec!["hello world", "hello rust", "goodbye world"];
-        let row_addrs: Vec<u64> = vec![0, 1, 2];
+        let docs = vec!["hello world", "hello rust", "goodbye world", "hello\0world"];
+        let row_addrs: Vec<u64> = vec![0, 1, 2, 3];
         let schema = Arc::new(arrow_schema::Schema::new(vec![
             arrow_schema::Field::new(
                 crate::scalar::registry::VALUE_COLUMN_NAME,
@@ -2870,23 +2957,57 @@ mod tests {
             .await
             .unwrap();
 
-        let r = index
+        assert!(!FMIndexPlugin.provides_exact_answer());
+        for is_prewarmed in [false, true] {
+            if is_prewarmed {
+                index.prewarm().await.unwrap();
+            }
+
+            let result = index
+                .search(
+                    &TextQuery::StringContains("hello".to_string()),
+                    &crate::metrics::NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+            let SearchResult::Exact(rows) = result else {
+                panic!("expected exact result for a pattern without spaces");
+            };
+            assert_eq!(rows.len(), Some(3));
+
+            let result = index
+                .search(
+                    &TextQuery::StringContains("hello world".to_string()),
+                    &crate::metrics::NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+            let SearchResult::AtMost(rows) = result else {
+                panic!("expected candidates for a pattern containing spaces");
+            };
+            assert_eq!(rows.len(), Some(2));
+            assert!(rows.selected(0));
+            assert!(rows.selected(3));
+        }
+
+        let error = index
             .search(
-                &TextQuery::StringContains("hello".to_string()),
+                &TextQuery::StringContains("hello\0world".to_string()),
                 &crate::metrics::NoOpMetricsCollector,
             )
             .await
-            .unwrap();
-        match r {
-            SearchResult::Exact(set) => {
-                assert_eq!(set.len(), Some(2));
-            }
-            _ => panic!("expected exact result"),
-        }
+            .unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("patterns containing NUL bytes"));
     }
 
+    #[rstest::rstest]
+    #[case::default(None)]
+    #[case::single_worker(Some(NonZeroUsize::new(1).unwrap()))]
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_stream_train_splits_partition_by_bytes() {
+    async fn test_stream_train_splits_partition_by_bytes(
+        #[case] concurrency: Option<NonZeroUsize>,
+    ) {
         let docs = vec!["abcd", "efgh", "ijkl"];
         let row_addrs: Vec<u64> = vec![0, 1, 2];
         let schema = Arc::new(arrow_schema::Schema::new(vec![
@@ -2915,19 +3036,29 @@ mod tests {
         ));
 
         let stream = RecordBatchStreamAdapter::new(schema, stream::iter(vec![Ok(batch)]));
-        let files = write_partitioned_fmindex_stream_with_config(
+        let config = FMIndexPartitionConfig {
+            num_workers: 2,
+            max_rows: 100,
+            max_bytes: 5,
+            queue_size: 1,
+            resume_existing: false,
+        };
+        let build = Box::pin(write_partitioned_fmindex_stream_with_config(
             Box::pin(stream),
             store.as_ref(),
-            FMIndexPartitionConfig {
-                num_workers: 2,
-                max_rows: 100,
-                max_bytes: 5,
-                queue_size: 1,
-                resume_existing: false,
-            },
-        )
-        .await
+            config,
+        ));
+        let files = if let Some(concurrency) = concurrency {
+            with_compute_concurrency(concurrency, async {
+                assert_eq!(config.normalized().num_workers, 1);
+                build.await
+            })
+            .await
+        } else {
+            build.await
+        }
         .unwrap();
+        assert_eq!(config.normalized().num_workers, 2);
 
         assert_eq!(files.len(), 3);
         assert_eq!(files[0].path, fmindex_partition_path(0));
@@ -3138,8 +3269,8 @@ mod tests {
             .await
             .unwrap();
         match r {
-            SearchResult::Exact(set) => assert_eq!(set.len(), Some(1)),
-            _ => panic!("expected exact result"),
+            SearchResult::AtMost(set) => assert_eq!(set.len(), Some(1)),
+            _ => panic!("expected candidate result"),
         }
 
         let r = index
@@ -3150,8 +3281,8 @@ mod tests {
             .await
             .unwrap();
         match r {
-            SearchResult::Exact(set) => assert_eq!(set.len(), Some(0)),
-            _ => panic!("expected exact result"),
+            SearchResult::AtMost(set) => assert_eq!(set.len(), Some(0)),
+            _ => panic!("expected candidate result"),
         }
     }
 

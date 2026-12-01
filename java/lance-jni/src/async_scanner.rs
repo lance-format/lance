@@ -12,7 +12,7 @@ use crate::{RT, block_on};
 use arrow::ffi::FFI_ArrowSchema;
 use jni::JNIEnv;
 use jni::objects::JObject;
-use jni::sys::{jboolean, jint, jlong};
+use jni::sys::{jboolean, jlong};
 use lance::dataset::scanner::Scanner;
 use lance_io::ffi::to_ffi_arrow_array_stream;
 
@@ -192,12 +192,13 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
-    batch_readahead: jint,
+    batch_readahead_obj: JObject<'local>,
     fragment_readahead_obj: JObject<'local>,
     scan_in_order: jboolean,
     late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
+    ignored_scalar_indices_obj: JObject<'local>,
     fast_search: jboolean,
     substrait_aggregate_obj: JObject<'local>,
     include_deleted_rows: jboolean,
@@ -225,12 +226,13 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
             prefilter,
             with_row_id,
             with_row_address,
-            batch_readahead,
+            batch_readahead_obj,
             fragment_readahead_obj,
             scan_in_order,
             late_materialization_obj,
             column_orderings,
             use_scalar_index,
+            ignored_scalar_indices_obj,
             fast_search,
             substrait_aggregate_obj,
             include_deleted_rows,
@@ -260,12 +262,13 @@ fn inner_create_async_scanner<'local>(
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
-    batch_readahead: jint,
+    batch_readahead_obj: JObject<'local>,
     fragment_readahead_obj: JObject<'local>,
     scan_in_order: jboolean,
     late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
+    ignored_scalar_indices_obj: JObject<'local>,
     fast_search: jboolean,
     substrait_aggregate_obj: JObject<'local>,
     include_deleted_rows: jboolean,
@@ -294,12 +297,13 @@ fn inner_create_async_scanner<'local>(
         prefilter,
         with_row_id,
         with_row_address,
-        batch_readahead,
+        batch_readahead_obj,
         fragment_readahead_obj,
         scan_in_order,
         late_materialization_obj,
         column_orderings,
         use_scalar_index,
+        ignored_scalar_indices_obj,
         fast_search,
         substrait_aggregate_obj,
         include_deleted_rows,

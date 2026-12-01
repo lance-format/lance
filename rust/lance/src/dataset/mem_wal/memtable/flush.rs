@@ -10,15 +10,16 @@ use arrow_array::RecordBatch;
 use bytes::Bytes;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_core::cache::LanceCache;
+use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::{ShardManifest, SsTable};
+use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_table::format::IndexMetadata;
 use lance_table::io::commit::write_manifest_file_to_path;
 use lance_table::io::deletion::write_deletion_file;
-use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use tracing::{debug, info, instrument, warn};
@@ -35,6 +36,7 @@ use crate::dataset::mem_wal::scanner::exec::{compute_pk_hash, validate_pk_types}
 use crate::dataset::mem_wal::util::{derived_store_params, generate_random_hash, sstable_path};
 use crate::dataset::write::InsertBuilder;
 use crate::index::CreateIndexBuilder;
+use crate::index::memory_progress::observing_progress;
 use crate::session::Session;
 
 #[derive(Debug, Clone)]
@@ -216,12 +218,14 @@ impl MemTableFlusher {
     /// failure is logged and the flush proceeds — warming is never a commit
     /// gate. No-op without a warmer. `uri` must be the resolved reader path
     /// (`path_to_uri(gen_path)`) so warmed entries key-match later queries.
-    async fn warm_generation(&self, uri: &str) {
+    async fn warm_generation(&self, uri: &str, stages: &StageReporter) {
         let Some(warmer) = &self.warmer else {
             return;
         };
-        if let Err(e) = warmer.warm(uri).await {
-            warn!("pre-commit warm failed for generation {uri}; committing cold: {e}");
+        let warm_stage = stages.start("warm");
+        match warmer.warm(uri).await {
+            Ok(()) => warm_stage.complete(),
+            Err(e) => warn!("pre-commit warm failed for generation {uri}; committing cold: {e}"),
         }
     }
 
@@ -310,11 +314,14 @@ impl MemTableFlusher {
         covered_wal_entry_position: u64,
         durable: usize,
     ) -> Result<FlushResult> {
+        let scope = OperationScope::start(ObservedOperation::MemWalFlush, || None)?;
+        let stages = scope.stages();
         self.manifest_store.check_fenced(epoch).await?;
         if let Some(published) = self
             .already_published(memtable, covered_wal_entry_position)
             .await?
         {
+            scope.finish();
             return Ok(published);
         }
 
@@ -341,15 +348,19 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
+        let storage_version = self.base_storage_version().await?;
+        let write_stage = stages.start("write_fragments");
         let (rows_flushed, deleted) = self
             .write_data_file(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
-                self.base_storage_version().await?,
+                storage_version,
             )
             .await?;
+        write_stage.complete();
 
+        let finalize_stage = stages.start("finalize");
         // Persist the within-generation deletion vector so the
         // SSTable exposes newest-per-PK on every read path.
         if !deleted.is_empty() {
@@ -361,17 +372,21 @@ impl MemTableFlusher {
         let bloom_path = gen_path.clone().join("bloom_filter.bin");
         self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
             .await?;
+        finalize_stage.complete();
 
+        let index_stage = stages.start("build_indices");
         // Write the standalone primary-key dedup sidecar. A primary key needs
         // no secondary index, so this is required on the plain-flush path too —
         // the LSM scanner opens it to dedup the generation. (`flush_with_indexes`
         // writes it on the indexed path.) No-op when the memtable has no PK.
         self.create_pk_index(&gen_path, memtable.indexes()).await?;
+        index_stage.complete();
 
         // Warm before commit (zero cold window); no-op without a warmer.
         let warm_uri = self.path_to_uri(&gen_path);
-        self.warm_generation(&warm_uri).await;
+        self.warm_generation(&warm_uri, &stages).await;
 
+        let commit_stage = stages.start("commit");
         let new_manifest = self
             .update_manifest(
                 epoch,
@@ -381,12 +396,14 @@ impl MemTableFlusher {
                 size,
             )
             .await?;
+        commit_stage.complete();
 
         info!(
             "Flushed SSTable {} for shard {} (manifest version {})",
             generation, self.shard_id, new_manifest.version
         );
 
+        scope.finish();
         Ok(FlushResult {
             sstable: size.sstable(generation, gen_folder_name),
             rows_flushed,
@@ -500,7 +517,9 @@ impl MemTableFlusher {
         // them, however large: reads and the merge into base find columns by id.
         let mut builder = InsertBuilder::new(uri.as_str())
             .with_params(&write_params)
-            .with_inherited_field_ids();
+            .with_inherited_field_ids()
+            .with_dictionary_split_disabled()
+            .without_memory_observation();
         if let Some(preassigned_data_file_name) = preassigned_data_file_name {
             builder = builder.with_preassigned_data_file_name(preassigned_data_file_name);
         }
@@ -532,11 +551,11 @@ impl MemTableFlusher {
         if !deleted.is_empty() {
             let dv = DeletionVector::from(deleted.clone());
             let deletion_file = write_deletion_file(
-                &dataset.base,
+                &dataset.table_state.base,
                 0, // 1 fragment per SSTable
                 dataset.version().version,
                 &dv,
-                dataset.object_store.as_ref(),
+                dataset.table_state.object_store.as_ref(),
                 dataset.inline_deletions_max_bytes()?,
             )
             .await?;
@@ -570,8 +589,7 @@ impl MemTableFlusher {
     ) -> Result<()> {
         let data = bloom.to_bytes();
         self.object_store
-            .inner
-            .put(path, Bytes::from(data).into())
+            .put_payload(path, Bytes::from(data).into())
             .await
             .map_err(|e| Error::io(format!("Failed to write bloom filter: {}", e)))?;
         Ok(())
@@ -590,11 +608,14 @@ impl MemTableFlusher {
         covered_wal_entry_position: u64,
         durable: usize,
     ) -> Result<FlushResult> {
+        let scope = OperationScope::start(ObservedOperation::MemWalFlush, || None)?;
+        let stages = scope.stages();
         self.manifest_store.check_fenced(epoch).await?;
         if let Some(published) = self
             .already_published(memtable, covered_wal_entry_position)
             .await?
         {
+            scope.finish();
             return Ok(published);
         }
 
@@ -622,6 +643,7 @@ impl MemTableFlusher {
         );
 
         let storage_version = self.base_storage_version().await?;
+        let write_stage = stages.start("write_fragments");
         let (total_rows, deleted) = self
             .write_data_file(
                 &gen_path,
@@ -630,7 +652,9 @@ impl MemTableFlusher {
                 storage_version,
             )
             .await?;
+        write_stage.complete();
 
+        let index_stage = stages.start("build_indices");
         // Dataset::write already committed the data; the indexes join it in
         // one manifest below.
         let uri = self.path_to_uri(&gen_path);
@@ -643,6 +667,7 @@ impl MemTableFlusher {
                 memtable.indexes(),
                 total_rows,
                 crate::dataset::versions::index_file_version(storage_version),
+                observing_progress(&stages, noop_progress()),
             )
             .await?;
         info!(
@@ -654,7 +679,9 @@ impl MemTableFlusher {
         // Write the standalone primary-key dedup index (sidecar, not a manifest
         // index — the block-list opens it directly by path).
         self.create_pk_index(&gen_path, memtable.indexes()).await?;
+        index_stage.complete();
 
+        let finalize_stage = stages.start("finalize");
         // Write a single manifest that records the fragments, the
         // within-generation deletion vector, and all indexes, overwriting the
         // data-only v1 manifest created by Dataset::write.
@@ -664,11 +691,13 @@ impl MemTableFlusher {
         let bloom_path = gen_path.clone().join("bloom_filter.bin");
         self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
             .await?;
+        finalize_stage.complete();
 
         // Warm before commit (zero cold window); no-op without a warmer.
         let warm_uri = self.path_to_uri(&gen_path);
-        self.warm_generation(&warm_uri).await;
+        self.warm_generation(&warm_uri, &stages).await;
 
+        let commit_stage = stages.start("commit");
         let new_manifest = self
             .update_manifest(
                 epoch,
@@ -678,12 +707,14 @@ impl MemTableFlusher {
                 size,
             )
             .await?;
+        commit_stage.complete();
 
         info!(
             "Flushed SSTable {} for shard {} (manifest version {})",
             generation, self.shard_id, new_manifest.version
         );
 
+        scope.finish();
         Ok(FlushResult {
             sstable: size.sstable(generation, gen_folder_name),
             rows_flushed: memtable.row_count(),
@@ -696,6 +727,7 @@ impl MemTableFlusher {
     ///
     /// Returns index metadata without committing; the caller writes a single
     /// manifest with all of it.
+    #[allow(clippy::too_many_arguments)]
     async fn create_indexes(
         &self,
         dataset: &mut Dataset,
@@ -704,6 +736,7 @@ impl MemTableFlusher {
         mem_indexes: Option<&IndexStore>,
         total_rows: usize,
         storage_version: ConcreteFileVersion,
+        progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<Vec<IndexMetadata>> {
         let Some(store) = mem_indexes else {
             return Ok(vec![]);
@@ -736,10 +769,13 @@ impl MemTableFlusher {
                 }
                 FlushOutcome::Wrote(index_meta) => {
                     // Queries find a generation's index by name and field.
-                    if index_meta.name != spec.name || index_meta.fields != spec.field_ids {
+                    if index_meta.name != spec.name || index_meta.keyed_fields() != spec.field_ids {
                         return Err(Error::internal(format!(
                             "index '{}' on fields {:?} recorded its file as '{}' on fields {:?}",
-                            spec.name, spec.field_ids, index_meta.name, index_meta.fields
+                            spec.name,
+                            spec.field_ids,
+                            index_meta.name,
+                            index_meta.keyed_fields()
                         )));
                     }
                     created.push(*index_meta);
@@ -748,7 +784,7 @@ impl MemTableFlusher {
                 FlushOutcome::TrainingData(stream) => Some(stream),
                 FlushOutcome::BuildFromGeneration => None,
             };
-            created.push(build_scalar_index(dataset, spec, training_data).await?);
+            created.push(build_scalar_index(dataset, spec, training_data, progress.clone()).await?);
         }
         Ok(created)
     }
@@ -919,11 +955,12 @@ impl std::fmt::Debug for TriggerMemTableFlush {
 }
 
 /// Build a scalar index on the generation from `training_data`, or from its
-/// rows without any.
+/// rows without any, reporting its stages to `progress`.
 async fn build_scalar_index(
     dataset: &mut Dataset,
     spec: &MemIndexSpec,
     training_data: Option<SendableRecordBatchStream>,
+    progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
     let index_type = spec.plugin.flush_index_type();
     if !index_type.is_scalar() {
@@ -936,8 +973,10 @@ async fn build_scalar_index(
     }
     let columns: Vec<&str> = spec.columns.iter().map(String::as_str).collect();
     let params = spec.plugin.flush_params(spec)?;
-    let mut builder =
-        CreateIndexBuilder::new(dataset, &columns, index_type, &params).name(spec.name.clone());
+    let mut builder = CreateIndexBuilder::new(dataset, &columns, index_type, &params)
+        .name(spec.name.clone())
+        .progress(progress)
+        .without_memory_observation();
     if let Some(stream) = training_data {
         // Memtable positions are the flushed file's row ids, so no remap.
         builder = builder.preprocessed_stream(stream, spec.plugin.training_criteria());
@@ -950,7 +989,9 @@ async fn build_scalar_index(
 mod tests {
     use super::*;
     use crate::dataset::mem_wal::index::test_plugin::{Deviation, wrapped};
-    use arrow_array::{Int32Array, RecordBatch, StringArray};
+    use arrow_array::{
+        DictionaryArray, Int8Array, Int32Array, RecordBatch, StringArray, types::Int8Type,
+    };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V2;
     use rstest::rstest;
@@ -1531,6 +1572,88 @@ mod tests {
         assert_eq!(rows.get(&1), Some(&"a2".to_string()));
         assert_eq!(rows.get(&2), Some(&"b".to_string()));
         assert_eq!(rows.get(&3), Some(&"c2".to_string()));
+    }
+
+    /// A rejected insert must leave the generation flushable as one fragment.
+    #[rstest]
+    #[case::indexed("indexed")]
+    #[case::batch_only("batch_only")]
+    #[case::batches_only("batches_only")]
+    #[tokio::test]
+    async fn test_dictionary_capacity_rejected_before_insert(#[case] mode: &str) {
+        let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+        let shard_id = Uuid::new_v4();
+        let manifest_store = Arc::new(ShardManifestStore::new(
+            store.clone(),
+            &base_path,
+            "",
+            shard_id,
+            2,
+        ));
+        let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            create_pk_schema().field(0).clone(),
+            Field::new(
+                "name",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                true,
+            ),
+        ]));
+        let mut memtable = MemTable::new(schema.clone(), 1, vec![0]).unwrap();
+        let batch = |start| {
+            let values =
+                StringArray::from_iter_values((start..start + 100).map(|i| format!("v{i}")));
+            let names = DictionaryArray::<Int8Type>::try_new(
+                (0..100).collect::<Int8Array>(),
+                Arc::new(values),
+            )
+            .unwrap();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(start..start + 100)),
+                    Arc::new(names),
+                ],
+            )
+            .unwrap()
+        };
+        memtable.insert(batch(0)).await.unwrap();
+        let pk_bytes = memtable.pk_bytes();
+        let error = match mode {
+            "indexed" => memtable.insert(batch(100)).await.map(|_| ()),
+            "batch_only" => memtable.insert_batch_only(batch(100)).await.map(|_| ()),
+            "batches_only" => memtable
+                .insert_batches_only(vec![batch(100)])
+                .await
+                .map(|_| ()),
+            _ => unreachable!(),
+        }
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("200 distinct encoded values"));
+        assert!(error.to_string().contains("capacity of 128"));
+        assert_eq!(memtable.row_count(), 100);
+        assert_eq!(memtable.batch_count(), 1);
+        assert_eq!(memtable.pk_bytes(), pk_bytes);
+
+        let flusher = MemTableFlusher::new(
+            store,
+            base_path,
+            base_uri.clone(),
+            "",
+            shard_id,
+            manifest_store,
+        );
+        let result = flusher.flush(&memtable, epoch, 1, 1).await.unwrap();
+        let uri = format!("{base_uri}/_mem_wal/{shard_id}/{}", result.sstable.path);
+        let dataset = Dataset::open(&uri).await.unwrap();
+        assert_eq!(dataset.get_fragments().len(), 1);
+        let scanned = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(scanned.num_rows(), 100);
+        let expected = batch(0);
+        assert_eq!(&scanned["id"], &expected["id"]);
+        assert_eq!(&scanned["name"], &expected["name"]);
     }
 
     /// Flushing a memtable with a primary-key index writes a standalone sidecar
@@ -2616,7 +2739,7 @@ mod tests {
     #[tokio::test]
     async fn a_scalar_build_uses_the_plugin_flush_params(#[case] deviation: Deviation) {
         use crate::dataset::mem_wal::index::test_plugin::wrapped_with_flush_params;
-        use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+        use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
         use lance_index::metrics::NoOpMetricsCollector;
         use lance_index::scalar::btree::BTreeParameters;
         use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};

@@ -182,8 +182,8 @@ public class CommitBuilder {
   }
 
   /**
-   * Whether to use stable row ids. This makes the {@code _rowid} column stable after compaction,
-   * but not updates.
+   * Whether to use stable row ids. A row then keeps the same {@code _rowid} for its lifetime, even
+   * when compaction, an update or a merge insert rewrites it.
    *
    * <p>This is only used for new datasets. Existing datasets will use their existing setting.
    * Default is false.
@@ -281,6 +281,10 @@ public class CommitBuilder {
    * @return a new Dataset at the committed version
    */
   public Dataset execute(Transaction transaction) {
+    return execute(transaction, false);
+  }
+
+  Dataset execute(Transaction transaction, boolean useDerivedAllocator) {
     Preconditions.checkNotNull(transaction, "Transaction must not be null");
     if (dataset != null) {
       try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
@@ -299,7 +303,11 @@ public class CommitBuilder {
                 tableId,
                 namespaceClientManagedVersioning,
                 commitTimeoutNanos);
-        result.setAllocator(dataset.allocator());
+        if (useDerivedAllocator) {
+          result.initializeDerivedAllocator(dataset);
+        } else {
+          result.shareAllocator(dataset);
+        }
         return result;
       }
     }

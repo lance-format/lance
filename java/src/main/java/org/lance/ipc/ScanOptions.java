@@ -13,10 +13,14 @@
  */
 package org.lance.ipc;
 
+import org.lance.JniLoader;
+
 import com.google.common.base.MoreObjects;
 import org.apache.arrow.util.Preconditions;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -39,12 +43,13 @@ public class ScanOptions {
   private final boolean prefilter;
   private final boolean withRowId;
   private final boolean withRowAddress;
-  private final int batchReadahead;
+  final Optional<Integer> batchReadahead;
   private final Optional<Integer> fragmentReadahead;
   private final boolean scanInOrder;
   private final Optional<MaterializationStyle> lateMaterialization;
   private final Optional<List<ColumnOrdering>> columnOrderings;
   private final boolean useScalarIndex;
+  private final Optional<List<String>> ignoredScalarIndices;
   private final Optional<ByteBuffer> substraitAggregate;
   private final boolean collectStats;
   private final boolean fastSearch;
@@ -238,12 +243,13 @@ public class ScanOptions {
         prefilter,
         withRowId,
         withRowAddress,
-        batchReadahead,
+        Optional.of(batchReadahead),
         Optional.empty(),
         true,
         Optional.empty(),
         columnOrderings,
         useScalarIndex,
+        Optional.empty(),
         substraitAggregate,
         collectStats,
         fastSearch,
@@ -269,12 +275,13 @@ public class ScanOptions {
       boolean prefilter,
       boolean withRowId,
       boolean withRowAddress,
-      int batchReadahead,
+      Optional<Integer> batchReadahead,
       Optional<Integer> fragmentReadahead,
       boolean scanInOrder,
       Optional<MaterializationStyle> lateMaterialization,
       Optional<List<ColumnOrdering>> columnOrderings,
       boolean useScalarIndex,
+      Optional<List<String>> ignoredScalarIndices,
       Optional<ByteBuffer> substraitAggregate,
       boolean collectStats,
       boolean fastSearch,
@@ -284,8 +291,10 @@ public class ScanOptions {
     Preconditions.checkArgument(
         !(filter.isPresent() && substraitFilter.isPresent()),
         "cannot set both substrait filter and string filter");
-    Preconditions.checkArgument(
-        batchReadahead > 0, "batchReadahead must be greater than 0, got %s", batchReadahead);
+    batchReadahead.ifPresent(
+        value ->
+            Preconditions.checkArgument(
+                value > 0, "batchReadahead must be greater than 0, got %s", value));
     batchSizeBytes.ifPresent(
         value ->
             Preconditions.checkArgument(
@@ -323,6 +332,16 @@ public class ScanOptions {
     this.lateMaterialization = lateMaterialization;
     this.columnOrderings = columnOrderings;
     this.useScalarIndex = useScalarIndex;
+    ignoredScalarIndices.ifPresent(
+        names -> {
+          for (String name : names) {
+            Preconditions.checkArgument(
+                name != null && !name.isEmpty(),
+                "ignoredScalarIndices cannot contain null or empty names");
+          }
+        });
+    this.ignoredScalarIndices =
+        ignoredScalarIndices.map(names -> Collections.unmodifiableList(new ArrayList<>(names)));
     this.substraitAggregate = substraitAggregate;
     this.collectStats = collectStats;
     this.fastSearch = fastSearch;
@@ -479,13 +498,19 @@ public class ScanOptions {
   }
 
   /**
-   * Get the batch readahead.
+   * Gets the effective number of batches to read ahead.
    *
-   * @return the number of batches to read ahead.
+   * @return the configured count, or the native scanner default if unset.
    */
   public int getBatchReadahead() {
-    return batchReadahead;
+    if (batchReadahead.isPresent()) {
+      return batchReadahead.get();
+    }
+    JniLoader.ensureLoaded();
+    return nativeDefaultBatchReadahead();
   }
+
+  private static native int nativeDefaultBatchReadahead();
 
   /**
    * Get the number of fragments to read ahead concurrently.
@@ -525,6 +550,15 @@ public class ScanOptions {
    */
   public boolean isUseScalarIndex() {
     return useScalarIndex;
+  }
+
+  /**
+   * Get scalar index names ignored during expression-filter planning.
+   *
+   * @return ignored scalar index names, or empty when no names are configured.
+   */
+  public Optional<List<String>> getIgnoredScalarIndices() {
+    return ignoredScalarIndices;
   }
 
   /**
@@ -603,6 +637,7 @@ public class ScanOptions {
         .add("lateMaterialization", lateMaterialization.orElse(null))
         .add("columnOrdering", columnOrderings)
         .add("useScalarIndex", useScalarIndex)
+        .add("ignoredScalarIndices", ignoredScalarIndices.orElse(null))
         .add("fastSearch", fastSearch)
         .add(
             "substraitAggregate",
@@ -632,12 +667,13 @@ public class ScanOptions {
     private boolean prefilter = false;
     private boolean withRowId = false;
     private boolean withRowAddress = false;
-    private int batchReadahead = 16;
+    private Optional<Integer> batchReadahead = Optional.empty();
     private Optional<Integer> fragmentReadahead = Optional.empty();
     private boolean scanInOrder = true;
     private Optional<MaterializationStyle> lateMaterialization = Optional.empty();
     private Optional<List<ColumnOrdering>> columnOrderings = Optional.empty();
     private boolean useScalarIndex = true;
+    private Optional<List<String>> ignoredScalarIndices = Optional.empty();
     private boolean fastSearch = false;
     private Optional<ByteBuffer> substraitAggregate = Optional.empty();
     private boolean collectStats = false;
@@ -669,12 +705,13 @@ public class ScanOptions {
       this.prefilter = options.isPrefilter();
       this.withRowId = options.isWithRowId();
       this.withRowAddress = options.isWithRowAddress();
-      this.batchReadahead = options.getBatchReadahead();
+      this.batchReadahead = options.batchReadahead;
       this.fragmentReadahead = options.getFragmentReadahead();
       this.scanInOrder = options.isScanInOrder();
       this.lateMaterialization = options.getLateMaterialization();
       this.columnOrderings = options.getColumnOrderings();
       this.useScalarIndex = options.isUseScalarIndex();
+      this.ignoredScalarIndices = options.getIgnoredScalarIndices();
       this.fastSearch = options.isFastSearch();
       this.substraitAggregate = options.getSubstraitAggregate();
       this.collectStats = options.isCollectStats();
@@ -891,7 +928,7 @@ public class ScanOptions {
      * @return Builder instance for method chaining.
      */
     public Builder batchReadahead(int batchReadahead) {
-      this.batchReadahead = batchReadahead;
+      this.batchReadahead = Optional.of(batchReadahead);
       return this;
     }
 
@@ -956,11 +993,45 @@ public class ScanOptions {
     }
 
     /**
+     * Ignore named scalar indices from expression-filter planning.
+     *
+     * <p>Other scalar indices remain eligible, and the original filter is still evaluated for rows
+     * selected by the remaining scan plan. Names that do not identify an available scalar index
+     * have no effect. This option is ignored when {@link #useScalarIndex(boolean)} is false.
+     * Inverted index names are also honored for expression filters such as {@code contains_tokens},
+     * which fall back to evaluating the function without that index. This does not control vector
+     * index segments or explicit full-text search queries.
+     *
+     * <p>With {@link #fastSearch(boolean)}, only a filter plan that still uses an index skips
+     * unindexed fragments. If ignoring indices removes every index query, the scan falls back to
+     * evaluating the filter over all selected fragments, potentially returning more matching rows.
+     * Explicit fragment selections still apply; use them to preserve a caller-defined scan scope.
+     *
+     * <pre>{@code
+     * ScanOptions options = new ScanOptions.Builder()
+     *     .filter("id = 42")
+     *     .ignoredScalarIndices(Collections.singletonList("id_zonemap"))
+     *     .build();
+     * }</pre>
+     *
+     * @param indexNames logical scalar index names to ignore.
+     * @return Builder instance for method chaining.
+     */
+    public Builder ignoredScalarIndices(List<String> indexNames) {
+      this.ignoredScalarIndices = Optional.of(indexNames);
+      return this;
+    }
+
+    /**
      * Set whether to only search indexed fragments.
      *
      * <p>This is a weak-consistency mode for vector search, full text search, and scalar-indexed
      * filters. It can reduce latency by skipping recently appended fragments that are not covered
      * by the relevant index.
+     *
+     * <p>For scalar expression filters, this applies only when the filter plan uses an index. If no
+     * index query remains, including after {@link #ignoredScalarIndices(List)}, the scan falls back
+     * to all selected fragments while retaining the original filter.
      *
      * @param fastSearch true to skip unindexed fragments, false otherwise. Default is false.
      * @return Builder instance for method chaining.
@@ -1057,6 +1128,7 @@ public class ScanOptions {
           lateMaterialization,
           columnOrderings,
           useScalarIndex,
+          ignoredScalarIndices,
           substraitAggregate,
           collectStats,
           fastSearch,
