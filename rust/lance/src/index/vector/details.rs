@@ -13,12 +13,13 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use lance_file::reader::FileReaderOptions;
+use futures::StreamExt;
+use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_index::pb::index::Implementation;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
 use lance_index::pb::{PaddedRabitIndexDetails, VectorIndexDetails, VectorMetricType};
 use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, pb};
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::traits::Reader;
 use lance_io::utils::{CachedFileSize, read_last_block, read_version};
 use lance_linalg::distance::DistanceType;
@@ -95,19 +96,24 @@ pub fn vector_index_details(
     encode_vector_details(build_vector_details(params, built_target), false)
 }
 
-/// Write padded RQ under a distinct manifest identity so older readers fall back to flat search.
-pub fn vector_index_details_for_column(
-    dataset: &Dataset,
-    column: &str,
+/// Manifest identity for a segment built with a trained IVF and RQ model.
+pub fn built_vector_index_details(
     params: &VectorIndexParams,
     built_target: Option<usize>,
-) -> Result<prost_types::Any> {
-    let padded = matches!(params.stages.last(), Some(StageParams::RQ(_)))
-        && !super::utils::get_vector_dim(dataset.schema(), column)?.is_multiple_of(8);
-    Ok(encode_vector_details(
-        build_vector_details(params, built_target),
-        padded,
-    ))
+    padded_rq: bool,
+) -> prost_types::Any {
+    encode_vector_details(build_vector_details(params, built_target), padded_rq)
+}
+
+/// The RQ rotation consumes the coordinates assigned to IVF after any projection.
+pub(super) fn uses_rq_padding(ivf_dim: usize, rotation_dim: usize) -> Result<bool> {
+    lance_index::vector::bq::validate_rq_dimension(ivf_dim)?;
+    if rotation_dim != ivf_dim.next_multiple_of(8) {
+        return Err(Error::index(format!(
+            "RQ rotation width {rotation_dim} does not match IVF centroid width {ivf_dim}"
+        )));
+    }
+    Ok(ivf_dim != rotation_dim)
 }
 
 fn build_vector_details(
@@ -466,42 +472,27 @@ pub fn needs_vector_details_inference(
 
 /// Infer missing vector index details for all indices that need it.
 ///
-/// Runs inference once per unique index name, concurrently across names.
-/// Applies the inferred details to matching segments with missing details.
+/// Segments of a logical index can carry different physical models.
 pub async fn infer_missing_vector_details(dataset: &Dataset, indices: &mut [IndexMetadata]) {
-    let schema = dataset.schema();
-    let needs_inference: HashMap<&str, &IndexMetadata> = indices
-        .iter()
-        .filter(|idx| needs_vector_details_inference(idx, schema))
-        .map(|idx| (idx.name.as_str(), idx))
-        .collect();
-    if needs_inference.is_empty() {
-        return;
-    }
-    let inferred: HashMap<String, Arc<prost_types::Any>> =
-        futures::future::join_all(needs_inference.into_iter().map(
-            |(name, representative)| async move {
-                let result = infer_vector_index_details(dataset, representative).await;
-                (name.to_string(), result)
+    let missing = indices
+        .iter_mut()
+        .filter(|idx| needs_vector_details_inference(idx, dataset.schema()));
+    futures::stream::iter(missing)
+        .for_each_concurrent(
+            dataset.table_state.object_store.io_parallelism(),
+            |index| async move {
+                match infer_vector_index_details(dataset, index).await {
+                    Ok(details) => index.index_details = Some(Arc::new(details)),
+                    Err(err) => tracing::warn!(
+                        "Could not infer vector index details for {} ({}): {}",
+                        index.name,
+                        index.uuid,
+                        err
+                    ),
+                }
             },
-        ))
-        .await
-        .into_iter()
-        .filter_map(|(name, result)| match result {
-            Ok(details) => Some((name, Arc::new(details))),
-            Err(err) => {
-                tracing::warn!("Could not infer vector index details for {}: {}", name, err);
-                None
-            }
-        })
-        .collect();
-    for index in indices.iter_mut() {
-        if needs_vector_details_inference(index, schema)
-            && let Some(details) = inferred.get(&index.name)
-        {
-            index.index_details = Some(details.clone());
-        }
-    }
+        )
+        .await;
 }
 
 /// Derive a human-readable index type string from VectorIndexDetails.
@@ -622,7 +613,7 @@ pub async fn infer_vector_index_details(
         }
         _ => {
             // v0.2+/v0.3: read lance file schema metadata
-            convert_v3_metadata_to_details(dataset, index, &file_dir).await
+            convert_v3_metadata_to_details(dataset, &file_dir).await
         }
     }
 }
@@ -662,7 +653,6 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
 
 async fn convert_v3_metadata_to_details(
     dataset: &Dataset,
-    index: &IndexMetadata,
     file_dir: &object_store::path::Path,
 ) -> Result<prost_types::Any> {
     use lance_index::INDEX_AUXILIARY_FILE_NAME;
@@ -671,13 +661,15 @@ async fn convert_v3_metadata_to_details(
     use lance_index::vector::bq::storage::RabitQuantizationMetadata;
     use lance_index::vector::hnsw::HnswMetadata;
     use lance_index::vector::hnsw::builder::HNSW_METADATA_KEY;
+    use lance_index::vector::ivf::storage::IVF_METADATA_KEY;
     use lance_index::vector::pq::storage::ProductQuantizationMetadata;
+    use lance_index::vector::quantizer::QuantizerMetadata;
     use lance_index::vector::shared::partition_merger::SupportedIvfIndexType;
     use lance_index::vector::sq::storage::ScalarQuantizationMetadata;
     use lance_index::vector::storage::STORAGE_METADATA_KEY;
 
     let index_file = file_dir.clone().join(INDEX_FILE_NAME);
-    let main_reader = open_lance_file(dataset, &index_file).await?;
+    let (main_reader, file) = open_lance_file(dataset, &index_file).await?;
     let main_meta = &main_reader.schema().metadata;
 
     // Index type and distance live in the main file's INDEX_METADATA_SCHEMA_KEY.
@@ -744,7 +736,7 @@ async fn convert_v3_metadata_to_details(
         CompressionKind::Flat => Some(Compression::Flat(FlatCompression {})),
         CompressionKind::Pq | CompressionKind::Sq | CompressionKind::Rq => {
             let aux_file = file_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
-            let aux_reader = open_lance_file(dataset, &aux_file).await?;
+            let (aux_reader, _) = open_lance_file(dataset, &aux_file).await?;
             let raw = aux_reader
                 .schema()
                 .metadata
@@ -773,15 +765,23 @@ async fn convert_v3_metadata_to_details(
                     }))
                 }
                 CompressionKind::Rq => {
-                    let rq: RabitQuantizationMetadata = serde_json::from_str(first)?;
-                    if let Some(field) = index
-                        .keyed_field()
-                        .and_then(|id| dataset.schema().field_by_id(id))
+                    let ivf_buffer = main_meta
+                        .get(IVF_METADATA_KEY)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&pos| pos > 0)
+                        .and_then(|pos| main_reader.metadata().file_buffers.get(pos))
+                        .ok_or_else(|| {
+                            Error::index("Missing or invalid RQ IVF buffer reference")
+                        })?;
+                    let (_, ivf_dim) = super::ivf::shape::read_shape(&file, ivf_buffer).await?;
+                    let mut rq: RabitQuantizationMetadata = serde_json::from_str(first)?;
+                    // Early matrix indices recorded their width only in the matrix buffer.
+                    if rq.code_dim == 0
+                        && let Some(position) = rq.buffer_index()
                     {
-                        let dim = super::utils::infer_vector_dim(&field.data_type())?;
-                        padded =
-                            !dim.is_multiple_of(8) && rq.rotated_dim() == dim.next_multiple_of(8);
+                        rq.parse_buffer(aux_reader.read_global_buffer(position).await?)?;
                     }
+                    padded = uses_rq_padding(ivf_dim, rq.rotated_dim())?;
                     let rotation_type = match rq.rotation_type {
                         lance_index::vector::bq::RQRotationType::Fast => {
                             rabit_quantization::RotationType::Fast
@@ -820,7 +820,7 @@ enum CompressionKind {
 async fn open_lance_file(
     dataset: &Dataset,
     path: &object_store::path::Path,
-) -> Result<lance_file::reader::FileReader> {
+) -> Result<(FileReader, FileScheduler)> {
     let scheduler = ScanScheduler::new(
         dataset.table_state.object_store.clone(),
         SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
@@ -828,14 +828,15 @@ async fn open_lance_file(
     let file = scheduler
         .open_file(path, &CachedFileSize::unknown())
         .await?;
-    lance_file::reader::FileReader::try_open(
-        file,
+    let reader = FileReader::try_open(
+        file.clone(),
         None,
         Default::default(),
         &dataset.table_state.metadata_cache.file_metadata_cache(path),
         FileReaderOptions::default(),
     )
-    .await
+    .await?;
+    Ok((reader, file))
 }
 
 #[cfg(test)]
@@ -857,6 +858,25 @@ mod tests {
             runtime_hints: Default::default(),
         };
         prost_types::Any::from_msg(&details).unwrap()
+    }
+
+    #[test]
+    fn test_rq_manifest_uses_post_projection_width() {
+        let params = VectorIndexParams::ivf_rq(1, 5, DistanceType::L2);
+        // Source widths 513 and 520 can project to 512 and 513, respectively.
+        // The only widths available here come from the trained models.
+        for (ivf_dim, rotation_dim, padded) in [(512, 512, false), (513, 520, true)] {
+            let actual = uses_rq_padding(ivf_dim, rotation_dim).unwrap();
+            assert_eq!(actual, padded);
+            let details = built_vector_index_details(&params, None, actual);
+            assert_eq!(is_padded_rabit_details(&details.type_url), padded);
+        }
+        let err = uses_rq_padding(513, 512).unwrap_err();
+        assert!(matches!(err, Error::Index { .. }));
+        assert!(
+            err.to_string()
+                .contains("does not match IVF centroid width")
+        );
     }
 
     #[test]

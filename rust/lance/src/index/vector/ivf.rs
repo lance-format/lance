@@ -146,7 +146,7 @@ mod compatibility;
 mod coreset_algo;
 pub mod io;
 mod partition_serde;
-mod shape;
+pub(super) mod shape;
 mod streaming_hamming;
 pub mod v2;
 

@@ -704,6 +704,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     // build the index and return the files created by the writer.
     pub async fn build(&mut self) -> Result<VectorIndexBuildSummary> {
+        self.build_with_layout().await.map(|(summary, _)| summary)
+    }
+
+    /// Return whether the trained rotation pads the IVF centroid coordinates.
+    pub(super) async fn build_with_layout(&mut self) -> Result<(VectorIndexBuildSummary, bool)> {
         let progress = self.progress.clone();
 
         // step 1. train IVF & quantizer
@@ -711,11 +716,16 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         progress
             .stage_start("train_ivf", max_iters, "iterations")
             .await?;
-        self.with_ivf(self.load_or_build_ivf().boxed().await?);
+        let ivf = self.load_or_build_ivf().boxed().await?;
+        let ivf_dim = ivf.dimension();
+        self.with_ivf(ivf);
         progress.stage_complete("train_ivf").await?;
 
         progress.stage_start("train_quantizer", None, "").await?;
-        self.with_quantizer(self.load_or_build_quantizer().await?);
+        let quantizer = self.load_or_build_quantizer().await?;
+        let padded_rq = Q::quantization_type() == QuantizationType::Rabit
+            && super::details::uses_rq_padding(ivf_dim, quantizer.code_dim())?;
+        self.with_quantizer(quantizer);
         progress.stage_complete("train_quantizer").await?;
 
         // step 2. shuffle the dataset
@@ -744,11 +754,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         let files = self.merge_partitions(build_idx_stream).await?;
         progress.stage_complete("merge_partitions").await?;
 
-        Ok(VectorIndexBuildSummary {
-            indices_merged: self.merged_num,
-            files,
-            num_vectors_shuffled,
-        })
+        Ok((
+            VectorIndexBuildSummary {
+                indices_merged: self.merged_num,
+                files,
+                num_vectors_shuffled,
+            },
+            padded_rq,
+        ))
     }
 
     fn num_vectors_shuffled(&self) -> Result<usize> {

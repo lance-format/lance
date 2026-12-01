@@ -206,7 +206,10 @@ fn probe_shape(prefix: &[u8], loss_tail: &[u8], len: usize) -> Option<Probe> {
     Some(Probe::Shape(partitions, dimension))
 }
 
-async fn read_shape(file: &FileScheduler, buffer: &BufferDescriptor) -> Result<(usize, usize)> {
+pub(in crate::index::vector) async fn read_shape(
+    file: &FileScheduler,
+    buffer: &BufferDescriptor,
+) -> Result<(usize, usize)> {
     // GBO bounds (including overflow) have been checked against the file.
     let len = usize::try_from(buffer.size)
         .map_err(|_| Error::index("IVF buffer exceeds address space"))?;

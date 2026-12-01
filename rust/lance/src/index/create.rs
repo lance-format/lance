@@ -18,7 +18,7 @@ use crate::{
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
         memory_progress::{ObservedBuild, index_type_label},
         scalar::{build_bitmap_index_segment, build_scalar_index},
-        vector::details::{vector_index_details_default, vector_index_details_for_column},
+        vector::details::{built_vector_index_details, vector_index_details_default},
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
             build_empty_vector_index, build_filtered_vector_index, build_vector_index,
@@ -605,13 +605,13 @@ impl<'a> CreateIndexBuilder<'a> {
 
                 let effective_fragments =
                     effective_vector_fragments(self.dataset, self.fragments.as_deref());
-                let (files, built_target) = if train {
+                let (files, built_target, padded_rq) = if train {
                     // Check if this is distributed indexing (fragment-level)
                     if let Some(fragments) = effective_fragments.as_deref() {
                         if vector_params_have_precomputed_ivf(vec_params) {
                             // For distributed indexing, build only on specified fragments
                             // This creates temporary index metadata without committing
-                            let (segment_uuid, files) = Box::pin(build_distributed_vector_index(
+                            let (segment_uuid, files, padded_rq) = Box::pin(build_distributed_vector_index(
                                 self.dataset,
                                 column,
                                 &index_name,
@@ -623,7 +623,7 @@ impl<'a> CreateIndexBuilder<'a> {
                             ))
                             .await?;
                             output_index_uuid = segment_uuid;
-                            (files, None)
+                            (files, None, padded_rq)
                         } else {
                             let built = Box::pin(build_filtered_vector_index(
                                 self.dataset,
@@ -636,7 +636,7 @@ impl<'a> CreateIndexBuilder<'a> {
                                 progress.clone(),
                             ))
                             .await?;
-                            (built.files, built.target_partition_size)
+                            (built.files, built.target_partition_size, built.padded_rq)
                         }
                     } else {
                         // Standard full dataset indexing
@@ -650,7 +650,7 @@ impl<'a> CreateIndexBuilder<'a> {
                             progress.clone(),
                         ))
                         .await?;
-                        (built.files, built.target_partition_size)
+                        (built.files, built.target_partition_size, built.padded_rq)
                     }
                 } else {
                     // Create empty vector index
@@ -662,12 +662,10 @@ impl<'a> CreateIndexBuilder<'a> {
                         vec_params,
                     )
                     .await?;
-                    (files, None)
+                    (files, None, false)
                 };
                 CreatedIndex {
-                    index_details: vector_index_details_for_column(
-                        self.dataset, column, vec_params, built_target,
-                    )?,
+                    index_details: built_vector_index_details(vec_params, built_target, padded_rq),
                     index_version,
                     files: table_files_to_index(files),
                 }
@@ -5711,6 +5709,12 @@ mod tests {
                 "vector",
                 lance_datagen::array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(dim)),
             )
+            .col(
+                "source",
+                lance_datagen::array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(
+                    if dim == 16 { 17 } else { 24 },
+                )),
+            )
             .into_reader_rows(
                 lance_datagen::RowCount::from(128),
                 lance_datagen::BatchCount::from(2),
@@ -5746,6 +5750,17 @@ mod tests {
         assert_eq!(details.type_url.rsplit('/').next(), Some(expected_type));
         let restored = crate::index::vector::details::vector_params_from_details(details).unwrap();
         assert_eq!(restored.index_type(), index_type);
+
+        // The stored centroids may be projected from a source of a different width.
+        // Simulate a legacy manifest that only points to that source.
+        let mut segment = committed;
+        segment.fields = vec![dataset.schema().field("source").unwrap().id];
+        segment.index_details = None;
+        let inferred =
+            crate::index::vector::details::infer_vector_index_details(&dataset, &segment)
+                .await
+                .unwrap();
+        assert_eq!(inferred.type_url, details.type_url);
     }
 
     #[tokio::test]
