@@ -3006,4 +3006,211 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(error.to_string().contains(FRAG_REUSE_INDEX_NAME), "{error}");
     }
+
+    /// Apply `actions` straight through [`Transaction::build_manifest_from_actions`],
+    /// keeping the [`ApplyError`] that [`Transaction::build_manifest`] flattens.
+    fn try_apply(
+        read_version: u64,
+        read: Option<&Manifest>,
+        current: &Manifest,
+        indices: Vec<IndexMetadata>,
+        actions: Vec<Action>,
+        config: &ManifestBuildConfig,
+    ) -> ApplyResult<(Manifest, Vec<IndexMetadata>)> {
+        let operation = CompositeOperation::new(vec![UserStep::new("step", actions)]);
+        Transaction::new(
+            read_version,
+            Operation::CompositeOperation(operation.clone()),
+            None,
+        )
+        .build_manifest_from_actions(
+            &operation,
+            current,
+            indices,
+            "tx.txn",
+            config,
+            read.map(|manifest| ReadVersionState {
+                manifest,
+                indices: &[],
+            }),
+            &FragReuseUpdate::None,
+        )
+    }
+
+    fn try_apply_onto(
+        current: &Manifest,
+        indices: Vec<IndexMetadata>,
+        actions: Vec<Action>,
+    ) -> ApplyError {
+        try_apply(
+            current.version,
+            None,
+            current,
+            indices,
+            actions,
+            &default_build_config(),
+        )
+        .unwrap_err()
+    }
+
+    /// `table(3)` with a one-transition history, compacting fragment 0.
+    fn compaction_onto_history(entry: impl FnOnce(&mut IndexMetadata)) -> ApplyError {
+        use crate::transaction::action::test_support::frag_reuse::{
+            compaction, history, ordered, recorded, survivors, table,
+        };
+        let mut history = history(1, Vec::new(), vec![recorded(&[7], &[8])]);
+        entry(&mut history);
+        try_apply_onto(
+            &table(3, false),
+            vec![history],
+            compaction(&[0], 0, false, Some(ordered(survivors(&[0], &[])))),
+        )
+    }
+
+    fn variant(error: &ApplyError) -> &'static str {
+        match error {
+            ApplyError::Rejected(_) => "Rejected",
+            ApplyError::Unsupported(_) => "Unsupported",
+            ApplyError::Internal(_) => "Internal",
+        }
+    }
+
+    /// The commit path replays only a `Rejected` set at its read version, so
+    /// a failure the pending actions did not cause must not be classified as
+    /// one.
+    #[rstest]
+    #[case::drop_of_a_missing_index(
+        || try_apply_onto(
+            &backed_manifest(),
+            Vec::new(),
+            vec![Action::DropIndex(DropIndex::try_new("missing").unwrap())],
+        ),
+        "Rejected"
+    )]
+    #[case::removal_of_a_missing_fragment(
+        || try_apply_onto(
+            &backed_manifest(),
+            Vec::new(),
+            vec![Action::RemoveFragment(RemoveFragment::new_unchecked(Ref::Committed(42), true))],
+        ),
+        "Rejected"
+    )]
+    #[case::committed_fragment_past_the_read_mark(
+        || {
+            let read = backed_manifest();
+            let mut current = read.clone();
+            current.version += 1;
+            let mut minted = current.fragments[0].clone();
+            minted.id = 1;
+            Arc::make_mut(&mut current.fragments).push(minted);
+            try_apply(
+                read.version,
+                Some(&read),
+                &current,
+                Vec::new(),
+                vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(1)))],
+                &default_build_config(),
+            )
+            .unwrap_err()
+        },
+        "Rejected"
+    )]
+    // Fails onto every version, so replaying it at the read version is
+    // harmless.
+    #[case::local_token_minted_twice(
+        || try_apply_onto(&backed_manifest(), Vec::new(), vec![mint_fragment(0), mint_fragment(0)]),
+        "Rejected"
+    )]
+    #[case::stable_row_ids_on_a_table_without_them(
+        || {
+            let manifest = backed_manifest();
+            try_apply(
+                manifest.version,
+                None,
+                &manifest,
+                Vec::new(),
+                vec![mint_base()],
+                &default_build_config().with_use_stable_row_ids(true),
+            )
+            .unwrap_err()
+        },
+        "Unsupported"
+    )]
+    #[case::history_at_a_newer_index_version(
+        || compaction_onto_history(|entry| entry.index_version = 2),
+        "Unsupported"
+    )]
+    #[case::transition_consuming_an_overlaid_fragment(
+        || {
+            use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
+            use crate::transaction::action::test_support::frag_reuse::{
+                compaction, ordered, survivors, table,
+            };
+            let mut manifest = table(3, false);
+            Arc::make_mut(&mut manifest.fragments)[0].overlays.push(DataOverlayFile {
+                data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+                coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+                committed_version: 1,
+            });
+            try_apply_onto(
+                &manifest,
+                Vec::new(),
+                compaction(&[0], 0, false, Some(ordered(survivors(&[0], &[])))),
+            )
+        },
+        "Unsupported"
+    )]
+    #[case::newer_version_without_the_read_state(
+        || {
+            let manifest = backed_manifest();
+            try_apply(
+                manifest.version - 1,
+                None,
+                &manifest,
+                Vec::new(),
+                vec![mint_base()],
+                &default_build_config(),
+            )
+            .unwrap_err()
+        },
+        "Internal"
+    )]
+    #[case::history_without_details(
+        || compaction_onto_history(|entry| entry.index_details = None),
+        "Internal"
+    )]
+    #[case::committed_fragment_missing_its_lineage_carrier(
+        || {
+            let mut manifest = backed_manifest();
+            Arc::make_mut(&mut manifest.fragments)[0].row_id_meta = Some(RowIdMeta::Column);
+            try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
+        },
+        "Internal"
+    )]
+    fn test_an_apply_failure_is_classified(
+        #[case] failure: fn() -> ApplyError,
+        #[case] expected: &str,
+    ) {
+        let error = failure();
+        assert_eq!(variant(&error), expected, "{error:?}");
+    }
+
+    #[test]
+    fn test_an_apply_error_hands_over_the_error_it_wraps() {
+        for error in [
+            ApplyError::Rejected(Error::invalid_input("rejected")),
+            ApplyError::Unsupported(Error::not_supported("unsupported")),
+            ApplyError::Internal(Error::internal("internal")),
+        ] {
+            let expected = format!(
+                "{:?}",
+                match &error {
+                    ApplyError::Rejected(inner)
+                    | ApplyError::Unsupported(inner)
+                    | ApplyError::Internal(inner) => inner,
+                }
+            );
+            assert_eq!(format!("{:?}", Error::from(error)), expected);
+        }
+    }
 }
