@@ -135,7 +135,7 @@ pub(in crate::index::vector) async fn read_shape(
     file: &FileScheduler,
     buffer: &BufferDescriptor,
 ) -> Result<(usize, usize)> {
-    use lance_table_runtime::commit::{IvfShapeProbe, probe_ivf_shape};
+    use lance_table_runtime::commit::{IvfShapeProbe, decode_ivf, probe_ivf_shape};
     let prefix = match probe_ivf_shape(file, buffer).await? {
         IvfShapeProbe::Tensor(header) => {
             // Validate the dtype and partition arrays as the model reader does.
@@ -159,13 +159,7 @@ pub(in crate::index::vector) async fn read_shape(
 
     // No centroids, deprecated float arrays, or an alternate protobuf encoding.
     // The existing model reader owns their semantics and validation.
-    let bytes = if prefix.len() as u64 == buffer.size {
-        prefix
-    } else {
-        file.submit_single(buffer.position..buffer.position + buffer.size, 0)
-            .await?
-    };
-    let proto = pb::Ivf::decode(bytes)?;
+    let proto: pb::Ivf = decode_ivf(file, buffer, prefix).await?;
     if let Some(tensor) = &proto.centroids_tensor
         && !pb::tensor::DataType::try_from(tensor.data_type)
             .is_ok_and(|t| t != pb::tensor::DataType::Bfloat16)

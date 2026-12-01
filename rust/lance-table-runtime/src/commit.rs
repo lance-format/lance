@@ -31,7 +31,7 @@ pub use hooks::{CommitHooks, CommitLifecycleHook};
 #[doc(hidden)]
 pub use index::{load_all_indices, load_all_indices_from_metadata, read_index_root};
 #[doc(hidden)]
-pub use ivf_shape::{IvfShapeProbe, probe_ivf_shape};
+pub use ivf_shape::{IvfShapeProbe, decode_ivf, probe_ivf_shape};
 #[doc(hidden)]
 pub use migration::{
     BadFragmentBitmapError, detect_overlapping_fragments, fix_schema, manifest_needs_migration,

@@ -147,3 +147,59 @@ pub async fn probe_ivf_shape(
     }
     Ok(IvfShapeProbe::Other(prefix))
 }
+
+/// An IVF message can put its fields in any order. Reuse the initial probe's
+/// bytes when it covered the whole message.
+pub async fn decode_ivf<M: Message + Default>(
+    file: &FileScheduler,
+    buffer: &BufferDescriptor,
+    prefix: Bytes,
+) -> Result<M> {
+    let bytes = if prefix.len() as u64 == buffer.size {
+        prefix
+    } else {
+        file.submit_single(buffer.position..buffer.position + buffer.size, 0)
+            .await?
+    };
+    Ok(M::decode(bytes)?)
+}
+
+/// The standalone runtime only needs the centroid width to identify padding.
+/// Let Prost merge repeated fields and skip the tensor's centroid data just as
+/// it would for a full IVF message, independently of field order.
+pub(super) async fn rq_input_dimension(
+    file: &FileScheduler,
+    buffer: &BufferDescriptor,
+) -> Result<Option<usize>> {
+    #[derive(Message)]
+    struct Ivf {
+        #[prost(float, repeated, tag = "1")]
+        centroids: Vec<f32>,
+        #[prost(uint32, repeated, tag = "3")]
+        lengths: Vec<u32>,
+        #[prost(message, optional, tag = "4")]
+        centroids_tensor: Option<TensorShape>,
+    }
+    #[derive(Message)]
+    struct TensorShape {
+        #[prost(uint32, repeated, tag = "2")]
+        shape: Vec<u32>,
+    }
+    let prefix = match probe_ivf_shape(file, buffer).await? {
+        IvfShapeProbe::Tensor(header) => return Ok(Some(header.dimension)),
+        IvfShapeProbe::Other(prefix) => prefix,
+    };
+    let ivf: Ivf = decode_ivf(file, buffer, prefix).await?;
+    if let Some(tensor) = ivf.centroids_tensor {
+        return Ok(match tensor.shape.as_slice() {
+            [_, width] => Some(*width as usize),
+            _ => None,
+        });
+    }
+    // The pre-tensor encoding stores one float array shared by all partitions.
+    Ok(ivf
+        .centroids
+        .len()
+        .checked_div(ivf.lengths.len())
+        .filter(|&width| width * ivf.lengths.len() == ivf.centroids.len()))
+}

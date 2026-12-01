@@ -405,9 +405,11 @@ async fn validate_standalone_rq_file(table: &Table, index: &IndexMetadata) -> Re
         .filter(|&position| position > 0)
         .and_then(|position| buffers.get(position))
         .ok_or_else(need_hook)?;
-    match super::probe_ivf_shape(&file, ivf).await? {
-        super::IvfShapeProbe::Tensor(header) if header.dimension.is_multiple_of(8) => Ok(()),
-        _ => Err(need_hook()),
+    let dimension = super::ivf_shape::rq_input_dimension(&file, ivf).await?;
+    if dimension.is_some_and(|width| width > 0 && width.is_multiple_of(8)) {
+        Ok(())
+    } else {
+        Err(need_hook())
     }
 }
 

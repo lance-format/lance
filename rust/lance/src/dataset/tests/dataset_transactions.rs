@@ -5285,12 +5285,48 @@ mod composite {
         }
     }
 
+    /// Move the centroid tensor before the partition arrays in a builder-written
+    /// RQ root. Protobuf permits this ordering and the global buffer length is
+    /// unchanged, so all the other Lance file bytes stay in place.
+    async fn reorder_staged_ivf(dataset: &Dataset, uuid: Uuid) {
+        use lance_index::{INDEX_FILE_NAME, pb::Ivf, vector::ivf::storage::IVF_METADATA_KEY};
+        use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use prost::Message;
+
+        let path = dataset
+            .indices_dir()
+            .join(uuid.to_string())
+            .join(INDEX_FILE_NAME);
+        let store = &dataset.table_state.object_store;
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
+        let (_, schema, buffers) = lance_table_runtime::commit::read_index_root(&scheduler, &path)
+            .await
+            .unwrap()
+            .unwrap();
+        let buffer = &buffers[schema.metadata[IVF_METADATA_KEY].parse::<usize>().unwrap()];
+        let mut file = store.read_one_all(&path).await.unwrap().to_vec();
+        let ivf_bytes =
+            &mut file[buffer.position as usize..(buffer.position + buffer.size) as usize];
+        let mut ivf = Ivf::decode(&*ivf_bytes).unwrap();
+        let mut reordered = Ivf {
+            centroids_tensor: Some(ivf.centroids_tensor.take().unwrap()),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        ivf.encode(&mut reordered).unwrap();
+        assert_ne!(&*ivf_bytes, reordered.as_slice());
+        ivf_bytes.copy_from_slice(&reordered);
+        store.put(&path, &file).await.unwrap();
+    }
+
     #[rstest::rstest]
     #[case::create("create", false)]
     #[case::composite("composite", false)]
     #[case::merge_rewrite("merge", false)]
     #[case::single_remap("remap", false)]
     #[case::hookless_aligned("aligned", true)]
+    #[case::hookless_reordered_aligned("reordered_aligned", true)]
+    #[case::hookless_reordered_padded("reordered_padded", true)]
     #[case::hookless_create("create", true)]
     #[case::hookless_composite("composite", true)]
     #[case::hookless_merge("merge", true)]
@@ -5303,7 +5339,12 @@ mod composite {
         use lance_table::transaction::RewrittenIndex;
 
         let dir = TempStrDir::default();
-        let dimension = if operation == "aligned" { 32 } else { 33 };
+        let dimension = match operation {
+            "aligned" => 32,
+            "reordered_aligned" => 512,
+            "reordered_padded" => 513,
+            _ => 33,
+        };
         let vectors = FixedSizeListArray::try_new_from_values(
             Float32Array::from_iter_values((0..64 * dimension).map(|i| (i % 101) as f32)),
             dimension,
@@ -5320,7 +5361,13 @@ mod composite {
             .execute(vec![batch])
             .await
             .unwrap();
-        let rq = VectorIndexParams::ivf_rq(1, 1, DistanceType::L2);
+        // Three centroids extend the reordered message beyond the 4 KiB probe.
+        let partitions = if operation.starts_with("reordered_") {
+            3
+        } else {
+            1
+        };
+        let rq = VectorIndexParams::ivf_rq(partitions, 1, DistanceType::L2);
         let flat = VectorIndexParams::ivf_flat(1, DistanceType::L2);
         let mut source_ids = Vec::new();
         if operation == "merge" || operation == "remap" {
@@ -5367,11 +5414,15 @@ mod composite {
             .execute_uncommitted()
             .await
             .unwrap();
-        let expected_version = if dimension == 32 { 2 } else { 4 };
+        let padded = dimension % 8 != 0;
+        let expected_version = if padded { 4 } else { 2 };
+        if operation.starts_with("reordered_") {
+            reorder_staged_ivf(&dataset, staged.uuid).await;
+        }
         assert_eq!(staged.index_version, expected_version);
-        assert_eq!(staged.declares_rabit_padding(), dimension == 33);
+        assert_eq!(staged.declares_rabit_padding(), padded);
         let replacement_id = staged.uuid;
-        let valid = matches!(operation, "remap" | "aligned");
+        let valid = matches!(operation, "remap" | "aligned" | "reordered_aligned");
         if !valid {
             staged.index_version = 2;
             staged.index_details = Some(Arc::new(
@@ -5385,7 +5436,7 @@ mod composite {
         }
         let version = dataset.version_id();
         let transaction = match operation {
-            "create" | "aligned" => Transaction::new(
+            "create" | "aligned" | "reordered_aligned" | "reordered_padded" => Transaction::new(
                 version,
                 Operation::CreateIndex {
                     new_indices: vec![staged],
@@ -5436,7 +5487,13 @@ mod composite {
             assert_eq!(indices.len(), 1);
             assert_eq!(indices[0].uuid, replacement_id);
             assert_eq!(indices[0].index_version, expected_version);
-            assert_eq!(indices[0].declares_rabit_padding(), dimension == 33);
+            assert_eq!(indices[0].declares_rabit_padding(), padded);
+            if operation == "reordered_aligned" {
+                assert_eq!(
+                    ds.ivf_partition_shape(&replacement_id).await.unwrap(),
+                    (partitions, 512)
+                );
+            }
             return;
         }
         let error = result.expect_err("a padded RQ file cannot publish as v2 Flat");
