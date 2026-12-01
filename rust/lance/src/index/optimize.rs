@@ -1521,18 +1521,9 @@ impl OptimizeIndexTask {
             merge_indices_with_unindexed_frags(dataset.clone(), &candidates, &fragments, &options)
                 .await?
         };
-        let Some(mut results) = results else {
+        let Some(results) = results else {
             return Ok(None);
         };
-        if let Some(id) = super::fts_covering::stored_fields(&self.reference) {
-            let ids = results.new_fragment_bitmap.iter().collect::<Vec<_>>();
-            let payload =
-                super::fts_covering::write_fields(&dataset, results.new_uuid, id, Some(&ids))
-                    .await?;
-            results
-                .files
-                .extend(lance_index::scalar::index_files_to_table(payload));
-        }
         let replaces = results.removed_indices.iter().map(|s| s.uuid).collect();
         let mut segment = results.into_metadata(&self.reference);
         super::fts_covering::record_population(&mut segment, &dataset);

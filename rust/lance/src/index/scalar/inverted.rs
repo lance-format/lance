@@ -42,6 +42,121 @@ use crate::{
     session::index_caches::InvertedIndexParamsKey,
 };
 
+/// Resolve a persisted declaration at the pinned dataset version, also after rename.
+pub(crate) fn covering_training_params(
+    dataset: &Dataset,
+    mut params: lance_index::scalar::ScalarIndexParams,
+    ids: &[i32],
+) -> Result<lance_index::scalar::ScalarIndexParams> {
+    if !ids.is_empty() {
+        let names = ids
+            .iter()
+            .map(|&id| {
+                dataset
+                    .schema()
+                    .field_by_id(id)
+                    .map(|field| &field.name)
+                    .ok_or_else(|| Error::invalid_input(format!("no covering field {id}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut json: serde_json::Value =
+            serde_json::from_str(params.params.as_deref().unwrap_or("{}"))?;
+        json["covering_columns"] = serde_json::to_value(names)?;
+        params.params = Some(serde_json::to_string(&json)?);
+    }
+    Ok(params)
+}
+
+#[derive(Debug)]
+struct DatasetDocumentColumns {
+    dataset: Dataset,
+    projection: Arc<Schema>,
+    fields: Vec<(String, Arc<ArrowField>)>,
+    field_ids: String,
+}
+
+pub(crate) fn bind_document_columns(
+    dataset: &Dataset,
+    store: LanceIndexStore,
+    ids: &[i32],
+) -> Result<LanceIndexStore> {
+    if ids.is_empty() {
+        return Ok(store);
+    }
+    let mut fields = Vec::with_capacity(ids.len());
+    for id in ids {
+        let field = dataset
+            .schema()
+            .fields
+            .iter()
+            .find(|field| field.id == *id)
+            .ok_or_else(|| Error::invalid_input(format!("no top-level covering field {id}")))?;
+        // Merges can keep a tombstoned ordinal; its payload is null.
+        let stored = ArrowField::new(format!("__covering_{id}"), field.data_type(), true);
+        fields.push((field.name.clone(), Arc::new(stored)));
+    }
+    Ok(
+        store.with_fts_document_columns(Arc::new(DatasetDocumentColumns {
+            dataset: dataset.clone(),
+            fields,
+            field_ids: ids.iter().map(i32::to_string).collect::<Vec<_>>().join(","),
+            projection: Arc::new(dataset.schema().project_by_ids(ids, true)),
+        })),
+    )
+}
+
+#[async_trait::async_trait]
+impl lance_index::scalar::lance_format::FtsDocumentColumns for DatasetDocumentColumns {
+    fn schema(&self, documents: &ArrowSchema) -> Arc<ArrowSchema> {
+        let mut fields = documents.fields.iter().cloned().collect::<Vec<_>>();
+        fields.extend(self.fields.iter().map(|(_, field)| field.clone()));
+        let mut metadata = documents.metadata.clone();
+        metadata.insert("covering_field_ids".to_owned(), self.field_ids.clone());
+        Arc::new(ArrowSchema::new_with_metadata(fields, metadata))
+    }
+
+    async fn append(
+        &self,
+        documents: RecordBatch,
+        schema: Arc<ArrowSchema>,
+    ) -> Result<RecordBatch> {
+        let ids = documents[ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+        let values = self
+            .dataset
+            .take_rows(ids.values(), self.projection.clone())
+            .await?;
+        let positions = if values.num_rows() == ids.len() {
+            None
+        } else {
+            // Take omits deleted rows but preserves input order. Put a null in
+            // every absent slot without changing the ordinals in posting lists.
+            let live = self.dataset.filter_deleted_ids(ids.values()).await?;
+            if values.num_rows() != live.len() {
+                return Err(Error::internal("covered document lookup omitted live rows"));
+            }
+            let indices: std::collections::HashMap<u64, u32> = live
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| (id, i as u32))
+                .collect();
+            Some(UInt32Array::from_iter(
+                ids.values().iter().map(|id| indices.get(id).copied()),
+            ))
+        };
+        let mut arrays = documents.columns().to_vec();
+        for (name, _) in &self.fields {
+            let value = values
+                .column_by_name(name)
+                .ok_or_else(|| Error::internal("covering projection omitted a requested column"))?;
+            arrays.push(match &positions {
+                Some(indices) => arrow_select::take::take(value.as_ref(), indices, None)?,
+                None => value.clone(),
+            });
+        }
+        Ok(RecordBatch::try_new(schema, arrays)?)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum FtsTraversal {
     Text,
@@ -952,12 +1067,18 @@ impl Dataset {
                     LanceIndexStore::from_dataset_for_existing(self, &source).await?;
                 let uuid = Uuid::new_v4();
                 let destination = LanceIndexStore::from_dataset_for_new(self, &uuid)?;
+                let destination =
+                    bind_document_columns(self, destination, &source.covering_fields)?;
                 intermediates.push(uuid);
                 let files = finalize_staged_index_to(
                     self.table_state.object_store.as_ref(),
                     Arc::new(source_store),
                     Arc::new(destination),
-                    FinalizeOptions::default(),
+                    if source.covering_fields.is_empty() {
+                        FinalizeOptions::default()
+                    } else {
+                        FinalizeOptions::copy_only()
+                    },
                     progress.clone(),
                 )
                 .await?;
@@ -1006,15 +1127,23 @@ pub(crate) async fn finalize_segment_files_if_needed(
         return Ok(None);
     }
 
-    let store = Arc::new(LanceIndexStore::from_dataset_for_new(
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
+    let store = Arc::new(bind_document_columns(
         dataset,
-        &segment.uuid,
+        store,
+        &segment.covering_fields,
     )?);
     let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
         dataset.table_state.object_store.as_ref(),
         &index_dir,
         store,
-        lance_index::scalar::inverted::builder::FinalizeOptions::default(),
+        // Staged rows belong to the builder's snapshot. Preserve their embedded
+        // values when promoting a segment after a concurrent table update.
+        if segment.covering_fields.is_empty() {
+            FinalizeOptions::default()
+        } else {
+            FinalizeOptions::copy_only()
+        },
         lance_index::progress::noop_progress(),
     )
     .await?;
@@ -1048,11 +1177,9 @@ async fn promote_finalized_segment(
     segment: &IndexMetadata,
     details: InvertedIndexDetails,
 ) -> Result<IndexMetadata> {
-    let mut files = match finalize_segment_files_if_needed(dataset, segment).await? {
-        Some(files) if segment.covering_fields.is_empty() => files,
-        // Finalizing a distributed partition returns the posting files it wrote.
-        // The same immutable UUID may already hold covering payload files.
-        _ => {
+    let files = match finalize_segment_files_if_needed(dataset, segment).await? {
+        Some(files) => files,
+        None => {
             let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
             store
                 .list_files_with_sizes()
@@ -1062,9 +1189,6 @@ async fn promote_finalized_segment(
                 .collect()
         }
     };
-    if !segment.covering_fields.is_empty() {
-        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    }
     let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
         Error::io(format!(
             "failed to encode InvertedIndexDetails payload: {error}"
@@ -1139,6 +1263,7 @@ pub(crate) async fn merge_segments(
     let (_, old_data_filters) = merge.per_segment_filters(dataset, staged, false).await?;
 
     let (new_uuid, new_store) = merge.new_store(dataset)?;
+    let new_store = bind_document_columns(dataset, new_store, &segments[0].covering_fields)?;
     let created_index = InvertedIndex::merge_segments(
         &source_indices,
         empty_inverted_update_stream(dataset, &resolved)?,

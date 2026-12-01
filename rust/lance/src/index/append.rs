@@ -2266,7 +2266,11 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                             Error::index("expected inverted index training parameters")
                         })?;
                     if update_criteria.requires_old_data {
-                        let params = reference_index.derive_index_params()?;
+                        let params = super::scalar::inverted::covering_training_params(
+                            &dataset,
+                            reference_index.derive_index_params()?,
+                            &reference_idx.covering_fields,
+                        )?;
                         let resolved = resolved_fts.as_ref().ok_or_else(|| {
                             Error::internal(
                                 "Inverted index metadata did not resolve an FTS field".to_string(),
@@ -2389,13 +2393,22 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
 
                     let new_uuid = Uuid::new_v4();
                     let new_store = LanceIndexStore::from_dataset_for_new(&dataset, &new_uuid)?;
+                    let new_store = super::scalar::inverted::bind_document_columns(
+                        &dataset,
+                        new_store,
+                        &reference_idx.covering_fields,
+                    )?;
                     let (created_index, new_dataset_version) = if selected_indices.is_empty() {
                         (
                             super::scalar::build_scalar_index(
                                 dataset.as_ref(),
                                 &resolved.canonical_path,
                                 new_uuid,
-                                &reference_index.derive_index_params()?,
+                                &super::scalar::inverted::covering_training_params(
+                                    &dataset,
+                                    reference_index.derive_index_params()?,
+                                    &reference_idx.covering_fields,
+                                )?,
                                 true,
                                 None,
                                 Some((new_data_stream, update_criteria.data_criteria.clone())),

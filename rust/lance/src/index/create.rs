@@ -461,7 +461,7 @@ impl<'a> CreateIndexBuilder<'a> {
             Some(params) => crate::index::fts_covering::resolve(self.dataset, &params.covering_columns)?,
             None => vec![],
         };
-        let mut created_index = match (self.index_type, self.params.index_name()) {
+        let created_index = match (self.index_type, self.params.index_name()) {
             (
                 IndexType::Bitmap
                 | IndexType::BTree
@@ -725,11 +725,6 @@ impl<'a> CreateIndexBuilder<'a> {
             }
         };
 
-        if train && !covering_fields.is_empty() {
-            created_index.files.extend(crate::index::fts_covering::write_fields(
-                self.dataset, output_index_uuid, &covering_fields, self.fragments.as_deref(),
-            ).await?);
-        }
         let mut index_metadata = IndexMetadata {
             uuid: output_index_uuid,
             name: index_name,

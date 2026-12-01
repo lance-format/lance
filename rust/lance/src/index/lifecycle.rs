@@ -424,7 +424,7 @@ impl Dataset {
         };
 
         // Promoting a lone input may keep its UUID, including an already committed
-        // immutable sidecar. Only a fresh UUID is a writable destination.
+        // immutable documents file. Its population was already recorded.
         let source_uuid = (source_segments.len() == 1).then(|| source_segments[0].uuid);
         let covered_rebuild = covered_fts
             && source_segments
@@ -492,25 +492,6 @@ impl Dataset {
             merged_segment.dataset_version = merged_dataset_version;
         }
         if covered_fts && Some(merged_segment.uuid) != source_uuid {
-            let fragments = merged_segment
-                .fragment_bitmap
-                .as_ref()
-                .ok_or_else(|| Error::internal("merged FTS missing coverage"))?;
-            // A tagged merge's bitmap can retain retired provenance.
-            let ids = (fragments & self.fragment_bitmap().as_ref())
-                .iter()
-                .collect::<Vec<_>>();
-            let files = super::fts_covering::write_fields(
-                self,
-                merged_segment.uuid,
-                &expected_covering_fields,
-                Some(&ids),
-            )
-            .await?;
-            merged_segment
-                .files
-                .get_or_insert_with(Vec::new)
-                .extend(lance_index::scalar::index_files_to_table(files));
             super::fts_covering::record_population(&mut merged_segment, self);
         }
         Ok(merged_segment)

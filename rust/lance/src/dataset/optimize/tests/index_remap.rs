@@ -1425,14 +1425,25 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
             .unwrap();
         assert_ne!(before.uuid, after.uuid);
         assert_eq!(after.covering_fields, before.covering_fields);
-        assert!(
-            after
+        {
+            use crate::dataset::index::LanceIndexStoreExt;
+            use lance_index::scalar::{IndexStore, lance_format::LanceIndexStore};
+            let store = LanceIndexStore::from_dataset_for_existing(&dataset, &after)
+                .await
+                .unwrap();
+            let docs = after
                 .files
                 .as_ref()
                 .unwrap()
                 .iter()
-                .any(|file| file.path.starts_with("fts_covering_v1_"))
-        );
+                .find(|file| file.path.ends_with("_docs.lance"))
+                .unwrap();
+            let reader = store.open_index_file(&docs.path).await.unwrap();
+            assert_eq!(
+                reader.schema().metadata.get("covering_field_ids"),
+                Some(&before.covering_fields[0].to_string())
+            );
+        }
         let tail = dataset.fragments().last().unwrap().id as u32;
         assert!(!after.fragment_bitmap.as_ref().unwrap().contains(tail));
         assert_eq!(

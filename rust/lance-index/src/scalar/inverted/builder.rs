@@ -1645,8 +1645,26 @@ impl InnerBuilder {
     ) -> Result<IndexFile> {
         log::info!("writing docs of partition {}", self.id);
         let batch = docs.to_batch()?;
-        let mut writer = store.new_index_file(path, batch.schema()).await?;
-        writer.write_record_batch(batch).await?;
+        let columns = store
+            .as_any()
+            .downcast_ref::<crate::scalar::lance_format::LanceIndexStore>()
+            .and_then(|store| store.fts_document_columns());
+        let schema = columns
+            .map(|columns| columns.schema(&batch.schema()))
+            .unwrap_or_else(|| batch.schema());
+        let mut writer = store.new_index_file(path, schema.clone()).await?;
+        if let Some(columns) = columns {
+            // Bound the payload read per worker, even for a large partition.
+            for offset in (0..batch.num_rows()).step_by(8192) {
+                let rows = (batch.num_rows() - offset).min(8192);
+                let enriched = columns
+                    .append(batch.slice(offset, rows), schema.clone())
+                    .await?;
+                writer.write_record_batch(enriched).await?;
+            }
+        } else {
+            writer.write_record_batch(batch).await?;
+        }
         writer
             .finish_with_metadata(HashMap::from([(
                 super::documents::TOTAL_TOKENS_KEY.to_owned(),
