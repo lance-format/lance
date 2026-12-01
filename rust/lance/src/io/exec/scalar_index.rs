@@ -230,6 +230,43 @@ struct ScopedScalarIndexLoader<'a> {
     dataset: &'a Dataset,
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
+    leaf_fragments: Option<&'a RoaringBitmap>,
+}
+
+impl<'a> ScopedScalarIndexLoader<'a> {
+    fn for_expr(
+        expr: &ScalarIndexExpr,
+        dataset: &'a Dataset,
+        fragments: Option<&'a RoaringBitmap>,
+        segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
+    ) -> Self {
+        let leaf_fragments = fragments.filter(|scope| {
+            *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
+        });
+        Self {
+            dataset,
+            fragments,
+            segment_uuids,
+            leaf_fragments,
+        }
+    }
+
+    // NOT can turn leaf hits into exclusions outside the fragment scope.
+    // Sibling leaves can also affect those exclusions, e.g. (NOT a) OR b.
+    fn contains_negation(expr: &ScalarIndexExpr) -> bool {
+        let mut pending = vec![expr];
+        while let Some(node) = pending.pop() {
+            match node {
+                ScalarIndexExpr::Not(_) => return true,
+                ScalarIndexExpr::And(lhs, rhs) | ScalarIndexExpr::Or(lhs, rhs) => {
+                    pending.push(lhs);
+                    pending.push(rhs);
+                }
+                ScalarIndexExpr::Query(_) => {}
+            }
+        }
+        false
+    }
 }
 
 #[async_trait]
@@ -249,13 +286,8 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
             metrics,
         )
         .await?;
-        // A shared segment can match rows outside this scan. When the index
-        // reports physical row addresses (including row-ID indices on datasets
-        // without stable row IDs, where row IDs are physical addresses), bound
-        // leaf results (`selected` and `nulls`) to `fragments` so out-of-scope
-        // branches collapse immediately while preserving native domains.
-        if let Some(fragments) = self.fragments
-            && fragments != self.dataset.fragment_bitmap().as_ref()
+        // Without stable row IDs, native row IDs can be scoped as addresses.
+        if let Some(fragments) = self.leaf_fragments
             && (index.results_are_row_addresses() || !self.dataset.manifest.uses_stable_row_ids())
         {
             return Ok(Arc::new(FragmentScopedScalarIndex {
@@ -416,11 +448,12 @@ impl ScalarIndexExec {
 
     /// Restrict which physical scalar index segments are loaded.
     ///
-    /// Physical-address results are also bounded to `fragments`, while native
-    /// row-id results under stable row ids can still cover other fragments if a
-    /// shared index segment matches them, so the consumer remains responsible
-    /// for applying the exact fragment scope, deletion mask, and any data-level
-    /// recheck. Codecs can inspect this setting with [`Self::fragment_scope`].
+    /// For expressions without negation, physical-address leaf hits are also
+    /// bounded to `fragments`. Expressions with negation preserve hits from
+    /// shared segments so block lists retain their exclusions. Native stable
+    /// row IDs can also name rows in other fragments. The consumer applies the
+    /// exact fragment scope, deletion mask, and any data-level recheck.
+    /// Codecs can inspect this setting with [`Self::fragment_scope`].
     ///
     /// ```
     /// # use lance::io::exec::scalar_index::ScalarIndexExec;
@@ -466,10 +499,9 @@ impl ScalarIndexExec {
         self.result_format
     }
 
-    /// Fragment scope used for index loading and physical-address leaf bounds.
-    /// `None` searches every selected segment. Native row-id results under
-    /// stable row ids are not bounded by this scope — see
-    /// [`Self::with_fragment_scope`] for an example.
+    /// Fragment scope used for index loading and reported coverage. `None`
+    /// searches every selected segment. See [`Self::with_fragment_scope`] for
+    /// how the scope affects leaf results.
     pub fn fragment_scope(&self) -> Option<&RoaringBitmap> {
         self.fragment_scope.as_deref()
     }
@@ -523,29 +555,16 @@ impl ScalarIndexExec {
                     (Some(fragments), _) if fragments.is_empty() => {
                         (RowAddrMask::allow_nothing(), MaskDomain::RowAddress)
                     }
-                    (Some(fragments), segment_uuids) => {
-                        expr.evaluate_prefilter(
-                            &ScopedScalarIndexLoader {
-                                dataset: dataset.as_ref(),
-                                fragments: Some(fragments),
-                                segment_uuids,
-                            },
-                            &metrics,
-                        )
-                        .await?
-                    }
-                    (None, Some(segment_uuids)) => {
-                        expr.evaluate_prefilter(
-                            &ScopedScalarIndexLoader {
-                                dataset: dataset.as_ref(),
-                                fragments: None,
-                                segment_uuids: Some(segment_uuids),
-                            },
-                            &metrics,
-                        )
-                        .await?
-                    }
                     (None, None) => expr.evaluate_prefilter(dataset.as_ref(), &metrics).await?,
+                    (fragments, segment_uuids) => {
+                        let loader = ScopedScalarIndexLoader::for_expr(
+                            &expr,
+                            dataset.as_ref(),
+                            fragments,
+                            segment_uuids,
+                        );
+                        expr.evaluate_prefilter(&loader, &metrics).await?
+                    }
                 }
             };
             // Match ScalarIndexExec's wire contract even if the leaf index uses
@@ -625,29 +644,16 @@ impl ScalarIndexExec {
                 (Some(fragments), _) if fragments.is_empty() => {
                     IndexExprResult::exact(RowAddrMask::allow_nothing())
                 }
-                (Some(fragments), segment_uuids) => {
-                    expr.evaluate(
-                        &ScopedScalarIndexLoader {
-                            dataset: dataset.as_ref(),
-                            fragments: Some(fragments),
-                            segment_uuids,
-                        },
-                        &metrics,
-                    )
-                    .await?
-                }
-                (None, Some(segment_uuids)) => {
-                    expr.evaluate(
-                        &ScopedScalarIndexLoader {
-                            dataset: dataset.as_ref(),
-                            fragments: None,
-                            segment_uuids: Some(segment_uuids),
-                        },
-                        &metrics,
-                    )
-                    .await?
-                }
                 (None, None) => expr.evaluate(dataset.as_ref(), &metrics).await?,
+                (fragments, segment_uuids) => {
+                    let loader = ScopedScalarIndexLoader::for_expr(
+                        &expr,
+                        dataset.as_ref(),
+                        fragments,
+                        segment_uuids,
+                    );
+                    expr.evaluate(&loader, &metrics).await?
+                }
             }
         };
         // This node's output contract is a row-address mask (the wire format
@@ -1445,11 +1451,12 @@ impl MaterializeIndexExec {
     ) -> Result<RecordBatch> {
         // Legacy storage materializes index hits here. UUID selection has to be applied at load
         // time; evaluating against the dataset opens every segment of the logical index.
-        let loader = ScopedScalarIndexLoader {
-            dataset: dataset.as_ref(),
-            fragments: None,
-            segment_uuids: segment_uuids.as_deref(),
-        };
+        let loader = ScopedScalarIndexLoader::for_expr(
+            &expr,
+            dataset.as_ref(),
+            None,
+            segment_uuids.as_deref(),
+        );
         let needs_recheck = expr.needs_recheck();
         // This node's contract is a list of row ids (`row_ids_for_mask` below
         // treats the combined mask's values as such), matching `prefilter`'s
@@ -2022,6 +2029,7 @@ mod tests {
             dataset: &dataset,
             fragments: Some(&scope),
             segment_uuids: None,
+            leaf_fragments: Some(&scope),
         };
         let id_mask = NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
             RowAddrTreeMap::from_iter([6]),
@@ -2651,11 +2659,22 @@ mod tests {
             |offset: u32| u64::from(RowAddress::new_from_parts(target_frag_id, offset));
         let target_rows = [target_row(0), target_row(1), target_row(2), target_row(3)];
 
-        let full_scope_loader = ScopedScalarIndexLoader {
-            dataset: &dataset,
-            fragments: Some(dataset.fragment_bitmap().as_ref()),
-            segment_uuids: None,
+        let zm_eq = |val: i32| {
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "zm".to_string(),
+                index_name: "zm_idx".to_string(),
+                index_type: "ZoneMap".to_string(),
+                query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(val)))),
+                needs_recheck: true,
+                fragment_bitmap: None,
+            })
         };
+        let full_scope_loader = ScopedScalarIndexLoader::for_expr(
+            &zm_eq(20),
+            &dataset,
+            Some(dataset.fragment_bitmap().as_ref()),
+            None,
+        );
         let full_loaded = full_scope_loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -2667,11 +2686,8 @@ mod tests {
                 .is_none()
         );
 
-        let loader = ScopedScalarIndexLoader {
-            dataset: &dataset,
-            fragments: Some(&scope),
-            segment_uuids: None,
-        };
+        // Exercise a loader configured to clip leaf masks to the target fragment.
+        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None);
         let scoped_loaded = loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -2685,16 +2701,6 @@ mod tests {
 
         // ZoneMap always emits physical row addresses regardless of `enable_stable_row_ids`.
         // Verify address-domain leaves collapse out-of-fragment hits on BOTH modes.
-        let zm_eq = |val: i32| {
-            ScalarIndexExpr::Query(ScalarIndexSearch {
-                column: "zm".to_string(),
-                index_name: "zm_idx".to_string(),
-                index_type: "ZoneMap".to_string(),
-                query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(val)))),
-                needs_recheck: true,
-                fragment_bitmap: None,
-            })
-        };
         let col_eq =
             |val: &str| btree_eq_expr("col", "col_idx", ScalarValue::Utf8(Some(val.to_string())));
         let other_eq =
