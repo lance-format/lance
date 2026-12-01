@@ -927,3 +927,24 @@ fn test_to_string() {
         assert_eq!(res, expect);
     }
 }
+
+/// A persisted value whose payload is cut short still has JEntries that claim
+/// the full length. `RawJsonb::new` takes such bytes, so the decoders have to
+/// fail with an error rather than panic.
+#[test]
+fn test_truncated_payload_is_rejected() {
+    // A scalar header and its JEntry occupy the first eight bytes.
+    for json in [r#""abcdef""#, "1.5"] {
+        let full = json.parse::<OwnedJsonb>().unwrap().to_vec();
+        for cut in 8..full.len() {
+            let raw = RawJsonb::new(&full[..cut]);
+            assert!(
+                matches!(
+                    from_raw_jsonb::<serde_json::Value>(&raw),
+                    Err(Error::InvalidJsonb)
+                ),
+                "{json} cut to {cut} bytes"
+            );
+        }
+    }
+}
