@@ -62,7 +62,7 @@ use tracing::instrument;
 
 mod filter_depth;
 
-use filter_depth::{MAX_FILTER_DEPTH, normalize_filter};
+use filter_depth::{MAX_SCALAR_INDEX_DEPTH, normalize_filter};
 
 /// Most index searches that `a = b` / `a != b` between two predicates may
 /// expand to; see [`visit_predicate_equality`].
@@ -3275,9 +3275,9 @@ fn populate_fragment_bitmaps(
 ) -> Result<()> {
     let mut stack = vec![(expr, 1)];
     while let Some((expr, depth)) = stack.pop() {
-        if depth > MAX_FILTER_DEPTH {
+        if depth > MAX_SCALAR_INDEX_DEPTH {
             return Err(Error::invalid_input(format!(
-                "scalar index expression nesting exceeds {MAX_FILTER_DEPTH} levels"
+                "scalar index expression nesting exceeds {MAX_SCALAR_INDEX_DEPTH} levels"
             )));
         }
         match expr {
@@ -3411,7 +3411,10 @@ mod tests {
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
-    use arrow_array::Array;
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StructArray,
+        TimestampMicrosecondArray,
+    };
     use arrow_schema::{Field, Fields, Schema};
     use chrono::Utc;
     use datafusion::physical_plan::SendableRecordBatchStream;
@@ -3437,7 +3440,7 @@ mod tests {
     use crate::{Index, IndexType};
     use datafusion_expr::{col, lit};
 
-    use super::filter_depth::exceeds_filter_depth;
+    use super::filter_depth::{MAX_FILTER_DEPTH, exceeds_filter_depth};
     use super::*;
 
     fn nullable_mask(selected: &[u64], nulls: &[u64]) -> NullableRowAddrMask {
@@ -4262,7 +4265,9 @@ mod tests {
             assert!(plan.refine_expr.is_none());
         } else {
             assert!(plan.scalar_query.is_none());
-            assert!(!exceeds_filter_depth(&plan.refine_expr.unwrap()).unwrap());
+            assert!(
+                !exceeds_filter_depth(&plan.refine_expr.unwrap(), MAX_SCALAR_INDEX_DEPTH).unwrap()
+            );
         }
     }
 
@@ -4312,8 +4317,58 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_deep_zoned_comparisons_on_a_two_mib_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                const HOUR_MICROS: i64 = 3_600_000_000;
+                const MIDNIGHT_UTC: i64 = 1_705_276_800_000_000;
+                let times = TimestampMicrosecondArray::from(vec![
+                    MIDNIGHT_UTC,
+                    MIDNIGHT_UTC + 8 * HOUR_MICROS,
+                    MIDNIGHT_UTC,
+                    MIDNIGHT_UTC + 8 * HOUR_MICROS,
+                ])
+                .with_timezone("America/Los_Angeles");
+                let time_field = Arc::new(Field::new("at", times.data_type().clone(), false));
+                let events = StructArray::from(vec![(time_field, Arc::new(times) as ArrayRef)]);
+                let ids = Int64Array::from(vec![Some(0), Some(1), Some(-1), None]);
+                let batch = RecordBatch::try_from_iter([
+                    ("id", Arc::new(ids) as ArrayRef),
+                    ("ev", Arc::new(events) as ArrayRef),
+                ])
+                .unwrap();
+                let planner = Planner::new(batch.schema());
+                let sql = format!(
+                    "ev.at >= timestamp '2024-01-15 00:00:00'{}",
+                    " >= (id >= 0)".repeat(253)
+                );
+                let filter = planner.parse_filter(&sql).unwrap();
+                let filter = planner.optimize_expr(filter).unwrap();
+                assert!(exceeds_filter_depth(&filter, MAX_SCALAR_INDEX_DEPTH).unwrap());
+
+                let index_info = MockIndexInfoProvider::new(vec![]);
+                let plan = create_filter_plan(filter, &index_info, true).unwrap();
+                assert!(plan.index_query.is_none());
+                let result = planner
+                    .create_physical_expr(plan.refine_expr.as_ref().unwrap())
+                    .unwrap()
+                    .evaluate(&batch)
+                    .unwrap()
+                    .into_array(batch.num_rows())
+                    .unwrap();
+                let expected = BooleanArray::from(vec![Some(false), Some(true), Some(true), None]);
+                assert_eq!(result.as_ref(), &expected);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn rejects_deep_non_associative_nesting() {
-        let filter = (0..700).fold(col("id").eq(lit(1)), |expr, _| Expr::Not(Box::new(expr)));
+        let filter =
+            (2..=MAX_FILTER_DEPTH).fold(col("id").eq(lit(1)), |expr, _| Expr::Not(Box::new(expr)));
         let error = normalize_filter(filter).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(
