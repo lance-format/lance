@@ -81,16 +81,17 @@ pub(super) async fn build_config_for_attempt(
     Ok(config)
 }
 
-/// `error`, the [`ApplyError::Rejected`] applying `staged` to the latest
-/// version, `latest`, raised, as the commit reports it.
+/// Decides how the commit reports `error`, the [`ApplyError::Rejected`] raised
+/// when `staged` was applied to the latest version, `latest`.
 ///
 /// An action set the latest version rejects after its own read version
 /// accepted it failed because of what committed in between: a fragment or
 /// field it names is gone, a name it adds is now taken, or the schema it
 /// publishes no longer holds. That is a conflict to retry, not invalid input.
-/// A set that fails on its read version too was malformed to begin with, and
-/// keeps its error. A replay that cannot be prepared reports why, since the
-/// set was never evaluated.
+/// A set its read version rejects too was malformed to begin with, and keeps
+/// its error. Any other failure of the replay, preparing or applying it, is
+/// reported as itself: the set was never judged at its read version, so
+/// neither verdict holds.
 #[allow(clippy::too_many_arguments)]
 async fn classify_failed_apply(
     error: Error,
@@ -114,17 +115,20 @@ async fn classify_failed_apply(
         Ok(prepared) => prepared,
         Err(prepare_error) => return prepare_error,
     };
-    let applies_at_read_version = staged
-        .build_manifest_prepared(
-            Some(read.manifest.as_ref()),
-            prepared,
-            transaction_file,
-            build_config,
-            read_version_state,
-        )
-        .is_ok();
-    if !applies_at_read_version {
-        return error;
+    let replayed = match staged.build_manifest_prepared_or_apply_error(
+        Some(read.manifest.as_ref()),
+        prepared,
+        transaction_file,
+        build_config,
+        read_version_state,
+    ) {
+        Ok(replayed) => replayed,
+        Err(replay_error) => return replay_error,
+    };
+    match replayed {
+        Ok(_) => {}
+        Err(ApplyError::Rejected(_)) => return error,
+        Err(replay_error) => return replay_error.into(),
     }
     Error::retryable_commit_conflict_source(
         latest,
@@ -1021,6 +1025,13 @@ async fn commit_transaction_inner(
                     &attempt_build_config,
                     read_version_state,
                 )?;
+                // Only a rejection judges the set against the table, so only a
+                // rejection can be an artifact of what committed since the
+                // read. Unsupported and Internal say this build cannot apply
+                // to the latest version at all, which a retry would meet again.
+                // At the read version itself the replay would be this same
+                // apply, so there is nothing to compare.
+                //
                 // Boxed whole, the failed build's error included, so nothing
                 // it holds sits in the commit future across the await.
                 let built = match built {
@@ -1030,7 +1041,14 @@ async fn commit_transaction_inner(
                         Err(Box::pin(classify_failed_apply(
                             error,
                             &read_version_dataset,
+                            // The question is whether the set as written was
+                            // valid where it was written, so the replay takes
+                            // it as submitted, not as rebased for this attempt.
                             submitted_transaction,
+                            // Derived from the latest version, but an action
+                            // set's config carries nothing version-specific:
+                            // only the timestamp, as no action set loads
+                            // spilled row lineage.
                             &attempt_build_config,
                             transaction_file,
                             read_version_state,
