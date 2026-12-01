@@ -228,6 +228,11 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         IndexOrderingCapability::Unordered
     }
 
+    /// Whether this plugin can return fragment candidates without scanning data.
+    fn supports_fragment_pruning(&self) -> bool {
+        false
+    }
+
     /// The version of the index plugin
     ///
     /// We assume that indexes are not forwards compatible.  If an index was written with a
@@ -296,6 +301,14 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         _index_details: &prost_types::Any,
         _index_version: u32,
     ) -> Option<QueryDomain> {
+        None
+    }
+
+    /// Whether the persisted format can supply a missing query domain.
+    /// `None` means the plugin does not declare a recovery capability, so
+    /// callers may attempt recovery but cannot infer coverage from metadata.
+    /// A positive declaration does not guarantee that the files are readable.
+    fn query_domain_recovery_support(&self, _index_details: &prost_types::Any) -> Option<bool> {
         None
     }
 

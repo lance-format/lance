@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 from lance.file import LanceFileReader, LanceFileWriter
 from lance.indices import IndicesBuilder, IvfModel, PqModel
+from lance.torch import preferred_device
 
 DIMENSION = 128
 NUM_SUBVECTORS = 8
@@ -555,6 +556,20 @@ def test_assign_partitions(small_rand_dataset, small_rand_ivf):
     assert len(found_row_ids) == small_rand_dataset.count_rows()
 
 
+@pytest.mark.gpu
+def test_assign_partitions_float64_on_accelerator(tmp_path):
+    data = np.random.default_rng(0).standard_normal(1024 * 16)
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(data), 16)
+    ds = lance.write_dataset(pa.table({"vectors": vectors}), tmp_path)
+    builder = IndicesBuilder(ds, "vectors")
+    accelerator = preferred_device().type
+
+    ivf = builder.train_ivf(4, accelerator=accelerator)
+    partitions_uri = builder.assign_ivf_partitions(ivf, accelerator=accelerator)
+
+    assert lance.dataset(partitions_uri).count_rows() == ds.count_rows()
+
+
 @pytest.mark.cuda
 @pytest.mark.parametrize("distance_type", ["l2", "cosine", "dot"])
 def test_assign_partitions_mostly_null(mostly_null_dataset, distance_type):
@@ -744,11 +759,27 @@ def test_load_shuffled_vectors(
     )
 
     sorted_filenames = filenames1 + filenames2
+    dataset_path = pathlib.Path(tmpdir) / "dataset"
+    original_version = small_rand_dataset.version
+    original_indices = small_rand_dataset.describe_indices()
+
+    hamming_ivf = IvfModel(small_rand_ivf.centroids, "hamming")
+    with pytest.raises(ValueError, match="IVF_PQ does not support the hamming metric"):
+        builder.load_shuffled_vectors(
+            sorted_filenames, str(tmpdir), hamming_ivf, small_rand_pq
+        )
+
+    reopened = lance.dataset(dataset_path)
+    assert reopened.version == original_version
+    assert reopened.describe_indices() == original_indices
+    assert not any(path.is_file() for path in (dataset_path / "_indices").rglob("*"))
+
     builder.load_shuffled_vectors(
         sorted_filenames, str(tmpdir), small_rand_ivf, small_rand_pq
     )
 
-    final_ds = lance.dataset(str(tmpdir / "dataset"))
+    final_ds = lance.dataset(dataset_path)
+    assert final_ds.version == original_version + 1
     stats = final_ds.stats.index_stats("vectors_idx")
     assert stats["name"] == "vectors_idx"
     assert stats["num_indexed_fragments"] == NUM_FRAGMENTS

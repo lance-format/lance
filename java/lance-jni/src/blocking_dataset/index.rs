@@ -660,6 +660,9 @@ pub(crate) fn optimize_options_from_java(
     if !java_options.is_null() {
         options.num_indices_to_merge =
             env.get_optional_usize_from_method(java_options, "getNumIndicesToMerge")?;
+        options.enable_partition_rebalancing = env
+            .call_method(java_options, "isEnablePartitionRebalancing", "()Z", &[])?
+            .z()?;
 
         // getIndexNames(): Optional<List<String>>
         let index_names_obj = env
