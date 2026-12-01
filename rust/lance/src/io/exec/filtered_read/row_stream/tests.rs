@@ -132,7 +132,9 @@ async fn repeated_wide_hits_respect_decode_admission(#[case] stable_ids: bool) {
         }
     }
     actual.sort_unstable();
-    let expected: Vec<_> = (0..480).filter(|&i| ids[i as usize] % 17 != 0).collect();
+    let expected: Vec<_> = (0..480)
+        .filter(|&i| !ids[i as usize].is_multiple_of(17))
+        .collect();
     assert_eq!(actual, expected);
     assert!(probe.polls.load(Ordering::Relaxed) > 1);
     if !stable_ids {
