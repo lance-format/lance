@@ -4839,13 +4839,14 @@ impl Dataset {
         Self::make_index_progress_handler(callback.py(), callback.clone().unbind()).map(Some)
     }
 
-    fn run_index_future<F>(
+    fn run_index_future<F, T, E>(
         future: F,
         progress_handler: Option<&mut IndexProgressHandler>,
-    ) -> PyResult<F::Output>
+    ) -> PyResult<Result<T, E>>
     where
-        F: std::future::Future + Send,
-        F::Output: Send,
+        F: std::future::Future<Output = Result<T, E>> + Send,
+        T: Send,
+        E: Send,
     {
         if let Some(progress_handler) = progress_handler {
             rt().block_on_pumping(None, future, || progress_handler.dispatcher.drain())
