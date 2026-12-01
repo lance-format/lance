@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use lance_file::reader::{FileReader, FileReaderOptions};
+use lance_file::reader::{BufferDescriptor, FileReader, FileReaderOptions};
 use lance_index::pb::index::Implementation;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
 use lance_index::pb::{VectorIndexDetails, VectorMetricType};
@@ -654,12 +654,9 @@ async fn convert_v3_metadata_to_details(
     use lance_index::INDEX_AUXILIARY_FILE_NAME;
     use lance_index::pb::vector_index_details::*;
     use lance_index::pb::{HnswParameters, VectorIndexDetails};
-    use lance_index::vector::bq::storage::RabitQuantizationMetadata;
     use lance_index::vector::hnsw::HnswMetadata;
     use lance_index::vector::hnsw::builder::HNSW_METADATA_KEY;
-    use lance_index::vector::ivf::storage::IVF_METADATA_KEY;
     use lance_index::vector::pq::storage::ProductQuantizationMetadata;
-    use lance_index::vector::quantizer::QuantizerMetadata;
     use lance_index::vector::shared::partition_merger::SupportedIvfIndexType;
     use lance_index::vector::sq::storage::ScalarQuantizationMetadata;
     use lance_index::vector::storage::STORAGE_METADATA_KEY;
@@ -760,22 +757,14 @@ async fn convert_v3_metadata_to_details(
                     }))
                 }
                 CompressionKind::Rq => {
-                    let ivf_buffer = main_meta
-                        .get(IVF_METADATA_KEY)
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .filter(|&pos| pos > 0)
-                        .and_then(|pos| main_reader.metadata().file_buffers.get(pos))
-                        .ok_or_else(|| {
-                            Error::index("Missing or invalid RQ IVF buffer reference")
-                        })?;
-                    let (_, ivf_dim) = super::ivf::shape::read_shape(&file, ivf_buffer).await?;
-                    let mut rq: RabitQuantizationMetadata = serde_json::from_str(first)?;
-                    // Early matrix indices recorded their width only in the matrix buffer.
-                    if rq.code_dim == 0
-                        && let Some(position) = rq.buffer_index()
-                    {
-                        rq.parse_buffer(aux_reader.read_global_buffer(position).await?)?;
-                    }
+                    let (ivf_dim, rq) = read_rq_geometry(
+                        main_meta,
+                        &main_reader.metadata().file_buffers,
+                        &file,
+                        &aux_reader,
+                        first,
+                    )
+                    .await?;
                     if main_meta.contains_key(lance_index::vector::pca::PCA_METADATA_KEY)
                         || uses_rq_padding(ivf_dim, rq.rotated_dim())?
                     {
@@ -810,6 +799,175 @@ async fn convert_v3_metadata_to_details(
         runtime_hints: Default::default(),
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
+}
+
+async fn read_rq_geometry(
+    metadata: &HashMap<String, String>,
+    buffers: &[BufferDescriptor],
+    file: &FileScheduler,
+    auxiliary: &FileReader,
+    storage: &str,
+) -> Result<(
+    usize,
+    lance_index::vector::bq::storage::RabitQuantizationMetadata,
+)> {
+    use lance_index::vector::bq::storage::RabitQuantizationMetadata;
+    use lance_index::vector::ivf::storage::IVF_METADATA_KEY;
+    use lance_index::vector::quantizer::QuantizerMetadata;
+
+    let ivf_buffer = metadata
+        .get(IVF_METADATA_KEY)
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&pos| pos > 0)
+        .and_then(|pos| buffers.get(pos))
+        .ok_or_else(|| Error::index("Missing or invalid RQ IVF buffer reference"))?;
+    let (_, dimension) = super::ivf::shape::read_shape(file, ivf_buffer).await?;
+    let mut rq: RabitQuantizationMetadata = serde_json::from_str(storage)?;
+    // Early matrix indices recorded their width only in the matrix buffer.
+    if rq.code_dim == 0
+        && let Some(position) = rq.buffer_index()
+    {
+        rq.parse_buffer(auxiliary.read_global_buffer(position).await?)?;
+    }
+    Ok((dimension, rq))
+}
+
+/// Validate the immutable files, including a root the caller omitted from the
+/// file list. A staged UUID may have been reused before publication, so this
+/// check reads the current object and does not reuse the session's index cache.
+pub(super) async fn validate_stored_rq_layout(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<()> {
+    use lance_index::vector::storage::STORAGE_METADATA_KEY;
+    let store = dataset.object_store_for_index(segment).await?;
+    let dir = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string());
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+    let path = dir.clone().join(INDEX_FILE_NAME);
+    let declared = (segment.index_version == PADDED_RQ_INDEX_VERSION as i32)
+        .then(|| {
+            segment
+                .index_details
+                .as_deref()
+                .and_then(decode_padded_rq_details)
+        })
+        .flatten();
+    let root = async {
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await?;
+        let (schema, buffers) = FileReader::read_schema_and_global_buffers(&file).await?;
+        Ok::<_, Error>((file, schema, buffers))
+    }
+    .await;
+    let (file, schema, buffers) = match root {
+        Ok(root) => root,
+        Err(error) if error.is_not_found() => {
+            return if declared.is_some() {
+                Err(Error::invalid_input(format!(
+                    "Padded RQ segment {} has no physical vector index",
+                    segment.uuid
+                )))
+            } else {
+                Ok(())
+            };
+        }
+        Err(Error::VersionConflict {
+            major_version: 0,
+            minor_version: 0..=2,
+            ..
+        }) if declared.is_none() => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let physical: Option<lance_index::IndexMetadata> = schema
+        .metadata
+        .get(INDEX_METADATA_SCHEMA_KEY)
+        .map(|s| serde_json::from_str(s))
+        .transpose()?;
+    let Some(index) =
+        physical.filter(|index| matches!(index.index_type.as_str(), "IVF_RQ" | "IVF_HNSW_RQ"))
+    else {
+        return if declared.is_some() {
+            Err(Error::invalid_input(
+                "Padded RQ manifest names a different physical index type",
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    if schema
+        .metadata
+        .contains_key(lance_index::vector::pca::PCA_METADATA_KEY)
+    {
+        if segment.index_version < PADDED_RQ_INDEX_VERSION as i32
+            || segment.declares_rabit_padding()
+        {
+            return Err(Error::invalid_input(
+                "An RQ index with a PCA model cannot use a logical-row-ID RQ declaration",
+            ));
+        }
+        return Ok(());
+    }
+    let auxiliary = scheduler
+        .open_file(
+            &dir.join(lance_index::INDEX_AUXILIARY_FILE_NAME),
+            &CachedFileSize::unknown(),
+        )
+        .await?;
+    let auxiliary = FileReader::try_open(
+        auxiliary,
+        None,
+        Default::default(),
+        &lance_core::cache::LanceCache::no_cache(),
+        FileReaderOptions::default(),
+    )
+    .await?;
+    let entries: Vec<String> = serde_json::from_str(
+        auxiliary
+            .schema()
+            .metadata
+            .get(STORAGE_METADATA_KEY)
+            .ok_or_else(|| Error::index("Missing RQ storage metadata"))?,
+    )?;
+    let first = entries
+        .first()
+        .ok_or_else(|| Error::index("Empty RQ storage metadata"))?;
+    let (input_dim, rq) =
+        read_rq_geometry(&schema.metadata, &buffers, &file, &auxiliary, first).await?;
+    if uses_rq_padding(input_dim, rq.rotated_dim())? != declared.is_some() {
+        return Err(Error::invalid_input(format!(
+            "RQ padding declaration on segment {} does not match its physical centroid width {input_dim} and rotation width {}",
+            segment.uuid,
+            rq.rotated_dim()
+        )));
+    }
+    if let Some(declared) = declared {
+        let field = segment
+            .keyed_field()
+            .ok_or_else(|| Error::invalid_input("Padded RQ segment requires one vector key"))?;
+        let column = dataset.schema().field_path(field)?;
+        if super::utils::get_vector_dim(dataset.schema(), &column)? != input_dim {
+            return Err(Error::invalid_input(
+                "Padded RQ centroid width does not match its vector field",
+            ));
+        }
+        let params = RQBuildParams::with_rotation_type(rq.num_bits, rq.rotation_type);
+        let mut physical_rq = pb::vector_index_details::RabitQuantization::from(&params);
+        physical_rq.zero_pad = true;
+        if declared.hnsw_index_config.is_some() != (index.index_type == "IVF_HNSW_RQ")
+            || declared.metric_type
+                != pb::VectorMetricType::from(DistanceType::try_from(index.distance_type.as_str())?)
+                    as i32
+            || declared.compression != Some(Compression::Rq(physical_rq))
+        {
+            return Err(Error::invalid_input(
+                "Padded RQ manifest does not match the stored model",
+            ));
+        }
+    }
+    Ok(())
 }
 
 enum CompressionKind {

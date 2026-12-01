@@ -417,7 +417,13 @@ impl<'a> CommitBuilder<'a> {
         Ok(Dataset::from_committed_table(table, session))
     }
 
-    fn into_runtime(self) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
+    fn into_runtime(
+        self,
+    ) -> (
+        RuntimeCommitBuilder<'a>,
+        Arc<LanceCommitHook<'static>>,
+        Arc<Session>,
+    ) {
         let destination_session = self.dataset.map(|dataset| dataset.session.clone());
         let session = self
             .session

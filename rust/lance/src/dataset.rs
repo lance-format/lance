@@ -141,8 +141,8 @@ use crate::dataset::sql::SqlQueryBuilder;
 use crate::datatypes::Schema;
 use crate::index::memory_progress::ObservedBuild;
 use crate::io::commit::{
-    CommitTransactionOptions, ReclaimOnLoss, commit_transaction, detect_overlapping_fragments,
-    fix_schema,
+    CommitTransactionOptions, ReclaimOnLoss, commit_transaction_with_local_build,
+    detect_overlapping_fragments, fix_schema,
 };
 use crate::session::Session;
 use crate::utils::temporal::utc_now;
@@ -1487,6 +1487,7 @@ impl Dataset {
                 commit_config,
                 self.table_state.manifest_location.naming_scheme,
             ),
+            false,
         )
         .await
     }
@@ -1505,6 +1506,7 @@ impl Dataset {
                 self.table_state.manifest_location.naming_scheme,
             )
             .with_tagged_frag_reuse_trim(),
+            false,
         )
         .await
     }
@@ -1518,6 +1520,7 @@ impl Dataset {
         transaction: Transaction,
         build_config: &ManifestBuildConfig,
         commit_config: &CommitConfig,
+        built_native_unpadded: bool,
     ) -> Result<()> {
         self.apply_commit_with_options(
             transaction,
@@ -1527,6 +1530,7 @@ impl Dataset {
                 self.table_state.manifest_location.naming_scheme,
             )
             .with_reclaim_on_loss(ReclaimOnLoss::MintedIndexDirs),
+            built_native_unpadded,
         )
         .await
     }
@@ -1549,21 +1553,32 @@ impl Dataset {
         if let Some(version) = expected_latest_version {
             options = options.with_expected_latest_version(version);
         }
-        self.apply_commit_with_options(transaction, options).await
+        self.apply_commit_with_options(transaction, options, false)
+            .await
     }
 
     async fn apply_commit_with_options(
         &mut self,
         transaction: Transaction,
         options: CommitTransactionOptions<'_>,
+        built_native_unpadded: bool,
     ) -> Result<()> {
+        // Only the immediate native builder of a fresh UUID supplies this proof.
+        // Standalone transactions and staged or caller-named objects inspect files.
+        let locally_built = match &transaction.operation {
+            Operation::CreateIndex { new_indices, .. } if built_native_unpadded => {
+                new_indices.first()
+            }
+            _ => None,
+        };
         // Keep the retry and rebase state machine out of every caller's future.
-        let (manifest, manifest_location) = Box::pin(commit_transaction(
+        let (manifest, manifest_location) = Box::pin(commit_transaction_with_local_build(
             self,
             self.table_state.object_store.as_ref(),
             self.table_state.commit_handler.as_ref(),
             &transaction,
             options,
+            locally_built,
         ))
         .await?;
 

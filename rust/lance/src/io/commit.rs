@@ -51,6 +51,7 @@ pub(crate) use runtime::{read_transaction_file, write_transaction_file};
 
 pub mod conflict_resolver;
 
+#[cfg(test)]
 pub(crate) async fn commit_transaction(
     dataset: &Dataset,
     object_store: &ObjectStore,
@@ -58,7 +59,26 @@ pub(crate) async fn commit_transaction(
     transaction: &Transaction,
     options: CommitTransactionOptions<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
-    let hook = LanceCommitHook::new(dataset.session.clone());
+    commit_transaction_with_local_build(
+        dataset,
+        object_store,
+        commit_handler,
+        transaction,
+        options,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn commit_transaction_with_local_build(
+    dataset: &Dataset,
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    transaction: &Transaction,
+    options: CommitTransactionOptions<'_>,
+    locally_built: Option<&lance_table::format::IndexMetadata>,
+) -> Result<(Manifest, ManifestLocation)> {
+    let hook = LanceCommitHook::new(dataset.session.clone()).with_local_build(locally_built);
     Box::pin(runtime::commit_transaction(
         &dataset.table_view().to_table(),
         object_store,
