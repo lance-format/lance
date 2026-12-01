@@ -1654,6 +1654,42 @@ mod test {
 
     #[rstest]
     #[tokio::test]
+    async fn test_take_literal_column_names(#[values(1, 2)] max_rows_per_file: usize) {
+        let data = arrow_array::record_batch!(
+            ("a", Int64, [1, 2]),
+            ("`a`", Int32, [10, 20]),
+            ("a`b", Utf8, ["x", "y"]),
+            ("`_rowaddr`", Int32, [100, 200])
+        )
+        .unwrap();
+        let batches = RecordBatchIterator::new([Ok(data.clone())], data.schema());
+        let dataset = Dataset::write(
+            batches,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let expected = arrow_array::record_batch!(
+            ("a", Int64, [2, 1, 2]),
+            ("`a`", Int32, [20, 10, 20]),
+            ("a`b", Utf8, ["y", "x", "y"]),
+            ("`_rowaddr`", Int32, [200, 100, 200])
+        )
+        .unwrap();
+        let actual = dataset
+            .take(&[1, 0, 1], dataset.schema().clone())
+            .await
+            .unwrap();
+        assert_eq!(actual.schema(), expected.schema());
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn test_take_with_projection(
         #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)]
         data_storage_version: LanceFileVersion,

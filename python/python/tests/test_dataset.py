@@ -1301,6 +1301,26 @@ def test_take_with_io_parallelism(tmp_path: Path):
             dataset.take(indices, io_parallelism=invalid)
 
 
+@pytest.mark.parametrize("max_rows_per_file", [1, 2])
+def test_take_literal_column_names(tmp_path: Path, max_rows_per_file):
+    table = pa.table(
+        {
+            "a": pa.array([1, 2], type=pa.int64()),
+            "`a`": pa.array([10, 20], type=pa.int32()),
+            "a`b": pa.array(["x", "y"], type=pa.string()),
+            "`_rowaddr`": pa.array([100, 200], type=pa.int32()),
+        }
+    )
+    dataset = lance.write_dataset(
+        table, tmp_path, max_rows_per_file=max_rows_per_file, max_rows_per_group=1
+    )
+    assert dataset.schema == table.schema
+    for indices in ([0], [1, 0, 1]):
+        actual = dataset.take(indices)
+        assert actual.schema == table.schema
+        assert actual.equals(table.take(indices))
+
+
 @pytest.mark.parametrize("columns", [["a", "nope"], ["s.nope"], ["a.b"]])
 def test_take_unknown_column(tmp_path: Path, columns):
     table = pa.table({"a": [1, 10], "s": pa.array([{"x": 2}, {"x": 20}])})

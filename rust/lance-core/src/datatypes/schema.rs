@@ -702,7 +702,7 @@ impl Schema {
                 )));
             }
 
-            if let Some(self_field) = self.field(&field.name) {
+            if let Some(self_field) = self.fields.iter().find(|f| f.name == field.name) {
                 new_fields.push(self_field.project_by_field(field, on_type_mismatch)?);
             } else if matches!(on_missing, OnMissing::Error) {
                 return Err(Error::schema(format!("Field {} not found", field.name)));
@@ -1531,7 +1531,12 @@ impl Projection {
                 }
                 ROW_CREATED_AT_VERSION => projection.with_row_created_at_version = true,
                 name => {
-                    if projection.base_schema().field(name).is_none() {
+                    if !projection
+                        .base_schema()
+                        .fields
+                        .iter()
+                        .any(|f| f.name == name)
+                    {
                         return Err(Error::invalid_input(format!(
                             "Column '{name}' not found in schema"
                         )));
@@ -2920,10 +2925,51 @@ mod tests {
     }
 
     #[rstest]
-    #[case::plain("a")]
+    #[case::plain("plain")]
+    #[case::embedded_backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    fn test_project_by_schema_preserves_literal_names(#[case] name: &str) {
+        // Keep a sibling that would match if the literal name "`a`" were unquoted.
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new(name, DataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        schema.validate_writable().unwrap();
+
+        // These names work through path-based APIs when properly escaped.
+        let path = format_field_path(&[name]);
+        assert_eq!(schema.field(&path).unwrap().name, name);
+        assert_eq!(schema.project(&[path]).unwrap().fields[0].name, name);
+
+        let actual = schema
+            .project_by_schema(&arrow_schema, OnMissing::Error, OnTypeMismatch::Error)
+            .unwrap();
+
+        assert_eq!(ArrowSchema::from(&actual), arrow_schema);
+    }
+
+    #[test]
+    fn test_projection_from_schema_preserves_literal_names() {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int64, false),
+            ArrowField::new("`a`", DataType::Int32, false),
+            ArrowField::new("a`b", DataType::Utf8, false),
+            ArrowField::new("`_rowaddr`", DataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let projection = Projection::from_schema(Arc::new(schema.clone()), &schema).unwrap();
+        assert_eq!(projection.to_arrow_schema(), arrow_schema);
+        assert!(!projection.with_row_addr);
+    }
+
+    #[rstest]
+    #[case::plain("plain")]
     #[case::backtick("a`b")]
+    #[case::quoted_name("`a`")]
     fn test_intersection(#[case] name: &str) {
         let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int64, false),
             ArrowField::new(name, DataType::Int32, false),
             ArrowField::new(
                 "b",
