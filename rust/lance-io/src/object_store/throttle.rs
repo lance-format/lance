@@ -51,9 +51,10 @@ use tracing::{debug, warn};
 
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 
+use crate::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
+use crate::object_store::ObjectStoreParams;
 use crate::object_store::copy_diagnostics::{CopyOperationEvent, record_current};
-use crate::object_store::{DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams};
 
 /// Per-stream limit on retained (possibly completed but not yet delivered) paths.
 const MAX_GENERIC_DELETE_WINDOW: usize = 128;
@@ -1446,37 +1447,43 @@ impl ObjectStore for AimdThrottledStore {
         // Admit one path at a time so a cancelled stream does not reserve a
         // window's worth of tokens for requests that have never started.
         let target = Arc::clone(&self.target);
-        let admission = Arc::clone(&self.delete);
         let delete = Arc::clone(&self.delete);
-        locations
-            .then(move |location| {
-                let admission = Arc::clone(&admission);
-                async move {
-                    if location.is_ok() {
-                        admission.acquire_generic_delete_token().await;
-                    }
-                    location
+        // Buffered fills its input before polling the operations. Allow it to
+        // pull another path only once the previous operation starts.
+        let pull_next = Arc::new(tokio::sync::Notify::new());
+        pull_next.notify_one();
+        futures::stream::unfold(
+            (locations, pull_next.clone()),
+            |(mut locations, ready)| async move {
+                ready.notified().await;
+                let location = locations.next().await?;
+                Some((location, (locations, ready)))
+            },
+        )
+        .map(move |location| {
+            let target = Arc::clone(&target);
+            let delete = Arc::clone(&delete);
+            let pull_next = Arc::clone(&pull_next);
+            async move {
+                if location.is_ok() {
+                    delete.acquire_generic_delete_token().await;
                 }
-            })
-            .map(move |location| {
-                let target = Arc::clone(&target);
-                let delete = Arc::clone(&delete);
-                async move {
-                    let location = location?;
-                    delete
-                        .run_after_token(
-                            || target.delete(&location),
-                            delete.max_retries,
-                            || delete.acquire_generic_delete_token(),
-                        )
-                        .await?;
-                    Ok(location)
-                }
-            })
-            .buffered(generic_delete_window(
-                std::env::var_os("LANCE_IO_THREADS").as_deref(),
-            ))
-            .boxed()
+                pull_next.notify_one();
+                let location = location?;
+                delete
+                    .run_after_token(
+                        || target.delete(&location),
+                        delete.max_retries,
+                        || delete.acquire_generic_delete_token(),
+                    )
+                    .await?;
+                Ok(location)
+            }
+        })
+        .buffered(generic_delete_window(
+            std::env::var_os("LANCE_IO_THREADS").as_deref(),
+        ))
+        .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
@@ -2464,6 +2471,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_after_an_input_error_preserves_the_delete_burst() {
+        use futures::stream;
+        let target = Arc::new(InMemory::new());
+        let paths = [Path::from("a"), Path::from("b")];
+        for path in &paths {
+            target
+                .put(path, PutPayload::from_static(b"fixture"))
+                .await
+                .unwrap();
+        }
+        let store = AimdThrottledStore::new(
+            target.clone(),
+            AimdThrottleConfig::default()
+                .with_burst_capacity(2)
+                .with_delete_aimd(AimdConfig::default().with_initial_rate(1.0)),
+        )
+        .unwrap();
+        let error = object_store::Error::Generic {
+            store: "input",
+            source: "invalid path".into(),
+        };
+        let input = stream::iter([Err(error), Ok(paths[0].clone()), Ok(paths[1].clone())]);
+        let mut first = store.delete_stream(input.boxed());
+        assert!(first.next().await.unwrap().is_err());
+        drop(first);
+        for path in &paths {
+            assert!(target.head(path).await.is_ok());
+        }
+
+        let start = tokio::time::Instant::now();
+        let next = stream::iter(paths.clone().map(Ok));
+        let results: Vec<_> = store.delete_stream(next.boxed()).collect().await;
+        assert_eq!(
+            results.into_iter().collect::<OSResult<Vec<_>>>().unwrap(),
+            paths
+        );
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
