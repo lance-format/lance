@@ -236,6 +236,12 @@ impl AddIndexSegment {
         // Belt and braces: `lower_covering` builds the legacy form by
         // construction, so a failure here means the two have drifted apart.
         metadata.validate_covering_fields()?;
+        if !metadata.local_fragment_aliases.is_empty() && metadata.is_vector() {
+            return Err(Error::not_supported(format!(
+                "AddIndexSegment for vector index '{}' cannot carry local fragment aliases",
+                metadata.name
+            )));
+        }
 
         state.add_index_segment(metadata)
     }

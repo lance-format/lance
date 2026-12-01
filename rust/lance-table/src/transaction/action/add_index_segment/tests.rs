@@ -1457,3 +1457,29 @@ fn test_two_writers_indexing_what_they_each_just_wrote_do_not_conflict() {
     let theirs = index_footprint(local);
     assert!(!ours.conflicts_with(&theirs));
 }
+
+#[test]
+fn test_vector_segment_rejects_local_fragment_aliases() {
+    let add = Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+        id: Ref::Local(0),
+        physical_rows: 10,
+        row_id_meta: None,
+        last_updated_at_version_meta: None,
+        created_at_version_meta: None,
+        data_change: true,
+    }));
+    let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+        covered_fragments: Some(vec![Ref::Local(0)]),
+        index_details: type_url(VECTOR_DETAILS),
+        ..segment("vec_idx", vec![FieldRef::Committed(0)]).into_parts()
+    })
+    .unwrap();
+
+    let err = apply_with_indices(
+        &backed_manifest(),
+        vec![add, Action::AddIndexSegment(action)],
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+}

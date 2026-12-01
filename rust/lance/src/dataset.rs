@@ -2157,6 +2157,7 @@ impl Dataset {
             self.manifest_location.naming_scheme,
             None,
             expected_latest_version,
+            &[],
         ))
         .await?;
 

@@ -1351,3 +1351,252 @@ async fn test_staged_extend_index_rejects_mixed_result_domain() {
     scan.filter("value >= 0").unwrap();
     assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 15);
 }
+
+#[tokio::test]
+async fn test_staged_extend_index_skips_fully_covered_compacted_btree() {
+    let dir = TempStrDir::default();
+    let mut dataset = InsertBuilder::new(dir.as_str())
+        .execute(vec![record_batch!(("i", Int32, [0, 1])).unwrap()])
+        .await
+        .unwrap();
+    dataset = InsertBuilder::new(Arc::new(dataset))
+        .with_params(&append_params())
+        .execute(vec![record_batch!(("i", Int32, [2, 3])).unwrap()])
+        .await
+        .unwrap();
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::ReserveFragments { num_fragments: 20 },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("by_i".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let old_fragments = dataset.fragments().as_ref().clone();
+    let (transition, new_fragments) =
+        crate::index::frag_reuse_reader::tests::prepare_partition(&dataset, &[0, 1], 10).await;
+    let frag_reuse_index = Some(
+        crate::index::frag_reuse::frag_reuse_entry_appending(&dataset, vec![transition])
+            .await
+            .unwrap(),
+    );
+    let read_version = dataset.manifest.version;
+    let dataset = CommitBuilder::new(Arc::new(dataset))
+        .execute(Transaction::new(
+            read_version,
+            Operation::Rewrite {
+                groups: vec![lance_table::transaction::RewriteGroup {
+                    old_fragments,
+                    new_fragments,
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let compacted_frags = fragment_ids(&dataset);
+    assert_eq!(compacted_frags, vec![10, 11]);
+    let stored = load_all_indices(&dataset).await.unwrap();
+    let btree = stored
+        .iter()
+        .find(|index| index.name == "by_i")
+        .expect("btree segment");
+    for &frag_id in &compacted_frags {
+        assert!(
+            !btree
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .contains(frag_id as u32)
+        );
+    }
+
+    let before_version = dataset.version_id();
+    let mut tx = dataset.begin_transaction().await.unwrap();
+    tx.extend_index("by_i").await.unwrap();
+    let committed = tx.commit().await.unwrap();
+    assert_eq!(committed.version_id(), before_version);
+    assert_eq!(
+        load_all_indices(&committed)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|index| index.name == "by_i")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_staged_extend_index_rejects_unknown_fragment_coverage() {
+    let dir = TempStrDir::default();
+    let mut dataset = InsertBuilder::new(dir.as_str())
+        .execute(vec![id_batch([0, 1])])
+        .await
+        .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("by_id".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    dataset = InsertBuilder::new(Arc::new(dataset))
+        .with_params(&append_params())
+        .execute(vec![id_batch([2, 3])])
+        .await
+        .unwrap();
+
+    let existing = load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .iter()
+        .find(|index| index.name == "by_id")
+        .unwrap()
+        .clone();
+    let mut unknown = existing;
+    unknown.fragment_bitmap = None;
+    let legacy_dataset =
+        dataset.with_private_manifest(dataset.manifest.as_ref().clone(), vec![unknown]);
+    assert!(
+        load_all_indices(&legacy_dataset).await.unwrap()[0]
+            .fragment_bitmap
+            .is_none()
+    );
+
+    let mut tx = legacy_dataset.begin_transaction().await.unwrap();
+    let err = tx.extend_index("by_id").await.unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+}
+
+#[tokio::test]
+async fn test_concurrent_staged_create_index_conflicts_while_extend_succeeds() {
+    let dir = TempStrDir::default();
+    let schema = id_batch([0]).schema();
+    let empty_base = Dataset::write(
+        arrow_array::RecordBatchIterator::new(std::iter::empty(), schema),
+        dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+
+    let mut create_a = empty_base.begin_transaction().await.unwrap();
+    create_a.append(vec![id_batch([1, 2])]).await.unwrap();
+    create_a
+        .create_index(&["id"], IndexType::BTree, Some("by_id".into()), &params)
+        .await
+        .unwrap();
+
+    let mut create_b = empty_base.begin_transaction().await.unwrap();
+    create_b.append(vec![id_batch([3, 4])]).await.unwrap();
+    create_b
+        .create_index(&["id"], IndexType::BTree, Some("by_id".into()), &params)
+        .await
+        .unwrap();
+
+    let after_create = create_a.commit().await.unwrap();
+    let err = create_b.commit().await.unwrap_err();
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "expected RetryableCommitConflict, got {err}"
+    );
+    assert_eq!(ids(&after_create).await, vec![1, 2]);
+
+    let mut extend_a = after_create.begin_transaction().await.unwrap();
+    extend_a.append(vec![id_batch([5, 6])]).await.unwrap();
+    extend_a.extend_index("by_id").await.unwrap();
+
+    let mut extend_b = after_create.begin_transaction().await.unwrap();
+    extend_b.append(vec![id_batch([7, 8])]).await.unwrap();
+    extend_b.extend_index("by_id").await.unwrap();
+
+    extend_a.commit().await.unwrap();
+    let final_dataset = extend_b.commit().await.unwrap();
+    assert_eq!(ids(&final_dataset).await, vec![1, 2, 5, 6, 7, 8]);
+    let segments = final_dataset.load_indices_by_name("by_id").await.unwrap();
+    assert_eq!(segments.len(), 3);
+}
+
+#[tokio::test]
+async fn test_direct_composite_operation_rejects_aliased_vector_segment() {
+    let dir = TempStrDir::default();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .execute(vec![id_batch([0, 1])])
+        .await
+        .unwrap();
+    let before_version = dataset.version_id();
+    let field_id = dataset.schema().field("id").unwrap().id;
+    let vector_details = Arc::new(prost_types::Any {
+        type_url: "type.googleapis.com/lance.index.pb.VectorIndexDetails".to_string(),
+        value: Vec::new(),
+    });
+    let step = UserStep::new(
+        "aliased_vector",
+        vec![
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                id: Ref::Local(0),
+                physical_rows: 1,
+                row_id_meta: None,
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                data_change: true,
+            })),
+            Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    uuid: Uuid::new_v4(),
+                    name: "vec_idx".to_string(),
+                    fields: vec![FieldRef::Committed(field_id)],
+                    covering_fields: Vec::new(),
+                    index_details: Some(vector_details),
+                    index_version: 0,
+                    covered_fragments: Some(vec![Ref::Local(0)]),
+                    files: Vec::new(),
+                    base: None,
+                    created_at: None,
+                    dataset_version: None,
+                    data_change: false,
+                })
+                .unwrap(),
+            ),
+        ],
+    );
+    let tx = Transaction::new(
+        dataset.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![step])),
+        None,
+    );
+    let err = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .execute(tx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+
+    let reopened = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(reopened.version_id(), before_version);
+}

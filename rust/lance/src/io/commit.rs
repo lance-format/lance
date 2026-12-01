@@ -1834,6 +1834,7 @@ pub(crate) async fn commit_transaction(
     manifest_naming_scheme: ManifestNamingScheme,
     affected_rows: Option<&RowAddrTreeMap>,
     expected_latest_version: Option<u64>,
+    expected_absent_indices: &[String],
 ) -> Result<(Manifest, ManifestLocation)> {
     dataset.ensure_published()?;
     ensure_prepared_on_published(transaction)?;
@@ -1997,6 +1998,18 @@ pub(crate) async fn commit_transaction(
             tagged_rewrite = assembly;
         } else {
             ensure_can_write_manifest(&dataset.manifest)?;
+        }
+        if !expected_absent_indices.is_empty() {
+            let current_indices = crate::index::loading::load_all_indices(&dataset).await?;
+            if let Some(existing) = current_indices
+                .iter()
+                .find(|index| expected_absent_indices.contains(&index.name))
+            {
+                return Err(Error::retryable_commit_conflict_source(
+                    dataset.manifest.version,
+                    format!("Index '{}' already exists", existing.name).into(),
+                ));
+            }
         }
         let attempt_start = Instant::now();
         let retry_start = *retry_start.get_or_insert(attempt_start);
@@ -4301,6 +4314,7 @@ mod tests {
             dataset.manifest_location.naming_scheme,
             None,
             None,
+            &[],
         )
         .await
         .expect("the inline transaction must identify the landed commit");

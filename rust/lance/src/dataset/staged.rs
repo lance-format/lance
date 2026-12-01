@@ -166,6 +166,9 @@ impl StagedCommitBuilder {
         if state.requires_original_version {
             commit = commit.with_expected_latest_version(base.manifest.version);
         }
+        if !state.created_index_names.is_empty() {
+            commit = commit.with_expected_absent_indices(state.created_index_names);
+        }
         let mut transaction = Transaction::new(
             base.manifest.version,
             Operation::CompositeOperation(CompositeOperation::new(state.steps)),
@@ -192,6 +195,8 @@ struct StagedState {
     /// Scan already handed out row ids, or a step cannot be replayed onto a
     /// newer version.
     requires_original_version: bool,
+    /// Index names introduced by `create_index` in this transaction.
+    created_index_names: Vec<String>,
 }
 
 /// Refuse a transaction prepared against an uncommitted staged dataset.
@@ -267,6 +272,7 @@ impl Dataset {
                 append_context_dirty: false,
                 next_local_fragment_id: 0,
                 requires_original_version: false,
+                created_index_names: Vec::new(),
             },
             base,
         })
@@ -474,7 +480,9 @@ impl StagedTransaction {
             index_type,
             params,
         )?;
-        let plans = self.unindexed_segment_plans(&index_name, &indices, &snapshot)?;
+        let plans = self
+            .unindexed_segment_plans(&index_name, &indices, &snapshot)
+            .await?;
         if plans.is_empty() {
             return Err(Error::invalid_input(format!(
                 "Index '{index_name}' has no fragments to cover in this transaction"
@@ -490,7 +498,9 @@ impl StagedTransaction {
             false,
             plans,
         )
-        .await
+        .await?;
+        self.state.created_index_names.push(index_name);
+        Ok(())
     }
 
     /// Extend an existing index over uncovered fragments visible in this
@@ -527,7 +537,9 @@ impl StagedTransaction {
                 "Staged extend_index does not support vector index '{name}'"
             )));
         }
-        let plans = self.unindexed_segment_plans(name, &indices, &snapshot)?;
+        let plans = self
+            .unindexed_segment_plans(name, &indices, &snapshot)
+            .await?;
         if plans.is_empty() {
             return Ok(());
         }
@@ -654,18 +666,47 @@ impl StagedTransaction {
         Ok(())
     }
 
-    fn unindexed_segment_plans(
+    async fn unindexed_segment_plans(
         &self,
         index_name: &str,
         indices: &[IndexMetadata],
         snapshot: &Dataset,
     ) -> Result<Vec<SegmentPlan>> {
+        let matching: Vec<&IndexMetadata> = indices
+            .iter()
+            .filter(|idx| idx.name == index_name)
+            .collect();
+        for segment in &matching {
+            if segment.fragment_bitmap.is_none() {
+                return Err(Error::not_supported(format!(
+                    "Staged extend_index cannot extend index '{index_name}' because segment {} has unknown fragment coverage",
+                    segment.uuid
+                )));
+            }
+        }
         let mut covered_ids = RoaringBitmap::new();
-        let mut covers_all_committed = false;
-        for segment in indices.iter().filter(|idx| idx.name == index_name) {
-            match &segment.fragment_bitmap {
-                Some(bitmap) => covered_ids |= bitmap,
-                None => covers_all_committed = true,
+        if !matching.is_empty() {
+            let base_indices = load_all_indices(&self.base).await?;
+            let base_segments: Vec<&IndexMetadata> = matching
+                .iter()
+                .copied()
+                .filter(|segment| base_indices.iter().any(|base| base.uuid == segment.uuid))
+                .collect();
+            let tagged_coverage = if base_segments.is_empty() {
+                None
+            } else {
+                crate::index::append::tagged_segment_coverage(&self.base, &base_segments, None)
+                    .await?
+            };
+            for segment in &matching {
+                if let Some(bitmap) = tagged_coverage
+                    .as_ref()
+                    .and_then(|derived| derived.get(&segment.uuid))
+                {
+                    covered_ids |= bitmap;
+                } else if let Some(bitmap) = &segment.fragment_bitmap {
+                    covered_ids |= bitmap;
+                }
             }
         }
         let mut local_fragment_ids =
@@ -688,7 +729,7 @@ impl StagedTransaction {
                 local_fragment.id = u64::from(local_id);
                 local.fragments.push(local_fragment);
                 local.covered_fragments.push(Ref::Local(local_id));
-            } else if !covers_all_committed {
+            } else {
                 u32::try_from(fragment.id).map_err(|_| {
                     Error::invalid_input(format!(
                         "Committed fragment {} does not fit in an index fragment id",

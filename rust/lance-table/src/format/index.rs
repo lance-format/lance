@@ -249,6 +249,19 @@ impl IndexMetadata {
             .is_some_and(|details| index_details_are_row_addrs(details, self.index_version))
     }
 
+    pub fn is_vector(&self) -> bool {
+        let Some(details) = &self.index_details else {
+            return false;
+        };
+        let type_url = details.type_url.to_ascii_lowercase();
+        matches!(
+            type_url
+                .rsplit_once('/')
+                .and_then(|(_, name)| name.rsplit_once('.')),
+            Some(("lance.index.pb" | "lance.index", "vectorindexdetails"))
+        )
+    }
+
     /// Whether the metadata proves that stored identifiers survive a physical
     /// row rewrite without remapping. Unknown plugin types must lose coverage
     /// of rewritten rows instead of being assumed to store stable row IDs.

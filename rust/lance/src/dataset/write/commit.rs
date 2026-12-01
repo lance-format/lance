@@ -67,6 +67,8 @@ pub struct CommitBuilder<'a> {
     allow_composite_operations: bool,
     /// Require this version to still be the latest version when committing.
     expected_latest_version: Option<u64>,
+    /// Index names that must still be absent when this commit lands.
+    expected_absent_indices: Vec<String>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -97,12 +99,19 @@ impl<'a> CommitBuilder<'a> {
             clustering_definitions: None,
             allow_composite_operations: false,
             expected_latest_version: None,
+            expected_absent_indices: Vec::new(),
         }
     }
 
     /// Commit only if `version` is still the latest version, without rebasing.
     pub(crate) fn with_expected_latest_version(mut self, version: u64) -> Self {
         self.expected_latest_version = Some(version);
+        self
+    }
+
+    /// Commit only if none of `index_names` already exist on the latest manifest.
+    pub(crate) fn with_expected_absent_indices(mut self, index_names: Vec<String>) -> Self {
+        self.expected_absent_indices = index_names;
         self
     }
 
@@ -616,6 +625,7 @@ impl<'a> CommitBuilder<'a> {
                     manifest_naming_scheme,
                     self.affected_rows.as_ref(),
                     self.expected_latest_version,
+                    &self.expected_absent_indices,
                 )
                 .await?
             }

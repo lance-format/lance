@@ -60,6 +60,7 @@ pub(super) async fn reserve_fragment_ids(
         dataset.manifest_location.naming_scheme,
         None,
         None,
+        &[],
     )
     .await?;
 
