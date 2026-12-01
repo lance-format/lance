@@ -145,24 +145,20 @@ async fn classify_failed_apply(
 
 /// Load the manifest `transactions`, committed on top of `since` in version
 /// order, left as the latest, and record the window from `since` to it in
-/// `rebase`, when any of its checks compares footprints. Only the manifests
-/// either side of the commits are needed, never one per version.
+/// `rebase`, when `rebase` is checked by footprint. Only the manifests either
+/// side of the commits are needed, never one per version.
 pub(super) async fn load_window(
     rebase: &mut TransactionRebase<'_>,
     dataset: &Table,
     since: Arc<Manifest>,
     transactions: &[NewTransaction],
 ) -> Result<()> {
+    if !rebase.checks_by_footprint() {
+        return Ok(());
+    }
     let Some((_, _, last_location)) = transactions.last() else {
         return Ok(());
     };
-    let committed: Vec<Arc<Transaction>> = transactions
-        .iter()
-        .map(|(_, transaction, _)| transaction.clone())
-        .collect();
-    if !rebase.checks_by_footprint(&committed) {
-        return Ok(());
-    }
     let latest = Table::get_manifest(
         dataset.state.object_store.as_ref(),
         last_location,

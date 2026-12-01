@@ -5917,6 +5917,8 @@ mod composite {
     #[rstest::rstest]
     #[case::overlapping_keys(Some(&[2, 3][..]), true)]
     #[case::disjoint_keys(Some(&[3, 4][..]), false)]
+    // A key assertion is a precondition only on the set that carries it, so
+    // an append asserting nothing lands over a committed keyed append.
     #[case::unqualified_append(None, false)]
     #[tokio::test]
     async fn test_a_concurrent_insert_is_checked_against_a_key_assertion(

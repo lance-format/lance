@@ -8,7 +8,9 @@ use super::{ConfigMap, Footprint, Part, Verdict};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
+use crate::transaction::action::apply::TOMBSTONED_FIELD;
 use lance_core::datatypes::{Field, LogicalType};
+#[cfg(test)]
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -26,6 +28,7 @@ pub struct Window<'a> {
     committed: Vec<Footprint>,
     /// How many fragments the check looked up, so a test can pin that the
     /// cost follows what the transactions touch rather than the table.
+    #[cfg(test)]
     fragment_lookups: Cell<usize>,
 }
 
@@ -37,12 +40,14 @@ impl<'a> Window<'a> {
             since,
             latest,
             committed,
+            #[cfg(test)]
             fragment_lookups: Cell::new(0),
         }
     }
 
-    /// Fragment `id` in `manifest`, counted in `fragment_lookups`.
+    /// Fragment `id` in `manifest`, counted in tests.
     fn fragment<'m>(&self, manifest: &'m Manifest, id: u64) -> Option<&'m Fragment> {
+        #[cfg(test)]
         self.fragment_lookups.set(self.fragment_lookups.get() + 1);
         manifest.fragment_by_id(id)
     }
@@ -143,7 +148,13 @@ impl<'a> Window<'a> {
         let tombstone_dead = |fields: &[i32]| -> Vec<i32> {
             fields
                 .iter()
-                .map(|field| if is_live(field) { *field } else { -2 })
+                .map(|field| {
+                    if is_live(field) {
+                        *field
+                    } else {
+                        TOMBSTONED_FIELD
+                    }
+                })
                 .collect()
         };
         let mut live = fragment.clone();

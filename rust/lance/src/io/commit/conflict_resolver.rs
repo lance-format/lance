@@ -73,16 +73,6 @@ impl<'a> TransactionRebase<'a> {
         self.0.check_txn(transaction, version)
     }
 
-    /// Record that the commits being checked took `since` to `latest`, which
-    /// an action set on either side is checked against.
-    pub(crate) fn record_window(
-        &mut self,
-        since: Arc<lance_table::format::Manifest>,
-        latest: Arc<lance_table::format::Manifest>,
-    ) {
-        self.0.record_window(since, latest);
-    }
-
     /// Finish the rebase, writing merged deletion vectors when required.
     pub async fn finish(self, dataset: &Dataset) -> Result<Transaction> {
         Ok(self.finish_with_tagged_rewrite(dataset).await?.0)

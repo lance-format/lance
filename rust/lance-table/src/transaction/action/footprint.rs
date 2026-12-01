@@ -154,7 +154,9 @@ struct Did {
     superseded_overlays: HashSet<(u64, i32)>,
     /// Rewrote the table wholesale. Landing first, it preempts everything
     /// that read before it; landing second, it wins over what landed in
-    /// between, and only its parts and forbids are checked.
+    /// between, and only its parts and forbids are checked: the reset itself
+    /// touches no part, and [`Footprint::conflict_in`] reads this flag only
+    /// on the committed side.
     reset_table: bool,
     /// What it touched cannot be stated. Conflicts with everything, in either
     /// order.
@@ -271,9 +273,11 @@ impl Forbid {
 /// concerned.
 ///
 /// Pending, its parts are checked against a [`Window`], and its forbids
-/// against what each committed transaction did. Committed, only what it did
-/// is read. Derived from the actions or the operation at conflict time and
-/// never serialized, so the rule can change without a format change.
+/// against what each committed transaction did; of what it did, only
+/// `opaque` is read, since an opaque transaction conflicts with everything.
+/// Committed, only what it did is read. Derived from the actions or the
+/// operation at conflict time and never serialized, so the rule can change
+/// without a format change.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Footprint {
     /// Every part this transaction reads or writes.
@@ -345,6 +349,10 @@ impl IndexWrite {
 }
 
 /// What it takes for a pending transaction to land on the latest version.
+///
+/// Its own type rather than a `Result`: a conflict is a verdict, not a
+/// failure of the check, and is to carry structured detail for the commit
+/// error rather than a sentence.
 #[derive(Debug)]
 pub enum Verdict {
     /// Nothing it depends on changed; it lands as it is.

@@ -1017,9 +1017,6 @@ async fn replay_staged_segments_from(
     if expected != snapshot + 1 {
         return Err(rebuild(expected, &gone()));
     }
-    // The window is complete, so `dataset` holds the manifest its last
-    // commit left.
-    rebase.record_window(read_dataset.manifest.clone(), dataset.manifest.clone());
     for (version, transaction) in &window {
         rebase
             .check_txn(transaction, *version)
