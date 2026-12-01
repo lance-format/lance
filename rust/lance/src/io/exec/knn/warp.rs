@@ -101,7 +101,7 @@ pub struct WarpParams {
     pub search_effort: f64,
     /// The rank `t'` whose estimated similarity is imputed for unobserved
     /// documents; unset uses [`default_imputation_rank`] over the searched
-    /// segments.
+    /// segments, raised per query token past the tokens it probes when nonzero.
     pub imputation_rank: Option<usize>,
     /// The number of documents requested, which sets the default `t'` of
     /// indices with many partitions.
@@ -270,6 +270,7 @@ pub async fn warp_select(
             (0..index.total_partitions()).map(|partition| index.partition_size(partition) as u32)
         })
         .collect::<Arc<[u32]>>();
+    let explicit_rank = imputation_rank.is_some();
     let imputation_rank = imputation_rank.unwrap_or_else(|| {
         let num_tokens = partition_sizes.iter().map(|&size| size as u64).sum();
         default_imputation_rank(num_tokens, partition_sizes.len(), params.k)
@@ -277,6 +278,16 @@ pub async fn warp_select(
     let nprobes = indices
         .iter()
         .map(|index| params.segment_nprobe(index.total_partitions()))
+        .collect::<Arc<[usize]>>();
+
+    // Where each segment's partitions start in `partition_sizes`.
+    let offsets = indices
+        .iter()
+        .scan(0, |start, index| {
+            let offset = *start;
+            *start += index.total_partitions();
+            Some(offset)
+        })
         .collect::<Arc<[usize]>>();
 
     // Each query token is selected independently, so tokens run in parallel.
@@ -297,6 +308,7 @@ pub async fn warp_select(
         let norms = shared_norms.clone();
         let partition_sizes = partition_sizes.clone();
         let nprobes = nprobes.clone();
+        let offsets = offsets.clone();
         spawn_cpu(move || {
             let similarities = centroids
                 .iter()
@@ -310,8 +322,19 @@ pub async fn warp_select(
                     probe_nearest_partitions(similarities, norms, nprobe)
                 })
                 .collect::<Vec<_>>();
-            let missing =
-                missing_similarity(&similarities.concat(), &partition_sizes, imputation_rank)?;
+            let all = similarities.concat();
+            // An explicit `t'` is used as given, and so is a default of 0.
+            let missing = if explicit_rank || imputation_rank == 0 {
+                missing_similarity(&all, &partition_sizes, imputation_rank)?
+            } else {
+                unprobed_missing_similarity(
+                    &all,
+                    &partition_sizes,
+                    &probed,
+                    &offsets,
+                    imputation_rank,
+                )?
+            };
             Result::Ok((similarities, probed, missing))
         })
     }))
@@ -474,6 +497,37 @@ pub async fn warp_score(
         }
     }
     Ok(strides)
+}
+
+/// [`missing_similarity`] over the partitions a query token did not probe: a
+/// document no probe observed has its tokens there.
+///
+/// `probed` holds each segment's probed partitions and `offsets` where each
+/// segment's partitions start in `similarities` and `partition_sizes`. If
+/// every partition was probed, this is the least similar one's similarity.
+fn unprobed_missing_similarity(
+    similarities: &[f32],
+    partition_sizes: &[u32],
+    probed: &[Vec<u32>],
+    offsets: &[usize],
+    rank: usize,
+) -> Result<f32> {
+    let mut unprobed = vec![true; similarities.len()];
+    for (partitions, &offset) in probed.iter().zip(offsets) {
+        for &partition in partitions {
+            unprobed[offset + partition as usize] = false;
+        }
+    }
+    if unprobed.iter().all(|&unprobed| !unprobed) {
+        return missing_similarity(similarities, partition_sizes, usize::MAX);
+    }
+    let (similarities, partition_sizes): (Vec<_>, Vec<_>) = similarities
+        .iter()
+        .zip(partition_sizes)
+        .zip(&unprobed)
+        .filter_map(|(partition, &unprobed)| unprobed.then_some(partition))
+        .unzip();
+    missing_similarity(&similarities, &partition_sizes, rank)
 }
 
 /// The `nprobe` partitions nearest a unit query token by L2, nearest first.
@@ -1068,6 +1122,73 @@ mod tests {
                     .unwrap(),
             ),
         }
+    }
+
+    /// A probed partition is skipped even when the dot-product walk reaches
+    /// it: L2 probes A, the larger dot product belongs to B.
+    #[test]
+    fn test_missing_similarity_skips_probed_partitions() {
+        // q = (1, 0); A = (0.6, 0), B = (0.7, 0.7), C = (0.1, 0).
+        let similarities = [0.6, 0.7, 0.1];
+        let sizes = [100, 1, 50];
+        let probed = probe_nearest_partitions(&similarities, &[0.36, 0.98, 0.01], 1);
+        assert_eq!(probed, [0]);
+        let missing = |rank| {
+            unprobed_missing_similarity(
+                &similarities,
+                &sizes,
+                std::slice::from_ref(&probed),
+                &[0],
+                rank,
+            )
+            .unwrap()
+        };
+        assert_eq!(missing(1), 0.7);
+        assert_eq!(missing(2), 0.1);
+        assert_eq!(missing(1000), 0.1);
+    }
+
+    /// Probed partitions are located through each segment's offset.
+    #[test]
+    fn test_missing_similarity_skips_probes_across_segments() {
+        let similarities = [0.9, 0.8, 0.7, 0.6];
+        let sizes = [10, 20, 30, 40];
+        let missing = |probed: &[Vec<u32>], rank| {
+            unprobed_missing_similarity(&similarities, &sizes, probed, &[0, 2], rank).unwrap()
+        };
+        assert_eq!(missing(&[vec![0], vec![0]], 1), 0.8);
+        assert_eq!(missing(&[vec![0], vec![0]], 21), 0.6);
+        assert_eq!(missing(&[vec![0, 1], vec![0, 1]], 1), 0.6);
+    }
+
+    /// Default partitions count a multivector row's vectors, not the row.
+    #[tokio::test]
+    async fn test_multivector_default_partitions_count_vectors() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut dataset = write(None, multivector_batch(0, 700, &mut rng))
+            .await
+            .unwrap();
+        let ivf = IvfBuildParams {
+            target_partition_size: Some(100),
+            ..Default::default()
+        };
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                None,
+                &VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine, ivf),
+                true,
+            )
+            .await
+            .unwrap();
+        let stats: serde_json::Value =
+            serde_json::from_str(&dataset.index_statistics("vector_idx").await.unwrap()).unwrap();
+        // 700 rows of TOKENS_PER_ROW vectors, 100 per partition.
+        assert_eq!(
+            stats["indices"][0]["num_partitions"],
+            700 * TOKENS_PER_ROW / 100
+        );
     }
 
     /// A short centroid can be nearer by L2 than one with a larger dot product.
