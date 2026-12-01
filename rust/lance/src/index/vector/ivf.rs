@@ -2825,6 +2825,7 @@ async fn merge_segments_inner(
     if segments.is_empty() {
         return Err(Error::index("No segment metadata was provided".to_string()));
     }
+    let index_version = infer_source_index_version(&segments)?;
     if segments.len() == 1 {
         return Ok(segments.into_iter().next().unwrap());
     }
@@ -2851,7 +2852,6 @@ async fn merge_segments_inner(
         }
     }
 
-    let index_version = infer_source_index_version(&segments)?;
     let segment_uuid = Uuid::new_v4();
     let final_dir = indices_dir.clone().join(segment_uuid.to_string());
     let files = merge_segments_to_dir(
@@ -2918,24 +2918,16 @@ async fn merge_segments_to_dir(
                 .join(INDEX_FILE_NAME)
         })
         .collect::<Vec<_>>();
-    let auxiliary_file = if let Some(row_filters) = row_filters {
-        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files_with_row_filters(
+    let auxiliary_file =
+        lance_index::vector::distributed::index_merger::merge_vector_auxiliary_files(
             object_store,
             &aux_paths,
             final_dir,
             row_filters,
+            Some(segments),
             progress.clone(),
         )
-        .await?
-    } else {
-        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files(
-            object_store,
-            &aux_paths,
-            final_dir,
-            progress.clone(),
-        )
-        .await?
-    };
+        .await?;
     let index_file = write_root_vector_index_from_auxiliary(
         object_store,
         final_dir,
@@ -2951,6 +2943,15 @@ async fn merge_segments_to_dir(
 fn infer_source_index_version(group: &[TableIndexMetadata]) -> Result<i32> {
     debug_assert!(!group.is_empty());
     let first = group[0].index_version;
+    if let Some(segment) = group
+        .iter()
+        .find(|segment| !crate::index::segment::index_is_usable(segment))
+    {
+        return Err(Error::index(format!(
+            "Cannot merge unsupported vector segment {} at version {}",
+            segment.uuid, segment.index_version
+        )));
+    }
     if group.iter().any(|segment| segment.index_version != first) {
         return Err(Error::index(
             "Distributed vector segments must all have the same index version".to_string(),

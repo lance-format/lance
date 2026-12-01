@@ -35,6 +35,8 @@ pub mod storage;
 pub mod transform;
 mod walk;
 
+pub use lance_table::format::PADDED_RQ_INDEX_VERSION;
+
 pub const RABIT_MIN_NUM_BITS: u8 = 1;
 pub const RABIT_MAX_NUM_BITS: u8 = 9;
 pub const RABIT_BINARY_NUM_BITS: u8 = 1;

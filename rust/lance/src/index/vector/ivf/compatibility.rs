@@ -150,7 +150,18 @@ pub async fn validate_committed_vector_segments(
                 .and_then(|&field_id| dataset.schema().field_by_id(field_id))
                 .is_some_and(|field| infer_vector_dim(&field.data_type()).is_ok())
         });
-        if segments.len() < 2 || !keyed_on_a_vector_column {
+        // A single padded RQ segment also needs its physical geometry checked:
+        // a raw transaction can replace its declaration without changing its UUID.
+        let declares_padding = |segment: &&TableIndexMetadata| {
+            segment.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32
+                && segment
+                    .index_details
+                    .as_deref()
+                    .is_some_and(crate::index::vector::details::is_padded_rq_details)
+        };
+        if !keyed_on_a_vector_column
+            || (segments.len() < 2 && !segments.iter().any(declares_padding))
+        {
             continue;
         }
         let first = segments[0];
@@ -404,7 +415,12 @@ pub(super) async fn vector_segment_contract(
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(error),
     };
-    if matches!(version, (0, 3) | (2, _)) {
+    let padded = segment.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32
+        && segment
+            .index_details
+            .as_deref()
+            .is_some_and(crate::index::vector::details::is_padded_rq_details);
+    if !padded && matches!(version, (0, 3) | (2, _)) {
         let metadata = dataset
             .read_vector_index_metadata(&object_store, &index_file, &file_sizes)
             .await?;

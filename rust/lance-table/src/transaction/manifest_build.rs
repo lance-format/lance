@@ -1518,6 +1518,11 @@ impl Transaction {
                 });
                 for new_index in new_indices {
                     new_index.validate_covering_fields()?;
+                    if new_index.has_unversioned_rabit_padding() {
+                        return Err(Error::invalid_input(
+                            "RabitQ zero-padding requires index version 4",
+                        ));
+                    }
                 }
                 // Every entry is a segment this commit publishes, whether a new
                 // build, a delta, a merge or a remap carrying its source's
@@ -1540,7 +1545,7 @@ impl Transaction {
                         continue;
                     }
                     if let Some(first) = first_segments.get(index.name.as_str()) {
-                        if first.results_are_row_addrs() != index.results_are_row_addrs() {
+                        if !first.row_id_domain_matches(index) {
                             return Err(Error::invalid_input(format!(
                                 "Index '{}' mixes row-ID and row-address segments {} (version {}) \
                                  and {} (version {}); rebuild every segment in one commit",

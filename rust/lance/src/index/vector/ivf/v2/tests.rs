@@ -4492,6 +4492,64 @@ async fn test_vector_segment_contract_read_from_file_metadata(
 }
 
 #[tokio::test]
+async fn test_rq_padding_declaration_on_staged_and_cached_open() {
+    use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
+
+    let mut dataset = write_small_vector_dataset("memory://").await;
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(2),
+        RQBuildParams::default(),
+    );
+    let aligned = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &params)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let mut false_claim = aligned.clone();
+    false_claim.index_version = lance_table::format::PADDED_RQ_INDEX_VERSION as i32;
+    assert!(!crate::index::segment::index_is_usable(&false_claim));
+    let mut details = aligned
+        .index_details
+        .as_ref()
+        .unwrap()
+        .to_msg::<VectorIndexDetails>()
+        .unwrap();
+    let Some(Compression::Rq(rq)) = &mut details.compression else {
+        panic!("expected RQ");
+    };
+    rq.zero_pad = true;
+    false_claim.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
+    assert!(crate::index::segment::index_is_usable(&false_claim));
+    for cached in [false, true] {
+        if cached {
+            vector_segment_contract(&dataset, &aligned).await.unwrap();
+            dataset
+                .open_vector_index_from_metadata_with_plan(
+                    "vector",
+                    &aligned,
+                    Some(&crate::index::frag_reuse::SegmentRemappingPlan::Identity),
+                    crate::index::frag_reuse::OpenPurpose::Maintenance,
+                    &NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+        }
+        let error = vector_segment_contract(&dataset, &false_claim)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("physical centroid width"),
+            "{error}"
+        );
+    }
+    false_claim.index_version = aligned.index_version;
+    assert!(!crate::index::segment::index_is_usable(&false_claim));
+    false_claim.index_version = lance_table::format::PADDED_RQ_INDEX_VERSION as i32 + 1;
+    assert!(!crate::index::segment::index_is_usable(&false_claim));
+}
+
+#[tokio::test]
 async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
     use crate::index::vector::details::vector_index_details;
 

@@ -308,6 +308,68 @@ pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<pb::Index> {
     Ok(proto)
 }
 
+/// Verify the declaration against the physical file on both a fresh open and a
+/// cache hit. Cold open and state reconstruction also check rotation width and PCA.
+fn validate_rq_manifest_layout(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    index: &dyn VectorIndex,
+) -> Result<()> {
+    use lance_index::IndexType;
+    use lance_index::pb::vector_index_details::Compression;
+    use lance_index::vector::bq::RQBuildParams;
+    use prost::Message;
+
+    let padded = segment.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32;
+    let kind = index.index_type();
+    if !matches!(kind, IndexType::IvfRq | IndexType::IvfHnswRq) {
+        if padded {
+            return Err(Error::index(
+                "Padded RQ manifest names a different physical index type",
+            ));
+        }
+        return Ok(());
+    }
+
+    let dim = index.ivf_model().dimension();
+    if padded == dim.is_multiple_of(8) {
+        return Err(Error::index(
+            "RQ padding declaration does not match the physical centroid width",
+        ));
+    }
+    if padded {
+        let field_id = segment
+            .fields
+            .first()
+            .ok_or_else(|| Error::index("Padded RQ segment has no vector field"))?;
+        let field_path = dataset.schema().field_path(*field_id)?;
+        if dim != vector::utils::get_vector_dim(dataset.schema(), &field_path)? {
+            return Err(Error::index(
+                "Padded RQ centroid width does not match its vector field",
+            ));
+        }
+        let declared = segment
+            .index_details
+            .as_ref()
+            .and_then(|d| pb::VectorIndexDetails::decode(d.value.as_slice()).ok())
+            .ok_or_else(|| Error::index("Missing padded RQ index details"))?;
+        let physical = RabitQuantizer::try_from(index.quantizer())?;
+        let physical_params =
+            RQBuildParams::with_rotation_type(physical.num_bits(), physical.rotation_type());
+        let mut physical_rq = pb::vector_index_details::RabitQuantization::from(&physical_params);
+        physical_rq.zero_pad = true;
+        if declared.hnsw_index_config.is_some() != (kind == IndexType::IvfHnswRq)
+            || declared.compression != Some(Compression::Rq(physical_rq))
+            || declared.metric_type != pb::VectorMetricType::from(index.metric_type()) as i32
+        {
+            return Err(Error::index(
+                "Padded RQ manifest does not match the stored model",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Name the indices this build has no reader for, once per manifest read.
 ///
 /// Deliberately not inside the filter in [`DatasetIndexExt::load_indices`]: that
@@ -1095,24 +1157,16 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
         purpose: frag_reuse::OpenPurpose,
     ) -> Result<Arc<dyn Index>> {
-        // Checking for cache existence is cheap so we just check the vector caches.
-        // Scalar indices cache themselves inside `open_scalar_index` (the cache
-        // key is a plugin detail), so there is no cheap scalar check here.
         let frag_reuse_uuid = v0_frag_reuse_cache_id(self).await;
-
-        // Portable state is looked up after resolving the segment's physical
-        // location and current remapping below. A UUID-only probe cannot check
-        // either, and must not bypass the current segment's visibility rules.
-        // Fallback: in-memory cache for legacy indices.
-        let vector_cache_key = LegacyVectorIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
-        if let Some(cached) = self.index_cache.get_with_key(&vector_cache_key).await {
-            return Ok(cached.0.clone().as_index());
-        }
-
         let frag_reuse_cache_key = FragReuseIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
         if let Some(index) = self.index_cache.get_with_key(&frag_reuse_cache_key).await {
             return Ok(Arc::new(CompactFragReuseIndexHandle(index)).as_index());
         }
+
+        let index_meta = self
+            .load_index_with_purpose(uuid, purpose)
+            .await?
+            .ok_or_else(|| Error::index(format!("Index with id {} does not exist", uuid)))?;
 
         // Sometimes we want to open an index and we don't care if it is a scalar or vector index.
         // For example, we might want to get statistics for an index, regardless of type.
@@ -1120,11 +1174,6 @@ impl Dataset {
         // We determine if this is a vector index by checking if INDEX_FILE_NAME exists in the
         // file list (available since file sizes tracking was added). If the file list is not
         // available (older indices), we fall back to checking file existence via HEAD request.
-        let index_meta = self
-            .load_index_with_purpose(uuid, purpose)
-            .await?
-            .ok_or_else(|| Error::index(format!("Index with id {} does not exist", uuid)))?;
-
         // Declared type first, and the legacy file name only for segments that
         // predate details: an index awaiting training declares itself a vector
         // index and has no file, so a file-based answer would send it to the
@@ -1226,6 +1275,12 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn VectorIndex>> {
         let uuid = &index_meta.uuid;
+        if !index_is_usable(index_meta) {
+            return Err(Error::index(format!(
+                "Unsupported index segment {uuid} at version {}",
+                index_meta.index_version
+            )));
+        }
         let object_store = self.object_store_for_index(index_meta).await?;
         let index_dir = self.indice_files_dir(index_meta)?;
         let index_file = index_dir
@@ -1270,7 +1325,7 @@ impl Dataset {
         if let Some(entry) = self.index_cache.get_with_key(&state_key).await {
             log::debug!("Found IvfIndexState in cache uuid: {}", uuid);
             let partition_cache = query_cache.for_index(uuid, frag_reuse_uuid.as_ref());
-            return entry
+            let index = entry
                 .0
                 .reconstruct(
                     object_store,
@@ -1279,12 +1334,15 @@ impl Dataset {
                     remapping,
                     open_context,
                 )
-                .await;
+                .await?;
+            validate_rq_manifest_layout(self, index_meta, index.as_ref())?;
+            return Ok(index);
         }
 
         // Fallback: in-memory cache for legacy indices.
         let cache_key = LegacyVectorIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
         if let Some(cached) = self.index_cache.get_with_key(&cache_key).await {
+            validate_rq_manifest_layout(self, index_meta, cached.0.as_ref())?;
             return Ok(cached.0.clone());
         }
 
@@ -1570,6 +1628,7 @@ impl Dataset {
             )),
         };
         let (index, ivf_entry) = result?;
+        validate_rq_manifest_layout(self, index_meta, index.as_ref())?;
         metrics.record_index_load();
         // Attribute the one-time index-open I/O (file footers, IVF centroids,
         // quantization metadata) to this query's metrics.  This runs only on a

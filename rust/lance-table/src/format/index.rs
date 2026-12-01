@@ -178,8 +178,7 @@ impl IndexDetailsType {
                 }
                 "lance.table.vectorindexdetails"
                 | "lance.index.vectorindexdetails"
-                | "lance.index.pb.vectorindexdetails"
-                | "lance.index.pb.paddedrabitindexdetails" => Vector,
+                | "lance.index.pb.vectorindexdetails" => Vector,
                 _ => return None,
             },
         )
@@ -232,6 +231,46 @@ struct JsonTargetFormat {
     target_index_version: Option<u32>,
 }
 
+/// The vector index version shared by padded RabitQ and experimental PCA.
+pub const PADDED_RQ_INDEX_VERSION: u32 = 4;
+
+// Wire projection of VectorIndexDetails. The table layer maintains fragment
+// coverage even for indices that its query engine cannot open.
+#[derive(prost::Message)]
+struct VectorRowDomain {
+    #[prost(oneof = "VectorCompression", tags = "4, 5, 6, 8")]
+    compression: Option<VectorCompression>,
+}
+
+#[derive(prost::Oneof)]
+enum VectorCompression {
+    #[prost(bytes, tag = "4")]
+    Pq(Vec<u8>),
+    #[prost(bytes, tag = "5")]
+    Sq(Vec<u8>),
+    #[prost(message, tag = "6")]
+    Rq(RabitRowDomain),
+    #[prost(bytes, tag = "8")]
+    Flat(Vec<u8>),
+}
+
+#[derive(prost::Message)]
+struct RabitRowDomain {
+    #[prost(bool, tag = "3")]
+    zero_pad: bool,
+}
+
+fn declares_rabit_zero_pad(details: &prost_types::Any) -> bool {
+    index_details_type_name(&details.type_url)
+        .is_some_and(|name| name == "lance.index.pb.VectorIndexDetails")
+        && VectorRowDomain::decode(details.value.as_slice()).is_ok_and(|details| {
+            matches!(
+                details.compression,
+                Some(VectorCompression::Rq(RabitRowDomain { zero_pad: true }))
+            )
+        })
+}
+
 fn row_id_domain(details: &prost_types::Any, mut version: i32) -> Option<RowIdDomain> {
     // Peel off v0 wrappers until the backing format supplies the domain.
     // Newer wrappers stamp the address domain in their own version.
@@ -242,6 +281,10 @@ fn row_id_domain(details: &prost_types::Any, mut version: i32) -> Option<RowIdDo
         }
         let current = target.as_ref().unwrap_or(details);
         let kind = IndexDetailsType::from_url(&current.type_url)?;
+        if kind == IndexDetailsType::Vector && version >= PADDED_RQ_INDEX_VERSION as i32 {
+            return (version == PADDED_RQ_INDEX_VERSION as i32 && declares_rabit_zero_pad(current))
+                .then_some(RowIdDomain::StableIds);
+        }
         if kind != IndexDetailsType::Json || version != 0 {
             return Some(
                 if kind
@@ -365,6 +408,33 @@ impl IndexMetadata {
             return true;
         };
         row_id_domain(details, self.index_version) == Some(RowIdDomain::StableIds)
+    }
+
+    /// An explicit padding request below v4 contradicts the stored version.
+    pub fn has_unversioned_rabit_padding(&self) -> bool {
+        self.index_version < PADDED_RQ_INDEX_VERSION as i32
+            && self
+                .index_details
+                .as_deref()
+                .is_some_and(declares_rabit_zero_pad)
+    }
+
+    /// A future vector encoding can share a type URL and version with a
+    /// supported encoding while using a different identifier domain.
+    pub(crate) fn row_id_domain_matches(&self, other: &Self) -> bool {
+        fn opaque_vector(index: &IndexMetadata) -> bool {
+            index.index_version >= PADDED_RQ_INDEX_VERSION as i32
+                && index.index_details.as_ref().is_some_and(|details| {
+                    IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Vector)
+                        && !index.can_follow_stable_row_ids()
+                })
+        }
+
+        if opaque_vector(self) || opaque_vector(other) {
+            return self.index_version == other.index_version
+                && self.index_details == other.index_details;
+        }
+        self.results_are_row_addrs() == other.results_are_row_addrs()
     }
 
     /// Whether a stable-row-ID reader must verify this legacy JSON segment's
@@ -1494,6 +1564,36 @@ mod tests {
             metadata.can_follow_stable_row_ids(),
             can_follow_stable_row_ids
         );
+    }
+
+    #[test]
+    fn test_rabit_v4_identifier_domain() {
+        let canonical = "/lance.index.pb.VectorIndexDetails";
+        let mut aligned = index_metadata_with(vec![0], vec![]);
+        aligned.index_version = 2;
+        aligned.index_details = Some(Arc::new(prost_types::Any {
+            type_url: canonical.into(),
+            value: vec![],
+        }));
+        let mut padded = aligned.clone();
+        padded.index_version = 4;
+        // compression.rq (field 6) containing zero_pad=true (field 3).
+        padded.index_details = Some(Arc::new(prost_types::Any {
+            type_url: canonical.into(),
+            value: vec![0x32, 2, 0x18, 1],
+        }));
+        assert!(padded.can_follow_stable_row_ids());
+        assert!(aligned.row_id_domain_matches(&padded));
+        let mut pca = aligned.clone();
+        pca.index_version = 4;
+        assert!(!pca.can_follow_stable_row_ids());
+        assert!(!pca.row_id_domain_matches(&padded));
+        let mut future = padded.clone();
+        future.index_version = 5;
+        assert!(!future.can_follow_stable_row_ids());
+        assert!(!future.row_id_domain_matches(&padded));
+        padded.index_version = 2;
+        assert!(padded.has_unversioned_rabit_padding());
     }
 
     #[rstest]

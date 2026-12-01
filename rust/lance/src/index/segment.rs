@@ -274,6 +274,19 @@ pub(crate) fn segment_has_ngram_details(segment: &IndexMetadata) -> bool {
 /// Reader availability is checked separately by [`index_is_usable`], because
 /// an unknown type has no meaningful maximum version in this build.
 pub(crate) fn unsupported_index_version(index: &IndexMetadata) -> Option<u32> {
+    // Version 4 is shared with other encodings. Only a canonical RQ segment
+    // that explicitly requests padding is readable by this implementation.
+    if index.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32
+        && index
+            .index_details
+            .as_deref()
+            .is_some_and(super::vector::details::is_padded_rq_details)
+    {
+        return None;
+    }
+    if index.has_unversioned_rabit_padding() {
+        return Some(IndexType::max_vector_version());
+    }
     let max_supported_version = index
         .index_details
         .as_ref()

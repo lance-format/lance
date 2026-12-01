@@ -878,8 +878,7 @@ pub async fn merge_partial_vector_auxiliary_files(
     target_dir: &object_store::path::Path,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
-    merge_partial_vector_auxiliary_files_inner(object_store, aux_paths, target_dir, None, progress)
-        .await
+    merge_vector_auxiliary_files(object_store, aux_paths, target_dir, None, None, progress).await
 }
 
 /// Merge auxiliary files while retaining only rows owned by each source segment.
@@ -890,30 +889,40 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
     row_filters: &[OldIndexDataFilter],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
-    if aux_paths.len() != row_filters.len() {
-        return Err(Error::invalid_input(format!(
-            "Expected one row filter per auxiliary file, got {} files and {} filters",
-            aux_paths.len(),
-            row_filters.len()
-        )));
-    }
-    merge_partial_vector_auxiliary_files_inner(
+    merge_vector_auxiliary_files(
         object_store,
         aux_paths,
         target_dir,
         Some(row_filters),
+        None,
         progress,
     )
     .await
 }
 
-async fn merge_partial_vector_auxiliary_files_inner(
+/// Merge auxiliary files and verify any supplied segment declarations against each physical shard.
+pub async fn merge_vector_auxiliary_files(
     object_store: &lance_io::object_store::ObjectStore,
     aux_paths: &[object_store::path::Path],
     target_dir: &object_store::path::Path,
     row_filters: Option<&[OldIndexDataFilter]>,
+    segments: Option<&[lance_table::format::IndexMetadata]>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
+    if let Some(filters) = row_filters
+        && aux_paths.len() != filters.len()
+    {
+        return Err(Error::invalid_input(format!(
+            "Expected one row filter per auxiliary file, got {} files and {} filters",
+            aux_paths.len(),
+            filters.len()
+        )));
+    }
+    if segments.is_some_and(|segments| segments.len() != aux_paths.len()) {
+        return Err(Error::invalid_input(
+            "Expected one index declaration per auxiliary shard",
+        ));
+    }
     if aux_paths.is_empty() {
         return Err(Error::index(
             "No partial auxiliary files were selected for merge".to_string(),
@@ -1051,6 +1060,15 @@ async fn merge_partial_vector_auxiliary_files_inner(
         );
         if !idx_reader_checked && (is_rq || current_centroids.is_none()) {
             idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+        }
+        let declared = segments.map(|segments| &segments[idx]);
+        let padded_v4 = declared.is_some_and(|segment| {
+            segment.index_version == crate::vector::bq::PADDED_RQ_INDEX_VERSION as i32
+        });
+        if padded_v4 && !is_rq {
+            return Err(Error::index(
+                "Padded RQ manifest names a different physical shard type",
+            ));
         }
         if let Some(root) = idx_reader.as_ref() {
             // Rewriting index.idx would discard its projection matrix and mean.
@@ -1227,6 +1245,11 @@ async fn merge_partial_vector_auxiliary_files_inner(
                     return Err(Error::index(format!(
                         "RQ rotation width {rotated_dim} does not match IVF centroid width {input_dim}"
                     )));
+                }
+                if declared.is_some() && dim.is_none_or(|d| (d != rotated_dim) != padded_v4) {
+                    return Err(Error::index(
+                        "RQ shard padding declaration does not match its IVF centroid width",
+                    ));
                 }
                 if let Some(existing_rq) = rq_meta.as_ref() {
                     let mismatches = rq_shard_mismatches(existing_rq, &rq_meta_parsed);
