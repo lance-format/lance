@@ -2982,11 +2982,20 @@ impl StorageOptions {
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
     fn client_retry_config(&self) -> Result<object_store::RetryConfig> {
+        self.resolve_client_retry_config(|key| std::env::var(key).ok())
+    }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    fn resolve_client_retry_config(
+        &self,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<object_store::RetryConfig> {
         fn resolve<T: FromStr>(
             options: &StorageOptions,
             key: &str,
             env_key: &str,
             default: T,
+            get_env: &impl Fn(&str) -> Option<String>,
         ) -> Result<T> {
             let from_options = options.0.get(key).or_else(|| {
                 options
@@ -3003,7 +3012,7 @@ impl StorageOptions {
             };
             if let Some(value) = from_options {
                 parse(key, value)
-            } else if let Ok(value) = std::env::var(env_key) {
+            } else if let Some(value) = get_env(env_key) {
                 parse(env_key, &value)
             } else {
                 Ok(default)
@@ -3016,18 +3025,21 @@ impl StorageOptions {
             "client_backoff_init_ms",
             "LANCE_CLIENT_BACKOFF_INIT_MS",
             defaults.init_backoff.as_millis() as u64,
+            &get_env,
         )?;
         let max_ms = resolve(
             self,
             "client_backoff_max_ms",
             "LANCE_CLIENT_BACKOFF_MAX_MS",
             defaults.max_backoff.as_millis() as u64,
+            &get_env,
         )?;
         let base = resolve(
             self,
             "client_backoff_base",
             "LANCE_CLIENT_BACKOFF_BASE",
             defaults.base,
+            &get_env,
         )?;
         if init_ms == 0 {
             return Err(Error::invalid_input(
@@ -3390,6 +3402,11 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use lance_core::utils::tempfile::{TempStdDir, TempStdFile, TempStrDir};
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    use object_store::client::{
+        HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody,
+        HttpService,
+    };
     use object_store::memory::InMemory;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
@@ -3405,40 +3422,162 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-    #[test]
-    fn test_cloud_client_retry_backoff_options() {
-        let options = StorageOptions(HashMap::from([
-            ("client_backoff_init_ms".into(), "250".into()),
-            ("CLIENT_BACKOFF_MAX_MS".into(), "5000".into()),
-            ("client_backoff_base".into(), "1.5".into()),
-        ]));
-        let config = options.client_retry_config().unwrap();
-        assert_eq!(config.backoff.init_backoff, Duration::from_millis(250));
-        assert_eq!(config.backoff.max_backoff, Duration::from_secs(5));
-        assert_eq!(config.backoff.base, 1.5);
+    #[rstest]
+    #[case::defaults(&[], &[], 100, 15_000, 2.0)]
+    #[case::environment(
+        &[],
+        &[("LANCE_CLIENT_BACKOFF_INIT_MS", "25"), ("LANCE_CLIENT_BACKOFF_MAX_MS", "500"), ("LANCE_CLIENT_BACKOFF_BASE", "3.0")],
+        25, 500, 3.0
+    )]
+    #[case::options_override_environment(
+        &[("CLIENT_BACKOFF_INIT_MS", "50"), ("Client_Backoff_Max_Ms", "750"), ("client_backoff_base", "4.0")],
+        &[("LANCE_CLIENT_BACKOFF_INIT_MS", "invalid"), ("LANCE_CLIENT_BACKOFF_MAX_MS", "invalid"), ("LANCE_CLIENT_BACKOFF_BASE", "invalid")],
+        50, 750, 4.0
+    )]
+    #[case::per_field_fallback(
+        &[("client_backoff_init_ms", "25")],
+        &[("LANCE_CLIENT_BACKOFF_BASE", "3.0")],
+        25, 15_000, 3.0
+    )]
+    #[case::equal_bounds(
+        &[("client_backoff_init_ms", "250"), ("client_backoff_max_ms", "250")],
+        &[], 250, 250, 2.0
+    )]
+    fn test_client_backoff_options(
+        #[case] options: &[(&str, &str)],
+        #[case] environment: &[(&str, &str)],
+        #[case] init_ms: u64,
+        #[case] max_ms: u64,
+        #[case] base: f64,
+    ) {
+        let options = StorageOptions(
+            options
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        );
+        let config = options
+            .resolve_client_retry_config(|key| {
+                environment
+                    .iter()
+                    .find(|(candidate, _)| *candidate == key)
+                    .map(|(_, value)| value.to_string())
+            })
+            .unwrap();
+        assert_eq!(config.backoff.init_backoff, Duration::from_millis(init_ms));
+        assert_eq!(config.backoff.max_backoff, Duration::from_millis(max_ms));
+        assert_eq!(config.backoff.base, base);
     }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
     #[rstest]
-    #[case::invalid_duration("bad", "5000", "2.0", "client_backoff_init_ms")]
-    #[case::inverted_range("6000", "5000", "2.0", "client_backoff_max_ms")]
-    #[case::zero_initial("0", "5000", "2.0", "client_backoff_init_ms")]
-    #[case::invalid_base("250", "5000", "NaN", "client_backoff_base")]
-    #[case::empty_jitter_range("250", "5000", "1.0", "client_backoff_base")]
-    fn test_invalid_cloud_client_retry_backoff_options(
-        #[case] initial: &str,
-        #[case] maximum: &str,
-        #[case] base: &str,
-        #[case] invalid_option: &str,
+    #[case::invalid_initial("client_backoff_init_ms", "invalid")]
+    #[case::negative_initial("client_backoff_init_ms", "-1")]
+    #[case::zero_initial("client_backoff_init_ms", "0")]
+    #[case::initial_above_max("client_backoff_init_ms", "15001")]
+    #[case::invalid_max("client_backoff_max_ms", "invalid")]
+    #[case::zero_max("client_backoff_max_ms", "0")]
+    #[case::max_below_initial("client_backoff_max_ms", "99")]
+    #[case::invalid_base("client_backoff_base", "invalid")]
+    #[case::unit_base("client_backoff_base", "1.0")]
+    #[case::small_base("client_backoff_base", "0.5")]
+    #[case::nan_base("client_backoff_base", "NaN")]
+    #[case::infinite_base("client_backoff_base", "inf")]
+    #[case::negative_infinite_base("client_backoff_base", "-inf")]
+    #[case::overflowing_range("client_backoff_base", "1e308")]
+    fn test_client_backoff_rejects_invalid_values(
+        #[case] key: &str,
+        #[case] value: &str,
+        #[values(false, true)] from_env: bool,
     ) {
-        let options = StorageOptions(HashMap::from([
-            ("client_backoff_init_ms".into(), initial.into()),
-            ("client_backoff_max_ms".into(), maximum.into()),
-            ("client_backoff_base".into(), base.into()),
-        ]));
-        let error = options.client_retry_config().unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains(invalid_option));
+        let options = StorageOptions(if from_env {
+            HashMap::new()
+        } else {
+            HashMap::from([(key.to_owned(), value.to_owned())])
+        });
+        let env_key = format!("LANCE_{}", key.to_ascii_uppercase());
+        let fallback = match key {
+            "client_backoff_init_ms" => "100",
+            "client_backoff_max_ms" => "15000",
+            _ => "2.0",
+        };
+        let error = options
+            .resolve_client_retry_config(|candidate| {
+                // An invalid explicit option must not fall through to a valid environment value.
+                (candidate == env_key).then(|| if from_env { value } else { fallback }.to_owned())
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().to_ascii_lowercase().contains(key),
+            "{error}"
+        );
+    }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    #[rstest]
+    #[cfg_attr(feature = "aws", case::s3("s3://bucket/object"))]
+    #[cfg_attr(feature = "azure", case::azure("az://container/object"))]
+    #[cfg_attr(feature = "gcp", case::gcs("gs://bucket/object"))]
+    #[tokio::test(start_paused = true)]
+    async fn test_native_cloud_client_uses_configured_backoff(#[case] uri: &str) {
+        #[derive(Clone, Debug, Default)]
+        struct RetryTiming(Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>);
+
+        impl HttpConnector for RetryTiming {
+            fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+                Ok(HttpClient::new(self.clone()))
+            }
+        }
+
+        #[async_trait]
+        impl HttpService for RetryTiming {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                self.0.lock().unwrap().push(tokio::time::Instant::now());
+                Ok(http::Response::builder()
+                    .status(503)
+                    .body(HttpResponseBody::from("retry".to_owned()))
+                    .unwrap())
+            }
+        }
+
+        let connector = Arc::new(RetryTiming::default());
+        let options = [
+            ("aws_region", "us-east-1"),
+            ("aws_skip_signature", "true"),
+            ("azure_storage_account_name", "account"),
+            ("azure_skip_signature", "true"),
+            ("google_skip_signature", "true"),
+            ("lance_aimd_max_retries", "0"),
+            ("client_max_retries", "2"),
+            ("client_backoff_init_ms", "37"),
+            ("client_backoff_max_ms", "37"),
+            ("client_backoff_base", "3.0"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            http_connector: Some(connector.clone()),
+            ..Default::default()
+        };
+        let (store, path) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            uri,
+            &params,
+        )
+        .await
+        .unwrap();
+        let error = store.inner.head(&path).await.unwrap_err();
+        assert!(error.to_string().contains("503"), "{error}");
+        let attempts = connector.0.lock().unwrap();
+        assert_eq!(attempts.len(), 3);
+        for pair in attempts.windows(2) {
+            assert_eq!(pair[1] - pair[0], Duration::from_millis(37));
+        }
     }
 
     #[test]

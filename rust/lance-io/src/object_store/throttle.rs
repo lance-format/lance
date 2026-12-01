@@ -1653,38 +1653,118 @@ mod tests {
     }
 
     #[rstest]
-    #[case::flat(100, 1.0, [300, 300, 300, 300])]
-    #[case::exponential(100, 2.0, [100, 200, 300, 300])]
-    #[case::zero_minimum(0, 2.0, [0, 0, 0, 0])]
-    fn test_retry_backoff(
-        #[case] min_backoff_ms: u64,
-        #[case] backoff_multiplier: f64,
-        #[case] expected_caps: [u64; 4],
+    #[case::flat_first(100, 300, 1.0, 0, 300)]
+    #[case::flat_later(100, 300, 1.0, usize::MAX, 300)]
+    #[case::exponential_first(100, 10_000, 2.0, 0, 100)]
+    #[case::exponential_second(100, 10_000, 2.0, 1, 200)]
+    #[case::exponential_third(100, 10_000, 2.0, 2, 400)]
+    #[case::fractional_multiplier(100, 10_000, 1.5, 2, 225)]
+    #[case::capped(100, 300, 2.0, 2, 300)]
+    #[case::large_attempt(100, 300, 2.0, i32::MAX as usize + 1, 300)]
+    #[case::overflow(100, 300, f64::MAX, usize::MAX, 300)]
+    #[case::zero_minimum(0, 300, 2.0, usize::MAX, 0)]
+    #[case::equal_bounds(100, 100, 2.0, 3, 100)]
+    #[case::large_minimum(u64::MAX - 1, u64::MAX, 2.0, 0, u64::MAX - 1)]
+    fn test_backoff_cap_ms(
+        #[case] min: u64,
+        #[case] max: u64,
+        #[case] multiplier: f64,
+        #[case] attempt: usize,
+        #[case] expected_cap: u64,
     ) {
-        let config = AimdThrottleConfig {
-            min_backoff_ms,
-            backoff_multiplier,
+        let state = AimdThrottleState::new(AimdThrottleConfig {
+            min_backoff_ms: min,
+            max_backoff_ms: max,
+            backoff_multiplier: multiplier,
             ..Default::default()
-        };
-        let state = AimdThrottleState::new(config).unwrap();
-        for (attempt, expected_cap) in [0, 1, 2, usize::MAX].into_iter().zip(expected_caps) {
-            assert_eq!(state.write.backoff_cap_ms(attempt), expected_cap);
-            let delay = state.write.compute_backoff(attempt);
-            assert!((min_backoff_ms..=expected_cap).contains(&delay));
+        })
+        .unwrap();
+        for throttle in [&state.read, &state.write, &state.delete, &state.list] {
+            assert_eq!(throttle.backoff_cap_ms(attempt), expected_cap);
+            for _ in 0..10 {
+                assert!((min..=expected_cap).contains(&throttle.compute_backoff(attempt)));
+            }
         }
+    }
+
+    #[rstest]
+    #[case::default(None, None, 1.0)]
+    #[case::environment(None, Some("2.5"), 2.5)]
+    #[case::option(Some("3.0"), Some("invalid"), 3.0)]
+    fn test_backoff_multiplier_precedence(
+        #[case] option: Option<&str>,
+        #[case] environment: Option<&str>,
+        #[case] expected: f64,
+    ) {
+        let options = option.map(|value| {
+            HashMap::from([("lance_aimd_backoff_multiplier".to_owned(), value.to_owned())])
+        });
+        let config = AimdThrottleConfig::default()
+            .resolve_options(options.as_ref(), |key| {
+                if key == "LANCE_AIMD_BACKOFF_MULTIPLIER" {
+                    environment.map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(config.backoff_multiplier, expected);
     }
 
     #[rstest]
     #[case::below_one("0.5")]
     #[case::nan("NaN")]
-    #[case::infinity("inf")]
-    fn test_invalid_backoff_multiplier(#[case] value: &str) {
-        let options = HashMap::from([("lance_aimd_backoff_multiplier".into(), value.into())]);
+    #[case::infinite("inf")]
+    #[case::negative_infinite("-inf")]
+    #[case::invalid("invalid")]
+    fn test_backoff_multiplier_rejects_invalid_values(
+        #[case] value: &str,
+        #[values(false, true)] from_env: bool,
+    ) {
+        let options = if from_env {
+            None
+        } else {
+            Some(HashMap::from([(
+                "lance_aimd_backoff_multiplier".to_owned(),
+                value.to_owned(),
+            )]))
+        };
         let error = AimdThrottleConfig::default()
-            .resolve_options(Some(&options), |_| None)
+            .resolve_options(options.as_ref(), |key| {
+                (key == "LANCE_AIMD_BACKOFF_MULTIPLIER")
+                    .then(|| if from_env { value } else { "2" }.to_owned())
+            })
             .unwrap_err();
-        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("lance_aimd_backoff_multiplier"));
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("lance_aimd_backoff_multiplier"),
+            "{error}"
+        );
+
+        if let Ok(multiplier) = value.parse::<f64>() {
+            let error = AimdThrottledStore::new(
+                Arc::new(InMemory::new()),
+                AimdThrottleConfig {
+                    backoff_multiplier: multiplier,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, lance_core::Error::InvalidInput { .. }),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("lance_aimd_backoff_multiplier"),
+                "{error}"
+            );
+        }
     }
 
     const THROTTLE_ERROR_RESPONSE: &str = "request failed, after 3 retries, max_retries: 3, retry_timeout: 30s - Server returned non-2xx status code: 503: x-ms-request-id: azure-request-id";
@@ -3535,8 +3615,14 @@ mod tests {
     /// `MultipartUpload::put_part` would allocate a new part number and leave a
     /// gap that makes `complete` fail with "Missing part".
     #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::flat(1.0, [300, 300, 300])]
+    #[case::exponential(2.0, [100, 200, 300])]
     #[tokio::test(start_paused = true)]
-    async fn test_multipart_http_retry_reuses_part_number() {
+    async fn test_multipart_http_retry_reuses_part_number(
+        #[case] multiplier: f64,
+        #[case] expected_caps: [u64; 3],
+    ) {
         use object_store::RetryConfig;
         use object_store::aws::AmazonS3Builder;
 
@@ -3547,7 +3633,11 @@ mod tests {
             complete_bodies: std::sync::Mutex::new(Vec::new()),
             complete_error_on_200: false,
         });
-        let throttle_state = AimdThrottleState::new(AimdThrottleConfig::default()).unwrap();
+        let throttle_state = AimdThrottleState::new(AimdThrottleConfig {
+            backoff_multiplier: multiplier,
+            ..Default::default()
+        })
+        .unwrap();
         let connector = AimdHttpConnector::new(
             MultipartRetryConnector {
                 state: Arc::clone(&retry_state),
@@ -3622,13 +3712,20 @@ mod tests {
                 .count(),
             4
         );
-        assert_eq!(
-            observed
-                .iter()
-                .filter(|e| matches!(e, Event::Backoff { .. }))
-                .count(),
-            3
-        );
+        let backoffs: Vec<_> = observed
+            .iter()
+            .filter_map(|event| match event {
+                Event::Backoff { duration } => Some(duration.as_millis()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(backoffs.len(), 3);
+        for (delay, cap) in backoffs.into_iter().zip(expected_caps) {
+            assert!(
+                (100..=u128::from(cap)).contains(&delay),
+                "delay {delay} exceeds cap {cap}"
+            );
+        }
         let part_uris = retry_state.part_uris.lock().unwrap();
         assert_eq!(part_uris.len(), 4);
         assert!(part_uris.iter().all(|uri| uri == &part_uris[0]));
