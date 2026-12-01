@@ -402,10 +402,10 @@ impl IndexMetadata {
     /// Whether the metadata proves that stored identifiers survive a physical
     /// row rewrite without remapping. Unknown plugin types must lose coverage
     /// of rewritten rows instead of being assumed to store stable row IDs.
-    /// Missing details retain the historical native-index behavior.
+    /// Only legacy versions can omit details and still inherit coverage.
     pub(crate) fn can_follow_stable_row_ids(&self) -> bool {
         let Some(details) = &self.index_details else {
-            return true;
+            return self.index_version < PADDED_RQ_INDEX_VERSION as i32;
         };
         row_id_domain(details, self.index_version) == Some(RowIdDomain::StableIds)
     }

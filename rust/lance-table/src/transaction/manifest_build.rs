@@ -2742,6 +2742,62 @@ mod tests {
             .unwrap()
     }
 
+    #[rstest]
+    #[case::legacy_missing_details(3, false, &[1, 3])]
+    #[case::v4_missing_details(4, false, &[1])]
+    #[case::future_missing_details(5, false, &[1])]
+    #[case::v4_padded_rq(4, true, &[1, 3])]
+    fn test_stable_id_compaction_coverage_without_index_details(
+        #[case] version: i32,
+        #[case] padded_rq: bool,
+        #[case] expected_coverage: &[u32],
+    ) {
+        let untouched = frag_with_row_ids(1, "untouched.lance", &[100]);
+        let source = frag_with_row_ids(2, "source.lance", &[101]);
+        let compacted = frag_with_row_ids(3, "compacted.lance", &[101]);
+        let mut manifest = make_stable_row_id_manifest(vec![untouched, source.clone()]);
+        manifest.schema = LanceSchema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "vector",
+            DataType::new_fixed_size_list(DataType::Float32, 33, true),
+            false,
+        )]))
+        .unwrap();
+        let mut index = sample_index_metadata("vector_idx");
+        index.index_version = version;
+        index.fragment_bitmap = Some(RoaringBitmap::from_iter([1, 2]));
+        if padded_rq {
+            index.index_details = Some(Arc::new(prost_types::Any {
+                type_url: "/lance.index.pb.VectorIndexDetails".into(),
+                // compression.rq { num_bits: 1, zero_pad: true }
+                value: vec![0x32, 4, 0x08, 1, 0x18, 1],
+            }));
+        }
+
+        let transaction = Transaction::new(
+            manifest.version,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: vec![source],
+                    new_fragments: vec![compacted],
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            },
+            None,
+        );
+        let (manifest, indices) = transaction
+            .build_manifest(Some(&manifest), vec![index], "txn", &default_build_config())
+            .unwrap();
+        assert_eq!(
+            manifest.fragments.iter().map(|f| f.id).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(
+            indices[0].fragment_bitmap,
+            Some(RoaringBitmap::from_iter(expected_coverage.iter().copied()))
+        );
+    }
+
     /// The three in-place column rewrites of field 0 on fragment 0.
     fn in_place_rewrite(kind: &str, manifest: &Manifest, fields: Vec<u32>) -> Operation {
         match kind {
