@@ -4319,6 +4319,7 @@ mod tests {
     #[case::mixed_nullable_operands(true)]
     fn evaluates_deep_zoned_comparisons_on_a_two_mib_stack(#[case] mixed_operands: bool) {
         std::thread::Builder::new()
+            .name(format!("deep-zoned-comparisons-mixed-{mixed_operands}"))
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
                 const HOUR_MICROS: i64 = 3_600_000_000;

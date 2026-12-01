@@ -53,7 +53,7 @@ pub fn rewrite_element_lambdas(
     filter: &mut SQLExpr,
     type_of: impl Fn(&SQLExpr) -> Result<DataType>,
 ) -> Result<()> {
-    let _ = VisitMut::visit(filter, &mut BalanceFilterChains);
+    let _ = VisitMut::visit(filter, &mut BalanceFilterChains::default());
     if let ControlFlow::Break(err) = VisitMut::visit(filter, &mut LambdaRewriter { type_of }) {
         return Err(err);
     }
@@ -73,14 +73,29 @@ pub fn rewrite_element_lambdas(
     }
 }
 
-struct BalanceFilterChains;
+#[derive(Default)]
+struct BalanceFilterChains {
+    lambda_depth: usize,
+}
 
 impl VisitorMut for BalanceFilterChains {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
+        if matches!(expr, SQLExpr::Lambda(_)) {
+            self.lambda_depth += 1;
+        }
         balance_logical_binary_expr(expr);
-        balance_boolean_comparison_chain(expr);
+        // Only lambda bodies are printed to SQL before planning. Extra Nested
+        // nodes deepen the recursive planner walk for ordinary filters.
+        balance_boolean_comparison_chain(expr, self.lambda_depth > 0);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
+        if matches!(expr, SQLExpr::Lambda(_)) {
+            self.lambda_depth -= 1;
+        }
         ControlFlow::Continue(())
     }
 }
@@ -117,17 +132,18 @@ fn boolean_comparison_link(mut expr: &SQLExpr) -> Option<&SQLExpr> {
     }
 }
 
-fn parenthesized(expr: SQLExpr) -> Box<SQLExpr> {
-    Box::new(match expr {
-        SQLExpr::Nested(_) => expr,
-        other => SQLExpr::Nested(Box::new(other)),
-    })
+fn group_for_sql(expr: SQLExpr, needs_parentheses: bool) -> SQLExpr {
+    if needs_parentheses && !matches!(expr, SQLExpr::Nested(_)) {
+        SQLExpr::Nested(Box::new(expr))
+    } else {
+        expr
+    }
 }
 
 /// For Boolean operands, `(a >= b) >= c` is `a >= (b AND c)` with strict
 /// NULL propagation. Implement strict AND as `b > NOT c` so NULL on either
 /// side produces NULL, even when the other side is false.
-fn balance_boolean_comparison_chain(expr: &mut SQLExpr) {
+fn balance_boolean_comparison_chain(expr: &mut SQLExpr, needs_parentheses: bool) {
     if boolean_comparison_link(expr)
         .and_then(boolean_comparison_link)
         .is_none()
@@ -152,22 +168,25 @@ fn balance_boolean_comparison_chain(expr: &mut SQLExpr) {
         }
     }
 
-    // Lambda bodies are printed as SQL and parsed again by any_element.
-    // sqlparser's Display only emits parentheses represented by Nested nodes.
+    // sqlparser's Display emits parentheses only for explicit Nested nodes.
+    let operand = |expr| Box::new(group_for_sql(expr, needs_parentheses));
     let rhs = balance_operands(operands, |left, right| SQLExpr::BinaryOp {
-        left: parenthesized(left),
+        left: operand(left),
         op: BinaryOperator::Gt,
-        right: parenthesized(SQLExpr::UnaryOp {
+        right: operand(SQLExpr::UnaryOp {
             op: UnaryOperator::Not,
-            expr: parenthesized(right),
+            expr: operand(right),
         }),
     });
     *expr = match rhs {
-        Some(rhs) => SQLExpr::Nested(Box::new(SQLExpr::BinaryOp {
-            left: parenthesized(leftmost),
-            op: BinaryOperator::GtEq,
-            right: parenthesized(rhs),
-        })),
+        Some(rhs) => group_for_sql(
+            SQLExpr::BinaryOp {
+                left: operand(leftmost),
+                op: BinaryOperator::GtEq,
+                right: operand(rhs),
+            },
+            needs_parentheses,
+        ),
         None => leftmost,
     };
 }
