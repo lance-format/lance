@@ -2322,9 +2322,11 @@ def test_ivf_rq_unaligned_dimension(tmp_path, dim, bits, metric):
 
 def _assert_ivf_rq_segments(ds, num_segments):
     dim = ds.schema.field("vector").type.list_size
-    expected_type = "PaddedRabitIndexDetails" if dim % 8 else "VectorIndexDetails"
+    padded = dim % 8 != 0
+    version = 4 if padded else 2
     (index,) = ds.describe_indices()
-    assert index.type_url == f"/lance.index.pb.{expected_type}"
+    assert index.type_url == "/lance.index.pb.VectorIndexDetails"
+    assert index.details["compression"].get("zero_pad", False) is padded
     assert len(index.segments) == num_segments
     # A fresh reader can infer missing details. Check the metadata that the
     # writer actually committed, since that's what an old reader can use.
@@ -2333,14 +2335,15 @@ def _assert_ivf_rq_segments(ds, num_segments):
         assert operation.new_indices
         for created in operation.new_indices:
             assert created.index_details[0] == index.type_url
+            assert created.index_version == version
     else:
         assert isinstance(operation, lance.LanceOperation.Rewrite)
         for rewritten in operation.rewritten_indices:
             assert rewritten.new_details_type_url == index.type_url
-            assert rewritten.new_index_version == 2
+            assert rewritten.new_index_version == version
     covered = []
     for segment in index.segments:
-        assert segment.index_version == 2
+        assert segment.index_version == version
         expected_rows = []
         for fragment_id in segment.fragment_ids:
             covered.append(fragment_id)
@@ -2420,13 +2423,15 @@ def test_ivf_hnsw_rq_padding_preserves_stored_row_domain(tmp_path, stable_row_id
     for column in ["vector", "padded"]:
         ds.create_index(column, "IVF_HNSW_RQ", num_partitions=2, num_bits=5)
 
-    expected = {"vector": "PaddedRabitIndexDetails", "padded": "VectorIndexDetails"}
     postings = {}
     for index in lance.dataset(tmp_path).describe_indices():
         (column,) = index.field_names
         (segment,) = index.segments
-        assert segment.index_version == 3
-        assert index.type_url == f"/lance.index.pb.{expected[column]}"
+        # The "padded" table column is already aligned to 40 dimensions.
+        padded_by_index = column == "vector"
+        assert segment.index_version == (4 if padded_by_index else 3)
+        assert index.type_url == "/lance.index.pb.VectorIndexDetails"
+        assert index.details["compression"].get("zero_pad", False) is padded_by_index
         path = tmp_path / "_indices" / segment.uuid / "auxiliary.idx"
         rows = LanceFileReader(path, columns=["_rowid"]).read_all().to_table()
         postings[column] = sorted(rows["_rowid"].to_pylist())
