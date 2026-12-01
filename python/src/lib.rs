@@ -164,7 +164,16 @@ pub fn rt() -> &'static BackgroundExecutor {
     if !ATFORK_INSTALLED.fetch_or(true, Ordering::SeqCst) {
         install_atfork();
     }
-    let new_ptr = Box::into_raw(Box::new(create_background_executor()));
+    let new_ptr =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(create_background_executor)) {
+            Ok(executor) => Box::into_raw(Box::new(executor)),
+            Err(payload) => {
+                // Nothing was installed. Clear the flag so a later call retries instead of
+                // spinning forever on `EXECUTOR_INSTALLED` with no executor ever arriving.
+                EXECUTOR_INSTALLED.store(false, Ordering::SeqCst);
+                std::panic::resume_unwind(payload);
+            }
+        };
     BACKGROUND_EXECUTOR.store(new_ptr, Ordering::SeqCst);
     // SAFETY: the executor is leaked and all of its operations take `&self`.
     unsafe { &*new_ptr }
@@ -348,6 +357,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(mem_wal::py_write_pk_sidecar))?;
     m.add_wrapped(wrap_pyfunction!(bfloat16_array))?;
     m.add_wrapped(wrap_pyfunction!(write_dataset))?;
+    m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_files))?;
+    m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_file_ranges))?;
     m.add_wrapped(wrap_pyfunction!(serialize_row_addrs))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments_transaction))?;
@@ -365,6 +376,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(otel::register_lance_metrics_recorder))?;
     m.add_wrapped(wrap_pyfunction!(otel::lance_metrics_catalog))?;
     m.add_wrapped(wrap_pyfunction!(otel::snapshot_lance_metrics))?;
+    m.add_wrapped(wrap_pyfunction!(otel::set_memory_observation))?;
     m.add_wrapped(wrap_pyfunction!(manifest_needs_migration))?;
     m.add_wrapped(wrap_pyfunction!(language_model_home))?;
     m.add_wrapped(wrap_pyfunction!(bytes_read_counter))?;
@@ -546,11 +558,72 @@ fn ffi_logical_codec_from_pycapsule(obj: Bound<PyAny>) -> PyResult<FFI_LogicalEx
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::exceptions::PyRuntimeError;
+    use pyo3::types::PyDict;
 
     #[test]
     fn background_executor_is_a_shared_singleton() {
         let first: &'static BackgroundExecutor = rt();
         let second: &'static BackgroundExecutor = rt();
         assert!(std::ptr::eq(first, second));
+    }
+
+    /// Finishes `output` through `block_on_pumping` with one queued event that
+    /// only the drain after completion can deliver, to a Python callback that
+    /// always raises. Also returns how many events reached the callback.
+    fn finish_with_late_failing_callback(
+        output: Result<i32, &'static str>,
+    ) -> (PyResult<Result<i32, &'static str>>, usize) {
+        Python::initialize();
+        let callback = Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                c"def on_progress(event):\n    raise RuntimeError('progress callback failed')",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            locals.get_item("on_progress").unwrap().unwrap().unbind()
+        });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // The event is queued in the same poll that completes the future.
+        let future = async move {
+            sender.send("start").unwrap();
+            output
+        };
+
+        let mut delivered = 0;
+        let result = rt().block_on_pumping(None, future, || {
+            while let Ok(event) = receiver.try_recv() {
+                delivered += 1;
+                Python::attach(|py| callback.call1(py, (event,)))?;
+            }
+            Ok(())
+        });
+        (result, delivered)
+    }
+
+    #[test]
+    fn block_on_pumping_late_callback_error_after_success_depends_on_python_version() {
+        let (result, delivered) = finish_with_late_failing_callback(Ok(42));
+
+        assert_eq!(delivered, 1);
+        Python::attach(|py| {
+            if py.version_info() >= (3, 14) {
+                let err = result.unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py));
+                assert_eq!(err.value(py).to_string(), "progress callback failed");
+            } else {
+                assert_eq!(result.unwrap(), Ok(42));
+            }
+        });
+    }
+
+    #[test]
+    fn block_on_pumping_late_callback_error_keeps_operation_error() {
+        let (result, delivered) = finish_with_late_failing_callback(Err("commit failed"));
+
+        assert_eq!(delivered, 1);
+        assert_eq!(result.unwrap(), Err("commit failed"));
     }
 }

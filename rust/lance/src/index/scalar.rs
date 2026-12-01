@@ -15,8 +15,10 @@ pub(crate) mod minhash_lsh;
 pub(crate) mod ngram;
 #[cfg(feature = "geo")]
 pub(crate) mod rtree;
+pub(crate) mod segment_merge;
 pub(crate) mod zonemap;
 
+use super::field_dependencies::input_field_ids;
 use super::frag_reuse::ResolvedRemapping;
 pub use inverted::{load_segment_details, load_segment_params, load_segments};
 
@@ -29,6 +31,7 @@ use uuid::Uuid;
 use crate::index::DatasetIndexExt;
 use crate::index::create::CreateIndexBuilder;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::vector::details::is_vector_details_type;
 use crate::session::index_caches::ProstAny;
 use crate::{
     Dataset,
@@ -48,23 +51,31 @@ use lance_core::utils::tracing::{IO_TYPE_OPEN_SCALAR, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::LanceExecutionOptions;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
-use lance_index::pb::VectorIndexDetails;
+use lance_index::pb::{
+    BloomFilterIndexDetails, FmIndexDetails, MinHashLshIndexDetails, RTreeIndexDetails,
+};
 use lance_index::pbold::{
     BTreeIndexDetails, BitmapIndexDetails, InvertedIndexDetails, LabelListIndexDetails,
+    NGramIndexDetails, ZoneMapIndexDetails,
 };
 use lance_index::progress::IndexBuildProgress;
 use lance_index::registry::IndexPluginRegistry;
 use lance_index::scalar::IndexStore;
+use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
+use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_index::scalar::inverted::builder::resolve_num_workers;
+use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{InvertedIndex, METADATA_FILE};
 use lance_index::scalar::label_list::{
     LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_NULLS_MIN_VERSION,
 };
+use lance_index::scalar::minhash_lsh::is_minhash_details_type;
+use lance_index::scalar::ngram::POSTINGS_FILENAME;
 use lance_index::scalar::registry::{
     ScalarIndexCacheKey, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
     VALUE_COLUMN_NAME,
 };
-use lance_index::scalar::zonemap::ZoneMapIndexBuilderParams;
+use lance_index::scalar::zonemap::{ZONEMAP_INDEX_FILENAME, ZoneMapIndexBuilderParams};
 use lance_index::scalar::{BuiltinIndexType, CreatedIndex, InvertedIndexParams};
 use lance_index::scalar::{
     ScalarIndex, ScalarIndexParams, bitmap::BITMAP_LOOKUP_NAME, inverted::INVERT_LIST_FILE,
@@ -73,7 +84,7 @@ use lance_index::scalar::{
 use lance_index::{IndexCriteria, IndexType};
 use lance_table::format::{Fragment, IndexMetadata};
 use log::info;
-use prost::{Message, Name};
+use prost::Message;
 use tracing::instrument;
 
 // Log an update every TRAINING_UPDATE_FREQ million rows processed
@@ -262,6 +273,16 @@ pub(crate) async fn scan_training_data(
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
 }
 
+/// Rows in any order satisfy a trainer that accepts unordered input; the id
+/// columns must match exactly because they are part of the stream's schema.
+fn preprocessed_criteria_satisfy(declared: &TrainingCriteria, required: &TrainingCriteria) -> bool {
+    let ordering_ok =
+        required.ordering == TrainingOrdering::None || declared.ordering == required.ordering;
+    ordering_ok
+        && declared.needs_row_ids == required.needs_row_ids
+        && declared.needs_row_addrs == required.needs_row_addrs
+}
+
 pub(crate) async fn load_training_data(
     dataset: &Dataset,
     column: &str,
@@ -329,6 +350,7 @@ pub(crate) async fn load_fts_training_data(
     let mut dataset = dataset.clone();
     Arc::make_mut(
         dataset
+            .table_state
             .file_reader_options
             .get_or_insert_with(Default::default),
     )
@@ -382,45 +404,39 @@ pub(crate) static SCALAR_INDEX_PLUGIN_REGISTRY: LazyLock<Arc<IndexPluginRegistry
         IndexPluginRegistry::with_default_plugins()
     });
 
+/// Registered scalar aliases share one identity. Details outside the scalar
+/// registry retain their original URL as their identity.
+pub(super) fn index_details_type_matches(left: &str, right: &str) -> bool {
+    left == right
+        || SCALAR_INDEX_PLUGIN_REGISTRY
+            .canonical_details_type_name(left)
+            .is_some_and(|name| {
+                SCALAR_INDEX_PLUGIN_REGISTRY.canonical_details_type_name(right) == Some(name)
+            })
+}
+
 pub struct IndexDetails(pub Arc<prost_types::Any>);
 
 impl IndexDetails {
     /// Returns true if the index is a vector index
     pub fn is_vector(&self) -> bool {
-        self.0.type_url.ends_with("VectorIndexDetails")
+        is_vector_details_type(&self.0.type_url)
     }
 
     /// Returns true if the index supports FTS
     pub fn supports_fts(&self) -> bool {
         // In the future this may need to change if we want FTS indices to be pluggable
-        self.0.type_url.ends_with("InvertedIndexDetails")
+        is_inverted_details_type(&self.0.type_url)
     }
 
     /// Returns true if the index supports MinHash similarity search
     pub fn supports_minhash(&self) -> bool {
-        self.0.type_url.ends_with("MinHashLshIndexDetails")
+        is_minhash_details_type(&self.0.type_url)
     }
 
     /// Returns the plugin for the index
     pub fn get_plugin(&self) -> Result<&dyn ScalarIndexPlugin> {
         SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(self.0.as_ref())
-    }
-
-    /// Returns whether this build has a reader for the complete declared type.
-    pub(crate) fn has_reader(&self) -> bool {
-        let Some((_, details_type_name)) = self.0.type_url.rsplit_once('/') else {
-            return false;
-        };
-        if details_type_name.is_empty() || details_type_name.starts_with('.') {
-            return false;
-        }
-
-        details_type_name.eq_ignore_ascii_case(&VectorIndexDetails::full_name())
-            // MemWAL flush briefly wrote this pre-`pb` package name. Keep that
-            // exact historical native identity readable without accepting any
-            // other message that merely shares the VectorIndexDetails suffix.
-            || details_type_name.eq_ignore_ascii_case("lance.index.VectorIndexDetails")
-            || SCALAR_INDEX_PLUGIN_REGISTRY.supports_details(self.0.as_ref())
     }
 
     /// Returns the index version
@@ -582,8 +598,7 @@ pub(super) async fn build_scalar_index(
                     .data_type()
             })
             .unwrap_or_else(|| field.data_type().clone());
-        progress.stage_start("load_data", None, "rows").await?;
-        let created = zonemap::build_segment_with_seeds(
+        return zonemap::build_segment_with_seeds(
             dataset,
             column,
             zone_map_params,
@@ -591,17 +606,16 @@ pub(super) async fn build_scalar_index(
             fragment_ids,
             training_request.criteria(),
             &index_store,
+            progress.as_ref(),
         )
-        .await?;
-        progress.stage_complete("load_data").await?;
-        return Ok(created);
+        .await;
     }
 
     progress.stage_start("load_data", None, "rows").await?;
     let training_data = match (preprocessed_data, resolved_fts_field.as_ref()) {
         (Some((preprocessed_data, declared)), _) => {
             let required = training_request.criteria();
-            if declared != *required {
+            if !preprocessed_criteria_satisfy(&declared, required) {
                 return Err(Error::invalid_input(format!(
                     "preprocessed data for index type '{}' is {declared:?}, but it trains from \
                      {required:?}",
@@ -771,7 +785,7 @@ pub async fn fetch_index_details(
         None => infer_scalar_index_details(dataset, column, index).await?,
     };
 
-    if index_details.type_url.ends_with("InvertedIndexDetails") {
+    if is_inverted_details_type(&index_details.type_url) {
         let details =
             InvertedIndexDetails::decode(index_details.value.as_slice()).map_err(|err| {
                 Error::io(format!(
@@ -833,14 +847,19 @@ pub async fn load_scalar_segment_params(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<ScalarIndexParams> {
-    let field_id = segment.keyed_field().ok_or_else(|| {
-        Error::invalid_input(format!(
-            "Scalar index {} ({}) must have one keyed field, got {:?}",
-            segment.name,
-            segment.uuid,
-            segment.keyed_fields()
-        ))
-    })?;
+    let inputs = input_field_ids(segment)?;
+    let field_id = inputs
+        .first()
+        .copied()
+        .filter(|_| inputs.len() == 1)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Scalar index {} ({}) must have one keyed field, got {:?}",
+                segment.name,
+                segment.uuid,
+                segment.keyed_fields()
+            ))
+        })?;
     let column = dataset.schema().field_path(field_id)?;
     let details = IndexDetails(fetch_index_details(dataset, &column, segment).await?);
     if details.is_vector() {
@@ -931,6 +950,20 @@ pub(crate) async fn open_scalar_index_with_plan(
     purpose: super::frag_reuse::OpenPurpose,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
+    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
+        dataset, index, staged, purpose, metrics,
+    )
+    .await?;
+    open_scalar_index_with_remapping(dataset, column, index, resolved, metrics).await
+}
+
+pub(super) async fn open_scalar_index_with_remapping(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    resolved: Option<(Uuid, ResolvedRemapping)>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
     let index_uuid = index.uuid;
     let index_store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, index).await?);
 
@@ -940,10 +973,6 @@ pub(crate) async fn open_scalar_index_with_plan(
     }
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(index_details.as_ref())?;
 
-    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
-        dataset, index, staged, purpose, metrics,
-    )
-    .await?;
     let cache_id = super::frag_reuse::fri_cache_id(&resolved);
     let index_cache =
         super::frag_reuse::scoped_index_cache(dataset, &resolved).for_index(&index.uuid, cache_id);
@@ -1072,19 +1101,32 @@ pub(crate) async fn infer_scalar_index_details(
     let index_dir = dataset
         .indice_files_dir(index)?
         .join(index.uuid.to_string());
-    let col = dataset
-        .schema()
-        .field(column)
-        .ok_or(Error::internal(format!(
-            "Index refers to column {} which does not exist in dataset schema",
-            column
-        )))?;
+    let col = index
+        .keyed_field()
+        .and_then(|id| dataset.schema().field_by_id(id))
+        .or_else(|| dataset.schema().field(column))
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "Index refers to column {} which does not exist in dataset schema",
+                column
+            ))
+        })?;
 
-    let bitmap_page_lookup = index_dir.clone().join(BITMAP_LOOKUP_NAME);
-    let inverted_list_lookup = index_dir.clone().join(METADATA_FILE);
-    let legacy_inverted_list_lookup = index_dir.clone().join(INVERT_LIST_FILE);
     let object_store = dataset.object_store_for_index(index).await?;
-    let index_details = if object_store.exists(&inverted_list_lookup).await? {
+    let has_index_file = |file_name: &'static str| {
+        let index_dir = index_dir.clone();
+        let object_store = &object_store;
+        async move {
+            if let Some(files) = index.files.as_ref()
+                && !files.is_empty()
+            {
+                return Ok::<bool, Error>(files.iter().any(|f| f.path == file_name));
+            }
+            object_store.exists(&index_dir.join(file_name)).await
+        }
+    };
+
+    let index_details = if has_index_file(METADATA_FILE).await? {
         // Try to infer inverted index details from metadata file to capture with_position and other params
         // Fall back to defaults if anything goes wrong
         let default_details = prost_types::Any::from_msg(&InvertedIndexDetails::default()).unwrap();
@@ -1099,12 +1141,31 @@ pub(crate) async fn infer_scalar_index_details(
             Some(prost_types::Any::from_msg(&details).unwrap())
         };
         parse_params().await.unwrap_or(default_details)
-    } else if object_store.exists(&legacy_inverted_list_lookup).await? {
+    } else if has_index_file(INVERT_LIST_FILE).await? {
         prost_types::Any::from_msg(&InvertedIndexDetails::default()).unwrap()
     } else if let DataType::List(_) | DataType::LargeList(_) = col.data_type() {
         prost_types::Any::from_msg(&LabelListIndexDetails::default()).unwrap()
-    } else if object_store.exists(&bitmap_page_lookup).await? {
+    } else if has_index_file(BITMAP_LOOKUP_NAME).await? {
         prost_types::Any::from_msg(&BitmapIndexDetails::default()).unwrap()
+    } else if has_index_file(BTREE_LOOKUP_NAME).await? {
+        prost_types::Any::from_msg(&BTreeIndexDetails::default()).unwrap()
+    } else if has_index_file(ZONEMAP_INDEX_FILENAME).await? {
+        prost_types::Any::from_msg(&ZoneMapIndexDetails::default()).unwrap()
+    } else if has_index_file(BLOOMFILTER_FILENAME).await? {
+        prost_types::Any::from_msg(&BloomFilterIndexDetails::default()).unwrap()
+    } else if has_index_file(POSTINGS_FILENAME).await? {
+        prost_types::Any::from_msg(&NGramIndexDetails::default()).unwrap()
+    } else if has_index_file("signatures.lance").await? || has_index_file("bands.lance").await? {
+        prost_types::Any::from_msg(&MinHashLshIndexDetails::default()).unwrap()
+    } else if index
+        .files
+        .as_ref()
+        .is_some_and(|files| files.iter().any(|f| f.path.ends_with("_fm.lance")))
+        || has_index_file("part_0_fm.lance").await?
+    {
+        prost_types::Any::from_msg(&FmIndexDetails::default()).unwrap()
+    } else if has_index_file("nulls.lance").await? {
+        prost_types::Any::from_msg(&RTreeIndexDetails::default()).unwrap()
     } else {
         prost_types::Any::from_msg(&BTreeIndexDetails::default()).unwrap()
     };
@@ -1133,15 +1194,14 @@ pub fn index_matches_criteria(
     }
 
     if let Some(for_column) = criteria.for_column {
-        // A covered index lists its carried columns in `fields` too. Only the
-        // keyed prefix decides which column this index answers for, and there
-        // must be exactly one of it.
-        if index.keyed_field().is_none() {
+        // Carried columns and additional dependencies do not add query inputs.
+        // An index whose declaration does not resolve answers for no column.
+        if !input_field_ids(index).is_ok_and(|inputs| inputs.len() == 1) {
             return Ok(false);
         }
         if fields.len() != 1 {
-            // Callers must resolve `fields` from the keyed prefix alone. A caller
-            // that passes all of `index.fields` -- carried columns included --
+            // Callers must resolve `fields` from the query inputs alone. A caller
+            // that passes all of `index.fields` -- dependencies included --
             // lands here for every covered index and silently gets "no match"
             // rather than an error, which is how `describe_indices` came to omit
             // them.
@@ -1150,7 +1210,7 @@ pub fn index_matches_criteria(
         let is_fts_index = index
             .index_details
             .as_ref()
-            .is_some_and(|details| details.type_url.ends_with("InvertedIndexDetails"));
+            .is_some_and(|details| is_inverted_details_type(&details.type_url));
         if criteria.must_support_fts && is_fts_index {
             let requested_granularity = criteria
                 .fts_document_granularity
@@ -1198,6 +1258,20 @@ pub fn index_matches_criteria(
                 index.name,
                 index.fields.first().unwrap_or(&0),
             ).into()));
+        }
+
+        // An index on a list column written before index details were stored
+        // can be a LABEL_LIST index, which answers list membership and not
+        // equality on the whole list, so it cannot serve an exact equality join.
+        if criteria.must_support_exact_equality
+            && fields.iter().any(|field| {
+                matches!(
+                    field.data_type(),
+                    DataType::List(_) | DataType::LargeList(_)
+                )
+            })
+        {
+            return Ok(false);
         }
 
         // If we don't have details then allow it for backwards compatibility
@@ -1351,34 +1425,6 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
-        }
-    }
-
-    #[test]
-    fn test_has_reader_matches_complete_type_name_case_insensitively() {
-        let has_reader = |type_url: &str| {
-            IndexDetails(Arc::new(prost_types::Any {
-                type_url: type_url.to_string(),
-                value: Vec::new(),
-            }))
-            .has_reader()
-        };
-
-        for type_url in [
-            "/lance.index.pb.VectorIndexDetails",
-            "type.googleapis.com/LANCE.INDEX.PB.VECTORINDEXDETAILS",
-            "type.googleapis.com/lance.index.VectorIndexDetails",
-            "type.googleapis.com/LANCE.TABLE.BTREEINDEXDETAILS",
-        ] {
-            assert!(has_reader(type_url), "expected a reader for {type_url}");
-        }
-
-        for type_url in [
-            "type.googleapis.com/example.MyVectorIndexDetails",
-            "type.googleapis.com/example.BTreeIndexDetails",
-            "VectorIndexDetails",
-        ] {
-            assert!(!has_reader(type_url), "unexpected reader for {type_url}");
         }
     }
 
@@ -1873,11 +1919,12 @@ mod tests {
             .await
             .unwrap();
         if let Some(byte_target) = byte_target {
-            dataset.file_reader_options = Some(Arc::new(lance_file::reader::FileReaderOptions {
-                batch_size_bytes: Some(byte_target),
-                read_chunk_size: 1024 * 1024,
-                ..Default::default()
-            }));
+            dataset.table_state.file_reader_options =
+                Some(Arc::new(lance_file::reader::FileReaderOptions {
+                    batch_size_bytes: Some(byte_target),
+                    read_chunk_size: 1024 * 1024,
+                    ..Default::default()
+                }));
         }
         assert!(largest_original_batch(&dataset).await >= 40);
         let params = InvertedIndexParams::default().num_workers(workers);
@@ -1909,10 +1956,10 @@ mod tests {
         assert_eq!(batch_rows.iter().sum::<usize>(), 80);
         if byte_target.is_none() {
             assert!(batch_rows.iter().all(|&rows| rows < 40), "{batch_rows:?}");
-            assert!(dataset.file_reader_options.is_none());
+            assert!(dataset.table_state.file_reader_options.is_none());
         } else {
             assert!(batch_rows.iter().any(|&rows| rows >= 40), "{batch_rows:?}");
-            let options = dataset.file_reader_options.as_ref().unwrap();
+            let options = dataset.table_state.file_reader_options.as_ref().unwrap();
             assert_eq!(options.batch_size_bytes, byte_target);
             assert_eq!(options.read_chunk_size, 1024 * 1024);
         }
@@ -3194,5 +3241,89 @@ mod tests {
             "deleted fragment rows (id 10-19) must not appear after index update; got: {:?}",
             ids
         );
+    }
+
+    #[tokio::test]
+    async fn test_infer_scalar_index_details_for_builtin_types() {
+        use arrow::datatypes::Int32Type;
+        use lance_datagen::{ByteCount, array};
+        use lance_index::IndexType;
+        use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+
+        let mut ds = lance_datagen::gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("text", array::rand_utf8(ByteCount::from(12), false))
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(16))
+            .await
+            .unwrap();
+
+        let cases = [
+            (
+                "id",
+                "btree_idx",
+                ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                "/lance.table.BTreeIndexDetails",
+            ),
+            (
+                "id",
+                "bitmap_idx",
+                ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                "/lance.table.BitmapIndexDetails",
+            ),
+            (
+                "id",
+                "zonemap_idx",
+                ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+                "/lance.table.ZoneMapIndexDetails",
+            ),
+            (
+                "id",
+                "bloom_idx",
+                ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter),
+                "/lance.index.pb.BloomFilterIndexDetails",
+            ),
+            (
+                "text",
+                "ngram_idx",
+                ScalarIndexParams::for_builtin(BuiltinIndexType::NGram),
+                "/lance.table.NGramIndexDetails",
+            ),
+        ];
+
+        for (col, idx_name, params, expected_type_url) in cases {
+            ds.create_index(
+                &[col],
+                IndexType::Scalar,
+                Some(idx_name.to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+
+            let mut idx = ds
+                .load_indices_by_name(idx_name)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            idx.index_details = None;
+
+            // 1. Infer using `idx.files` when present
+            let inferred = super::infer_scalar_index_details(&ds, col, &idx)
+                .await
+                .unwrap();
+            assert_eq!(inferred.type_url, expected_type_url);
+
+            // 2. Infer via object store fallback when `idx.files` is absent (new UUID to bypass cache)
+            let mut idx_no_files = idx.clone();
+            idx_no_files.files = None;
+            ds.index_cache.clear().await;
+            let inferred_no_files = super::infer_scalar_index_details(&ds, col, &idx_no_files)
+                .await
+                .unwrap();
+            assert_eq!(inferred_no_files.type_url, expected_type_url);
+        }
     }
 }

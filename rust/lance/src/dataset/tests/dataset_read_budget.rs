@@ -370,18 +370,26 @@ async fn test_budgeted_reads_match_unbudgeted(
     let dir = TempStrDir::default();
     let rows = write(&dir, version, shape, 4, None).await;
     let unbudgeted = open(&dir, None).await;
-    unbudgeted.object_store.io_stats_incremental();
+    unbudgeted.table_state.object_store.io_stats_incremental();
     let expected = read_all(&unbudgeted, 1024, rows).await;
-    let requests = unbudgeted.object_store.io_stats_incremental().read_iops;
+    let requests = unbudgeted
+        .table_state
+        .object_store
+        .io_stats_incremental()
+        .read_iops;
     let dataset = open(&dir, Some(limit)).await;
     let budget = dataset.session.read_budget().unwrap();
     within(300, async {
         if limit == u64::MAX {
             // Read first, so caches are as cold as for the unbudgeted read.
-            dataset.object_store.io_stats_incremental();
+            dataset.table_state.object_store.io_stats_incremental();
             assert_eq!(read_all(&dataset, 1024, rows).await, expected);
             assert_eq!(
-                dataset.object_store.io_stats_incremental().read_iops,
+                dataset
+                    .table_state
+                    .object_store
+                    .io_stats_incremental()
+                    .read_iops,
                 requests,
                 "a budget that never binds added requests"
             );
@@ -807,7 +815,7 @@ async fn test_estimate_covers_bytes_read(
             .open(&schema, FragReadConfig::default())
             .await
             .unwrap();
-        dataset.object_store.io_stats_incremental();
+        dataset.table_state.object_store.io_stats_incremental();
         let estimate = reader
             .estimate_read(ranges.clone().into())
             .await
@@ -815,7 +823,11 @@ async fn test_estimate_covers_bytes_read(
             .bytes as f64;
         // Estimates come from metadata the reader already holds.
         assert_eq!(
-            dataset.object_store.io_stats_incremental().read_iops,
+            dataset
+                .table_state
+                .object_store
+                .io_stats_incremental()
+                .read_iops,
             0,
             "{name}: estimating issued reads"
         );
@@ -827,7 +839,11 @@ async fn test_estimate_covers_bytes_read(
             .try_collect()
             .await
             .unwrap();
-        let read = dataset.object_store.io_stats_incremental().read_bytes as f64;
+        let read = dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_bytes as f64;
         assert!(
             read <= 1.5 * estimate,
             "{name}: reads {read} bytes but estimates {estimate}"

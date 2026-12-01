@@ -8,10 +8,12 @@ pub(crate) mod clustering;
 mod encoded_fragments;
 mod fragment;
 mod index;
+pub mod index_seed;
 pub mod key_existence;
 mod manifest;
 pub mod overlay;
 mod row_ids;
+pub mod storage_contract;
 mod transaction;
 
 pub use crate::rowids::version::{
@@ -23,8 +25,8 @@ pub use clustering::{
 };
 pub use fragment::*;
 pub use index::{
-    IndexFile, IndexMetadata, index_details_are_row_addrs, index_metadata_codec,
-    list_index_files_with_sizes,
+    IndexDetailsType, IndexFile, IndexMetadata, index_details_are_row_addrs,
+    index_details_type_name, index_metadata_codec, list_index_files_with_sizes,
 };
 
 pub(crate) use manifest::pb_manifest_without_fragments;

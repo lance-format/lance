@@ -4,8 +4,8 @@
 //! Compaction tests for the frag reuse contract area.
 
 use super::*;
-use crate::dataset::optimize::commit::reserve_fragment_ids;
-use crate::dataset::optimize::execution::{can_use_binary_copy, live_row_addrs};
+use lance_table_runtime::optimize::commit::reserve_fragment_ids;
+use lance_table_runtime::optimize::execution::live_row_addrs;
 
 // Regression test for https://github.com/lancedb/lance/issues/6161
 // When FragReuseIndexDetails exceeds 204800 bytes it is written to an external
@@ -479,6 +479,104 @@ async fn test_eager_remap_refuses_undrained_fri_over_address_domain_index(
         .unwrap();
     assert_answers(&dataset).await;
 }
+/// A repack-only run remaps no index, so an undrained FRI doesn't refuse
+/// it, and the FRI still resolves the btree's stale addresses after it. Under
+/// `CompactionScope::All` the run is repack-only because the one fragment left
+/// has no rewrite to plan.
+#[rstest]
+#[case::stable_row_ids(true, CompactionScope::RepackColumns)]
+#[case::row_addresses(false, CompactionScope::RepackColumns)]
+#[case::stable_row_ids_any_scope(true, CompactionScope::All)]
+#[case::row_addresses_any_scope(false, CompactionScope::All)]
+#[tokio::test]
+async fn test_undrained_fri_allows_a_repack_only_plan(
+    #[case] enable_stable_row_ids: bool,
+    #[case] scope: CompactionScope,
+) {
+    let mut dataset = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_dataset_with_params(
+            "memory://",
+            FragmentCount::from(5),
+            FragmentRowCount::from(10),
+            Some(WriteParams {
+                enable_stable_row_ids,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 1_000,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .add_columns(
+            crate::dataset::NewColumnTransform::SqlExpressions(vec![("d".into(), "i + 1".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let fragment_ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
+    assert_eq!(fragment_ids.len(), 1);
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            scope,
+            max_data_files_per_fragment: Some(1),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        dataset.fragments().iter().map(|f| f.id).collect::<Vec<_>>(),
+        fragment_ids
+    );
+    assert!(
+        dataset
+            .fragments()
+            .iter()
+            .all(|fragment| fragment.files.len() == 1)
+    );
+    assert!(
+        !dataset
+            .frag_reuse_index()
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    // Answered through the btree, whose stale addresses only the FRI
+    // translates.
+    let mut scanner = dataset.scan();
+    scanner.filter("i = 7").unwrap();
+    let plan = scanner.explain_plan(true).await.unwrap();
+    assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+    assert_eq!(dataset.count_rows(Some("i = 7".into())).await.unwrap(), 1);
+}
 /// A table whose only index can never consume an eager remap (ZoneMap
 /// always reports `RemapResult::Drop`) still has to honor row-address
 /// moves its tasks recorded under `defer_index_remap` at plan/execution
@@ -550,11 +648,7 @@ async fn test_recording_refuses_moves_it_cannot_pair() {
     fragments.reverse();
     let error = rewrite_files(
         Cow::Borrowed(&dataset),
-        TaskData {
-            fragments: fragments.clone(),
-            output_clustering_id: None,
-            output_metadata: HashMap::new(),
-        },
+        TaskData::rewrite_fragments(fragments.clone()),
         &options,
     )
     .await
@@ -568,7 +662,7 @@ async fn test_recording_refuses_moves_it_cannot_pair() {
     fragments.reverse();
     let mut rewritten = fragments.clone();
     rewritten[0].physical_rows = Some(9);
-    let error = live_row_addrs(&dataset, &fragments, &rewritten)
+    let error = live_row_addrs(&dataset.table_view().to_table(), &fragments, &rewritten)
         .await
         .unwrap_err();
     assert!(
@@ -686,9 +780,13 @@ async fn test_defer_index_remap() {
             .iter_mut()
             .flat_map(|r| r.new_fragments.iter_mut())
             .collect();
-        reserve_fragment_ids(&dataset2, frags.into_iter())
-            .await
-            .unwrap();
+        reserve_fragment_ids(
+            &dataset2.table_view().to_table(),
+            frags.into_iter(),
+            &LanceCompactionHooks::new(&dataset2, None).runtime(),
+        )
+        .await
+        .unwrap();
     }
 
     // Build expected values by transposing using the immediate results
@@ -1836,9 +1934,9 @@ async fn test_deferred_compaction_writes_reuse_details_once(
         .await
         .unwrap();
     let dirs_before = reuse_details_dirs(dir.as_str());
-    dataset.object_store.io_stats_incremental();
+    dataset.table_state.object_store.io_stats_incremental();
     commit_one(&mut dataset, result, &options).await.unwrap();
-    let stats = dataset.object_store.io_stats_incremental();
+    let stats = dataset.table_state.object_store.io_stats_incremental();
 
     assert_eq!(reuse_details_requests(&stats, "put"), 1);
     // With a cache, only the stored history is read, once.
@@ -1986,7 +2084,7 @@ async fn test_deferred_compaction_rechecks_the_reuse_history_on_every_attempt(
     )
     .await;
     let handler = Arc::new(RaceBeforeRewrite::default());
-    dataset.commit_handler = handler.clone();
+    dataset.table_state.commit_handler = handler.clone();
     let before = values_by_address(&dataset).await;
     let options = deferred_compaction_excluding(&[2, 3, 4, 5]);
     let result = plan_one_task(&dataset, &options).await;
@@ -2549,7 +2647,7 @@ async fn test_first_recorded_compaction_rebases_over_an_unrecorded_rewrite() {
     let dir = TempStrDir::default();
     let mut dataset = stable_row_id_dataset(dir.as_str(), 4).await;
     let handler = Arc::new(RaceBeforeRewrite::default());
-    dataset.commit_handler = handler.clone();
+    dataset.table_state.commit_handler = handler.clone();
     let before = rows_by_addr(&dataset).await;
     let options = deferred_compaction_excluding(&[]);
     let result = execute_first_fragment_pair(&dataset, &options).await;
@@ -2571,7 +2669,7 @@ async fn test_unrecorded_compaction_rebases_over_the_first_recording() {
     let dir = TempStrDir::default();
     let mut dataset = stable_row_id_dataset(dir.as_str(), 4).await;
     let handler = Arc::new(RaceBeforeRewrite::default());
-    dataset.commit_handler = handler.clone();
+    dataset.table_state.commit_handler = handler.clone();
     let before = rows_by_addr(&dataset).await;
     let options = eager_compaction_excluding(&[]);
     let result = execute_first_fragment_pair(&dataset, &options).await;
@@ -2803,6 +2901,59 @@ async fn test_defer_index_remap_rejected_while_row_id_index_present() {
     assert!(matches!(compact_err, Error::InvalidInput { .. }));
     assert_eq!(dataset.manifest.version, version_before);
     assert_eq!(zonemap_coverage(&dataset).await.len(), 3);
+}
+/// A repack-only run records no row-address moves, so `defer_index_remap`
+/// does not refuse it for an index the moves could not be applied to.
+#[tokio::test]
+async fn test_defer_index_remap_allows_a_repack_only_plan() {
+    let mut dataset = zonemap_stable_row_id_dataset("memory://").await;
+    dataset
+        .create_index(
+            &["cat"],
+            IndexType::Inverted,
+            Some("cat_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            crate::dataset::NewColumnTransform::SqlExpressions(vec![("d".into(), "id + 1".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let fragment_ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
+
+    let options = CompactionOptions {
+        defer_index_remap: true,
+        scope: CompactionScope::RepackColumns,
+        max_data_files_per_fragment: Some(1),
+        ..Default::default()
+    };
+    let plan = plan_compaction(&dataset, &options).await.unwrap();
+    assert_eq!(plan.num_tasks(), fragment_ids.len());
+    compact_files(&mut dataset, options, None).await.unwrap();
+
+    assert_eq!(
+        dataset.fragments().iter().map(|f| f.id).collect::<Vec<_>>(),
+        fragment_ids
+    );
+    assert!(
+        dataset
+            .fragments()
+            .iter()
+            .all(|fragment| fragment.files.len() == 1)
+    );
+    assert!(
+        dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 /// The mirror image: once an FRI is live, a row-id-domain index cannot be
 /// added, because the FRI would be applied to it on load.
@@ -3070,8 +3221,10 @@ async fn test_row_id_index_creation_racing_defer_index_remap_disjoint_coverage()
              row-id-domain index(es) {row_id_indices:?} (create returned {result:?})"
     );
 }
-/// The commits use `RenameCommitHandler` so that how the rebase sees the first
-/// one does not depend on the platform.
+/// The commits use `RenameCommitHandler`, which reports the published
+/// manifest's e_tag, so a shared session caches the first commit under the key
+/// the rebase lists. A separate session still exercises the decoded inline
+/// transaction.
 #[rstest]
 #[tokio::test]
 async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
@@ -3081,11 +3234,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
     #[values(IndexType::Inverted, IndexType::ZoneMap)] index_type: IndexType,
     #[values(false, true)] index_commits_first: bool,
     #[values(false, true)] is_disjoint: bool,
-    #[values(
-        FirstCommitSeenAs::InMemory,
-        FirstCommitSeenAs::InlineTransaction,
-        FirstCommitSeenAs::SeparateSession
-    )]
+    #[values(FirstCommitSeenAs::InMemory, FirstCommitSeenAs::SeparateSession)]
     first_commit_seen_as: FirstCommitSeenAs,
 ) {
     let is_in_memory = first_commit_seen_as == FirstCommitSeenAs::InMemory;
@@ -3099,12 +3248,12 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
     };
     let dir = TempStrDir::default();
     let mut dataset = stable_row_id_dataset(dir.as_str(), 3).await;
-    dataset.commit_handler = Arc::new(RenameCommitHandler);
+    dataset.table_state.commit_handler = Arc::new(RenameCommitHandler);
     dataset.delete("i IN (1, 2)").await.unwrap();
     let before = rows_by_addr(&dataset).await;
     let mut other = if is_separate_session {
         let mut other = Dataset::open(dir.as_str()).await.unwrap();
-        other.commit_handler = Arc::new(RenameCommitHandler);
+        other.table_state.commit_handler = Arc::new(RenameCommitHandler);
         other
     } else {
         dataset.clone()
@@ -3149,22 +3298,29 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         let index_key = TransactionKey {
             version: other.version().version,
         };
-        let committed_index = dataset.metadata_cache.get_with_key(&index_key).await;
+        let committed_index = dataset
+            .table_state
+            .metadata_cache
+            .get_with_key(&index_key)
+            .await;
         if is_separate_session {
             assert!(committed_index.is_none());
         } else {
             assert!(committed_index.is_some());
-            let listed = uncached_listed_manifest(&dataset, index_key.version).await;
-            if is_in_memory {
-                let listed_key = ManifestKey {
-                    version: listed.version,
-                    e_tag: listed.e_tag.as_deref(),
-                };
+            let listed = listed_manifest(&dataset, index_key.version).await;
+            let listed_key = ManifestKey {
+                version: listed.version,
+                e_tag: listed.e_tag.as_deref(),
+            };
+            assert!(
                 dataset
+                    .table_state
                     .metadata_cache
-                    .insert_with_key(&listed_key, other.manifest.clone())
-                    .await;
-            }
+                    .get_with_key(&listed_key)
+                    .await
+                    .is_some(),
+                "the published manifest is cached under the listed e_tag"
+            );
         }
         let result = commit_compaction(
             &mut dataset,
@@ -3175,6 +3331,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         .await
         .map(|_| ());
         let seen = dataset
+            .table_state
             .metadata_cache
             .get_with_key(&index_key)
             .await
@@ -3204,7 +3361,11 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         let rewrite_key = TransactionKey {
             version: dataset.version().version,
         };
-        let cached_rewrite = other.metadata_cache.get_with_key(&rewrite_key).await;
+        let cached_rewrite = other
+            .table_state
+            .metadata_cache
+            .get_with_key(&rewrite_key)
+            .await;
         if is_separate_session {
             assert!(cached_rewrite.is_none());
             let from_storage = Dataset::open(dir.as_str())
@@ -3229,20 +3390,24 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
                     ..
                 }
             ));
-            let listed = uncached_listed_manifest(&other, rewrite_key.version).await;
-            if is_in_memory {
-                let listed_key = ManifestKey {
-                    version: listed.version,
-                    e_tag: listed.e_tag.as_deref(),
-                };
+            let listed = listed_manifest(&other, rewrite_key.version).await;
+            let listed_key = ManifestKey {
+                version: listed.version,
+                e_tag: listed.e_tag.as_deref(),
+            };
+            assert!(
                 other
+                    .table_state
                     .metadata_cache
-                    .insert_with_key(&listed_key, dataset.manifest.clone())
-                    .await;
-            }
+                    .get_with_key(&listed_key)
+                    .await
+                    .is_some(),
+                "the published manifest is cached under the listed e_tag"
+            );
         }
         let result = create_index(&mut other).await;
         let seen = other
+            .table_state
             .metadata_cache
             .get_with_key(&rewrite_key)
             .await
@@ -3399,11 +3564,7 @@ async fn test_deferred_compaction_rejects_crossing_an_unsupported_index_boundary
         ..Default::default()
     };
     let task = CompactionTask {
-        task: TaskData {
-            fragments: dataset.fragments().as_ref().clone(),
-            output_clustering_id: None,
-            output_metadata: HashMap::new(),
-        },
+        task: TaskData::rewrite_fragments(dataset.fragments().as_ref().clone()),
         read_version: dataset.manifest.version,
         options: deferred_options.clone(),
     };

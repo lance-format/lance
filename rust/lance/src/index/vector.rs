@@ -8,13 +8,14 @@ use lance_core::utils::{address::RowAddress, row_addr_remap::RowAddrRemap};
 use lance_index::scalar::RowAddrTranslator;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
-use std::{any::Any, collections::HashMap};
+use std::{any::Any, collections::HashMap, fmt::Display};
 
 mod bounded_partition_stream;
 pub mod builder;
 pub mod dedup;
 pub(crate) mod details;
 pub mod hamming;
+pub(super) mod hnsw_statistics;
 pub mod ivf;
 pub mod pq;
 pub mod utils;
@@ -546,6 +547,20 @@ impl VectorIndexParams {
         }
     }
 
+    pub(super) fn validate_quantizer_params(&self) -> Result<()> {
+        let index_type = self.index_type();
+        match (index_type, self.stages.last()) {
+            (IndexType::IvfPq | IndexType::IvfHnswPq, _) => {
+                reject_hamming_metric(index_type, self.metric_type)
+            }
+            (IndexType::IvfRq | IndexType::IvfHnswRq, Some(StageParams::RQ(rq_params))) => {
+                validate_supported_rq_num_bits(rq_params.num_bits)?;
+                reject_hamming_metric(index_type, self.metric_type)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn index_type(&self) -> IndexType {
         let len = self.stages.len();
         match (len, self.stages.get(1), self.stages.last()) {
@@ -561,6 +576,15 @@ impl VectorIndexParams {
             _ => IndexType::Vector,
         }
     }
+}
+
+fn reject_hamming_metric(index_type: impl Display, metric_type: MetricType) -> Result<()> {
+    if metric_type == MetricType::Hamming {
+        return Err(Error::invalid_input(format!(
+            "{index_type} does not support the {metric_type} metric"
+        )));
+    }
+    Ok(())
 }
 
 impl IndexParams for VectorIndexParams {
@@ -767,6 +791,20 @@ async fn prepare_vector_segment_build(
         )));
     };
 
+    // Checked against the index metric: supplied IVF centroids skip IVF
+    // training, and PQ trains with L2 whatever the metric.
+    for stage in stages {
+        match stage {
+            StageParams::Ivf(ivf) => ivf
+                .kmeans_algorithm
+                .validate_metric(params.metric_type, "IVF")?,
+            StageParams::PQ(pq) => pq
+                .kmeans_algorithm
+                .validate_metric(params.metric_type, "PQ")?,
+            _ => {}
+        }
+    }
+
     if ivf_params0.target_partition_size == Some(0) {
         return Err(Error::invalid_input(
             "target_partition_size must be greater than zero",
@@ -789,16 +827,8 @@ async fn prepare_vector_segment_build(
         )));
     }
 
+    params.validate_quantizer_params()?;
     let index_type = params.index_type();
-    if matches!(index_type, IndexType::IvfRq | IndexType::IvfHnswRq) {
-        let Some(StageParams::RQ(rq_params)) = stages.last() else {
-            return Err(Error::index(format!(
-                "{mode}: invalid stages: {:?}",
-                stages
-            )));
-        };
-        validate_supported_rq_num_bits(rq_params.num_bits)?;
-    }
 
     let num_partitions = match (ivf_params0.num_partitions, ivf_params0.centroids.as_ref()) {
         (Some(num_partitions), Some(centroids)) if num_partitions != centroids.len() => {
@@ -897,7 +927,6 @@ pub(crate) async fn build_distributed_vector_index(
         }
 
         let dim = crate::index::vector::utils::get_vector_dim(filtered_dataset.schema(), column)?;
-        let metric_type = params.metric_type;
 
         let pre_codebook = pq_params
             .codebook
@@ -918,16 +947,14 @@ pub(crate) async fn build_distributed_vector_index(
         let codebook_fsl =
             arrow_array::FixedSizeListArray::try_new_from_values(pre_codebook, dim as i32)?;
 
+        // Codes go to the nearest codeword by L2 for every metric, as in the
+        // single-node build; search takes the metric from the index metadata.
         Ok(ProductQuantizer::new(
             pq_params.num_sub_vectors,
             pq_params.num_bits as u32,
             dim,
             codebook_fsl,
-            if metric_type == MetricType::Cosine {
-                MetricType::L2
-            } else {
-                metric_type
-            },
+            MetricType::L2,
         ))
     };
 
@@ -1360,17 +1387,6 @@ async fn build_vector_index_impl(
     )
     .await?;
     let stages = &params.stages;
-
-    // RaBitQ encodes against L2 or dot residuals, and its transform rejects
-    // anything else, but only after the IVF model has been trained on a sample.
-    if matches!(index_type, IndexType::IvfRq | IndexType::IvfHnswRq)
-        && params.metric_type == DistanceType::Hamming
-    {
-        return Err(Error::index(format!(
-            "Build Vector Index: {} does not support the {} metric",
-            index_type, params.metric_type
-        )));
-    }
 
     let explicit_target = ivf_params.target_partition_size;
     let num_partitions = ivf_params.num_partitions.unwrap_or(0);
@@ -2417,7 +2433,7 @@ pub async fn initialize_vector_index(
         ))
     })?;
 
-    let fragment_bitmap = Some(target_dataset.fragment_bitmap.as_ref().clone());
+    let fragment_bitmap = Some(target_dataset.table_state.fragment_bitmap.as_ref().clone());
 
     let new_idx = IndexMetadata {
         uuid: new_uuid,
@@ -2465,6 +2481,7 @@ fn derive_ivf_params(ivf_model: &IvfModel) -> IvfBuildParams {
         streaming_sample_rate: None,
         streaming_coreset_rate: None,
         streaming_refine_passes: 0,
+        kmeans_algorithm: Default::default(),
         precomputed_partitions_file: None,
         precomputed_shuffle_buffers: None,
         shuffle_partition_batches: 1024 * 10, // Default
@@ -2481,6 +2498,7 @@ fn derive_pq_params(pq_quantizer: &ProductQuantizer) -> PQBuildParams {
         num_bits: pq_quantizer.num_bits as usize,
         max_iters: 50,   // Default
         kmeans_redos: 1, // Default
+        kmeans_algorithm: Default::default(),
         codebook: Some(Arc::new(pq_quantizer.codebook.clone())),
         sample_rate: 256, // Default
     }
@@ -2667,6 +2685,7 @@ mod tests {
     use super::*;
     use crate::dataset::{Dataset, WriteParams};
     use crate::index::DatasetIndexExt;
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{
         Array, FixedSizeListArray, Float16Array, Float32Array, Int32Array, RecordBatch,
@@ -2680,6 +2699,7 @@ mod tests {
     use lance_file::writer::FileWriterOptions;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::vector::ivf::builder::IvfBuildParams;
+    use lance_index::vector::kmeans::KMeansAlgorithm;
     use lance_linalg::distance::MetricType;
     use roaring::RoaringTreemap;
 
@@ -2710,11 +2730,11 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.get_fragments().len(), 16);
 
-        dataset.object_store.io_stats_incremental();
+        dataset.table_state.object_store.io_stats_incremental();
         let counted = count_trainable_vectors(&dataset, "vec", ROWS, 256)
             .await
             .unwrap();
-        let bounded_reads = dataset.object_store.io_stats_incremental();
+        let bounded_reads = dataset.table_state.object_store.io_stats_incremental();
         assert!((256..ROWS).contains(&counted), "counted {counted}");
 
         assert_eq!(
@@ -2723,7 +2743,7 @@ mod tests {
                 .unwrap(),
             ROWS
         );
-        let full_reads = dataset.object_store.io_stats_incremental();
+        let full_reads = dataset.table_state.object_store.io_stats_incremental();
         assert!(
             bounded_reads.read_bytes < full_reads.read_bytes / 2,
             "threshold check read {} bytes; full count read {} bytes",
@@ -2800,16 +2820,12 @@ mod tests {
         }
     }
 
-    /// IVF_RQ encodes residuals under L2 or dot; the RQ transform rejects other
-    /// metrics, but only once the IVF model has been trained, so the build spends
-    /// the training pass before failing. Hamming is also contradictory for RQ,
-    /// which requires float vectors while Hamming is a binary-vector metric.
     #[rstest::rstest]
     #[tokio::test]
-    async fn test_build_rejects_hamming_for_rq(#[values(false, true)] with_hnsw: bool) {
-        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
-        use lance_index::vector::bq::RQBuildParams;
-
+    async fn test_build_rejects_hamming_for_rq(
+        #[values(false, true)] with_hnsw: bool,
+        #[values(false, true)] train: bool,
+    ) {
         let dim = 16;
         let mut dataset = lance_datagen::gen_batch()
             .col(
@@ -2829,14 +2845,189 @@ mod tests {
         };
         let index_type = params.index_type();
         let err = dataset
-            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .train(train)
+            .execute_uncommitted()
             .await
             .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert!(
             err.to_string()
                 .contains(&format!("{index_type} does not support the hamming metric")),
             "expected the up-front metric rejection, got: {err}"
         );
+    }
+
+    /// e-means supports only L2 and cosine. Supplied IVF centroids skip IVF
+    /// training, and PQ trains with L2 whatever the metric, so neither trainer
+    /// would see the dot metric unless the build checks it first.
+    #[rstest::rstest]
+    #[case::trained_lloyd(false, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
+    #[case::supplied_lloyd(true, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
+    #[case::trained_emeans(
+        false,
+        KMeansAlgorithm::EMeans(Default::default()),
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("IVF")
+    )]
+    #[case::supplied_emeans(
+        true,
+        KMeansAlgorithm::EMeans(Default::default()),
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("IVF")
+    )]
+    #[case::trained_pq_emeans(
+        false,
+        KMeansAlgorithm::Lloyd,
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("PQ")
+    )]
+    #[case::supplied_pq_emeans(
+        true,
+        KMeansAlgorithm::Lloyd,
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("PQ")
+    )]
+    #[tokio::test]
+    async fn test_build_ivf_pq_checks_kmeans_algorithm_metric(
+        #[case] supply_centroids: bool,
+        #[case] ivf_algorithm: KMeansAlgorithm,
+        #[case] pq_algorithm: KMeansAlgorithm,
+        #[case] rejected_trainer: Option<&str>,
+    ) {
+        let dim = 8;
+        let mut dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(dim)),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(512))
+            .await
+            .unwrap();
+
+        let mut ivf = if supply_centroids {
+            let centroid =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 8]), 8)
+                    .unwrap();
+            IvfBuildParams::try_with_centroids(1, Arc::new(centroid)).unwrap()
+        } else {
+            IvfBuildParams::new(1)
+        };
+        ivf.kmeans_algorithm = ivf_algorithm;
+        let pq = PQBuildParams {
+            num_sub_vectors: 2,
+            num_bits: 4,
+            kmeans_algorithm: pq_algorithm,
+            ..Default::default()
+        };
+        let params = VectorIndexParams::with_ivf_pq_params(MetricType::Dot, ivf, pq);
+        let result = dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await;
+        match rejected_trainer {
+            None => {
+                result.unwrap();
+            }
+            Some(trainer) => {
+                let err = result.unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+                assert!(
+                    err.to_string().contains(&format!(
+                        "{trainer} kmeans_algorithm e-means supports only the l2 and cosine metrics, got dot"
+                    )),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_vector_params_reject_invalid_rq_num_bits() {
+        let params = VectorIndexParams::ivf_rq(1, 0, MetricType::L2);
+        let err = params.validate_quantizer_params().unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("IVF_RQ num_bits"), "{err}");
+    }
+
+    #[rstest::rstest]
+    #[case::ivf_pq(false)]
+    #[case::ivf_hnsw_pq(true)]
+    #[tokio::test]
+    async fn test_pq_index_build_rejects_hamming(#[case] with_hnsw: bool) {
+        const DIM: usize = 8;
+        let mut dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>((DIM as u32).into()),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(16))
+            .await
+            .unwrap();
+        let fragment_id = dataset.get_fragments()[0].id() as u32;
+
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
+        let codebook = Arc::new(Float32Array::from(vec![0.0; 16 * DIM]));
+        let pq = PQBuildParams::with_codebook(2, 4, codebook);
+        let params = if with_hnsw {
+            VectorIndexParams::with_ivf_hnsw_pq_params(
+                MetricType::Hamming,
+                ivf,
+                HnswBuildParams::default(),
+                pq,
+            )
+        } else {
+            VectorIndexParams::with_ivf_pq_params(MetricType::Hamming, ivf, pq)
+        };
+
+        let expected = format!(
+            "{} does not support the hamming metric",
+            params.index_type()
+        );
+        let deferred = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .train(false)
+            .execute_uncommitted()
+            .await
+            .map(|_| ());
+        let whole_table = build_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            noop_progress(),
+        )
+        .await
+        .map(|_| ());
+        let fragment = build_distributed_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            &[fragment_id],
+            noop_progress(),
+        )
+        .await
+        .map(|_| ());
+
+        for (mode, result) in [
+            ("deferred", deferred),
+            ("whole table", whole_table),
+            ("fragment", fragment),
+        ] {
+            let error = result.expect_err(mode);
+            assert!(
+                matches!(error, Error::InvalidInput { .. }),
+                "{mode}: {error:?}"
+            );
+            assert!(error.to_string().contains(&expected), "{mode}: {error}");
+        }
     }
 
     /// A build that was handed its codebook has nothing to fit, so the rows
@@ -3879,6 +4070,7 @@ mod tests {
         let training_path = out_base.clone().join("global_training.idx");
 
         let writer = dataset
+            .table_state
             .object_store
             .as_ref()
             .create(&training_path)

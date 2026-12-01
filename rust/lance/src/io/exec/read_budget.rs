@@ -75,12 +75,11 @@ pub(super) fn split_ranges(ranges: &[Range<u64>], rows_per_chunk: u64) -> Vec<Ve
 }
 
 /// Splits `ranges` of `reader` into chunks of about one `chunk_size` of
-/// memory each, or of whole batches when `keep_batch_size` is set.
+/// memory each.
 pub(super) async fn plan_chunks(
     reader: &FragmentReader,
     ranges: &[Range<u64>],
     batch_size: u32,
-    keep_batch_size: bool,
     chunk_size: &ChunkSize,
 ) -> Result<Vec<ReadChunk>> {
     let estimate = reader.estimate_read(ranges.to_vec().into()).await?;
@@ -91,7 +90,7 @@ pub(super) async fn plan_chunks(
     // Whole batches avoid short batches at chunk ends, but a chunk smaller than
     // one batch is decoded as its own smaller batch rather than rounded up past
     // the target.
-    let rows_per_chunk = if rows_per_chunk >= batch_size || keep_batch_size {
+    let rows_per_chunk = if rows_per_chunk >= batch_size {
         rows_per_chunk.next_multiple_of(batch_size)
     } else {
         rows_per_chunk

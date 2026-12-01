@@ -23,8 +23,8 @@
 //! as one conjunct. Inside an AND, an OR or NOT conjunct reaches the planners
 //! whole.
 //!
-//! The rule reads the filter that [`apply_scalar_indices`] receives, which
-//! [`create_filter_plan`] passes through unchanged. The dataset scanner
+//! The rule reads the filter passed to [`apply_scalar_indices`], after
+//! balancing deep AND/OR regions. The dataset scanner
 //! optimizes the filter with `Planner::optimize_expr` before calling
 //! [`create_filter_plan`], so the root can differ from the one the user wrote.
 //! For example, the optimizer turns `NOT (a = 1 AND b = 2)` into an OR over two
@@ -33,13 +33,13 @@
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher, hash_map::Entry},
+    hash::{Hash, Hasher},
     ops::Bound,
     sync::Arc,
 };
 
 use arrow_schema::{DataType, Field};
-use async_recursion::async_recursion;
 use async_trait::async_trait;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{
@@ -47,21 +47,22 @@ use datafusion_expr::{
     expr::{InList, Like, ScalarFunction},
     utils::{conjunction, split_conjunction},
 };
-use tokio::try_join;
 
 use super::{
     AnyQuery, BloomFilterQuery, LabelListQuery, MetricsCollector, SargableQuery, ScalarIndex,
-    SearchOptions, SearchResult, TextQuery, TokenQuery, label_list::validate_label_list_data_type,
+    TextQuery, TokenQuery, eval::EvaluatedIndexExpr, label_list::validate_label_list_data_type,
 };
 use crate::scalar::inverted::InvertedIndexParams;
 use crate::scalar::inverted::query::try_collect_query_tokens;
 use lance_core::{Error, Result};
 use lance_datafusion_exec::expr::{column_names_in_expr, safe_coerce_scalar};
-use lance_select::{IndexExprResult, NullableIndexExprResult, NullableRowAddrMask};
+use lance_select::{IndexExprResult, MaskDomain, NullableIndexExprResult, RowAddrMask};
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
-const MAX_DEPTH: usize = 500;
+mod filter_depth;
+
+use filter_depth::{MAX_FILTER_DEPTH, normalize_filter};
 
 /// Most index searches that `a = b` / `a != b` between two predicates may
 /// expand to; see [`visit_predicate_equality`].
@@ -103,6 +104,18 @@ pub struct IndexedExpression {
 }
 
 pub trait ScalarQueryParser: std::fmt::Debug + Send + Sync {
+    /// Match positive equality or IN on a projection whose result and index key
+    /// have different representations. The parser must validate the projection
+    /// and every literal together before returning a search.
+    fn visit_projected_equality(
+        &self,
+        _column: &str,
+        _projection: &ScalarFunction,
+        _literals: &[Expr],
+    ) -> Option<IndexedExpression> {
+        None
+    }
+
     /// Visit a between expression
     ///
     /// Returns an IndexedExpression if the index can accelerate between expressions
@@ -208,6 +221,9 @@ pub struct ScalarIndexPlan<'a> {
     /// `needs_recheck` when the index can return [`SearchResult::AtMost`] or
     /// [`SearchResult::AtLeast`], because some scans decide whether to recheck
     /// rows before the search runs.
+    ///
+    /// [`SearchResult::AtMost`]: crate::scalar::SearchResult::AtMost
+    /// [`SearchResult::AtLeast`]: crate::scalar::SearchResult::AtLeast
     pub search: ScalarIndexSearch,
     /// The conjuncts that `search` answers, borrowed from the slice passed to
     /// [`ScalarIndexPlanner::plan`]. Every other conjunct goes on to the
@@ -226,6 +242,7 @@ pub struct ScalarIndexPlan<'a> {
 /// consumes the key residual too, and the search returns
 /// [`SearchResult::Exact`]. The row residual stays unconsumed.
 ///
+/// [`SearchResult::Exact`]: crate::scalar::SearchResult::Exact
 /// [`plan_tuple_predicate`]: crate::scalar::tuple::planner::plan_tuple_predicate
 ///
 /// ```
@@ -446,6 +463,17 @@ impl ScalarQueryParser for MultiQueryParserView<'_> {
 }
 
 impl ScalarQueryParser for MultiQueryParser {
+    fn visit_projected_equality(
+        &self,
+        column: &str,
+        projection: &ScalarFunction,
+        literals: &[Expr],
+    ) -> Option<IndexedExpression> {
+        self.parsers
+            .iter()
+            .find_map(|parser| parser.visit_projected_equality(column, projection, literals))
+    }
+
     fn visit_between(
         &self,
         column: &str,
@@ -1022,6 +1050,11 @@ impl ScalarQueryParser for LabelListQueryParser {
         for idx in 0..list_values.len() {
             scalars.push(ScalarValue::try_from_array(list_values.as_ref(), idx).ok()?);
         }
+        // Coercing the literal to the column's item type turns an item that does not
+        // fit into NULL, which the index would match against NULL items.
+        if scalars.iter().any(ScalarValue::is_null) {
+            return None;
+        }
         if func.name() == "array_has_all" {
             let query = LabelListQuery::HasAllLabels(scalars);
             Some(IndexedExpression::index_query(
@@ -1204,9 +1237,8 @@ impl ScalarQueryParser for TextQueryParser {
         // Infix LIKE is accelerated only by the ngram index (via its regex
         // machinery). A plain-literal `regexp_like(col, 'foo')` is rewritten to
         // `col LIKE '%foo%'` before it reaches the index, so this is the path
-        // that accelerates those. ILIKE is skipped because its case folding does
-        // not match the index's normalization.
-        if !self.supports_regex || like.case_insensitive {
+        // that accelerates those.
+        if !self.supports_regex {
             return None;
         }
         let pattern_str = match pattern {
@@ -1216,7 +1248,10 @@ impl ScalarQueryParser for TextQueryParser {
         // Translate the LIKE pattern into a loose regex used only for candidate
         // generation; the original LIKE stays as the recheck filter, so the
         // regex only needs to be a sound superset.
-        let regex = like_to_regex(pattern_str, like.escape_char)?;
+        let mut regex = like_to_regex(pattern_str, like.escape_char)?;
+        if like.case_insensitive {
+            regex.insert_str(0, "(?i)");
+        }
         if !crate::scalar::ngram::regex_can_use_index(&regex) {
             return None;
         }
@@ -1580,18 +1615,20 @@ pub trait ScalarIndexLoader: Send + Sync {
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>>;
 
-    /// Translate an address-domain index result into the row-id domain
+    /// Translate a row-id-domain index result into the row-address domain
     ///
-    /// Address-domain indices (see [`ScalarIndex::results_are_row_addresses`])
-    /// report matches as physical row addresses. The default returns `result`
-    /// unchanged, which is correct when addresses and row ids coincide (no
-    /// stable row ids). A dataset with stable row ids overrides this to remap
-    /// addresses to stable row ids via its per-fragment row-id sequences.
-    async fn row_addr_result_to_row_ids(
+    /// Row-id-domain indices (see [`ScalarIndex::results_are_row_addresses`])
+    /// report matches as stable row ids rather than physical row addresses.
+    /// The default returns `result` just retagged, which is correct when
+    /// addresses and row ids coincide (no stable row ids). A dataset with
+    /// stable row ids overrides this to remap row ids to physical row
+    /// addresses via its row-id index (an id -> address lookup, cheap and
+    /// batched).
+    async fn row_id_result_to_row_addrs(
         &self,
         result: NullableIndexExprResult,
     ) -> Result<NullableIndexExprResult> {
-        Ok(result)
+        Ok(result.with_domain(MaskDomain::RowAddress))
     }
 }
 
@@ -1834,13 +1871,74 @@ impl ScalarIndexExpr {
     fn optimize_with_context(self, is_not_null_elidable: bool) -> Self {
         match self {
             Self::And(_, _) => self.optimize_and_tree(is_not_null_elidable),
-            Self::Or(lhs, rhs) => Self::Or(
-                Box::new(lhs.optimize_with_context(is_not_null_elidable)),
-                Box::new(rhs.optimize_with_context(is_not_null_elidable)),
-            ),
+            Self::Or(lhs, rhs) => Self::optimize_or_tree(*lhs, *rhs, is_not_null_elidable),
             Self::Not(inner) => Self::Not(Box::new(inner.optimize_with_context(false))),
             other => other,
         }
+    }
+
+    /// Flatten one contiguous OR region iteratively, optimize each branch,
+    /// deduplicate identical disjuncts preserving first-seen order, and rebuild
+    /// a balanced OR tree.
+    fn optimize_or_tree(lhs: Self, rhs: Self, is_not_null_elidable: bool) -> Self {
+        let mut stack = vec![rhs];
+        let mut current = lhs;
+        let first = loop {
+            current = match current {
+                Self::Or(l, r) => {
+                    stack.push(*r);
+                    *l
+                }
+                other => match other.optimize_with_context(is_not_null_elidable) {
+                    Self::Or(l, r) => {
+                        stack.push(*r);
+                        *l
+                    }
+                    branch => break branch,
+                },
+            };
+        };
+
+        let mut rest = VecDeque::new();
+        let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
+        seen.entry(hash_expr(&first)).or_default().push(0);
+
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Or(l, r) => {
+                    stack.push(*r);
+                    stack.push(*l);
+                }
+                other => match other.optimize_with_context(is_not_null_elidable) {
+                    Self::Or(l, r) => {
+                        stack.push(*r);
+                        stack.push(*l);
+                    }
+                    branch => {
+                        let hash = hash_expr(&branch);
+                        let is_dup = seen.get(&hash).is_some_and(|indices| {
+                            indices.iter().any(|&idx| {
+                                let existing = if idx == 0 {
+                                    &first
+                                } else if let Some(node) = rest.get(idx - 1) {
+                                    node
+                                } else {
+                                    return false;
+                                };
+                                exact_expr_eq(existing, &branch)
+                            })
+                        });
+                        if !is_dup {
+                            let idx = rest.len() + 1;
+                            rest.push_back(branch);
+                            seen.entry(hash).or_default().push(idx);
+                        }
+                    }
+                },
+            }
+        }
+
+        Self::rebuild_or_tree(first, rest)
     }
 
     /// Flatten one contiguous AND region, apply local optimizer rules, and
@@ -1851,6 +1949,26 @@ impl ScalarIndexExpr {
         let leaves = Self::optimize_and_leaves(leaves, is_not_null_elidable);
 
         Self::rebuild_and_tree(leaves).expect("AND tree optimization should keep at least one leaf")
+    }
+
+    fn push_unique_expr(
+        optimized: &mut Vec<Self>,
+        seen: &mut HashMap<u64, Vec<usize>>,
+        expr: Self,
+    ) {
+        let hash = hash_expr(&expr);
+        let is_dup = seen.get(&hash).is_some_and(|indices| {
+            indices.iter().any(|&idx| {
+                optimized
+                    .get(idx)
+                    .is_some_and(|existing| exact_expr_eq(existing, &expr))
+            })
+        });
+        if !is_dup {
+            let idx = optimized.len();
+            optimized.push(expr);
+            seen.entry(hash).or_default().push(idx);
+        }
     }
 
     /// Apply optimizer rules within one AND region only. OR branches have already
@@ -1877,6 +1995,7 @@ impl ScalarIndexExpr {
 
         let mut optimized = Vec::with_capacity(leaves.len());
         let mut range_positions = HashMap::new();
+        let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
 
         for leaf in leaves {
             if let Some(key) = leaf.is_not_null_query_key()
@@ -1888,68 +2007,92 @@ impl ScalarIndexExpr {
             if let Some(key) = leaf.range_query_key() {
                 match range_positions.entry(key) {
                     Entry::Vacant(entry) => {
-                        entry.insert(optimized.len());
+                        let idx = optimized.len();
+                        entry.insert(idx);
+                        seen.entry(hash_expr(&leaf)).or_default().push(idx);
                         optimized.push(leaf);
                     }
                     Entry::Occupied(entry) => {
-                        if !optimized[*entry.get()].try_merge_range(&leaf) {
-                            optimized.push(leaf);
+                        let target_idx = *entry.get();
+                        let merged = optimized
+                            .get_mut(target_idx)
+                            .is_some_and(|existing| existing.try_merge_range(&leaf));
+                        if !merged {
+                            Self::push_unique_expr(&mut optimized, &mut seen, leaf);
                         }
                     }
                 }
             } else {
-                optimized.push(leaf);
+                Self::push_unique_expr(&mut optimized, &mut seen, leaf);
             }
         }
 
         optimized
     }
 
-    /// Recursively collect all leaf nodes from an AND tree. OR branches are
-    /// optimized independently with the current null-elision context. NOT
-    /// branches remain leaves while their children are optimized with null
-    /// elimination disabled.
+    /// Iteratively collect all leaf nodes from a contiguous AND tree. OR
+    /// branches are optimized independently with the current null-elision
+    /// context. NOT branches remain leaves while their children are optimized
+    /// with null elimination disabled.
     fn collect_and_leaves(self, leaves: &mut Vec<Self>, is_not_null_elidable: bool) {
-        match self {
-            Self::And(lhs, rhs) => {
-                lhs.collect_and_leaves(leaves, is_not_null_elidable);
-                rhs.collect_and_leaves(leaves, is_not_null_elidable);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::And(lhs, rhs) => {
+                    stack.push(*rhs);
+                    stack.push(*lhs);
+                }
+                or_node @ Self::Or(_, _) => {
+                    match or_node.optimize_with_context(is_not_null_elidable) {
+                        Self::And(lhs, rhs) => {
+                            stack.push(*rhs);
+                            stack.push(*lhs);
+                        }
+                        other => leaves.push(other),
+                    }
+                }
+                Self::Not(inner) => {
+                    leaves.push(Self::Not(Box::new(inner.optimize_with_context(false))));
+                }
+                other => leaves.push(other),
             }
-            Self::Or(lhs, rhs) => {
-                leaves.push(Self::Or(
-                    Box::new(lhs.optimize_with_context(is_not_null_elidable)),
-                    Box::new(rhs.optimize_with_context(is_not_null_elidable)),
-                ));
-            }
-            Self::Not(inner) => {
-                leaves.push(Self::Not(Box::new(inner.optimize_with_context(false))))
-            }
-            other => leaves.push(other),
         }
+    }
+
+    /// Rebuild a non-empty list of nodes into a balanced binary tree so large
+    /// conjunctions and disjunctions have O(log2 N) depth.
+    fn rebuild_non_empty_binary_tree(
+        mut first: Self,
+        mut rest: VecDeque<Self>,
+        combine: fn(Box<Self>, Box<Self>) -> Self,
+    ) -> Self {
+        while !rest.is_empty() {
+            let mut next_rest = VecDeque::with_capacity(rest.len() / 2);
+            if let Some(second) = rest.pop_front() {
+                first = combine(Box::new(first), Box::new(second));
+            }
+            while let Some(lhs) = rest.pop_front() {
+                if let Some(rhs) = rest.pop_front() {
+                    next_rest.push_back(combine(Box::new(lhs), Box::new(rhs)));
+                } else {
+                    next_rest.push_back(lhs);
+                }
+            }
+            rest = next_rest;
+        }
+        first
+    }
+
+    fn rebuild_or_tree(first: Self, rest: VecDeque<Self>) -> Self {
+        Self::rebuild_non_empty_binary_tree(first, rest, Self::Or)
     }
 
     /// Rebuild as a balanced tree so large planner-generated conjunctions do not
     /// become deep left-leaning trees after optimization.
     fn rebuild_and_tree(leaves: Vec<Self>) -> Option<Self> {
-        let mut leaves = leaves;
-        if leaves.is_empty() {
-            return None;
-        }
-
-        while leaves.len() > 1 {
-            let mut next = Vec::with_capacity(leaves.len().div_ceil(2));
-            let mut iter = leaves.into_iter();
-            while let Some(lhs) = iter.next() {
-                if let Some(rhs) = iter.next() {
-                    next.push(Self::And(Box::new(lhs), Box::new(rhs)));
-                } else {
-                    next.push(lhs);
-                }
-            }
-            leaves = next;
-        }
-
-        leaves.pop()
+        let mut rest = VecDeque::from(leaves);
+        let first = rest.pop_front()?;
+        Some(Self::rebuild_non_empty_binary_tree(first, rest, Self::And))
     }
 
     /// Detect the scalar-index representation of `col IS NOT NULL`, which is
@@ -2035,6 +2178,73 @@ impl ScalarIndexExpr {
     }
 }
 
+/// Hash an entire [`ScalarIndexExpr`] iteratively for O(N) structural deduplication.
+fn hash_expr(expr: &ScalarIndexExpr) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            ScalarIndexExpr::Not(inner) => {
+                0u8.hash(&mut hasher);
+                stack.push(inner.as_ref());
+            }
+            ScalarIndexExpr::And(lhs, rhs) => {
+                1u8.hash(&mut hasher);
+                stack.push(rhs.as_ref());
+                stack.push(lhs.as_ref());
+            }
+            ScalarIndexExpr::Or(lhs, rhs) => {
+                2u8.hash(&mut hasher);
+                stack.push(rhs.as_ref());
+                stack.push(lhs.as_ref());
+            }
+            ScalarIndexExpr::Query(search) => {
+                3u8.hash(&mut hasher);
+                search.column.hash(&mut hasher);
+                search.index_name.hash(&mut hasher);
+                super::eval::hash_search_key(search).hash(&mut hasher);
+                match &search.fragment_bitmap {
+                    None => 0u8.hash(&mut hasher),
+                    Some(bm) => {
+                        1u8.hash(&mut hasher);
+                        bm.len().hash(&mut hasher);
+                        bm.min().hash(&mut hasher);
+                        bm.max().hash(&mut hasher);
+                    }
+                }
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// Exact structural equality for optimizer deduplication, respecting all
+/// [`ScalarIndexSearch`] metadata (`index_type`, `needs_recheck`, `fragment_bitmap`).
+fn exact_expr_eq(a: &ScalarIndexExpr, b: &ScalarIndexExpr) -> bool {
+    let mut stack = vec![(a, b)];
+    while let Some((lhs, rhs)) = stack.pop() {
+        match (lhs, rhs) {
+            (ScalarIndexExpr::Not(l), ScalarIndexExpr::Not(r)) => {
+                stack.push((l.as_ref(), r.as_ref()));
+            }
+            (ScalarIndexExpr::And(l0, l1), ScalarIndexExpr::And(r0, r1))
+            | (ScalarIndexExpr::Or(l0, l1), ScalarIndexExpr::Or(r0, r1)) => {
+                stack.push((l1.as_ref(), r1.as_ref()));
+                stack.push((l0.as_ref(), r0.as_ref()));
+            }
+            (ScalarIndexExpr::Query(ls), ScalarIndexExpr::Query(rs)) => {
+                if !super::eval::canonical_search_eq(ls, rs)
+                    || ls.fragment_bitmap != rs.fragment_bitmap
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 impl std::fmt::Display for ScalarIndexExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2052,20 +2262,6 @@ impl std::fmt::Display for ScalarIndexExpr {
     }
 }
 
-fn search_result_to_nullable(result: SearchResult) -> NullableIndexExprResult {
-    match result {
-        SearchResult::Exact(mask) => {
-            NullableIndexExprResult::exact(NullableRowAddrMask::AllowList(mask))
-        }
-        SearchResult::AtMost(mask) => {
-            NullableIndexExprResult::at_most(NullableRowAddrMask::AllowList(mask))
-        }
-        SearchResult::AtLeast(mask) => {
-            NullableIndexExprResult::at_least(NullableRowAddrMask::AllowList(mask))
-        }
-    }
-}
-
 impl ScalarIndexExpr {
     /// Evaluates the scalar index expression
     ///
@@ -2078,60 +2274,19 @@ impl ScalarIndexExpr {
         index_loader: &dyn ScalarIndexLoader,
         metrics: &dyn MetricsCollector,
     ) -> Result<NullableIndexExprResult> {
-        self.evaluate_with_options(index_loader, metrics, true)
-            .await
+        Ok(self
+            .evaluate_with_options(index_loader, metrics, true)
+            .await?
+            .into_nullable())
     }
 
-    #[async_recursion]
     async fn evaluate_with_options(
         &self,
         index_loader: &dyn ScalarIndexLoader,
         metrics: &dyn MetricsCollector,
         track_nulls: bool,
-    ) -> Result<NullableIndexExprResult> {
-        match self {
-            Self::Not(inner) => {
-                // NOT needs the child's NULL rows to preserve SQL three-valued
-                // logic. Once enabled, keep tracking through the whole subtree.
-                let result = inner
-                    .evaluate_with_options(index_loader, metrics, true)
-                    .await?;
-                Ok(!result)
-            }
-            Self::And(lhs, rhs) => {
-                let lhs_result = lhs.evaluate_with_options(index_loader, metrics, track_nulls);
-                let rhs_result = rhs.evaluate_with_options(index_loader, metrics, track_nulls);
-                let (lhs_result, rhs_result) = try_join!(lhs_result, rhs_result)?;
-                Ok(lhs_result & rhs_result)
-            }
-            Self::Or(lhs, rhs) => {
-                let lhs_result = lhs.evaluate_with_options(index_loader, metrics, track_nulls);
-                let rhs_result = rhs.evaluate_with_options(index_loader, metrics, track_nulls);
-                let (lhs_result, rhs_result) = try_join!(lhs_result, rhs_result)?;
-                Ok(lhs_result | rhs_result)
-            }
-            Self::Query(search) => {
-                let index = index_loader
-                    .load_index(&search.column, &search.index_name, metrics)
-                    .await?;
-                let search_result = index
-                    .search_with_options(
-                        search.query.as_ref(),
-                        SearchOptions::default().with_track_nulls(track_nulls),
-                        metrics,
-                    )
-                    .await?;
-                let result = search_result_to_nullable(search_result);
-                if index.results_are_row_addresses() {
-                    // Translate address-domain results to the row-id domain
-                    // before combining or scanning; otherwise stable-row-id
-                    // datasets silently drop matches (issue #7434).
-                    index_loader.row_addr_result_to_row_ids(result).await
-                } else {
-                    Ok(result)
-                }
-            }
-        }
+    ) -> Result<EvaluatedIndexExpr> {
+        super::eval::evaluate_expr(self, index_loader, metrics, track_nulls).await
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -2144,6 +2299,35 @@ impl ScalarIndexExpr {
             .evaluate_with_options(index_loader, metrics, false)
             .await?
             .drop_nulls())
+    }
+
+    /// Evaluate the candidate mask consumed by a prefilter without materializing
+    /// an unused lower endpoint for an exact expression.
+    ///
+    /// The returned owned mask has the same membership as [`Self::evaluate`]'s
+    /// upper endpoint. NULL rows are discarded only after boolean evaluation;
+    /// NOT still tracks NULLs throughout its subtree. The accompanying domain
+    /// identifies whether the mask names physical addresses or stable row IDs.
+    ///
+    /// ```
+    /// # use lance_index::scalar::{MetricsCollector, expression::{ScalarIndexExpr, ScalarIndexLoader}};
+    /// # async fn example(expr: &ScalarIndexExpr, loader: &dyn ScalarIndexLoader, metrics: &dyn MetricsCollector) -> lance_core::Result<()> {
+    /// let candidates = expr.evaluate_prefilter(loader, metrics).await?;
+    /// let result = expr.evaluate(loader, metrics).await?;
+    /// assert_eq!(candidates, (result.upper, result.domain));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[instrument(level = "debug", skip_all)]
+    pub async fn evaluate_prefilter(
+        &self,
+        index_loader: &dyn ScalarIndexLoader,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<(RowAddrMask, MaskDomain)> {
+        Ok(self
+            .evaluate_with_options(index_loader, metrics, false)
+            .await?
+            .into_prefilter())
     }
 
     pub fn to_expr(&self) -> Expr {
@@ -2164,11 +2348,22 @@ impl ScalarIndexExpr {
     }
 
     pub fn needs_recheck(&self) -> bool {
-        match self {
-            Self::Not(inner) => inner.needs_recheck(),
-            Self::And(lhs, rhs) | Self::Or(lhs, rhs) => lhs.needs_recheck() || rhs.needs_recheck(),
-            Self::Query(search) => search.needs_recheck,
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Not(inner) => stack.push(inner.as_ref()),
+                Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
+                    stack.push(rhs.as_ref());
+                    stack.push(lhs.as_ref());
+                }
+                Self::Query(search) => {
+                    if search.needs_recheck {
+                        return true;
+                    }
+                }
+            }
         }
+        false
     }
 
     /// Whether every search in the expression reports rows where its predicate
@@ -2258,6 +2453,33 @@ fn is_plain_string(data_type: &DataType) -> bool {
     )
 }
 
+/// Whether `from` is a list whose integer items convert to `to`'s item type without
+/// changing any value.
+///
+/// DataFusion coerces `array_has` and friends to the union item type of the column
+/// and the literal, and the literal list is typed from its first value as Int64.
+/// So a narrower integer list column reaches the planner as `CAST(col AS List(Int64))`.
+fn is_lossless_integer_list_cast(from: &DataType, to: &DataType) -> bool {
+    let (from, to) = match (from, to) {
+        (DataType::List(from), DataType::List(to))
+        | (DataType::LargeList(from), DataType::LargeList(to)) => {
+            (from.data_type(), to.data_type())
+        }
+        _ => return false,
+    };
+    let (Some(from_width), Some(to_width)) = (from.primitive_width(), to.primitive_width()) else {
+        return false;
+    };
+    match (from.is_signed_integer(), from.is_unsigned_integer()) {
+        (true, _) => to.is_signed_integer() && from_width <= to_width,
+        (_, true) => {
+            (to.is_unsigned_integer() && from_width <= to_width)
+                || (to.is_signed_integer() && from_width < to_width)
+        }
+        _ => false,
+    }
+}
+
 // Extract a column from the expression, if it is a column, and we have an index for that column, or None
 //
 // There's two ways to get a column.  First, the obvious way, is a
@@ -2283,11 +2505,13 @@ fn maybe_indexed_column<'b>(
             let (parser, data_type) = multi.select(expr, data_type)?;
             Some((col.to_string(), data_type, parser))
         }
+        // A child field can be null even when its parent is valid.
+        Expr::ScalarFunction(udf) if udf.name() == "get_field" => None,
         Expr::ScalarFunction(udf) => {
             if udf.args.is_empty() {
                 return None;
             }
-            // For non-get_field functions, fall back to old behavior
+            // Function-specific parsers, such as JSON parsers, bind to the base column.
             let col = maybe_column(&udf.args[0])?;
             let (data_type, multi) = index_info.get_index(col)?;
             let (parser, data_type) = multi.select(expr, data_type)?;
@@ -2299,11 +2523,14 @@ fn maybe_indexed_column<'b>(
         // what keeps a LIKE whose pattern is a wider string variant on the index
         // instead of a full scan; restricting it to casts that stay within the string
         // types is what keeps the index answer equal to the original predicate, which
-        // matters because an exact answer skips the recheck.
+        // matters because an exact answer skips the recheck.  The same holds for a
+        // list cast that only widens integer items, which is how a LABEL_LIST column
+        // narrower than int64 reaches `array_has`.
         Expr::Cast(cast) => {
             let (column, data_type, parser) = maybe_indexed_column(&cast.expr, index_info)?;
-            (is_plain_string(&data_type) && is_plain_string(cast.field.data_type()))
-                .then_some((column, data_type, parser))
+            ((is_plain_string(&data_type) && is_plain_string(cast.field.data_type()))
+                || is_lossless_integer_list_cast(&data_type, cast.field.data_type()))
+            .then_some((column, data_type, parser))
         }
         _ => None,
     }
@@ -2391,10 +2618,28 @@ fn visit_between(
     }
 }
 
+fn visit_projected_equality(
+    reference: &Expr,
+    literals: &[Expr],
+    index_info: &dyn IndexInformationProvider,
+) -> Option<IndexedExpression> {
+    let Expr::ScalarFunction(projection) = reference else {
+        return None;
+    };
+    let column = maybe_column(projection.args.first()?)?;
+    let (_, parsers) = index_info.get_index(column)?;
+    parsers.visit_projected_equality(column, projection, literals)
+}
+
 fn visit_in_list(
     in_list: &InList,
     index_info: &dyn IndexInformationProvider,
 ) -> Option<IndexedExpression> {
+    if !in_list.negated
+        && let Some(indexed) = visit_projected_equality(&in_list.expr, &in_list.list, index_info)
+    {
+        return Some(indexed);
+    }
     let (column, col_type, query_parser) = maybe_indexed_column(&in_list.expr, index_info)?;
     let values = maybe_scalar_list(&in_list.list, &col_type)?;
 
@@ -2447,19 +2692,19 @@ fn visit_is_null(
     }
 }
 
-fn visit_not(
-    expr: &Expr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    let node = visit_node(expr, index_info, depth + 1)?;
-    Ok(node.and_then(|node| node.maybe_not()))
-}
-
 fn visit_comparison(
     expr: &BinaryExpr,
     index_info: &dyn IndexInformationProvider,
 ) -> Option<IndexedExpression> {
+    if expr.op == Operator::Eq
+        && let Some(indexed) = visit_projected_equality(
+            &expr.left,
+            std::slice::from_ref(expr.right.as_ref()),
+            index_info,
+        )
+    {
+        return Some(indexed);
+    }
     let left_col = maybe_indexed_column(&expr.left, index_info);
     if let Some((column, col_type, query_parser)) = left_col {
         let scalar = maybe_scalar(&expr.right, &col_type)?;
@@ -2529,50 +2774,17 @@ fn maybe_range(
     parser.visit_between(&left_col, &low, &high)
 }
 
-fn visit_and(
+fn combine_and(
     expr: &BinaryExpr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    // Many scalar indices can efficiently handle a BETWEEN query as a single search and this
-    // can be much more efficient than two separate range queries.  As an optimization we check
-    // to see if this is a between query and, if so, we handle it as a single query
-    //
-    // Note: We can't rely on users writing the SQL BETWEEN operator because:
-    //   * Some users won't realize it's an option or a good idea
-    //   * Datafusion's simplifier will rewrite the BETWEEN operator into two separate range queries
-    if let Some(range_expr) = maybe_range(expr, index_info) {
-        return Ok(Some(range_expr));
-    }
-
-    let left = visit_node(&expr.left, index_info, depth + 1)?;
-    let right = visit_node(&expr.right, index_info, depth + 1)?;
-    Ok(match (left, right) {
+    left: Option<IndexedExpression>,
+    right: Option<IndexedExpression>,
+) -> Option<IndexedExpression> {
+    match (left, right) {
         (Some(left), Some(right)) => Some(left.and(right)),
         (Some(left), None) => Some(left.refine((*expr.right).clone())),
         (None, Some(right)) => Some(right.refine((*expr.left).clone())),
         (None, None) => None,
-    })
-}
-
-fn visit_or(
-    expr: &BinaryExpr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    let left = visit_node(&expr.left, index_info, depth + 1)?;
-    let right = visit_node(&expr.right, index_info, depth + 1)?;
-    Ok(match (left, right) {
-        (Some(left), Some(right)) => left.maybe_or(right, expr),
-        // If one side can use an index and the other side cannot then
-        // we must abandon the entire thing.  For example, consider the
-        // query "color == 'blue' or size > 10" where color is indexed but
-        // size is not.  It's entirely possible that size > 10 matches every
-        // row in our database.  There is nothing we can do except a full scan
-        (Some(_), None) => None,
-        (None, Some(_)) => None,
-        (None, None) => None,
-    })
+    }
 }
 
 /// `left = right` or `left != right` between two predicates, as
@@ -2586,34 +2798,24 @@ fn visit_or(
 /// past [`MAX_PREDICATE_EQUALITY_SEARCHES`] the comparison is left to the scan.
 fn visit_predicate_equality(
     expr: &BinaryExpr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    let (Some(left), Some(right)) = (
-        visit_node(&expr.left, index_info, depth + 1)?,
-        visit_node(&expr.right, index_info, depth + 1)?,
-    ) else {
-        return Ok(None);
-    };
-    let (Some(left_query), Some(right_query)) = (&left.scalar_query, &right.scalar_query) else {
-        return Ok(None);
-    };
+    left: IndexedExpression,
+    right: IndexedExpression,
+) -> Option<IndexedExpression> {
+    let (left_query, right_query) = (left.scalar_query.as_ref()?, right.scalar_query.as_ref()?);
     let searches = 2 * (left_query.search_count() + right_query.search_count());
     if searches > MAX_PREDICATE_EQUALITY_SEARCHES
         || !left_query.reports_null_rows()
         || !right_query.reports_null_rows()
     {
-        return Ok(None);
+        return None;
     }
-    let (Some(not_left), Some(not_right)) = (left.clone().maybe_not(), right.clone().maybe_not())
-    else {
-        return Ok(None);
-    };
-    Ok(if expr.op == Operator::Eq {
+    let not_left = left.clone().maybe_not()?;
+    let not_right = right.clone().maybe_not()?;
+    if expr.op == Operator::Eq {
         left.and(right).maybe_or(not_left.and(not_right), expr)
     } else {
         left.and(not_right).maybe_or(not_left.and(right), expr)
-    })
+    }
 }
 
 /// Returns the plain column whose NULL values make `predicate` evaluate to NULL.
@@ -2636,34 +2838,49 @@ fn null_where_column_is<'a>(
             .all(|literal| maybe_scalar(literal, &column_type).is_some_and(|v| !v.is_null()))
             .then_some(column)
     };
-    match predicate {
-        Expr::Column(_) => Some(predicate),
-        Expr::Not(inner) => null_where_column_is(inner, index_info),
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::And | Operator::Or,
-            right,
-        }) => {
-            let column = null_where_column_is(left, index_info)?;
-            (null_where_column_is(right, index_info)? == column).then_some(column)
+    let mut stack = vec![predicate];
+    let mut common_column = None;
+    while let Some(predicate) = stack.pop() {
+        let column = match predicate {
+            Expr::Column(_) => predicate,
+            Expr::Not(inner) => {
+                stack.push(inner);
+                continue;
+            }
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::And | Operator::Or,
+                right,
+            }) => {
+                stack.push(right);
+                stack.push(left);
+                continue;
+            }
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op:
+                    Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq,
+                right,
+            }) => against_literals(left, &[right])?,
+            Expr::Between(between) => {
+                against_literals(&between.expr, &[&between.low, &between.high])?
+            }
+            Expr::InList(in_list) => {
+                against_literals(&in_list.expr, &in_list.list.iter().collect::<Vec<_>>())?
+            }
+            _ => return None,
+        };
+        if common_column.is_some_and(|common| common != column) {
+            return None;
         }
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op:
-                Operator::Eq
-                | Operator::NotEq
-                | Operator::Lt
-                | Operator::LtEq
-                | Operator::Gt
-                | Operator::GtEq,
-            right,
-        }) => against_literals(left, &[right]),
-        Expr::Between(between) => against_literals(&between.expr, &[&between.low, &between.high]),
-        Expr::InList(in_list) => {
-            against_literals(&in_list.expr, &in_list.list.iter().collect::<Vec<_>>())
-        }
-        _ => None,
+        common_column = Some(column);
     }
+    common_column
 }
 
 /// `predicate IS TRUE`, or `predicate IS FALSE` when `value` is false, for a
@@ -2673,36 +2890,23 @@ fn null_where_column_is<'a>(
 /// That makes `IS TRUE` the predicate with the column's NULL rows excluded,
 /// which is what tells the two apart once negated: `NOT (x = 1)` drops NULL
 /// rows, `NOT ((x = 1) IS TRUE)` keeps them.
-fn visit_is_truth_value(
+fn finish_truth_value(
     predicate: &Expr,
+    column: &Expr,
     value: bool,
+    matches: IndexedExpression,
     index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    let Some(column) = null_where_column_is(predicate, index_info) else {
-        return Ok(None);
-    };
-    let Some((column, _, query_parser)) = maybe_indexed_column(column, index_info) else {
-        return Ok(None);
-    };
-    let matches = match predicate {
-        Expr::Column(_) => visit_is_bool(predicate, index_info, value),
-        _ if value => visit_node(predicate, index_info, depth + 1)?,
-        _ => visit_node(predicate, index_info, depth + 1)?.and_then(IndexedExpression::maybe_not),
-    };
-    let Some(matches) = matches else {
-        return Ok(None);
-    };
+) -> Option<IndexedExpression> {
+    let (column, _, query_parser) = maybe_indexed_column(column, index_info)?;
     let not_null = query_parser
         .visit_is_null(&column)
         .and_then(IndexedExpression::maybe_not);
-    Ok(Some(match not_null {
+    Some(match not_null {
         Some(not_null) => matches.and(not_null),
-        // Without an exact search for NULL rows the index can only narrow the
-        // rows down, and the predicate is rechecked on them.
+        // Without an exact NULL search, recheck the predicate on the candidates.
         None if value => matches.refine(predicate.clone().is_true()),
         None => matches.refine(predicate.clone().is_false()),
-    }))
+    })
 }
 
 /// `column IS [NOT] DISTINCT FROM literal`, as `column IS [NOT] NULL` for a NULL
@@ -2710,43 +2914,35 @@ fn visit_is_truth_value(
 fn visit_distinct_from(
     expr: &BinaryExpr,
     index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
+) -> Option<IndexedExpression> {
     let is_distinct = expr.op == Operator::IsDistinctFrom;
     if matches!(expr.right.as_ref(), Expr::Literal(value, _) if value.is_null()) {
-        return Ok(visit_is_null(&expr.left, index_info, is_distinct));
+        return visit_is_null(&expr.left, index_info, is_distinct);
     }
-    let equals = (*expr.left).clone().eq((*expr.right).clone());
-    let is_true = visit_is_truth_value(&equals, true, index_info, depth)?;
-    Ok(if is_distinct {
-        is_true.and_then(IndexedExpression::maybe_not)
+    let equals = BinaryExpr::new(expr.left.clone(), Operator::Eq, expr.right.clone());
+    let matches = visit_comparison(&equals, index_info)?;
+    let predicate = Expr::BinaryExpr(equals);
+    let column = null_where_column_is(&predicate, index_info)?;
+    let is_true = finish_truth_value(&predicate, column, true, matches, index_info)?;
+    if is_distinct {
+        is_true.maybe_not()
     } else {
-        is_true
-    })
+        Some(is_true)
+    }
 }
 
-fn visit_binary_expr(
+/// `col ~ 'pat'` is `regexp_like(col, 'pat')`; `~*` adds the `i` flag.
+fn visit_regex_match(
     expr: &BinaryExpr,
     index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    match &expr.op {
-        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
-            Ok(visit_comparison(expr, index_info))
-        }
-        Operator::Eq | Operator::NotEq => match visit_comparison(expr, index_info) {
-            Some(node) if expr.op == Operator::Eq => Ok(Some(node)),
-            // visit_comparison creates an Eq query which we negate
-            Some(node) => Ok(node.maybe_not()),
-            None => visit_predicate_equality(expr, index_info, depth),
-        },
-        Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => {
-            visit_distinct_from(expr, index_info, depth)
-        }
-        Operator::And => visit_and(expr, index_info, depth),
-        Operator::Or => visit_or(expr, index_info, depth),
-        _ => Ok(None),
+) -> Option<IndexedExpression> {
+    let (column, data_type, query_parser) = maybe_indexed_column(&expr.left, index_info)?;
+    let mut args = vec![expr.left.as_ref().clone(), expr.right.as_ref().clone()];
+    if expr.op == Operator::RegexIMatch {
+        args.push(Expr::Literal(ScalarValue::Utf8(Some("i".into())), None));
     }
+    let regexp_like = datafusion_functions::regex::regexp_like();
+    query_parser.visit_scalar_function(&column, &data_type, &regexp_like, &args)
 }
 
 fn visit_scalar_fn(
@@ -2786,54 +2982,147 @@ fn visit_like_expr(
     query_parser.visit_like(&column, like, &pattern)
 }
 
-fn visit_node(
-    expr: &Expr,
-    index_info: &dyn IndexInformationProvider,
-    depth: usize,
-) -> Result<Option<IndexedExpression>> {
-    if depth >= MAX_DEPTH {
-        return Err(Error::invalid_input(format!(
-            "the filter expression is too long, lance limit the max number of conditions to {}",
-            MAX_DEPTH
-        )));
+fn visit_node(expr: &Expr, index_info: &dyn IndexInformationProvider) -> Option<IndexedExpression> {
+    enum Step<'a> {
+        Visit(&'a Expr),
+        Binary(&'a BinaryExpr),
+        Not,
+        TruthValue {
+            predicate: &'a Expr,
+            column: &'a Expr,
+            value: bool,
+            negated: bool,
+        },
     }
-    match expr {
-        Expr::Between(between) => Ok(visit_between(between, index_info)),
-        Expr::Alias(alias) => visit_node(alias.expr.as_ref(), index_info, depth),
-        Expr::Column(_) => Ok(visit_column(expr, index_info)),
-        Expr::InList(in_list) => Ok(visit_in_list(in_list, index_info)),
-        Expr::IsFalse(expr) => visit_is_truth_value(expr, false, index_info, depth),
-        Expr::IsTrue(expr) => visit_is_truth_value(expr, true, index_info, depth),
-        Expr::IsNotFalse(expr) => Ok(visit_is_truth_value(expr, false, index_info, depth)?
-            .and_then(IndexedExpression::maybe_not)),
-        Expr::IsNotTrue(expr) => Ok(visit_is_truth_value(expr, true, index_info, depth)?
-            .and_then(IndexedExpression::maybe_not)),
-        Expr::IsNull(expr) => Ok(visit_is_null(expr.as_ref(), index_info, false)),
-        Expr::IsNotNull(expr) => {
-            // `regexp_match(col, pat)` returns a list and is coerced to
-            // `IsNotNull(regexp_match(...))` before it reaches here. Unwrap that
-            // so the regex acceleration applies; everything else is a genuine
-            // IS NOT NULL check.
-            if let Expr::ScalarFunction(scalar_fn) = expr.as_ref()
-                && scalar_fn.func.name() == "regexp_match"
-            {
-                return Ok(visit_scalar_fn(scalar_fn, index_info));
+
+    // Visit children left-to-right and combine their results on the way back up.
+    let mut stack = vec![Step::Visit(expr)];
+    let mut results: Vec<Option<IndexedExpression>> = Vec::new();
+    while let Some(step) = stack.pop() {
+        let result = match step {
+            Step::Binary(expr) => {
+                let right = results.pop()?;
+                let left = results.pop()?;
+                match expr.op {
+                    Operator::And => combine_and(expr, left, right),
+                    Operator::Or => left
+                        .zip(right)
+                        .and_then(|(left, right)| left.maybe_or(right, expr)),
+                    _ => left
+                        .zip(right)
+                        .and_then(|(left, right)| visit_predicate_equality(expr, left, right)),
+                }
             }
-            Ok(visit_is_null(expr.as_ref(), index_info, true))
-        }
-        Expr::Not(expr) => visit_not(expr.as_ref(), index_info, depth),
-        Expr::BinaryExpr(binary_expr) => visit_binary_expr(binary_expr, index_info, depth),
-        Expr::ScalarFunction(scalar_fn) => Ok(visit_scalar_fn(scalar_fn, index_info)),
-        Expr::Like(like) => {
-            if like.negated {
-                // NOT LIKE cannot be efficiently pruned with zone maps
-                Ok(None)
-            } else {
-                Ok(visit_like_expr(like, index_info))
-            }
-        }
-        _ => Ok(None),
+            Step::Not => results.pop()?.and_then(IndexedExpression::maybe_not),
+            Step::TruthValue {
+                predicate,
+                column,
+                value,
+                negated,
+            } => results.pop()?.and_then(|matches| {
+                let matches = if value { matches } else { matches.maybe_not()? };
+                let result = finish_truth_value(predicate, column, value, matches, index_info)?;
+                if negated {
+                    result.maybe_not()
+                } else {
+                    Some(result)
+                }
+            }),
+            Step::Visit(expr) => match expr {
+                Expr::Alias(alias) => {
+                    stack.push(Step::Visit(&alias.expr));
+                    continue;
+                }
+                Expr::Not(inner) => {
+                    stack.push(Step::Not);
+                    stack.push(Step::Visit(inner));
+                    continue;
+                }
+                Expr::BinaryExpr(binary) => {
+                    let direct = match binary.op {
+                        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
+                            Some(visit_comparison(binary, index_info))
+                        }
+                        Operator::Eq => visit_comparison(binary, index_info).map(Some),
+                        Operator::NotEq => {
+                            visit_comparison(binary, index_info).map(IndexedExpression::maybe_not)
+                        }
+                        Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => {
+                            Some(visit_distinct_from(binary, index_info))
+                        }
+                        Operator::And => maybe_range(binary, index_info).map(Some),
+                        Operator::Or => None,
+                        Operator::RegexMatch | Operator::RegexIMatch => {
+                            Some(visit_regex_match(binary, index_info))
+                        }
+                        _ => Some(None),
+                    };
+                    if let Some(direct) = direct {
+                        direct
+                    } else {
+                        stack.push(Step::Binary(binary));
+                        stack.push(Step::Visit(&binary.right));
+                        stack.push(Step::Visit(&binary.left));
+                        continue;
+                    }
+                }
+                Expr::IsTrue(predicate)
+                | Expr::IsFalse(predicate)
+                | Expr::IsNotTrue(predicate)
+                | Expr::IsNotFalse(predicate) => {
+                    let value = matches!(expr, Expr::IsTrue(_) | Expr::IsNotTrue(_));
+                    let negated = matches!(expr, Expr::IsNotTrue(_) | Expr::IsNotFalse(_));
+                    if let Some(column) = null_where_column_is(predicate, index_info) {
+                        if matches!(predicate.as_ref(), Expr::Column(_)) {
+                            visit_is_bool(predicate, index_info, value)
+                                .and_then(|matches| {
+                                    finish_truth_value(
+                                        predicate, column, value, matches, index_info,
+                                    )
+                                })
+                                .and_then(|matches| {
+                                    if negated {
+                                        matches.maybe_not()
+                                    } else {
+                                        Some(matches)
+                                    }
+                                })
+                        } else {
+                            stack.push(Step::TruthValue {
+                                predicate,
+                                column,
+                                value,
+                                negated,
+                            });
+                            stack.push(Step::Visit(predicate));
+                            continue;
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Expr::Between(between) => visit_between(between, index_info),
+                Expr::Column(_) => visit_column(expr, index_info),
+                Expr::InList(in_list) => visit_in_list(in_list, index_info),
+                Expr::IsNull(inner) => visit_is_null(inner, index_info, false),
+                Expr::IsNotNull(inner) => {
+                    // `regexp_match` returns a list and reaches here as an IS NOT NULL check.
+                    if let Expr::ScalarFunction(scalar_fn) = inner.as_ref()
+                        && scalar_fn.func.name() == "regexp_match"
+                    {
+                        visit_scalar_fn(scalar_fn, index_info)
+                    } else {
+                        visit_is_null(inner, index_info, true)
+                    }
+                }
+                Expr::ScalarFunction(scalar_fn) => visit_scalar_fn(scalar_fn, index_info),
+                Expr::Like(like) if !like.negated => visit_like_expr(like, index_info),
+                _ => None,
+            },
+        };
+        results.push(result);
     }
+    results.pop().flatten()
 }
 
 /// A trait to be used in `apply_scalar_indices` to inform the function which columns are indexeds
@@ -2867,16 +3156,27 @@ pub trait IndexInformationProvider {
 ///
 /// Returns [`Error::Internal`] when a planner returns a plan whose consumed
 /// conjuncts are empty, repeated, or not among the conjuncts it was offered.
+/// Rejects filters whose remaining nesting is too deep for recursive execution.
 pub fn apply_scalar_indices(
+    expr: Expr,
+    index_info: &dyn IndexInformationProvider,
+) -> Result<IndexedExpression> {
+    apply_normalized_scalar_indices(normalize_filter(expr)?, index_info)
+}
+
+fn apply_normalized_scalar_indices(
     expr: Expr,
     index_info: &dyn IndexInformationProvider,
 ) -> Result<IndexedExpression> {
     let mut result = match apply_index_planners(&expr, index_info)? {
         Some(planned) => planned,
-        None => visit_node(&expr, index_info, 0)?.unwrap_or(IndexedExpression::refine_only(expr)),
+        None => visit_node(&expr, index_info).unwrap_or(IndexedExpression::refine_only(expr)),
     };
     if let Some(query) = result.scalar_query.as_mut() {
-        populate_fragment_bitmaps(query, index_info);
+        populate_fragment_bitmaps(query, index_info)?;
+    }
+    if let Some(refine) = result.refine_expr.take() {
+        result.refine_expr = Some(normalize_filter(refine)?);
     }
     Ok(result)
 }
@@ -2936,7 +3236,8 @@ fn apply_index_planners(
     let Some(rest) = rest else {
         return Ok(Some(planned));
     };
-    let rest = visit_node(&rest, index_info, 0)?.unwrap_or(IndexedExpression::refine_only(rest));
+    let rest = normalize_filter(rest)?;
+    let rest = visit_node(&rest, index_info).unwrap_or(IndexedExpression::refine_only(rest));
     Ok(Some(planned.and(rest)))
 }
 
@@ -2971,17 +3272,27 @@ fn consumed_mask(conjuncts: &[Expr], plan: &ScalarIndexPlan) -> Result<Vec<bool>
 fn populate_fragment_bitmaps(
     expr: &mut ScalarIndexExpr,
     index_info: &dyn IndexInformationProvider,
-) {
-    match expr {
-        ScalarIndexExpr::Not(inner) => populate_fragment_bitmaps(inner, index_info),
-        ScalarIndexExpr::And(lhs, rhs) | ScalarIndexExpr::Or(lhs, rhs) => {
-            populate_fragment_bitmaps(lhs, index_info);
-            populate_fragment_bitmaps(rhs, index_info);
+) -> Result<()> {
+    let mut stack = vec![(expr, 1)];
+    while let Some((expr, depth)) = stack.pop() {
+        if depth > MAX_FILTER_DEPTH {
+            return Err(Error::invalid_input(format!(
+                "scalar index expression nesting exceeds {MAX_FILTER_DEPTH} levels"
+            )));
         }
-        ScalarIndexExpr::Query(search) => {
-            search.fragment_bitmap = index_info.fragment_bitmap(&search.column, &search.index_name);
+        match expr {
+            ScalarIndexExpr::Not(inner) => stack.push((inner, depth + 1)),
+            ScalarIndexExpr::And(lhs, rhs) | ScalarIndexExpr::Or(lhs, rhs) => {
+                stack.push((rhs, depth + 1));
+                stack.push((lhs, depth + 1));
+            }
+            ScalarIndexExpr::Query(search) => {
+                search.fragment_bitmap =
+                    index_info.fragment_bitmap(&search.column, &search.index_name);
+            }
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Default, Debug)]
@@ -3069,8 +3380,9 @@ pub fn create_filter_plan(
     index_info: &dyn IndexInformationProvider,
     use_scalar_index: bool,
 ) -> Result<FilterPlan> {
+    let filter = normalize_filter(filter)?;
     if use_scalar_index {
-        let indexed_expr = apply_scalar_indices(filter.clone(), index_info)?;
+        let indexed_expr = apply_normalized_scalar_indices(filter.clone(), index_info)?;
         let mut skip_recheck = false;
         if let Some(scalar_query) = indexed_expr.scalar_query.as_ref() {
             skip_recheck = !scalar_query.needs_recheck();
@@ -3094,23 +3406,334 @@ pub fn create_filter_plan(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    };
 
-    use arrow_array::Array;
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StructArray,
+        TimestampMicrosecondArray,
+    };
     use arrow_schema::{Field, Fields, Schema};
     use chrono::Utc;
+    use datafusion::physical_plan::SendableRecordBatchStream;
     use datafusion_common::{Column, DFSchema};
     use datafusion_expr::simplify::SimplifyContext;
+    use lance_core::deepsize::DeepSizeOf;
+    use lance_core::utils::row_addr_remap::RowAddrRemap;
     use lance_datafusion::exec::{LanceExecutionOptions, get_session_context};
     use lance_datafusion::planner::Planner;
+    use lance_select::NullableRowAddrMask;
     use lance_select::result::IndexExprResultWireFormat;
+    use lance_select::{NullableRowAddrSet, RowAddrTreeMap};
     use roaring::RoaringBitmap;
     use rstest::rstest;
 
-    use crate::scalar::json::{JsonQuery, JsonQueryParser};
+    use crate::metrics::NoOpMetricsCollector;
     use crate::scalar::registry::ScalarIndexPlugin;
+    use crate::scalar::{
+        CreatedIndex, IndexStore, OldIndexDataFilter, ScalarIndexParams, SearchOptions,
+        SearchResult, UpdateCriteria,
+        json::{JsonQuery, JsonQueryParser},
+    };
+    use crate::{Index, IndexType};
     use datafusion_expr::{col, lit};
 
+    use super::filter_depth::exceeds_filter_depth;
     use super::*;
+
+    fn nullable_mask(selected: &[u64], nulls: &[u64]) -> NullableRowAddrMask {
+        NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+            selected.iter().copied().collect(),
+            nulls.iter().copied().collect(),
+        ))
+    }
+
+    #[rstest]
+    #[case::and(false)]
+    #[case::or(true)]
+    fn exact_owned_boolean_composition_preserves_nulls(#[case] is_or: bool) {
+        let lhs = nullable_mask(&[0, 1, 2], &[1]);
+        let rhs = nullable_mask(&[1, 2, 3], &[3]);
+        let exact_lhs = EvaluatedIndexExpr::ExactOwned(lhs.clone(), MaskDomain::RowAddress);
+        let exact_rhs = EvaluatedIndexExpr::ExactOwned(rhs.clone(), MaskDomain::RowAddress);
+        let public_lhs = NullableIndexExprResult::exact(lhs);
+        let public_rhs = NullableIndexExprResult::exact(rhs);
+        let (owned, expected) = if is_or {
+            (!(exact_lhs | exact_rhs), !(public_lhs | public_rhs))
+        } else {
+            (!(exact_lhs & exact_rhs), !(public_lhs & public_rhs))
+        };
+        assert!(matches!(&owned, EvaluatedIndexExpr::ExactOwned(..)));
+        let actual = owned.drop_nulls();
+        let expected = expected.drop_nulls();
+        assert!(actual.is_exact());
+        assert_eq!(actual.lower, expected.lower);
+        assert_eq!(actual.upper, expected.upper);
+    }
+
+    enum BoundShape {
+        AtMost,
+        AtLeast,
+        Refined,
+    }
+
+    #[rstest]
+    #[case::at_most_and(BoundShape::AtMost, false)]
+    #[case::at_most_or(BoundShape::AtMost, true)]
+    #[case::at_least_and(BoundShape::AtLeast, false)]
+    #[case::at_least_or(BoundShape::AtLeast, true)]
+    #[case::refined_and(BoundShape::Refined, false)]
+    #[case::refined_or(BoundShape::Refined, true)]
+    fn mixed_bounds_keep_the_existing_endpoint_algebra(
+        #[case] shape: BoundShape,
+        #[case] is_or: bool,
+    ) {
+        let exact = nullable_mask(&[0, 1, 2], &[1]);
+        let bound = nullable_mask(&[1, 2, 3], &[3]);
+        let bounds = match shape {
+            BoundShape::AtMost => NullableIndexExprResult::at_most(bound),
+            BoundShape::AtLeast => NullableIndexExprResult::at_least(bound),
+            BoundShape::Refined => NullableIndexExprResult::new(nullable_mask(&[2], &[]), bound),
+        };
+        let expected_exact = NullableIndexExprResult::exact(exact.clone());
+        let expected_bounds = bounds.clone();
+        let exact = EvaluatedIndexExpr::ExactOwned(exact, MaskDomain::RowAddress);
+        let bounds = EvaluatedIndexExpr::Bounds(bounds);
+        let (actual, expected) = if is_or {
+            (!(exact | bounds), !(expected_exact | expected_bounds))
+        } else {
+            (!(exact & bounds), !(expected_exact & expected_bounds))
+        };
+        assert!(matches!(&actual, EvaluatedIndexExpr::Bounds(_)));
+        let actual = actual.into_nullable();
+        assert_eq!(actual.is_exact(), expected.is_exact());
+        assert_eq!(actual.lower, expected.lower);
+        assert_eq!(actual.upper, expected.upper);
+        assert_eq!(
+            EvaluatedIndexExpr::Bounds(actual).into_prefilter(),
+            (expected.drop_nulls().upper, MaskDomain::RowAddress)
+        );
+    }
+
+    #[derive(Debug, DeepSizeOf)]
+    struct EvaluationIndex {
+        rows: NullableRowAddrSet,
+        is_row_address: bool,
+        tracked_nulls: Mutex<Vec<bool>>,
+    }
+
+    #[async_trait]
+    impl Index for EvaluationIndex {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_index(self: Arc<Self>) -> Arc<dyn Index> {
+            self
+        }
+
+        fn statistics(&self) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        async fn prewarm(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn index_type(&self) -> IndexType {
+            IndexType::Bitmap
+        }
+
+        async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+            Ok([0].into_iter().collect())
+        }
+    }
+
+    #[async_trait]
+    impl ScalarIndex for EvaluationIndex {
+        async fn search(
+            &self,
+            query: &dyn AnyQuery,
+            metrics: &dyn MetricsCollector,
+        ) -> Result<SearchResult> {
+            self.search_with_options(query, SearchOptions::default(), metrics)
+                .await
+        }
+
+        async fn search_with_options(
+            &self,
+            _query: &dyn AnyQuery,
+            options: SearchOptions,
+            _metrics: &dyn MetricsCollector,
+        ) -> Result<SearchResult> {
+            self.tracked_nulls
+                .lock()
+                .unwrap()
+                .push(options.track_nulls());
+            let rows = if options.track_nulls() {
+                self.rows.clone()
+            } else {
+                NullableRowAddrSet::new(self.rows.true_rows(), RowAddrTreeMap::new())
+            };
+            Ok(SearchResult::Exact(rows))
+        }
+
+        fn results_are_row_addresses(&self) -> bool {
+            self.is_row_address
+        }
+
+        fn can_remap(&self) -> bool {
+            false
+        }
+
+        async fn remap(
+            &self,
+            _mapping: &RowAddrRemap,
+            _dest_store: &dyn IndexStore,
+        ) -> Result<CreatedIndex> {
+            Err(Error::not_supported("Expression fixture is read-only"))
+        }
+
+        async fn update(
+            &self,
+            _new_data: SendableRecordBatchStream,
+            _dest_store: &dyn IndexStore,
+            _old_data_filter: Option<OldIndexDataFilter>,
+        ) -> Result<CreatedIndex> {
+            Err(Error::not_supported("Expression fixture is read-only"))
+        }
+
+        fn update_criteria(&self) -> UpdateCriteria {
+            unreachable!("Expression fixture is read-only")
+        }
+
+        fn derive_index_params(&self) -> Result<ScalarIndexParams> {
+            Err(Error::not_supported(
+                "Expression fixture has no durable parameters",
+            ))
+        }
+    }
+
+    struct EvaluationLoader {
+        row_address_index: Arc<EvaluationIndex>,
+        row_id_index: Arc<EvaluationIndex>,
+        translations: AtomicUsize,
+    }
+
+    fn shifted_mask(mask: NullableRowAddrMask) -> NullableRowAddrMask {
+        let shift =
+            |rows: &RowAddrTreeMap| rows.clone().into_addr_iter().map(|row| row + 100).collect();
+        match mask {
+            NullableRowAddrMask::AllowList(set) => NullableRowAddrMask::AllowList(
+                NullableRowAddrSet::new(shift(set.selected_rows()), shift(set.null_rows())),
+            ),
+            NullableRowAddrMask::BlockList(set) => NullableRowAddrMask::BlockList(
+                NullableRowAddrSet::new(shift(set.selected_rows()), shift(set.null_rows())),
+            ),
+        }
+    }
+
+    #[async_trait]
+    impl ScalarIndexLoader for EvaluationLoader {
+        async fn load_index(
+            &self,
+            _column: &str,
+            index_name: &str,
+            _metrics: &dyn MetricsCollector,
+        ) -> Result<Arc<dyn ScalarIndex>> {
+            if index_name == "address_idx" {
+                Ok(self.row_address_index.clone())
+            } else {
+                Ok(self.row_id_index.clone())
+            }
+        }
+
+        async fn row_id_result_to_row_addrs(
+            &self,
+            result: NullableIndexExprResult,
+        ) -> Result<NullableIndexExprResult> {
+            self.translations.fetch_add(1, AtomicOrdering::Relaxed);
+            assert_eq!(result.domain, MaskDomain::RowId);
+            result
+                .try_map(|mask| std::future::ready(Ok(shifted_mask(mask))))
+                .await
+                .map(|result| result.with_domain(MaskDomain::RowAddress))
+        }
+    }
+
+    #[tokio::test]
+    async fn prefilter_matches_upper_and_preserves_recursive_not_and_translation() {
+        let index = |is_row_address, selected: u64, null: u64| {
+            Arc::new(EvaluationIndex {
+                rows: NullableRowAddrSet::new(
+                    [selected, null].into_iter().collect(),
+                    [null].into_iter().collect(),
+                ),
+                is_row_address,
+                tracked_nulls: Mutex::new(Vec::new()),
+            })
+        };
+        let loader = EvaluationLoader {
+            row_address_index: index(true, 102, 101),
+            row_id_index: index(false, 0, 1),
+            translations: AtomicUsize::new(0),
+        };
+        let leaf = |name: &str| {
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "x".into(),
+                index_name: name.into(),
+                index_type: "Bitmap".into(),
+                query: Arc::new(SargableQuery::Equals(ScalarValue::Int64(Some(7)))),
+                needs_recheck: false,
+                fragment_bitmap: None,
+            })
+        };
+        let row_ids = leaf("id_idx");
+        let row_addresses = leaf("address_idx");
+        let expr = ScalarIndexExpr::Not(Box::new(ScalarIndexExpr::Or(
+            Box::new(row_ids.clone()),
+            Box::new(ScalarIndexExpr::And(
+                Box::new(row_addresses.clone()),
+                Box::new(row_addresses.clone()),
+            )),
+        )));
+        let metrics = NoOpMetricsCollector;
+        let (candidates, domain) = expr.evaluate_prefilter(&loader, &metrics).await.unwrap();
+        let evaluated = expr.evaluate(&loader, &metrics).await.unwrap();
+        let nullable = expr.evaluate_nullable(&loader, &metrics).await.unwrap();
+        assert_eq!(domain, MaskDomain::RowAddress);
+        assert_eq!(evaluated.domain, domain);
+        assert!(evaluated.is_exact());
+        assert_eq!(candidates, evaluated.upper);
+        assert_eq!(candidates, nullable.drop_nulls().upper);
+        assert!(!candidates.selected(100));
+        assert!(!candidates.selected(101));
+        assert!(!candidates.selected(102));
+        assert!(candidates.selected(103));
+        assert_eq!(
+            *loader.row_id_index.tracked_nulls.lock().unwrap(),
+            [true; 3]
+        );
+        assert_eq!(
+            *loader.row_address_index.tracked_nulls.lock().unwrap(),
+            [true; 3]
+        );
+        assert_eq!(loader.translations.load(AtomicOrdering::Relaxed), 3);
+
+        for (leaf, domain) in [
+            (row_ids, MaskDomain::RowId),
+            (row_addresses, MaskDomain::RowAddress),
+        ] {
+            let owned = leaf
+                .evaluate_with_options(&loader, &metrics, false)
+                .await
+                .unwrap();
+            assert!(matches!(owned, EvaluatedIndexExpr::ExactOwned(_, actual) if actual == domain));
+        }
+        assert_eq!(loader.translations.load(AtomicOrdering::Relaxed), 3);
+    }
 
     struct ColInfo {
         data_type: DataType,
@@ -3363,6 +3986,136 @@ mod tests {
         );
     }
 
+    fn label_list_index_info(label_type: &DataType) -> MockIndexInfoProvider {
+        MockIndexInfoProvider::new(vec![(
+            "labels",
+            ColInfo::new(
+                label_type.clone(),
+                Box::new(LabelListQueryParser::new(
+                    "labels_idx".to_string(),
+                    "LabelList".to_string(),
+                )),
+            ),
+        )])
+    }
+
+    fn plan_label_list_filter(label_type: DataType, filter: &str) -> FilterPlan {
+        let index_info = label_list_index_info(&label_type);
+        let planner = Planner::new(Arc::new(Schema::new(vec![Field::new(
+            "labels", label_type, true,
+        )])));
+        let expr = planner.parse_filter(filter).unwrap();
+        create_filter_plan(planner.optimize_expr(expr).unwrap(), &index_info, true).unwrap()
+    }
+
+    // DataFusion types the literal list as Int64 and casts a narrower integer column
+    // to match, so the parser only sees the column through a `Cast`.
+    #[rstest]
+    #[case::int8(DataType::Int8, ScalarValue::Int8(Some(5)), ScalarValue::Int8(Some(7)))]
+    #[case::int32(
+        DataType::Int32,
+        ScalarValue::Int32(Some(5)),
+        ScalarValue::Int32(Some(7))
+    )]
+    #[case::uint8(
+        DataType::UInt8,
+        ScalarValue::UInt8(Some(5)),
+        ScalarValue::UInt8(Some(7))
+    )]
+    #[case::uint32(
+        DataType::UInt32,
+        ScalarValue::UInt32(Some(5)),
+        ScalarValue::UInt32(Some(7))
+    )]
+    fn test_label_list_integer_items_narrower_than_int64(
+        #[case] item_type: DataType,
+        #[case] first: ScalarValue,
+        #[case] second: ScalarValue,
+        #[values(false, true)] large: bool,
+    ) {
+        let item = Arc::new(Field::new("item", item_type, true));
+        let label_type = if large {
+            DataType::LargeList(item)
+        } else {
+            DataType::List(item)
+        };
+        let expected_any = LabelListQuery::HasAnyLabel(vec![first.clone(), second.clone()]);
+        let expected_all = LabelListQuery::HasAllLabels(vec![first.clone(), second]);
+        for (filter, expected) in [
+            (
+                "array_has(labels, 5)",
+                LabelListQuery::HasAnyLabel(vec![first]),
+            ),
+            ("array_has_any(labels, [5, 7])", expected_any),
+            ("array_has_all(labels, [5, 7])", expected_all),
+        ] {
+            let plan = plan_label_list_filter(label_type.clone(), filter);
+            let Some(ScalarIndexExpr::Query(search)) = plan.index_query.as_ref() else {
+                panic!("{filter} did not use the index: {:?}", plan.index_query);
+            };
+            assert_eq!(search.index_name, "labels_idx");
+            assert_eq!(
+                search.query.as_any().downcast_ref::<LabelListQuery>(),
+                Some(&expected),
+                "{filter}"
+            );
+        }
+    }
+
+    // A literal outside the item type's range cannot be answered by the index:
+    // coercing it to the item type would turn it into NULL, and the index would
+    // match rows with NULL items instead of nothing.
+    #[rstest]
+    #[case::int32_array_has("array_has(labels, 3000000000)")]
+    #[case::int32_array_has_any("array_has_any(labels, [1, 3000000000])")]
+    #[case::int32_array_has_all("array_has_all(labels, [1, 3000000000])")]
+    fn test_label_list_integer_literal_out_of_item_range(#[case] filter: &str) {
+        let label_type = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+        let plan = plan_label_list_filter(label_type, filter);
+
+        assert!(plan.index_query.is_none(), "{filter}");
+        assert!(plan.refine_expr.is_some());
+    }
+
+    #[test]
+    fn test_label_list_lossless_integer_cast() {
+        let list = |item_type| DataType::List(Arc::new(Field::new("item", item_type, true)));
+        let large = |item_type| DataType::LargeList(Arc::new(Field::new("item", item_type, true)));
+        assert!(is_lossless_integer_list_cast(
+            &list(DataType::Int32),
+            &list(DataType::Int64)
+        ));
+        assert!(is_lossless_integer_list_cast(
+            &large(DataType::UInt32),
+            &large(DataType::Int64)
+        ));
+        assert!(is_lossless_integer_list_cast(
+            &list(DataType::UInt8),
+            &list(DataType::UInt64)
+        ));
+        // These change values or the type of the items.
+        assert!(!is_lossless_integer_list_cast(
+            &list(DataType::Int64),
+            &list(DataType::Int32)
+        ));
+        assert!(!is_lossless_integer_list_cast(
+            &list(DataType::UInt64),
+            &list(DataType::Int64)
+        ));
+        assert!(!is_lossless_integer_list_cast(
+            &list(DataType::Int32),
+            &list(DataType::UInt64)
+        ));
+        assert!(!is_lossless_integer_list_cast(
+            &list(DataType::Int32),
+            &list(DataType::Float64)
+        ));
+        assert!(!is_lossless_integer_list_cast(
+            &list(DataType::Int32),
+            &large(DataType::Int64)
+        ));
+    }
+
     #[test]
     fn test_nested_column_index() {
         let column = "user_profile.basic.age";
@@ -3478,6 +4231,175 @@ mod tests {
 
         assert_eq!(plan.index_query, wanted.scalar_query, "predicate: {expr}");
         assert!(plan.refine_expr.is_none(), "predicate: {expr}");
+    }
+
+    #[rstest]
+    #[case::indexed_or(true)]
+    #[case::mixed_or(false)]
+    fn plans_deep_or_with_large_in_list(#[case] is_fully_indexed: bool) {
+        let index_info = MockIndexInfoProvider::new(vec![(
+            "id",
+            ColInfo::new(
+                DataType::Int32,
+                Box::new(SargableQueryParser::new(
+                    "id_idx".into(),
+                    "BTree".into(),
+                    false,
+                )),
+            ),
+        )]);
+        let in_list = Expr::InList(InList::new(
+            Box::new(col("id")),
+            (0..700).map(lit).collect(),
+            false,
+        ));
+        let filter = (700..1400).fold(in_list, |expr, value| expr.or(col("id").eq(lit(value))));
+        let filter = if is_fully_indexed {
+            filter
+        } else {
+            filter.or(col("other").eq(lit(1)))
+        };
+        let plan = apply_scalar_indices(filter, &index_info).unwrap();
+        if is_fully_indexed {
+            assert_eq!(plan.scalar_query.unwrap().search_count(), 701);
+            assert!(plan.refine_expr.is_none());
+        } else {
+            assert!(plan.scalar_query.is_none());
+            assert!(!exceeds_filter_depth(&plan.refine_expr.unwrap()).unwrap());
+        }
+    }
+
+    #[test]
+    fn evaluates_deep_or_on_a_two_mib_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let index_info = MockIndexInfoProvider::new(vec![(
+                    "id",
+                    ColInfo::new(
+                        DataType::Int32,
+                        Box::new(SargableQueryParser::new(
+                            "id_idx".into(),
+                            "BTree".into(),
+                            false,
+                        )),
+                    ),
+                )]);
+                let filter = (1..=700).fold(col("id").eq(lit(0)), |expr, value| {
+                    expr.or(col("id").eq(lit(value)))
+                });
+                let query = apply_scalar_indices(filter, &index_info)
+                    .unwrap()
+                    .scalar_query
+                    .unwrap();
+                let loader = MockLoader::new(vec![(
+                    "id_idx",
+                    MockScalarIndex {
+                        domain: MaskDomain::RowAddress,
+                        matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+                    },
+                )]);
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let result = runtime
+                    .block_on(query.evaluate(&loader, &crate::metrics::NoOpMetricsCollector))
+                    .unwrap();
+                assert!(result.is_exact());
+                assert!(result.lower.selected(1));
+                assert!(!result.lower.selected(4));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case::rest_shape(false)]
+    #[case::mixed_nullable_operands(true)]
+    fn evaluates_deep_zoned_comparisons_on_a_two_mib_stack(#[case] mixed_operands: bool) {
+        std::thread::Builder::new()
+            .name(format!("deep-zoned-comparisons-mixed-{mixed_operands}"))
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                const HOUR_MICROS: i64 = 3_600_000_000;
+                const MIDNIGHT_UTC: i64 = 1_705_276_800_000_000;
+                let times = TimestampMicrosecondArray::from(vec![
+                    MIDNIGHT_UTC,
+                    MIDNIGHT_UTC + 8 * HOUR_MICROS,
+                    MIDNIGHT_UTC,
+                    MIDNIGHT_UTC + 8 * HOUR_MICROS,
+                    MIDNIGHT_UTC,
+                ])
+                .with_timezone("America/Los_Angeles");
+                let time_field = Arc::new(Field::new("at", times.data_type().clone(), false));
+                let events = StructArray::from(vec![(time_field, Arc::new(times) as ArrayRef)]);
+                let batch = RecordBatch::try_from_iter([
+                    (
+                        "id",
+                        Arc::new(Int64Array::from(vec![
+                            Some(0),
+                            Some(1),
+                            Some(-1),
+                            None,
+                            Some(-1),
+                        ])) as ArrayRef,
+                    ),
+                    (
+                        "other",
+                        Arc::new(Int64Array::from(vec![
+                            Some(0),
+                            Some(0),
+                            Some(0),
+                            Some(-1),
+                            None,
+                        ])) as ArrayRef,
+                    ),
+                    ("ev", Arc::new(events) as ArrayRef),
+                ])
+                .unwrap();
+                let planner = Planner::new(batch.schema());
+                let mut sql = String::from("ev.at >= timestamp '2024-01-15 00:00:00'");
+                if mixed_operands {
+                    sql.push_str(&" >= (id >= 0)".repeat(252));
+                    sql.push_str(" >= (other >= 0)");
+                } else {
+                    sql.push_str(&" >= (id >= 0)".repeat(253));
+                }
+                let filter = planner.parse_filter(&sql).unwrap();
+                assert!(!exceeds_filter_depth(&filter).unwrap());
+                let filter = planner.optimize_expr(filter).unwrap();
+                let index_info = MockIndexInfoProvider::new(vec![]);
+                let plan = create_filter_plan(filter, &index_info, true).unwrap();
+                let result = planner
+                    .create_physical_expr(plan.refine_expr.as_ref().unwrap())
+                    .unwrap()
+                    .evaluate(&batch)
+                    .unwrap()
+                    .into_array(batch.num_rows())
+                    .unwrap();
+                // Rows 3 and 4 pair a NULL comparison with a false one.
+                // SQL AND would return false for those pairs.
+                let last_row = if mixed_operands { None } else { Some(true) };
+                let expected =
+                    BooleanArray::from(vec![Some(false), Some(true), Some(true), None, last_row]);
+                assert_eq!(result.as_ref(), &expected);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_deep_non_associative_nesting() {
+        let filter = (0..700).fold(col("id").eq(lit(1)), |expr, _| Expr::Not(Box::new(expr)));
+        let error = normalize_filter(filter).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("after balancing AND/OR expressions")
+        );
     }
 
     #[test]
@@ -4079,6 +5001,346 @@ mod tests {
         // !{l, u} = {!u, !l}. AllowList → BlockList.
         assert!(matches!(negated.lower, NullableRowAddrMask::BlockList(_)));
         assert!(matches!(negated.upper, NullableRowAddrMask::BlockList(_)));
+    }
+
+    // --- domain-aware evaluation -------------------------------------
+
+    /// Minimal [`ScalarIndex`] for testing domain-aware `And`/`Or`
+    /// combination in `evaluate_with_options`, without needing a real
+    /// `Dataset`. Always answers with `matches` (ignoring the query itself)
+    /// tagged `domain`.
+    #[derive(Debug, DeepSizeOf)]
+    struct MockScalarIndex {
+        domain: MaskDomain,
+        matches: RowAddrTreeMap,
+    }
+
+    #[async_trait::async_trait]
+    impl Index for MockScalarIndex {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_index(self: Arc<Self>) -> Arc<dyn Index> {
+            self
+        }
+
+        fn statistics(&self) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        async fn prewarm(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn index_type(&self) -> IndexType {
+            IndexType::Scalar
+        }
+
+        async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+            Ok(RoaringBitmap::new())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ScalarIndex for MockScalarIndex {
+        async fn search(
+            &self,
+            _query: &dyn AnyQuery,
+            _metrics: &dyn MetricsCollector,
+        ) -> Result<SearchResult> {
+            Ok(SearchResult::exact(self.matches.clone()))
+        }
+
+        fn results_are_row_addresses(&self) -> bool {
+            matches!(self.domain, MaskDomain::RowAddress)
+        }
+
+        async fn remap(
+            &self,
+            _mapping: &lance_core::utils::row_addr_remap::RowAddrRemap,
+            _dest_store: &dyn crate::scalar::IndexStore,
+        ) -> Result<crate::scalar::CreatedIndex> {
+            unimplemented!("not exercised by domain-reconciliation tests")
+        }
+
+        async fn update(
+            &self,
+            _new_data: datafusion_physical_plan::SendableRecordBatchStream,
+            _dest_store: &dyn crate::scalar::IndexStore,
+            _old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
+        ) -> Result<crate::scalar::CreatedIndex> {
+            unimplemented!("not exercised by domain-reconciliation tests")
+        }
+
+        fn update_criteria(&self) -> crate::scalar::UpdateCriteria {
+            unimplemented!("not exercised by domain-reconciliation tests")
+        }
+
+        fn derive_index_params(&self) -> Result<crate::scalar::ScalarIndexParams> {
+            unimplemented!("not exercised by domain-reconciliation tests")
+        }
+    }
+
+    /// Shifts every element of `map` by `offset` — a deterministic stand-in
+    /// for a `RowIdIndex` id->address lookup, distinguishable from the input
+    /// in test assertions.
+    fn shift_treemap(map: &RowAddrTreeMap, offset: u64) -> RowAddrTreeMap {
+        RowAddrTreeMap::from_iter(
+            map.row_addrs()
+                .expect("test masks are always finite")
+                .map(|addr| u64::from(addr) + offset),
+        )
+    }
+
+    fn shift_mask(mask: NullableRowAddrMask, offset: u64) -> NullableRowAddrMask {
+        let (ctor, set): (fn(NullableRowAddrSet) -> NullableRowAddrMask, _) = match mask {
+            NullableRowAddrMask::AllowList(set) => {
+                (NullableRowAddrMask::AllowList as fn(_) -> _, set)
+            }
+            NullableRowAddrMask::BlockList(set) => {
+                (NullableRowAddrMask::BlockList as fn(_) -> _, set)
+            }
+        };
+        let (selected, nulls) = set.into_parts();
+        ctor(NullableRowAddrSet::new(
+            shift_treemap(&selected, offset),
+            shift_treemap(&nulls, offset),
+        ))
+    }
+
+    const TEST_ADDR_OFFSET: u64 = 1_000_000;
+
+    /// `ScalarIndexLoader` backed by [`MockScalarIndex`]es, with a
+    /// call-counting `row_id_result_to_row_addrs` so tests can assert
+    /// exactly when (and how often) domain conversion happens.
+    struct MockLoader {
+        indexes: HashMap<&'static str, Arc<MockScalarIndex>>,
+        conversions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockLoader {
+        fn new(indexes: Vec<(&'static str, MockScalarIndex)>) -> Self {
+            Self {
+                indexes: indexes
+                    .into_iter()
+                    .map(|(name, idx)| (name, Arc::new(idx)))
+                    .collect(),
+                conversions: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn conversion_count(&self) -> usize {
+            self.conversions.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ScalarIndexLoader for MockLoader {
+        async fn load_index(
+            &self,
+            _column: &str,
+            index_name: &str,
+            _metrics: &dyn MetricsCollector,
+        ) -> Result<Arc<dyn ScalarIndex>> {
+            Ok(self.indexes[index_name].clone() as Arc<dyn ScalarIndex>)
+        }
+
+        async fn row_id_result_to_row_addrs(
+            &self,
+            result: NullableIndexExprResult,
+        ) -> Result<NullableIndexExprResult> {
+            self.conversions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            result
+                .try_map(|mask| {
+                    std::future::ready(Ok::<_, Error>(shift_mask(mask, TEST_ADDR_OFFSET)))
+                })
+                .await
+                .map(|r| r.with_domain(MaskDomain::RowAddress))
+        }
+    }
+
+    fn mock_query(column: &str, index_name: &str) -> ScalarIndexExpr {
+        ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: column.to_string(),
+            index_name: index_name.to_string(),
+            index_type: "Mock".to_string(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::UInt32(Some(0)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_and_of_two_address_domain_leaves_never_converts() {
+        let loader = MockLoader::new(vec![
+            (
+                "a",
+                MockScalarIndex {
+                    domain: MaskDomain::RowAddress,
+                    matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+                },
+            ),
+            (
+                "b",
+                MockScalarIndex {
+                    domain: MaskDomain::RowAddress,
+                    matches: RowAddrTreeMap::from_iter(&[2, 3, 4]),
+                },
+            ),
+        ]);
+        let expr = ScalarIndexExpr::And(
+            Box::new(mock_query("a", "a")),
+            Box::new(mock_query("b", "b")),
+        );
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(loader.conversion_count(), 0);
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        assert_eq!(
+            result.lower,
+            NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+                RowAddrTreeMap::from_iter(&[2, 3]),
+                RowAddrTreeMap::new(),
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_and_of_two_row_id_domain_leaves_never_converts() {
+        let loader = MockLoader::new(vec![
+            (
+                "a",
+                MockScalarIndex {
+                    domain: MaskDomain::RowId,
+                    matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+                },
+            ),
+            (
+                "b",
+                MockScalarIndex {
+                    domain: MaskDomain::RowId,
+                    matches: RowAddrTreeMap::from_iter(&[2, 3, 4]),
+                },
+            ),
+        ]);
+        let expr = ScalarIndexExpr::And(
+            Box::new(mock_query("a", "a")),
+            Box::new(mock_query("b", "b")),
+        );
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(loader.conversion_count(), 0);
+        assert_eq!(result.domain, MaskDomain::RowId);
+    }
+
+    #[tokio::test]
+    async fn test_and_of_mixed_domain_leaves_converts_row_id_side_once() {
+        let loader = MockLoader::new(vec![
+            (
+                "addr",
+                MockScalarIndex {
+                    domain: MaskDomain::RowAddress,
+                    // Straddles both sides of the shift: {1,2,3} would be the
+                    // intersection if the sides were combined *before*
+                    // conversion, and the two shifted entries are what the
+                    // row-id side lands on once it is converted.
+                    matches: RowAddrTreeMap::from_iter(&[
+                        1,
+                        2,
+                        3,
+                        2 + TEST_ADDR_OFFSET,
+                        3 + TEST_ADDR_OFFSET,
+                    ]),
+                },
+            ),
+            (
+                "id",
+                MockScalarIndex {
+                    domain: MaskDomain::RowId,
+                    matches: RowAddrTreeMap::from_iter(&[2, 3, 4]),
+                },
+            ),
+        ]);
+        let expr = ScalarIndexExpr::And(
+            Box::new(mock_query("addr", "addr")),
+            Box::new(mock_query("id", "id")),
+        );
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(loader.conversion_count(), 1);
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        // The row-id side ({2,3,4}) is shifted by TEST_ADDR_OFFSET before the
+        // intersection, so the answer is the shifted pair the address side
+        // also holds. Combining before converting would instead give {2,3}.
+        assert_eq!(
+            result.lower,
+            NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+                RowAddrTreeMap::from_iter(&[2 + TEST_ADDR_OFFSET, 3 + TEST_ADDR_OFFSET]),
+                RowAddrTreeMap::new(),
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_not_preserves_domain_through_mixed_subtree() {
+        let loader = MockLoader::new(vec![(
+            "id",
+            MockScalarIndex {
+                domain: MaskDomain::RowId,
+                matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+            },
+        )]);
+        let expr = ScalarIndexExpr::Not(Box::new(mock_query("id", "id")));
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        // A lone leaf with no And/Or never triggers reconciliation.
+        assert_eq!(loader.conversion_count(), 0);
+        assert_eq!(result.domain, MaskDomain::RowId);
+    }
+
+    #[tokio::test]
+    async fn test_or_of_mixed_domain_block_list_leaf_converts_row_id_side() {
+        // NOT(AtMost) produces an AtLeast result whose upper bound is a
+        // BlockList — exercise that a row-id-domain BlockList converts
+        // correctly (forward id->address lookup of just the listed ids,
+        // not the full universe).
+        let loader = MockLoader::new(vec![
+            (
+                "addr",
+                MockScalarIndex {
+                    domain: MaskDomain::RowAddress,
+                    matches: RowAddrTreeMap::from_iter(&[10]),
+                },
+            ),
+            (
+                "id",
+                MockScalarIndex {
+                    domain: MaskDomain::RowId,
+                    matches: RowAddrTreeMap::from_iter(&[1, 2, 3]),
+                },
+            ),
+        ]);
+        let expr = ScalarIndexExpr::Or(
+            Box::new(mock_query("addr", "addr")),
+            Box::new(ScalarIndexExpr::Not(Box::new(mock_query("id", "id")))),
+        );
+        let result = expr
+            .evaluate_nullable(&loader, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(loader.conversion_count(), 1);
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        assert!(matches!(result.upper, NullableRowAddrMask::BlockList(_)));
     }
 
     #[test]
@@ -6774,6 +8036,184 @@ mod tests {
             }
         }
     }
+
+    fn collect_test_or_branches(expr: &ScalarIndexExpr, out: &mut Vec<ScalarIndexExpr>) {
+        let mut stack = vec![expr];
+        while let Some(node) = stack.pop() {
+            match node {
+                ScalarIndexExpr::Or(lhs, rhs) => {
+                    stack.push(rhs.as_ref());
+                    stack.push(lhs.as_ref());
+                }
+                other => out.push(other.clone()),
+            }
+        }
+    }
+
+    fn test_or_depth(expr: &ScalarIndexExpr) -> usize {
+        let mut max_depth = 0;
+        let mut stack = vec![(expr, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            max_depth = max_depth.max(depth);
+            match node {
+                ScalarIndexExpr::Or(lhs, rhs) => {
+                    stack.push((rhs.as_ref(), depth + 1));
+                    stack.push((lhs.as_ref(), depth + 1));
+                }
+                ScalarIndexExpr::And(lhs, rhs) => {
+                    stack.push((rhs.as_ref(), depth));
+                    stack.push((lhs.as_ref(), depth));
+                }
+                ScalarIndexExpr::Not(inner) => {
+                    stack.push((inner.as_ref(), depth));
+                }
+                ScalarIndexExpr::Query(_) => {}
+            }
+        }
+        max_depth
+    }
+
+    #[test]
+    fn test_optimize_flattens_balances_and_deduplicates_deep_or_and_trees() {
+        // 1. Deep 2,000-branch left-deep OR flattens without stack overflow and becomes balanced.
+        let mut deep_or = test_scalar_query("x", "idx_x", SargableQuery::Equals(0_i64.into()));
+        for i in 1..2000_i64 {
+            deep_or = ScalarIndexExpr::Or(
+                Box::new(deep_or),
+                Box::new(test_scalar_query(
+                    "x",
+                    "idx_x",
+                    SargableQuery::Equals(i.into()),
+                )),
+            );
+        }
+        let optimized_or = deep_or.optimize();
+        let mut branches = Vec::new();
+        collect_test_or_branches(&optimized_or, &mut branches);
+        assert_eq!(branches.len(), 2000);
+        assert!(
+            test_or_depth(&optimized_or) <= balanced_depth_bound(2000),
+            "OR depth should be balanced (<= {}), got {}",
+            balanced_depth_bound(2000),
+            test_or_depth(&optimized_or)
+        );
+
+        // 2. Deep 2,000-branch left-deep AND flattens iteratively without stack overflow.
+        let mut deep_and = test_scalar_query("x", "idx_x", SargableQuery::Equals(0_i64.into()));
+        for i in 1..2000_i64 {
+            deep_and = ScalarIndexExpr::And(
+                Box::new(deep_and),
+                Box::new(test_scalar_query(
+                    "x",
+                    "idx_x",
+                    SargableQuery::Equals(i.into()),
+                )),
+            );
+        }
+        let optimized_and = deep_and.optimize();
+        let leaves = collect_test_and_leaves(optimized_and.clone());
+        assert_eq!(leaves.len(), 2000);
+        assert!(test_and_depth(&optimized_and) <= balanced_depth_bound(2000));
+
+        // 3. OR deduplicates identical branches preserving first-seen order, including branches
+        // that become identical only after inner AND optimization (`A OR B OR A -> OR(A, B)`).
+        let a_branch = ScalarIndexExpr::And(
+            Box::new(test_scalar_range(
+                "x",
+                "idx_x",
+                Bound::Included(10_i64.into()),
+                Bound::Unbounded,
+            )),
+            Box::new(test_scalar_range(
+                "x",
+                "idx_x",
+                Bound::Unbounded,
+                Bound::Included(20_i64.into()),
+            )),
+        );
+        let a_swapped = ScalarIndexExpr::And(
+            Box::new(test_scalar_range(
+                "x",
+                "idx_x",
+                Bound::Unbounded,
+                Bound::Included(20_i64.into()),
+            )),
+            Box::new(test_scalar_range(
+                "x",
+                "idx_x",
+                Bound::Included(10_i64.into()),
+                Bound::Unbounded,
+            )),
+        );
+        let b_branch = test_scalar_query("y", "idx_y", SargableQuery::Equals(1_i64.into()));
+        let or_with_dups = ScalarIndexExpr::Or(
+            Box::new(ScalarIndexExpr::Or(
+                Box::new(a_branch),
+                Box::new(b_branch.clone()),
+            )),
+            Box::new(a_swapped),
+        );
+        let opt_or_dups = or_with_dups.optimize();
+        let mut dedup_branches = Vec::new();
+        collect_test_or_branches(&opt_or_dups, &mut dedup_branches);
+        assert_eq!(dedup_branches.len(), 2);
+        assert!(matches!(opt_or_dups, ScalarIndexExpr::Or(_, _)));
+        assert_eq!(dedup_branches[1], b_branch);
+
+        // `A OR A` collapses to `A`.
+        let collapsed =
+            ScalarIndexExpr::Or(Box::new(b_branch.clone()), Box::new(b_branch.clone())).optimize();
+        assert_eq!(collapsed, b_branch);
+
+        // 4. AND deduplicates exact duplicate conjuncts (`A AND A -> A`), while preserving
+        // distinct `needs_recheck`, `index_type`, or `fragment_bitmap` metadata.
+        let eq_exact = test_scalar_query("y", "idx_y", SargableQuery::Equals(7_i64.into()));
+        let and_dups = ScalarIndexExpr::And(
+            Box::new(ScalarIndexExpr::And(
+                Box::new(eq_exact.clone()),
+                Box::new(b_branch.clone()),
+            )),
+            Box::new(eq_exact.clone()),
+        )
+        .optimize();
+        let and_dup_leaves = collect_test_and_leaves(and_dups);
+        assert_eq!(and_dup_leaves, vec![eq_exact.clone(), b_branch]);
+
+        let mut eq_recheck = eq_exact.clone();
+        if let ScalarIndexExpr::Query(search) = &mut eq_recheck {
+            search.needs_recheck = true;
+        }
+        let preserved = ScalarIndexExpr::And(Box::new(eq_exact), Box::new(eq_recheck)).optimize();
+        assert_eq!(collect_test_and_leaves(preserved).len(), 2);
+
+        // 5. `is_not_null` is elided inside top-level OR branches, and preserved under NOT(OR(...)).
+        let is_not_null_x = ScalarIndexExpr::Not(Box::new(test_scalar_query(
+            "x",
+            "idx_x",
+            SargableQuery::IsNull(),
+        )));
+        let eq_x = test_scalar_query("x", "idx_x", SargableQuery::Equals(5_i64.into()));
+        let eq_y = test_scalar_query("y", "idx_y", SargableQuery::Equals(9_i64.into()));
+        let guarded_or = ScalarIndexExpr::Or(
+            Box::new(ScalarIndexExpr::And(
+                Box::new(is_not_null_x),
+                Box::new(eq_x.clone()),
+            )),
+            Box::new(eq_y),
+        );
+        let opt_top_or = guarded_or.clone().optimize();
+        let mut top_branches = Vec::new();
+        collect_test_or_branches(&opt_top_or, &mut top_branches);
+        assert_eq!(top_branches[0], eq_x);
+
+        let opt_not_or = ScalarIndexExpr::Not(Box::new(guarded_or)).optimize();
+        let ScalarIndexExpr::Not(inner_or) = opt_not_or else {
+            panic!("expected Not");
+        };
+        let mut not_branches = Vec::new();
+        collect_test_or_branches(&inner_or, &mut not_branches);
+        assert_eq!(collect_test_and_leaves(not_branches[0].clone()).len(), 2);
+    }
 }
 
 #[cfg(test)]
@@ -6790,7 +8230,9 @@ mod planner_tests {
 
     use super::*;
     use crate::metrics::NoOpMetricsCollector;
-    use crate::scalar::{CreatedIndex, IndexStore, ScalarIndexParams, UpdateCriteria};
+    use crate::scalar::{
+        CreatedIndex, IndexStore, ScalarIndexParams, SearchResult, UpdateCriteria,
+    };
     use crate::{Index, IndexType};
 
     /// Consumes every conjunct that reads only its key columns.

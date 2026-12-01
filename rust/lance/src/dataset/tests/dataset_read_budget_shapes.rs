@@ -133,7 +133,7 @@ async fn read_budgeted_chunks(dataset: &Arc<Dataset>, chunks: u64) -> Vec<(u64, 
         let estimate = reader.estimate_read(ranges.clone()).await.unwrap();
         let chunk_rows = ranges[0].end - ranges[0].start;
         let chunk_budget = scan.admission().reserve(chunk_rows, estimate).await;
-        dataset.object_store.io_stats_incremental();
+        dataset.table_state.object_store.io_stats_incremental();
         let batches: Vec<RecordBatch> = reader
             .with_io_stats(chunk_budget.clone())
             .read_ranges(ranges, 1024)
@@ -143,7 +143,11 @@ async fn read_budgeted_chunks(dataset: &Arc<Dataset>, chunks: u64) -> Vec<(u64, 
             .try_collect()
             .await
             .unwrap();
-        let read_bytes = dataset.object_store.io_stats_incremental().read_bytes;
+        let read_bytes = dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_bytes;
         let mut outputs = Vec::new();
         let mut decoded = 0;
         for batch in &batches {
