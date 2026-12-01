@@ -804,6 +804,7 @@ impl<'a> CreateIndexBuilder<'a> {
             files: Some(created_index_files),
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
         crate::index::fts_covering::record_build(&mut index_metadata, self.dataset).await?;
         // A generic scalar request only resolves to an implementation here.
@@ -1028,6 +1029,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
             };
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &metadata)?;
             let segments = vec![metadata.into_index_segment()?];
@@ -1117,6 +1119,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
             };
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &segment)?;
             segment_metadatas.push(segment);

@@ -59,7 +59,12 @@ pub(in crate::index) async fn verify_staged_coverage(
     let store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, segment).await?);
     let (rows_per_zone, stores_null_bitmap) =
         ZoneMapIndex::load_merge_parameters(store.as_ref()).await?;
-    let actual = ZoneMapIndex::load_zone_statistics(store.as_ref(), index_version).await?;
+    let actual = ZoneMapIndex::load_zone_statistics(
+        store.as_ref(),
+        index_version,
+        &std::collections::BTreeMap::new(),
+    )
+    .await?;
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(details)?;
     let cache = LanceCache::no_cache();
     let actual_nulls = if stores_null_bitmap {
@@ -116,8 +121,12 @@ pub(in crate::index) async fn verify_staged_coverage(
         )
         .await?;
         let rebuilt_version = ZoneMapIndexVersion::from_metadata(created.index_version)?;
-        let rebuilt =
-            ZoneMapIndex::load_zone_statistics(expected.as_ref(), rebuilt_version).await?;
+        let rebuilt = ZoneMapIndex::load_zone_statistics(
+            expected.as_ref(),
+            rebuilt_version,
+            &std::collections::BTreeMap::new(),
+        )
+        .await?;
         if actual.columns() != rebuilt.columns() {
             continue;
         }

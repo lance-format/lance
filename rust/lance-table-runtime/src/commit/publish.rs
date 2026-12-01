@@ -480,7 +480,14 @@ async fn publish_manifest(
     // Restore and clone bypass build_manifest and may copy an older snapshot
     // that predates the writer fence.
     if let Some(indices) = &indices {
+        let uses_stable_row_ids = manifest.uses_stable_row_ids();
+        for index in indices {
+            index
+                .validate_local_fragment_aliases_for_manifest(uses_stable_row_ids)
+                .map_err(CommitError::OtherError)?;
+        }
         lance_table::feature_flags::apply_row_addr_index_feature_flag(manifest, indices);
+        lance_table::feature_flags::apply_local_fragment_alias_flag(manifest, indices);
     }
     // The schema spec requires both bits on every commit whose schema holds such
     // a field, so this runs even when the caller skips the flag recomputation.

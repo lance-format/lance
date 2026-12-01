@@ -212,6 +212,7 @@ impl AddIndexSegment {
             files: (!self.parts.files.is_empty()).then(|| self.parts.files.clone()),
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
         // Cannot fail: the constructor refused repeated or keyless covering
         // fields, and distinct references resolve to distinct fields.
