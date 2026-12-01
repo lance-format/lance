@@ -27,7 +27,7 @@ use lance_linalg::distance::{
 };
 use lance_linalg::kernels::{argmin_value_float, argmin_value_float_with_bias};
 use ndarray::linalg::general_mat_mul;
-use ndarray::{ArrayView2, ArrayViewMut2};
+use ndarray::{ArrayView2, ArrayViewMut2, s};
 use num_traits::Float;
 
 /// `matrixmultiply`, the GEMM behind `ndarray` here, hands a product to its
@@ -38,6 +38,12 @@ const GEMM_TILE_MAX_ELEMENTS: usize = (1 << 15) - 1;
 /// Vectors a tile keeps at least when all centroids share one block: one
 /// 8-row panel of the GEMM micro-kernel.
 const MIN_TILE_ROWS: usize = 8;
+/// Dimensions a tile's product spans at most. Wider vectors are scored in
+/// slices of the dimension whose products accumulate, so a tile still holds
+/// about 256 vectors and centroids under [`GEMM_TILE_MAX_ELEMENTS`]: whole
+/// 768-dimensional vectors would leave tiles of 21 by 21, too small for the
+/// packing of a product to pay off.
+const MAX_TILE_DEPTH: usize = 128;
 
 /// The nearest centroid of a vector and the squared L2 distance to it, or
 /// `None` when every distance is NaN.
@@ -204,22 +210,25 @@ fn ambiguity_margin(dimension: usize, vector_norm: f32, max_centroid_norm: f32) 
     }
 }
 
-/// Vectors and centroids per GEMM tile, sized so that a tile's product stays
-/// under [`GEMM_TILE_MAX_ELEMENTS`].
+/// Vectors, centroids and dimensions per GEMM product, sized so that every
+/// product stays under [`GEMM_TILE_MAX_ELEMENTS`].
 #[derive(Clone, Copy)]
 struct GemmTiles {
     rows: usize,
     centroids: usize,
+    /// Dimensions per product: the whole dimension up to
+    /// [`MAX_TILE_DEPTH`], else an even split of it into slices no wider.
+    depth: usize,
 }
 
 impl GemmTiles {
-    /// `None` when there are no rows or centroids, or the dimension is too
-    /// large for even a one-by-one tile.
+    /// `None` when there are no rows, centroids or dimensions.
     fn new(num_rows: usize, k: usize, dimension: usize) -> Option<Self> {
-        let vectors_per_tile = GEMM_TILE_MAX_ELEMENTS / dimension;
-        if vectors_per_tile < 2 || num_rows == 0 || k == 0 {
+        if num_rows == 0 || k == 0 || dimension == 0 {
             return None;
         }
+        let depth = dimension.div_ceil(dimension.div_ceil(MAX_TILE_DEPTH));
+        let vectors_per_tile = GEMM_TILE_MAX_ELEMENTS / depth;
         // A small table, such as a 16-centroid node of hierarchical training,
         // stays in one block: split, its last block would be a GEMM of a few
         // centroids that costs the packing of a full one.
@@ -229,7 +238,11 @@ impl GemmTiles {
             k.min(vectors_per_tile / 2).max(1)
         };
         let rows = (vectors_per_tile - centroids).min(num_rows);
-        Some(Self { rows, centroids })
+        Some(Self {
+            rows,
+            centroids,
+            depth,
+        })
     }
 }
 
@@ -270,7 +283,7 @@ fn assign_rows_gemm(
             let first_centroid = block_index * tiles.centroids;
             let num_centroids = block.len() / dimension;
             let products = &mut products[..num_vectors * num_centroids];
-            tile_products(vectors, block, dimension, products);
+            tile_products(vectors, block, dimension, tiles.depth, products);
             for (best, row_products) in nearest.iter_mut().zip(products.chunks_exact(num_centroids))
             {
                 for (offset, (&product, &norm)) in row_products
@@ -314,21 +327,33 @@ fn assign_rows_gemm(
 
 /// Writes into `products`, row-major, the dot product of every vector of
 /// `vectors` with every centroid of `block`, both row-major with `dimension`
-/// values per row.
-fn tile_products(vectors: &[f32], block: &[f32], dimension: usize, products: &mut [f32]) {
+/// values per row, one GEMM per slice of `depth` dimensions.
+fn tile_products(
+    vectors: &[f32],
+    block: &[f32],
+    dimension: usize,
+    depth: usize,
+    products: &mut [f32],
+) {
     let num_vectors = vectors.len() / dimension;
     let num_centroids = block.len() / dimension;
-    general_mat_mul(
-        1.0,
-        &ArrayView2::from_shape((num_vectors, dimension), vectors)
-            .expect("the vector tile holds num_vectors rows"),
-        &ArrayView2::from_shape((num_centroids, dimension), block)
-            .expect("the centroid block holds num_centroids rows")
-            .t(),
-        0.0,
-        &mut ArrayViewMut2::from_shape((num_vectors, num_centroids), products)
-            .expect("the product tile holds num_vectors x num_centroids values"),
-    );
+    let vectors = ArrayView2::from_shape((num_vectors, dimension), vectors)
+        .expect("the vector tile holds num_vectors rows");
+    let block = ArrayView2::from_shape((num_centroids, dimension), block)
+        .expect("the centroid block holds num_centroids rows");
+    let mut products = ArrayViewMut2::from_shape((num_vectors, num_centroids), products)
+        .expect("the product tile holds num_vectors x num_centroids values");
+    for start in (0..dimension).step_by(depth) {
+        let end = (start + depth).min(dimension);
+        general_mat_mul(
+            1.0,
+            &vectors.slice(s![.., start..end]),
+            &block.slice(s![.., start..end]).t(),
+            // The first slice overwrites the tile, later ones add.
+            if start == 0 { 0.0 } else { 1.0 },
+            &mut products,
+        );
+    }
 }
 
 /// Centroids as Dot GEMM assignment scores them: the bias each one's distance
@@ -407,7 +432,7 @@ pub(in crate::vector::kmeans) fn assign_rows_dot(
             let first_centroid = block_index * tiles.centroids;
             let num_centroids = block.len() / dimension;
             let products = &mut products[..num_vectors * num_centroids];
-            tile_products(vectors, block, dimension, products);
+            tile_products(vectors, block, dimension, tiles.depth, products);
             for (best, row_products) in nearest.iter_mut().zip(products.chunks_exact(num_centroids))
             {
                 for (offset, (&product, &bias)) in row_products
@@ -557,6 +582,7 @@ mod tests {
     #[case::tiny_dimension(100, 8, 3, 0.0, false)]
     #[case::high_dimension(64, 16, 4096, 0.0, false)]
     #[case::balanced(400, 300, 65, 0.0, true)]
+    #[case::sliced_odd_dimension(300, 300, 1001, 0.0, false)]
     #[case::far_from_origin(500, 16, 128, 1000.0, false)]
     fn test_dot_gemm_assignment_matches_pairwise(
         #[case] num_rows: usize,
@@ -687,17 +713,29 @@ mod tests {
 
     #[test]
     fn test_gemm_tiles_stay_below_matrixmultiply_threading() {
-        for (num_rows, k, dimension) in [(4096, 16, 128), (4096, 65_536, 768), (10, 4, 8)] {
+        for (num_rows, k, dimension) in [
+            (4096, 16, 128),
+            (4096, 65_536, 768),
+            (10, 4, 8),
+            (4096, 1024, 1000),
+            (10, 4, 1 << 15),
+        ] {
             let tiles = GemmTiles::new(num_rows, k, dimension).unwrap();
-            assert!((tiles.rows + tiles.centroids) * dimension <= GEMM_TILE_MAX_ELEMENTS);
+            assert!((tiles.rows + tiles.centroids) * tiles.depth <= GEMM_TILE_MAX_ELEMENTS);
             assert!(tiles.rows >= 1 && tiles.rows <= num_rows);
             assert!(tiles.centroids >= 1 && tiles.centroids <= k);
+            assert!(tiles.depth >= 1 && tiles.depth <= dimension.min(MAX_TILE_DEPTH));
         }
-        assert!(GemmTiles::new(10, 4, 1 << 15).is_none());
         assert!(GemmTiles::new(10, 0, 8).is_none());
-        // A hierarchy node keeps its 16 centroids in one block even at
-        // dimension 1,024, where a tile holds 31 vectors in all.
+        assert!(GemmTiles::new(0, 4, 8).is_none());
+        // Up to `MAX_TILE_DEPTH` a product spans the whole vector.
+        let tiles = GemmTiles::new(4096, 256, 128).unwrap();
+        assert_eq!((tiles.rows, tiles.centroids, tiles.depth), (128, 127, 128));
+        // Wider vectors split evenly, and a hierarchy node keeps its 16
+        // centroids in one block next to 239 vectors.
         let tiles = GemmTiles::new(4096, 16, 1024).unwrap();
-        assert_eq!((tiles.rows, tiles.centroids), (15, 16));
+        assert_eq!((tiles.rows, tiles.centroids, tiles.depth), (239, 16, 128));
+        let tiles = GemmTiles::new(4096, 1024, 1000).unwrap();
+        assert_eq!((tiles.rows, tiles.centroids, tiles.depth), (131, 131, 125));
     }
 }
