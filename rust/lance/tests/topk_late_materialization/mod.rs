@@ -225,7 +225,8 @@ async fn sql_topk_keeps_its_ordering_for_the_parent() {
 }
 
 /// 3 fragments of 4 rows: `id` is the row number, `text` is derived from it,
-/// and `blob` is a blob v2 column holding `id` bytes, null every third row.
+/// and `blob` is a blob v2 column holding `id` bytes, null every third row
+/// and empty at row 1.
 async fn make_blob_dataset() -> Arc<Dataset> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
@@ -238,6 +239,8 @@ async fn make_blob_dataset() -> Arc<Dataset> {
     for id in &ids {
         if id % 3 == 0 {
             blobs.push_null().unwrap();
+        } else if *id == 1 {
+            blobs.push_bytes(b"").unwrap();
         } else {
             // Distinct non-null blob sizes expose incorrect row fetches in
             // either the descriptor or binary representation.
@@ -283,7 +286,12 @@ async fn make_blob_dataset() -> Arc<Dataset> {
      SELECT id, blob FROM s ORDER BY id",
     0
 )]
-#[tokio::test]
+#[case::filtered_empty_blob(
+    "SELECT id, blob FROM t WHERE blob IS NOT NULL \
+     ORDER BY CASE WHEN id = 1 THEN '' ELSE md5(text) END, id LIMIT 2",
+    0
+)]
+#[test_log::test(tokio::test)]
 async fn sql_topk_takes_a_blob_column(
     #[case] sql: &str,
     #[case] expected_nulls: usize,
