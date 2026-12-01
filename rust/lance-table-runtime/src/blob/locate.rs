@@ -218,13 +218,16 @@ pub(super) async fn collect_blob_files_v1(
             .data_file_dir(&data_file)?
             .join(data_file.path.as_str());
         let store = table.object_store(data_file.base_id).await?;
-        files.push(Some(BlobFile::with_source(
-            shared_blob_source(&mut source_cache, store, &data_file_path),
-            position,
-            size,
-            BlobKind::Inline,
-            None,
-        )));
+        files.push(Some(
+            BlobFile::with_source(
+                shared_blob_source(&mut source_cache, store, &data_file_path),
+                position,
+                size,
+                BlobKind::Inline,
+                None,
+            )
+            .with_base_id(data_file.base_id),
+        ));
     }
     Ok(files)
 }
@@ -256,6 +259,10 @@ pub async fn collect_blob_v2_descriptor_files(
     Ok(files)
 }
 
+/// Object lengths of External blobs that were written without a size, keyed by
+/// `(base_id, uri)`.
+pub type ExternalBlobSizes = HashMap<(u32, String), u64>;
+
 /// The data file that holds a blob field within one fragment.
 #[derive(Clone)]
 struct BlobReadLocation {
@@ -280,9 +287,7 @@ pub struct BlobLocator<'a> {
     stores: HashMap<u32, Arc<ObjectStore>>,
     external_stores: HashMap<u32, Arc<ObjectStore>>,
     sources: HashMap<BlobSourceKey, Arc<BlobSource>>,
-    /// Object lengths of External blobs, keyed by `(base_id, uri)`, for
-    /// descriptors that were written without a size.
-    external_sizes: HashMap<(u32, String), u64>,
+    external_sizes: ExternalBlobSizes,
 }
 
 impl<'a> BlobLocator<'a> {
@@ -297,6 +302,19 @@ impl<'a> BlobLocator<'a> {
             sources: HashMap::new(),
             external_sizes: HashMap::new(),
         }
+    }
+
+    /// Start from External blob lengths that an earlier locator already
+    /// resolved, so they are not requested again.
+    pub fn with_external_sizes(mut self, sizes: ExternalBlobSizes) -> Self {
+        self.external_sizes = sizes;
+        self
+    }
+
+    /// The External blob lengths this locator resolved, for reuse by a later
+    /// locator.
+    pub fn into_external_sizes(self) -> ExternalBlobSizes {
+        self.external_sizes
     }
 
     /// Look up the lengths of all External blobs in `descriptions` that were
@@ -405,7 +423,9 @@ impl<'a> BlobLocator<'a> {
                     self.external_sizes.insert((base_id, uri.to_string()), size);
                     size
                 };
-                Ok(self.file(store, &path, position, size, BlobKind::External, Some(uri)))
+                Ok(self
+                    .file(store, &path, position, size, BlobKind::External, Some(uri))
+                    .with_base_id((base_id != 0).then_some(base_id)))
             }
             StoredBlob::Managed {
                 base_id,
@@ -417,7 +437,9 @@ impl<'a> BlobLocator<'a> {
                 let root = self.base_root(base_id)?;
                 let store = self.store(base_id).await?;
                 let path = join_base_and_relative_path(&root, uri)?;
-                Ok(self.file(store, &path, position, size, BlobKind::Managed, Some(uri)))
+                Ok(self
+                    .file(store, &path, position, size, BlobKind::Managed, Some(uri))
+                    .with_base_id(base_id))
             }
         }
     }
@@ -448,14 +470,16 @@ impl<'a> BlobLocator<'a> {
     async fn locate_inline(&mut self, row_addr: u64, position: u64, size: u64) -> Result<BlobFile> {
         let location = self.data_file(row_addr)?.clone();
         let store = self.store(location.base_id).await?;
-        Ok(self.file(
-            store,
-            &location.data_file_path,
-            position,
-            size,
-            BlobKind::Inline,
-            None,
-        ))
+        Ok(self
+            .file(
+                store,
+                &location.data_file_path,
+                position,
+                size,
+                BlobKind::Inline,
+                None,
+            )
+            .with_base_id(location.base_id))
     }
 
     async fn locate_sidecar(
@@ -469,7 +493,9 @@ impl<'a> BlobLocator<'a> {
         let location = self.data_file(row_addr)?.clone();
         let store = self.store(location.base_id).await?;
         let path = blob_path(&location.data_file_dir, &location.data_file_key, blob_id);
-        Ok(self.file(store, &path, position, size, kind, None))
+        Ok(self
+            .file(store, &path, position, size, kind, None)
+            .with_base_id(location.base_id))
     }
 
     fn file(

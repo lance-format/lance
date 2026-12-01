@@ -77,23 +77,31 @@ impl PostingListReader {
         }
 
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
+        let non_promoting = warm_cache.supports_non_promoting_reads();
         let mut seen_groups = BTreeSet::new();
         for token_id in 0..self.len() as u32 {
             if let Some((start, end)) = self.group_range_for_token(token_id) {
-                if seen_groups.insert((start, end))
-                    && warm_cache
-                        .get_with_key(&posting_list_group_cache_key(start, end, self.has_impacts))
-                        .await
-                        .is_none()
-                {
+                let key = posting_list_group_cache_key(start, end, self.has_impacts);
+                if seen_groups.insert((start, end)) {
+                    let entry = if non_promoting {
+                        warm_cache.get_without_promotion_with_key(&key).await
+                    } else {
+                        warm_cache.get_with_key(&key).await
+                    };
+                    if entry.is_none() {
+                        return false;
+                    }
+                }
+            } else {
+                let key = posting_list_cache_key(token_id, self.has_impacts);
+                let entry = if non_promoting {
+                    warm_cache.get_without_promotion_with_key(&key).await
+                } else {
+                    warm_cache.get_with_key(&key).await
+                };
+                if entry.is_none() {
                     return false;
                 }
-            } else if warm_cache
-                .get_with_key(&posting_list_cache_key(token_id, self.has_impacts))
-                .await
-                .is_none()
-            {
-                return false;
             }
         }
         true
@@ -114,12 +122,15 @@ impl PostingListReader {
 
     async fn positions_present_after_prewarm(&self) -> bool {
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
+        let non_promoting = warm_cache.supports_non_promoting_reads();
         for token_id in 0..self.len() as u32 {
-            if warm_cache
-                .get_with_key(&PositionKey { token_id })
-                .await
-                .is_none()
-            {
+            let key = PositionKey { token_id };
+            let entry = if non_promoting {
+                warm_cache.get_without_promotion_with_key(&key).await
+            } else {
+                warm_cache.get_with_key(&key).await
+            };
+            if entry.is_none() {
                 return false;
             }
         }

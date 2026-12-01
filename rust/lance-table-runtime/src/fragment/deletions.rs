@@ -34,23 +34,28 @@ impl FileFragment {
         deletion_vector: DeletionVector,
     ) -> Result<Option<Self>> {
         let physical_rows = self.physical_rows().await?;
-        if deletion_vector.len() == physical_rows
-            && deletion_vector.contains_range(0..physical_rows as u32)
-        {
-            return Ok(None);
-        } else if deletion_vector.len() >= physical_rows {
-            let dv_len = deletion_vector.len();
-            let examples: Vec<u32> = deletion_vector
-                .into_iter()
-                .filter(|x| *x >= physical_rows as u32)
-                .take(5)
-                .collect();
-            return Err(Error::internal(format!(
+        // Check every offset, not just vectors as long as the fragment: a short
+        // vector with an offset past the end would otherwise be written and
+        // counted as a deleted row.
+        let examples: Vec<u32> = deletion_vector
+            .iter()
+            .filter(|x| *x as usize >= physical_rows)
+            .take(5)
+            .collect();
+        if !examples.is_empty() {
+            return Err(Error::invalid_input(format!(
                 "Deletion vector includes rows that aren't in the fragment. \
-            Num physical rows {}; Deletion vector length: {}; \
-            Examples: {:?}",
-                physical_rows, dv_len, examples
+            Offsets are out of range for fragment {} with {} physical rows; \
+            Deletion vector length: {}; Examples: {:?}",
+                self.metadata().id,
+                physical_rows,
+                deletion_vector.len(),
+                examples
             )));
+        }
+        // Every offset is in range, so a full-length vector deletes every row.
+        if deletion_vector.len() == physical_rows {
+            return Ok(None);
         }
 
         let deletion_file = write_deletion_file(

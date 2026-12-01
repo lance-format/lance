@@ -595,9 +595,10 @@ pub(super) async fn add_columns(
         .await
 }
 
-/// What `alter_columns` refuses on a table with a MemWAL, and why.
+/// What `alter_columns` and `drop_columns` refuse on a table with a MemWAL, and
+/// why.
 ///
-/// Each is an alteration whose meaning depends on rows the commit cannot see.
+/// Each is a change whose meaning depends on rows the commit cannot see.
 enum Unsupported {
     /// A cast takes a new field id, which rows still in the WAL cannot be
     /// matched to.
@@ -613,6 +614,11 @@ enum Unsupported {
     /// rename can send a row to the wrong shard or store values under the
     /// wrong field ids, and nothing later repairs it.
     RenameKey,
+    /// Every LSM read and flush hashes the primary key to tell which version
+    /// of a row is the newest. Rows still in the WAL carry the key, and once
+    /// the base table has no such column they can no longer be matched to its
+    /// rows.
+    DropKey,
 }
 
 /// Refuse `unsupported` when the table has a MemWAL attached.
@@ -620,8 +626,8 @@ enum Unsupported {
 /// A table without one is unaffected: the presence of a MemWAL is the only
 /// thing this looks at.
 ///
-/// Takes the decision already made rather than the alterations themselves: a
-/// reference to them held across the await would have to be `Sync`.
+/// Takes the decision already made rather than the request itself: a
+/// reference to it held across the await would have to be `Sync`.
 async fn reject_on_mem_wal(dataset: &Dataset, unsupported: Option<Unsupported>) -> Result<()> {
     let Some(unsupported) = unsupported else {
         return Ok(());
@@ -645,6 +651,11 @@ async fn reject_on_mem_wal(dataset: &Dataset, unsupported: Option<Unsupported>) 
             "cannot rename a primary key column on a table with a MemWAL attached: the key is \
              how a writer identifies a row, and one that has not yet seen the new name reads \
              the same batch differently. Drop the MemWAL first."
+        }
+        Unsupported::DropKey => {
+            "cannot drop a primary key column on a table with a MemWAL attached: the key is \
+             how rows still in the WAL are matched to rows in the base table. Drop the MemWAL \
+             first."
         }
     }))
 }
@@ -1465,6 +1476,9 @@ pub(super) async fn alter_columns(
 /// rules here is easy to get wrong, because dropping a struct's last child
 /// removes the struct, and a field whose data files disagree on metadata
 /// semantics is refused outright.
+///
+/// The one check left to [`drop_columns`] is its refusal to drop a primary key
+/// column on a table with a MemWAL attached, which needs an index read.
 pub fn plan_drop_columns(dataset: &Dataset, columns: &[&str]) -> Result<Schema> {
     // Check if columns are present in the dataset and construct the new schema.
     for col in columns {
@@ -1539,6 +1553,15 @@ pub fn plan_drop_columns(dataset: &Dataset, columns: &[&str]) -> Result<Schema> 
 pub(super) async fn drop_columns(dataset: &mut Dataset, columns: &[&str]) -> Result<()> {
     let new_schema = plan_drop_columns(dataset, columns)?;
 
+    // Compared by field id, not by the names asked for: dropping a struct
+    // drops a key nested in it.
+    let drops_key = dataset
+        .schema()
+        .unenforced_primary_key()
+        .iter()
+        .any(|key| new_schema.field_by_id(key.id).is_none());
+    reject_on_mem_wal(dataset, drops_key.then_some(Unsupported::DropKey)).await?;
+
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::Project {
@@ -1566,7 +1589,7 @@ pub fn exclude_with(
     })?;
     let mut fields = vec![];
     for field in source.fields.iter() {
-        if let Some(other_field) = other.field(&field.name) {
+        if let Some(other_field) = other.fields.iter().find(|other| other.name == field.name) {
             if let Some(f) = exclude_nested_field(field, other_field) {
                 fields.push(f)
             }
@@ -1856,6 +1879,62 @@ mod test {
         assert!(dataset.schema().field("amount").is_some());
     }
 
+    /// Dropping a primary key column is refused; other columns drop freely.
+    #[tokio::test]
+    async fn drop_columns_on_a_mem_wal_table_refuses_dropping_the_key() {
+        use crate::dataset::mem_wal::DatasetMemWalExt;
+        use arrow_array::Int64Array;
+        use lance_core::datatypes::{
+            LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
+        };
+
+        let key_meta = HashMap::from([
+            (LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string()),
+            (
+                LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+                "0".to_string(),
+            ),
+        ]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false).with_metadata(key_meta),
+            ArrowField::new("value", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1i64])),
+                Arc::new(Int64Array::from(vec![Some(10i64)])),
+            ],
+        )
+        .unwrap();
+        let uri = format!("memory://mem_wal_drop_key_{}", uuid::Uuid::new_v4());
+        let batches = RecordBatchIterator::new([Ok(batch)], schema.clone());
+        let mut dataset = Dataset::write(batches, &uri, Some(WriteParams::default()))
+            .await
+            .unwrap();
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .execute()
+            .await
+            .unwrap();
+
+        let err = dataset
+            .drop_columns(&["id"])
+            .await
+            .expect_err("dropping the key must be refused");
+        assert!(
+            err.to_string().contains("cannot drop a primary key column"),
+            "unexpected error: {err}"
+        );
+
+        dataset
+            .drop_columns(&["value"])
+            .await
+            .expect("dropping any other column must still be allowed");
+        assert!(dataset.schema().field("value").is_none());
+    }
+
     /// What the MemWAL guard refuses, and what it lets through.
     ///
     /// A retype and a genuine tightening are refused. Restating `nullable:
@@ -2016,6 +2095,7 @@ mod test {
     use arrow_schema::Fields as ArrowFields;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+    use lance_index::{IndexType, optimize::OptimizeOptions, scalar::ScalarIndexParams};
     use lance_table::format::{BasePath, DataFile};
     use rstest::rstest;
 
@@ -5418,12 +5498,19 @@ mod test {
         Ok(())
     }
 
-    #[test]
-    fn test_exclude_fields() {
+    #[rstest]
+    #[case::plain("a", "b", &["a", "b.f2", "b.f3"])]
+    #[case::literal_backtick("a`b", "c`d", &["`a``b`", "`c``d`.f2", "`c``d`.f3"])]
+    #[case::quoted_name("`a`", "`b`", &["```a```", "```b```.f2", "```b```.f3"])]
+    fn test_exclude_fields(
+        #[case] scalar_name: &str,
+        #[case] struct_name: &str,
+        #[case] columns: &[&str],
+    ) {
         let arrow_schema = ArrowSchema::new(vec![
-            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new(scalar_name, DataType::Int32, false),
             ArrowField::new(
-                "b",
+                struct_name,
                 DataType::Struct(ArrowFields::from(vec![
                     ArrowField::new("f1", DataType::Utf8, true),
                     ArrowField::new("f2", DataType::Boolean, false),
@@ -5435,12 +5522,12 @@ mod test {
         ]);
         let schema = Schema::try_from(&arrow_schema).unwrap();
 
-        let projection = schema.project(&["a", "b.f2", "b.f3"]).unwrap();
+        let projection = schema.project(columns).unwrap();
         let excluded = exclude(&schema, &projection, &ConcreteFileVersion::V2_2).unwrap();
 
         let expected_arrow_schema = ArrowSchema::new(vec![
             ArrowField::new(
-                "b",
+                struct_name,
                 DataType::Struct(ArrowFields::from(vec![ArrowField::new(
                     "f1",
                     DataType::Utf8,
@@ -6934,6 +7021,162 @@ mod test {
         Ok(())
     }
 
+    async fn list_element_schema_dataset() -> Result<Dataset> {
+        let values = record_batch!(
+            ("age", Int32, [25, 35, 40, 28]),
+            ("city", Utf8, ["a", "b", "c", "d"])
+        )?;
+        let item = Arc::new(ArrowField::new(
+            "item",
+            DataType::Struct(values.schema().fields().clone()),
+            true,
+        ));
+        let people = ListArray::new(
+            item,
+            OffsetBuffer::from_lengths([1, 1, 1, 1]),
+            Arc::new(StructArray::from(values)),
+            None,
+        );
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+            ),
+            ("people", Arc::new(people) as ArrayRef),
+        ])?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                data_storage_version: Some(LanceFileVersion::Stable),
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.fragments().len(), 2);
+        dataset
+            .create_index(
+                &["people"],
+                IndexType::Scalar,
+                Some("people_age".to_string()),
+                &ScalarIndexParams::new("listelement".to_string())
+                    .with_params(&serde_json::json!({"keys": ["age"]})),
+                false,
+            )
+            .await?;
+        Ok(dataset)
+    }
+
+    #[tokio::test]
+    async fn test_cast_list_element_indexed_key_requires_drop() -> Result<()> {
+        let mut dataset = list_element_schema_dataset().await?;
+        let version = dataset.version().version;
+        let schema = dataset.schema().clone();
+        let indices = load_all_indices(&dataset).await?;
+        let cast = ColumnAlteration::new("people.item.age".to_string()).cast_to(DataType::Int64);
+        let error = dataset
+            .alter_columns(std::slice::from_ref(&cast))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("age"), "{error}");
+        assert!(error.to_string().contains("people_age"), "{error}");
+        assert!(error.to_string().contains("drop_index"), "{error}");
+        assert_eq!(dataset.version().version, version);
+        assert_eq!(dataset.schema(), &schema);
+        assert_eq!(load_all_indices(&dataset).await?.as_ref(), indices.as_ref());
+
+        dataset.drop_index("people_age").await?;
+        dataset.alter_columns(&[cast]).await?;
+        assert_eq!(
+            dataset
+                .schema()
+                .field("people.item.age")
+                .unwrap()
+                .data_type(),
+            DataType::Int64
+        );
+        dataset
+            .create_index(
+                &["people"],
+                IndexType::Scalar,
+                Some("people_age".to_string()),
+                &ScalarIndexParams::new("listelement".to_string())
+                    .with_params(&serde_json::json!({"keys": ["age"]})),
+                false,
+            )
+            .await?;
+        for use_scalar_index in [false, true] {
+            let mut scan = dataset.scan();
+            scan.project(&["id"])?
+                .filter("any_element(people, 'age >= 35')")?
+                .use_scalar_index(use_scalar_index);
+            if use_scalar_index {
+                let plan = scan.explain_plan(true).await?;
+                assert!(plan.contains("ListElement(people"), "{plan}");
+            }
+            let batch = scan.try_into_batch().await?;
+            let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, [2, 3]);
+        }
+        dataset.validate().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::drop(None)]
+    #[case::cast(Some(DataType::LargeUtf8))]
+    #[tokio::test]
+    async fn test_list_element_unindexed_sibling_preserves_index(
+        #[case] cast_type: Option<DataType>,
+    ) -> Result<()> {
+        let mut dataset = list_element_schema_dataset().await?;
+        let index = load_all_indices(&dataset).await?[0].clone();
+        if let Some(cast_type) = cast_type {
+            dataset
+                .alter_columns(&[
+                    ColumnAlteration::new("people.item.city".to_string()).cast_to(cast_type)
+                ])
+                .await?;
+        } else {
+            dataset.drop_columns(&["people.item.city"]).await?;
+        }
+        let retained = load_all_indices(&dataset).await?;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].uuid, index.uuid);
+        assert_eq!(retained[0].fields, index.fields);
+        let mut scan = dataset.scan();
+        scan.project(&["id"])?
+            .filter("any_element(people, 'age >= 35')")?;
+        let batch = scan.try_into_batch().await?;
+        let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [2, 3]);
+        // Casting can rewrite the list and withdraw coverage; optimization
+        // restores the index using the keys that are still present.
+        dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await?;
+        for use_scalar_index in [false, true] {
+            let mut scan = dataset.scan();
+            scan.project(&["id"])?
+                .filter("any_element(people, 'age >= 35')")?
+                .use_scalar_index(use_scalar_index);
+            if use_scalar_index {
+                let plan = scan.explain_plan(true).await?;
+                assert!(plan.contains("ListElement(people"), "{plan}");
+            }
+            let batch = scan.try_into_batch().await?;
+            let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, [2, 3]);
+        }
+        dataset.validate().await?;
+        Ok(())
+    }
+
     /// Cast on a column with an attached index must fail fast rather than
     /// silently dropping the index. This guards against the historical behavior
     /// where cast would rewrite column data and the index would vanish without
@@ -7322,6 +7565,48 @@ mod test {
         // Nothing was written by either attempt.
         assert_eq!(dataset.version().version, version);
         assert_eq!(Dataset::open(uri).await?.version().version, version);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::literal_backtick("a`b", "`a``b`")]
+    #[case::quoted_name("`a`", "```a```")]
+    #[tokio::test]
+    async fn test_drop_columns_literal_field_names(
+        #[case] field_name: &str,
+        #[case] field_path: &str,
+    ) -> Result<()> {
+        let batch = record_batch!(
+            (field_name, Int32, [Some(7), None]),
+            ("keep", Int32, [9, 10])
+        )?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let original_fragments = dataset.fragments().to_vec();
+        assert_eq!(original_fragments.len(), 2);
+        let expected_schema = dataset.schema().project(&["keep"])?;
+
+        assert_eq!(dataset.plan_drop_columns(&[field_path])?, expected_schema);
+        assert_eq!(Dataset::open(&test_dir).await?.version().version, 1);
+
+        dataset.drop_columns(&[field_path]).await?;
+        let reopened = Dataset::open(&test_dir).await?;
+        assert_eq!(reopened.version().version, 2);
+        assert_eq!(reopened.schema(), &expected_schema);
+        assert_eq!(reopened.fragments().as_ref(), &original_fragments);
+        assert_eq!(
+            reopened.scan().try_into_batch().await?,
+            batch.project(&[1])?
+        );
+        reopened.validate().await?;
         Ok(())
     }
 

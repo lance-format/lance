@@ -260,9 +260,7 @@ impl Table {
         let mut fragment_concurrency = store.io_parallelism();
         if let Some(io_parallelism) = options.io_parallelism {
             fragment_concurrency = fragment_concurrency.min(io_parallelism.get() as usize);
-            let config = SchedulerConfig::new(SchedulerConfig::max_bandwidth_bytes(
-                io_parallelism.get() as usize,
-            ));
+            let config = SchedulerConfig::max_bandwidth(store);
             read_config = read_config.with_scan_scheduler(ScanScheduler::new_with_io_parallelism(
                 store.clone(),
                 config,
