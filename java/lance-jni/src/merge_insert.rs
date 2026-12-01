@@ -5,20 +5,21 @@ use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
 use crate::traits::import_vec_to_rust;
 use crate::traits::{FromJString, IntoJava};
-use crate::transaction::convert_to_java_transaction;
+use crate::transaction::{CommitMetadata, convert_to_java_transaction};
 use crate::{Error, JNIEnvExt, block_on};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValueGen};
 use jni::sys::jlong;
 use lance::dataset::scanner::ExprFilter;
-use lance::dataset::transaction::Transaction;
 use lance::dataset::{
-    MergeInsertBuilder, MergeInsertJob, MergeStats, WhenMatched, WhenNotMatched,
-    WhenNotMatchedBySource,
+    MergeInsertBuilder, MergeInsertJob, MergeInsertWriteMode, MergeStats, SourceDedupeBehavior,
+    WhenMatched, WhenNotMatched, WhenNotMatchedBySource,
 };
 use lance_core::datatypes::Schema;
+use lance_file::version::LanceFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -32,21 +33,110 @@ pub extern "system" fn Java_org_lance_Dataset_nativeMergeInsert<'a>(
 ) -> JObject<'a> {
     ok_or_throw!(
         env,
-        inner_merge_insert(&mut env, jdataset, jparam, batch_address)
+        inner_merge_insert(
+            &mut env,
+            jdataset,
+            jparam,
+            batch_address,
+            MergeAction::Commit
+        )
     )
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeMergeInsertUncommitted<'a>(
     mut env: JNIEnv<'a>,
-    jdataset: JObject,    // Dataset object
-    jparam: JObject,      // MergeInsertParams object
-    batch_address: jlong, // ArrowArrayStream address for source
+    jdataset: JObject,
+    jparam: JObject,
+    batch_address: jlong,
 ) -> JObject<'a> {
     ok_or_throw!(
         env,
-        inner_merge_insert_uncommitted(&mut env, jdataset, jparam, batch_address)
+        inner_merge_insert(
+            &mut env,
+            jdataset,
+            jparam,
+            batch_address,
+            MergeAction::Prepare
+        )
     )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeAnalyzeMergeInsert<'a>(
+    mut env: JNIEnv<'a>,
+    jdataset: JObject,
+    jparam: JObject,
+    batch_address: jlong,
+) -> JObject<'a> {
+    ok_or_throw!(
+        env,
+        inner_merge_insert(
+            &mut env,
+            jdataset,
+            jparam,
+            batch_address,
+            MergeAction::Analyze
+        )
+    )
+}
+
+enum MergeAction {
+    Commit,
+    Prepare,
+    Analyze,
+}
+
+/// Run the merge insert `jparam` describes, reading the source from the Arrow
+/// stream at `batch_address`.
+fn inner_merge_insert<'local>(
+    env: &mut JNIEnv<'local>,
+    jdataset: JObject,
+    jparam: JObject,
+    batch_address: jlong,
+    action: MergeAction,
+) -> Result<JObject<'local>> {
+    let job = create_merge_insert_job(env, &jdataset, &jparam)?;
+    let stream_ptr = batch_address as *mut FFI_ArrowArrayStream;
+    let source_stream = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+
+    match action {
+        MergeAction::Commit => {
+            let (dataset, stats) = block_on(job.execute_reader(source_stream))?;
+            MergeResult(BlockingDataset::new(Arc::unwrap_or_clone(dataset)), stats).into_java(env)
+        }
+        MergeAction::Prepare => {
+            let prepared = block_on(job.execute_uncommitted(source_stream))?;
+            let transaction = convert_to_java_transaction(
+                env,
+                prepared.transaction,
+                CommitMetadata {
+                    affected_rows: prepared.affected_rows,
+                    inserted_row_count: Some(prepared.stats.num_inserted_rows),
+                },
+            )?;
+            let stats = prepared.stats.into_java(env)?;
+            Ok(env.new_object(
+                "org/lance/merge/UncommittedMergeInsertResult",
+                "(Lorg/lance/Dataset;Lorg/lance/Transaction;Lorg/lance/merge/MergeInsertStats;)V",
+                &[
+                    JValueGen::Object(&jdataset),
+                    JValueGen::Object(&transaction),
+                    JValueGen::Object(&stats),
+                ],
+            )?)
+        }
+        MergeAction::Analyze => {
+            let source_stream = lance_datafusion::utils::reader_to_stream(Box::new(source_stream));
+            let report = block_on(job.analyze_plan_report(source_stream))?;
+            let bytes = JObject::from(env.byte_array_from_slice(&report.to_bytes())?);
+            Ok(env.new_object(
+                "org/lance/merge/MergeInsertAnalysis",
+                "([B)V",
+                &[JValueGen::Object(&bytes)],
+            )?)
+        }
+    }
 }
 
 fn create_merge_insert_job(
@@ -57,26 +147,31 @@ fn create_merge_insert_job(
     let on = extract_on(env, jparam)?;
     let when_matched = extract_when_matched(env, jparam)?;
     let when_not_matched = extract_when_not_matached(env, jparam)?;
-
     let when_not_matched_by_source_str = extract_when_not_matched_by_source_str(env, jparam)?;
     let when_not_matched_by_source_delete_expr =
         extract_when_not_matched_by_source_delete_expr(env, jparam)?;
-
     let conflict_retries = extract_conflict_retries(env, jparam)?;
     let retry_timeout_ms = extract_retry_timeout_ms(env, jparam)?;
     let skip_auto_cleanup = extract_skip_auto_cleanup(env, jparam)?;
     let use_index = extract_use_index(env, jparam)?;
+    let write_mode = extract_write_mode(env, jparam)?;
     let compacted_sstables = extract_compacted_sstables(env, jparam)?;
+    let mem_wal_dir_id = env.get_optional_string_from_method(jparam, "getMemWalDirId")?;
+    let data_storage_version = extract_data_storage_version(env, jparam)?;
+    let source_dedupe_behavior = extract_source_dedupe_behavior(env, jparam)?;
 
-    let dataset = unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET)? };
-
+    let dataset = unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
     let when_not_matched_by_source = extract_when_not_matched_by_source(
         dataset.inner.schema(),
         when_not_matched_by_source_str.as_str(),
         when_not_matched_by_source_delete_expr,
     )?;
 
-    let merge_insert_job = MergeInsertBuilder::try_new(Arc::new(dataset.clone().inner), on)?
+    let mut builder = MergeInsertBuilder::try_new(Arc::new(dataset.inner.clone()), on)?;
+    if let Some(version) = data_storage_version {
+        builder.data_storage_version(LanceFileVersion::from_str(&version)?);
+    }
+    builder
         .when_matched(when_matched)
         .when_not_matched(when_not_matched)
         .when_not_matched_by_source(when_not_matched_by_source)
@@ -84,58 +179,12 @@ fn create_merge_insert_job(
         .retry_timeout(Duration::from_millis(retry_timeout_ms as u64))
         .skip_auto_cleanup(skip_auto_cleanup)
         .use_index(use_index)
-        .mark_sstables_as_compacted(compacted_sstables)
-        .try_build()?;
-
-    Ok(merge_insert_job)
-}
-
-fn inner_merge_insert<'local>(
-    env: &mut JNIEnv<'local>,
-    jdataset: JObject,
-    jparam: JObject,
-    batch_address: jlong,
-) -> Result<JObject<'local>> {
-    let merge_insert_job = create_merge_insert_job(env, &jdataset, &jparam)?;
-
-    let (new_ds, merge_stats) = unsafe {
-        let stream_ptr = batch_address as *mut FFI_ArrowArrayStream;
-        let source_stream = ArrowArrayStreamReader::from_raw(stream_ptr)?;
-
-        block_on(async move { merge_insert_job.execute_reader(source_stream).await })?
-    };
-
-    MergeResult(
-        BlockingDataset {
-            inner: Arc::try_unwrap(new_ds).unwrap(),
-        },
-        merge_stats,
-    )
-    .into_java(env)
-}
-
-fn inner_merge_insert_uncommitted<'local>(
-    env: &mut JNIEnv<'local>,
-    jdataset: JObject,
-    jparam: JObject,
-    batch_address: jlong,
-) -> Result<JObject<'local>> {
-    let merge_insert_job = create_merge_insert_job(env, &jdataset, &jparam)?;
-
-    let uncommitted = unsafe {
-        let stream_ptr = batch_address as *mut FFI_ArrowArrayStream;
-        let source_stream = ArrowArrayStreamReader::from_raw(stream_ptr)?;
-
-        block_on(async move { merge_insert_job.execute_uncommitted(source_stream).await })?
-    };
-
-    UncommittedMergeResult(
-        &jdataset,
-        uncommitted.transaction,
-        uncommitted.stats,
-        uncommitted.affected_rows,
-    )
-    .into_java(env)
+        .write_mode(write_mode)
+        .source_dedupe_behavior(source_dedupe_behavior);
+    if let Some(dir_id) = mem_wal_dir_id {
+        builder.mark_sstables_as_compacted(dir_id, compacted_sstables);
+    }
+    Ok(builder.try_build()?)
 }
 
 fn extract_on<'local>(env: &mut JNIEnv<'local>, jparam: &JObject) -> Result<Vec<String>> {
@@ -290,6 +339,64 @@ fn extract_use_index<'local>(env: &mut JNIEnv<'local>, jparam: &JObject) -> Resu
     Ok(use_index)
 }
 
+fn extract_data_storage_version<'local>(
+    env: &mut JNIEnv<'local>,
+    jparam: &JObject,
+) -> Result<Option<String>> {
+    let version = env
+        .call_method(
+            jparam,
+            "getDataStorageVersion",
+            "()Ljava/util/Optional;",
+            &[],
+        )?
+        .l()?;
+    env.get_string_opt(&version)
+}
+
+fn extract_write_mode<'local>(
+    env: &mut JNIEnv<'local>,
+    jparam: &JObject,
+) -> Result<MergeInsertWriteMode> {
+    let write_mode: JString = env
+        .call_method(jparam, "writeModeValue", "()Ljava/lang/String;", &[])?
+        .l()?
+        .into();
+    let write_mode = write_mode.extract(env)?;
+
+    match write_mode.as_str() {
+        "Auto" => Ok(MergeInsertWriteMode::Auto),
+        "RewriteRows" => Ok(MergeInsertWriteMode::RewriteRows),
+        "RewriteColumns" => Ok(MergeInsertWriteMode::RewriteColumns),
+        _ => Err(Error::input_error(format!(
+            "Illegal write_mode: {write_mode}",
+        ))),
+    }
+}
+
+fn extract_source_dedupe_behavior<'local>(
+    env: &mut JNIEnv<'local>,
+    jparam: &JObject,
+) -> Result<SourceDedupeBehavior> {
+    let behavior: JString = env
+        .call_method(
+            jparam,
+            "sourceDedupeBehaviorValue",
+            "()Ljava/lang/String;",
+            &[],
+        )?
+        .l()?
+        .into();
+    let behavior = behavior.extract(env)?;
+    match behavior.as_str() {
+        "Fail" => Ok(SourceDedupeBehavior::Fail),
+        "FirstSeen" => Ok(SourceDedupeBehavior::FirstSeen),
+        _ => Err(Error::input_error(format!(
+            "Illegal source_dedupe_behavior: {behavior}",
+        ))),
+    }
+}
+
 fn extract_compacted_sstables<'local>(
     env: &mut JNIEnv<'local>,
     jparam: &JObject,
@@ -315,9 +422,6 @@ const MERGE_STATS_CONSTRUCTOR_SIG: &str = "(JJJIJJ)V";
 const MERGE_RESULT_CLASS: &str = "org/lance/merge/MergeInsertResult";
 const MERGE_RESULT_CONSTRUCTOR_SIG: &str =
     "(Lorg/lance/Dataset;Lorg/lance/merge/MergeInsertStats;)V";
-const UNCOMMITTED_MERGE_RESULT_CLASS: &str = "org/lance/merge/UncommittedMergeInsertResult";
-const UNCOMMITTED_MERGE_RESULT_CONSTRUCTOR_SIG: &str =
-    "(Lorg/lance/Dataset;Lorg/lance/Transaction;Lorg/lance/merge/MergeInsertStats;[B)V";
 
 impl IntoJava for MergeStats {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
@@ -346,45 +450,6 @@ impl IntoJava for MergeResult {
             MERGE_RESULT_CLASS,
             MERGE_RESULT_CONSTRUCTOR_SIG,
             &[JValueGen::Object(&jdataset), JValueGen::Object(&jstats)],
-        )?)
-    }
-}
-
-struct UncommittedMergeResult<'a>(
-    &'a JObject<'a>,
-    Transaction,
-    MergeStats,
-    Option<lance_select::RowAddrTreeMap>,
-);
-
-impl IntoJava for UncommittedMergeResult<'_> {
-    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let jtransaction = convert_to_java_transaction(env, self.1)?;
-        let jstats = self.2.into_java(env)?;
-        let jaffected_rows = match self.3 {
-            Some(tree_map) => {
-                let mut buf = Vec::new();
-                tree_map.serialize_into(&mut buf).map_err(|e| {
-                    Error::runtime_error(format!("failed to serialize affected_rows: {e}"))
-                })?;
-                let buf_i8: &[i8] = unsafe {
-                    std::slice::from_raw_parts(buf.as_ptr() as *const i8, buf.len())
-                };
-                let java_arr = env.new_byte_array(buf_i8.len() as i32)?;
-                env.set_byte_array_region(&java_arr, 0, buf_i8)?;
-                JObject::from(java_arr)
-            }
-            None => JObject::null(),
-        };
-        Ok(env.new_object(
-            UNCOMMITTED_MERGE_RESULT_CLASS,
-            UNCOMMITTED_MERGE_RESULT_CONSTRUCTOR_SIG,
-            &[
-                JValueGen::Object(self.0),
-                JValueGen::Object(&jtransaction),
-                JValueGen::Object(&jstats),
-                JValueGen::Object(&jaffected_rows),
-            ],
         )?)
     }
 }

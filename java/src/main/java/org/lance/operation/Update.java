@@ -15,6 +15,7 @@ package org.lance.operation;
 
 import org.lance.FragmentMetadata;
 import org.lance.memwal.CompactedSsTable;
+import org.lance.memwal.MemWalIndexDetails;
 
 import com.google.common.base.MoreObjects;
 
@@ -32,6 +33,9 @@ public class Update implements Operation {
   private final long[] fieldsModified;
   private final long[] fieldsForPreservingFragBitmap;
   private final Optional<UpdateMode> updateMode;
+  private final List<CompactedSsTable> compactedSstables;
+  private final Optional<String> memWalDirId;
+  private final Optional<KeyExistenceFilter> insertedRowsFilter;
 
   /**
    * Per-fragment matched row offsets serialized as portable RoaringBitmap bytes (little-endian,
@@ -42,15 +46,6 @@ public class Update implements Operation {
    */
   private final Map<Long, byte[]> updatedFragmentOffsets;
 
-  /** MemWAL SSTables to mark as compacted after this transaction. */
-  private final List<CompactedSsTable> compactedSstables;
-
-  /**
-   * Serialized protobuf bytes of {@code lance.table.transaction.KeyExistenceFilter} for detecting
-   * conflicts on inserted row keys during merge insert.
-   */
-  private final byte[] insertedRowsFilter;
-
   private Update(
       List<Long> removedFragmentIds,
       List<FragmentMetadata> updatedFragments,
@@ -60,40 +55,19 @@ public class Update implements Operation {
       Optional<UpdateMode> updateMode,
       Map<Long, byte[]> updatedFragmentOffsets,
       List<CompactedSsTable> compactedSstables,
-      byte[] insertedRowsFilter) {
-    this.removedFragmentIds =
-        removedFragmentIds != null ? removedFragmentIds : Collections.emptyList();
-    this.updatedFragments = updatedFragments != null ? updatedFragments : Collections.emptyList();
-    this.newFragments = newFragments != null ? newFragments : Collections.emptyList();
-    this.fieldsModified = fieldsModified != null ? fieldsModified : new long[0];
-    this.fieldsForPreservingFragBitmap =
-        fieldsForPreservingFragBitmap != null ? fieldsForPreservingFragBitmap : new long[0];
-    this.updateMode = updateMode != null ? updateMode : Optional.empty();
-    this.updatedFragmentOffsets =
-        updatedFragmentOffsets != null ? updatedFragmentOffsets : Collections.emptyMap();
-    this.compactedSstables =
-        compactedSstables != null ? compactedSstables : Collections.emptyList();
-    this.insertedRowsFilter = insertedRowsFilter;
-  }
-
-  private Update(
-      List<Long> removedFragmentIds,
-      List<FragmentMetadata> updatedFragments,
-      List<FragmentMetadata> newFragments,
-      long[] fieldsModified,
-      long[] fieldsForPreservingFragBitmap,
-      Optional<UpdateMode> updateMode,
-      Map<Long, byte[]> updatedFragmentOffsets) {
-    this(
-        removedFragmentIds,
-        updatedFragments,
-        newFragments,
-        fieldsModified,
-        fieldsForPreservingFragBitmap,
-        updateMode,
-        updatedFragmentOffsets,
-        Collections.emptyList(),
-        null);
+      String memWalDirId,
+      KeyExistenceFilter insertedRowsFilter) {
+    this.removedFragmentIds = removedFragmentIds;
+    this.updatedFragments = updatedFragments;
+    this.newFragments = newFragments;
+    this.fieldsModified = fieldsModified;
+    this.fieldsForPreservingFragBitmap = fieldsForPreservingFragBitmap;
+    Objects.requireNonNull(updateMode);
+    this.updateMode = updateMode;
+    this.updatedFragmentOffsets = updatedFragmentOffsets;
+    this.compactedSstables = Objects.requireNonNull(compactedSstables);
+    this.memWalDirId = Optional.ofNullable(memWalDirId);
+    this.insertedRowsFilter = Optional.ofNullable(insertedRowsFilter);
   }
 
   public static Builder builder() {
@@ -120,6 +94,13 @@ public class Update implements Operation {
     return fieldsForPreservingFragBitmap;
   }
 
+  /**
+   * The update strategy.
+   *
+   * <p>The Rust transaction model permits an absent mode, but the current transaction protobuf
+   * cannot persist that state distinctly from {@link UpdateMode#RewriteRows}. JNI therefore rejects
+   * commits with an empty mode instead of silently changing their semantics.
+   */
   public Optional<UpdateMode> updateMode() {
     return updateMode;
   }
@@ -136,11 +117,21 @@ public class Update implements Operation {
     return compactedSstables;
   }
 
-  public byte[] insertedRowsFilter() {
+  /** The {@code dirId} of the MemWAL {@link #compactedSstables()} belongs to. */
+  public Optional<String> memWalDirId() {
+    return memWalDirId;
+  }
+
+  /** Same as {@link #memWalDirId()}; the getter the JNI layer reads. */
+  public Optional<String> getMemWalDirId() {
+    return memWalDirId;
+  }
+
+  public Optional<KeyExistenceFilter> insertedRowsFilter() {
     return insertedRowsFilter;
   }
 
-  public byte[] getInsertedRowsFilter() {
+  public Optional<KeyExistenceFilter> getInsertedRowsFilter() {
     return insertedRowsFilter;
   }
 
@@ -159,7 +150,8 @@ public class Update implements Operation {
         .add("updateMode", updateMode)
         .add("updatedFragmentOffsets", updatedFragmentOffsets)
         .add("compactedSstables", compactedSstables)
-        .add("hasInsertedRowsFilter", insertedRowsFilter != null)
+        .add("memWalDirId", memWalDirId)
+        .add("insertedRowsFilter", insertedRowsFilter)
         .toString();
   }
 
@@ -174,9 +166,10 @@ public class Update implements Operation {
         && Arrays.equals(fieldsModified, that.fieldsModified)
         && Arrays.equals(fieldsForPreservingFragBitmap, that.fieldsForPreservingFragBitmap)
         && Objects.equals(updateMode, that.updateMode)
-        && offsetMapsEqual(updatedFragmentOffsets, that.updatedFragmentOffsets)
-        && Objects.equals(compactedSstables, that.compactedSstables)
-        && Arrays.equals(insertedRowsFilter, that.insertedRowsFilter);
+        && compactedSstablesEqual(compactedSstables, that.compactedSstables)
+        && Objects.equals(memWalDirId, that.memWalDirId)
+        && Objects.equals(insertedRowsFilter, that.insertedRowsFilter)
+        && offsetMapsEqual(updatedFragmentOffsets, that.updatedFragmentOffsets);
   }
 
   /** Deep-equality for {@code Map<Long, byte[]>}: keys by value, arrays by content. */
@@ -189,14 +182,35 @@ public class Update implements Operation {
     return true;
   }
 
+  private static boolean compactedSstablesEqual(
+      List<CompactedSsTable> left, List<CompactedSsTable> right) {
+    if (left.size() != right.size()) return false;
+    for (int i = 0; i < left.size(); i++) {
+      CompactedSsTable a = left.get(i);
+      CompactedSsTable b = right.get(i);
+      if (a.getGeneration() != b.getGeneration()
+          || !Objects.equals(a.getShardId(), b.getShardId())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   @Override
   public int hashCode() {
     int h =
         Objects.hash(
-            removedFragmentIds, updatedFragments, newFragments, updateMode, compactedSstables);
+            removedFragmentIds,
+            updatedFragments,
+            newFragments,
+            updateMode,
+            memWalDirId,
+            insertedRowsFilter);
+    for (CompactedSsTable sstable : compactedSstables) {
+      h = 31 * h + Objects.hash(sstable.getShardId(), sstable.getGeneration());
+    }
     h = 31 * h + Arrays.hashCode(fieldsModified);
     h = 31 * h + Arrays.hashCode(fieldsForPreservingFragBitmap);
-    h = 31 * h + Arrays.hashCode(insertedRowsFilter);
     // Sum entry hashes (XOR key ^ array-content hash) so result is insertion-order-independent.
     int mapHash = 0;
     for (Map.Entry<Long, byte[]> entry : updatedFragmentOffsets.entrySet()) {
@@ -220,7 +234,8 @@ public class Update implements Operation {
     private Optional<UpdateMode> updateMode = Optional.empty();
     private Map<Long, byte[]> updatedFragmentOffsets = Collections.emptyMap();
     private List<CompactedSsTable> compactedSstables = Collections.emptyList();
-    private byte[] insertedRowsFilter = null;
+    private String memWalDirId;
+    private KeyExistenceFilter insertedRowsFilter;
 
     private Builder() {}
 
@@ -249,6 +264,10 @@ public class Update implements Operation {
       return this;
     }
 
+    /**
+     * Set the update strategy. A mode must be present when the operation is committed because the
+     * transaction format cannot persist an absent mode losslessly.
+     */
     public Builder updateMode(Optional<UpdateMode> updateMode) {
       this.updateMode = updateMode;
       return this;
@@ -273,11 +292,22 @@ public class Update implements Operation {
       return this;
     }
 
-    public Builder insertedRowsFilter(byte[] insertedRowsFilter) {
+    /**
+     * Set the {@link MemWalIndexDetails#dirId() dirId} of the MemWAL the {@link
+     * #compactedSstables(List) compacted SSTables} belong to; required when they are non-empty. The
+     * commit fails if that MemWAL has since been disabled or replaced.
+     */
+    public Builder memWalDirId(String memWalDirId) {
+      this.memWalDirId = memWalDirId;
+      return this;
+    }
+
+    public Builder insertedRowsFilter(KeyExistenceFilter insertedRowsFilter) {
       this.insertedRowsFilter = insertedRowsFilter;
       return this;
     }
 
+    /** Build the {@link Update}. */
     public Update build() {
       return new Update(
           removedFragmentIds,
@@ -288,6 +318,7 @@ public class Update implements Operation {
           updateMode,
           updatedFragmentOffsets,
           compactedSstables,
+          memWalDirId,
           insertedRowsFilter);
     }
   }

@@ -17,34 +17,27 @@ import org.lance.Dataset;
 import org.lance.Transaction;
 
 import com.google.common.base.MoreObjects;
-import org.apache.arrow.util.Preconditions;
+import org.apache.arrow.c.ArrowArrayStream;
 
 /**
- * Result of {@link org.lance.Dataset#mergeInsertUncommitted(MergeInsertParams,
- * org.apache.arrow.c.ArrowArrayStream)}.
+ * Prepared result of {@link Dataset#mergeInsertUncommitted(MergeInsertParams, ArrowArrayStream)}.
  *
- * <p>Contains the dataset on which merge insert was performed, the uncommitted {@link Transaction},
- * and the execution {@link MergeInsertStats}.
+ * <p>Closing this result releases the transaction's resources. The caller retains ownership of the
+ * source dataset.
  */
-public class UncommittedMergeInsertResult implements AutoCloseable {
+public final class UncommittedMergeInsertResult implements AutoCloseable {
   private final Dataset dataset;
   private final Transaction transaction;
   private final MergeInsertStats stats;
-  private final byte[] affectedRows;
 
-  public UncommittedMergeInsertResult(
-      Dataset dataset, Transaction transaction, MergeInsertStats stats, byte[] affectedRows) {
-    this.dataset = Preconditions.checkNotNull(dataset);
-    this.transaction = Preconditions.checkNotNull(transaction);
-    this.stats = Preconditions.checkNotNull(stats);
-    this.affectedRows = affectedRows;
-  }
-
-  public UncommittedMergeInsertResult(
+  private UncommittedMergeInsertResult(
       Dataset dataset, Transaction transaction, MergeInsertStats stats) {
-    this(dataset, transaction, stats, null);
+    this.dataset = dataset;
+    this.transaction = transaction;
+    this.stats = stats;
   }
 
+  /** The dataset snapshot used to prepare the merge insert. */
   public Dataset dataset() {
     return dataset;
   }
@@ -53,6 +46,7 @@ public class UncommittedMergeInsertResult implements AutoCloseable {
     return dataset;
   }
 
+  /** The prepared transaction, with the row information needed for conflict resolution. */
   public Transaction transaction() {
     return transaction;
   }
@@ -61,20 +55,13 @@ public class UncommittedMergeInsertResult implements AutoCloseable {
     return transaction;
   }
 
+  /** Statistics for merge insert preparation. */
   public MergeInsertStats stats() {
     return stats;
   }
 
   public MergeInsertStats getStats() {
     return stats;
-  }
-
-  public byte[] affectedRows() {
-    return affectedRows;
-  }
-
-  public byte[] getAffectedRows() {
-    return affectedRows;
   }
 
   @Override
@@ -88,7 +75,6 @@ public class UncommittedMergeInsertResult implements AutoCloseable {
         .add("dataset", dataset)
         .add("transaction", transaction)
         .add("stats", stats)
-        .add("hasAffectedRows", affectedRows != null)
         .toString();
   }
 }

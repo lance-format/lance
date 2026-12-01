@@ -4,10 +4,10 @@
 /// Keep the tests in `lance` crate because it has dependency on [Dataset].
 #[cfg(test)]
 mod test {
+    use std::collections::HashMap;
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::{collections::HashMap, time::Duration};
 
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -26,31 +26,40 @@ mod test {
         ObjectStore as OSObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
         PutResult, RenameOptions, Result as OSResult, local::LocalFileSystem, path::Path,
     };
-    use tokio::sync::Mutex;
+    use tokio::sync::{Barrier, Mutex};
 
     use crate::dataset::builder::DatasetBuilder;
+    use crate::dataset::cleanup::{CleanupPolicyBuilder, cleanup_old_versions};
     use crate::{
         Dataset,
         dataset::{ReadParams, WriteMode, WriteParams},
     };
     use lance_core::utils::tempfile::TempStrDir;
 
-    // sleep for 1 second to simulate a slow external store on write
     #[derive(Debug)]
-    struct SleepyExternalManifestStore {
+    struct TestExternalManifestStore {
         store: Arc<Mutex<HashMap<(String, u64), String>>>,
+        contention: Option<(u64, Arc<Barrier>)>,
     }
 
-    impl SleepyExternalManifestStore {
+    impl TestExternalManifestStore {
         fn new() -> Self {
             Self {
                 store: Arc::new(Mutex::new(HashMap::new())),
+                contention: None,
+            }
+        }
+
+        fn with_contention(version: u64, participants: usize) -> Self {
+            Self {
+                contention: Some((version, Arc::new(Barrier::new(participants)))),
+                ..Self::new()
             }
         }
     }
 
     #[async_trait]
-    impl ExternalManifestStore for SleepyExternalManifestStore {
+    impl ExternalManifestStore for TestExternalManifestStore {
         /// Get the manifest path for a given uri and version
         async fn get(&self, uri: &str, version: u64) -> Result<String> {
             let store = self.store.lock().await;
@@ -86,7 +95,14 @@ mod test {
             _size: u64,
             _e_tag: Option<String>,
         ) -> Result<()> {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some((contended_version, barrier)) = &self.contention
+                && version == *contended_version
+            {
+                // Every writer reaches the external compare-and-set with the same
+                // proposed version before any writer can publish it. This forces
+                // the retry path deterministically instead of relying on sleeps.
+                barrier.wait().await;
+            }
 
             let mut store = self.store.lock().await;
             match store.get(&(uri.to_string(), version)) {
@@ -110,8 +126,6 @@ mod test {
             _size: u64,
             _e_tag: Option<String>,
         ) -> Result<()> {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
             let mut store = self.store.lock().await;
             match store.get(&(uri.to_string(), version)) {
                 Some(_) => {
@@ -215,7 +229,7 @@ mod test {
 
     #[tokio::test]
     async fn finalized_external_manifest_location_is_head_checked() {
-        let sleepy_store = SleepyExternalManifestStore::new();
+        let sleepy_store = TestExternalManifestStore::new();
         let inner_store = sleepy_store.store.clone();
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: Arc::new(sleepy_store),
@@ -227,8 +241,7 @@ mod test {
         let body = b"manifest body";
 
         object_store
-            .inner
-            .put(&final_path, PutPayload::from_static(body))
+            .put_payload(&final_path, PutPayload::from_static(body))
             .await
             .expect("seed finalized manifest");
         inner_store
@@ -248,7 +261,7 @@ mod test {
 
     #[tokio::test]
     async fn finalized_external_manifest_location_falls_back_to_v1() {
-        let sleepy_store = SleepyExternalManifestStore::new();
+        let sleepy_store = TestExternalManifestStore::new();
         let inner_store = sleepy_store.store.clone();
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: Arc::new(sleepy_store),
@@ -260,8 +273,7 @@ mod test {
         let v1_path = ManifestNamingScheme::V1.manifest_path(&base_path, version);
 
         object_store
-            .inner
-            .put(&v1_path, PutPayload::from_static(b"v1 manifest body"))
+            .put_payload(&v1_path, PutPayload::from_static(b"v1 manifest body"))
             .await
             .expect("seed V1 manifest");
         inner_store.lock().await.insert(
@@ -293,8 +305,7 @@ mod test {
         let body = b"manifest body";
 
         object_store
-            .inner
-            .put(&final_path, PutPayload::from_static(body))
+            .put_payload(&final_path, PutPayload::from_static(body))
             .await
             .expect("seed finalized manifest");
         let handler = ExternalManifestCommitHandler {
@@ -305,6 +316,8 @@ mod test {
                     size: Some(body.len() as u64 + 1),
                     naming_scheme: ManifestNamingScheme::V2,
                     e_tag: None,
+                    identity: None,
+                    last_modified: None,
                 },
                 verify_store: None,
             }),
@@ -327,8 +340,7 @@ mod test {
         let body = b"manifest body";
 
         object_store
-            .inner
-            .put(&final_path, PutPayload::from_static(body))
+            .put_payload(&final_path, PutPayload::from_static(body))
             .await
             .expect("seed finalized manifest");
         let handler = ExternalManifestCommitHandler {
@@ -339,6 +351,8 @@ mod test {
                     size: Some(body.len() as u64),
                     naming_scheme: ManifestNamingScheme::V2,
                     e_tag: None,
+                    identity: None,
+                    last_modified: None,
                 },
                 verify_store: None,
             }),
@@ -349,8 +363,7 @@ mod test {
             .await
             .expect("the canonical manifest should resolve from object storage");
         let current_meta = object_store
-            .inner
-            .head(&resolved.path)
+            .stat(&resolved.path)
             .await
             .expect("read current object-store metadata");
         assert_eq!(resolved.e_tag, current_meta.e_tag);
@@ -377,6 +390,8 @@ mod test {
                 size: Some(staging_meta.size),
                 naming_scheme: ManifestNamingScheme::V2,
                 e_tag: staging_meta.e_tag.clone(),
+                identity: None,
+                last_modified: None,
             },
             verify_store: Some(object_store.clone()),
         };
@@ -415,13 +430,11 @@ mod test {
         let version = 1;
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
         object_store
-            .inner
-            .put(&staging_path, PutPayload::from_static(b"manifest body"))
+            .put_payload(&staging_path, PutPayload::from_static(b"manifest body"))
             .await
             .expect("seed staging manifest");
         let staging_meta = object_store
-            .inner
-            .head(&staging_path)
+            .stat(&staging_path)
             .await
             .expect("read staging metadata");
 
@@ -433,6 +446,8 @@ mod test {
                     size: Some(staging_meta.size),
                     naming_scheme: ManifestNamingScheme::V2,
                     e_tag: staging_meta.e_tag.clone(),
+                    identity: None,
+                    last_modified: None,
                 },
                 verify_store: Some(object_store.inner.clone()),
             }),
@@ -443,8 +458,7 @@ mod test {
             .await
             .expect("finalize manifest");
         let final_meta = object_store
-            .inner
-            .head(&location.path)
+            .stat(&location.path)
             .await
             .expect("read finalized metadata");
 
@@ -470,7 +484,7 @@ mod test {
         Dataset::write(reader, ds_uri, None).await.unwrap();
 
         // Then try to load the dataset with external store handler set
-        let sleepy_store = SleepyExternalManifestStore::new();
+        let sleepy_store = TestExternalManifestStore::new();
         let handler = Arc::new(ExternalManifestCommitHandler {
             external_manifest_store: Arc::new(sleepy_store),
         });
@@ -497,7 +511,7 @@ mod test {
     #[tokio::test]
     #[cfg(not(windows))]
     async fn test_can_create_dataset_with_external_store() {
-        let sleepy_store = SleepyExternalManifestStore::new();
+        let sleepy_store = TestExternalManifestStore::new();
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: Arc::new(sleepy_store),
         };
@@ -523,97 +537,153 @@ mod test {
 
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn test_concurrent_commits_are_okay() {
-        // Run test 20 times to have a higher chance of catching race conditions
-        for _ in 0..20 {
-            let sleepy_store = SleepyExternalManifestStore::new();
-            let handler = ExternalManifestCommitHandler {
-                external_manifest_store: Arc::new(sleepy_store),
-            };
-            let handler = Arc::new(handler);
+    async fn restore_from_publishes_through_the_external_commit_handler() {
+        let external = Arc::new(TestExternalManifestStore::new());
+        let handler = Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: external.clone(),
+        });
+        let mut data_gen =
+            BatchGenerator::new().col(Box::new(IncrementingInt32::new().named("x".to_owned())));
+        let dir = TempStrDir::default();
 
-            let mut data_gen =
-                BatchGenerator::new().col(Box::new(IncrementingInt32::new().named("x".to_owned())));
-            let dir = TempStrDir::default();
-            let ds_uri = &dir;
+        Dataset::write(
+            data_gen.batch(10),
+            &dir,
+            Some(write_params(handler.clone())),
+        )
+        .await
+        .unwrap();
+        Dataset::write(
+            data_gen.batch(10),
+            &dir,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                commit_handler: Some(handler.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
 
-            Dataset::write(
-                data_gen.batch(10),
-                ds_uri,
-                Some(write_params(handler.clone())),
-            )
+        let latest = DatasetBuilder::from_uri(&dir)
+            .with_read_params(read_params(handler.clone()))
+            .load()
             .await
             .unwrap();
+        assert_eq!(latest.version().version, 2);
+        let mut target = latest.checkout_version(1).await.unwrap();
+        target.restore_from(2).await.unwrap();
+        assert_eq!(target.version().version, 3);
 
-            // we have 5 retries by default, more than this will just fail
-            let write_futs = (0..5)
-                .map(|_| data_gen.batch(10))
-                .map(|data| {
-                    let mut params = write_params(handler.clone());
-                    params.mode = WriteMode::Append;
-                    Dataset::write(data, ds_uri, Some(params))
-                })
-                .collect::<Vec<_>>();
+        let latest = external
+            .get_latest_version(target.table_state.base.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.0, 3);
 
-            let res = join_all(write_futs).await;
+        let reopened = DatasetBuilder::from_uri(&dir)
+            .with_read_params(read_params(handler))
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(reopened.version().version, 3);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 10);
+    }
 
-            let errors = res
-                .into_iter()
-                .filter(|r| r.is_err())
-                .map(|r| r.unwrap_err())
-                .collect::<Vec<_>>();
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_concurrent_commits_are_okay() {
+        const NUM_WRITERS: usize = 5;
+        const CONTENDED_VERSION: u64 = 2;
+        let external_store =
+            TestExternalManifestStore::with_contention(CONTENDED_VERSION, NUM_WRITERS);
+        let handler = Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: Arc::new(external_store),
+        });
 
-            assert!(errors.is_empty(), "{:?}", errors);
+        let mut data_gen =
+            BatchGenerator::new().col(Box::new(IncrementingInt32::new().named("x".to_owned())));
+        let dir = TempStrDir::default();
+        let ds_uri = &dir;
 
-            // load the data and check the content
-            let ds = DatasetBuilder::from_uri(ds_uri)
-                .with_read_params(read_params(handler))
-                .load()
-                .await
-                .unwrap();
-            assert_eq!(ds.count_rows(None).await.unwrap(), 60);
+        Dataset::write(
+            data_gen.batch(10),
+            ds_uri,
+            Some(write_params(handler.clone())),
+        )
+        .await
+        .unwrap();
 
-            // No temporary manifests left over
-            let manifest_path = format!("{}/{}", dir, "_versions/");
-            let unexpected_entries = std::fs::read_dir(manifest_path)
-                .unwrap()
-                .filter(|entry| {
-                    let entry = entry.as_ref().unwrap();
-                    !entry
-                        .file_name()
-                        .as_os_str()
-                        .to_string_lossy()
-                        .ends_with(".manifest")
-                })
-                // There is a bug in local fs where concurrent commits can leave behind
-                // temporary `x.manifest#n` files. This might be a bug in object-store.
-                // TODO: fix this.
-                .filter(|entry| {
-                    let entry = entry.as_ref().unwrap();
-                    !entry
-                        .file_name()
-                        .as_os_str()
-                        .to_string_lossy()
-                        .contains(".manifest#")
-                })
-                // The version hint file is expected to be present.
-                .filter(|entry| {
-                    let entry = entry.as_ref().unwrap();
-                    !entry
-                        .file_name()
-                        .as_os_str()
-                        .to_string_lossy()
-                        .starts_with("latest_version_hint")
-                })
-                .collect::<Vec<_>>();
-            assert!(unexpected_entries.is_empty(), "{:?}", unexpected_entries);
-        }
+        // All writers first attempt version 2. One succeeds and the rest must
+        // observe the conflict, refresh, and commit distinct later versions.
+        let write_futs = (0..NUM_WRITERS)
+            .map(|_| data_gen.batch(10))
+            .map(|data| {
+                let mut params = write_params(handler.clone());
+                params.mode = WriteMode::Append;
+                Dataset::write(data, ds_uri, Some(params))
+            })
+            .collect::<Vec<_>>();
+
+        let res = join_all(write_futs).await;
+
+        let errors = res
+            .into_iter()
+            .filter(|r| r.is_err())
+            .map(|r| r.unwrap_err())
+            .collect::<Vec<_>>();
+
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let ds = DatasetBuilder::from_uri(ds_uri)
+            .with_read_params(read_params(handler))
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), 60);
+        assert_eq!(ds.version().version, (NUM_WRITERS + 1) as u64);
+
+        // No temporary manifests left over.
+        let manifest_path = format!("{}/{}", dir, "_versions/");
+        let unexpected_entries = std::fs::read_dir(manifest_path)
+            .unwrap()
+            .filter(|entry| {
+                let entry = entry.as_ref().unwrap();
+                !entry
+                    .file_name()
+                    .as_os_str()
+                    .to_string_lossy()
+                    .ends_with(".manifest")
+            })
+            // There is a bug in local fs where concurrent commits can leave behind
+            // temporary `x.manifest#n` files. This might be a bug in object-store.
+            // TODO: fix this.
+            .filter(|entry| {
+                let entry = entry.as_ref().unwrap();
+                !entry
+                    .file_name()
+                    .as_os_str()
+                    .to_string_lossy()
+                    .contains(".manifest#")
+            })
+            // The version hint file is expected to be present.
+            .filter(|entry| {
+                let entry = entry.as_ref().unwrap();
+                !entry
+                    .file_name()
+                    .as_os_str()
+                    .to_string_lossy()
+                    .starts_with("latest_version_hint")
+            })
+            .collect::<Vec<_>>();
+        assert!(unexpected_entries.is_empty(), "{:?}", unexpected_entries);
     }
 
     #[tokio::test]
     #[cfg(not(windows))]
     async fn test_out_of_sync_dataset_can_recover() {
-        let sleepy_store = SleepyExternalManifestStore::new();
+        let sleepy_store = TestExternalManifestStore::new();
         let inner_store = sleepy_store.store.clone();
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: Arc::new(sleepy_store),
@@ -650,20 +720,20 @@ mod test {
             .join(format!("6.manifest-{}", uuid::Uuid::new_v4()));
         localfs
             .rename(
-                &ManifestNamingScheme::V1.manifest_path(&ds.base, 6),
+                &ManifestNamingScheme::V1.manifest_path(&ds.table_state.base, 6),
                 &version_six_staging_location,
             )
             .await
             .unwrap();
         {
             inner_store.lock().await.insert(
-                (ds.base.to_string(), 6),
+                (ds.table_state.base.to_string(), 6),
                 version_six_staging_location.to_string(),
             );
         }
         // set the store back to dataset path with -{uuid} suffix
         let mut version_six = localfs
-            .list(Some(&ds.base))
+            .list(Some(&ds.table_state.base))
             .try_filter(|p| {
                 let p = p.clone();
                 async move { p.location.filename().unwrap().starts_with("6.manifest-") }
@@ -675,7 +745,7 @@ mod test {
         let version_six_staging_location = version_six.pop().unwrap().unwrap().location;
         {
             inner_store.lock().await.insert(
-                (ds.base.to_string(), 6),
+                (ds.table_state.base.to_string(), 6),
                 version_six_staging_location.to_string(),
             );
         }
@@ -695,14 +765,17 @@ mod test {
         assert_eq!(ds.count_rows(None).await.unwrap(), 60);
 
         {
-            inner_store.lock().await.remove(&(ds.base.to_string(), 6));
+            inner_store
+                .lock()
+                .await
+                .remove(&(ds.table_state.base.to_string(), 6));
         }
         assert!(
             handler
                 .version_exists(
-                    &ds.base,
+                    &ds.table_state.base,
                     6,
-                    ds.object_store.inner.as_ref(),
+                    ds.table_state.object_store.inner.as_ref(),
                     ds.manifest_location().naming_scheme,
                 )
                 .await
@@ -711,9 +784,9 @@ mod test {
         assert!(
             !handler
                 .version_exists(
-                    &ds.base,
+                    &ds.table_state.base,
                     7,
-                    ds.object_store.inner.as_ref(),
+                    ds.table_state.object_store.inner.as_ref(),
                     ds.manifest_location().naming_scheme,
                 )
                 .await
@@ -748,6 +821,83 @@ mod test {
             })
             .collect::<Vec<_>>();
         assert!(unexpected_entries.is_empty(), "{:?}", unexpected_entries);
+    }
+
+    #[tokio::test]
+    #[cfg(not(windows))]
+    async fn cleanup_preserves_staging_manifest_selected_by_external_store_fallback() {
+        let external_store = TestExternalManifestStore::new();
+        let manifest_records = external_store.store.clone();
+        let handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: Arc::new(external_store),
+        });
+        let mut data_gen =
+            BatchGenerator::new().col(Box::new(IncrementingInt32::new().named("x".to_owned())));
+        let dir = TempStrDir::default();
+        let dataset = Dataset::write(
+            data_gen.batch(10),
+            &dir,
+            Some(WriteParams {
+                commit_handler: Some(handler),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let canonical_manifest = dataset.manifest_location().path.clone();
+        let authoritative_staging_manifest =
+            Path::parse(format!("{}-{}", canonical_manifest, uuid::Uuid::new_v4())).unwrap();
+        let orphan_staging_manifest =
+            Path::parse(format!("{}-{}", canonical_manifest, uuid::Uuid::new_v4())).unwrap();
+        dataset
+            .table_state
+            .object_store
+            .copy(&canonical_manifest, &authoritative_staging_manifest)
+            .await
+            .unwrap();
+        dataset
+            .table_state
+            .object_store
+            .copy(&canonical_manifest, &orphan_staging_manifest)
+            .await
+            .unwrap();
+        manifest_records.lock().await.insert(
+            (
+                dataset.table_state.base.to_string(),
+                dataset.version().version,
+            ),
+            authoritative_staging_manifest.to_string(),
+        );
+
+        cleanup_old_versions(
+            &dataset,
+            CleanupPolicyBuilder::default()
+                .before_timestamp(chrono::Utc::now())
+                .delete_unverified(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            dataset
+                .table_state
+                .object_store
+                .exists(&authoritative_staging_manifest)
+                .await
+                .unwrap(),
+            "cleanup deleted the manifest selected by the external store"
+        );
+        assert!(
+            !dataset
+                .table_state
+                .object_store
+                .exists(&orphan_staging_manifest)
+                .await
+                .unwrap(),
+            "cleanup retained an unrecorded staging manifest"
+        );
     }
 
     /// S3's `CopyObject` API has a hard 5 GB cap on the source object size.
@@ -934,7 +1084,7 @@ mod test {
 
         // Spin up an ExternalManifestStore and drive `put` (the same code
         // path the failing CTAS hits via ExternalManifestCommitHandler).
-        let external = SleepyExternalManifestStore::new();
+        let external = TestExternalManifestStore::new();
         let head_meta = capped.head(&staging_path).await.unwrap();
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
         // The fixture stores only a tiny body, so its source-size override must
@@ -1010,7 +1160,7 @@ mod test {
         // well below the 5 GB cap, so copy_size_aware must take the fast
         // path.
 
-        let external = SleepyExternalManifestStore::new();
+        let external = TestExternalManifestStore::new();
         let head_meta = capped.head(&staging_path).await.unwrap();
 
         external

@@ -38,6 +38,9 @@ public class Transaction implements AutoCloseable {
   private final Operation operation;
   private final Optional<String> tag;
   private final Optional<Map<String, String>> transactionProperties;
+  // Commit metadata supplied and consumed by JNI for this transaction only.
+  private final byte[] affectedRows;
+  private final long insertedRowCount;
 
   /**
    * Constructor used by JNI when reading transactions from native code.
@@ -47,18 +50,27 @@ public class Transaction implements AutoCloseable {
    * @param operation the operation to perform
    * @param tag optional tag for the transaction
    * @param transactionProperties optional transaction properties
+   * @param affectedRows exclusively owned serialized row addresses, or null if unavailable
+   * @param insertedRowCount the writer's observed insert count, or -1 if unavailable
    */
   private Transaction(
       long readVersion,
       String uuid,
       Operation operation,
       String tag,
-      Map<String, String> transactionProperties) {
+      Map<String, String> transactionProperties,
+      byte[] affectedRows,
+      long insertedRowCount) {
     this.readVersion = readVersion;
     this.uuid = uuid;
     this.operation = operation;
-    this.tag = Optional.ofNullable(tag);
-    this.transactionProperties = Optional.ofNullable(transactionProperties);
+    this.tag = tag == null || tag.isEmpty() ? Optional.empty() : Optional.of(tag);
+    this.transactionProperties =
+        transactionProperties == null || transactionProperties.isEmpty()
+            ? Optional.empty()
+            : Optional.of(transactionProperties);
+    this.affectedRows = affectedRows;
+    this.insertedRowCount = insertedRowCount;
   }
 
   /**
@@ -69,7 +81,7 @@ public class Transaction implements AutoCloseable {
    * @param operation the operation to perform
    */
   public Transaction(long readVersion, Operation operation) {
-    this(readVersion, UUID.randomUUID().toString(), operation, null, null);
+    this(readVersion, UUID.randomUUID().toString(), operation, null, null, null, -1);
   }
 
   public long readVersion() {
@@ -84,11 +96,12 @@ public class Transaction implements AutoCloseable {
     return operation;
   }
 
-  /** Returns the optional tag for this transaction. */
+  /** Returns the optional tag for this transaction; null and empty tags are both absent. */
   public Optional<String> tag() {
     return tag;
   }
 
+  /** Returns transaction properties; null and empty maps are both absent. */
   public Optional<Map<String, String>> transactionProperties() {
     return transactionProperties;
   }
@@ -165,7 +178,7 @@ public class Transaction implements AutoCloseable {
     /**
      * Set an optional tag for the transaction.
      *
-     * @param tag the tag string
+     * @param tag the tag string; null or empty means absent
      * @return this builder instance
      */
     public Builder tag(String tag) {
@@ -173,6 +186,7 @@ public class Transaction implements AutoCloseable {
       return this;
     }
 
+    /** Set transaction properties; null or an empty map means absent. */
     public Builder transactionProperties(Map<String, String> properties) {
       this.transactionProperties = properties;
       return this;
@@ -180,7 +194,7 @@ public class Transaction implements AutoCloseable {
 
     public Transaction build() {
       Preconditions.checkState(operation != null, "TransactionBuilder has no operations");
-      return new Transaction(readVersion, uuid, operation, tag, transactionProperties);
+      return new Transaction(readVersion, uuid, operation, tag, transactionProperties, null, -1);
     }
   }
 }

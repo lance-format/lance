@@ -77,7 +77,6 @@ public class CommitBuilder {
   private boolean skipAutoCleanup = false;
   // -1 disables the timeout; any positive value is the timeout in nanoseconds.
   private long commitTimeoutNanos = Duration.ofMinutes(30).toNanos();
-  private byte[] affectedRows;
 
   /**
    * Create a commit builder for committing against an existing dataset.
@@ -106,9 +105,9 @@ public class CommitBuilder {
   }
 
   /**
-   * Set write parameters for object storage configuration.
+   * Set write parameters (storage options) for the commit.
    *
-   * @param writeParams map of storage option key-value pairs
+   * @param writeParams the write parameters
    * @return this builder instance
    */
   public CommitBuilder writeParams(Map<String, String> writeParams) {
@@ -117,20 +116,9 @@ public class CommitBuilder {
   }
 
   /**
-   * Set the namespace client and table ID for managed versioning.
-   *
-   * @param namespaceClient the namespace client
-   * @param tableId the table ID parts
-   * @return this builder instance
-   */
-  public CommitBuilder namespace(LanceNamespace namespaceClient, List<String> tableId) {
-    this.namespaceClient = namespaceClient;
-    this.tableId = tableId;
-    return this;
-  }
-
-  /**
-   * Set the namespace client for managed versioning.
+   * Set the namespace client for managed versioning. When set, commits are routed through the
+   * namespace client's {@code createTableVersion} API instead of writing directly to the object
+   * store. This is supported for both dataset-based and URI-based commits.
    *
    * @param namespaceClient the LanceNamespace client instance
    * @return this builder instance
@@ -143,6 +131,8 @@ public class CommitBuilder {
   /**
    * Set the table ID for namespace client-based commit handling.
    *
+   * <p>Must be provided together with `namespaceClient`.
+   *
    * @param tableId the table identifier (e.g., ["workspace", "table_name"])
    * @return this builder instance
    */
@@ -152,20 +142,28 @@ public class CommitBuilder {
   }
 
   /**
-   * Enable or disable namespace-managed versioning.
+   * Set whether namespace manages versioning.
    *
-   * @param managed whether the namespace manages versioning
+   * <p>When true and namespaceClient/tableId are set, commits are routed through the namespace
+   * client's create_table_version API. This is typically set based on the managed_versioning field
+   * from describe_table or declare_table responses.
+   *
+   * @param namespaceClientManagedVersioning whether namespace manages versioning
    * @return this builder instance
    */
-  public CommitBuilder namespaceClientManagedVersioning(boolean managed) {
-    this.namespaceClientManagedVersioning = managed;
+  public CommitBuilder namespaceClientManagedVersioning(boolean namespaceClientManagedVersioning) {
+    this.namespaceClientManagedVersioning = namespaceClientManagedVersioning;
     return this;
   }
 
   /**
-   * Enable or disable V2 manifest paths.
+   * Enable or disable v2 manifest paths for new datasets.
    *
-   * @param enable whether to enable V2 manifest paths
+   * <p>Defaults to true. V2 manifest paths allow constant-time lookups for the latest manifest on
+   * object storage. Warning: enabling this makes the dataset unreadable for Lance versions prior to
+   * 0.17.0.
+   *
+   * @param enable whether to enable v2 manifest paths
    * @return this builder instance
    */
   public CommitBuilder enableV2ManifestPaths(boolean enable) {
@@ -174,9 +172,9 @@ public class CommitBuilder {
   }
 
   /**
-   * Set detached mode for the commit.
+   * Set whether the commit should be detached from the main dataset lineage.
    *
-   * @param detached whether the commit is detached
+   * @param detached if true, the commit will not be part of the main dataset lineage
    * @return this builder instance
    */
   public CommitBuilder detached(boolean detached) {
@@ -185,9 +183,13 @@ public class CommitBuilder {
   }
 
   /**
-   * Enable or disable stable row IDs.
+   * Whether to use stable row ids. A row then keeps the same {@code _rowid} for its lifetime, even
+   * when compaction, an update or a merge insert rewrites it.
    *
-   * @param useStableRowIds whether to use stable row IDs
+   * <p>This is only used for new datasets. Existing datasets will use their existing setting.
+   * Default is false.
+   *
+   * @param useStableRowIds whether to use stable row ids
    * @return this builder instance
    */
   public CommitBuilder useStableRowIds(boolean useStableRowIds) {
@@ -196,20 +198,23 @@ public class CommitBuilder {
   }
 
   /**
-   * Enable or disable stable row IDs.
+   * Set the storage format to use for the dataset.
    *
-   * @param useStableRowIds whether to use stable row IDs, or null for default
-   * @return this builder instance
-   */
-  public CommitBuilder useStableRowIds(Boolean useStableRowIds) {
-    this.useStableRowIds = useStableRowIds;
-    return this;
-  }
-
-  /**
-   * Set the storage format version.
+   * <p>On creation, this sets the default storage version. If omitted, the version is inferred from
+   * homogeneous data files, or uses the stable version for an empty table. Creating from mixed
+   * prewritten files requires an explicit default. For an existing dataset, only overwrite changes
+   * the default; other operations preserve it. Commit finalization validates the referenced file
+   * versions and derives the required mixed-version capability.
    *
-   * @param storageFormat format version string (e.g., "0.1", "0.2", "2.0", "legacy", "stable")
+   * <p>Valid values are the numeric versions ("0.1", "2.0", "2.1", "2.2", "2.3") and the release
+   * selectors ("legacy", "stable", "next"), matching {@link
+   * WriteParams.Builder#withDataStorageVersion(String)}. Parsing is case-insensitive.
+   *
+   * <p>The {@code v}-prefixed spellings ("v2_0", "v2.0", "v2_1", "v2.1", "v2_2", "v2.2") are
+   * deprecated. They were accepted only by this method, never by the rest of Lance, and will be
+   * removed in a future release — use the numeric version instead ("v2_1" becomes "2.1").
+   *
+   * @param storageFormat the storage format name
    * @return this builder instance
    */
   public CommitBuilder storageFormat(String storageFormat) {
@@ -218,9 +223,12 @@ public class CommitBuilder {
   }
 
   /**
-   * Set the maximum number of retries for transaction conflict resolution.
+   * Set the maximum number of retries for commit operations.
    *
-   * @param maxRetries the maximum retry count
+   * <p>If a commit operation fails, it will be retried up to {@code maxRetries} times. Default is
+   * 0.
+   *
+   * @param maxRetries the maximum number of retries
    * @return this builder instance
    */
   public CommitBuilder maxRetries(int maxRetries) {
@@ -229,9 +237,11 @@ public class CommitBuilder {
   }
 
   /**
-   * Set whether to skip automatic cleanup of unreferenced files after commit.
+   * Set whether to skip automatic cleanup after commit.
    *
-   * @param skipAutoCleanup true to skip cleanup, false to run cleanup (default)
+   * <p>Default is false.
+   *
+   * @param skipAutoCleanup if true, skip automatic cleanup
    * @return this builder instance
    */
   public CommitBuilder skipAutoCleanup(boolean skipAutoCleanup) {
@@ -263,35 +273,6 @@ public class CommitBuilder {
   }
 
   /**
-   * Set the serialized affected row addresses for fast conflict resolution.
-   *
-   * @param affectedRows the serialized RowAddrTreeMap bytes
-   * @return this builder instance
-   */
-  public CommitBuilder withAffectedRows(byte[] affectedRows) {
-    this.affectedRows = affectedRows;
-    return this;
-  }
-
-  public byte[] getAffectedRows() {
-    return affectedRows;
-  }
-
-  /**
-   * Execute the commit with the given uncommitted merge insert result.
-   *
-   * @param uncommitted the uncommitted result containing transaction and metadata
-   * @return a new Dataset at the committed version
-   */
-  public Dataset execute(UncommittedMergeInsertResult uncommitted) {
-    Preconditions.checkNotNull(uncommitted, "Uncommitted result must not be null");
-    if (uncommitted.affectedRows() != null && this.affectedRows == null) {
-      this.affectedRows = uncommitted.affectedRows();
-    }
-    return execute(uncommitted.transaction());
-  }
-
-  /**
    * Execute the commit with the given transaction.
    *
    * <p>The caller is responsible for closing the transaction (via try-with-resources or {@link
@@ -301,26 +282,46 @@ public class CommitBuilder {
    * @return a new Dataset at the committed version
    */
   public Dataset execute(Transaction transaction) {
+    return execute(transaction, false);
+  }
+
+  /**
+   * Commit the transaction from a prepared merge insert result.
+   *
+   * @param result the result of {@link Dataset#mergeInsertUncommitted}
+   * @return a new dataset at the committed version
+   */
+  public Dataset execute(UncommittedMergeInsertResult result) {
+    Preconditions.checkNotNull(result, "Merge insert result must not be null");
+    return execute(result.transaction());
+  }
+
+  Dataset execute(Transaction transaction, boolean useDerivedAllocator) {
     Preconditions.checkNotNull(transaction, "Transaction must not be null");
     if (dataset != null) {
-      Dataset result =
-          nativeCommitToDataset(
-              dataset,
-              transaction,
-              detached,
-              enableV2ManifestPaths,
-              writeParams,
-              useStableRowIds,
-              storageFormat,
-              maxRetries,
-              skipAutoCleanup,
-              namespaceClient,
-              tableId,
-              namespaceClientManagedVersioning,
-              commitTimeoutNanos,
-              affectedRows);
-      result.setAllocator(dataset.allocator());
-      return result;
+      try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+        Dataset result =
+            nativeCommitToDataset(
+                dataset,
+                transaction,
+                detached,
+                enableV2ManifestPaths,
+                writeParams,
+                useStableRowIds,
+                storageFormat,
+                maxRetries,
+                skipAutoCleanup,
+                namespaceClient,
+                tableId,
+                namespaceClientManagedVersioning,
+                commitTimeoutNanos);
+        if (useDerivedAllocator) {
+          result.initializeDerivedAllocator(dataset);
+        } else {
+          result.shareAllocator(dataset);
+        }
+        return result;
+      }
     }
     if (uri != null) {
       Dataset result =
@@ -338,8 +339,7 @@ public class CommitBuilder {
               maxRetries,
               skipAutoCleanup,
               namespaceClientManagedVersioning,
-              commitTimeoutNanos,
-              affectedRows);
+              commitTimeoutNanos);
       result.setAllocator(allocator);
       return result;
     }
@@ -359,8 +359,7 @@ public class CommitBuilder {
       Object namespace,
       Object tableId,
       boolean namespaceClientManagedVersioning,
-      long commitTimeoutNanos,
-      byte[] affectedRows);
+      long commitTimeoutNanos);
 
   private static native Dataset nativeCommitToUri(
       String uri,
@@ -376,6 +375,5 @@ public class CommitBuilder {
       int maxRetries,
       boolean skipAutoCleanup,
       boolean namespaceClientManagedVersioning,
-      long commitTimeoutNanos,
-      byte[] affectedRows);
+      long commitTimeoutNanos);
 }

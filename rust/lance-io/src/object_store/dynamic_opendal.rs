@@ -14,10 +14,10 @@ use object_store::{
     ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions,
 };
-use object_store_opendal::OpendalStore;
 use tokio::sync::RwLock;
 
 use crate::object_store::StorageOptionsAccessor;
+use crate::object_store::opendal_store::OpendalStore;
 use lance_core::Result;
 
 type NormalizeConfigFn = fn(&HashMap<String, String>) -> Result<HashMap<String, String>>;
@@ -251,13 +251,34 @@ impl OSObjectStore for DynamicOpenDalStore {
 
 #[cfg(test)]
 mod tests {
+    use mock_instant::thread_local::MockClock;
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
 
+    use async_trait::async_trait;
+    use object_store::ObjectStoreExt as _;
     use opendal::{Operator, services::Memory};
 
     use super::*;
+    use crate::object_store::ObjectStore;
+    use crate::object_store::providers::opendal::finish_opendal_operator;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
+    use crate::object_store::{StorageOptions, StorageOptionsProvider};
+
+    fn build_memory_store(config: HashMap<String, String>) -> Result<OpendalStore> {
+        let storage_options = StorageOptions(config);
+        let operator = Operator::new(Memory::default()).map_err(|e| {
+            lance_core::Error::invalid_input(format!("Failed to create memory operator: {e:?}"))
+        })?;
+        Ok(OpendalStore::new(finish_opendal_operator(
+            operator,
+            storage_options.client_max_retries(),
+        )))
+    }
 
     #[tokio::test]
     async fn test_dynamic_store_caches_by_normalized_config() {
@@ -272,14 +293,7 @@ mod tests {
             HashMap::new(),
             accessor,
             |options| Ok(options.clone()),
-            |_| {
-                let operator = Operator::new(Memory::default()).map_err(|e| {
-                    lance_core::Error::invalid_input(format!(
-                        "Failed to create memory operator: {e:?}"
-                    ))
-                })?;
-                Ok(OpendalStore::new(operator))
-            },
+            build_memory_store,
         );
 
         let first = store
@@ -292,8 +306,73 @@ mod tests {
             .expect("second store should reuse cache");
 
         assert!(Arc::ptr_eq(&first, &second));
+        let dynamic = Arc::new(store);
+        let (mut object_store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+        let object_store_mut = Arc::get_mut(&mut object_store).unwrap();
+        object_store_mut.inner = dynamic.clone();
+        first
+            .put(
+                &Path::from("dataset/file"),
+                Bytes::from_static(b"test").into(),
+            )
+            .await
+            .unwrap();
+        object_store.remove_dir_all("dataset").await.unwrap();
+        assert!(matches!(
+            first.head(&Path::from("dataset/file")).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
     }
 
+    #[derive(Debug)]
+    struct ChangingRetryConfigProvider {
+        fetch_count: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl StorageOptionsProvider for ChangingRetryConfigProvider {
+        async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            let fetch_count = self.fetch_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(HashMap::from([
+                (
+                    "client_max_retries".to_string(),
+                    (fetch_count + 1).to_string(),
+                ),
+                ("expires_at_millis".to_string(), "0".to_string()),
+            ])))
+        }
+
+        fn provider_id(&self) -> String {
+            "ChangingRetryConfigProvider".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_store_rebuilds_when_retry_config_changes() {
+        let accessor = Arc::new(StorageOptionsAccessor::with_provider(Arc::new(
+            ChangingRetryConfigProvider {
+                fetch_count: AtomicUsize::new(0),
+            },
+        )));
+        let store = DynamicOpenDalStore::new(
+            "memory",
+            HashMap::new(),
+            accessor,
+            |options| Ok(options.clone()),
+            build_memory_store,
+        );
+
+        let first = store
+            .current_store()
+            .await
+            .expect("first store should build");
+        let second = store
+            .current_store()
+            .await
+            .expect("changed retry config should rebuild store");
+
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
     #[test]
     fn test_merge_options_preserves_protected_base_keys() {
         let accessor = Arc::new(StorageOptionsAccessor::with_provider(Arc::new(
@@ -310,14 +389,7 @@ mod tests {
             ]),
             accessor,
             |options| Ok(options.clone()),
-            |_| {
-                let operator = Operator::new(Memory::default()).map_err(|e| {
-                    lance_core::Error::invalid_input(format!(
-                        "Failed to create memory operator: {e:?}"
-                    ))
-                })?;
-                Ok(OpendalStore::new(operator))
-            },
+            build_memory_store,
         )
         .with_protected_keys(["bucket", "root"]);
 
@@ -330,5 +402,86 @@ mod tests {
         assert_eq!(merged.get("bucket").unwrap(), "url-bucket");
         assert_eq!(merged.get("root").unwrap(), "/");
         assert_eq!(merged.get("token").unwrap(), "provider-token");
+    }
+
+    #[derive(Debug, Default)]
+    struct InitiallyAbsentProvider {
+        calls: AtomicUsize,
+        available: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StorageOptionsProvider for InitiallyAbsentProvider {
+        async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.available.load(Ordering::SeqCst).then(|| {
+                HashMap::from([
+                    ("token".into(), "shared".into()),
+                    ("base_7.token".into(), "seven".into()),
+                ])
+            }))
+        }
+
+        fn provider_id(&self) -> String {
+            "initially-absent".into()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::default_scope(None, "shared")]
+    #[case::numbered_scope(Some(7), "seven")]
+    #[tokio::test]
+    async fn operations_refresh_scoped_absence_without_repeated_provider_calls(
+        #[case] base_id: Option<u32>,
+        #[case] expected_token: &str,
+    ) {
+        MockClock::set_system_time(Duration::from_secs(100_000));
+        let provider = Arc::new(InitiallyAbsentProvider::default());
+        let parent = Arc::new(StorageOptionsAccessor::with_provider(provider.clone()));
+        assert!(parent.get_storage_options().await.unwrap().0.is_empty());
+        provider.available.store(true, Ordering::SeqCst);
+        MockClock::advance(Duration::from_secs(1));
+        MockClock::advance_system_time(Duration::from_secs(1));
+        let store = DynamicOpenDalStore::new(
+            "memory",
+            HashMap::new(),
+            parent.scoped_to_base(base_id),
+            |options| Ok(options.clone()),
+            build_memory_store,
+        );
+        let path = Path::from("file");
+        store
+            .put(&path, Bytes::from_static(b"before").into())
+            .await
+            .unwrap();
+        let before = store.current_store().await.unwrap();
+        for _ in 0..8 {
+            store.head(&path).await.unwrap();
+            assert_eq!(
+                store.get(&path).await.unwrap().bytes().await.unwrap(),
+                Bytes::from_static(b"before")
+            );
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        MockClock::advance(Duration::from_secs(59));
+        MockClock::advance_system_time(Duration::from_secs(59));
+        store
+            .put(&path, Bytes::from_static(b"after").into())
+            .await
+            .unwrap();
+        let after = store.current_store().await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(
+            store.cache.read().await.as_ref().unwrap().config["token"],
+            expected_token
+        );
+        for _ in 0..8 {
+            store.head(&path).await.unwrap();
+            assert_eq!(
+                store.get(&path).await.unwrap().bytes().await.unwrap(),
+                Bytes::from_static(b"after")
+            );
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 }

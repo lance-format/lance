@@ -10,29 +10,37 @@ use crate::dataset::CommitBuilder;
 use crate::dataset::ROW_ID;
 use crate::dataset::WriteDestination;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::fragment::FileFragment;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::schema_evolution::ColumnAlteration;
 use crate::dataset::transaction::{DataReplacementGroup, Operation};
-use crate::dataset::{AutoCleanupParams, MergeInsertBuilder, ProjectionRequest, UpdateBuilder};
+use crate::dataset::{
+    AutoCleanupParams, MergeInsertBuilder, ProjectionRequest, UpdateBuilder, UpdateJoinOptions,
+    UpdateJoinStrategy,
+};
 use crate::index::DatasetIndexExt;
 use crate::{Dataset, Error};
 use lance_core::{ROW_ADDR, ROW_LAST_UPDATED_AT_VERSION};
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
-use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::inverted::query::{BooleanQuery, FtsQuery, MatchQuery, Occur};
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
+use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use mock_instant::thread_local::MockClock;
 
 use crate::dataset::write::{InsertBuilder, WriteMode, WriteParams};
 use arrow::array::AsArray;
+use arrow::array::builder::{LargeListBuilder, LargeStringBuilder};
 use arrow::compute::concat_batches;
 use arrow_array::RecordBatch;
-use arrow_array::{Array, LargeBinaryArray, StructArray};
+use arrow_array::{Array, LargeBinaryArray, MapArray, StructArray};
 use arrow_array::{
-    ArrayRef, Float32Array, Int32Array, ListArray, RecordBatchIterator, StringArray,
+    ArrayRef, Float32Array, Int32Array, LargeListArray, ListArray, RecordBatchIterator,
+    StringArray, UInt64Array,
     types::{Int32Type, UInt64Type},
 };
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use lance_arrow::BLOB_META_KEY;
 use lance_core::utils::tempfile::{TempDir, TempStrDir};
@@ -169,6 +177,120 @@ async fn test_merge(
         .unwrap();
     let actual = concat_batches(&actual_batches[0].schema(), &actual_batches).unwrap();
     assert_eq!(actual, expected);
+}
+
+#[rstest]
+#[case::within_batch(Some(1), 2)]
+#[case::across_batches(Some(1), 1)]
+#[case::unmatched_within_batch(Some(9), 2)]
+#[case::unmatched_across_batches(Some(9), 1)]
+#[case::null_within_batch(None, 2)]
+#[case::null_across_batches(None, 1)]
+#[tokio::test]
+async fn test_merge_rejects_duplicate_right_keys(
+    #[case] key: Option<i32>,
+    #[case] batch_size: usize,
+) {
+    let original =
+        arrow_array::record_batch!(("id", Int32, [Some(1), Some(2), None, Some(1)])).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(original.clone())], original.schema());
+    let mut dataset = Dataset::write(
+        reader,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            max_rows_per_group: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 2);
+    let version = dataset.version().version;
+
+    let right =
+        arrow_array::record_batch!(("right_id", Int32, [key, key]), ("value", Int32, [10, 20]))
+            .unwrap();
+    let batches = (0..right.num_rows())
+        .step_by(batch_size)
+        .map(|offset| Ok(right.slice(offset, batch_size)))
+        .collect::<Vec<_>>();
+    let reader = RecordBatchIterator::new(batches, right.schema());
+    let error = dataset.merge(reader, "id", "right_id").await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    let expected_key = key.map_or_else(|| "NULL".to_string(), |key| key.to_string());
+    assert!(
+        error.to_string().contains(&format!(
+            "Duplicate right-side join key in column 'right_id': {expected_key} "
+        )),
+        "{error}"
+    );
+
+    assert_eq!(dataset.version().version, version);
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), original);
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(dataset.version().version, version);
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), original);
+}
+
+/// A right side holding only the join key has nothing to merge, which every
+/// entry point that joins on it reports as an input error.
+#[rstest]
+#[case::dataset_merge("merge")]
+#[case::fragment_merge_columns("merge_columns")]
+#[case::fragment_update_columns("update_columns")]
+#[case::fragment_update_columns_sort_merge("update_columns_sort_merge")]
+#[tokio::test]
+async fn test_merge_rejects_a_key_only_right_side(
+    #[case] entry_point: &str,
+    #[values(false, true)] empty: bool,
+) {
+    let original =
+        arrow_array::record_batch!(("id", Int32, [1, 2, 3]), ("value", Int32, [10, 20, 30]))
+            .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(original.clone())], original.schema());
+    let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+
+    let right = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+    let batches = if empty {
+        vec![]
+    } else {
+        vec![Ok(right.clone())]
+    };
+    let reader = RecordBatchIterator::new(batches, right.schema());
+    let error = match entry_point {
+        "merge" => dataset.merge(reader, "id", "id").await.unwrap_err(),
+        "merge_columns" => {
+            let mut fragment = dataset.get_fragment(0).unwrap();
+            fragment
+                .merge_columns(reader, "id", "id")
+                .await
+                .unwrap_err()
+        }
+        "update_columns" => {
+            let mut fragment = dataset.get_fragment(0).unwrap();
+            fragment
+                .update_columns(reader, "id", "id")
+                .await
+                .unwrap_err()
+        }
+        _ => {
+            let mut fragment = dataset.get_fragment(0).unwrap();
+            let options = UpdateJoinOptions::default().with_strategy(UpdateJoinStrategy::SortMerge);
+            fragment
+                .update_columns_with_options(reader, "id", "id", options)
+                .await
+                .unwrap_err()
+        }
+    };
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("no columns besides the join key 'id'"),
+        "{error}"
+    );
+    assert_eq!(dataset.version().version, 1);
 }
 
 #[rstest]
@@ -382,8 +504,8 @@ async fn test_insert_subschema() {
     // Looking at the fragments, there is no data file with the missing field
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 1);
-    assert_eq!(fragments[0].metadata.files.len(), 1);
-    assert_eq!(fragments[0].metadata.files[0].fields.as_ref(), &[0]);
+    assert_eq!(fragments[0].metadata().files.len(), 1);
+    assert_eq!(fragments[0].metadata().files[0].fields.as_ref(), &[0]);
 
     // When reading back, columns that are missing are null
     let data = dataset.scan().try_into_batch().await.unwrap();
@@ -430,12 +552,89 @@ async fn test_insert_subschema() {
     dataset.validate().await.unwrap();
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 1);
-    assert_eq!(fragments[0].metadata.files.len(), 1);
-    assert_eq!(fragments[0].metadata.files[0].fields.as_ref(), &[0, 1]);
+    assert_eq!(fragments[0].metadata().files.len(), 1);
+    assert_eq!(fragments[0].metadata().files[0].fields.as_ref(), &[0, 1]);
 
     // Can scan and get expected data.
     let data = dataset.scan().try_into_batch().await.unwrap();
     assert_eq!(data, expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_commit_append_missing_column(
+    #[values(false, true)] is_nullable: bool,
+    #[values(
+        LanceFileVersion::V2_0,
+        LanceFileVersion::V2_1,
+        LanceFileVersion::V2_2,
+        LanceFileVersion::V2_3
+    )]
+    data_storage_version: LanceFileVersion,
+) {
+    let uri = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("value", DataType::Int32, is_nullable),
+    ]));
+    let batch =
+        arrow_array::record_batch!(("id", Int32, [1, 2]), ("value", Int32, [10, 20])).unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), batch.columns().to_vec()).unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 1,
+        data_storage_version: Some(data_storage_version),
+        ..Default::default()
+    };
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        &uri,
+        Some(params.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 2);
+
+    // Distributed writers can stage files with a narrower schema independently
+    // of the dataset. The commit must validate them against the current schema.
+    let narrow = batch.project(&[0]).unwrap();
+    let narrow_schema = narrow.schema();
+    let fragments = FileFragment::create_fragments(
+        &uri,
+        RecordBatchIterator::new(vec![Ok(narrow)], narrow_schema),
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fragments.len(), 2);
+    let result = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset)),
+        Operation::Append { fragments },
+        Some(1),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await;
+    if is_nullable {
+        let appended = result.unwrap();
+        assert_eq!(appended.fragments().len(), 4);
+        let actual = appended.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            actual["value"].as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![Some(10), Some(20), None, None])
+        );
+    } else {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("value"), "{error}");
+        let unchanged = Dataset::open(&uri).await.unwrap();
+        assert_eq!(unchanged.version().version, 1);
+        assert_eq!(unchanged.fragments().len(), 2);
+        let actual = unchanged.scan().try_into_batch().await.unwrap();
+        assert_eq!(actual, batch);
+        assert_eq!(actual["value"].null_count(), 0);
+    }
 }
 
 #[tokio::test]
@@ -486,10 +685,10 @@ async fn test_insert_nested_subschemas() {
     dataset.validate().await.unwrap();
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 1);
-    assert_eq!(fragments[0].metadata.files.len(), 1);
-    assert_eq!(fragments[0].metadata.files[0].fields.as_ref(), &[2, 1]);
+    assert_eq!(fragments[0].metadata().files.len(), 1);
+    assert_eq!(fragments[0].metadata().files[0].fields.as_ref(), &[2, 1]);
     assert_eq!(
-        fragments[0].metadata.files[0].column_indices.as_ref(),
+        fragments[0].metadata().files[0].column_indices.as_ref(),
         &[0, 1]
     );
 
@@ -517,10 +716,10 @@ async fn test_insert_nested_subschemas() {
     dataset.validate().await.unwrap();
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 2);
-    assert_eq!(fragments[1].metadata.files.len(), 1);
-    assert_eq!(fragments[1].metadata.files[0].fields.as_ref(), &[3, 2]);
+    assert_eq!(fragments[1].metadata().files.len(), 1);
+    assert_eq!(fragments[1].metadata().files[0].fields.as_ref(), &[3, 2]);
     assert_eq!(
-        fragments[1].metadata.files[0].column_indices.as_ref(),
+        fragments[1].metadata().files[0].column_indices.as_ref(),
         &[0, 1]
     );
 
@@ -591,6 +790,109 @@ async fn test_insert_nested_subschemas() {
     assert_eq!(result, expected);
 }
 
+/// An append that leaves out a child of a struct nested in a list is filled
+/// with nulls on read, whichever list type carries the struct. Narrowing the
+/// projection to the children a file has used to stop at `List`, so for
+/// `LargeList` the read asked the older file for a column it never wrote.
+#[rstest]
+#[case::list(false)]
+#[case::large_list(true)]
+#[tokio::test]
+async fn test_insert_subschema_nested_in_a_list(
+    #[case] is_large: bool,
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
+) {
+    let field_a = Arc::new(ArrowField::new("a", DataType::Int32, true));
+    let field_b = Arc::new(ArrowField::new("b", DataType::Int32, true));
+    let list_of = |fields: Vec<Arc<ArrowField>>| {
+        let item = Arc::new(ArrowField::new(
+            "item",
+            DataType::Struct(fields.into()),
+            true,
+        ));
+        if is_large {
+            DataType::LargeList(item)
+        } else {
+            DataType::List(item)
+        }
+    };
+    let batch_of = |fields: Vec<Arc<ArrowField>>, values: Vec<ArrayRef>| {
+        let structs = StructArray::new(fields.clone().into(), values, None);
+        // One struct per list, so each row holds a single element.
+        let lengths = std::iter::repeat_n(1, structs.len());
+        let item = Arc::new(ArrowField::new(
+            "item",
+            DataType::Struct(fields.clone().into()),
+            true,
+        ));
+        let list: ArrayRef = if is_large {
+            Arc::new(LargeListArray::new(
+                item,
+                OffsetBuffer::<i64>::from_lengths(lengths),
+                Arc::new(structs),
+                None,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                item,
+                OffsetBuffer::<i32>::from_lengths(lengths),
+                Arc::new(structs),
+                None,
+            ))
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "l",
+            list_of(fields),
+            true,
+        )]));
+        RecordBatch::try_new(schema, vec![list]).unwrap()
+    };
+
+    let full = batch_of(
+        vec![field_a.clone(), field_b.clone()],
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![2])),
+        ],
+    );
+    let test_uri = TempStrDir::default();
+    let write_params = WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let reader = RecordBatchIterator::new(vec![Ok(full.clone())], full.schema());
+    Dataset::write(reader, &test_uri, Some(write_params.clone()))
+        .await
+        .unwrap();
+
+    let just_a = batch_of(
+        vec![field_a.clone()],
+        vec![Arc::new(Int32Array::from(vec![3]))],
+    );
+    let reader = RecordBatchIterator::new(vec![Ok(just_a.clone())], just_a.schema());
+    let dataset = Dataset::write(
+        reader,
+        &test_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..write_params
+        }),
+    )
+    .await
+    .unwrap();
+
+    let data = dataset.scan().try_into_batch().await.unwrap();
+    let expected = batch_of(
+        vec![field_a, field_b],
+        vec![
+            Arc::new(Int32Array::from(vec![1, 3])),
+            Arc::new(Int32Array::from(vec![Some(2), None])),
+        ],
+    );
+    assert_eq!(data, expected);
+}
+
 #[tokio::test]
 async fn test_insert_balanced_subschemas() {
     let test_uri = TempStrDir::default();
@@ -607,6 +909,7 @@ async fn test_insert_balanced_subschemas() {
     let options = WriteParams {
         enable_stable_row_ids: true,
         enable_v2_manifest_paths: true,
+        data_storage_version: Some(LanceFileVersion::V2_1),
         ..Default::default()
     };
     let mut dataset = Dataset::write(empty_reader, &test_uri, Some(options))
@@ -624,8 +927,8 @@ async fn test_insert_balanced_subschemas() {
 
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 1);
-    assert_eq!(fragments[0].metadata.files.len(), 1);
-    assert_eq!(fragments[0].metadata.files[0].fields.as_ref(), &[0]);
+    assert_eq!(fragments[0].metadata().files.len(), 1);
+    assert_eq!(fragments[0].metadata().files[0].fields.as_ref(), &[0]);
 
     // Insert right side
     let just_b = Arc::new(ArrowSchema::new(vec![field_b.clone()]));
@@ -640,8 +943,8 @@ async fn test_insert_balanced_subschemas() {
 
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 2);
-    assert_eq!(fragments[1].metadata.files.len(), 1);
-    assert_eq!(fragments[1].metadata.files[0].fields.as_ref(), &[1]);
+    assert_eq!(fragments[1].metadata().files.len(), 1);
+    assert_eq!(fragments[1].metadata().files[0].fields.as_ref(), &[1]);
 
     let data = dataset
         .take(
@@ -687,6 +990,7 @@ async fn test_datafile_replacement() {
         WriteDestination::Dataset(dataset.clone()),
         Operation::DataReplacement {
             replacements: vec![],
+            data_change: true,
         },
         Some(1),
         None,
@@ -716,6 +1020,7 @@ async fn test_datafile_replacement() {
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![],
+            data_change: true,
         },
         Some(3),
         None,
@@ -744,11 +1049,12 @@ async fn test_datafile_replacement() {
 
     // write a new datafile
     let object_writer = dataset
+        .table_state
         .object_store
         .create(&Path::from("data/test.lance"))
         .await
         .unwrap();
-    let mut writer = lance_file::versions::v2_1::create_writer(
+    let mut writer = lance_file::versions::v2_2::create_writer(
         object_writer,
         schema.as_ref().try_into().unwrap(),
         Default::default(),
@@ -770,6 +1076,7 @@ async fn test_datafile_replacement() {
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(0, new_data_file)],
+            data_change: true,
         },
         Some(4),
         None,
@@ -782,7 +1089,7 @@ async fn test_datafile_replacement() {
 
     assert_eq!(dataset.version().version, 5);
     assert_eq!(dataset.get_fragments().len(), 1);
-    assert_eq!(dataset.get_fragments()[0].metadata.files.len(), 1);
+    assert_eq!(dataset.get_fragments()[0].metadata().files.len(), 1);
 
     let batch = dataset.scan().try_into_batch().await.unwrap();
     assert_eq!(batch.num_rows(), 3);
@@ -820,7 +1127,7 @@ async fn test_datafile_partial_replacement() {
         .await
         .unwrap();
 
-    let fragment = dataset.get_fragments().pop().unwrap().metadata;
+    let fragment = Fragment::from(dataset.get_fragments().pop().unwrap());
 
     let extended_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("a", DataType::Int32, true),
@@ -852,11 +1159,12 @@ async fn test_datafile_partial_replacement() {
 
     // write a new datafile
     let object_writer = dataset
+        .table_state
         .object_store
         .create(&Path::from("data/test.lance"))
         .await
         .unwrap();
-    let mut writer = lance_file::versions::v2_1::create_writer(
+    let mut writer = lance_file::versions::v2_2::create_writer(
         object_writer,
         partial_schema.as_ref().try_into().unwrap(),
         Default::default(),
@@ -880,6 +1188,7 @@ async fn test_datafile_partial_replacement() {
         file_major_version: major,
         file_minor_version: minor,
         file_size_bytes: CachedFileSize::unknown(),
+        file_metadata_size_bytes: None,
         base_id: None,
     };
 
@@ -887,6 +1196,7 @@ async fn test_datafile_partial_replacement() {
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(0, new_data_file)],
+            data_change: true,
         },
         Some(3),
         None,
@@ -899,13 +1209,17 @@ async fn test_datafile_partial_replacement() {
 
     assert_eq!(dataset.version().version, 4);
     assert_eq!(dataset.get_fragments().len(), 1);
-    assert_eq!(dataset.get_fragments()[0].metadata.files.len(), 2);
+    assert_eq!(dataset.get_fragments()[0].metadata().files.len(), 2);
     assert_eq!(
-        dataset.get_fragments()[0].metadata.files[0].fields.as_ref(),
+        dataset.get_fragments()[0].metadata().files[0]
+            .fields
+            .as_ref(),
         &[0]
     );
     assert_eq!(
-        dataset.get_fragments()[0].metadata.files[1].fields.as_ref(),
+        dataset.get_fragments()[0].metadata().files[1]
+            .fields
+            .as_ref(),
         &[1]
     );
 
@@ -941,6 +1255,7 @@ async fn test_datafile_partial_replacement() {
         file_major_version: major,
         file_minor_version: minor,
         file_size_bytes: CachedFileSize::unknown(),
+        file_metadata_size_bytes: None,
         base_id: None,
     };
 
@@ -948,6 +1263,7 @@ async fn test_datafile_partial_replacement() {
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(0, new_data_file)],
+            data_change: true,
         },
         Some(4),
         None,
@@ -960,7 +1276,7 @@ async fn test_datafile_partial_replacement() {
 
     assert_eq!(dataset.version().version, 5);
     assert_eq!(dataset.get_fragments().len(), 1);
-    assert_eq!(dataset.get_fragments()[0].metadata.files.len(), 2);
+    assert_eq!(dataset.get_fragments()[0].metadata().files.len(), 2);
 
     let batch = dataset.scan().try_into_batch().await.unwrap();
     assert_eq!(batch.num_rows(), 3);
@@ -1007,7 +1323,7 @@ async fn test_datafile_replacement_error() {
         .await
         .unwrap();
 
-    let fragment = dataset.get_fragments().pop().unwrap().metadata;
+    let fragment = Fragment::from(dataset.get_fragments().pop().unwrap());
 
     let extended_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("a", DataType::Int32, true),
@@ -1041,6 +1357,7 @@ async fn test_datafile_replacement_error() {
         file_major_version: 2,
         file_minor_version: 0,
         file_size_bytes: CachedFileSize::unknown(),
+        file_metadata_size_bytes: None,
         base_id: None,
     };
 
@@ -1053,6 +1370,7 @@ async fn test_datafile_replacement_error() {
         WriteDestination::Dataset(Arc::new(dataset.clone())),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(0, new_data_file)],
+            data_change: true,
         },
         // read at the current version (after the Merge above)
         Some(dataset.manifest.version),
@@ -1088,7 +1406,8 @@ async fn test_replace_dataset() {
         .await
         .unwrap();
 
-    ds.object_store
+    ds.table_state
+        .object_store
         .as_ref()
         .remove_dir_all(test_path)
         .await
@@ -1525,15 +1844,16 @@ async fn test_issue_4429_nested_struct_encoding_v2_1_with_over_65k_structs() {
 
 /// Regression test for https://github.com/lancedb/lance/issues/5321
 ///
-/// merge_insert with reordered columns triggers the RewriteColumns path,
-/// which prunes the index bitmap. After compact + optimize_indices, the old
-/// stale B-tree data was being merged back in, causing "non-existent fragment"
-/// errors on subsequent queries.
+/// A partial merge_insert triggers the RewriteColumns path, which prunes the
+/// index bitmap. After compact + optimize_indices, the old stale B-tree data
+/// was being merged back in, causing "non-existent fragment" errors on
+/// subsequent queries.
 #[tokio::test]
 async fn test_merge_insert_with_reordered_columns_and_index() {
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("value", DataType::Utf8, true),
+        ArrowField::new("untouched", DataType::Utf8, true),
     ]));
 
     // Step 1: Create dataset with one row {id: 1, value: "a"}
@@ -1542,6 +1862,7 @@ async fn test_merge_insert_with_reordered_columns_and_index() {
         vec![
             Arc::new(Int32Array::from(vec![0, 1])),
             Arc::new(StringArray::from(vec!["x", "a"])),
+            Arc::new(StringArray::from(vec!["u", "v"])),
         ],
     )
     .unwrap();
@@ -1569,8 +1890,9 @@ async fn test_merge_insert_with_reordered_columns_and_index() {
         .await
         .unwrap();
 
-    // Step 3: merge_insert with reversed column order (value, id)
-    // This triggers the RewriteColumns path, which prunes the index bitmap
+    // Step 3: merge_insert with a partial schema in reversed column order
+    // (value, id). Omitting `untouched` triggers the RewriteColumns path,
+    // which prunes the index bitmap.
     let reversed_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("value", DataType::Utf8, true),
         ArrowField::new("id", DataType::Int32, false),
@@ -1615,6 +1937,7 @@ async fn test_merge_insert_with_reordered_columns_and_index() {
         vec![
             Arc::new(Int32Array::from(vec![1])),
             Arc::new(StringArray::from(vec!["d"])),
+            Arc::new(StringArray::from(vec!["v"])),
         ],
     )
     .unwrap();
@@ -1632,6 +1955,396 @@ async fn test_merge_insert_with_reordered_columns_and_index() {
     ));
     let (final_dataset, _) = merge_job2.execute(reader_to_stream(reader2)).await.unwrap();
     final_dataset.validate().await.unwrap();
+}
+
+/// Reordered merge_insert sources invalidate LabelList coverage for both full-row
+/// and in-place column rewrites. Complete sources are also canonicalized before
+/// reaching both the current and frozen Legacy writers.
+///
+/// Regression test for https://github.com/lance-format/lance/issues/8502.
+#[rstest]
+#[case::legacy_full(LanceFileVersion::Legacy, true, 2)]
+#[case::stable_full(LanceFileVersion::Stable, true, 2)]
+#[case::v2_1_partial(LanceFileVersion::V2_1, false, 1)]
+#[tokio::test]
+async fn test_merge_insert_reordered_schema_invalidates_label_list_index(
+    #[case] data_storage_version: LanceFileVersion,
+    #[case] is_full_schema: bool,
+    #[case] expected_fragments: usize,
+) {
+    let list_field = ArrowField::new(
+        "labels",
+        DataType::LargeList(Arc::new(ArrowField::new("item", DataType::LargeUtf8, true))),
+        true,
+    );
+    let untouched_field = ArrowField::new("untouched", DataType::Utf8, true);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::UInt64, false),
+        list_field.clone(),
+        untouched_field.clone(),
+    ]));
+
+    let make_labels = |values: &[&str]| {
+        let mut builder = LargeListBuilder::new(LargeStringBuilder::new())
+            .with_field(Arc::new(ArrowField::new("item", DataType::LargeUtf8, true)));
+        for value in values {
+            builder.values().append_value(value);
+            builder.append(true);
+        }
+        Arc::new(builder.finish()) as ArrayRef
+    };
+
+    let initial = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(UInt64Array::from(vec![1, 2])) as ArrayRef,
+            make_labels(&["a", "b"]),
+            Arc::new(StringArray::from(vec!["u", "v"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new([Ok(initial)], schema.clone());
+    let mut dataset = Dataset::write(
+        reader,
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(data_storage_version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::Bitmap,
+            Some("id_idx".to_owned()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            Some("labels_idx".to_owned()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::LabelList),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let mut update_fields = vec![list_field, ArrowField::new("id", DataType::UInt64, false)];
+    let mut update_columns = vec![
+        make_labels(&["z"]),
+        Arc::new(UInt64Array::from(vec![2])) as ArrayRef,
+    ];
+    if is_full_schema {
+        update_fields.push(untouched_field);
+        update_columns.push(Arc::new(StringArray::from(vec!["v"])) as ArrayRef);
+    }
+    let reordered_schema = Arc::new(ArrowSchema::new(update_fields));
+    let update = RecordBatch::try_new(reordered_schema.clone(), update_columns).unwrap();
+    let reader = RecordBatchIterator::new([Ok(update)], reordered_schema);
+    let merge_job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_owned()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap();
+    let (dataset, _) = merge_job
+        .execute(reader_to_stream(Box::new(reader)))
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset.get_fragments().len(),
+        expected_fragments,
+        "the source width must select the expected rewrite path"
+    );
+
+    async fn matching_ids(dataset: &Dataset, use_scalar_index: bool) -> Vec<u64> {
+        let mut scanner = dataset.scan();
+        scanner.project(&["id"]).unwrap();
+        scanner.filter("array_has(labels, 'z')").unwrap();
+        scanner.use_scalar_index(use_scalar_index);
+        let batch = scanner.try_into_batch().await.unwrap();
+        batch["id"]
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    assert_eq!(matching_ids(&dataset, false).await, vec![2]);
+    assert_eq!(matching_ids(&dataset, true).await, vec![2]);
+
+    let row = dataset
+        .scan()
+        .filter("id = 2")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        row["untouched"].as_string::<i32>().value(0),
+        "v",
+        "a partial rewrite must preserve omitted columns"
+    );
+}
+
+/// A complete source is matched recursively by field name before it reaches
+/// either merge execution path, so reordered struct children keep their values.
+#[rstest]
+#[tokio::test]
+async fn test_merge_insert_nested_reorder_preserves_values(#[values(false, true)] use_index: bool) {
+    let target_struct_fields = Fields::from(vec![
+        ArrowField::new("a", DataType::Int32, false),
+        ArrowField::new("b", DataType::Int32, false),
+    ]);
+    let target_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("s", DataType::Struct(target_struct_fields.clone()), false),
+    ]));
+    let initial_struct = StructArray::new(
+        target_struct_fields,
+        vec![
+            Arc::new(Int32Array::from(vec![100, 200])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef,
+        ],
+        None,
+    );
+    let initial = RecordBatch::try_new(
+        target_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            Arc::new(initial_struct) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new([Ok(initial)], target_schema);
+    let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+
+    if use_index {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_idx".to_owned()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let source_struct_fields = Fields::from(vec![
+        ArrowField::new("b", DataType::Int32, false),
+        ArrowField::new("a", DataType::Int32, false),
+    ]);
+    let source_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("s", DataType::Struct(source_struct_fields.clone()), false),
+        ArrowField::new("id", DataType::Int32, false),
+    ]));
+    let source_struct = StructArray::new(
+        source_struct_fields,
+        vec![
+            Arc::new(Int32Array::from(vec![400])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![300])) as ArrayRef,
+        ],
+        None,
+    );
+    let source = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![
+            Arc::new(source_struct) as ArrayRef,
+            Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new([Ok(source)], source_schema);
+    let merge_job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_owned()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap();
+    let (dataset, _) = merge_job
+        .execute(reader_to_stream(Box::new(reader)))
+        .await
+        .unwrap();
+
+    let row = dataset
+        .scan()
+        .filter("id = 2")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(row.num_rows(), 1);
+    let values = row["s"].as_struct();
+    assert_eq!(
+        values
+            .column_by_name("a")
+            .unwrap()
+            .as_primitive::<Int32Type>()
+            .value(0),
+        300
+    );
+    assert_eq!(
+        values
+            .column_by_name("b")
+            .unwrap()
+            .as_primitive::<Int32Type>()
+            .value(0),
+        400
+    );
+}
+
+/// Map entries participate in the same recursive name-based merge contract as
+/// structs and lists, including when the map value is itself a struct.
+#[rstest]
+#[tokio::test]
+async fn test_merge_insert_map_value_reorder_preserves_values(
+    #[values(false, true)] use_index: bool,
+) {
+    let map_field = |value_fields: &Fields| {
+        let entry_fields = Fields::from(vec![
+            ArrowField::new("key", DataType::Utf8, false),
+            ArrowField::new("value", DataType::Struct(value_fields.clone()), true),
+        ]);
+        let entries = ArrowField::new("entries", DataType::Struct(entry_fields), false);
+        ArrowField::new("m", DataType::Map(Arc::new(entries), false), false)
+    };
+    let map_array = |value_fields: &Fields, keys: Vec<&str>, a: Vec<i32>, b: Vec<i32>| {
+        let value_columns = value_fields
+            .iter()
+            .map(|field| {
+                let values = if field.name() == "a" {
+                    a.clone()
+                } else {
+                    b.clone()
+                };
+                Arc::new(Int32Array::from(values)) as ArrayRef
+            })
+            .collect();
+        let values = StructArray::new(value_fields.clone(), value_columns, None);
+        let entry_fields = Fields::from(vec![
+            ArrowField::new("key", DataType::Utf8, false),
+            ArrowField::new("value", DataType::Struct(value_fields.clone()), true),
+        ]);
+        let entries = StructArray::new(
+            entry_fields.clone(),
+            vec![
+                Arc::new(StringArray::from(keys)) as ArrayRef,
+                Arc::new(values) as ArrayRef,
+            ],
+            None,
+        );
+        let offsets = (0..=entries.len() as i32).collect::<Vec<_>>();
+        Arc::new(MapArray::new(
+            Arc::new(ArrowField::new(
+                "entries",
+                DataType::Struct(entry_fields),
+                false,
+            )),
+            arrow_buffer::OffsetBuffer::new(offsets.into()),
+            entries,
+            None,
+            false,
+        )) as ArrayRef
+    };
+
+    let target_value_fields = Fields::from(vec![
+        ArrowField::new("a", DataType::Int32, false),
+        ArrowField::new("b", DataType::Int32, false),
+    ]);
+    let target_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        map_field(&target_value_fields),
+    ]));
+    let initial = RecordBatch::try_new(
+        target_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            map_array(
+                &target_value_fields,
+                vec!["k1", "k2"],
+                vec![100, 200],
+                vec![10, 20],
+            ),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new([Ok(initial)], target_schema);
+    let mut dataset = Dataset::write(
+        reader,
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    if use_index {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_idx".to_owned()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let source_value_fields = Fields::from(vec![
+        ArrowField::new("b", DataType::Int32, false),
+        ArrowField::new("a", DataType::Int32, false),
+    ]);
+    let source_schema = Arc::new(ArrowSchema::new(vec![
+        map_field(&source_value_fields),
+        ArrowField::new("id", DataType::Int32, false),
+    ]));
+    let source = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![
+            map_array(&source_value_fields, vec!["k2"], vec![300], vec![400]),
+            Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new([Ok(source)], source_schema);
+    let merge_job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_owned()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap();
+    let (dataset, _) = merge_job
+        .execute(reader_to_stream(Box::new(reader)))
+        .await
+        .unwrap();
+
+    let row = dataset
+        .scan()
+        .filter("id = 2")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(row.num_rows(), 1);
+    let map = row["m"].as_map();
+    assert_eq!(map.value_length(0), 1);
+    let entries = map.value(0);
+    let values = entries["value"].as_struct();
+    assert_eq!(values["a"].as_primitive::<Int32Type>().value(0), 300);
+    assert_eq!(values["b"].as_primitive::<Int32Type>().value(0), 400);
 }
 
 /// With stable row ids, updating a top-level struct column keeps a scalar index on a
@@ -1718,7 +2431,7 @@ async fn test_update_struct_column_keeps_nested_index() {
         .expect("nested s.x index")
         .clone();
     let effective = sx_idx
-        .effective_fragment_bitmap(&dataset.fragment_bitmap)
+        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
         .expect("index has a fragment bitmap");
     assert_eq!(
         effective.iter().collect::<Vec<_>>(),
@@ -1861,12 +2574,16 @@ async fn test_merge_insert_flat_index_stable_row_id() {
     // coverage ({0}) is a strict subset of the live fragments ({0, 1}), so the
     // rewritten fragment is left to a full scan.
     assert_eq!(
-        dataset.fragment_bitmap.iter().collect::<Vec<_>>(),
+        dataset
+            .table_state
+            .fragment_bitmap
+            .iter()
+            .collect::<Vec<_>>(),
         vec![0, 1],
         "the update should have produced a second fragment"
     );
     let effective = val_idx
-        .effective_fragment_bitmap(&dataset.fragment_bitmap)
+        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
         .expect("index has a fragment bitmap");
     assert_eq!(
         effective.iter().collect::<Vec<_>>(),
@@ -1874,7 +2591,7 @@ async fn test_merge_insert_flat_index_stable_row_id() {
         "index effectively covers only fragment 0"
     );
     assert!(
-        effective.len() < dataset.fragment_bitmap.len(),
+        effective.len() < dataset.table_state.fragment_bitmap.len(),
         "scan must be partially indexed: the rewritten fragment is not covered by the index"
     );
 
@@ -1985,6 +2702,18 @@ async fn test_merge_insert_nested_index_stable_row_id() {
         )
         .await
         .unwrap();
+    // Force the indexed slow merge path whose rewrite metadata must include
+    // nested leaf ids as well as top-level fields.
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_idx".to_owned()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
 
     // Sanity: index finds id=2 for s.x = 20.
     let pre = dataset
@@ -1996,17 +2725,32 @@ async fn test_merge_insert_nested_index_stable_row_id() {
         .unwrap();
     assert_eq!(pre.num_rows(), 1, "precondition: s.x=20 should match id=2");
 
-    // Full-row merge_insert update of id=2 changing s.x 20 -> 999 (pure rewrite-rows fragment).
+    // Full-row merge_insert update of id=2 changing s.x 20 -> 999. Supplying
+    // `(s, id)` also verifies reordered complete sources stay on RewriteRows.
     let merge_job = MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".to_string()])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
         .try_build()
         .unwrap();
-    let reader = Box::new(RecordBatchIterator::new(
-        vec![Ok(make_batch(vec![2], vec![999]))],
-        schema.clone(),
-    ));
+    let reordered_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("s", DataType::Struct(struct_fields.clone()), false),
+        ArrowField::new("id", DataType::Int32, false),
+    ]));
+    let updated_struct = StructArray::new(
+        struct_fields,
+        vec![Arc::new(Int32Array::from(vec![999])) as ArrayRef],
+        None,
+    );
+    let source = RecordBatch::try_new(
+        reordered_schema.clone(),
+        vec![
+            Arc::new(updated_struct) as ArrayRef,
+            Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let reader = Box::new(RecordBatchIterator::new(vec![Ok(source)], reordered_schema));
     let (dataset, _stats) = merge_job.execute(reader_to_stream(reader)).await.unwrap();
 
     // The rewritten fragment must NOT be covered by the nested `s.x` index, so
@@ -2106,7 +2850,11 @@ async fn test_merge_insert_flat_index_stable_row_id_multiple_indexes() {
 
     // The update produced a second fragment holding the rewritten row id=1.
     assert_eq!(
-        dataset.fragment_bitmap.iter().collect::<Vec<_>>(),
+        dataset
+            .table_state
+            .fragment_bitmap
+            .iter()
+            .collect::<Vec<_>>(),
         vec![0, 1],
         "update should have produced a second fragment"
     );
@@ -2175,11 +2923,12 @@ async fn test_data_replacement_advances_row_lineage() {
     )
     .unwrap();
     let object_writer = dataset
+        .table_state
         .object_store
         .create(&Path::from("data/lineage_replacement.lance"))
         .await
         .unwrap();
-    let mut writer = lance_file::versions::v2_1::create_writer(
+    let mut writer = lance_file::versions::v2_2::create_writer(
         object_writer,
         schema.as_ref().try_into().unwrap(),
         Default::default(),
@@ -2197,6 +2946,7 @@ async fn test_data_replacement_advances_row_lineage() {
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(0, new_data_file)],
+            data_change: true,
         },
         Some(read_version),
         None,
@@ -2281,11 +3031,12 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     .unwrap();
 
     let object_writer = dataset
+        .table_state
         .object_store
         .create(&Path::from("data/replacement.lance"))
         .await
         .unwrap();
-    let mut writer = lance_file::versions::v2_1::create_writer(
+    let mut writer = lance_file::versions::v2_2::create_writer(
         object_writer,
         single_col_schema.as_ref().try_into().unwrap(),
         Default::default(),
@@ -2306,6 +3057,7 @@ async fn test_data_replacement_invalidates_index_bitmap() {
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(0, new_data_file)],
+            data_change: true,
         },
         Some(read_version),
         None,
@@ -2320,7 +3072,7 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     let indices = dataset.load_indices().await.unwrap();
     let a_index = indices.iter().find(|idx| idx.name == "a_idx").unwrap();
     let effective = a_index
-        .effective_fragment_bitmap(&dataset.fragment_bitmap)
+        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
         .unwrap();
     assert!(
         !effective.contains(0),
@@ -2462,8 +3214,13 @@ async fn test_merge_rewriting_indexed_column_keeps_index_consistent() {
     )
     .unwrap();
     let new_a_path = dataset.data_dir().join("merge_new_a.lance");
-    let object_writer = dataset.object_store.create(&new_a_path).await.unwrap();
-    let mut writer = lance_file::versions::v2_1::create_writer(
+    let object_writer = dataset
+        .table_state
+        .object_store
+        .create(&new_a_path)
+        .await
+        .unwrap();
+    let mut writer = lance_file::versions::v2_2::create_writer(
         object_writer,
         a_only.as_ref().try_into().unwrap(),
         Default::default(),
@@ -2563,11 +3320,12 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
     .unwrap();
 
     let object_writer = dataset
+        .table_state
         .object_store
         .create(&Path::from("data/replacement_inv.lance"))
         .await
         .unwrap();
-    let mut writer = lance_file::versions::v2_1::create_writer(
+    let mut writer = lance_file::versions::v2_2::create_writer(
         object_writer,
         value_schema.as_ref().try_into().unwrap(),
         Default::default(),
@@ -2590,6 +3348,7 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(0, new_data_file)],
+            data_change: true,
         },
         Some(read_version),
         None,
@@ -2688,11 +3447,12 @@ async fn test_fts_stale_entries_after_data_replacement() {
     .unwrap();
     let replacement_path = dataset.data_dir().join("replacement.lance");
     let object_writer = dataset
+        .table_state
         .object_store
         .create(&replacement_path)
         .await
         .unwrap();
-    let mut writer = lance_file::versions::v2_1::create_writer(
+    let mut writer = lance_file::versions::v2_2::create_writer(
         object_writer,
         schema.as_ref().try_into().unwrap(),
         Default::default(),
@@ -2709,6 +3469,7 @@ async fn test_fts_stale_entries_after_data_replacement() {
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(1, new_data_file)],
+            data_change: true,
         },
         Some(read_version),
         None,
@@ -2763,6 +3524,143 @@ async fn test_fts_stale_entries_after_data_replacement() {
         .await
         .unwrap();
     assert_eq!(results.num_rows(), 1);
+}
+
+/// Cross-column compound fast search must not combine different column-local
+/// fragment domains after a partial data replacement.
+#[tokio::test]
+async fn test_cross_column_fast_search_blocks_column_local_stale_postings() {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("title", DataType::Utf8, false),
+        ArrowField::new("body", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1])),
+            Arc::new(StringArray::from(vec!["noise", "target"])),
+            Arc::new(StringArray::from(vec!["noise", "stale"])),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        "memory://cross_column_fast_search_replacement",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    for column in ["title", "body"] {
+        dataset
+            .create_index(
+                &[column],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    let body_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "body",
+        DataType::Utf8,
+        false,
+    )]));
+    let replacement = RecordBatch::try_new(
+        body_schema.clone(),
+        vec![Arc::new(StringArray::from(vec!["fresh"]))],
+    )
+    .unwrap();
+    let replacement_path = dataset.data_dir().join("body_replacement.lance");
+    let object_writer = dataset
+        .table_state
+        .object_store
+        .create(&replacement_path)
+        .await
+        .unwrap();
+    let mut writer = lance_file::versions::v2_1::create_writer(
+        object_writer,
+        body_schema.as_ref().try_into().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    writer.write_batch(&replacement).await.unwrap();
+    writer.finish().await.unwrap();
+
+    let (file_major_version, file_minor_version) =
+        LanceFileVersion::Stable.resolve().to_data_file_numbers();
+    let replacement_file = DataFile {
+        path: "body_replacement.lance".to_string(),
+        fields: Arc::from([2]),
+        column_indices: Arc::from([0]),
+        file_major_version,
+        file_minor_version,
+        file_size_bytes: CachedFileSize::unknown(),
+        file_metadata_size_bytes: None,
+        base_id: None,
+    };
+    let read_version = dataset.version().version;
+    let dataset = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset)),
+        Operation::DataReplacement {
+            replacements: vec![DataReplacementGroup(1, replacement_file)],
+            data_change: true,
+        },
+        Some(read_version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let match_query = |term: &str, column: &str| {
+        MatchQuery::new(term.to_owned())
+            .with_column(Some(column.to_owned()))
+            .into()
+    };
+    let query: FtsQuery = BooleanQuery::new([
+        (Occur::Must, match_query("target", "title")),
+        (Occur::Must, match_query("stale", "body")),
+    ])
+    .into();
+
+    let mut exact_scanner = dataset.scan();
+    exact_scanner
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap();
+    exact_scanner.limit(Some(10), None).unwrap();
+    assert_eq!(
+        exact_scanner.try_into_batch().await.unwrap().num_rows(),
+        0,
+        "the current body value must not match the stale term"
+    );
+
+    let mut fast_scanner = dataset.scan();
+    fast_scanner
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap()
+        .fast_search();
+    fast_scanner.limit(Some(10), None).unwrap();
+    let fast_plan = fast_scanner.explain_plan(false).await.unwrap();
+    assert!(
+        !fast_plan.contains("CrossColumnCompoundFtsScorer"),
+        "different per-column coverage must retain field-local masking:\n{fast_plan}"
+    );
+    assert_eq!(
+        fast_scanner.try_into_batch().await.unwrap().num_rows(),
+        0,
+        "the title index must not re-admit the body's stale physical posting"
+    );
 }
 
 /// Same scenario as test_fts_index_incremental_reindex_after_in_place_update
@@ -2865,11 +3763,12 @@ async fn test_vector_index_after_data_replacement() {
 
     let replacement_path = dataset.data_dir().join("replacement.lance");
     let object_writer = dataset
+        .table_state
         .object_store
         .create(&replacement_path)
         .await
         .unwrap();
-    let mut writer = lance_file::versions::v2_1::create_writer(
+    let mut writer = lance_file::versions::v2_2::create_writer(
         object_writer,
         schema.as_ref().try_into().unwrap(),
         Default::default(),
@@ -2886,6 +3785,7 @@ async fn test_vector_index_after_data_replacement() {
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(frag1_id, new_data_file)],
+            data_change: true,
         },
         Some(read_version),
         None,
@@ -2933,6 +3833,7 @@ async fn test_fts_index_stale_data_after_merge_insert_compact_optimize() {
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("text", DataType::Utf8, true),
+        ArrowField::new("untouched", DataType::Utf8, true),
     ]));
 
     // Step 1: Create dataset with 2 rows in separate fragments
@@ -2944,6 +3845,7 @@ async fn test_fts_index_stale_data_after_merge_insert_compact_optimize() {
                 "the quick brown fox",
                 "the lazy dog",
             ])),
+            Arc::new(StringArray::from(vec!["u", "v"])),
         ],
     )
     .unwrap();
@@ -2976,9 +3878,9 @@ async fn test_fts_index_stale_data_after_merge_insert_compact_optimize() {
         .unwrap();
     assert_eq!(results.num_rows(), 1);
 
-    // Step 3: merge_insert with reversed column order (text, id)
-    // This triggers the RewriteColumns/DataReplacement path, which prunes the
-    // index fragment bitmap for the 'text' column.
+    // Step 3: merge_insert with a partial schema in reversed column order
+    // (text, id). Omitting `untouched` triggers the RewriteColumns/DataReplacement
+    // path, which prunes the index fragment bitmap for the 'text' column.
     let reversed_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("text", DataType::Utf8, true),
         ArrowField::new("id", DataType::Int32, false),
@@ -3082,6 +3984,7 @@ async fn test_fts_index_stale_data_after_merge_insert_compact_optimize() {
         vec![
             Arc::new(Int32Array::from(vec![1])),
             Arc::new(StringArray::from(vec!["final text"])),
+            Arc::new(StringArray::from(vec!["v"])),
         ],
     )
     .unwrap();
@@ -3121,6 +4024,7 @@ async fn test_fts_index_incremental_reindex_after_in_place_update() {
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("text", DataType::Utf8, true),
+        ArrowField::new("untouched", DataType::Utf8, true),
     ]));
 
     // Step 1: Create dataset with 2 rows in separate fragments
@@ -3132,6 +4036,7 @@ async fn test_fts_index_incremental_reindex_after_in_place_update() {
                 "the quick brown fox",
                 "the lazy dog",
             ])),
+            Arc::new(StringArray::from(vec!["u", "v"])),
         ],
     )
     .unwrap();
@@ -3172,9 +4077,9 @@ async fn test_fts_index_incremental_reindex_after_in_place_update() {
         .unwrap();
     assert_eq!(results.num_rows(), 1);
 
-    // Step 3: merge_insert with reversed column order to trigger
-    // RewriteColumns/DataReplacement path, which prunes the index
-    // fragment bitmap for the updated fragment.
+    // Step 3: merge_insert with a partial schema in reversed column order.
+    // Omitting `untouched` triggers the RewriteColumns/DataReplacement path,
+    // which prunes the index fragment bitmap for the updated fragment.
     // Update id=1 ("the lazy dog" -> "a speedy cat")
     let reversed_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("text", DataType::Utf8, true),
@@ -3607,11 +4512,11 @@ async fn multi_base_fixture(indexed: bool) -> MultiBaseFixture {
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 3);
     for fragment in &fragments[..2] {
-        for file in &fragment.metadata.files {
+        for file in &fragment.metadata().files {
             assert_eq!(file.base_id, Some(1));
         }
     }
-    for file in &fragments[2].metadata.files {
+    for file in &fragments[2].metadata().files {
         assert_eq!(file.base_id, None);
     }
 
@@ -3686,7 +4591,7 @@ async fn test_merge_insert_on_multi_base_table(#[values(false, true)] indexed: b
     assert_eq!(dataset.count_rows(None).await.unwrap(), 11);
 
     for fragment in dataset.get_fragments() {
-        let metadata = &fragment.metadata;
+        let metadata = fragment.metadata();
         if metadata.id >= 3 {
             // Fragments written by the merge live in primary storage.
             for file in &metadata.files {
@@ -3748,7 +4653,7 @@ async fn test_merge_insert_route_to_target_bases(#[values(false, true)] indexed:
     // files sit directly under it.
     let mut merge_files = 0;
     for fragment in dataset.get_fragments() {
-        let metadata = &fragment.metadata;
+        let metadata = fragment.metadata();
         if metadata.id >= 3 {
             for file in &metadata.files {
                 assert_eq!(file.base_id, Some(2));
@@ -3781,7 +4686,7 @@ async fn test_merge_insert_route_to_target_bases(#[values(false, true)] indexed:
 
     let mut merge_files = 0;
     for fragment in dataset.get_fragments() {
-        let metadata = &fragment.metadata;
+        let metadata = fragment.metadata();
         if metadata.id > max_fragment_id {
             for file in &metadata.files {
                 assert_eq!(file.base_id, Some(1));
@@ -3848,7 +4753,7 @@ async fn test_merge_insert_partial_schema_multi_base() {
     assert_eq!(stats.num_inserted_rows, 2);
 
     for fragment in dataset.get_fragments() {
-        let metadata = &fragment.metadata;
+        let metadata = fragment.metadata();
         match metadata.id {
             0 | 1 => {
                 // Patched fragments: the original file in base1 plus a column
@@ -3969,8 +4874,8 @@ async fn test_merge_insert_round_robin_target_bases() {
     let merge_file_bases: Vec<_> = dataset
         .get_fragments()
         .iter()
-        .filter(|fragment| fragment.metadata.id >= 1)
-        .flat_map(|fragment| fragment.metadata.files.iter().map(|file| file.base_id))
+        .filter(|fragment| fragment.metadata().id >= 1)
+        .flat_map(|fragment| fragment.metadata().files.iter().map(|file| file.base_id))
         .collect();
     assert_eq!(merge_file_bases, vec![Some(1), Some(2)]);
 }
@@ -4147,8 +5052,8 @@ async fn test_merge_insert_target_bases_include_primary() {
     let new_files: Vec<_> = dataset
         .get_fragments()
         .iter()
-        .filter(|f| f.metadata.id >= 3)
-        .flat_map(|f| f.metadata.files.iter().map(|file| file.base_id))
+        .filter(|f| f.metadata().id >= 3)
+        .flat_map(|f| f.metadata().files.iter().map(|file| file.base_id))
         .collect();
     assert_eq!(new_files, vec![None]);
 
@@ -4170,8 +5075,8 @@ async fn test_merge_insert_target_bases_include_primary() {
     let new_files: Vec<_> = dataset
         .get_fragments()
         .iter()
-        .filter(|f| f.metadata.id > max_id)
-        .flat_map(|f| f.metadata.files.iter().map(|file| file.base_id))
+        .filter(|f| f.metadata().id > max_id)
+        .flat_map(|f| f.metadata().files.iter().map(|file| file.base_id))
         .collect();
     assert_eq!(new_files, vec![Some(2)]);
 
@@ -4193,8 +5098,8 @@ async fn test_merge_insert_target_bases_include_primary() {
     let new_files: Vec<_> = dataset
         .get_fragments()
         .iter()
-        .filter(|f| f.metadata.id > max_id)
-        .flat_map(|f| f.metadata.files.iter().map(|file| file.base_id))
+        .filter(|f| f.metadata().id > max_id)
+        .flat_map(|f| f.metadata().files.iter().map(|file| file.base_id))
         .collect();
     assert_eq!(new_files, vec![None]);
 
@@ -4266,7 +5171,7 @@ async fn test_merge_insert_conflict_retry_cleans_routed_files() {
 
     let mut referenced: HashSet<(Option<u32>, String)> = HashSet::new();
     for fragment in dataset.get_fragments() {
-        for file in &fragment.metadata.files {
+        for file in &fragment.metadata().files {
             referenced.insert((file.base_id, file.path.to_string()));
         }
     }
@@ -4326,8 +5231,8 @@ async fn test_merge_insert_target_all_bases() {
     let new_files: Vec<_> = dataset
         .get_fragments()
         .iter()
-        .filter(|f| f.metadata.id >= 3)
-        .flat_map(|f| f.metadata.files.iter().map(|file| file.base_id))
+        .filter(|f| f.metadata().id >= 3)
+        .flat_map(|f| f.metadata().files.iter().map(|file| file.base_id))
         .collect();
     assert_eq!(new_files, vec![None]);
 
@@ -4349,8 +5254,8 @@ async fn test_merge_insert_target_all_bases() {
     let new_files: Vec<_> = dataset
         .get_fragments()
         .iter()
-        .filter(|f| f.metadata.id > max_id)
-        .flat_map(|f| f.metadata.files.iter().map(|file| file.base_id))
+        .filter(|f| f.metadata().id > max_id)
+        .flat_map(|f| f.metadata().files.iter().map(|file| file.base_id))
         .collect();
     assert_eq!(new_files, vec![Some(1)]);
 
@@ -4602,14 +5507,13 @@ async fn test_stale_append_vs_column_added_by_merge(
     }
 }
 
-/// A cast rewrites the column under a new field id, so a stale append omits it
-/// and its rows read as null. Casting a non-nullable column therefore claims
-/// non-null and conflicts; casting a nullable one does not.
+/// A cast replaces the written field id, so a stale append must conflict even
+/// when the column is nullable to prevent its values silently reading as null.
 #[rstest]
-#[case::cast_of_required_conflicts(true, true)]
-#[case::cast_of_nullable_commits(false, false)]
+#[case::cast_of_required_conflicts(true)]
+#[case::cast_of_nullable_conflicts(false)]
 #[tokio::test]
-async fn test_stale_append_vs_cast(#[case] tighten_first: bool, #[case] expect_conflict: bool) {
+async fn test_stale_append_vs_cast(#[case] tighten_first: bool) {
     let batch = arrow_array::record_batch!(("value", Int32, [1, 2])).unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
     let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
@@ -4637,15 +5541,99 @@ async fn test_stale_append_vs_cast(#[case] tighten_first: bool, #[case] expect_c
         .await
         .unwrap();
 
-    let result = CommitBuilder::new(Arc::new(dataset)).execute(append).await;
-    assert_eq!(
-        result.is_err(),
-        expect_conflict,
-        "tighten_first={tighten_first}: got {result:?}"
+    let error = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(append)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
     );
-    if let Ok(committed) = result {
-        committed.scan().try_into_batch().await.unwrap();
-    }
+    assert!(
+        error.to_string().contains("concurrent transaction Merge"),
+        "{error}"
+    );
+
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(dataset.version().version, if tighten_first { 3 } else { 2 });
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["value"].as_ref(),
+        &arrow_array::Int64Array::from(vec![1, 2])
+    );
+}
+
+/// A nested cast replaces the child's field id. A stale append must conflict
+/// regardless of parent nullability to avoid losing the written child values.
+#[rstest]
+#[case::nullable_child_required_parent_conflicts(false)]
+#[case::nullable_child_nullable_parent_conflicts(true)]
+#[tokio::test]
+async fn test_stale_append_vs_nested_cast(#[case] parent_nullable: bool) {
+    let child = Arc::new(ArrowField::new("c", DataType::Int32, true));
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "b",
+        DataType::Struct(Fields::from(vec![child.clone()])),
+        parent_nullable,
+    )]));
+    let struct_batch = |values: Vec<i32>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StructArray::from(vec![(
+                child.clone(),
+                Arc::new(Int32Array::from(values)) as ArrayRef,
+            )]))],
+        )
+        .unwrap()
+    };
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(struct_batch(vec![1, 2]))], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Stable),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let append = InsertBuilder::new(WriteDestination::Dataset(Arc::new(dataset.clone())))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![struct_batch(vec![3])])
+        .await
+        .unwrap();
+
+    dataset
+        .alter_columns(&[ColumnAlteration::new("b.c".into()).cast_to(DataType::Int64)])
+        .await
+        .unwrap();
+
+    let error = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(append)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("concurrent transaction Merge"),
+        "{error}"
+    );
+
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(dataset.version().version, 2);
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 2);
+    assert_eq!(batch["b"].null_count(), 0);
+    assert_eq!(
+        batch["b"].as_struct().column_by_name("c").unwrap().as_ref(),
+        &arrow_array::Int64Array::from(vec![1, 2])
+    );
 }
 
 /// A subcolumn addition (V2.2+) merges a new child into an existing struct.
@@ -4882,4 +5870,264 @@ async fn test_concurrent_tightening_stress() {
         at.scan().try_into_batch().await.unwrap();
     }
     assert!(totals[1] > 0, "nothing succeeded: {totals:?}");
+}
+
+/// A Merge commit may introduce staged fragments (write_fragments output:
+/// placeholder id 0, no row id metadata) alongside the existing fragments.
+/// They must receive fresh fragment ids and, on stable row id datasets, row
+/// ids -- the same treatment Append gives them. Regression test for
+/// https://github.com/lance-format/lance/issues/7702.
+#[rstest]
+#[case::no_stable_row_ids(false)]
+#[case::stable_row_ids(true)]
+#[tokio::test]
+async fn test_merge_commits_staged_new_fragments(#[case] use_stable_row_id: bool) {
+    let batch = arrow_array::record_batch!(("i", Int32, [1, 2, 3, 4])).unwrap();
+    let schema = batch.schema();
+    let test_uri = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+        &test_uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: use_stable_row_id,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 2);
+    let read_version = dataset.version().version;
+    let existing: Vec<Fragment> = dataset.fragments().as_ref().clone();
+
+    // Stage new fragments without committing, like Python's write_fragments.
+    let batch2 = arrow_array::record_batch!(("i", Int32, [5, 6])).unwrap();
+    let transaction = InsertBuilder::new(WriteDestination::Dataset(Arc::new(dataset.clone())))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![batch2])
+        .await
+        .unwrap();
+    let Operation::Append { fragments: staged } = transaction.operation else {
+        panic!("expected an Append transaction from execute_uncommitted");
+    };
+    assert!(
+        staged.iter().all(|f| f.id == 0 && f.row_id_meta.is_none()),
+        "staged fragments arrive with placeholder id 0 and no row ids"
+    );
+
+    let mut merge_list = existing.clone();
+    merge_list.extend(staged);
+    let merge_schema = dataset.schema().clone();
+    let dataset = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset)),
+        Operation::Merge {
+            fragments: merge_list,
+            schema: merge_schema,
+            preserves_nullability: true,
+        },
+        Some(read_version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap();
+    dataset.validate().await.unwrap();
+
+    // The staged fragment received a fresh, non-duplicate id.
+    let ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
+    assert_eq!(ids, vec![0, 1, 2]);
+
+    // Existing fragments keep their row id metadata byte-identical.
+    for prev in &existing {
+        let frag = dataset
+            .fragments()
+            .iter()
+            .find(|f| f.id == prev.id)
+            .unwrap();
+        assert_eq!(frag.row_id_meta, prev.row_id_meta);
+    }
+
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    let mut values: Vec<i32> = batch["i"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort_unstable();
+    assert_eq!(values, vec![1, 2, 3, 4, 5, 6]);
+
+    if use_stable_row_id {
+        let new_frag = dataset.fragments().iter().find(|f| f.id == 2).unwrap();
+        assert!(
+            new_frag.row_id_meta.is_some(),
+            "staged fragment must be assigned row ids at commit time"
+        );
+        assert_eq!(dataset.manifest.next_row_id, 6);
+
+        // Row ids are unique and the staged rows got the next allocation block.
+        let batch = dataset.scan().with_row_id().try_into_batch().await.unwrap();
+        let row_ids: HashSet<u64> = batch[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(row_ids, (0..6).collect::<HashSet<u64>>());
+    } else {
+        assert!(dataset.fragments().iter().all(|f| f.row_id_meta.is_none()));
+    }
+}
+
+/// A concurrent Append between the Merge's read version and its commit must
+/// fail the Merge with a retryable conflict instead of committing overlapping
+/// fragment or row ids.
+#[tokio::test]
+async fn test_merge_staged_new_fragments_concurrent_append_conflicts() {
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "i",
+        DataType::Int32,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
+    )
+    .unwrap();
+    let test_uri = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+        &test_uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let read_version = dataset.version().version;
+    let existing: Vec<Fragment> = dataset.fragments().as_ref().clone();
+
+    // The merging writer holds a handle at the read version.
+    let merge_handle = dataset.clone();
+
+    let batch2 =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![5, 6]))]).unwrap();
+    let transaction = InsertBuilder::new(WriteDestination::Dataset(Arc::new(dataset.clone())))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![batch2])
+        .await
+        .unwrap();
+    let Operation::Append { fragments: staged } = transaction.operation else {
+        panic!("expected an Append transaction from execute_uncommitted");
+    };
+
+    // Concurrent Append lands between the Merge's read version and its commit.
+    let batch3 =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![7, 8]))]).unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch3)], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut merge_list = existing;
+    merge_list.extend(staged);
+    let merge_schema = merge_handle.schema().clone();
+    let err = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(merge_handle)),
+        Operation::Merge {
+            fragments: merge_list,
+            schema: merge_schema,
+            preserves_nullability: true,
+        },
+        Some(read_version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "unexpected error: {}",
+        err
+    );
+    assert!(
+        err.to_string()
+            .contains("preempted by concurrent transaction"),
+        "unexpected message: {}",
+        err
+    );
+}
+
+/// An update that matches no rows leaves the table as it was: no version, no
+/// manifest, so it cannot pre-empt a concurrent writer or a compaction.
+#[rstest]
+#[tokio::test]
+async fn test_update_matching_no_rows_commits_nothing(
+    #[values(false, true)] use_stable_row_id: bool,
+) {
+    let data = lance_datagen::gen_batch()
+        .col("key", array::step::<Int32Type>())
+        .col("value", array::fill_utf8("value".to_string()))
+        .into_reader_rows(RowCount::from(10), BatchCount::from(3));
+    let test_uri = TempStrDir::default();
+    let write_params = WriteParams {
+        max_rows_per_file: 10,
+        enable_stable_row_ids: use_stable_row_id,
+        ..Default::default()
+    };
+    let dataset = Dataset::write(data, &test_uri, Some(write_params))
+        .await
+        .unwrap();
+    assert_eq!(dataset.fragments().len(), 3);
+    let version = dataset.manifest.version;
+    let dataset = Arc::new(dataset);
+
+    let result = UpdateBuilder::new(dataset.clone())
+        .update_where("key < 0")
+        .unwrap()
+        .set("value", "'changed'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(result.rows_updated, 0);
+    assert_eq!(result.new_dataset.manifest.version, version);
+    assert_eq!(
+        Dataset::open(&test_uri).await.unwrap().manifest.version,
+        version
+    );
+    assert_eq!(
+        result
+            .new_dataset
+            .count_rows(Some("value = 'value'".to_string()))
+            .await
+            .unwrap(),
+        30
+    );
+
+    // An update that does match still commits.
+    let result = UpdateBuilder::new(dataset)
+        .update_where("key < 5")
+        .unwrap()
+        .set("value", "'changed'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(result.rows_updated, 5);
+    assert_eq!(result.new_dataset.manifest.version, version + 1);
 }

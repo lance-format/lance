@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
+
+use itertools::{EitherOrBoth, Itertools};
 use lance_core::deepsize::DeepSizeOf;
 
-use super::{RowAddrMask, RowAddrTreeMap, RowSetOps};
+use super::RowAddrSelection::{Full, Partial};
+use super::{RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
 
 /// A set of row ids, with optional set of nulls.
 ///
@@ -75,7 +79,20 @@ impl NullableRowAddrSet {
 
     /// Get the TRUE rows (selected but not null)
     pub fn true_rows(&self) -> RowAddrTreeMap {
-        self.selected.clone() - self.nulls.clone()
+        self.selected.clone() - &self.nulls
+    }
+
+    /// Consume the selection and return its raw selected and null sets without copying.
+    ///
+    /// ```
+    /// use lance_select::{NullableRowAddrSet, RowAddrTreeMap};
+    /// let set = NullableRowAddrSet::new(RowAddrTreeMap::new(), RowAddrTreeMap::new());
+    /// let (selected, nulls) = set.into_parts();
+    /// assert_eq!(selected, RowAddrTreeMap::new());
+    /// assert_eq!(nulls, RowAddrTreeMap::new());
+    /// ```
+    pub fn into_parts(self) -> (RowAddrTreeMap, RowAddrTreeMap) {
+        (self.selected, self.nulls)
     }
 
     pub fn union_all(selections: &[Self]) -> Self {
@@ -108,7 +125,67 @@ impl PartialEq for NullableRowAddrSet {
         // Kleene state on every row. Comparing raw `selected` would be wrong
         // because a NULL row can be represented either inside or outside the
         // `selected` bitmap.
-        self.true_rows() == other.true_rows() && self.nulls == other.nulls
+        if self.nulls != other.nulls && !maps_equal_except_nulls(&self.nulls, &other.nulls, None) {
+            return false;
+        }
+        maps_equal_except_nulls(&self.selected, &other.selected, Some(&self.nulls))
+    }
+}
+
+fn maps_equal_except_nulls(
+    left: &RowAddrTreeMap,
+    right: &RowAddrTreeMap,
+    nulls: Option<&RowAddrTreeMap>,
+) -> bool {
+    left.iter()
+        .merge_join_by(right.iter(), |(left, _), (right, _)| left.cmp(right))
+        .all(|entry| {
+            let (fragment, left, right) = match entry {
+                EitherOrBoth::Both((fragment, left), (_, right)) => {
+                    (fragment, Some(left), Some(right))
+                }
+                EitherOrBoth::Left((fragment, left)) => (fragment, Some(left), None),
+                EitherOrBoth::Right((fragment, right)) => (fragment, None, Some(right)),
+            };
+            selections_equal_except_nulls(left, right, nulls.and_then(|nulls| nulls.get(fragment)))
+        })
+}
+
+fn selections_equal_except_nulls(
+    left: Option<&RowAddrSelection>,
+    right: Option<&RowAddrSelection>,
+    nulls: Option<&RowAddrSelection>,
+) -> bool {
+    if matches!(nulls, Some(Full)) {
+        return true;
+    }
+    let nulls = match nulls {
+        Some(Partial(nulls)) => Some(nulls),
+        _ => None,
+    };
+    match (left, right) {
+        (Some(Full), Some(Full)) | (None, None) => true,
+        (Some(Partial(left)), Some(Partial(right))) => {
+            if let Some(nulls) = nulls {
+                // Only differences outside NULL rows matter. Limit scratch space
+                // to one fragment instead of cloning both complete TRUE sets.
+                (left ^ right).is_subset(nulls)
+            } else {
+                left == right
+            }
+        }
+        (Some(Partial(rows)), None) | (None, Some(Partial(rows))) => {
+            nulls.map_or_else(|| rows.is_empty(), |nulls| rows.is_subset(nulls))
+        }
+        (Some(Full), Some(Partial(rows))) | (Some(Partial(rows)), Some(Full)) => {
+            // Full fragments need no bitmap expansion: rows OR nulls must
+            // cover the entire u32 offset domain.
+            nulls.map_or_else(
+                || rows.is_full(),
+                |nulls| rows.union_len(nulls) == u64::from(u32::MAX) + 1,
+            )
+        }
+        (Some(Full), None) | (None, Some(Full)) => nulls.is_some_and(|nulls| nulls.is_full()),
     }
 }
 
@@ -244,6 +321,62 @@ impl std::ops::BitAnd for NullableRowAddrMask {
     }
 }
 
+impl std::ops::BitAnd<&Self> for NullableRowAddrMask {
+    type Output = Self;
+
+    fn bitand(self, rhs: &Self) -> Self::Output {
+        // Null handling:
+        // * null and true -> null
+        // * null and null -> null
+        // * null and false -> false
+        match (self, rhs) {
+            (Self::AllowList(mut a), Self::AllowList(b)) => {
+                a &= b;
+                Self::AllowList(a)
+            }
+            (Self::AllowList(mut allow), Self::BlockList(block)) => {
+                let nulls = if allow.nulls.is_empty() && block.nulls.is_empty() {
+                    RowAddrTreeMap::new() // Fast path
+                } else {
+                    (allow.nulls.clone() & &block.nulls) // null and null -> null
+                        | (allow.nulls - &block.selected) // null and true -> null
+                        | (block.nulls.clone() & &allow.selected) // true and null -> null
+                };
+                allow.selected -= &block.selected;
+                Self::AllowList(NullableRowAddrSet {
+                    selected: allow.selected,
+                    nulls,
+                })
+            }
+            (Self::BlockList(block), Self::AllowList(allow)) => {
+                let nulls = if allow.nulls.is_empty() && block.nulls.is_empty() {
+                    RowAddrTreeMap::new() // Fast path
+                } else {
+                    (allow.nulls.clone() & &block.nulls) // null and null -> null
+                        | (allow.nulls.clone() - &block.selected) // null and true -> null
+                        | (block.nulls & &allow.selected) // true and null -> null
+                };
+                let selected = allow.selected.clone() - &block.selected;
+                Self::AllowList(NullableRowAddrSet { selected, nulls })
+            }
+            (Self::BlockList(mut a), Self::BlockList(b)) => {
+                let nulls = if a.nulls.is_empty() && b.nulls.is_empty() {
+                    RowAddrTreeMap::new() // Fast path
+                } else {
+                    (a.nulls.clone() & &b.nulls) // null and null -> null
+                        | (a.nulls - &b.selected) // null and true -> null
+                        | (b.nulls.clone() - &a.selected) // true and null -> null
+                };
+                a.selected |= &b.selected;
+                Self::BlockList(NullableRowAddrSet {
+                    selected: a.selected,
+                    nulls,
+                })
+            }
+        }
+    }
+}
+
 impl std::ops::BitOr for NullableRowAddrMask {
     type Output = Self;
 
@@ -298,8 +431,127 @@ impl std::ops::BitOr for NullableRowAddrMask {
     }
 }
 
+impl std::ops::BitOr<&Self> for NullableRowAddrMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: &Self) -> Self::Output {
+        // Null handling:
+        // * null or true -> true
+        // * null or null -> null
+        // * null or false -> null
+        match (self, rhs) {
+            (Self::AllowList(mut a), Self::AllowList(b)) => {
+                let nulls = if a.nulls.is_empty() && b.nulls.is_empty() {
+                    RowAddrTreeMap::new() // Fast path
+                } else {
+                    // null or null -> null (excluding rows that are true in either)
+                    let a_true = if a.nulls.is_empty() {
+                        Cow::Borrowed(&a.selected)
+                    } else {
+                        Cow::Owned(a.selected.clone() - &a.nulls)
+                    };
+                    let b_true = if b.nulls.is_empty() {
+                        Cow::Borrowed(&b.selected)
+                    } else {
+                        Cow::Owned(b.selected.clone() - &b.nulls)
+                    };
+                    let mut result_nulls = a.nulls | &b.nulls;
+                    result_nulls -= a_true.as_ref();
+                    result_nulls -= b_true.as_ref();
+                    result_nulls
+                };
+                a.selected |= &b.selected;
+                // Preserve invariant: NULL rows may only appear in `nulls` in inputs,
+                // so fold resulting `nulls` into `selected` as owned BitOr does.
+                if !nulls.is_empty() {
+                    a.selected |= &nulls;
+                }
+                Self::AllowList(NullableRowAddrSet {
+                    selected: a.selected,
+                    nulls,
+                })
+            }
+            (Self::AllowList(mut allow), Self::BlockList(block)) => {
+                if !allow.nulls.is_empty() {
+                    allow.selected -= &allow.nulls;
+                }
+                let mut block_false = block.selected.clone();
+                if !block.nulls.is_empty() {
+                    block_false -= &block.nulls;
+                }
+                let nulls = if allow.nulls.is_empty() && block.nulls.is_empty() {
+                    RowAddrTreeMap::new() // Fast path
+                } else {
+                    (allow.nulls & &block_false) | (block.nulls.clone() - &allow.selected)
+                };
+                block_false -= &allow.selected;
+                if !nulls.is_empty() {
+                    block_false |= &nulls;
+                }
+                Self::BlockList(NullableRowAddrSet {
+                    selected: block_false,
+                    nulls,
+                })
+            }
+            (Self::BlockList(mut block), Self::AllowList(allow)) => {
+                if !block.nulls.is_empty() {
+                    block.selected -= &block.nulls;
+                }
+                let allow_true = if allow.nulls.is_empty() {
+                    Cow::Borrowed(&allow.selected)
+                } else {
+                    Cow::Owned(allow.selected.clone() - &allow.nulls)
+                };
+                let nulls = if allow.nulls.is_empty() && block.nulls.is_empty() {
+                    RowAddrTreeMap::new() // Fast path
+                } else {
+                    (allow.nulls.clone() & &block.selected) | (block.nulls - allow_true.as_ref())
+                };
+                block.selected -= allow_true.as_ref();
+                if !nulls.is_empty() {
+                    block.selected |= &nulls;
+                }
+                Self::BlockList(NullableRowAddrSet {
+                    selected: block.selected,
+                    nulls,
+                })
+            }
+            (Self::BlockList(mut a), Self::BlockList(b)) => {
+                if !a.nulls.is_empty() {
+                    a.selected -= &a.nulls;
+                }
+                let b_false = if b.nulls.is_empty() {
+                    Cow::Borrowed(&b.selected)
+                } else {
+                    Cow::Owned(b.selected.clone() - &b.nulls)
+                };
+                let nulls = if a.nulls.is_empty() && b.nulls.is_empty() {
+                    RowAddrTreeMap::new() // Fast path
+                } else {
+                    (a.nulls.clone() & b_false.as_ref())
+                        | (b.nulls.clone() & &a.selected)
+                        | (a.nulls & &b.nulls)
+                };
+                a.selected &= b_false.as_ref();
+                if !nulls.is_empty() {
+                    a.selected |= &nulls;
+                }
+                Self::BlockList(NullableRowAddrSet {
+                    selected: a.selected,
+                    nulls,
+                })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use proptest::prelude::*;
+    use roaring::RoaringBitmap;
+
     use super::*;
 
     fn rows(ids: &[u64]) -> RowAddrTreeMap {
@@ -505,6 +757,110 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.true_rows(), b.true_rows());
         assert_eq!(a.null_rows(), b.null_rows());
+    }
+
+    proptest! {
+        #[test]
+        fn equality_matches_independent_three_valued_sets(
+            selected_left in prop::collection::btree_set(0_u64..24, 0..24),
+            selected_right in prop::collection::btree_set(0_u64..24, 0..24),
+            nulls_left in prop::collection::btree_set(0_u64..24, 0..24),
+            nulls_right in prop::collection::btree_set(0_u64..24, 0..24),
+        ) {
+            // Spread a small independent universe over multiple physical fragments.
+            let address = |id: &u64| ((*id / 8) << 32) | (*id % 8);
+            let make_set = |selected: &BTreeSet<u64>, nulls: &BTreeSet<u64>| {
+                NullableRowAddrSet::new(
+                    selected.iter().map(address).collect(),
+                    nulls.iter().map(address).collect(),
+                )
+            };
+            let left = make_set(&selected_left, &nulls_left);
+            let right = make_set(&selected_right, &nulls_right);
+            let expected_equal = nulls_left == nulls_right
+                && selected_left.difference(&nulls_left).eq(selected_right.difference(&nulls_right));
+            prop_assert_eq!(left == right, expected_equal);
+
+            // Including or excluding NULL rows from selected must not affect equality,
+            // including when the equivalent masks pass through Boolean operators.
+            let equivalent = make_set(
+                &selected_left.symmetric_difference(&nulls_left).copied().collect(),
+                &nulls_left,
+            );
+            prop_assert_eq!(&left, &equivalent);
+            let left = NullableRowAddrMask::AllowList(left);
+            let equivalent = NullableRowAddrMask::AllowList(equivalent);
+            let right = NullableRowAddrMask::AllowList(right);
+            prop_assert_eq!(!left.clone(), !equivalent.clone());
+            prop_assert_eq!(left.clone() & right.clone(), equivalent.clone() & right.clone());
+            prop_assert_eq!(left | right.clone(), equivalent | right);
+        }
+    }
+
+    #[test]
+    fn equality_accepts_equivalent_fragment_encodings() {
+        let selected = rows(&[1, 2]);
+        let mut empty_nulls = RowAddrTreeMap::new();
+        empty_nulls.insert_bitmap(0, RoaringBitmap::new());
+        assert_eq!(
+            NullableRowAddrSet::new(selected.clone(), RowAddrTreeMap::new()),
+            NullableRowAddrSet::new(selected.clone(), empty_nulls),
+        );
+
+        let mut full_nulls = RowAddrTreeMap::new();
+        full_nulls.insert_fragment(0);
+        let mut explicit_nulls = RowAddrTreeMap::new();
+        explicit_nulls.insert_bitmap(0, RoaringBitmap::full());
+        assert_eq!(
+            NullableRowAddrSet::new(selected.clone(), full_nulls),
+            NullableRowAddrSet::new(selected, explicit_nulls),
+        );
+    }
+
+    #[test]
+    fn equality_handles_full_and_missing_fragments() {
+        let mut full = RowAddrTreeMap::new();
+        full.insert_fragment(7);
+        let mut selected = RowAddrTreeMap::new();
+        selected.insert_bitmap(7, RoaringBitmap::from([0, u32::MAX]));
+        let empty = RowAddrTreeMap::new();
+        let all_null = NullableRowAddrSet::new(full.clone(), full.clone());
+        assert_eq!(
+            all_null,
+            NullableRowAddrSet::new(empty.clone(), full.clone())
+        );
+        assert_eq!(
+            all_null,
+            NullableRowAddrSet::new(selected.clone(), full.clone())
+        );
+        assert_ne!(
+            NullableRowAddrSet::new(full.clone(), empty.clone()),
+            NullableRowAddrSet::new(selected.clone(), empty.clone()),
+        );
+        assert_eq!(
+            NullableRowAddrSet::new(selected.clone(), selected.clone()),
+            NullableRowAddrSet::new(empty.clone(), selected.clone()),
+        );
+        assert_ne!(
+            NullableRowAddrSet::new(full, selected.clone()),
+            NullableRowAddrSet::new(empty, selected),
+        );
+
+        // The only non-NULL offsets are the two u32 boundaries. Comparing a
+        // full fragment against those explicit offsets must not expand Full.
+        let mut null_offsets = RoaringBitmap::full();
+        null_offsets.remove(0);
+        null_offsets.remove(u32::MAX);
+        let mut nulls = RowAddrTreeMap::new();
+        nulls.insert_bitmap(7, null_offsets);
+        let mut full = RowAddrTreeMap::new();
+        full.insert_fragment(7);
+        let mut boundaries = RowAddrTreeMap::new();
+        boundaries.insert_bitmap(7, RoaringBitmap::from([0, u32::MAX]));
+        assert_eq!(
+            NullableRowAddrSet::new(full, nulls.clone()),
+            NullableRowAddrSet::new(boundaries, nulls),
+        );
     }
 
     #[test]
@@ -816,5 +1172,89 @@ mod tests {
         let result = block1 | block2;
         // OR of BlockLists: BlockList([1,2] & [2,3]) = BlockList([2])
         assert_mask_selects(&result, &[1, 3, 4], &[2]);
+    }
+
+    #[test]
+    fn test_borrowed_rhs_ops_match_owned_all_variants() {
+        // Include rows where NULL appears in `selected` and where NULL appears ONLY in `nulls`.
+        let cases = [
+            allow(&[1, 2, 3], &[]),
+            allow(&[1, 2, 3], &[2]),
+            allow(&[1, 3], &[2, 4]),
+            allow(&[], &[5]),
+            allow(&[], &[]),
+            block(&[1, 2, 3], &[]),
+            block(&[1, 2, 3], &[2]),
+            block(&[1, 3], &[2, 4]),
+            block(&[], &[5]),
+            block(&[], &[]),
+        ];
+
+        for lhs in &cases {
+            for rhs in &cases {
+                let owned_and = lhs.clone() & rhs.clone();
+                let borrowed_and = lhs.clone() & rhs;
+                assert_eq!(
+                    borrowed_and, owned_and,
+                    "AND mismatch for {lhs:?} & {rhs:?}"
+                );
+                assert_eq!(
+                    !borrowed_and.clone(),
+                    !owned_and.clone(),
+                    "NOT(AND) mismatch for {lhs:?} & {rhs:?}"
+                );
+
+                let owned_or = lhs.clone() | rhs.clone();
+                let borrowed_or = lhs.clone() | rhs;
+                assert_eq!(borrowed_or, owned_or, "OR mismatch for {lhs:?} | {rhs:?}");
+                assert_eq!(
+                    !borrowed_or.clone(),
+                    !owned_or.clone(),
+                    "NOT(OR) mismatch for {lhs:?} | {rhs:?}"
+                );
+
+                // Specifically verify `selected` includes `nulls` after BitOr (preserving
+                // the invariant when NULL was only in `nulls`).
+                let (borrowed_sel, borrowed_nulls) = match &borrowed_or {
+                    NullableRowAddrMask::AllowList(s) | NullableRowAddrMask::BlockList(s) => {
+                        (s.selected_rows(), s.null_rows())
+                    }
+                };
+                assert!(
+                    (borrowed_nulls.clone() - borrowed_sel).is_empty(),
+                    "BitOr must keep nulls inside selected: {borrowed_or:?}"
+                );
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn borrowed_rhs_matches_owned_kleene_across_fragments(
+            lhs_is_block in any::<bool>(),
+            rhs_is_block in any::<bool>(),
+            selected_left in prop::collection::btree_set(0_u64..24, 0..24),
+            selected_right in prop::collection::btree_set(0_u64..24, 0..24),
+            nulls_left in prop::collection::btree_set(0_u64..24, 0..24),
+            nulls_right in prop::collection::btree_set(0_u64..24, 0..24),
+        ) {
+            let address = |id: &u64| ((*id / 8) << 32) | (*id % 8);
+            let make_mask = |is_block: bool, selected: &BTreeSet<u64>, nulls: &BTreeSet<u64>| {
+                let set = NullableRowAddrSet::new(
+                    selected.iter().map(address).collect(),
+                    nulls.iter().map(address).collect(),
+                );
+                if is_block {
+                    NullableRowAddrMask::BlockList(set)
+                } else {
+                    NullableRowAddrMask::AllowList(set)
+                }
+            };
+            let lhs = make_mask(lhs_is_block, &selected_left, &nulls_left);
+            let rhs = make_mask(rhs_is_block, &selected_right, &nulls_right);
+
+            prop_assert_eq!(lhs.clone() & &rhs, lhs.clone() & rhs.clone());
+            prop_assert_eq!(lhs.clone() | &rhs, lhs | rhs);
+        }
     }
 }
