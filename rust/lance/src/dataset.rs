@@ -2027,6 +2027,38 @@ impl Dataset {
             .await
     }
 
+    /// Resolve scanned Blob V2 descriptors into lazy handles without taking rows again.
+    ///
+    /// `field_id` is the original blob leaf's schema ID. `fragment_ids` contains
+    /// one original physical fragment ID for each descriptor, including selected
+    /// list elements. The descriptors must belong to this dataset version;
+    /// callers transporting them are responsible for preserving that association.
+    /// If an overlay updates this field in a selected fragment, use
+    /// [`Self::locate_blobs`] with physical row addresses to identify the source file.
+    /// Null descriptors produce null handles. Unknown external sizes may require
+    /// metadata requests, but payload bytes are not read.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use arrow_array::StructArray;
+    /// # async fn example(dataset: &Dataset, field_id: u32, fragments: &[u32], descriptors: &StructArray) -> Result<()> {
+    /// let handles = dataset.open_blob_files(field_id, fragments, descriptors).await?;
+    /// # let _ = handles;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_blob_files(
+        &self,
+        field_id: u32,
+        fragment_ids: &[u32],
+        descriptions: &StructArray,
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.table_view()
+            .to_table()
+            .open_blob_files(field_id, fragment_ids, descriptions)
+            .await
+    }
+
     /// Create a planned blob reader for a blob column.
     ///
     /// This API complements [`Self::take_blobs`]. `take_blobs` returns
