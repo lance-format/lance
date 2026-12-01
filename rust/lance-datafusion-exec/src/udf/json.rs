@@ -1072,7 +1072,8 @@ mod tests {
     fn create_test_jsonb(json_str: &str) -> Vec<u8> {
         lance_jsonb::parse_value(json_str.as_bytes())
             .unwrap()
-            .to_vec()
+            .try_to_vec()
+            .unwrap()
     }
 
     #[test]

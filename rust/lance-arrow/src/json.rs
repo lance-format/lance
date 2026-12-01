@@ -340,7 +340,7 @@ impl TryFrom<ArrayRef> for JsonArray {
 /// Encode JSON string to JSONB format
 pub fn encode_json(json_str: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let value = lance_jsonb::parse_value(json_str.as_bytes())?;
-    Ok(value.to_vec())
+    Ok(value.try_to_vec()?)
 }
 
 /// Decode JSONB bytes to JSON string

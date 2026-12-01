@@ -14,7 +14,9 @@ use serde::ser::SerializeSeq;
 
 use super::constants::*;
 use super::jentry::JEntry;
+use super::jentry::container_header;
 use crate::RawJsonb;
+use crate::error::Result;
 use crate::extension::ExtensionValue;
 use crate::number::Number;
 use crate::value::Object;
@@ -231,28 +233,28 @@ impl<'a> BaseEncoder<'a> {
 
     /// Encodes an array container header and reserves space for its JEntries.
     /// Returns the total length of the array container and the index where its JEntries will be placed.
-    fn encode_array_header(&mut self, len: usize) -> (usize, usize) {
-        let header = ARRAY_CONTAINER_TAG | len as u32;
-        self.buf.write_u32::<BigEndian>(header).unwrap();
+    fn encode_array_header(&mut self, len: usize) -> Result<(usize, usize)> {
+        let header = container_header(ARRAY_CONTAINER_TAG, len)?;
+        self.buf.write_u32::<BigEndian>(header)?;
 
         // `Array` has N `JEntries`
         let array_len = 4 + len * 4;
         let jentry_index = self.reserve_jentries(len * 4);
 
-        (array_len, jentry_index)
+        Ok((array_len, jentry_index))
     }
 
     /// Encodes an object container header and reserves space for its JEntries.
     /// Returns the total length of the object container and the index where its JEntries will be placed.
-    fn encode_object_header(&mut self, len: usize) -> (usize, usize) {
-        let header = OBJECT_CONTAINER_TAG | len as u32;
-        self.buf.write_u32::<BigEndian>(header).unwrap();
+    fn encode_object_header(&mut self, len: usize) -> Result<(usize, usize)> {
+        let header = container_header(OBJECT_CONTAINER_TAG, len)?;
+        self.buf.write_u32::<BigEndian>(header)?;
 
         // `Object` has 2 * N `JEntries`
         let object_len = 4 + len * 8;
         let jentry_index = self.reserve_jentries(len * 8);
 
-        (object_len, jentry_index)
+        Ok((object_len, jentry_index))
     }
 }
 
@@ -269,73 +271,77 @@ impl<'a> Encoder<'a> {
         Self { base_encoder }
     }
 
-    /// Encodes a `Value` into `JSONB` binary format.
+    /// Encodes a `Value` into `JSONB` binary format, appending to the buffer.
+    ///
     /// Dispatches to the appropriate encoding method based on the value type.
-    pub(crate) fn encode(&mut self, value: &Value<'a>) {
+    /// A value too large for the format is an error; the buffer then holds a
+    /// partial encoding, for the caller to discard.
+    pub(crate) fn encode(&mut self, value: &Value<'a>) -> Result<()> {
         match value {
-            Value::Array(array) => self.encode_array(array),
-            Value::Object(obj) => self.encode_object(obj),
-            _ => self.encode_scalar(value),
-        };
+            Value::Array(array) => self.encode_array(array).map(|_| ()),
+            Value::Object(obj) => self.encode_object(obj).map(|_| ()),
+            _ => self.encode_scalar(value).map(|_| ()),
+        }
     }
 
     /// Encodes a scalar `Value` (null, bool, number, string, or extension types).
     /// Returns the total length of the encoded scalar.
-    fn encode_scalar(&mut self, value: &Value<'a>) -> usize {
+    fn encode_scalar(&mut self, value: &Value<'a>) -> Result<usize> {
         let (mut scalar_len, mut jentry_index) = self.base_encoder.encode_scalar_header();
 
-        let jentry = self.encode_value(value);
+        let jentry = self.encode_value(value)?;
         scalar_len += jentry.length as usize;
         self.base_encoder.replace_jentry(jentry, &mut jentry_index);
 
-        scalar_len
+        Ok(scalar_len)
     }
 
     /// Encodes an array of Values.
     /// Returns the total length of the encoded array.
-    fn encode_array(&mut self, values: &[Value<'a>]) -> usize {
-        let (mut array_len, mut jentry_index) = self.base_encoder.encode_array_header(values.len());
+    fn encode_array(&mut self, values: &[Value<'a>]) -> Result<usize> {
+        let (mut array_len, mut jentry_index) =
+            self.base_encoder.encode_array_header(values.len())?;
 
         // encode all values
         for value in values.iter() {
-            let jentry = self.encode_value(value);
+            let jentry = self.encode_value(value)?;
             array_len += jentry.length as usize;
             self.base_encoder.replace_jentry(jentry, &mut jentry_index);
         }
 
-        array_len
+        Ok(array_len)
     }
 
     /// Encodes an object of Values (map of string keys to Values).
     /// Returns the total length of the encoded object.
-    fn encode_object(&mut self, obj: &Object<'a>) -> usize {
-        let (mut object_len, mut jentry_index) = self.base_encoder.encode_object_header(obj.len());
+    fn encode_object(&mut self, obj: &Object<'a>) -> Result<usize> {
+        let (mut object_len, mut jentry_index) =
+            self.base_encoder.encode_object_header(obj.len())?;
 
         // encode all keys first
         for key in obj.keys() {
-            let len = key.len();
-            object_len += len;
+            let jentry = JEntry::make_string_jentry(key.len())?;
+            object_len += jentry.length as usize;
             self.base_encoder.buf.extend_from_slice(key.as_bytes());
-            let jentry = JEntry::make_string_jentry(len);
             self.base_encoder.replace_jentry(jentry, &mut jentry_index);
         }
 
         // encode all values
         for value in obj.values() {
-            let jentry = self.encode_value(value);
+            let jentry = self.encode_value(value)?;
             object_len += jentry.length as usize;
             self.base_encoder.replace_jentry(jentry, &mut jentry_index);
         }
 
-        object_len
+        Ok(object_len)
     }
 
     /// Encodes a single `Value` and returns its `JEntry`.
     /// The `JEntry` contains metadata about the encoded value.
-    fn encode_value(&mut self, value: &Value<'a>) -> JEntry {
+    fn encode_value(&mut self, value: &Value<'a>) -> Result<JEntry> {
         let old_off = self.base_encoder.buf.len();
 
-        match value {
+        Ok(match value {
             Value::Null => JEntry::make_null_jentry(),
             Value::Bool(v) => {
                 if *v {
@@ -345,55 +351,57 @@ impl<'a> Encoder<'a> {
                 }
             }
             Value::Number(v) => {
-                let _ = v.compact_encode(&mut self.base_encoder.buf).unwrap();
+                v.compact_encode(&mut self.base_encoder.buf)?;
                 let len = self.base_encoder.buf.len() - old_off;
-                JEntry::make_number_jentry(len)
+                JEntry::make_number_jentry(len)?
             }
             Value::String(s) => {
-                let len = s.len();
+                // The length is known before anything is copied: a string too
+                // long for the format is rejected without being written.
+                let jentry = JEntry::make_string_jentry(s.len())?;
                 self.base_encoder
                     .buf
                     .extend_from_slice(s.as_ref().as_bytes());
-                JEntry::make_string_jentry(len)
+                jentry
             }
             Value::Binary(v) => {
                 let val = ExtensionValue::Binary(v);
-                let _ = val.compact_encode(&mut self.base_encoder.buf).unwrap();
+                val.compact_encode(&mut self.base_encoder.buf)?;
                 let len = self.base_encoder.buf.len() - old_off;
-                JEntry::make_extension_jentry(len)
+                JEntry::make_extension_jentry(len)?
             }
             Value::Date(v) => {
                 let val = ExtensionValue::Date(v.clone());
-                let _ = val.compact_encode(&mut self.base_encoder.buf).unwrap();
+                val.compact_encode(&mut self.base_encoder.buf)?;
                 let len = self.base_encoder.buf.len() - old_off;
-                JEntry::make_extension_jentry(len)
+                JEntry::make_extension_jentry(len)?
             }
             Value::Timestamp(v) => {
                 let val = ExtensionValue::Timestamp(v.clone());
-                let _ = val.compact_encode(&mut self.base_encoder.buf).unwrap();
+                val.compact_encode(&mut self.base_encoder.buf)?;
                 let len = self.base_encoder.buf.len() - old_off;
-                JEntry::make_extension_jentry(len)
+                JEntry::make_extension_jentry(len)?
             }
             Value::TimestampTz(v) => {
                 let val = ExtensionValue::TimestampTz(v.clone());
-                let _ = val.compact_encode(&mut self.base_encoder.buf).unwrap();
+                val.compact_encode(&mut self.base_encoder.buf)?;
                 let len = self.base_encoder.buf.len() - old_off;
-                JEntry::make_extension_jentry(len)
+                JEntry::make_extension_jentry(len)?
             }
             Value::Interval(v) => {
                 let val = ExtensionValue::Interval(v.clone());
-                let _ = val.compact_encode(&mut self.base_encoder.buf).unwrap();
+                val.compact_encode(&mut self.base_encoder.buf)?;
                 let len = self.base_encoder.buf.len() - old_off;
-                JEntry::make_extension_jentry(len)
+                JEntry::make_extension_jentry(len)?
             }
             Value::Array(array) => {
-                let len = self.encode_array(array);
-                JEntry::make_container_jentry(len)
+                let len = self.encode_array(array)?;
+                JEntry::make_container_jentry(len)?
             }
             Value::Object(obj) => {
-                let len = self.encode_object(obj);
-                JEntry::make_container_jentry(len)
+                let len = self.encode_object(obj)?;
+                JEntry::make_container_jentry(len)?
             }
-        }
+        })
     }
 }
