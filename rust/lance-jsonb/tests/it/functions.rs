@@ -927,3 +927,17 @@ fn test_to_string() {
         assert_eq!(res, expect);
     }
 }
+
+/// A NUMBER or EXTENSION JEntry with no payload at all is malformed.
+#[test]
+fn test_empty_payload_is_rejected() {
+    let number = OwnedJsonb::from(vec![0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00]);
+    assert!(matches!(
+        number.as_raw().as_number(),
+        Err(Error::InvalidJsonbNumber)
+    ));
+    assert!(from_raw_jsonb::<serde_json::Value>(&number.as_raw()).is_err());
+
+    let extension = OwnedJsonb::from(vec![0x20, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00]);
+    assert!(serde_json::to_string(&extension.as_raw()).is_err());
+}

@@ -371,9 +371,10 @@ impl Number {
 
     #[inline]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut len = bytes.len();
-        assert!(len > 0);
-        len -= 1;
+        if bytes.is_empty() {
+            return Err(Error::InvalidJsonbNumber);
+        }
+        let len = bytes.len() - 1;
 
         let ty = bytes[0];
         let num = match ty {
@@ -483,9 +484,10 @@ impl ExtensionValue<'_> {
 
     #[inline]
     pub(crate) fn decode(bytes: &[u8]) -> Result<ExtensionValue<'_>> {
-        let mut len = bytes.len();
-        assert!(len > 0);
-        len -= 1;
+        if bytes.is_empty() {
+            return Err(Error::InvalidJsonbExtension);
+        }
+        let len = bytes.len() - 1;
 
         let ty = bytes[0];
         let val = match ty {
