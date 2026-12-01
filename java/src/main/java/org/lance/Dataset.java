@@ -2987,11 +2987,11 @@ public class Dataset implements Closeable {
   /**
    * Execute a merge insert and prepare its transaction for a later commit.
    *
-   * <p>Preparation consumes the source stream and may write data and deletion files. The dataset's
-   * version only advances when the transaction is committed. Use the returned transaction with
-   * {@link CommitBuilder#execute(Transaction)} or {@link #commitTransaction(Transaction)} to
-   * retain the row information needed for conflict resolution. In case of a conflict, prepare again
-   * against the latest version with a new source stream.
+   * <p>Preparation consumes the source stream and may write data and deletion files. The prepared
+   * transaction publishes a new version when committed. Use the returned transaction with {@link
+   * CommitBuilder#execute(Transaction)} or {@link #commitTransaction(Transaction)} to retain the
+   * row information needed for conflict resolution. In case of a conflict, prepare again against
+   * the latest version with a new source stream.
    *
    * <pre>{@code
    * try (UncommittedMergeInsertResult result = dataset.mergeInsertUncommitted(params, source);
