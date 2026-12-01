@@ -164,6 +164,15 @@ def _coerce_source(data_obj, schema: Optional[pa.Schema] = None) -> _WriteSource
     if _check_for_hugging_face(data_obj):
         _coerce_source.register(type(data_obj), _hugging_face_source)
         return _hugging_face_source(data_obj, schema)
+    if hasattr(data_obj, "__arrow_c_stream__"):
+        if not hasattr(pa.RecordBatchReader, "from_stream"):
+            raise TypeError(
+                "Arrow PyCapsule stream input requires pyarrow>=15.0, "
+                f"got {pa.__version__}"
+            )
+        return _WriteSource.from_reader(
+            pa.RecordBatchReader.from_stream(data_obj, schema=schema)
+        )
     return _iterable_source(data_obj, schema)
 
 

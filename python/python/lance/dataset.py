@@ -6028,6 +6028,8 @@ def write_dataset(
         The data to be written. Acceptable types are:
         - Pandas DataFrame, Polars DataFrame
         - Pyarrow Table, RecordBatch, Dataset, Scanner, or RecordBatchReader
+        - An object exposing the Arrow PyCapsule stream protocol (requires
+          PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)
         - A dict of columns, or a non-empty list of row dicts
         - A non-empty list of instances of the same Pydantic model class
