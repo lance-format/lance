@@ -349,7 +349,7 @@ impl RabitQuantizationMetadata {
         }
     }
 
-    pub(super) fn validate_dimensions(&self) -> Result<()> {
+    pub(crate) fn validate_dimensions(&self) -> Result<()> {
         let dim = self.rotated_dim();
         super::validate_rq_dimension(dim)?;
         if !dim.is_multiple_of(8) {

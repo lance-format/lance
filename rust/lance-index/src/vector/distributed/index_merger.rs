@@ -1208,17 +1208,14 @@ async fn merge_partial_vector_auxiliary_files_inner(
                     )));
                 }
 
-                let d0 = rq_meta_parsed.rotated_dim();
-                if d0 == 0 {
-                    return Err(Error::index(
-                        "Invalid RQ metadata: rotated dimension is zero".to_string(),
-                    ));
-                }
-                dim.get_or_insert(d0);
-                if let Some(dprev) = dim
-                    && dprev != d0
+                rq_meta_parsed.validate_dimensions()?;
+                let rotated_dim = rq_meta_parsed.rotated_dim();
+                if let Some(input_dim) = dim
+                    && input_dim.next_multiple_of(8) != rotated_dim
                 {
-                    return Err(Error::index("Dimension mismatch across shards".to_string()));
+                    return Err(Error::index(format!(
+                        "RQ rotation width {rotated_dim} does not match IVF centroid width {input_dim}"
+                    )));
                 }
                 if let Some(existing_rq) = rq_meta.as_ref() {
                     let mismatches = rq_shard_mismatches(existing_rq, &rq_meta_parsed);
