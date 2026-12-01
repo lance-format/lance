@@ -21,6 +21,8 @@ use futures::{StreamExt, TryFutureExt};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
+use lance_index::vector::kmeans::KMeansAlgorithm;
+use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
 use pyo3::exceptions::{PyAttributeError, PyStopIteration, PyTypeError};
@@ -4812,6 +4814,20 @@ fn prepare_vector_index_params(
         }
         if let Some(streaming_refine_passes) = kwargs.get_item("streaming_refine_passes")? {
             ivf_params.streaming_refine_passes = streaming_refine_passes.extract()?;
+        }
+        if let Some(kmeans_algorithm) = kwargs.get_item("kmeans_algorithm")? {
+            let kmeans_algorithm: String = kmeans_algorithm.extract()?;
+            let kmeans_algorithm = match kmeans_algorithm.to_lowercase().as_str() {
+                "emeans" => KMeansAlgorithm::EMeans(EMeansParams::default()),
+                "lloyd" => KMeansAlgorithm::Lloyd,
+                _ => {
+                    return Err(PyValueError::new_err(format!(
+                        "kmeans_algorithm must be 'emeans' or 'lloyd', got '{kmeans_algorithm}'"
+                    )));
+                }
+            };
+            ivf_params.kmeans_algorithm = kmeans_algorithm.clone();
+            pq_params.kmeans_algorithm = kmeans_algorithm;
         }
 
         // Parse IVF params
