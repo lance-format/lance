@@ -1337,7 +1337,13 @@ async fn commit_transaction_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_table::format::pb::fragment_reuse_index_details::Content;
+    use lance_table::format::pb::{ExternalFile, FragmentReuseIndexDetails};
+    use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use lance_table::transaction::RewrittenIndex;
+    use lance_table::transaction::action::{
+        Action, CompositeOperation, FieldRef, Ref, TombstoneFieldData, UserStep,
+    };
     use roaring::RoaringBitmap;
     fn test_index_metadata(uuid: Uuid, base_id: Option<u32>) -> IndexMetadata {
         IndexMetadata {
@@ -1417,14 +1423,6 @@ mod tests {
     /// read version's external fragment reuse history, whose file is missing.
     #[tokio::test]
     async fn test_failed_apply_reports_a_replay_that_cannot_be_prepared() {
-        use lance_table::format::pb::fragment_reuse_index_details::Content;
-        use lance_table::format::pb::{ExternalFile, FragmentReuseIndexDetails};
-        use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
-        use lance_table::transaction::action::{
-            Action, CompositeOperation, FieldRef, Ref, TombstoneFieldData, UserStep,
-        };
-        use prost::Message;
-
         let read = crate::test_util::test_commit_table(4, 2).await;
         let staged = Transaction::new_from_version(
             read.manifest.version,
@@ -1486,6 +1484,51 @@ mod tests {
 
         assert!(
             matches!(&classified, Error::NotFound { uri, .. } if uri.ends_with("missing.binpb")),
+            "{classified:?}"
+        );
+    }
+
+    /// Only a rejection at the read version too keeps the latest version's
+    /// rejection. Any other replay failure is reported as itself: here the
+    /// read version cannot carry stable row ids, which is unsupported, not a
+    /// sign the set was malformed.
+    #[tokio::test]
+    async fn test_failed_apply_reports_a_replay_that_fails_without_a_rejection() {
+        let read = crate::test_util::test_commit_table(4, 2).await;
+        let staged = Transaction::new_from_version(
+            read.manifest.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "step",
+                vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Committed(0),
+                    vec![FieldRef::Committed(1)],
+                ))],
+            )])),
+        );
+        let build_config = ManifestBuildConfig::default().with_use_stable_row_ids(true);
+        let indices = load_attempt_indices(&read, &staged.operation, None)
+            .await
+            .unwrap();
+        let read_version_state = Some(lance_table::transaction::ReadVersionState {
+            manifest: read.manifest.as_ref(),
+            indices: indices.as_slice(),
+        });
+
+        let classified = classify_failed_apply(
+            Error::invalid_input("rejected at the latest version"),
+            &read,
+            &staged,
+            &build_config,
+            "transaction_file",
+            read_version_state,
+            read.manifest.version + 1,
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(&classified, Error::NotSupported { .. })
+                && classified.to_string().contains("stable row ids"),
             "{classified:?}"
         );
     }
