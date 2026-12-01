@@ -95,9 +95,18 @@ pub fn deep_copy_array_data_sliced(data: &ArrayData) -> ArrayData {
     } else {
         data
     };
-    let mut copy = MutableArrayData::new(vec![source], false, source.len());
+    let mut copy = MutableArrayData::new(vec![source], needs_null_buffer(source), source.len());
     copy.extend(0, 0, source.len());
     copy.freeze()
+}
+
+// Arrow 58.4.2 copies every source mask. An actual null enables destination
+// bitmaps for the whole subtree, but a slice can retain a mask with no nulls.
+fn needs_null_buffer(data: &ArrayData) -> bool {
+    match data.nulls() {
+        Some(nulls) => nulls.null_count() == 0,
+        None => data.child_data().iter().any(needs_null_buffer),
+    }
 }
 
 // Arrow 58.4.2 applies slice offsets when copying values, but forwards the
@@ -232,21 +241,27 @@ mod tests {
         assert_eq!(copied_values.values().as_ref(), &[30, 31]);
     }
 
-    #[test]
-    fn raw_parent_offset_struct_keeps_the_selected_child_row() {
-        // A struct whose children are whole and whose window is the parent
-        // offset. The child still starts at row zero.
-        let field = Arc::new(Field::new("a", DataType::Int32, false));
+    #[rstest::rstest]
+    #[case::whole_child(false)]
+    #[case::sliced_child(true)]
+    fn raw_struct_offset_keeps_the_selected_child_row(#[case] slice_child: bool) {
+        let field = Arc::new(Field::new("a", DataType::Int32, true));
+        let child = Int32Array::from(vec![None, Some(20)]).to_data();
+        let child = if slice_child {
+            child.slice(1, 1)
+        } else {
+            child
+        };
         let data = ArrayDataBuilder::new(DataType::Struct(vec![field].into()))
             .len(1)
             .offset(1)
-            .add_child_data(Int32Array::from(vec![10, 20]).to_data())
+            .add_child_data(child)
             .build()
             .unwrap();
 
         let copied = super::deep_copy_array_data_sliced(&data);
         let copied_child = Int32Array::from(copied.child_data()[0].clone());
-        assert_eq!(copied_child.values().as_ref(), &[20]);
+        assert_eq!(copied_child, Int32Array::from(vec![20]));
     }
 
     #[rstest::rstest]
