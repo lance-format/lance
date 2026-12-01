@@ -147,6 +147,8 @@ jobs:
     name: Publish Java packages
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      bundle-checksums: ${{ steps.bundle.outputs.checksums }}
     needs:
       - build-linux
       - build-macos
@@ -223,10 +225,39 @@ jobs:
         env:
           SONATYPE_USER: ${{ secrets.SONATYPE_USER }}
           SONATYPE_TOKEN: ${{ secrets.SONATYPE_TOKEN }}
-      - name: Upload Java packages to R2
+      - name: Record signed bundle checksums for the R2 mirror
+        id: bundle
         if: github.event_name == 'release' || inputs.mode == 'release'
         run: |
           unzip -q java/target/central-publishing/central-bundle.zip -d "$RUNNER_TEMP/maven"
+          cd "$RUNNER_TEMP/maven"
+          {
+            echo 'checksums<<EOF'
+            find . -type f -exec sha256sum {} +
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+  mirror-r2:
+    name: Mirror Java packages to R2
+    needs: publish
+    if: github.event_name == 'release' || inputs.mode == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download published files from Maven Central
+        env:
+          BUNDLE_CHECKSUMS: ${{ needs.publish.outputs.bundle-checksums }}
+          MAVEN_CENTRAL: https://repo.maven.apache.org/maven2
+        run: |
+          mkdir -p "$RUNNER_TEMP/maven"
+          cd "$RUNNER_TEMP/maven"
+          # Central can take several minutes to serve a newly accepted release.
+          while read -r _ file; do
+            curl --fail --location --silent --show-error --retry 30 --retry-delay 20 --retry-all-errors \
+              --create-dirs --output "$file" "$MAVEN_CENTRAL/$file"
+          done <<< "${BUNDLE_CHECKSUMS:?Missing Maven bundle checksums}"
+          sha256sum --check --strict <<< "$BUNDLE_CHECKSUMS"
+      - name: Upload Java packages to R2
+        run: |
           aws s3 cp "$RUNNER_TEMP/maven/" "s3://$R2_BUCKET/" \
             --recursive --endpoint-url "$R2_ENDPOINT" --only-show-errors
         env:
@@ -238,7 +269,7 @@ jobs:
   report-failure:
     name: Report Workflow Failure
     runs-on: ubuntu-latest
-    needs: [build-linux, build-macos, publish]
+    needs: [build-linux, build-macos, publish, mirror-r2]
     if: always() && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
