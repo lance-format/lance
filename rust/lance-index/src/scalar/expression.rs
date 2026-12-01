@@ -4345,12 +4345,14 @@ mod tests {
                 ])
                 .unwrap();
                 let planner = Planner::new(batch.schema());
-                let sql = format!(
-                    "ev.at >= timestamp '2024-01-15 00:00:00'{}",
-                    " >= (id >= 0)".repeat(253)
-                );
-                phase("parse");
-                let filter = planner.parse_filter(&sql).unwrap();
+                // Build the expression delivered to filter planning. The SQL
+                // parser has its own stack requirements and is covered by the
+                // downstream REST test.
+                let base = planner
+                    .parse_filter("ev.at >= timestamp '2024-01-15 00:00:00'")
+                    .unwrap();
+                let rhs = planner.parse_filter("id >= 0").unwrap();
+                let filter = (0..253).fold(base, |left, _| left.gt_eq(rhs.clone()));
                 phase("optimize");
                 let filter = planner.optimize_expr(filter).unwrap();
                 assert!(exceeds_filter_depth(&filter, MAX_SCALAR_INDEX_DEPTH).unwrap());
