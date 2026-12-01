@@ -108,7 +108,7 @@ impl AddField {
     /// A non-nullable field is also a promise about rows: each must carry a
     /// value for it. Its data only covers the fragments the writer saw, so
     /// rows inserted concurrently break it. Landing first, it changes
-    /// [`Part::NewRowSchema`](super::Part::NewRowSchema), which stale writers
+    /// [`Part::NewRowSchema`](super::footprint::Part::NewRowSchema), which stale writers
     /// of rows read; so does a child under a committed parent, which a stale
     /// writer may write packed without it.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {

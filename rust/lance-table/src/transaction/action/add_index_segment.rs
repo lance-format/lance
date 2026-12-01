@@ -323,7 +323,7 @@ impl AddIndexSegment {
     /// detected just by examining metadata", so a reader trusts
     /// `fragment_bitmap` as it finds it. So the build records the data it read,
     /// and a segment landing after a rewrite of it conflicts (see
-    /// [`Part::IndexedFieldData`](super::Part::IndexedFieldData)). Deletions,
+    /// [`Part::IndexedFieldData`](super::footprint::Part::IndexedFieldData)). Deletions,
     /// overlays and the removal of a whole fragment are excluded on purpose:
     /// each leaves a trace a reader can act on, so each may still run
     /// alongside a build. A segment naming a removed fragment reaches its rows

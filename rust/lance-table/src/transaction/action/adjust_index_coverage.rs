@@ -188,7 +188,7 @@ impl AdjustIndexCoverage {
     /// keyed and carried field, as a new segment over it does: the widening
     /// holds only while those columns are the ones the remap was planned
     /// against, so a rewrite committing first conflicts (see
-    /// [`Part::IndexedFieldData`](super::Part::IndexedFieldData)); one
+    /// [`Part::IndexedFieldData`](super::footprint::Part::IndexedFieldData)); one
     /// committing second prunes the fragment from the coverage as it applies.
     /// Overlays need nothing, since a read masks an overlay newer than the
     /// segment's `dataset_version`.
