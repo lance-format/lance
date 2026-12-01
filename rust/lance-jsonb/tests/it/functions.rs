@@ -917,6 +917,48 @@ fn test_to_string() {
             ])),
             r#"{"k1":"616263","k2":"2217-12-22","k3":"1970-01-03 04:53:10.000000","k4":"1970-01-03 12:53:10.000000 +0800","k5":"10 months 20 days 00:05:00","k6":12.34,"k7":9817.24}"#,
         ),
+        // A day or an offset outside the formatter's range displays clamped
+        // to its bounds, as an out-of-range timestamp already does.
+        (
+            Value::Array(vec![
+                Value::Date(Date { value: 2_932_896 }),
+                Value::Date(Date { value: 2_932_897 }),
+                Value::Date(Date { value: i32::MAX }),
+                Value::Date(Date { value: -4_371_587 }),
+                Value::Date(Date { value: -4_371_588 }),
+                Value::Date(Date { value: i32::MIN }),
+            ]),
+            r#"["9999-12-31","9999-12-31","9999-12-31","-009999-01-01","-009999-01-01","-009999-01-01"]"#,
+        ),
+        (
+            Value::Array(vec![
+                Value::TimestampTz(TimestampTz {
+                    offset: 93_599,
+                    value: 0,
+                }),
+                Value::TimestampTz(TimestampTz {
+                    offset: 93_600,
+                    value: 0,
+                }),
+                Value::TimestampTz(TimestampTz {
+                    offset: i32::MAX,
+                    value: 0,
+                }),
+                Value::TimestampTz(TimestampTz {
+                    offset: -93_599,
+                    value: 0,
+                }),
+                Value::TimestampTz(TimestampTz {
+                    offset: -93_600,
+                    value: 0,
+                }),
+                Value::TimestampTz(TimestampTz {
+                    offset: i32::MIN,
+                    value: 0,
+                }),
+            ]),
+            r#"["1970-01-02 01:59:59.000000 +255959","1970-01-02 01:59:59.000000 +255959","1970-01-02 01:59:59.000000 +255959","1969-12-30 22:00:01.000000 -255959","1969-12-30 22:00:01.000000 -255959","1969-12-30 22:00:01.000000 -255959"]"#,
+        ),
     ];
 
     for (v, expect) in extension_sources {
@@ -926,4 +968,40 @@ fn test_to_string() {
         let res = raw_jsonb.to_string();
         assert_eq!(res, expect);
     }
+}
+
+/// A timestamp with an offset orders by its UTC instant: an earlier instant
+/// east of UTC sorts before a later one to the west.
+#[test]
+fn test_timestamp_tz_orders_by_instant() {
+    let earlier_east = TimestampTz {
+        offset: 8 * 3600,
+        value: 0,
+    };
+    let later_west = TimestampTz {
+        offset: 0,
+        value: 3_600_000_000,
+    };
+    assert_eq!(earlier_east.cmp(&later_west), Ordering::Less);
+    assert_eq!(later_west.cmp(&earlier_east), Ordering::Greater);
+
+    let earlier_bytes = Value::TimestampTz(earlier_east).to_vec();
+    let later_bytes = Value::TimestampTz(later_west).to_vec();
+    let earlier = RawJsonb::new(&earlier_bytes);
+    let later = RawJsonb::new(&later_bytes);
+    assert_eq!(earlier.cmp(&later), Ordering::Less);
+    assert_eq!(later.cmp(&earlier), Ordering::Greater);
+
+    // The same instant in two zones stays distinct, adjacent in offset order.
+    let utc = TimestampTz {
+        offset: 0,
+        value: 0,
+    };
+    let plus_one_hour = TimestampTz {
+        offset: 3600,
+        value: 0,
+    };
+    assert_eq!(utc.cmp(&plus_one_hour), Ordering::Less);
+    assert_ne!(utc, plus_one_hour);
+    assert_eq!(utc, utc.clone());
 }

@@ -70,12 +70,28 @@ pub struct Timestamp {
 /// timezone-aware datetime operations. The timestamp is stored in UTC,
 /// and the offset indicates the local timezone.
 /// Standard JSON has no native timezone-aware timestamp type.
-#[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd)]
+/// Values order by their instant, then by offset, so that equal instants
+/// with different offsets are distinct but adjacent. The derived order
+/// compared the offset first, so a later instant could sort before an
+/// earlier one.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimestampTz {
     /// Timezone offset in seconds from UTC
     pub offset: i32,
     /// Microseconds since Unix epoch (January 1, 1970 00:00:00 UTC)
     pub value: i64,
+}
+
+impl Ord for TimestampTz {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.value, self.offset).cmp(&(other.value, other.offset))
+    }
+}
+
+impl PartialOrd for TimestampTz {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Represents a time interval or duration.
@@ -97,7 +113,14 @@ pub struct Interval {
 impl Display for Date {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         let dur = SignedDuration::from_hours(self.value as i64 * 24);
-        let date = date(1970, 1, 1).checked_add(dur).unwrap();
+        // Clamp out-of-range values to jiff's supported dates, like `Timestamp` does.
+        let date = date(1970, 1, 1)
+            .checked_add(dur)
+            .unwrap_or(if self.value < 0 {
+                jiff::civil::Date::MIN
+            } else {
+                jiff::civil::Date::MAX
+            });
         write!(f, "{}", date)
     }
 }
@@ -141,7 +164,12 @@ impl Display for TimestampTz {
             nanos = 0;
         }
         let ts = jiff::Timestamp::new(secs, nanos as i32).unwrap();
-        let tz_offset = Offset::from_seconds(self.offset).expect("invalid timezone offset seconds");
+        // Clamp out-of-range offsets to jiff's supported range, like the timestamp.
+        let offset = self
+            .offset
+            .clamp(Offset::MIN.seconds(), Offset::MAX.seconds());
+        let tz_offset =
+            Offset::from_seconds(offset).expect("the offset is clamped to jiff's range");
         let tz = tz_offset.to_time_zone();
         let zoned = ts.to_zoned(tz);
 
