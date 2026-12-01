@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::{Array, RecordBatch, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_data::{ArrayData, ArrayDataBuilder, transform::MutableArrayData};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, UnionMode};
 
 pub fn deep_copy_buffer(buffer: &Buffer) -> Buffer {
     Buffer::from(buffer.as_slice())
@@ -86,37 +86,91 @@ pub fn deep_copy_batch(batch: &RecordBatch) -> crate::Result<RecordBatch> {
     RecordBatch::try_new(batch.schema(), arrays)
 }
 
-/// Deep copy array data, extracting only the sliced portion using MutableArrayData
-/// This is the most efficient and correct way to copy just the sliced data
+/// Deep copy array data, extracting only the sliced portion.
 pub fn deep_copy_array_data_sliced(data: &ArrayData) -> ArrayData {
-    // Use MutableArrayData to efficiently copy just the slice
-    let mut mutable = MutableArrayData::new(vec![data], false, data.len());
-
-    // Which index this takes depends on the layout, because arrow's extenders
-    // disagree about who applies `ArrayData::offset()`. The bit-packed one adds
-    // it to the raw values buffer itself, so an offset-applied index there
-    // reads from twice the offset and runs off the end of the buffer. Every
-    // other layout either reads through an already-offset-applied view or
-    // forwards the index to children carrying their own offsets, and takes the
-    // absolute index it has always been given.
-    let start = match data.data_type() {
-        DataType::Boolean => 0,
-        _ => data.offset(),
+    let aligned;
+    let source = if needs_child_alignment(data) {
+        aligned = aligned_view(data, 0, data.len());
+        &aligned
+    } else {
+        data
     };
-    mutable.extend(0, start, start + data.len());
-
-    // Freeze into immutable ArrayData
-    mutable.freeze()
+    let mut copy = MutableArrayData::new(vec![source], false, source.len());
+    copy.extend(0, 0, source.len());
+    copy.freeze()
 }
 
-/// Deep copy an array, extracting only the sliced portion using MutableArrayData
+// Arrow 58.4.2 applies slice offsets when copying values, but forwards the
+// start index unchanged to the children of structs and sparse unions.
+fn needs_child_alignment(data: &ArrayData) -> bool {
+    let children = data.child_data();
+    let parent_window = data.offset() != 0
+        && match data.data_type() {
+            DataType::Struct(_) => children.iter().any(|child| child.len() != data.len()),
+            DataType::Union(_, UnionMode::Sparse) => true,
+            _ => false,
+        };
+    parent_window || children.iter().any(needs_child_alignment)
+}
+
+// Move those windows into child descriptors before the native copy. All
+// buffers in this view still belong to the source.
+fn aligned_view(data: &ArrayData, start: usize, len: usize) -> ArrayData {
+    let child_width = match data.data_type() {
+        DataType::Struct(_) | DataType::Union(_, UnionMode::Sparse) => Some(1),
+        DataType::FixedSizeList(_, width) => Some(*width as usize),
+        _ => None,
+    };
+    if child_width.is_none() && data.child_data().is_empty() {
+        return data.slice(start, len);
+    }
+
+    let offset = data.offset() + start;
+    let children = data
+        .child_data()
+        .iter()
+        .map(|child| {
+            match child_width {
+                // ArrayData::slice already propagated this struct's window.
+                Some(_)
+                    if matches!(data.data_type(), DataType::Struct(_))
+                        && child.len() == data.len() =>
+                {
+                    aligned_view(child, start, len)
+                }
+                Some(width) => {
+                    let child_start = offset.checked_mul(width).expect("child offset overflow");
+                    let child_len = len.checked_mul(width).expect("child length overflow");
+                    aligned_view(child, child_start, child_len)
+                }
+                None => aligned_view(child, 0, child.len()),
+            }
+        })
+        .collect();
+    let mut builder = if child_width.is_some() {
+        ArrayDataBuilder::new(data.data_type().clone())
+            .len(len)
+            .nulls(data.nulls().map(|nulls| nulls.slice(start, len)))
+    } else {
+        data.slice(start, len).into_builder()
+    };
+    if matches!(data.data_type(), DataType::Union(_, UnionMode::Sparse)) {
+        builder = builder.add_buffer(data.buffers()[0].slice_with_length(offset, len));
+    }
+    builder
+        .child_data(children)
+        .build()
+        .expect("aligned children cover the selected rows")
+}
+
+/// Deep copy an array, extracting only the sliced portion.
 pub fn deep_copy_array_sliced(array: &dyn Array) -> Arc<dyn Array> {
     let data = array.to_data();
     let data = deep_copy_array_data_sliced(&data);
     make_array(data)
 }
 
-/// Deep copy a RecordBatch, extracting only the sliced portion using MutableArrayData
+/// Deep copy a record batch, extracting only the sliced portion.
 pub fn deep_copy_batch_sliced(batch: &RecordBatch) -> crate::Result<RecordBatch> {
     let arrays = batch
         .columns()
@@ -130,18 +184,15 @@ pub fn deep_copy_batch_sliced(batch: &RecordBatch) -> crate::Result<RecordBatch>
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, BooleanArray, Int32Array, RecordBatch, StringArray};
+    use arrow_array::{Array, BooleanArray, Int32Array, RecordBatch, StringArray, UnionArray};
     use arrow_data::ArrayDataBuilder;
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, UnionFields};
 
     #[test]
     fn raw_sliced_fixed_size_list_data_keeps_its_child_offset() {
         // `ArrayData::slice` records the offset on the parent and leaves the
         // child whole -- a shape `FixedSizeListArray::slice` never produces,
-        // but a legal one this public helper can be handed directly. Arrow's
-        // extender forwards `start * size` to that unsliced child and adds
-        // nothing, so the index it gets has to be the absolute one; this is
-        // here to stop the boolean fix from being generalised over it.
+        // but a legal one this public helper can be handed directly.
         let child = Int32Array::from(vec![10, 11, 20, 21]).to_data();
         let field = Arc::new(Field::new_list_field(DataType::Int32, false));
         let data = ArrayDataBuilder::new(DataType::FixedSizeList(field, 2))
@@ -160,8 +211,7 @@ mod tests {
     fn raw_sliced_struct_of_fixed_size_list_reaches_the_right_values() {
         // Slicing raw struct data pushes the window into the struct's children,
         // and a fixed-size-list child takes it as its own parent offset with
-        // its values left whole. Two levels of offset, and the absolute index
-        // has to remain right through both of them.
+        // its values left whole. Apply the slice once across both levels.
         let values = Int32Array::from(vec![10, 11, 20, 21, 30, 31]).to_data();
         let item = Arc::new(Field::new_list_field(DataType::Int32, false));
         let list = ArrayDataBuilder::new(DataType::FixedSizeList(item, 2))
@@ -185,8 +235,7 @@ mod tests {
     #[test]
     fn raw_parent_offset_struct_keeps_the_selected_child_row() {
         // A struct whose children are whole and whose window is the parent
-        // offset: arrow's struct extender forwards the index to those children
-        // untouched, so it has to be the absolute one.
+        // offset. The child still starts at row zero.
         let field = Arc::new(Field::new("a", DataType::Int32, false));
         let data = ArrayDataBuilder::new(DataType::Struct(vec![field].into()))
             .len(1)
@@ -198,6 +247,115 @@ mod tests {
         let copied = super::deep_copy_array_data_sliced(&data);
         let copied_child = Int32Array::from(copied.child_data()[0].clone());
         assert_eq!(copied_child.values().as_ref(), &[20]);
+    }
+
+    #[rstest::rstest]
+    #[case::window_on_parent(false)]
+    #[case::window_on_children(true)]
+    fn nullable_struct_slice_preserves_child_values_and_validity(#[case] slice_children: bool) {
+        let item = Arc::new(Field::new_list_field(DataType::Int32, false));
+        let lists = ArrayDataBuilder::new(DataType::FixedSizeList(item, 2))
+            .len(4)
+            .nulls(Some(arrow_buffer::NullBuffer::from(vec![
+                false, true, true, true,
+            ])))
+            .add_child_data(
+                Int32Array::from(vec![
+                    None,
+                    None,
+                    Some(20),
+                    Some(21),
+                    Some(30),
+                    Some(31),
+                    Some(40),
+                    Some(41),
+                ])
+                .to_data(),
+            )
+            .build()
+            .unwrap()
+            .slice(1, 3);
+        let flags = BooleanArray::from(vec![Some(true), None, Some(false)]).to_data();
+        let variants = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("a", DataType::Int32, false),
+                Field::new("b", DataType::Int32, false),
+            ],
+        )
+        .unwrap();
+        let union = UnionArray::try_new(
+            variants,
+            vec![0, 1, 0].into(),
+            None,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![4, 5, 6])),
+            ],
+        )
+        .unwrap();
+        let fields = vec![
+            Field::new("list", lists.data_type().clone(), false),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("union", union.data_type().clone(), true),
+        ];
+        let data = ArrayDataBuilder::new(DataType::Struct(fields.into()))
+            .len(3)
+            .nulls(Some(arrow_buffer::NullBuffer::from(vec![
+                true, false, true,
+            ])))
+            .add_child_data(lists)
+            .add_child_data(flags)
+            .add_child_data(union.to_data())
+            .build()
+            .unwrap();
+        let sliced = if slice_children {
+            data.slice(1, 2)
+        } else {
+            let nulls = data.nulls().unwrap().slice(1, 2);
+            data.into_builder()
+                .len(2)
+                .offset(1)
+                .nulls(Some(nulls))
+                .build()
+                .unwrap()
+        };
+
+        let copied = super::deep_copy_array_data_sliced(&sliced);
+        assert_eq!(copied.offset(), 0);
+        assert_eq!(
+            copied.nulls().unwrap().iter().collect::<Vec<_>>(),
+            [false, true]
+        );
+        let values = Int32Array::from(copied.child_data()[0].child_data()[0].clone());
+        assert_eq!(values.values().as_ref(), &[30, 31, 40, 41]);
+        let flags = BooleanArray::from(copied.child_data()[1].clone());
+        assert_eq!(flags.iter().collect::<Vec<_>>(), [None, Some(false)]);
+        let union = UnionArray::from(copied.child_data()[2].clone());
+        assert_eq!(union.type_ids().as_ref(), &[1, 0]);
+        assert_eq!(Int32Array::from(union.value(0).to_data()).value(0), 5);
+        assert_eq!(Int32Array::from(union.value(1).to_data()).value(0), 3);
+    }
+
+    #[test]
+    fn sliced_fixed_size_list_copies_its_struct_values() {
+        let fields = vec![Field::new("value", DataType::Int32, false)];
+        let values = ArrayDataBuilder::new(DataType::Struct(fields.into()))
+            .len(5)
+            .add_child_data(Int32Array::from(vec![10, 20, 30, 40, 50]).to_data())
+            .build()
+            .unwrap()
+            .slice(1, 4);
+        let item = Arc::new(Field::new_list_field(values.data_type().clone(), false));
+        let lists = ArrayDataBuilder::new(DataType::FixedSizeList(item, 2))
+            .len(2)
+            .add_child_data(values)
+            .build()
+            .unwrap();
+
+        let copied = super::deep_copy_array_data_sliced(&lists.slice(1, 1));
+        let values = Int32Array::from(copied.child_data()[0].child_data()[0].clone());
+        assert_eq!(values.values().as_ref(), &[40, 50]);
     }
 
     #[test]
