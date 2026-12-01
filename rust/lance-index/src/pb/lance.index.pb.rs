@@ -444,25 +444,6 @@ impl ::prost::Name for VectorIndexDetails {
         "/lance.index.pb.VectorIndexDetails".into()
     }
 }
-/// Manifest index_details for RabitQ segments that zero-pad input vectors
-/// before rotation. Readers use this distinct type URL to skip unsupported
-/// segments before opening their index files.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PaddedRabitIndexDetails {
-    /// Required vector configuration with RabitQuantization compression.
-    #[prost(message, optional, tag = "1")]
-    pub vector: ::core::option::Option<VectorIndexDetails>,
-}
-impl ::prost::Name for PaddedRabitIndexDetails {
-    const NAME: &'static str = "PaddedRabitIndexDetails";
-    const PACKAGE: &'static str = "lance.index.pb";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.index.pb.PaddedRabitIndexDetails".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.index.pb.PaddedRabitIndexDetails".into()
-    }
-}
 /// Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HnswParameters {
