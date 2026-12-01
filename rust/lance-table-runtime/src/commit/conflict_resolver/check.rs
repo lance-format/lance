@@ -119,15 +119,8 @@ impl<'a> TransactionRebase<'a> {
 
     /// Record that the commits being checked took `since` to `latest`.
     pub fn record_window(&mut self, since: Arc<Manifest>, latest: Arc<Manifest>) {
-        self.footprint_basis.since = Some(since);
-        self.footprint_basis.latest = Some(latest);
-    }
-
-    /// Record what the catch-up records of one commit, which took `before`
-    /// to `after`.
-    #[cfg(test)]
-    pub(crate) fn record_commit(&mut self, before: &Manifest, after: Arc<Manifest>) {
-        self.record_window(Arc::new(before.clone()), after);
+        self.window_bounds.since = Some(since);
+        self.window_bounds.latest = Some(latest);
     }
 
     /// Check this transaction against `committed`, every transaction
@@ -197,8 +190,8 @@ impl<'a> TransactionRebase<'a> {
         last_version: u64,
     ) -> Result<()> {
         let (Some(since), Some(latest)) = (
-            self.footprint_basis.since.clone(),
-            self.footprint_basis.latest.clone(),
+            self.window_bounds.since.clone(),
+            self.window_bounds.latest.clone(),
         ) else {
             return Err(self.retryable_conflict_err(last, last_version));
         };

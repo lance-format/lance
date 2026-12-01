@@ -4,12 +4,13 @@
 //! Whether a pending transaction can still land on the commits that landed
 //! after it read.
 //!
-//! A pending transaction states the parts of the table it read or writes
+//! A pending transaction states the parts of the table it reads or writes
 //! ([`Part`]). The commits that landed since it read are seen as one change
-//! of state, from the manifest it read to the latest one ([`Window`]): each
-//! part is looked up in both and compared, and a part that changed is a
-//! conflict. Writes and reads are treated alike, so two writers of one part
-//! collide and the first to commit wins.
+//! of state, from the manifest it read -- or, on a retry, the previous
+//! attempt's latest -- to the latest one ([`Window`]): each part is looked up
+//! in both and compared, and a part that changed is a conflict. Writes and
+//! reads are treated alike, so two writers of one part collide and the first
+//! to commit wins.
 //!
 //! The manifests cannot say everything. What only a committed transaction
 //! knows is what it [`Did`]: whether it inserted rows and with which keys,
@@ -17,6 +18,14 @@
 //! fields it wrote values for, which indices it wrote, and whether it reset
 //! the table. A pending transaction states what it cannot land over as
 //! [`Forbid`]s, each checked against what every committed transaction did.
+//!
+//! ```text
+//! pending Footprint                Window
+//!   parts   --- looked up in -----> since manifest, latest manifest
+//!                                   (differs between them: conflict)
+//!   forbids --- checked against --> each committed transaction's Did
+//!                                   (occurs in any: conflict)
+//! ```
 //!
 //! Nothing here diffs whole manifests: a part is found by id in each manifest,
 //! so the cost grows with what the pending transaction touches, not with the
@@ -267,7 +276,7 @@ impl Forbid {
 /// never serialized, so the rule can change without a format change.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Footprint {
-    /// Every part this transaction read or writes.
+    /// Every part this transaction reads or writes.
     parts: HashSet<Part>,
     /// What it did that the manifests do not show.
     did: Did,
@@ -359,8 +368,9 @@ impl Footprint {
         }
     }
 
-    /// Record that this transaction needs `part` exactly as it read it.
-    pub(super) fn read(&mut self, part: Part) {
+    /// Record that this transaction reads or writes `part`, so needs it
+    /// exactly as it read it.
+    pub(super) fn touch(&mut self, part: Part) {
         self.parts.insert(part);
     }
 
@@ -368,13 +378,13 @@ impl Footprint {
     /// tolerates any other change to it: values for a field it mints, an
     /// overlay, a widened index segment, a restamp.
     pub(super) fn require_fragment(&mut self, fragment: u64) {
-        self.read(Part::FragmentExists(fragment));
+        self.touch(Part::FragmentExists(fragment));
     }
 
     /// Record that this transaction needs `field` to still be in the schema.
     pub(super) fn require_field(&mut self, field: FieldRef) {
         if let Some(field) = committed_field(field) {
-            self.read(Part::FieldExists(field));
+            self.touch(Part::FieldExists(field));
         }
     }
 
@@ -383,7 +393,7 @@ impl Footprint {
     /// child added under it included.
     pub(super) fn write_field_definition(&mut self, field: FieldRef) {
         if let Some(field) = committed_field(field) {
-            self.read(Part::FieldDefinition(field));
+            self.touch(Part::FieldDefinition(field));
         }
     }
 
@@ -408,10 +418,10 @@ impl Footprint {
     ) {
         let fields: Vec<i32> = fields.into_iter().filter_map(committed_field).collect();
         if data_change && !fields.is_empty() {
-            self.read(Part::NewRowSchema);
+            self.touch(Part::NewRowSchema);
         }
         for field in fields.iter().copied() {
-            self.read(Part::FieldExists(field));
+            self.touch(Part::FieldExists(field));
         }
         let Some(fragment) = fragment.committed() else {
             return;
@@ -419,7 +429,7 @@ impl Footprint {
         self.require_fragment(fragment);
         self.forbids.push(Forbid::RelocationFrom(fragment));
         for field in fields.iter().copied() {
-            self.read(Part::FieldData { fragment, field });
+            self.touch(Part::FieldData { fragment, field });
         }
         if data_change {
             self.did.wrote_values.extend(fields);
@@ -439,10 +449,10 @@ impl Footprint {
     ) {
         let fields: Vec<i32> = fields.into_iter().filter_map(committed_field).collect();
         if !fields.is_empty() {
-            self.read(Part::NewRowSchema);
+            self.touch(Part::NewRowSchema);
         }
         for field in fields.iter().copied() {
-            self.read(Part::FieldExists(field));
+            self.touch(Part::FieldExists(field));
         }
         if let Some(fragment) = fragment.committed() {
             self.require_fragment(fragment);
@@ -475,7 +485,7 @@ impl Footprint {
         };
         for field in fields.into_iter().filter_map(committed_field) {
             self.did.superseded_overlays.insert((fragment, field));
-            self.read(Part::Cells { fragment, field });
+            self.touch(Part::Cells { fragment, field });
         }
     }
 
@@ -483,7 +493,7 @@ impl Footprint {
     /// none, and needs the rest of the fragment only to still be there.
     pub(super) fn add_deletions(&mut self, fragment: u64) {
         self.require_fragment(fragment);
-        self.read(Part::Deletions(fragment));
+        self.touch(Part::Deletions(fragment));
     }
 
     /// Record that this transaction removes `fragment` outright, deleting its
@@ -493,8 +503,8 @@ impl Footprint {
     /// nor is a change to the deletions.
     pub(super) fn remove_fragment(&mut self, fragment: u64) {
         self.require_fragment(fragment);
-        self.read(Part::DataFiles(fragment));
-        self.read(Part::Deletions(fragment));
+        self.touch(Part::DataFiles(fragment));
+        self.touch(Part::Deletions(fragment));
     }
 
     /// Record that this transaction removes `fragment` after moving its rows
@@ -508,7 +518,7 @@ impl Footprint {
     /// Record that this transaction adds a fragment, whose rows were prepared
     /// against the schema it read, and whether its rows are new ones.
     pub(super) fn add_rows(&mut self, inserts: bool) {
-        self.read(Part::NewRowSchema);
+        self.touch(Part::NewRowSchema);
         self.did.inserted_rows |= inserts;
     }
 
@@ -585,7 +595,7 @@ impl Footprint {
         fields: impl IntoIterator<Item = FieldRef>,
     ) {
         for field in fields.into_iter().filter_map(committed_field) {
-            self.read(Part::IndexedFieldData { fragment, field });
+            self.touch(Part::IndexedFieldData { fragment, field });
         }
     }
 
@@ -625,7 +635,7 @@ impl Footprint {
             // rows elsewhere, with new values no cell of this fragment shows.
             self.forbids.push(Forbid::RelocationFrom(fragment));
             for field in fields.iter().copied() {
-                self.read(Part::Cells { fragment, field });
+                self.touch(Part::Cells { fragment, field });
             }
         }
     }
@@ -634,11 +644,11 @@ impl Footprint {
     /// or the whole map when it replaces rather than merges.
     pub(super) fn write_map_update(&mut self, map: ConfigMap, update: &UpdateMap) {
         if update.replace {
-            self.read(Part::Map(map));
+            self.touch(Part::Map(map));
             return;
         }
         for entry in &update.update_entries {
-            self.read(Part::MapEntry {
+            self.touch(Part::MapEntry {
                 map: map.clone(),
                 key: entry.key.clone(),
             });
@@ -649,9 +659,9 @@ impl Footprint {
     /// and its location must both still be free.
     pub(super) fn add_base(&mut self, base: &BasePath) {
         if let Some(name) = &base.name {
-            self.read(Part::BaseName(name.clone()));
+            self.touch(Part::BaseName(name.clone()));
         }
-        self.read(Part::BaseLocation(base.path.clone()));
+        self.touch(Part::BaseLocation(base.path.clone()));
     }
 
     /// Mark this transaction as one whose footprint cannot be stated.
@@ -672,11 +682,11 @@ impl Footprint {
     /// Record that this transaction needs every piece of `fragment` as it
     /// read it.
     fn read_whole_fragment(&mut self, fragment: u64) {
-        self.read(Part::FragmentExists(fragment));
-        self.read(Part::DataFiles(fragment));
-        self.read(Part::Overlays(fragment));
-        self.read(Part::RowVersions(fragment));
-        self.read(Part::Deletions(fragment));
+        self.touch(Part::FragmentExists(fragment));
+        self.touch(Part::DataFiles(fragment));
+        self.touch(Part::Overlays(fragment));
+        self.touch(Part::RowVersions(fragment));
+        self.touch(Part::Deletions(fragment));
     }
 
     /// Record that this transaction moves some of `fragment`'s rows into a
@@ -684,8 +694,8 @@ impl Footprint {
     /// files are what the moved rows are copied from, so they must be as read.
     fn relocate_rows_out_of(&mut self, fragment: u64) {
         self.did.relocated_rows_from.insert(fragment);
-        self.read(Part::DataFiles(fragment));
-        self.read(Part::Overlays(fragment));
+        self.touch(Part::DataFiles(fragment));
+        self.touch(Part::Overlays(fragment));
     }
 
     /// Record a write into a logical index, which no concurrent write it
