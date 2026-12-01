@@ -702,7 +702,7 @@ impl Schema {
                 )));
             }
 
-            if let Some(self_field) = self.field(&field.name) {
+            if let Some(self_field) = self.fields.iter().find(|f| f.name == field.name) {
                 new_fields.push(self_field.project_by_field(field, on_type_mismatch)?);
             } else if matches!(on_missing, OnMissing::Error) {
                 return Err(Error::schema(format!("Field {} not found", field.name)));
@@ -1531,7 +1531,12 @@ impl Projection {
                 }
                 ROW_CREATED_AT_VERSION => projection.with_row_created_at_version = true,
                 name => {
-                    if projection.base_schema().field(name).is_none() {
+                    if !projection
+                        .base_schema()
+                        .fields
+                        .iter()
+                        .any(|f| f.name == name)
+                    {
                         return Err(Error::invalid_input(format!(
                             "Column '{name}' not found in schema"
                         )));

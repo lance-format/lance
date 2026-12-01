@@ -6367,6 +6367,40 @@ def test_fts_covering_projection_without_table_reads(tmp_path, cache_bytes):
         )
 
 
+@pytest.mark.parametrize("plain", ["id", 'doc"id'])
+def test_fts_covering_mixed_take_uses_literal_field(tmp_path, plain):
+    literal = f"`{plain}`"
+    rows = pa.table(
+        {
+            "text": ["needle filler", "needle needle needle", "needle filler filler"],
+            plain: ["wrong-0", "wrong-1", "wrong-tail"],
+            literal: ["stored-0", "stored-1", "tail"],
+        }
+    )
+    ds = lance.write_dataset(rows.slice(0, 2), tmp_path, enable_stable_row_ids=True)
+    ds.create_scalar_index("text", "FTS", covering_columns=[literal])
+    ds = lance.write_dataset(rows.slice(2), tmp_path, mode="append")
+    snapshot = lance.dataset(
+        tmp_path, version=ds.version, session=lance.Session(index_cache_size_bytes=0)
+    )
+    ds.delete("text = 'needle filler filler'")
+    assert ds.count_rows() == 2
+
+    search = dict(full_text_query=MatchQuery("needle", "text"), with_row_id=True)
+    control = snapshot.to_table(columns=["_score"], **search)
+    # Double the two literal backticks inside the SQL-quoted column name.
+    scan = snapshot.scanner(
+        columns={"business": f"```{plain}```", "_score": "_score"}, **search
+    )
+    got = scan.to_table()
+    assert sorted(got["_rowid"].to_pylist()) == [0, 1, 2]
+    assert got.select(["_rowid", "_score"]).equals(control.select(["_rowid", "_score"]))
+    assert got["business"].equals(rows[literal].take(got["_rowid"]))
+    metrics = scan.analyze_plan()
+    assert re.search(r"\bcovering_demand_rows=2\b", metrics)
+    assert re.search(r"\bcovering_take_rows=1\b", metrics)
+
+
 @pytest.mark.parametrize("cache_bytes", [0, 16 << 20], ids=["point", "cache"])
 def test_fts_covering_scalar_value_types(tmp_path, cache_bytes):
     rows = pa.table(

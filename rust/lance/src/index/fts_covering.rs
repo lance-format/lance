@@ -35,7 +35,7 @@ use lance_core::{
 use lance_datafusion::exec::RecordBatchExec;
 use lance_index::scalar::{
     FullTextSearchQuery,
-    lance_format::{BufferedIndexColumn, LanceIndexStore},
+    lance_format::{BufferedIndexColumn, CoveringFile, LanceIndexStore},
 };
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
@@ -482,6 +482,29 @@ struct Payload {
 }
 
 impl Payload {
+    async fn open_document_file(
+        &self,
+        segment: &IndexMetadata,
+        file: &lance_table::format::IndexFile,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Option<CoveringFile>> {
+        let store = LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
+        let result = if matches!(pool.memory_limit(), MemoryLimit::Infinite) {
+            store
+                .open_covering_file(&file.path, file.size_bytes)
+                .await
+                .map(Some)
+        } else {
+            store
+                .open_covering_file_from_cache(&file.path, file.size_bytes)
+                .await
+        };
+        match result {
+            Err(e) if e.is_not_found() => Ok(None),
+            result => result,
+        }
+    }
+
     /// Decide before splitting a ranked page for point decoding. If no selected
     /// cloud partition can serve this field from cache, a large page benefits
     /// from the scanner grouping all its winners by fragment in one Take.
@@ -526,11 +549,8 @@ impl Payload {
             if capacity == 0 || max_entry == 0 {
                 continue;
             }
-            let index = LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
-            let docs = match index.open_covering_file(&file.path, file.size_bytes).await {
-                Ok(docs) => docs,
-                Err(e) if e.is_not_found() => continue,
-                Err(e) => return Err(e),
+            let Some(docs) = self.open_document_file(segment, file, pool).await? else {
+                continue;
             };
             if let Some(name) = self.physical_name(docs.schema())
                 && let Some(buffers) = docs.column_buffers(name)?
@@ -565,12 +585,10 @@ impl Payload {
                 Some(CoveringBorrow::new(resident.encoded_bytes(), metrics)),
             )
         } else {
-            let store = LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
-            let docs = match store.open_covering_file(&file.path, file.size_bytes).await {
-                Ok(docs) => Arc::new(docs),
-                Err(e) if e.is_not_found() => return Ok(None),
-                Err(e) => return Err(e),
+            let Some(docs) = self.open_document_file(segment, file, pool).await? else {
+                return Ok(None);
             };
+            let docs = Arc::new(docs);
             let Some(physical) = self.physical_name(docs.schema()) else {
                 return Ok(None);
             };
@@ -754,10 +772,7 @@ impl Payload {
                 {
                     return Ok(None);
                 }
-                let projection = self
-                    .dataset
-                    .schema()
-                    .project(&[self.field.name().as_str()])?;
+                let projection = self.dataset.schema().project_by_ids(&[self.id], true);
                 let ids = unique.iter().map(|(id, _)| *id).collect::<Vec<_>>();
                 let taken = self.dataset.take_rows(&ids, projection).await?;
                 if taken.num_rows() != ids.len() {

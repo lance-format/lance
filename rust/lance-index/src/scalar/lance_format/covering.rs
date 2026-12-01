@@ -16,10 +16,7 @@ use lance_file::{
     reader::{CachedFileMetadata, FileReader, FileReaderOptions},
     versions,
 };
-use lance_io::{
-    scheduler::{FileScheduler, ScanScheduler},
-    utils::CachedFileSize,
-};
+use lance_io::scheduler::{FileScheduler, ScanScheduler};
 use object_store::path::Path;
 
 use super::{CurrentIndexReader, IndexReader};
@@ -255,9 +252,8 @@ impl EncodingsIo for ColumnIo {
         }
         let scheduler = self.scheduler.clone();
         let path = self.path.clone();
-        let size = CachedFileSize::new(self.file_size);
         async move {
-            let file = scheduler.open_file(&path, &size).await?;
+            let file = scheduler.open_file_for_ranges(&path).await?;
             let values = LanceEncodingsIo::new(file)
                 .submit_request(missing, priority)
                 .await?;

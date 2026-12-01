@@ -204,6 +204,58 @@ impl LanceIndexStore {
         })
     }
 
+    /// Reuse the scorer's decoded metadata for a memory-limited projection.
+    /// A cache miss leaves materialization to the dataset reader. A cache hit
+    /// needs only a size check before individual admitted ranges can be read.
+    ///
+    /// ```
+    /// # use lance_index::scalar::lance_format::LanceIndexStore;
+    /// # async fn example(store: &LanceIndexStore, size: u64) -> lance_core::Result<()> {
+    /// if let Some(file) = store.open_covering_file_from_cache("part_0_docs.lance", size).await? {
+    ///     let points = file.points();
+    ///     let id = points.column_index("id")?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_covering_file_from_cache(
+        &self,
+        name: &str,
+        size: u64,
+    ) -> Result<Option<CoveringFile>> {
+        let path = self.index_file_path(name)?;
+        let Some(metadata) = self
+            .metadata_cache
+            .get_resident_with_key(&IndexFileMetadataKey { path: &path })
+            .await
+        else {
+            return Ok(None);
+        };
+        let file = self
+            .scheduler
+            .open_file_for_ranges(&path)
+            .await?
+            .with_priority(self.io_priority);
+        let actual_size = file.reader().size().await? as u64;
+        if size != 0 && actual_size != size {
+            return Err(Error::invalid_input(format!(
+                "object at '{path}' has {actual_size} bytes, checkpoint expects {size}"
+            )));
+        }
+        if metadata.file_size() != actual_size {
+            return Err(Error::corrupt_file(
+                path,
+                "index file length disagrees with cached metadata",
+            ));
+        }
+        Ok(Some(CoveringFile {
+            path,
+            file,
+            metadata,
+            scheduler: self.scheduler.clone(),
+        }))
+    }
+
     async fn covering_file_metadata(
         &self,
         path: &Path,
@@ -1230,6 +1282,81 @@ mod tests {
                     .is_none()
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_covering_metadata_reads_only_the_winners_ranges_in_a_small_object() -> Result<()>
+    {
+        use arrow_array::Array;
+
+        let dir = TempDir::default();
+        let (object_store, base) = concrete_test_store(&dir);
+        let object_store = Arc::new(object_store.with_block_size(1 << 20));
+        let store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            base.index_dir,
+            base.metadata_cache,
+            ConcreteFileVersion::V2_1,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            CoveringFile::stored_field("id".into(), DataType::Utf8),
+            CoveringFile::stored_field("tag".into(), DataType::Int32),
+        ]));
+        let large = "z".repeat(128 * 1024);
+        let ids = Arc::new(StringArray::from(vec!["abc", large.as_str()]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![ids.clone(), Arc::new(Int32Array::from(vec![7, 8]))],
+        )?;
+        let name = "docs.lance";
+        let mut writer = store.new_index_file(name, schema).await?;
+        writer.write_record_batch(batch).await?;
+        let size = writer.finish().await?.size_bytes;
+        assert!(size > large.len() as u64 && size < object_store.block_size() as u64);
+
+        object_store.io_stats_incremental();
+        assert!(
+            store
+                .open_covering_file_from_cache(name, size)
+                .await?
+                .is_none()
+        );
+        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+
+        // The scorer normally loads this metadata. A later bounded projection
+        // must validate the object without fetching a whole block or a footer.
+        drop(store.open_index_file(name).await?);
+        object_store.io_stats_incremental();
+        let file = store
+            .open_covering_file_from_cache(name, size)
+            .await?
+            .unwrap();
+        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        let buffered = file
+            .buffer_column(file.column_buffers("tag")?.unwrap())
+            .await?;
+        object_store.io_stats_incremental();
+        for points in [file.points(), buffered.points()] {
+            let col = points.column_index("id")?.unwrap();
+            let winner = points
+                .read(col, 0, &DataType::Utf8, |_| Ok(()))
+                .await?
+                .unwrap();
+            assert_eq!(winner.to_data(), ids.slice(0, 1).to_data());
+            let bytes = object_store.io_stats_incremental().read_bytes;
+            assert!(
+                (1..=32).contains(&bytes),
+                "read {bytes} bytes for a 3-byte winner"
+            );
+        }
+        assert!(
+            store
+                .open_covering_file_from_cache(name, size - 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
         Ok(())
     }
 
