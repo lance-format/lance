@@ -32,6 +32,7 @@ use lance_core::{
     ROW_ID,
     cache::{CacheKey, CacheTier, LanceCache},
 };
+use lance_datafusion::exec::RecordBatchExec;
 use lance_index::scalar::{
     FullTextSearchQuery,
     lance_format::{BufferedIndexColumn, LanceIndexStore},
@@ -1067,12 +1068,8 @@ impl ExecutionPlan for FtsCoveringExec {
                     // A finite pool may encounter an unbounded variable-width
                     // value or a residual. Let ordinary ordered Take stream its
                     // batches; collecting them here would defeat its byte budget.
-                    let batch_schema = batch.schema();
-                    let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
-                        &[vec![batch]],
-                        batch_schema,
-                        None,
-                    )?;
+                    // Keep the ranked keys together so Take can group them by fragment.
+                    let input = Arc::new(RecordBatchExec::new(batch));
                     let plan = fallback.replace_children(
                         vec![input],
                         datafusion_physical_plan::ReplaceChildrenOptions::new(

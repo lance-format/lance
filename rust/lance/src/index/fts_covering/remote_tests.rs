@@ -184,3 +184,37 @@ async fn large_cloud_winner_pages_take_in_rank_order() -> Result<()> {
     assert_eq!((taken, demand), (0, 1));
     Ok(())
 }
+
+#[tokio::test]
+async fn cloud_take_preserves_the_ranked_page_before_strict_output_batching() -> Result<()> {
+    use datafusion::prelude::SessionConfig;
+
+    const ROWS: usize = 16_384;
+    let (payload, _, _, _) = fixture(ROWS).await?;
+    payload.dataset.session.set_index_cache_capacity(0)?;
+    let mut scan = payload.dataset.scan();
+    scan.full_text_search(FullTextSearchQuery::new("match".into()))?
+        .with_row_id()
+        .project(&["id", "_score"])?
+        .limit(Some(ROWS as i64), None)?
+        .batch_size(64)
+        .strict_batch_size(true);
+    let plan = scan.create_plan().await?;
+    let mut node = plan.as_ref();
+    while !node.is::<FtsCoveringExec>() {
+        node = node.children()[0].as_ref();
+    }
+    let covering = node.downcast_ref::<FtsCoveringExec>().unwrap();
+    let context = Arc::new(
+        TaskContext::default().with_session_config(SessionConfig::default().with_batch_size(64)),
+    );
+    // Inspect the ordinary Take output before the scanner enforces the 64-row
+    // delivery size. This ordered read joins once per input batch of ranked keys.
+    let mut taken = covering.execute(0, context)?;
+    let page = taken.try_next().await?.unwrap();
+    assert_eq!(page.num_rows(), ROWS);
+    assert!(taken.try_next().await?.is_none());
+    assert_eq!(covering.metrics.take_rows.value(), ROWS);
+    assert_eq!(covering.metrics.demand_rows.value(), 0);
+    Ok(())
+}
