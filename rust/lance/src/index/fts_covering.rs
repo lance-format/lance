@@ -44,8 +44,6 @@ use crate::{
     io::exec::fts::{fts_doc_location, with_fts_doc_locations},
 };
 
-const COVERING_FIELD_IDS: &str = "covering_field_ids";
-
 pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
@@ -411,7 +409,6 @@ impl Payload {
         };
         let cache = &self.dataset.index_cache;
         let key = PayloadKey(format!("{uuid}/{partition}/{}", self.id));
-        let physical = format!("__covering_{}", self.id);
         let mut demand = false;
         let reader = if let Some(resident) = cache.get_with_key(&key).await {
             resident.reader()
@@ -422,12 +419,12 @@ impl Payload {
                 Err(e) if e.is_not_found() => return Ok(None),
                 Err(e) => return Err(e),
             };
-            if !self.can_serve(docs.schema(), &physical) {
+            let Some(physical) = self.physical_name(docs.schema()) else {
                 return Ok(None);
-            }
+            };
             let mut resident = None;
             if cache.max_entry_bytes().is_some_and(|n| n > 0)
-                && let Some(buffers) = docs.column_buffers(&physical)?
+                && let Some(buffers) = docs.column_buffers(physical)?
             {
                 let file = docs.clone();
                 let result = cache
@@ -458,10 +455,12 @@ impl Payload {
                 docs.point_reader().await?
             }
         };
-        if !self.can_serve(reader.schema(), &physical)
-            || offsets
-                .last()
-                .is_some_and(|&last| last >= reader.num_rows() as u64)
+        let Some(physical) = self.physical_name(reader.schema()) else {
+            return Ok(None);
+        };
+        if offsets
+            .last()
+            .is_some_and(|&last| last >= reader.num_rows() as u64)
         {
             return Ok(None);
         }
@@ -469,39 +468,18 @@ impl Payload {
             .iter()
             .map(|&v| v as usize..v as usize + 1)
             .collect::<Vec<_>>();
-        let batch = reader.read_ranges(&ranges, Some(&[&physical])).await?;
+        let batch = reader.read_ranges(&ranges, Some(&[physical])).await?;
         if demand {
             metrics.demand_rows.add(batch.num_rows());
         }
         Ok(Some(batch.column(0).clone()))
     }
 
-    fn can_serve(&self, schema: &lance_core::datatypes::Schema, physical: &str) -> bool {
-        let Some(ids) = schema.metadata.get(COVERING_FIELD_IDS) else {
-            return false;
-        };
-        let fields = &schema.fields;
-        if fields.len() < 3
-            || !matches!(fields[0].name.as_str(), "_rowid" | "_rowaddr")
-            || fields[1].name != "_num_tokens"
-        {
-            return false;
-        }
-        let mut ids = ids.split(',');
-        let mut seen = std::collections::HashSet::new();
-        let mut found = false;
-        for field in &fields[2..] {
-            let Some(id) = ids.next().and_then(|id| id.parse::<i32>().ok()) else {
-                return false;
-            };
-            if id < 0 || !seen.insert(id) || field.name != format!("__covering_{id}") {
-                return false;
-            }
-            if id == self.id {
-                found = field.name == physical && field.data_type() == *self.field.data_type();
-            }
-        }
-        found && ids.next().is_none()
+    /// Bind physical names at write time to logical dataset fields at read time.
+    fn physical_name<'a>(&self, schema: &'a lance_core::datatypes::Schema) -> Option<&'a str> {
+        let fields = lance_index::scalar::inverted::covering_document_fields(schema)?;
+        let field = fields.get(&self.id)?;
+        (field.data_type() == *self.field.data_type()).then_some(field.name.as_str())
     }
 
     async fn apply(

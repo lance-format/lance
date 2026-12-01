@@ -1411,7 +1411,13 @@ class CoveredFtsIndex(UpgradeDowngradeTest):
 @pytest.mark.compat
 @pytest.mark.parametrize(
     ("covered", "version"),
-    [(False, "13.0.0"), (True, "13.0.0"), (True, "14.0.3"), (True, "15.0.0")],
+    [
+        (False, "13.0.0"),
+        (True, "13.0.0"),
+        (False, "14.0.3"),
+        (True, "14.0.3"),
+        (True, "15.0.0"),
+    ],
 )
 def test_fts_covering_with_older_writers(venv_factory, tmp_path, covered, version):
     run_fts_covering_old_writer_case(venv_factory.get_venv(version), tmp_path, covered)
@@ -1438,7 +1444,7 @@ def run_fts_covering_old_writer_case(old, tmp_path, covered=True):
         covering_columns=["id"] if covered else [],
     )
     before_version = ds.version
-    if covered and old.version == "13.0.0":
+    if covered and old.version in {"13.0.0", "14.0.3"}:
         with pytest.raises(RuntimeError, match="cannot be read by this version"):
             old.execute_method(case, "rename_identifier")
         assert lance.dataset(case.path).version == before_version

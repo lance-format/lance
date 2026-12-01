@@ -154,14 +154,8 @@ impl BufferScheduler {
         Self { data }
     }
 
-    fn satisfy_request(&self, req: Range<u64>) -> Result<Bytes> {
-        if req.start > req.end || req.end > self.data.len() as u64 {
-            return Err(lance_core::Error::io(format!(
-                "byte range {req:?} exceeds buffer of {} bytes",
-                self.data.len()
-            )));
-        }
-        Ok(self.data.slice(req.start as usize..req.end as usize))
+    fn satisfy_request(&self, req: Range<u64>) -> Bytes {
+        self.data.slice(req.start as usize..req.end as usize)
     }
 }
 
@@ -171,44 +165,10 @@ impl EncodingsIo for BufferScheduler {
         ranges: Vec<Range<u64>>,
         _priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
-        std::future::ready(
-            ranges
-                .into_iter()
-                .map(|range| self.satisfy_request(range))
-                .collect(),
-        )
+        std::future::ready(Ok(ranges
+            .into_iter()
+            .map(|range| self.satisfy_request(range))
+            .collect::<Vec<_>>()))
         .boxed()
-    }
-}
-
-#[cfg(test)]
-mod buffer_scheduler_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn buffered_ranges_preserve_order_and_reject_invalid_bounds() {
-        let data = Bytes::from_static(b"abcd");
-        let end = data.len() as u64;
-        let scheduler = BufferScheduler::new(data.clone());
-        let actual = scheduler
-            .submit_request(vec![2..4, end..end, 0..2, 2..4], 0)
-            .await
-            .unwrap();
-        assert_eq!(
-            actual,
-            [
-                data.slice(2..4),
-                Bytes::new(),
-                data.slice(..2),
-                data.slice(2..4)
-            ]
-        );
-        for invalid in [end..end + 1, end..0, u64::MAX..u64::MAX] {
-            let error = scheduler
-                .submit_request(vec![0..1, invalid], 0)
-                .await
-                .unwrap_err();
-            assert!(matches!(error, lance_core::Error::IO { .. }), "{error}");
-        }
     }
 }

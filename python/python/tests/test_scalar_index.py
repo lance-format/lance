@@ -7555,8 +7555,13 @@ def test_fts_covering_docs_are_in_document_order(tmp_path):
         assert schema.metadata[b"covering_field_ids"].decode() == ",".join(
             map(str, carried)
         )
-        columns = [f"__covering_{field_id}" for field_id in carried]
-        assert schema.names[-2:] == columns
+        # The declaration orders the trailing fields. A rename in the dataset
+        # does not change the physical names of an existing docs file.
+        columns = schema.names[-len(carried) :]
+        assert [schema.field(name).type for name in columns] == [
+            rows.schema.field("tenant").type,
+            rows.schema.field("id").type,
+        ]
         batch = (
             LanceFileReader(str(path), columns=["_rowid", *columns])
             .read_all()
@@ -7641,6 +7646,20 @@ def test_fts_covering_lifecycle(tmp_path, stable):
     metrics = ds.optimize.compact_files(target_rows_per_fragment=16, num_threads=1)
     assert metrics.fragments_removed > 0
     assert visible_ids(ds) == ["changed", "new"]
+    if not stable:
+        # Eager remap moved the survivors and removed the deletion hole. Open a
+        # fresh reader before incremental optimization can rebuild the payload.
+        (tmp_path / "data").rename(tmp_path / "offline")
+        try:
+            cold = lance.dataset(
+                tmp_path, session=lance.Session(index_cache_size_bytes=0)
+            )
+            hits = cold.to_table(
+                columns=["id"], full_text_query=MatchQuery("shared", "text")
+            )
+            assert sorted(hits["id"].to_pylist()) == ["changed", "new", "skip"]
+        finally:
+            (tmp_path / "offline").rename(tmp_path / "data")
     ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=0)
     assert visible_ids(ds) == ["changed", "new"]
     live = {frag.fragment_id for frag in ds.get_fragments()}

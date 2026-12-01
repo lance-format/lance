@@ -14,8 +14,9 @@ use datafusion::physical_expr::{
     expressions::{Column, Literal},
 };
 use datafusion::physical_plan::{
-    ExecutionPlan, limit::GlobalLimitExec, projection::ProjectionExec,
-    repartition::RepartitionExec, sorts::sort::SortExec, union::UnionExec,
+    ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, limit::GlobalLimitExec,
+    projection::ProjectionExec, repartition::RepartitionExec, sorts::sort::SortExec,
+    union::UnionExec,
 };
 use futures::stream::{self, StreamExt};
 use lance_core::{Error, Result, utils::tokio::get_num_compute_intensive_cpus};
@@ -123,7 +124,10 @@ pub(crate) fn with_fts_doc_locations(
             }
         }
         return if has_index {
-            Ok(Some(plan.with_new_children(children)?))
+            Ok(Some(plan.replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?))
         } else {
             Ok(None)
         };
@@ -137,7 +141,10 @@ pub(crate) fn with_fts_doc_locations(
         if let [child] = children.as_slice()
             && let Some(child) = with_fts_doc_locations((*child).clone())?
         {
-            return Ok(Some(plan.with_new_children(vec![child])?));
+            return Ok(Some(plan.replace_children(
+                vec![child],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?));
         }
     }
     Ok(None)

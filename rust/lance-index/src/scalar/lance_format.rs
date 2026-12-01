@@ -200,6 +200,7 @@ impl LanceIndexStore {
             path,
             file,
             metadata,
+            scheduler: self.scheduler.clone(),
         })
     }
 

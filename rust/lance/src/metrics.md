@@ -57,13 +57,13 @@ are added.
 ### FTS covering projection
 
 Each `FtsCoveringExec` in `analyze_plan` reports one projected field across
-all partitions of that node. An indexed row can use a cached encoded file or
+all partitions of that node. An indexed row can use a cached document column or
 a point read. An unindexed winner can require a table Take.
 
 | Measurement | Unit | Meaning |
 | --- | --- | --- |
-| `covering_file_fills`, `covering_file_fill_bytes` | files, encoded bytes | Successful full-file reads by the elected cache loader. Cache hits and concurrent waiters contribute zero. The byte count is the file length and excludes metadata requests. |
-| `covering_demand_rows`, `covering_take_rows` | rows | Rows returned by uncached index point reads and table Takes, respectively. Duplicate winning offsets are coalesced within each fragment and input batch. |
+| `covering_column_fills`, `covering_column_fill_bytes` | columns, encoded bytes | Successful reads of the selected column's encoded buffers by the cache loader. Cache hits and concurrent waiters contribute zero. The count excludes file metadata. |
+| `covering_demand_rows`, `covering_take_rows` | rows | Rows returned by uncached index point reads and table Takes, respectively. The reader coalesces duplicate document ordinals within each partition and input batch. |
 | `covering_session_fill_peak_bytes` | bytes | Largest simultaneous session fill reservation observed when this node acquired a fill. Includes concurrent fills in the same session. A node that acquired none reports zero. |
 | `covering_output_peak_bytes` | bytes | Maximum simultaneous DataFusion reservations for this node's winner arrays and reordered output across its input batches. The consumer takes ownership of each emitted batch. |
 

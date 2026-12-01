@@ -4,7 +4,7 @@
 use std::{ops::Range, sync::Arc};
 
 use bytes::Bytes;
-use futures::{FutureExt, TryFutureExt, future::BoxFuture};
+use futures::{FutureExt, future::BoxFuture};
 use lance_core::{Error, Result, cache::LanceCache, deepsize::DeepSizeOf};
 use lance_encoding::EncodingsIo;
 use lance_file::{
@@ -12,7 +12,10 @@ use lance_file::{
     reader::{CachedFileMetadata, FileReader, FileReaderOptions},
     versions,
 };
-use lance_io::scheduler::FileScheduler;
+use lance_io::{
+    scheduler::{FileScheduler, ScanScheduler},
+    utils::CachedFileSize,
+};
 use object_store::path::Path;
 
 use super::{CurrentIndexReader, IndexReader};
@@ -20,6 +23,7 @@ use super::{CurrentIndexReader, IndexReader};
 pub struct CoveringFile {
     pub(super) path: Path,
     pub(super) file: FileScheduler,
+    pub(super) scheduler: Arc<ScanScheduler>,
     pub(super) metadata: Arc<CachedFileMetadata>,
 }
 
@@ -128,7 +132,14 @@ impl CoveringFile {
         let weight = buffers
             .bytes
             .saturating_add(ranges.capacity() * size_of::<(u64, Bytes)>());
-        let io = Arc::new(ColumnIo { ranges, fallback });
+        let io = Arc::new(ColumnIo {
+            ranges,
+            // A small-file reader may already own the entire object. Keep only
+            // the scheduler so that an unrelated column cannot stay resident.
+            scheduler: self.scheduler.clone(),
+            path: self.path.clone(),
+            file_size: self.metadata.file_size(),
+        });
         Ok(BufferedIndexColumn {
             reader: self.reader(io).await?,
             weight,
@@ -139,7 +150,9 @@ impl CoveringFile {
 #[derive(Debug)]
 struct ColumnIo {
     ranges: Vec<(u64, Bytes)>,
-    fallback: Arc<dyn EncodingsIo>,
+    scheduler: Arc<ScanScheduler>,
+    path: Path,
+    file_size: u64,
 }
 
 impl EncodingsIo for ColumnIo {
@@ -172,15 +185,20 @@ impl EncodingsIo for ColumnIo {
         if missing.is_empty() {
             return futures::future::ready(Ok(output)).boxed();
         }
-        self.fallback
-            .submit_request(missing, priority)
-            .map_ok(move |values| {
-                for (i, value) in indices.into_iter().zip(values) {
-                    output[i] = value;
-                }
-                output
-            })
-            .boxed()
+        let scheduler = self.scheduler.clone();
+        let path = self.path.clone();
+        let size = CachedFileSize::new(self.file_size);
+        async move {
+            let file = scheduler.open_file(&path, &size).await?;
+            let values = LanceEncodingsIo::new(file)
+                .submit_request(missing, priority)
+                .await?;
+            for (i, value) in indices.into_iter().zip(values) {
+                output[i] = value;
+            }
+            Ok(output)
+        }
+        .boxed()
     }
 }
 

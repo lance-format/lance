@@ -57,6 +57,37 @@ pub use tokenizer::*;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Tokens, uses_fuzzy_expansion};
 
+/// Bind the carried columns in a row-level document file to their logical
+/// dataset field IDs. Files without a complete unambiguous mapping can still
+/// serve ordinary FTS queries.
+pub fn covering_document_fields(
+    schema: &lance_core::datatypes::Schema,
+) -> Option<HashMap<i32, &lance_core::datatypes::Field>> {
+    let [row, tokens, payload @ ..] = schema.fields.as_slice() else {
+        return None;
+    };
+    if !matches!(row.name.as_str(), "_rowid" | "_rowaddr")
+        || tokens.name != "_num_tokens"
+        || payload.is_empty()
+    {
+        return None;
+    }
+    let mut ids = schema.metadata.get("covering_field_ids")?.split(',');
+    let mut names = HashSet::from([row.name.as_str(), tokens.name.as_str()]);
+    let mut mapping = HashMap::with_capacity(payload.len());
+    for field in payload {
+        let text = ids.next()?;
+        let id = text.parse::<i32>().ok()?;
+        if text != id.to_string()
+            || !names.insert(field.name.as_str())
+            || mapping.insert(id, field).is_some()
+        {
+            return None;
+        }
+    }
+    ids.next().is_none().then_some(mapping)
+}
+
 /// Canonical token vocabulary and BM25 statistics for one indexed query leaf.
 ///
 /// Keeping these values together prevents a search path from expanding one
