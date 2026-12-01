@@ -73,8 +73,8 @@ mod tests {
         DataType, Field, Field as ArrowField, Fields as ArrowFields, Schema, Schema as ArrowSchema,
     };
     use futures::TryStreamExt;
-    use lance_arrow::ARROW_EXT_NAME_KEY;
     use lance_arrow::json::{ARROW_JSON_EXT_NAME, JSON_EXT_NAME, JsonArray, json_field};
+    use lance_arrow::{ARROW_EXT_NAME_KEY, FixedSizeListArrayExt};
     use lance_core::cache::LanceCache;
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_core::utils::tempfile::TempObjFile;
@@ -4266,5 +4266,165 @@ mod tests {
             .unwrap();
         let actual = arrow_select::concat::concat_batches(&batch.schema(), &batches).unwrap();
         assert_eq!(actual, batch);
+    }
+
+    fn pq_code_batches(
+        arrow_schema: &Arc<Schema>,
+        num_batches: u64,
+        width: i32,
+    ) -> Vec<RecordBatch> {
+        (0..num_batches)
+            .map(|i| {
+                let rows = 300 + (i as usize * 37) % 200;
+                let ids = UInt64Array::from_iter_values((0..rows as u64).map(|r| i * 10_000 + r));
+                let bytes = arrow_array::UInt8Array::from_iter_values(
+                    (0..rows * width as usize).map(|b| (b as u64 * 31 + i * 7) as u8),
+                );
+                let codes = FixedSizeListArray::try_new_from_values(bytes, width).unwrap();
+                RecordBatch::try_new(
+                    arrow_schema.clone(),
+                    vec![Arc::new(ids) as ArrayRef, Arc::new(codes) as ArrayRef],
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// Deferring page writes behind later batches' encodes writes the same bytes.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_deferred_batch_writes_match_inline(#[case] version: ConcreteFileVersion) {
+        let obj_store = Arc::new(ObjectStore::local());
+        let width = 64_i32;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new(
+                "pq_code",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), width),
+                true,
+            ),
+        ]));
+        let batches = pq_code_batches(&arrow_schema, 12, width);
+
+        let mut outputs = Vec::new();
+        for max_pending in [None, Some(0), Some(1), Some(4), Some(100)] {
+            let tmp_path = TempObjFile::default();
+            let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let mut writer = create_writer(
+                obj_store.create(&tmp_path).await.unwrap(),
+                lance_schema,
+                version,
+                FileWriterOptions::default(),
+            )
+            .unwrap();
+            for batch in &batches {
+                match max_pending {
+                    None => writer.write_batch(batch).await.unwrap(),
+                    Some(n) => writer.write_batch_deferred(batch, n).await.unwrap(),
+                }
+            }
+            writer.add_schema_metadata("foo", "bar");
+            writer.finish().await.unwrap();
+            outputs.push(obj_store.read_one_all(&tmp_path).await.unwrap());
+        }
+        for output in &outputs[1..] {
+            assert_eq!(&outputs[0], output);
+        }
+    }
+
+    /// Interleaving deferred writes with `write_batch`, `tell` and
+    /// `add_global_buffer` writes the same bytes as writing everything inline.
+    #[tokio::test]
+    async fn test_deferred_batch_writes_mixed_with_other_operations() {
+        let obj_store = Arc::new(ObjectStore::local());
+        let width = 8_i32;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new(
+                "pq_code",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), width),
+                true,
+            ),
+        ]));
+        let batches = pq_code_batches(&arrow_schema, 6, width);
+
+        let mut outputs = Vec::new();
+        for deferred in [false, true] {
+            let tmp_path = TempObjFile::default();
+            let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let mut writer = create_writer(
+                obj_store.create(&tmp_path).await.unwrap(),
+                lance_schema,
+                ConcreteFileVersion::V2_1,
+                FileWriterOptions::default(),
+            )
+            .unwrap();
+            for (i, batch) in batches.iter().enumerate() {
+                if deferred && i % 3 != 2 {
+                    writer.write_batch_deferred(batch, 4).await.unwrap();
+                } else {
+                    writer.write_batch(batch).await.unwrap();
+                }
+                if i == 1 {
+                    writer.tell().await.unwrap();
+                }
+                if i == 3 {
+                    writer
+                        .add_global_buffer(bytes::Bytes::from_static(b"gb"))
+                        .await
+                        .unwrap();
+                }
+            }
+            let summary = writer.finish().await.unwrap();
+            let expected_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(summary.num_rows, expected_rows as u64);
+            outputs.push(obj_store.read_one_all(&tmp_path).await.unwrap());
+        }
+        assert_eq!(outputs[0], outputs[1]);
+    }
+
+    /// A deferred batch that needs out-of-line buffers cannot be positioned
+    /// while earlier batches are unwritten, so it is rejected.
+    #[tokio::test]
+    async fn test_deferred_batch_with_out_of_line_buffers_is_rejected() {
+        let obj_store = Arc::new(ObjectStore::local());
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                lance_arrow::BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(arrow_array::LargeBinaryArray::from_iter_values([
+                    b"abc".as_slice(),
+                    b"defg".as_slice(),
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let tmp_path = TempObjFile::default();
+        let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let mut writer = create_writer(
+            obj_store.create(&tmp_path).await.unwrap(),
+            lance_schema,
+            ConcreteFileVersion::V2_1,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        // With nothing pending the first batch is positioned correctly.
+        writer.write_batch_deferred(&batch, 4).await.unwrap();
+        let err = writer.write_batch_deferred(&batch, 4).await.unwrap_err();
+        assert!(
+            err.to_string().contains("out-of-line buffers"),
+            "unexpected error: {err}"
+        );
     }
 }
