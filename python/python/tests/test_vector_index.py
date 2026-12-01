@@ -3282,10 +3282,21 @@ def test_optimize_indices(indexed_dataset):
 
 
 @pytest.mark.parametrize(
-    "enable_partition_rebalancing, expect_split", [(None, False), (True, True)]
+    "num_indices_to_merge, enable_partition_rebalancing, expect_split, num_indices",
+    [
+        (1, None, False, 1),
+        (1, True, True, 1),
+        # An append keeps its delta segment unless a partition needs a split.
+        (0, None, False, 2),
+        (0, True, True, 1),
+    ],
 )
 def test_optimize_indices_partition_rebalancing_with_merge_count(
-    tmp_path, enable_partition_rebalancing, expect_split
+    tmp_path,
+    num_indices_to_merge,
+    enable_partition_rebalancing,
+    expect_split,
+    num_indices,
 ):
     rng = np.random.default_rng(42)
     dataset = lance.write_dataset(
@@ -3302,20 +3313,13 @@ def test_optimize_indices_partition_rebalancing_with_merge_count(
     )
 
     dataset.optimize.optimize_indices(
-        num_indices_to_merge=1,
+        num_indices_to_merge=num_indices_to_merge,
         enable_partition_rebalancing=enable_partition_rebalancing,
     )
     stats = dataset.stats.index_stats("vector_idx")
-    assert stats["num_indices"] == 1
+    assert stats["num_indices"] == num_indices
     num_partitions = stats["indices"][0]["num_partitions"]
     assert (num_partitions > 2) == expect_split, num_partitions
-
-
-def test_optimize_indices_partition_rebalancing_rejects_append(indexed_dataset):
-    with pytest.raises(OSError, match="enable_partition_rebalancing"):
-        indexed_dataset.optimize.optimize_indices(
-            num_indices_to_merge=0, enable_partition_rebalancing=True
-        )
 
 
 @pytest.mark.parametrize("enable_stable_row_ids", [False, True])
