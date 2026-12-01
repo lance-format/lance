@@ -4,7 +4,7 @@
 //! Lance Dataset
 //!
 
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
 use chrono::Duration;
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -1867,6 +1867,36 @@ impl Dataset {
         self.table_view()
             .to_table()
             .take_blobs_by_indices(row_indices, column)
+            .await
+    }
+
+    /// Resolve scanned Blob V2 descriptors into lazy handles without taking rows again.
+    ///
+    /// `field_id` is the original blob leaf's schema ID. `fragment_ids` contains
+    /// one original physical fragment ID for each descriptor, including selected
+    /// list elements. The descriptors must belong to this dataset version;
+    /// callers transporting them are responsible for preserving that association.
+    /// Null descriptors produce null handles. Unknown external sizes may require
+    /// metadata requests, but payload bytes are not read.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use arrow_array::StructArray;
+    /// # async fn example(dataset: &Dataset, field_id: u32, fragments: &[u32], descriptors: &StructArray) -> Result<()> {
+    /// let handles = dataset.open_blob_files(field_id, fragments, descriptors).await?;
+    /// # let _ = handles;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_blob_files(
+        &self,
+        field_id: u32,
+        fragment_ids: &[u32],
+        descriptions: &StructArray,
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.table_view()
+            .to_table()
+            .open_blob_files(field_id, fragment_ids, descriptions)
             .await
     }
 
