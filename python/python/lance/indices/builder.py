@@ -6,9 +6,9 @@ import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
-import numpy as np
 import pyarrow as pa
 
+from lance.dependencies import numpy as np
 from lance.indices.ivf import IvfModel
 from lance.indices.pq import PqModel
 
@@ -150,7 +150,7 @@ class IndicesBuilder:
                 max_iters=max_iters,
             )
             num_dims = ivf_centroids.shape[1]
-            ivf_centroids.shape = -1
+            ivf_centroids = ivf_centroids.reshape(-1)
             flat_centroids_array = pa.array(ivf_centroids)
             centroids_array = pa.FixedSizeListArray.from_arrays(
                 flat_centroids_array, num_dims
@@ -164,6 +164,7 @@ class IndicesBuilder:
         *,
         sample_rate: int = 256,
         max_iters: int = 50,
+        num_bits: int = 8,
         fragment_ids: Optional[list[int]] = None,
     ) -> PqModel:
         """
@@ -179,8 +180,9 @@ class IndicesBuilder:
         ----------
 
         ivf_model: IvfModel
-            The IVF model to use to partition the vectors into clusters.  This is
-            needed because PQ is trained on residuals from the IVF model.
+            The IVF model to use to partition the vectors into clusters.  PQ is
+            trained on the residuals from this model for L2 and cosine, and on the
+            raw vectors for dot, matching the single-node index build.
         num_subvectors: int
             The number of subvectors to divide the source vectors into.  This must be
             a divisor of the vector dimension.  If not specified the default will be
@@ -195,6 +197,8 @@ class IndicesBuilder:
             This parameter is used in the same way as in the IVF model.
         max_iters: int
             This parameter is used in the same way as in the IVF model.
+        num_bits: int
+            The number of bits used to encode each PQ centroid.
         fragment_ids: list[int], optional
             If provided, train using only the specified fragments from the dataset.
         """
@@ -202,7 +206,7 @@ class IndicesBuilder:
 
         num_rows = self._count_rows(fragment_ids)
         num_subvectors = self._normalize_pq_params(num_subvectors, self.dimension)
-        self._verify_pq_sample_rate(num_rows, sample_rate)
+        self._verify_pq_sample_rate(num_rows, sample_rate, num_bits)
         distance_type = ivf_model.distance_type
         pq_codebook = indices.train_pq_model(
             self.dataset._ds,
@@ -214,8 +218,9 @@ class IndicesBuilder:
             max_iters,
             ivf_model.centroids,
             fragment_ids,
+            num_bits,
         )
-        return PqModel(num_subvectors, pq_codebook)
+        return PqModel(num_subvectors, pq_codebook, num_bits=num_bits)
 
     def prepare_global_ivf_pq(
         self,
@@ -226,6 +231,7 @@ class IndicesBuilder:
         accelerator: Optional[Union[str, "torch.Device"]] = None,
         sample_rate: int = 256,
         max_iters: int = 50,
+        num_bits: int = 8,
         fragment_ids: Optional[list[int]] = None,
     ) -> dict:
         """
@@ -261,12 +267,13 @@ class IndicesBuilder:
             fragment_ids=fragment_ids,
         )
 
-        # Global PQ training using IVF residuals
+        # Global PQ training (residuals for L2 and cosine, raw vectors for dot).
         pq_model = self.train_pq(
             ivf_model,
             num_subvectors,
             sample_rate=sample_rate,
             max_iters=max_iters,
+            num_bits=num_bits,
             fragment_ids=fragment_ids,
         )
 
@@ -311,12 +318,16 @@ class IndicesBuilder:
             output_uri unless the value is None)
         """
         from lance.dependencies import torch
+        from lance.torch import _to_device
         from lance.torch.kmeans import KMeans
         from lance.vector import compute_partitions
 
-        centroids = torch.from_numpy(
-            np.stack(ivf_model.centroids.to_numpy(zero_copy_only=False))
-        ).to(accelerator)
+        centroids = _to_device(
+            torch.from_numpy(
+                np.stack(ivf_model.centroids.to_numpy(zero_copy_only=False))
+            ),
+            accelerator,
+        )
         kmeans = KMeans(
             ivf_model.num_partitions,
             metric=ivf_model.distance_type,
@@ -381,6 +392,7 @@ class IndicesBuilder:
             dest_uri,
             fragments,
             partition_ds_uri,
+            pq.num_bits,
         )
 
     def shuffle_transformed_vectors(
@@ -471,6 +483,7 @@ class IndicesBuilder:
                 num_subvectors,
                 distance_type,
                 index_name,
+                pq.num_bits,
             )
         else:
             raise ValueError("filenames must be a list of strings")
@@ -526,13 +539,17 @@ class IndicesBuilder:
                 f"The sample_rate must be an int greater than 1, got {sample_rate}"
             )
 
-    def _verify_pq_sample_rate(self, num_rows: int, sample_rate: int):
+    def _verify_pq_sample_rate(
+        self, num_rows: int, sample_rate: int, num_bits: int = 8
+    ):
         self._verify_base_sample_rate(sample_rate)
-        if 256 * sample_rate > num_rows:
+        required_rows = (2**num_bits) * sample_rate
+        if required_rows > num_rows:
             raise ValueError(
                 "There are not enough rows in the dataset to create PQ"
-                f" codebook with a sample rate of {sample_rate}.  {sample_rate * 256}"
-                f" rows needed and there are {num_rows}"
+                f" codebook with a sample rate of {sample_rate} and num_bits"
+                f" of {num_bits}.  {required_rows} rows needed and there are"
+                f" {num_rows}"
             )
 
     def _verify_ivf_sample_rate(

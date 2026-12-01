@@ -119,11 +119,11 @@ calling `lance.arrow.ImageTensorArray.to_encoded`.
 
 A `lance.arrow.EncodedImageArray.to_tensor` method is provided to decode
 encoded images and return them as `lance.arrow.FixedShapeImageTensorArray`, from
-which they can be converted to numpy arrays or TensorFlow tensors.
+which they can be converted to numpy arrays.
 For decoding images, it will first attempt to use a decoder provided via the optional
 function parameter. If decoder is not provided it will attempt to use
-[Pillow](https://pillow.readthedocs.io/en/stable/) and [tensorflow](https://www.tensorflow.org/api_docs/python/tf/io/encode_png) in that
-order. If neither library or custom decoder is available an exception will be raised.
+[Pillow](https://pillow.readthedocs.io/en/stable/). If neither Pillow nor a custom
+decoder is available an exception will be raised.
 
 ```python
 from lance.arrow import ImageURIArray
@@ -132,13 +132,16 @@ uris = [os.path.join(os.path.dirname(__file__), "images/1.png")]
 encoded_images = ImageURIArray.from_uris(uris).read_uris()
 print(encoded_images.to_tensor())
 
-def tensorflow_decoder(images):
-    import tensorflow as tf
+def pillow_decoder(images):
+    import io
     import numpy as np
+    from PIL import Image
 
-    return np.stack(tf.io.decode_png(img.as_py(), channels=3) for img in images.storage)
+    return np.stack(
+        np.asarray(Image.open(io.BytesIO(img.as_py()))) for img in images.storage
+    )
 
-print(encoded_images.to_tensor(tensorflow_decoder))
+print(encoded_images.to_tensor(pillow_decoder))
 # <lance.arrow.FixedShapeImageTensorArray object at 0x...>
 # [[42, 42, 42, 255]]
 # <lance.arrow.FixedShapeImageTensorArray object at 0x...>
@@ -164,8 +167,8 @@ created by calling `lance.arrow.ImageArray.from_array` and passing in a
 It can be encoded into to `lance.arrow.EncodedImageArray` by calling
 `lance.arrow.FixedShapeImageTensorArray.to_encoded` and passing custom encoder
 If encoder is not provided it will attempt to use
-[tensorflow](https://www.tensorflow.org/api_docs/python/tf/io/encode_png) and [Pillow](https://pillow.readthedocs.io/en/stable/) in that order. Default encoders will
-encode to PNG. If neither library is available it will raise an exception.
+[Pillow](https://pillow.readthedocs.io/en/stable/). The default encoder will encode
+to PNG. If neither Pillow nor a custom encoder is available it will raise an exception.
 
 ```python
 from lance.arrow import ImageURIArray
@@ -176,4 +179,46 @@ tensor_images.to_encoded()
 # <lance.arrow.EncodedImageArray object at 0x...>
 # [...
 # b'\x89PNG\r\n\x1a...'
-``` 
+```
+
+## Compressing integer tensors (Lance 2.3)
+
+Integer tensors with similar neighboring values, such as images or sensor arrays,
+can benefit from lossless compression. With the unstable 2.3 writer, set the field
+metadata `lance-encoding:compression` to `lz4` or `zstd`. Lance automatically samples
+supported integer tensors and chooses raw storage, direct compression, or AxisDelta
+followed by compression. AxisDelta stores differences along a tensor axis; when
+sampling finds no worthwhile compression, Lance keeps raw storage.
+
+Compression can save space at the cost of additional write and decode work.
+Random reads still fetch individual tensors, but must decode each selected tensor
+in full. Smaller files do not guarantee faster reads. Leave general compression
+unset to avoid both compression and sampling.
+
+The default requires no AxisDelta configuration. To override it, set field metadata
+`lance-encoding:axis-delta` to:
+
+- `auto:<axis>` to sample a specific axis instead of choosing one automatically.
+- `on:<axis>` to force differential coding on that axis.
+- `off` to disable differential coding and sampling, **keeping the configured codec**.
+
+Axes are zero-based and exclude the dataset row dimension. For HWC images,
+`auto:1` tests horizontal differences within each channel. Floating-point vectors
+and stable 2.1/2.2 writers keep their existing behavior.
+
+## Compressing floating-point arrays with Pcodec (Lance 2.3)
+
+With the unstable Lance 2.3 writer, set `lance-encoding:compression=pcodec` in
+the field metadata to request [Pcodec compression](../format/file/encoding.md#pcodec)
+for floating-point values or fixed-size lists of them.
+
+`lance-encoding` enables its optional `pcodec` Cargo feature by default. A
+consumer that depends directly on `lance-encoding` can omit Pcodec by setting
+`default-features = false` and leaving `pcodec` disabled throughout the dependency
+graph. Cargo combines features across dependencies. `lance-file`, the Lance Rust
+SDK, and the Lance bindings enable the encoding crate's default features.
+
+With `pcodec` disabled, the encoding library returns `NotSupported` when asked
+to create a Pcodec decoder or when it selects Pcodec for an eligible page. Use a
+build with `lance-encoding/pcodec` enabled to read or write Pcodec data. For new
+writes, you can also choose another compression scheme.

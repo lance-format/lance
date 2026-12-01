@@ -25,6 +25,8 @@
 //! let lance_err: lance_core::Error = err.into();
 //! ```
 
+use std::time::Duration;
+
 use snafu::Snafu;
 
 /// Lance Namespace error codes.
@@ -78,6 +80,10 @@ pub enum ErrorCode {
     TableSchemaValidationError = 20,
     /// Request was throttled due to rate limiting or too many concurrent operations
     Throttling = 21,
+    /// The specified table branch does not exist
+    TableBranchNotFound = 22,
+    /// A table branch with this name already exists
+    TableBranchAlreadyExists = 23,
 }
 
 impl ErrorCode {
@@ -113,6 +119,8 @@ impl ErrorCode {
             19 => Some(Self::InvalidTableState),
             20 => Some(Self::TableSchemaValidationError),
             21 => Some(Self::Throttling),
+            22 => Some(Self::TableBranchNotFound),
+            23 => Some(Self::TableBranchAlreadyExists),
             _ => None,
         }
     }
@@ -143,6 +151,8 @@ impl std::fmt::Display for ErrorCode {
             Self::InvalidTableState => "InvalidTableState",
             Self::TableSchemaValidationError => "TableSchemaValidationError",
             Self::Throttling => "Throttling",
+            Self::TableBranchNotFound => "TableBranchNotFound",
+            Self::TableBranchAlreadyExists => "TableBranchAlreadyExists",
         };
         write!(f, "{}", name)
     }
@@ -259,7 +269,20 @@ pub enum NamespaceError {
 
     /// Request was throttled due to rate limiting or too many concurrent operations.
     #[snafu(display("Throttling: {message}"))]
-    Throttling { message: String },
+    Throttling {
+        message: String,
+        /// Server-suggested delay before retrying, from the `Retry-After`
+        /// response header when one was provided.
+        retry_after: Option<Duration>,
+    },
+
+    /// The specified table branch does not exist.
+    #[snafu(display("Table branch not found: {message}"))]
+    TableBranchNotFound { message: String },
+
+    /// A table branch with this name already exists.
+    #[snafu(display("Table branch already exists: {message}"))]
+    TableBranchAlreadyExists { message: String },
 }
 
 impl NamespaceError {
@@ -291,7 +314,21 @@ impl NamespaceError {
             | Self::Internal { message }
             | Self::InvalidTableState { message }
             | Self::TableSchemaValidationError { message }
-            | Self::Throttling { message } => message,
+            | Self::Throttling { message, .. }
+            | Self::TableBranchNotFound { message }
+            | Self::TableBranchAlreadyExists { message } => message,
+        }
+    }
+
+    /// Returns the server-suggested retry delay for a throttling error.
+    ///
+    /// This is the normalized value of the `Retry-After` response header when
+    /// the server provided one. Returns `None` for non-throttling errors and
+    /// for throttling errors without retry guidance.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Throttling { retry_after, .. } => *retry_after,
+            _ => None,
         }
     }
 
@@ -322,6 +359,8 @@ impl NamespaceError {
             Self::InvalidTableState { .. } => ErrorCode::InvalidTableState,
             Self::TableSchemaValidationError { .. } => ErrorCode::TableSchemaValidationError,
             Self::Throttling { .. } => ErrorCode::Throttling,
+            Self::TableBranchNotFound { .. } => ErrorCode::TableBranchNotFound,
+            Self::TableBranchAlreadyExists { .. } => ErrorCode::TableBranchAlreadyExists,
         }
     }
 
@@ -354,7 +393,12 @@ impl NamespaceError {
             Some(ErrorCode::TableSchemaValidationError) => {
                 Self::TableSchemaValidationError { message }
             }
-            Some(ErrorCode::Throttling) => Self::Throttling { message },
+            Some(ErrorCode::Throttling) => Self::Throttling {
+                message,
+                retry_after: None,
+            },
+            Some(ErrorCode::TableBranchNotFound) => Self::TableBranchNotFound { message },
+            Some(ErrorCode::TableBranchAlreadyExists) => Self::TableBranchAlreadyExists { message },
             None => Self::Internal { message },
         }
     }
@@ -380,7 +424,7 @@ mod tests {
 
     #[test]
     fn test_error_code_roundtrip() {
-        for code in 0..=21 {
+        for code in 0..=23 {
             let error_code = ErrorCode::from_u32(code).unwrap();
             assert_eq!(error_code.as_u32(), code);
         }
@@ -438,5 +482,26 @@ mod tests {
             message: "users".to_string(),
         };
         assert_eq!(err.to_string(), "Table not found: users");
+    }
+
+    #[test]
+    fn test_throttling_retry_after() {
+        let err = NamespaceError::Throttling {
+            message: "slow down".to_string(),
+            retry_after: Some(Duration::from_secs(5)),
+        };
+        assert_eq!(err.code(), ErrorCode::Throttling);
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(5)));
+
+        let err = NamespaceError::from_code(21, "slow down");
+        assert_eq!(err.retry_after(), None);
+    }
+
+    #[test]
+    fn test_retry_after_only_for_throttling() {
+        let err = NamespaceError::Internal {
+            message: "boom".to_string(),
+        };
+        assert_eq!(err.retry_after(), None);
     }
 }

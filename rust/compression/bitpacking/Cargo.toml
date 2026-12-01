@@ -13,8 +13,12 @@ rust-version.workspace = true
 
 [dependencies]
 arrayref = "0.3"
-paste = "1"
+crunchy = "0.2"
 seq-macro = "0.3"
+
+[dev-dependencies]
+bitpacking = { workspace = true, features = ["bitpacker4x"] }
+rstest.workspace = true
 
 [lints]
 workspace = true

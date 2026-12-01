@@ -5,10 +5,10 @@
 
 #[cfg(test)]
 mod test {
+    use lance_core::utils::row_addr_remap::RowAddrRemap;
     use std::{
         any::Any,
         cell::OnceCell,
-        collections::HashMap,
         sync::{Arc, Mutex},
     };
 
@@ -18,8 +18,8 @@ mod test {
     use arrow_schema::{DataType, Field, Schema};
     use async_trait::async_trait;
     use datafusion::execution::SendableRecordBatchStream;
-    use deepsize::{Context, DeepSizeOf};
     use lance_arrow::FixedSizeListArrayExt;
+    use lance_core::deepsize::{Context, DeepSizeOf};
     use lance_core::{cache::LanceCache, utils::tempfile::TempStdFile};
     use lance_index::vector::v3::subindex::SubIndexType;
     use lance_index::{Index, IndexType, vector::Query};
@@ -54,7 +54,8 @@ mod test {
 
     impl DeepSizeOf for ResidualCheckMockIndex {
         fn deep_size_of_children(&self, cx: &mut Context) -> usize {
-            self.assert_query_value.deep_size_of_children(cx) + self.ret_val.get_array_memory_size()
+            self.assert_query_value.deep_size_of_children(cx)
+                + self.ret_val.deep_size_of_children(cx)
         }
     }
 
@@ -68,10 +69,6 @@ mod test {
         /// Cast to [Index]
         fn as_index(self: Arc<Self>) -> Arc<dyn Index> {
             self
-        }
-
-        fn as_vector_index(self: Arc<Self>) -> Result<Arc<dyn VectorIndex>> {
-            Ok(self)
         }
 
         async fn prewarm(&self) -> Result<()> {
@@ -152,7 +149,7 @@ mod test {
             todo!("this method is for only IVF_HNSW_* index");
         }
 
-        async fn remap(&mut self, _mapping: &HashMap<u64, Option<u64>>) -> Result<()> {
+        async fn remap(&mut self, _mapping: &RowAddrRemap) -> Result<()> {
             Ok(())
         }
 
@@ -211,7 +208,7 @@ mod test {
                 ]))),
             });
             IVFIndex::try_new(
-                &Uuid::new_v4().to_string(),
+                Uuid::new_v4(),
                 ivf,
                 reader.into(),
                 mock_sub_index,
@@ -262,12 +259,16 @@ mod test {
                 upper_bound: None,
                 minimum_nprobes: 1,
                 maximum_nprobes: None,
+                search_effort: 0.5,
                 ef: None,
                 refine_factor: None,
                 metric_type: Some(metric),
                 use_index: true,
                 query_parallelism: lance_index::vector::DEFAULT_QUERY_PARALLELISM,
                 dist_q_c: 0.0,
+                approx_mode: Default::default(),
+                segment_ef: Default::default(),
+                rq_graph_scoring: Default::default(),
             };
             let idx = make_idx.clone()(expected_query_at_subindex, metric).await;
             let (partition_ids, _) = idx.find_partitions(&q).unwrap();
@@ -280,7 +281,10 @@ mod test {
                     deleted_ids: None,
                     filtered_ids: None,
                     deleted_fragments: None,
+                    overlay_block: None,
                     final_mask: Mutex::new(OnceCell::new()),
+                    lookup_mask: Default::default(),
+                    query_membership: tokio::sync::OnceCell::new(),
                 }),
                 &NoOpMetricsCollector,
             )

@@ -12,7 +12,8 @@ keywords.workspace = true
 categories.workspace = true
 
 [package.metadata.docs.rs]
-features = []
+# Publish the feature-gated metrics catalogue; keep cloud backends off.
+features = ["metrics"]
 no-default-features = true
 
 [package.metadata.cargo-machete]
@@ -25,6 +26,7 @@ lance-core = { workspace = true }
 lance-datafusion = { workspace = true }
 lance-encoding = { workspace = true }
 lance-file = { workspace = true }
+lance-geo = { workspace = true, optional = true }
 lance-io = { workspace = true }
 lance-linalg = { workspace = true }
 lance-index = { workspace = true }
@@ -32,6 +34,9 @@ lance-namespace = { workspace = true }
 lance-select = { workspace = true }
 lance-tokenizer = { workspace = true }
 lance-table = { workspace = true }
+lance-table-runtime = { workspace = true }
+lance-bitpacking = { workspace = true }
+blake3 = { workspace = true }
 arrow-arith = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
@@ -43,11 +48,10 @@ arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 async-recursion.workspace = true
 async-trait.workspace = true
-bitpacking = { workspace = true }
 byteorder.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-clap = { version = "4.1.1", features = ["derive"], optional = true }
+clap = { workspace = true, optional = true }
 # Only used by the (disabled) `mem_wal_kv_point_lookup` benchmark's RocksDB arm.
 # Commented out so CI's all-features build never compiles the bundled librocksdb
 # C++ sources (needs libclang). Uncomment with the bench target + feature to run.
@@ -55,23 +59,20 @@ clap = { version = "4.1.1", features = ["derive"], optional = true }
 crossbeam-queue = { workspace = true }
 crossbeam-skiplist.workspace = true
 # This is already used by datafusion
-dashmap = "6"
-deepsize.workspace = true
-# matches arrow-rs use
-half.workspace = true
+dashmap.workspace = true
 # Fast non-cryptographic hasher for the hot FTS mem-index insert path.
 rustc-hash = "2.1"
 # Compact FST term dictionary for the FTS mem-index partitions.
-fst = "0.4"
+fst.workspace = true
 itertools.workspace = true
 moka.workspace = true
+num-traits.workspace = true
 object_store = { workspace = true }
-aws-credential-types.workspace = true
-aws-credential-types.optional = true
 pin-project.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 roaring.workspace = true
+hex.workspace = true
 tokio.workspace = true
 url.workspace = true
 rand.workspace = true
@@ -99,71 +100,91 @@ semver.workspace = true
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 
-[build-dependencies]
-prost-build.workspace = true
-protobuf-src = { version = "2.1", optional = true }
-
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pprof.workspace = true
 # Need this so we can prevent dynamic linking in binaries (see cli feature)
 lzma-sys = { version = "0.1" }
 
 [dev-dependencies]
+metrics.workspace = true
+metrics-util.workspace = true
 lance-test-macros = { workspace = true }
 lance-datagen = { workspace = true }
+lance-datafusion = { workspace = true, features = ["datagen"] }
 pretty_assertions = { workspace = true }
 libc = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 criterion = { workspace = true }
 approx.workspace = true
-all_asserts = "2.3.1"
+all_asserts.workspace = true
 mock_instant.workspace = true
 lance-testing = { workspace = true }
 lance-io = { workspace = true, features = ["test-util"] }
+lance-table-runtime = { workspace = true, features = ["test-util"] }
+lance-index = { workspace = true, features = ["test-oracle"] }
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
-env_logger = "0.11.7"
+tracing-mock.workspace = true
+env_logger.workspace = true
 tempfile.workspace = true
 test-log.workspace = true
+sha2.workspace = true
 tracing-chrome = "0.7.1"
 rstest = { workspace = true }
 serial_test = { workspace = true }
 tracking-allocator = { version = "0.4", features = ["tracing-compat"] }
 # For S3 / DynamoDB tests
 aws-config = { workspace = true }
+aws-credential-types = { workspace = true }
 aws-sdk-s3 = { workspace = true, default-features = false, features = ["default-https-client", "http-1x", "rt-tokio"] }
+half.workspace = true
 geoarrow-array = { workspace = true }
 geoarrow-schema = { workspace = true }
 geo-types = { workspace = true }
 datafusion-substrait = { workspace = true }
-parquet = { version = "58", default-features = false, features = ["arrow", "async"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+parquet = { workspace = true }
+parquet-variant-compute = "59.2.0"
+reqwest = { workspace = true, features = ["rustls"] }
+wiremock.workspace = true
+
+# Pins the ordering contract Lance inherits from Arrow, DataFusion and `half`.
+# Not part of the default test run: CI runs it from the `arrow-ordering-compat`
+# job when Cargo.lock changes an ordering-relevant crate or the fixtures
+# themselves change, and the clippy job lints it explicitly. Run by hand with
+# `cargo test -p lance --test arrow_ordering`.
+[[test]]
+name = "arrow_ordering"
+test = false
+
+[[test]]
+name = "memory_components"
+required-features = ["metrics"]
 
 [features]
 default = ["aws", "azure", "gcp", "oss", "huggingface", "tencent", "tos", "goosefs", "geo"]
+backtrace = ["lance-core/backtrace"]
 fp16kernels = ["lance-linalg/fp16kernels"]
 # Prevent dynamic linking of lzma, which comes from datafusion
 cli = ["dep:clap", "lzma-sys/static"]
-dynamodb = ["lance-table/dynamodb", "dep:aws-sdk-dynamodb"]
+dynamodb = ["lance-table-runtime/dynamodb", "dep:aws-sdk-dynamodb"]
 dynamodb_tests = ["dynamodb"]
 substrait = ["lance-datafusion/substrait"]
-protoc = [
-    "dep:protobuf-src",
-    "lance-encoding/protoc",
-    "lance-file/protoc",
-    "lance-index/protoc",
-    "lance-table/protoc",
-]
-aws = ["lance-io/aws", "dep:aws-credential-types"]
-gcp = ["lance-io/gcp"]
-azure = ["lance-io/azure"]
-oss = ["lance-io/oss"]
-tencent = ["lance-io/tencent"]
-goosefs = ["lance-io/goosefs"]
-tos = ["lance-io/tos"]
-huggingface = ["lance-io/huggingface"]
-geo = ["lance-datafusion/geo", "lance-index/geo"]
+# Retained for compatibility and forwarded to optional upstream protobuf code.
+protoc = ["lance-datafusion/protoc"]
+aws = ["lance-io/aws", "lance-table-runtime/aws"]
+gcp = ["lance-io/gcp", "lance-table-runtime/gcp"]
+azure = ["lance-io/azure", "lance-table-runtime/azure"]
+oss = ["lance-io/oss", "lance-table-runtime/oss"]
+tencent = ["lance-io/tencent", "lance-table-runtime/tencent"]
+goosefs = ["lance-io/goosefs", "lance-table-runtime/goosefs"]
+tos = ["lance-io/tos", "lance-table-runtime/tos"]
+huggingface = ["lance-io/huggingface", "lance-table-runtime/huggingface"]
+# Publish object store and memory metrics via the `metrics` crate.
+metrics = ["lance-core/metrics", "lance-io/metrics"]
+geo = ["dep:lance-geo", "lance-datafusion/geo"]
 # Enable slow integration tests (disabled by default in CI)
 slow_tests = []
+# Expose internal update-join controls to the dedicated benchmark target.
+update-join-bench = []
 # Compile the RocksDB comparison arm of the (disabled) mem_wal_kv_point_lookup
 # bench. Commented out so it stays out of CI's all-features build.
 # bench-rocksdb = ["dep:rocksdb"]
@@ -172,8 +193,28 @@ slow_tests = []
 name = "lq"
 required-features = ["cli"]
 
+[[bin]]
+name = "fm_contains_bench"
+required-features = ["cli"]
+
+[[bin]]
+name = "fm_index_tool"
+required-features = ["cli"]
+
 [[bench]]
 name = "scalar_index"
+harness = false
+
+[[bench]]
+name = "membership_planning"
+harness = false
+
+[[bench]]
+name = "index_visibility"
+harness = false
+
+[[bench]]
+name = "regex_ngram"
 harness = false
 
 [[bench]]
@@ -181,7 +222,32 @@ name = "merge_insert"
 harness = false
 
 [[bench]]
+name = "update_join"
+harness = false
+required-features = ["update-join-bench"]
+
+[[bench]]
 name = "scan"
+harness = false
+
+[[bench]]
+name = "cdf"
+harness = false
+
+[[bench]]
+name = "s3_file_reader_diagnostics"
+harness = false
+
+[[bench]]
+name = "count_pushdown"
+harness = false
+
+[[bench]]
+name = "list_structure"
+harness = false
+
+[[bench]]
+name = "stable_row_id_limit"
 harness = false
 
 [[bench]]
@@ -190,6 +256,10 @@ harness = false
 
 [[bench]]
 name = "ivf_pq"
+harness = false
+
+[[bench]]
+name = "nullable_vector_training"
 harness = false
 
 [[bench]]
@@ -213,11 +283,27 @@ name = "fts_search"
 harness = false
 
 [[bench]]
+name = "scalar_prefilter"
+harness = false
+
+[[bench]]
+name = "combined_filter"
+harness = false
+
+[[bench]]
 name = "vector_throughput"
 harness = false
 
 [[bench]]
 name = "distributed_vector_build"
+harness = false
+
+[[bench]]
+name = "frag_reuse"
+harness = false
+
+[[bench]]
+name = "hnsw_auto_remap"
 harness = false
 
 [[bench]]
@@ -294,8 +380,28 @@ name = "manifest_commit"
 harness = false
 
 [[bench]]
+name = "rowid_spill"
+harness = false
+
+[[bench]]
 name = "concurrent_append"
+harness = false
+
+[[bench]]
+name = "hamming"
+harness = false
+
+[[bench]]
+name = "hamming_ivf_training"
+harness = false
+
+[[bench]]
+name = "cleanup"
 harness = false
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "fts_update"
+harness = false

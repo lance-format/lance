@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import platform
+import re
+import subprocess
+
 import lance
 import lance.arrow
+import lance.lance
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -10,6 +15,25 @@ import pyarrow.dataset as pa_ds
 import pytest
 from lance.util import validate_vector_index
 from lance.vector import vec_to_table
+
+
+@pytest.mark.skipif(
+    platform.system() != "Darwin" or platform.machine() != "arm64",
+    reason=(
+        "macOS arm64 linker regression: "
+        "https://github.com/lance-format/lance/issues/10588"
+    ),
+)
+def test_macos_arm64_startup_section():
+    load_commands = subprocess.check_output(
+        ["otool", "-arch", "arm64", "-l", lance.lance.__file__], text=True
+    )
+    sections = set(re.findall(r"^\s*sectname\s+(\S+)$", load_commands, re.MULTILINE))
+    # Constructors must remain registered, but their code must share __text's
+    # branch islands even when the extension grows beyond 128 MiB.
+    assert "__mod_init_func" in sections
+    assert "__text" in sections
+    assert "__text_startup" not in sections
 
 
 def test_table_roundtrip(tmp_path, provide_pandas):
@@ -246,6 +270,74 @@ def test_io_counters(tmp_path):
     dataset.to_table()
     assert lance.iops_counter() > starting_iops
     assert lance.bytes_read_counter() > starting_bytes
+
+
+def test_simd_info():
+    info = lance.simd_info()
+    assert info["tier"] in (
+        "none",
+        "sse",
+        "avx",
+        "avx_fma",
+        "avx2",
+        "avx512",
+        "avx512_fp16",
+        "neon",
+        "lsx",
+        "lasx",
+    )
+    assert isinstance(info["target_arch"], str) and info["target_arch"]
+    if info["target_arch"] == "x86_64":
+        # The x86_64 ABI mandates SSE2.
+        assert "sse2" in info["host_features"]
+    else:
+        assert info["host_features"] == []
+
+
+@pytest.mark.parametrize(
+    ("query", "options", "expected"),
+    [
+        ("the cats and dogs", {}, [("cat", 0), ("dog", 2)]),
+        (
+            "the skip alpha",
+            {"stem": False, "custom_stop_words": ["skip"]},
+            [("the", 0), ("alpha", 2)],
+        ),
+        (
+            "getUserName",
+            {"analyzer": "code", "split_identifiers": True},
+            [
+                ("getusername", 0),
+                ("get", 0),
+                ("user", 1),
+                ("name", 2),
+            ],
+        ),
+        (
+            "a::b",
+            {"analyzer": "code", "index_operators": True},
+            [("a", 0), ("::", 1), ("b", 2)],
+        ),
+    ],
+)
+def test_tokenize_fts_query(query, options, expected):
+    tokens = lance.tokenize(query, **options)
+    assert [(token.text, token.position) for token in tokens] == expected
+
+
+def test_tokenize_fts_query_validates_analyzer_options():
+    with pytest.raises(ValueError, match="code analyzer flags require analyzer='code'"):
+        lance.tokenize("getUserName", split_identifiers=True)
+
+    with pytest.raises(ValueError, match="unknown base tokenizer"):
+        lance.tokenize("hello", base_tokenizer="unknown")
+
+
+def test_tokenize_fts_query_can_disable_max_token_length():
+    long_token = "x" * 41
+    assert lance.tokenize(long_token, stem=False) == []
+    unlimited_tokens = lance.tokenize(long_token, max_token_length=None, stem=False)
+    assert [token.text for token in unlimited_tokens] == [long_token]
 
 
 @pytest.mark.parametrize(

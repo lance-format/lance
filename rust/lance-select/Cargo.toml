@@ -17,8 +17,6 @@ arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 byteorder = { workspace = true }
 tracing = { workspace = true }
-bytes = { workspace = true }
-deepsize = { workspace = true }
 itertools = { workspace = true }
 lance-core = { workspace = true }
 roaring = { workspace = true }
@@ -34,6 +32,14 @@ harness = false
 
 [[bench]]
 name = "row_addr_mask"
+harness = false
+
+[[bench]]
+name = "nullable_equality"
+harness = false
+
+[[bench]]
+name = "combined_filter"
 harness = false
 
 [lints]

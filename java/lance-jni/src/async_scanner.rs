@@ -3,16 +3,16 @@
 
 use std::sync::Arc;
 
-use crate::RT;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::blocking_scanner::{ScannerOptions, build_scanner_with_options};
 use crate::dispatcher::{DISPATCHER, DispatcherMessage};
 use crate::error::Result;
 use crate::task_tracker::{TASK_TRACKER, TaskInfo};
+use crate::{RT, block_on};
 use arrow::ffi::FFI_ArrowSchema;
 use jni::JNIEnv;
 use jni::objects::JObject;
-use jni::sys::{jboolean, jint, jlong};
+use jni::sys::{jboolean, jlong};
 use lance::dataset::scanner::Scanner;
 use lance_io::ffi::to_ffi_arrow_array_stream;
 
@@ -82,7 +82,7 @@ impl AsyncScanner {
             // Will be aborted when real handle is registered
         });
 
-        RT.block_on(async {
+        block_on(async {
             TASK_TRACKER
                 .register(
                     task_id,
@@ -163,7 +163,7 @@ impl AsyncScanner {
         });
 
         // Step 3: Update registration with real handle
-        RT.block_on(async {
+        block_on(async {
             TASK_TRACKER.update_handle(task_id, handle).await;
         });
     }
@@ -177,10 +177,14 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
     _class: JObject<'local>,
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,
+    fragment_slices_obj: JObject<'local>,
+    index_segments_obj: JObject<'local>,
     columns_obj: JObject<'local>,
     substrait_filter_obj: JObject<'local>,
     filter_obj: JObject<'local>,
     batch_size_obj: JObject<'local>,
+    batch_size_bytes_obj: JObject<'local>,
+    io_buffer_size_obj: JObject<'local>,
     limit_obj: JObject<'local>,
     offset_obj: JObject<'local>,
     query_obj: JObject<'local>,
@@ -188,9 +192,13 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
-    batch_readahead: jint,
+    batch_readahead_obj: JObject<'local>,
+    fragment_readahead_obj: JObject<'local>,
+    scan_in_order: jboolean,
+    late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
+    ignored_scalar_indices_obj: JObject<'local>,
     fast_search: jboolean,
     substrait_aggregate_obj: JObject<'local>,
     include_deleted_rows: jboolean,
@@ -203,10 +211,14 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
             &mut env,
             jdataset,
             fragment_ids_obj,
+            fragment_slices_obj,
+            index_segments_obj,
             columns_obj,
             substrait_filter_obj,
             filter_obj,
             batch_size_obj,
+            batch_size_bytes_obj,
+            io_buffer_size_obj,
             limit_obj,
             offset_obj,
             query_obj,
@@ -214,9 +226,13 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
             prefilter,
             with_row_id,
             with_row_address,
-            batch_readahead,
+            batch_readahead_obj,
+            fragment_readahead_obj,
+            scan_in_order,
+            late_materialization_obj,
             column_orderings,
             use_scalar_index,
+            ignored_scalar_indices_obj,
             fast_search,
             substrait_aggregate_obj,
             include_deleted_rows,
@@ -231,10 +247,14 @@ fn inner_create_async_scanner<'local>(
     env: &mut JNIEnv<'local>,
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,
+    fragment_slices_obj: JObject<'local>,
+    index_segments_obj: JObject<'local>,
     columns_obj: JObject<'local>,
     substrait_filter_obj: JObject<'local>,
     filter_obj: JObject<'local>,
     batch_size_obj: JObject<'local>,
+    batch_size_bytes_obj: JObject<'local>,
+    io_buffer_size_obj: JObject<'local>,
     limit_obj: JObject<'local>,
     offset_obj: JObject<'local>,
     query_obj: JObject<'local>,
@@ -242,9 +262,13 @@ fn inner_create_async_scanner<'local>(
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
-    batch_readahead: jint,
+    batch_readahead_obj: JObject<'local>,
+    fragment_readahead_obj: JObject<'local>,
+    scan_in_order: jboolean,
+    late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
+    ignored_scalar_indices_obj: JObject<'local>,
     fast_search: jboolean,
     substrait_aggregate_obj: JObject<'local>,
     include_deleted_rows: jboolean,
@@ -258,10 +282,14 @@ fn inner_create_async_scanner<'local>(
 
     let options = ScannerOptions {
         fragment_ids_obj,
+        fragment_slices_obj,
+        index_segments_obj,
         columns_obj,
         substrait_filter_obj,
         filter_obj,
         batch_size_obj,
+        batch_size_bytes_obj,
+        io_buffer_size_obj,
         limit_obj,
         offset_obj,
         query_obj,
@@ -269,9 +297,13 @@ fn inner_create_async_scanner<'local>(
         prefilter,
         with_row_id,
         with_row_address,
-        batch_readahead,
+        batch_readahead_obj,
+        fragment_readahead_obj,
+        scan_in_order,
+        late_materialization_obj,
         column_orderings,
         use_scalar_index,
+        ignored_scalar_indices_obj,
         fast_search,
         substrait_aggregate_obj,
         include_deleted_rows,
@@ -323,7 +355,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_nativeCancelTask(
     _j_scanner: JObject,
     task_id: jlong,
 ) {
-    RT.block_on(async {
+    block_on(async {
         TASK_TRACKER.cancel(task_id as u64).await;
     });
 }
@@ -361,7 +393,7 @@ fn inner_import_async_ffi_schema(
     let scanner_guard =
         unsafe { env.get_rust_field::<_, _, AsyncScanner>(j_scanner, NATIVE_ASYNC_SCANNER)? };
 
-    let schema = RT.block_on(scanner_guard.inner.schema())?;
+    let schema = block_on(scanner_guard.inner.schema())?;
     let ffi_schema = FFI_ArrowSchema::try_from(&*schema)?;
     unsafe { std::ptr::write_unaligned(schema_addr as *mut FFI_ArrowSchema, ffi_schema) }
     Ok(())

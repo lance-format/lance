@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::deepsize::DeepSizeOf;
 use arrow_array::{
     ArrayRef,
     cast::AsArray,
@@ -18,7 +19,6 @@ use arrow_array::{
     },
 };
 use arrow_schema::{DataType, Field as ArrowField};
-use deepsize::DeepSizeOf;
 use lance_arrow::{
     ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME, DataTypeExt,
     json::{is_arrow_json_field, is_json_field},
@@ -30,7 +30,8 @@ use super::{
 };
 use crate::{
     Error, Result,
-    datatypes::{BLOB_DESC_LANCE_FIELD, BLOB_V2_DESC_LANCE_FIELD},
+    datatypes::{BLOB_DESC_LANCE_FIELD, BLOB_V2_DESC_LANCE_FIELD, BlobV2Layout},
+    utils::parse::str_is_truthy,
 };
 
 /// Use this config key in Arrow field metadata to indicate a column is a part of the primary key.
@@ -57,6 +58,70 @@ pub const LANCE_UNENFORCED_CLUSTERING_KEY_POSITION: &str =
 /// Use this config key in Arrow field metadata to specify the field id of the lance field.
 /// The value should be non-negative i32 value. Any negative value will be seen as -1.
 pub const LANCE_FIELD_ID_KEY: &str = "lance:field_id";
+
+/// Copy Lance field IDs into the metadata of an Arrow field and its children.
+///
+/// Match fields by name at each level, using the non-negative IDs in
+/// `among`. Fields with no match retain their original metadata and type.
+/// Other Arrow field metadata and nullability are preserved.
+///
+/// ```
+/// use arrow_schema::{DataType, Field as ArrowField};
+/// use lance_core::datatypes::{Field, LANCE_FIELD_ID_KEY, stamp_field_id};
+///
+/// let arrow = ArrowField::new("value", DataType::Int64, false);
+/// let mut field = Field::try_from(&arrow)?;
+/// field.id = 7;
+/// let stamped = stamp_field_id(&arrow, &[field]);
+/// assert_eq!(stamped.metadata()[LANCE_FIELD_ID_KEY], "7");
+/// # Ok::<(), lance_core::Error>(())
+/// ```
+pub fn stamp_field_id(field: &ArrowField, among: &[Field]) -> ArrowField {
+    let Some(source) = among.iter().find(|f| f.name == *field.name()) else {
+        return field.clone();
+    };
+    let field = match source.id {
+        id if id >= 0 => {
+            let mut metadata = field.metadata().clone();
+            metadata.insert(LANCE_FIELD_ID_KEY.to_string(), id.to_string());
+            field.clone().with_metadata(metadata)
+        }
+        _ => field.clone(),
+    };
+    // A container carries its children inside its own type, and each of them is
+    // a field with an id of its own: a list's element, and that element's
+    // children in turn.
+    match field.data_type() {
+        DataType::Struct(children) => {
+            let children: Vec<ArrowField> = children
+                .iter()
+                .map(|child| stamp_field_id(child, &source.children))
+                .collect();
+            field.with_data_type(DataType::Struct(children.into()))
+        }
+        DataType::List(element) => {
+            let element = stamp_field_id(element, &source.children);
+            field.with_data_type(DataType::List(Arc::new(element)))
+        }
+        DataType::LargeList(element) => {
+            let element = stamp_field_id(element, &source.children);
+            field.with_data_type(DataType::LargeList(Arc::new(element)))
+        }
+        DataType::FixedSizeList(element, size) => {
+            let size = *size;
+            let element = stamp_field_id(element, &source.children);
+            field.with_data_type(DataType::FixedSizeList(Arc::new(element), size))
+        }
+        DataType::Map(entries, sorted) => {
+            let sorted = *sorted;
+            let entries = stamp_field_id(entries, &source.children);
+            field.with_data_type(DataType::Map(Arc::new(entries), sorted))
+        }
+        _ => field,
+    }
+}
+
+const PACKED_KEYS: [&str; 2] = ["packed", "lance-encoding:packed"];
 
 fn has_blob_v2_extension(field: &ArrowField) -> bool {
     field
@@ -269,24 +334,15 @@ impl Field {
     }
 
     pub fn apply_projection(&self, projection: &Projection) -> Option<Self> {
-        // Map fields encode their physical layout as a single child entries
-        // struct (`Struct<key, value>`) whose presence is required for the
-        // parent to be readable — we never want to filter into that subtree.
-        // But the parent field itself is still subject to selection: if the
-        // caller didn't ask for this Map column, drop it like any other
-        // non-selected leaf. Without this early return the unconditional
-        // children clone would keep `children.is_empty() == false` forever
-        // and every Map column in the schema would survive every projection,
-        // pulling tens-of-bytes-per-row of unrelated data through downstream
-        // operators (notably `SortExec` in scalar-index training, where it
-        // was responsible for >100 GiB external-sort spills on real-world
-        // tables).
-        if self.logical_type.is_map() && !projection.contains_field_id(self.id) {
+        // Maps and blob descriptors are atomic physical layouts. Map children
+        // must remain together, while projected blob descriptor children may
+        // have synthetic IDs that cannot be selected independently.
+        let is_atomic_layout = self.logical_type.is_map() || self.is_blob();
+        if is_atomic_layout && !projection.contains_field_id(self.id) {
             return None;
         }
 
-        let children = if self.logical_type.is_map() {
-            // Map field is selected: keep all children intact.
+        let children = if is_atomic_layout {
             self.children.clone()
         } else {
             self.children
@@ -374,12 +430,22 @@ impl Field {
                 self_name
             ));
         }
-        let children_differences = explain_fields_difference(
-            &self.children,
-            &expected.children,
-            options,
-            Some(&self_name),
-        );
+        let children_differences =
+            if let Some(shared_child_count) = self.blob_v2_logical_shared_child_count(expected) {
+                explain_fields_difference(
+                    &self.children[..shared_child_count],
+                    &expected.children[..shared_child_count],
+                    options,
+                    Some(&self_name),
+                )
+            } else {
+                explain_fields_difference(
+                    &self.children,
+                    &expected.children,
+                    options,
+                    Some(&self_name),
+                )
+            };
         if !children_differences.is_empty() {
             let children_differences = format!(
                 "`{}` had mismatched children: {}",
@@ -417,10 +483,20 @@ impl Field {
     }
 
     pub fn compare_with_options(&self, expected: &Self, options: &SchemaCompareOptions) -> bool {
+        let children_match = self
+            .blob_v2_logical_shared_child_count(expected)
+            .map(|shared_child_count| {
+                compare_fields(
+                    &self.children[..shared_child_count],
+                    &expected.children[..shared_child_count],
+                    options,
+                )
+            })
+            .unwrap_or_else(|| compare_fields(&self.children, &expected.children, options));
         self.name == expected.name
             && self.logical_type == expected.logical_type
             && Self::compare_nullability(expected.nullable, self.nullable, options)
-            && compare_fields(&self.children, &expected.children, options)
+            && children_match
             && (!options.compare_field_ids || self.id == expected.id)
             && (!options.compare_dictionary || self.dictionary == expected.dictionary)
             && (!options.compare_metadata || self.metadata == expected.metadata)
@@ -549,6 +625,74 @@ impl Field {
             .get(ARROW_EXT_NAME_KEY)
             .map(|name| name == BLOB_V2_EXT_NAME)
             .unwrap_or(false)
+            || self.is_blob_v2_descriptor()
+    }
+
+    /// Represent legacy blobs in this field tree as Blob v2 logical inputs, preserving their identities.
+    ///
+    /// The new logical children have unassigned IDs; callers persisting the schema
+    /// must assign them with [`Self::set_id`]. Existing Blob v2 fields are unchanged.
+    ///
+    /// ```
+    /// # use lance_core::datatypes::Field;
+    /// # fn prepare(field: &mut Field) -> lance_core::Result<()> {
+    /// field.promote_blob_v2()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn promote_blob_v2(&mut self) -> Result<()> {
+        if !self.is_blob() {
+            for child in &mut self.children {
+                child.promote_blob_v2()?;
+            }
+            return Ok(());
+        }
+        if self.is_blob_v2() {
+            return Ok(());
+        }
+        self.logical_type = LogicalType::from("struct");
+        self.encoding = None;
+        self.children = super::BLOB_V2_LOGICAL_MINIMAL_FIELDS
+            .iter()
+            .map(|field| Self::try_from(field.as_ref()))
+            .collect::<Result<Vec<_>>>()?;
+        self.metadata.remove(BLOB_META_KEY);
+        self.metadata
+            .insert(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string());
+        Ok(())
+    }
+
+    fn blob_v2_layout(&self) -> Option<BlobV2Layout> {
+        if self.extension_name() != Some(BLOB_V2_EXT_NAME) {
+            return None;
+        }
+        let DataType::Struct(fields) = self.data_type() else {
+            return None;
+        };
+        BlobV2Layout::classify(&fields)
+    }
+
+    fn blob_v2_logical_shared_child_count(&self, other: &Self) -> Option<usize> {
+        if self.blob_v2_layout() == Some(BlobV2Layout::Logical)
+            && other.blob_v2_layout() == Some(BlobV2Layout::Logical)
+        {
+            Some(self.children.len().min(other.children.len()))
+        } else {
+            None
+        }
+    }
+
+    fn is_blob_v2_descriptor(&self) -> bool {
+        self.metadata.contains_key(BLOB_META_KEY)
+            && self.logical_type == BLOB_V2_DESC_LANCE_FIELD.logical_type
+            && self.children.len() == BLOB_V2_DESC_LANCE_FIELD.children.len()
+            && self
+                .children
+                .iter()
+                .zip(BLOB_V2_DESC_LANCE_FIELD.children.iter())
+                .all(|(child, expected)| {
+                    child.name == expected.name && child.data_type() == expected.data_type()
+                })
     }
 
     // Blob columns intentionally have two schema representations:
@@ -573,6 +717,94 @@ impl Field {
             self.children = BLOB_DESC_LANCE_FIELD.children.clone();
             self.metadata = BLOB_DESC_LANCE_FIELD.metadata.clone();
         }
+    }
+
+    /// Convert a blob field to the materialized binary payload view.
+    ///
+    /// The field keeps its name and id but uses `LargeBinary` with no children.
+    /// Blob v2 fields retain their extension marker internally so scan planning
+    /// can recognize the binary view before exposing a plain Arrow binary field.
+    pub fn binary_blob_mut(&mut self) {
+        if !self.is_blob() {
+            return;
+        }
+        let is_blob_v2 = self.is_blob_v2();
+
+        self.logical_type = LogicalType::try_from(&DataType::LargeBinary)
+            .expect("LargeBinary is always a valid logical type");
+        self.children.clear();
+        self.encoding = Some(Encoding::VarBinary);
+        if is_blob_v2 {
+            self.metadata.remove(BLOB_META_KEY);
+            for key in PACKED_KEYS {
+                self.metadata.remove(key);
+            }
+            self.metadata
+                .insert(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string());
+        }
+    }
+
+    /// Convert blob v2 fields in this field tree to their descriptor view.
+    pub fn unload_blobs_recursive(&mut self) {
+        if self.is_blob_v2() {
+            self.unloaded_mut();
+            return;
+        }
+
+        for child in &mut self.children {
+            child.unload_blobs_recursive();
+        }
+    }
+
+    /// Return a child path that can carry this field's validity in a projection.
+    ///
+    /// Prefer the narrowest fixed-width leaf among those under the fewest list
+    /// levels. Return `None` for a leaf, a field stored as one physical column
+    /// (blob, packed struct, or map), or a field without a fixed-width leaf.
+    ///
+    /// ```
+    /// # use arrow_schema::{DataType, Field as ArrowField};
+    /// # use lance_core::datatypes::Field;
+    /// let field = Field::try_from(ArrowField::new_struct(
+    ///     "outer",
+    ///     vec![ArrowField::new("child", DataType::Int32, true)],
+    ///     true,
+    /// ))?;
+    /// assert_eq!(field.validity_leaf_path(), Some(vec!["child"]));
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn validity_leaf_path(&self) -> Option<Vec<&str>> {
+        fn fixed_width(data_type: &DataType) -> Option<usize> {
+            match data_type {
+                DataType::Boolean => Some(1),
+                other => other.byte_width_opt(),
+            }
+        }
+        fn is_atomic(field: &Field) -> bool {
+            field.is_blob()
+                || field.is_packed_struct()
+                || matches!(field.data_type(), DataType::Map(..))
+        }
+        fn walk(field: &Field, list_depth: usize) -> Option<((usize, usize), Vec<&str>)> {
+            if is_atomic(field) {
+                return None;
+            }
+            if let Some(width) = fixed_width(&field.data_type()) {
+                return Some(((list_depth, width), vec![]));
+            }
+            let child_depth = list_depth + usize::from(!field.data_type().is_struct());
+            field
+                .children
+                .iter()
+                .filter_map(|child| {
+                    let (score, mut path) = walk(child, child_depth)?;
+                    path.insert(0, child.name.as_str());
+                    Some((score, path))
+                })
+                .min_by_key(|(score, _)| *score)
+        }
+        let (_, path) = walk(self, 0)?;
+        (!path.is_empty()).then_some(path)
     }
 
     pub fn project(&self, path_components: &[&str]) -> Result<Self> {
@@ -800,6 +1032,13 @@ impl Field {
         }
 
         if self.is_blob() != other.is_blob() {
+            if ignore_types {
+                return Ok(if self.id >= 0 {
+                    self.clone()
+                } else {
+                    other.clone()
+                });
+            }
             return Err(Error::arrow(format!(
                 "Attempt to intersect blob and non-blob field: {}",
                 self.name
@@ -821,6 +1060,7 @@ impl Field {
             (&self_type, &other_type),
             (DataType::Struct(_), DataType::Struct(_))
                 | (DataType::List(_), DataType::List(_))
+                | (DataType::LargeList(_), DataType::LargeList(_))
                 | (DataType::Map(_, _), DataType::Map(_, _))
         ) {
             // Blob v2 uses a struct logical type for descriptors, which differs from the logical
@@ -835,13 +1075,29 @@ impl Field {
                 .iter()
                 .filter_map(|c| {
                     if let Some(other_child) = other.child(&c.name) {
-                        let intersection = c.intersection(other_child).ok()?;
+                        let intersection = c.do_intersection(other_child, ignore_types).ok()?;
                         Some(intersection)
                     } else {
                         None
                     }
                 })
                 .collect::<Vec<_>>();
+            // A list or map with no surviving children cannot be materialized:
+            // `data_type()` indexes children[0] for these logical types, so
+            // returning the field here would panic at the next type access. A
+            // child is dropped either because the other field has no child of
+            // that name or because the recursive intersection failed.
+            if children.is_empty()
+                && matches!(
+                    self_type,
+                    DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _)
+                )
+            {
+                return Err(Error::arrow(format!(
+                    "Attempt to intersect fields whose children do not intersect: ({}, {}) and ({}, {})",
+                    self.name, self_type, other.name, other_type
+                )));
+            }
             let f = Self {
                 name: self.name.clone(),
                 id: if self.id >= 0 { self.id } else { other.id },
@@ -978,6 +1234,27 @@ impl Field {
             .for_each(|f| f.set_id(self.id, id_seed));
     }
 
+    /// Recursively assign missing field IDs without overflowing the `i32` ID space.
+    ///
+    /// Callers that persist the result should prefer this method over [`Self::set_id`].
+    /// The `i64` seed represents the next candidate ID so `i32::MAX + 1` can be
+    /// reported as an error instead of wrapping.
+    pub fn try_set_id(&mut self, parent_id: i32, id_seed: &mut i64) -> Result<()> {
+        self.parent_id = parent_id;
+        if self.id < 0 {
+            self.id = i32::try_from(*id_seed).map_err(|_| {
+                Error::invalid_input(
+                    "No further field ID can be allocated because IDs are exhausted",
+                )
+            })?;
+            *id_seed += 1;
+        }
+        for child in &mut self.children {
+            child.try_set_id(self.id, id_seed)?;
+        }
+        Ok(())
+    }
+
     /// Recursively reset field ID for this field and all its children.
     pub(super) fn reset_id(&mut self) {
         self.id = -1;
@@ -1026,11 +1303,10 @@ impl Field {
 
     // Check if field has metadata `packed` set to true, this check is case insensitive.
     pub fn is_packed_struct(&self) -> bool {
-        const PACKED_KEYS: [&str; 2] = ["packed", "lance-encoding:packed"];
         PACKED_KEYS.iter().any(|key| {
             self.metadata
                 .get(*key)
-                .map(|value| value.eq_ignore_ascii_case("true"))
+                .map(|value| str_is_truthy(value))
                 .unwrap_or(false)
         })
     }
@@ -1137,7 +1413,7 @@ impl TryFrom<&ArrowField> for Field {
                 // Backward compatibility: use 0 for legacy boolean flag
                 metadata
                     .get(LANCE_UNENFORCED_PRIMARY_KEY)
-                    .filter(|s| matches!(s.to_lowercase().as_str(), "true" | "1" | "yes"))
+                    .filter(|s| str_is_truthy(s))
                     .map(|_| 0)
             });
         let unenforced_clustering_key_position = metadata
@@ -1153,6 +1429,12 @@ impl TryFrom<&ArrowField> for Field {
 
         // Check for JSON extension types (both Arrow and Lance)
         let logical_type = if is_arrow_json_field(field) || is_json_field(field) {
+            // A `json` field is stored as Lance JSONB whatever the input
+            // representation, so record the stored extension.
+            metadata.insert(
+                ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::json::JSON_EXT_NAME.to_string(),
+            );
             LogicalType::from("json")
         } else if is_blob_v2 {
             LogicalType::from("struct")
@@ -1223,7 +1505,103 @@ mod tests {
     use arrow_array::{DictionaryArray, StringArray, UInt32Array};
     use arrow_schema::{Fields, TimeUnit};
     use lance_arrow::BLOB_META_KEY;
+    use rstest::rstest;
     use std::collections::HashMap;
+
+    use crate::datatypes::{BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_MINIMAL_FIELDS};
+
+    fn blob_v2_logical_field(children: Fields) -> Field {
+        ArrowField::new("blob", DataType::Struct(children), true)
+            .with_metadata(HashMap::from([(
+                ARROW_EXT_NAME_KEY.to_string(),
+                BLOB_V2_EXT_NAME.to_string(),
+            )]))
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn blob_v2_logical_shapes_are_compatible() {
+        let minimal = blob_v2_logical_field(BLOB_V2_LOGICAL_MINIMAL_FIELDS.clone());
+        let complete = blob_v2_logical_field(BLOB_V2_LOGICAL_FIELDS.clone());
+        let complete_required_range = blob_v2_logical_field(Fields::from(
+            BLOB_V2_LOGICAL_FIELDS
+                .iter()
+                .enumerate()
+                .map(|(index, field)| Arc::new(field.as_ref().clone().with_nullable(index < 2)))
+                .collect::<Vec<_>>(),
+        ));
+        let options = SchemaCompareOptions::default();
+
+        for complete_shape in [&complete, &complete_required_range] {
+            assert!(minimal.compare_with_options(complete_shape, &options));
+            assert!(complete_shape.compare_with_options(&minimal, &options));
+            assert_eq!(minimal.explain_difference(complete_shape, &options), None);
+            assert_eq!(complete_shape.explain_difference(&minimal, &options), None);
+        }
+
+        assert!(!complete.compare_with_options(&complete_required_range, &options));
+        let ignore_nullability = SchemaCompareOptions {
+            compare_nullability: NullabilityComparison::Ignore,
+            ..Default::default()
+        };
+        assert!(complete.compare_with_options(&complete_required_range, &ignore_nullability));
+
+        let complete_with_child_metadata = blob_v2_logical_field(Fields::from(
+            BLOB_V2_LOGICAL_FIELDS
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let field = if index == 0 {
+                        field.as_ref().clone().with_metadata(HashMap::from([(
+                            "source".to_string(),
+                            "test".to_string(),
+                        )]))
+                    } else {
+                        field.as_ref().clone()
+                    };
+                    Arc::new(field)
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let compare_metadata = SchemaCompareOptions {
+            compare_metadata: true,
+            ..Default::default()
+        };
+        assert!(!complete.compare_with_options(&complete_with_child_metadata, &compare_metadata));
+
+        let nested_minimal: Field = ArrowField::new(
+            "outer",
+            DataType::Struct(Fields::from(vec![ArrowField::from(&minimal)])),
+            true,
+        )
+        .try_into()
+        .unwrap();
+        let nested_complete: Field = ArrowField::new(
+            "outer",
+            DataType::Struct(Fields::from(vec![ArrowField::from(&complete)])),
+            true,
+        )
+        .try_into()
+        .unwrap();
+        assert!(nested_minimal.compare_with_options(&nested_complete, &options));
+        assert!(nested_complete.compare_with_options(&nested_minimal, &options));
+    }
+
+    #[test]
+    fn malformed_blob_v2_logical_shapes_remain_incompatible() {
+        let minimal = blob_v2_logical_field(BLOB_V2_LOGICAL_MINIMAL_FIELDS.clone());
+        let malformed = blob_v2_logical_field(Fields::from(vec![
+            ArrowField::new("data", DataType::LargeBinary, true),
+            ArrowField::new("uri", DataType::LargeUtf8, true),
+        ]));
+        let options = SchemaCompareOptions::default();
+
+        assert!(!minimal.compare_with_options(&malformed, &options));
+        assert!(!malformed.compare_with_options(&minimal, &options));
+        assert!(minimal.explain_difference(&malformed, &options).is_some());
+        assert!(malformed.explain_difference(&minimal, &options).is_some());
+    }
 
     #[test]
     fn arrow_field_to_field_metadata() {
@@ -1240,6 +1618,32 @@ mod tests {
         assert_eq!(
             field.metadata.get("custom").map(String::as_str),
             Some("value")
+        );
+    }
+
+    #[test]
+    fn stamp_field_id_preserves_the_arrow_layout() {
+        let value = ArrowField::new("value", DataType::Int32, false);
+        let source = ArrowField::new_struct("parent", vec![value.clone()], false);
+        let mut source = Field::try_from(&source).unwrap();
+        source.id = 7;
+        source.children[0].id = 9;
+
+        let extra = ArrowField::new("extra", DataType::Utf8, true);
+        let mut metadata = HashMap::from([("custom".to_string(), "kept".to_string())]);
+        let target = ArrowField::new_struct(
+            "parent",
+            vec![extra.clone(), value.clone().with_metadata(metadata.clone())],
+            true,
+        );
+        metadata.insert(LANCE_FIELD_ID_KEY.to_string(), "9".to_string());
+        assert_eq!(
+            stamp_field_id(&target, &[source]),
+            ArrowField::new_struct("parent", vec![extra, value.with_metadata(metadata)], true,)
+                .with_metadata(HashMap::from([(
+                    LANCE_FIELD_ID_KEY.to_string(),
+                    "7".to_string(),
+                )]))
         );
     }
 
@@ -1549,6 +1953,93 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// A struct is exempt from the no-children guard on purpose: `data_type()`
+    /// maps over the children, so `Struct([])` is representable.
+    #[test]
+    fn test_struct_field_intersection_without_shared_children() {
+        let f1: Field = ArrowField::new(
+            "a",
+            DataType::Struct(Fields::from(vec![ArrowField::new(
+                "b",
+                DataType::Int32,
+                true,
+            )])),
+            true,
+        )
+        .try_into()
+        .unwrap();
+        let f2: Field = ArrowField::new(
+            "a",
+            DataType::Struct(Fields::from(vec![ArrowField::new(
+                "c",
+                DataType::Int32,
+                true,
+            )])),
+            true,
+        )
+        .try_into()
+        .unwrap();
+
+        let actual = f1.intersection(&f2).unwrap();
+        assert!(actual.children.is_empty());
+        assert_eq!(actual.data_type(), DataType::Struct(Fields::empty()));
+    }
+
+    fn map_entries(name: &str) -> Arc<ArrowField> {
+        Arc::new(ArrowField::new(
+            name,
+            DataType::Struct(Fields::from(vec![
+                ArrowField::new("key", DataType::Int32, false),
+                ArrowField::new("value", DataType::Int32, true),
+            ])),
+            false,
+        ))
+    }
+
+    /// Arrow does not fix the name of a list's item child or a map's entries
+    /// child, so two fields can describe compatible data and still share no
+    /// child by name. `data_type()` indexes `children[0]` for these logical
+    /// types, so an intersection with no surviving child has to error rather
+    /// than return a field that panics on the next type access.
+    #[rstest]
+    #[case::list_item_name(
+        DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, true))),
+        DataType::List(Arc::new(ArrowField::new("element", DataType::Int32, true)))
+    )]
+    #[case::large_list_item_name(
+        DataType::LargeList(Arc::new(ArrowField::new("item", DataType::Int32, true))),
+        DataType::LargeList(Arc::new(ArrowField::new("element", DataType::Int32, true)))
+    )]
+    // Names match but the item types conflict, so the recursive intersection
+    // errors and `.ok()?` drops the child: same zero-children result.
+    #[case::large_list_item_type(
+        DataType::LargeList(Arc::new(ArrowField::new("item", DataType::Int32, true))),
+        DataType::LargeList(Arc::new(ArrowField::new("item", DataType::Utf8, true)))
+    )]
+    #[case::map_entries_name(
+        DataType::Map(map_entries("entries"), false),
+        DataType::Map(map_entries("pairs"), false)
+    )]
+    fn test_list_field_intersection_without_shared_children(
+        #[case] self_type: DataType,
+        #[case] other_type: DataType,
+    ) {
+        let f1: Field = ArrowField::new("a", self_type, true).try_into().unwrap();
+        let f2: Field = ArrowField::new("a", other_type, true).try_into().unwrap();
+
+        let err = f1
+            .intersection(&f2)
+            .expect_err("a list or map with no shared child cannot be materialized");
+        assert!(
+            matches!(err, Error::Arrow { .. }),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("children do not intersect"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn test_compare() {
         let opts = SchemaCompareOptions::default();
@@ -1835,6 +2326,14 @@ mod tests {
     #[test]
     fn blob_unloaded_mut_selects_layout_from_metadata() {
         let metadata = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
+        let mut binary_field: Field = ArrowField::new("blob", DataType::LargeBinary, true)
+            .with_metadata(metadata.clone())
+            .try_into()
+            .unwrap();
+        binary_field.binary_blob_mut();
+        assert!(binary_field.metadata.contains_key(BLOB_META_KEY));
+        assert!(!binary_field.is_blob_v2());
+
         let mut field: Field = ArrowField::new("blob", DataType::LargeBinary, true)
             .with_metadata(metadata)
             .try_into()
@@ -1842,6 +2341,12 @@ mod tests {
         field.unloaded_mut();
         assert_eq!(field.children.len(), 2);
         assert_eq!(field.logical_type, BLOB_DESC_LANCE_FIELD.logical_type);
+        assert!(field.is_blob());
+        assert!(!field.is_blob_v2());
+        field.unloaded_mut();
+        assert_eq!(field.children.len(), 2);
+        assert_eq!(field.logical_type, BLOB_DESC_LANCE_FIELD.logical_type);
+        assert!(!field.is_blob_v2());
 
         let metadata =
             HashMap::from([(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string())]);
@@ -1862,6 +2367,60 @@ mod tests {
         field.unloaded_mut();
         assert_eq!(field.children.len(), 5);
         assert_eq!(field.logical_type, BLOB_V2_DESC_LANCE_FIELD.logical_type);
+        assert!(!field.metadata.contains_key(ARROW_EXT_NAME_KEY));
+        assert!(field.is_blob_v2());
+        field.unloaded_mut();
+        assert_eq!(field.children.len(), 5);
+        assert_eq!(field.logical_type, BLOB_V2_DESC_LANCE_FIELD.logical_type);
+        assert!(!field.metadata.contains_key(ARROW_EXT_NAME_KEY));
+    }
+
+    #[test]
+    fn unload_blobs_recursive_only_unloads_blob_v2() {
+        let legacy_metadata = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
+        let blob_v2_metadata =
+            HashMap::from([(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string())]);
+
+        let mut field: Field = ArrowField::new(
+            "parent",
+            DataType::Struct(Fields::from(vec![
+                ArrowField::new("legacy_blob", DataType::LargeBinary, true)
+                    .with_metadata(legacy_metadata),
+                ArrowField::new(
+                    "blob_v2",
+                    DataType::Struct(
+                        vec![
+                            ArrowField::new("data", DataType::LargeBinary, true),
+                            ArrowField::new("uri", DataType::Utf8, true),
+                        ]
+                        .into(),
+                    ),
+                    true,
+                )
+                .with_metadata(blob_v2_metadata),
+            ])),
+            true,
+        )
+        .try_into()
+        .unwrap();
+
+        field.unload_blobs_recursive();
+
+        let legacy_blob = field
+            .children
+            .iter()
+            .find(|f| f.name == "legacy_blob")
+            .unwrap();
+        assert_eq!(
+            legacy_blob.logical_type,
+            LogicalType::try_from(&DataType::LargeBinary).unwrap()
+        );
+        assert_eq!(legacy_blob.children.len(), 0);
+        assert!(legacy_blob.metadata.contains_key(BLOB_META_KEY));
+
+        let blob_v2 = field.children.iter().find(|f| f.name == "blob_v2").unwrap();
+        assert_eq!(blob_v2.logical_type, BLOB_V2_DESC_LANCE_FIELD.logical_type);
+        assert_eq!(blob_v2.children.len(), 5);
     }
 
     #[test]
@@ -1883,5 +2442,44 @@ mod tests {
             .project_by_field(&field, OnTypeMismatch::Error)
             .unwrap();
         assert_eq!(unloaded_projected, unloaded);
+    }
+
+    #[test]
+    fn blob_descriptor_projection_preserves_synthetic_children() {
+        let metadata =
+            HashMap::from([(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string())]);
+        let mut blob: Field = ArrowField::new(
+            "blob",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("data", DataType::LargeBinary, true),
+                    ArrowField::new("uri", DataType::Utf8, true),
+                ]
+                .into(),
+            ),
+            true,
+        )
+        .with_metadata(metadata)
+        .try_into()
+        .unwrap();
+        let mut next_id = 0;
+        blob.set_id(-1, &mut next_id);
+
+        let schema = Arc::new(crate::datatypes::Schema {
+            fields: vec![blob],
+            metadata: HashMap::new(),
+        });
+        let descriptor_schema = Projection::full(schema)
+            .with_blob_handling(crate::datatypes::BlobHandling::BlobsDescriptions)
+            .to_bare_schema();
+        assert!(
+            descriptor_schema.fields[0]
+                .children
+                .iter()
+                .all(|child| child.id == -1)
+        );
+
+        let projected = Projection::full(Arc::new(descriptor_schema)).to_bare_schema();
+        assert_eq!(projected.fields[0].children.len(), 5);
     }
 }

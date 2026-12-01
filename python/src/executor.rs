@@ -19,6 +19,15 @@ use pyo3::{PyResult, Python, exceptions::PyRuntimeError};
 
 pub const SIGNAL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
+fn is_python314_or_later(py: Option<Python<'_>>) -> bool {
+    match py {
+        Some(py) => py.version_info() >= (3, 14),
+        // Callers that hold no `Python` token still run inside one interpreter,
+        // whose version decides the behavior just the same.
+        None => Python::try_attach(|py| py.version_info() >= (3, 14)).unwrap_or(false),
+    }
+}
+
 /// A wrapper around tokio runtime.
 ///
 /// This is used to spawn tasks in the background and wait synchronously for them
@@ -177,24 +186,31 @@ impl BackgroundExecutor {
     ///
     /// This is intended for progress callbacks where the future emits events from
     /// background tasks and the caller needs to run Python code while waiting for
-    /// the future to complete.
+    /// the future to complete. The pump runs once more after the future
+    /// completes, so events queued during the final poll are still delivered.
+    /// An error from that final drain is returned only on Python 3.14 or later
+    /// and only when the operation succeeded; otherwise it is logged and the
+    /// operation's own result is returned.
     ///
     /// Unlike [`block_on`], this method does **not** wrap the future in
     /// `result_or_interrupt`, so keyboard interrupts are only checked on the
     /// main thread between poll intervals (`SIGNAL_CHECK_INTERVAL`).  This is
     /// acceptable because index operations yield frequently to emit progress
     /// events.
-    pub fn block_on_pumping<F, P>(
+    pub fn block_on_pumping<F, T, E, P>(
         &self,
         py: Option<Python<'_>>,
         future: F,
         mut pump: P,
-    ) -> PyResult<F::Output>
+    ) -> PyResult<Result<T, E>>
     where
-        F: Future + Send,
-        F::Output: Send,
+        F: Future<Output = Result<T, E>> + Send,
+        T: Send,
+        E: Send,
         P: FnMut() -> PyResult<()>,
     {
+        let should_propagate_on_completion = is_python314_or_later(py);
+
         let mut future = std::pin::pin!(future);
 
         loop {
@@ -236,9 +252,21 @@ impl BackgroundExecutor {
             };
 
             if let Some(output) = maybe_output {
+                // When the index build finishes so fast that no pump cycles
+                // occurred during execution, pending events sit in the channel
+                // buffer and get drained after completion. Python ≥ 3.14 changed
+                // GIL/async scheduling timing such that callback invocations may
+                // only be visible in this post-completion drain, so we propagate
+                // errors for 3.14+. For ≤ 3.13 we keep the old tolerant behavior
+                // to avoid spurious failures when scheduling shifts slightly.
+                // A failed operation's own error always wins over a callback
+                // error because it explains why the operation did not finish.
                 if let Err(err) = pump() {
+                    if should_propagate_on_completion && output.is_ok() {
+                        return Err(err);
+                    }
                     log::warn!(
-                        "Ignoring progress callback error after operation completed successfully: {}",
+                        "Ignoring progress callback error after the index operation finished: {}",
                         err
                     );
                 }

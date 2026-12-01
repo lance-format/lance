@@ -7,10 +7,11 @@ import re
 from pathlib import Path
 
 import lance
+import lance.arrow
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-import pytest
+import pytest  # pyright: ignore[reportMissingImports]
 from lance.arrow import (
     BFloat16,
     BFloat16Array,
@@ -90,6 +91,14 @@ def test_bf16_repr():
 #     assert re.match(expected_re, repr(tab))
 
 
+def test_bf16_to_numpy_sliced():
+    np_arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=bfloat16)
+    arr = BFloat16Array.from_numpy(np_arr)
+    sliced = arr.slice(2, 2)
+    assert sliced.to_numpy().tolist() == [3.0, 4.0]
+    assert arr.to_numpy().tolist() == [1.0, 2.0, 3.0, 4.0, 5.0]
+
+
 def test_bf16_array_str():
     from ml_dtypes import bfloat16
 
@@ -163,6 +172,41 @@ def test_bf16_fixed_size_list_cast():
 
         casted = lance.arrow.cast(bf16_fsl, fsl.type)
         assert casted == fsl
+
+
+def test_fixed_size_list_cast_sliced_with_nulls():
+    values = pa.array(np.arange(20, dtype=np.float32))
+    # ``from_arrays(mask=...)`` needs PyArrow 15, so build from buffers.
+    validity = pa.array([True] * 4 + [False] + [True] * 5)
+    fsl = pa.Array.from_buffers(
+        pa.list_(pa.float32(), 2),
+        10,
+        [validity.buffers()[1]],
+        null_count=1,
+        children=[values],
+    )
+    sliced = fsl.slice(4, 3)
+    targets = [pa.float64(), lance.arrow.BFloat16Type()]
+    try:
+        # Casting float32 to float16 is not implemented in older PyArrow.
+        pa.array([1.0], pa.float32()).cast(pa.float16())
+        targets.append(pa.float16())
+    except pa.ArrowNotImplementedError:
+        pass
+    for target in targets:
+        casted = lance.arrow.cast(sliced, pa.list_(target, 2))
+        assert len(casted) == 3
+        assert casted.is_null().to_pylist() == [True, False, False]
+        back = lance.arrow.cast(casted, sliced.type)
+        assert back.is_null().to_pylist() == [True, False, False]
+        assert back.values.slice(2, 4).to_pylist() == [10.0, 11.0, 12.0, 13.0]
+
+
+def test_fixed_size_list_cast_without_nulls():
+    fsl = pa.FixedSizeListArray.from_arrays(pa.array([1, 2, 3, 4], pa.float32()), 2)
+    casted = lance.arrow.cast(fsl, pa.list_(pa.float64(), 2))
+    assert casted.null_count == 0
+    assert casted.to_pylist() == [[1.0, 2.0], [3.0, 4.0]]
 
 
 def test_bf16_roundtrip(tmp_path: Path):
@@ -272,8 +316,6 @@ def test_image_uri_arrays(tmp_path: Path, png_uris):
 
 
 def test_image_tensor_arrays(tmp_path: Path, png_uris):
-    tf = pytest.importorskip("tensorflow")
-
     n = 10
 
     encoded_image_array = ImageURIArray.from_uris(png_uris).read_uris()
@@ -296,22 +338,22 @@ def test_image_tensor_arrays(tmp_path: Path, png_uris):
     assert tensor_image_array.storage.type == pa.list_(pa.uint8(), 4)
     assert tensor_image_array[2].as_py() == [42, 42, 42, 255]
 
-    test_tensor = tf.constant(
-        np.array([42, 42, 42, 255] * n, dtype=np.uint8).reshape((n, 1, 1, 4))
-    )
+    test_tensor = np.array([42, 42, 42, 255] * n, dtype=np.uint8).reshape((n, 1, 1, 4))
 
     assert test_tensor.shape == (n, 1, 1, 4)
-    assert tf.math.reduce_all(
-        tf.convert_to_tensor(tensor_image_array.to_numpy()) == test_tensor
-    )
+    assert np.array_equal(tensor_image_array.to_numpy(), test_tensor)
     assert tensor_image_array.to_encoded().to_tensor() == tensor_image_array
 
     def png_encoder(images):
-        import tensorflow as tf
+        import io
 
-        encoded_images = (
-            tf.io.encode_png(x).numpy() for x in tf.convert_to_tensor(images)
-        )
+        from PIL import Image  # pyright: ignore[reportMissingImports]
+
+        encoded_images = []
+        for image in images:
+            with io.BytesIO() as buf:
+                Image.fromarray(image).save(buf, format="PNG")
+                encoded_images.append(buf.getvalue())
         return pa.array(encoded_images, type=pa.binary())
 
     assert tensor_image_array.to_encoded(png_encoder).to_tensor() == tensor_image_array
@@ -323,20 +365,34 @@ def test_image_tensor_arrays(tmp_path: Path, png_uris):
         uris = [str(Path(x)) for x in uris]
 
     encoded_image_array = ImageArray.from_array(uris).read_uris()
-    with pytest.raises(
-        tf.errors.InvalidArgumentError, match="Shapes of all inputs must match"
-    ):
+    with pytest.raises(ValueError, match="all input arrays must have the same shape"):
         encoded_image_array.to_tensor()
 
     pattern = r"(object at) 0x[\w\d]+(:?>)"
     repl = r"\1 0x..\2"
-    assert re.sub(pattern, repl, encoded_image_array.__repr__()) == (
-        "<lance.arrow.EncodedImageArray object at 0x..>\n"
-        "[<tf.Tensor: shape=(1, 1, 4), dtype=uint8, numpy=array([[[ 42,  42,  42, "
-        "255]]], dtype=uint8)>, ..]\n"
+    repr_ = re.sub(pattern, repl, encoded_image_array.__repr__())
+    assert repr_.startswith("<lance.arrow.EncodedImageArray object at 0x..>\n[<PIL.")
+    assert "image mode=RGBA size=1x1" in repr_
+    assert (
         "b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x00\\x01\\x00\\x00"
         "\\x00\\x01\\x08\\x06\\x00\\x00\\x00\\x1f'"
-    )
+    ) in repr_
+
+
+@pytest.mark.parametrize("storage_type", [pa.binary(), pa.large_binary()])
+@pytest.mark.parametrize(
+    ("selection", "preview"),
+    [
+        pytest.param(slice(1, 1), "\n[]", id="empty"),
+        pytest.param(slice(0, 1), "\n[None]", id="null-only"),
+        pytest.param(slice(0, 2), "\n[None, ..]", id="leading-null"),
+    ],
+)
+def test_encoded_image_repr_empty_or_null(png_uris, storage_type, selection, preview):
+    png = ImageURIArray.from_uris(png_uris[:1]).read_uris().storage[0].as_py()
+    images = ImageArray.from_array(pa.array([None, png], type=storage_type))
+
+    assert repr(images[selection]).endswith(preview)
 
 
 def test_roundtrip_image_tensor(tmp_path: Path):

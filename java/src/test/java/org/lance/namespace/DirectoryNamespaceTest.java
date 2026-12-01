@@ -18,8 +18,11 @@ import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.ReadOptions;
+import org.lance.Ref;
+import org.lance.Session;
 import org.lance.Transaction;
 import org.lance.WriteParams;
+import org.lance.expire.ExpireVersionsPolicy;
 import org.lance.namespace.errors.ErrorCode;
 import org.lance.namespace.errors.LanceNamespaceException;
 import org.lance.namespace.model.CountTableRowsRequest;
@@ -78,16 +81,23 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -136,7 +146,7 @@ public class DirectoryNamespaceTest {
     }
   }
 
-  private byte[] createTestTableData() throws Exception {
+  protected byte[] createTestTableData() throws Exception {
     Schema schema =
         new Schema(
             Arrays.asList(
@@ -187,6 +197,153 @@ public class DirectoryNamespaceTest {
     assertTrue(
         namespaceId.contains("DirectoryNamespace"),
         "namespaceId should contain 'DirectoryNamespace', got: " + namespaceId);
+  }
+
+  @Test
+  void testOpenSpecificVersionDoesNotPassVersionToDescribeTable() throws Exception {
+    VersionRejectingNamespace versionRejectingNamespace =
+        new VersionRejectingNamespace(innerNamespaceClient);
+    namespaceClient = versionRejectingNamespace;
+    List<String> tableId = Arrays.asList("test_table");
+
+    namespaceClient.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+    namespaceClient.insertIntoTable(
+        new InsertIntoTableRequest().id(tableId).mode("append"), createTestTableData());
+
+    try (Dataset versionOne =
+        Dataset.open()
+            .allocator(allocator)
+            .namespaceClient(namespaceClient)
+            .tableId(tableId)
+            .readOptions(new ReadOptions.Builder().setVersion(1L).build())
+            .build()) {
+      assertEquals(1, versionOne.version());
+      assertEquals(3, versionOne.countRows());
+    }
+
+    assertTrue(
+        versionRejectingNamespace.getDescribeTableCallCount() > 0,
+        "Expected describeTable to be called when opening through namespace");
+  }
+
+  @Test
+  void testReadsProceedWhileStorageOptionsRefreshIsInFlight() throws Exception {
+    // Vended storage options expire 1 ms after they are issued, so every
+    // getLatestStorageOptions() call refreshes them through describeTable.
+    DirectoryNamespace vendingNamespace = new DirectoryNamespace();
+    Map<String, String> config = new HashMap<>();
+    config.put("root", tempDir.resolve("vending").toString());
+    config.put("storage.refresh_offset_millis", "1000");
+    config.put("vend_input_storage_options", "true");
+    config.put("vend_input_storage_options_refresh_interval_millis", "1");
+    vendingNamespace.initialize(config, allocator);
+    BlockingDescribeNamespace blockingNamespace = new BlockingDescribeNamespace(vendingNamespace);
+    List<String> tableId = Arrays.asList("refresh_in_flight");
+    blockingNamespace.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    ExecutorService executor = Executors.newCachedThreadPool();
+    try (Dataset dataset =
+        Dataset.open()
+            .allocator(allocator)
+            .namespaceClient(blockingNamespace)
+            .tableId(tableId)
+            .build()) {
+      dataset.tags().create("v1", 1);
+      // Exercise representative reads affected by the clone-before-I/O change. Their
+      // progress while the refresh is parked shows that they do not wait for it; it does
+      // not prove that every read entry point releases the native field guard.
+      Map<String, Callable<Object>> reads = new LinkedHashMap<>();
+      reads.put("countRows", dataset::countRows);
+      reads.put("take", () -> countBatchRows(dataset.take(Arrays.asList(0L), Arrays.asList("id"))));
+      reads.put(
+          "takeRows",
+          () -> countBatchRows(dataset.takeRows(Arrays.asList(0L), Arrays.asList("id"))));
+      reads.put("sample", () -> countBatchRows(dataset.sample(1, Arrays.asList("id"))));
+      reads.put("getVersionCount", dataset::getVersionCount);
+      reads.put("latestVersion", dataset::latestVersion);
+      reads.put("listVersions", dataset::listVersions);
+      reads.put("calculateDataSize", dataset::calculateDataSize);
+      reads.put("listIndexes", dataset::listIndexes);
+      reads.put("getIndexes", dataset::getIndexes);
+      reads.put("describeIndices", dataset::describeIndices);
+      reads.put("getTableMetadata", dataset::getTableMetadata);
+      reads.put(
+          "explainExpireVersions",
+          () ->
+              dataset.explainExpireVersions(
+                  ExpireVersionsPolicy.builder().withBeforeVersion(1).build()));
+      reads.put("tags.list", () -> dataset.tags().list());
+      reads.put("tags.getVersion", () -> dataset.tags().getVersion("v1"));
+      reads.put("branches.list", () -> dataset.branches().list());
+      reads.put("Fragment.countRows", () -> dataset.getFragments().get(0).countRows());
+
+      blockingNamespace.blockNextDescribe();
+      Future<Map<String, String>> refresh = executor.submit(dataset::getLatestStorageOptions);
+      try {
+        assertTrue(
+            blockingNamespace.awaitBlocked(10, TimeUnit.SECONDS),
+            "Expected the storage options refresh to call describeTable");
+        // The refresh is parked inside native code. Reads on the same Dataset must not
+        // wait for it.
+        Map<String, Future<Object>> inFlight = new LinkedHashMap<>();
+        reads.forEach((name, read) -> inFlight.put(name, executor.submit(read)));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        List<String> waited = new ArrayList<>();
+        for (Map.Entry<String, Future<Object>> entry : inFlight.entrySet()) {
+          try {
+            entry.getValue().get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+          } catch (TimeoutException e) {
+            waited.add(entry.getKey());
+          }
+        }
+        assertEquals(
+            Collections.emptyList(), waited, "Reads waited for the in-flight refresh: " + waited);
+      } finally {
+        blockingNamespace.release();
+      }
+      refresh.get(10, TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  private static long countBatchRows(ArrowReader reader) throws IOException {
+    try (ArrowReader batches = reader) {
+      long rows = 0;
+      while (batches.loadNextBatch()) {
+        rows += batches.getVectorSchemaRoot().getRowCount();
+      }
+      return rows;
+    }
+  }
+
+  @Test
+  void testRepeatedOpensShareReadOptionsSession() throws Exception {
+    List<String> tableId = Arrays.asList("shared_session");
+    namespaceClient.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    try (Session session = Session.builder().build()) {
+      ReadOptions options = new ReadOptions.Builder().setSession(session).build();
+      long previousHits = 0;
+      for (int i = 0; i < 2; i++) {
+        try (Dataset dataset =
+            Dataset.open()
+                .allocator(allocator)
+                .namespaceClient(namespaceClient)
+                .tableId(tableId)
+                .readOptions(options)
+                .build()) {
+          assertTrue(dataset.session().isSameAs(session));
+          assertEquals(3, dataset.countRows());
+        }
+        assertFalse(session.isClosed());
+        long hits = session.metadataCacheStats().getHits();
+        if (i > 0) {
+          assertTrue(hits > previousHits, "Repeated opens should reuse the metadata cache");
+        }
+        previousHits = hits;
+      }
+    }
   }
 
   @Test
@@ -445,7 +602,7 @@ public class DirectoryNamespaceTest {
    * @param root The root path for the namespace
    * @return A DirectoryNamespace with table_version_tracking_enabled and ops_metrics_enabled
    */
-  private DirectoryNamespace createManagedVersioningNamespace(Path root) {
+  protected DirectoryNamespace createManagedVersioningNamespace(Path root) {
     Map<String, String> dirProps = new HashMap<>();
     dirProps.put("root", root.toString());
     dirProps.put("table_version_tracking_enabled", "true");
@@ -687,6 +844,44 @@ public class DirectoryNamespaceTest {
           describeCountBeforeV1 + 1,
           getDescribeTableVersionCount(namespaceClient),
           "describe_table_version should have been called once when opening version 1");
+
+      // Fork dev at main:1 and move it past main's latest version (dev gets 2 and 3), tag its
+      // head, then open refs through the namespace: the ref must survive the namespace open and
+      // resolve on the branch, including a branch version main does not have.
+      try (Dataset latestDs =
+          Dataset.open()
+              .allocator(allocator)
+              .namespaceClient(namespaceClient)
+              .tableId(tableId)
+              .build()) {
+        try (Dataset devDs = latestDs.createBranch("dev", Ref.ofMain(1))) {
+          devDs.updateConfig(Collections.singletonMap("step", "1"));
+          devDs.updateConfig(Collections.singletonMap("step", "2"));
+          assertEquals(3, devDs.version());
+        }
+        latestDs.tags().create("first", Ref.ofMain(1));
+        latestDs.tags().create("dev_head", Ref.ofBranch("dev", 3));
+      }
+      Object[][] refCases = {
+        {Ref.ofBranch("dev"), 3L, true},
+        {Ref.ofBranch("dev", 3), 3L, true},
+        {Ref.ofTag("dev_head"), 3L, true},
+        {Ref.ofTag("first"), 1L, false},
+      };
+      for (Object[] refCase : refCases) {
+        Ref ref = (Ref) refCase[0];
+        try (Dataset refDs =
+            Dataset.open()
+                .allocator(allocator)
+                .namespaceClient(namespaceClient)
+                .tableId(tableId)
+                .readOptions(new ReadOptions.Builder().setRef(ref).build())
+                .build()) {
+          assertEquals((long) refCase[1], refDs.version(), ref.toString());
+          assertEquals(2, refDs.countRows(), ref.toString()); // main's latest has 4 rows
+          assertEquals(refCase[2], refDs.uri().contains("tree/dev"), refDs.uri());
+        }
+      }
 
       namespaceClient.close();
     }
@@ -1134,7 +1329,7 @@ public class DirectoryNamespaceTest {
     // Count rows
     CountTableRowsRequest countReq =
         new CountTableRowsRequest().id(Arrays.asList("workspace", "test_table"));
-    long count = namespaceClient.countTableRows(countReq);
+    long count = namespaceClient.countTableRows(countReq).getCount();
     assertEquals(3, count);
   }
 
@@ -1156,7 +1351,7 @@ public class DirectoryNamespaceTest {
         new CountTableRowsRequest()
             .id(Arrays.asList("workspace", "test_table"))
             .predicate("age > 28");
-    long count = namespaceClient.countTableRows(countReq);
+    long count = namespaceClient.countTableRows(countReq).getCount();
     assertEquals(2, count); // Alice (30) and Charlie (35)
   }
 
@@ -1179,11 +1374,13 @@ public class DirectoryNamespaceTest {
         new InsertIntoTableRequest().id(Arrays.asList("workspace", "test_table")).mode("append");
     InsertIntoTableResponse insertResp = namespaceClient.insertIntoTable(insertReq, newData);
     assertNotNull(insertResp);
+    assertEquals(Long.valueOf(3), insertResp.getNumInsertedRows());
+    assertEquals(Long.valueOf(2), insertResp.getVersion());
 
     // Verify row count increased
     CountTableRowsRequest countReq =
         new CountTableRowsRequest().id(Arrays.asList("workspace", "test_table"));
-    long count = namespaceClient.countTableRows(countReq);
+    long count = namespaceClient.countTableRows(countReq).getCount();
     assertEquals(6, count);
   }
 
@@ -1206,7 +1403,7 @@ public class DirectoryNamespaceTest {
             .id(Arrays.asList("workspace", "test_table"))
             .k(10)
             .vector(new QueryTableRequestVector());
-    byte[] resultBytes = namespaceClient.queryTable(queryReq);
+    byte[] resultBytes = namespaceClient.queryTable(queryReq).getData();
     assertNotNull(resultBytes);
     assertTrue(resultBytes.length > 0);
   }
@@ -1437,6 +1634,64 @@ public class DirectoryNamespaceTest {
         writer.writeBatch();
       }
       return out.toByteArray();
+    }
+  }
+
+  /** Holds one describeTable call until released, keeping a storage options refresh in flight. */
+  private static class BlockingDescribeNamespace extends CustomNamespace {
+    private final AtomicBoolean blockNext = new AtomicBoolean();
+    private final CountDownLatch blocked = new CountDownLatch(1);
+    private final CountDownLatch released = new CountDownLatch(1);
+
+    BlockingDescribeNamespace(DirectoryNamespace inner) {
+      super(inner);
+    }
+
+    void blockNextDescribe() {
+      blockNext.set(true);
+    }
+
+    boolean awaitBlocked(long timeout, TimeUnit unit) throws InterruptedException {
+      return blocked.await(timeout, unit);
+    }
+
+    void release() {
+      released.countDown();
+    }
+
+    @Override
+    public DescribeTableResponse describeTable(DescribeTableRequest request) {
+      if (blockNext.compareAndSet(true, false)) {
+        blocked.countDown();
+        try {
+          released.await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException("Interrupted while blocking describeTable", e);
+        }
+      }
+      return super.describeTable(request);
+    }
+  }
+
+  private static class VersionRejectingNamespace extends CustomNamespace {
+    private final AtomicInteger describeTableCallCount = new AtomicInteger();
+
+    VersionRejectingNamespace(DirectoryNamespace inner) {
+      super(inner);
+    }
+
+    @Override
+    public DescribeTableResponse describeTable(DescribeTableRequest request) {
+      describeTableCallCount.incrementAndGet();
+      assertNull(
+          request.getVersion(),
+          "Dataset version should be passed to dataset open, not describeTable");
+      return super.describeTable(request);
+    }
+
+    int getDescribeTableCallCount() {
+      return describeTableCallCount.get();
     }
   }
 }

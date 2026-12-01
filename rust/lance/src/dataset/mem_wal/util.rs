@@ -3,8 +3,11 @@
 
 //! Utility functions for MemWAL operations.
 
+use lance_io::object_store::ObjectStoreParams;
 use object_store::path::Path;
 use uuid::Uuid;
+
+pub use lance_table::system_index::mem_wal::mem_wal_dir_name;
 
 // ============================================================================
 // Watchable Cell
@@ -91,7 +94,8 @@ impl<T: Clone + std::fmt::Debug> WatchableOnceCellReader<T> {
 /// optimizing S3 throughput by spreading sequential writes across internal partitions.
 ///
 /// # Example
-/// ```ignore
+/// ```
+/// # use lance::dataset::mem_wal::util::bit_reverse_u64;
 /// // 5 in binary: 000...101
 /// // Reversed:    101...000
 /// assert_eq!(bit_reverse_u64(5), 0xa000000000000000);
@@ -129,47 +133,103 @@ pub fn parse_bit_reversed_filename(filename: &str) -> Option<u64> {
     Some(bit_reverse_u64(reversed))
 }
 
+/// Adapt the store params a base dataset was opened with for use on a URI
+/// *derived* from it (an SSTable under `_mem_wal/`).
+///
+/// The deprecated `object_store` binding pins a store to one location: given
+/// `Some((store, url))`, both `ObjectStore::from_uri_and_params` and
+/// `DatasetBuilder::build_object_store` take the path from `url` and ignore the
+/// URI they were asked to open. Carried onto a generation URI it would silently
+/// redirect the open — and, on the flush path, the write — at the base table
+/// itself. Drop it so the generation URI resolves its own store; everything
+/// else (storage options, wrapper, credentials, block size) still carries over.
+///
+/// Only the base's *own* URI may reuse the params verbatim.
+pub(crate) fn derived_store_params(params: &ObjectStoreParams) -> ObjectStoreParams {
+    #[allow(deprecated)]
+    ObjectStoreParams {
+        object_store: None,
+        ..params.clone()
+    }
+}
+
+/// Mint a random 8-hex-character `dir_id`; callers re-mint on collision.
+pub(crate) fn generate_mem_wal_dir_id(base_uri: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let random: u64 = rand::random();
+    let mut hasher = DefaultHasher::new();
+    random.hash(&mut hasher);
+    base_uri.hash(&mut hasher);
+    format!("{:08x}", hasher.finish() as u32)
+}
+
 /// Path to the MemWAL root directory.
 ///
-/// Returns: `{base_path}/_mem_wal/`
-pub fn mem_wal_path(base_path: &Path) -> Path {
-    base_path.clone().join("_mem_wal")
+/// Returns: `{base_path}/{mem_wal_dir}/`
+pub fn mem_wal_path(base_path: &Path, dir_id: &str) -> Path {
+    base_path.clone().join(mem_wal_dir_name(dir_id))
 }
 
 /// Base path for a shard within the MemWAL directory.
 ///
-/// Returns: `{base_path}/_mem_wal/{shard_id}/`
-pub fn shard_base_path(base_path: &Path, shard_id: &Uuid) -> Path {
-    mem_wal_path(base_path).join(shard_id.as_hyphenated().to_string())
+/// Returns: `{base_path}/{mem_wal_dir}/{shard_id}/`
+pub fn shard_base_path(base_path: &Path, dir_id: &str, shard_id: &Uuid) -> Path {
+    mem_wal_path(base_path, dir_id).join(shard_id.as_hyphenated().to_string())
 }
 
 /// Path to the WAL directory for a shard.
 ///
-/// Returns: `{base_path}/_mem_wal/{shard_id}/wal/`
-pub fn shard_wal_path(base_path: &Path, shard_id: &Uuid) -> Path {
-    shard_base_path(base_path, shard_id).join("wal")
+/// Returns: `{base_path}/{mem_wal_dir}/{shard_id}/wal/`
+pub fn shard_wal_path(base_path: &Path, dir_id: &str, shard_id: &Uuid) -> Path {
+    shard_base_path(base_path, dir_id, shard_id).join("wal")
 }
 
 /// Path to the manifest directory for a shard.
 ///
-/// Returns: `{base_path}/_mem_wal/{shard_id}/manifest/`
-pub fn shard_manifest_path(base_path: &Path, shard_id: &Uuid) -> Path {
-    shard_base_path(base_path, shard_id).join("manifest")
+/// Returns: `{base_path}/{mem_wal_dir}/{shard_id}/manifest/`
+pub fn shard_manifest_path(base_path: &Path, dir_id: &str, shard_id: &Uuid) -> Path {
+    shard_base_path(base_path, dir_id, shard_id).join("manifest")
 }
 
-/// Path to a flushed MemTable directory.
+/// Path to an SSTable directory.
 ///
-/// Returns: `{base_path}/_mem_wal/{shard_id}/{random_hash}_gen_{generation}/`
-pub fn flushed_memtable_path(
+/// Returns: `{base_path}/{mem_wal_dir}/{shard_id}/{random_hash}_gen_{generation}/`
+pub fn sstable_path(
     base_path: &Path,
+    dir_id: &str,
     shard_id: &Uuid,
     random_hash: &str,
     generation: u64,
 ) -> Path {
-    shard_base_path(base_path, shard_id).join(format!("{}_gen_{}", random_hash, generation))
+    shard_base_path(base_path, dir_id, shard_id).join(format!("{}_gen_{}", random_hash, generation))
 }
 
-/// Generate an 8-character random hex string for flushed MemTable directories.
+/// URI of an SSTable directory, from the table-root URI and the folder name
+/// recorded in `SsTable.path`.
+///
+/// Returns: `{base_uri}/{mem_wal_dir}/{shard_id}/{folder_name}`
+pub fn sstable_uri(base_uri: &str, dir_id: &str, shard_id: &Uuid, folder_name: &str) -> String {
+    format!(
+        "{}/{}/{}/{}",
+        base_uri.trim_end_matches('/'),
+        mem_wal_dir_name(dir_id),
+        shard_id,
+        folder_name
+    )
+}
+
+/// Subdirectory of an SSTable holding its standalone primary-key
+/// dedup index (a sidecar BTree, not registered in the manifest). Both the
+/// flush writer and the block-list probe join this onto the generation path.
+pub const PK_INDEX_DIR: &str = "_pk_index";
+
+/// Path to an SSTable's standalone primary-key dedup index.
+pub fn pk_index_path(gen_path: &Path) -> Path {
+    gen_path.clone().join(PK_INDEX_DIR)
+}
+
+/// Generate an 8-character random hex string for SSTable directories.
 pub fn generate_random_hash() -> String {
     let bytes: [u8; 4] = rand::random();
     format!(
@@ -251,10 +311,10 @@ mod tests {
     #[test]
     fn test_mem_wal_path() {
         let base_path = Path::from("my/dataset");
-        assert_eq!(mem_wal_path(&base_path).as_ref(), "my/dataset/_mem_wal");
+        assert_eq!(mem_wal_path(&base_path, "").as_ref(), "my/dataset/_mem_wal");
 
         let empty_base = Path::from("");
-        assert_eq!(mem_wal_path(&empty_base).as_ref(), "_mem_wal");
+        assert_eq!(mem_wal_path(&empty_base, "").as_ref(), "_mem_wal");
     }
 
     #[test]
@@ -263,29 +323,29 @@ mod tests {
         let shard_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
 
         assert_eq!(
-            shard_base_path(&base_path, &shard_id).as_ref(),
+            shard_base_path(&base_path, "", &shard_id).as_ref(),
             "my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000"
         );
 
         assert_eq!(
-            shard_wal_path(&base_path, &shard_id).as_ref(),
+            shard_wal_path(&base_path, "", &shard_id).as_ref(),
             "my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/wal"
         );
 
         assert_eq!(
-            shard_manifest_path(&base_path, &shard_id).as_ref(),
+            shard_manifest_path(&base_path, "", &shard_id).as_ref(),
             "my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/manifest"
         );
 
         assert_eq!(
-            flushed_memtable_path(&base_path, &shard_id, "a1b2c3d4", 5).as_ref(),
+            sstable_path(&base_path, "", &shard_id, "a1b2c3d4", 5).as_ref(),
             "my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/a1b2c3d4_gen_5"
         );
 
         // Test with empty base path
         let empty_base = Path::from("");
         assert_eq!(
-            shard_wal_path(&empty_base, &shard_id).as_ref(),
+            shard_wal_path(&empty_base, "", &shard_id).as_ref(),
             "_mem_wal/550e8400-e29b-41d4-a716-446655440000/wal"
         );
     }
@@ -361,5 +421,41 @@ mod tests {
         let handle = tokio::spawn(async move { reader.await_value().await });
         drop(cell);
         assert_eq!(handle.await.unwrap(), None);
+    }
+
+    /// The path-bound store binding is the only thing dropped — credentials and
+    /// storage options must still reach the generation's store.
+    #[test]
+    fn test_derived_store_params_drops_only_the_path_bound_store() {
+        let accessor = lance_io::object_store::StorageOptionsAccessor::with_static_options(
+            std::collections::HashMap::from([("access_key_id".to_string(), "key".to_string())]),
+        );
+        #[allow(deprecated)]
+        let params = ObjectStoreParams {
+            object_store: Some((
+                std::sync::Arc::new(object_store::memory::InMemory::new()),
+                url::Url::parse("memory:///base").unwrap(),
+            )),
+            block_size: Some(1234),
+            storage_options_accessor: Some(std::sync::Arc::new(accessor)),
+            ..Default::default()
+        };
+
+        let derived = derived_store_params(&params);
+
+        #[allow(deprecated)]
+        {
+            assert!(
+                derived.object_store.is_none(),
+                "a store pinned to the base path must not be reused for a generation URI"
+            );
+        }
+        assert_eq!(derived.block_size, Some(1234));
+        assert_eq!(
+            derived
+                .storage_options()
+                .and_then(|o| o.get("access_key_id")),
+            Some(&"key".to_string()),
+        );
     }
 }

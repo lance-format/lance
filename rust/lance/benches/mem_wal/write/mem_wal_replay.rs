@@ -179,7 +179,6 @@ async fn populate_shard_wal(
     let dataset = Dataset::open(dataset_uri).await.unwrap();
     let mut config = ShardWriterConfig::new(shard_id);
     config.durable_write = true;
-    config.sync_indexed_write = false;
     let writer = dataset.mem_wal_writer(shard_id, config).await.unwrap();
 
     for i in 0..num_entries {
@@ -200,7 +199,7 @@ async fn run_tailer_replay(
     shard_id: Uuid,
     expected_entries: usize,
 ) -> usize {
-    let tailer = WalTailer::new(object_store, base_path, shard_id);
+    let tailer = WalTailer::new(object_store, base_path, "", shard_id);
     let mut count = 0usize;
     let mut pos = 0u64;
     loop {

@@ -14,11 +14,15 @@
 package org.lance;
 
 import org.lance.compaction.CompactionOptions;
+import org.lance.file.FileWriteOptions;
+import org.lance.fragment.DeletionFile;
 import org.lance.index.Index;
 import org.lance.index.IndexCriteria;
 import org.lance.index.IndexDescription;
+import org.lance.index.IndexFragmentCoverage;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
+import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
 import org.lance.index.scalar.BTreeIndexParams;
@@ -34,14 +38,18 @@ import org.lance.schema.ColumnAlteration;
 import org.lance.schema.LanceField;
 import org.lance.schema.SqlExpressions;
 
+import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.c.ArrowArrayStream;
+import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.LargeVarBinaryVector;
 import org.apache.arrow.vector.UInt8Vector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -51,8 +59,19 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -71,6 +90,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -80,6 +105,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -120,14 +148,42 @@ public class DatasetTest {
   }
 
   @Test
+  void testWriteRejectsNegativeDataCacheBytes(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("negative_data_cache_bytes").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      WriteParams params =
+          new WriteParams.Builder()
+              .withFileWriteOptions(FileWriteOptions.builder().dataCacheBytes(-1).build())
+              .build();
+
+      assertThrows(
+          IllegalArgumentException.class, () -> testDataset.createDatasetWithWriteParams(params));
+    }
+  }
+
+  @Test
+  void testWriteDatasetBuilderRejectsNullFileWriteOptions() {
+    NullPointerException error =
+        assertThrows(
+            NullPointerException.class, () -> new WriteDatasetBuilder().fileWriteOptions(null));
+
+    assertEquals("fileWriteOptions must not be null", error.getMessage());
+  }
+
+  @Test
   void testGetLanceFileFormatVersion(@TempDir Path tempDir) {
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      // Test default version (V2_1)
+      // Test default version (V2_2)
       String defaultPath = tempDir.resolve("default_version").toString();
       TestUtils.SimpleTestDataset testDataset =
           new TestUtils.SimpleTestDataset(allocator, defaultPath);
       try (Dataset dataset = testDataset.createEmptyDataset()) {
-        assertEquals(LanceConstants.FILE_FORMAT_VERSION_2_1, dataset.getLanceFileFormatVersion());
+        assertEquals(LanceConstants.FILE_FORMAT_VERSION_2_2, dataset.getLanceFileFormatVersion());
+        WriterVersion writerVersion = dataset.getWriterVersion().orElseThrow(AssertionError::new);
+        assertEquals("lance", writerVersion.getLibrary());
+        assertFalse(writerVersion.getVersion().isEmpty());
       }
 
       // Test LEGACY version
@@ -142,6 +198,67 @@ public class DatasetTest {
               .execute()) {
         assertEquals(
             LanceConstants.FILE_FORMAT_VERSION_0_1, legacyDataset.getLanceFileFormatVersion());
+      }
+
+      // This dataset was written before writer_version was added to the manifest.
+      String historicalPath =
+          Path.of("..", "test_data", "v0.7.5", "with_deletions")
+              .toAbsolutePath()
+              .normalize()
+              .toString();
+      try (Dataset historicalDataset = Dataset.open(historicalPath, allocator)) {
+        assertTrue(historicalDataset.getWriterVersion().isEmpty());
+      }
+
+      // This fixture was written by lance 2.0.0-beta.1. Reading it through Dataset verifies
+      // that the manifest's prerelease qualifier survives the Rust-to-Java JNI mapping.
+      String prereleasePath =
+          Path.of("..", "test_data", "pre_file_sizes", "index_without_file_sizes")
+              .toAbsolutePath()
+              .normalize()
+              .toString();
+      try (Dataset prereleaseDataset = Dataset.open(prereleasePath, allocator)) {
+        WriterVersion writerVersion =
+            prereleaseDataset.getWriterVersion().orElseThrow(AssertionError::new);
+        assertEquals("lance", writerVersion.getLibrary());
+        assertEquals("2.0.0", writerVersion.getVersion());
+        assertEquals("beta.1", writerVersion.getPrerelease().orElseThrow(AssertionError::new));
+        assertTrue(writerVersion.getBuildMetadata().isEmpty());
+      }
+    }
+  }
+
+  @Test
+  void testWriterVersionPreservesOpaqueAndOptionalFields() {
+    WriterVersion writerVersion =
+        new WriterVersion("custom-writer", "release-2026", "preview.1", "build.42");
+
+    assertEquals("custom-writer", writerVersion.getLibrary());
+    assertEquals("release-2026", writerVersion.getVersion());
+    assertEquals("preview.1", writerVersion.getPrerelease().orElseThrow(AssertionError::new));
+    assertEquals("build.42", writerVersion.getBuildMetadata().orElseThrow(AssertionError::new));
+  }
+
+  @Test
+  void testListManifestLocations(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("manifest_locations").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      testDataset.write(1, 1).close();
+
+      List<ManifestLocation> manifests = Dataset.listManifestLocations(datasetPath);
+      assertEquals(2, manifests.size());
+      assertEquals(
+          Set.of(1L, 2L),
+          manifests.stream().map(ManifestLocation::getVersion).collect(Collectors.toSet()));
+      for (ManifestLocation manifest : manifests) {
+        assertTrue(manifest.getPath().contains("manifest_locations/_versions/"));
+        assertFalse(manifest.getPath().startsWith("_versions/"));
+        assertTrue(manifest.getPath().endsWith(".manifest"));
+        assertTrue(manifest.getSizeBytes() > 0);
+        assertNotNull(manifest.getNamingScheme());
       }
     }
   }
@@ -165,6 +282,46 @@ public class DatasetTest {
         () -> {
           dataset = Dataset.open(validPath, new RootAllocator(Long.MAX_VALUE));
         });
+  }
+
+  @Test
+  void testOpenMissingDatasetThrowsDatasetNotFound(@TempDir Path tempDir) {
+    String missingPath = tempDir.resolve("missing_dataset").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      DatasetNotFoundException error =
+          assertThrows(DatasetNotFoundException.class, () -> Dataset.open(missingPath, allocator));
+      assertTrue(error.getMessage().contains("missing_dataset"), error.getMessage());
+      // Handlers written for the IllegalArgumentException thrown before still catch it.
+      assertInstanceOf(IllegalArgumentException.class, error);
+    }
+  }
+
+  @Test
+  void testCreateExistingDatasetThrowsDatasetAlreadyExists(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("existing_dataset").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      DatasetAlreadyExistsException error =
+          assertThrows(DatasetAlreadyExistsException.class, testDataset::createEmptyDataset);
+      assertTrue(error.getMessage().contains("existing_dataset"), error.getMessage());
+      assertInstanceOf(IllegalArgumentException.class, error);
+    }
+  }
+
+  @Test
+  void testOpenUnknownSchemeIsNotDatasetNotFound() {
+    // Invalid input is still reported as a plain IllegalArgumentException, so callers can tell it
+    // apart from a missing dataset.
+    try (BufferAllocator allocator = new RootAllocator()) {
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> Dataset.open("nosuchscheme://bucket/table.lance", allocator));
+      assertEquals(IllegalArgumentException.class, error.getClass(), error.getMessage());
+      assertTrue(error.getMessage().contains("nosuchscheme"), error.getMessage());
+    }
   }
 
   @Test
@@ -240,6 +397,9 @@ public class DatasetTest {
 
             List<Version> versions = dataset.listVersions();
             assertEquals(3, versions.size());
+            assertEquals(3, dataset.getVersionCount());
+            assertEquals(3, dataset2.getVersionCount());
+            assertEquals(3, dataset3.getVersionCount());
             assertEquals(1, versions.get(0).getId());
             assertEquals(2, versions.get(1).getId());
             assertEquals(3, versions.get(2).getId());
@@ -270,6 +430,42 @@ public class DatasetTest {
             assertEquals(8, summaries.get(2).getTotalRows());
           }
         }
+      }
+    }
+  }
+
+  @Test
+  void testListVersionsWithOptions(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("list_versions_with_options").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      testDataset.write(1, 5).close();
+      testDataset.write(2, 5).close();
+      testDataset.write(3, 5).close();
+      try (Dataset dataset = testDataset.write(4, 5)) {
+        List<Version> all = dataset.listVersions();
+        assertEquals(5, all.size());
+        assertEquals(5, dataset.getVersionCount());
+
+        List<Version> newest = dataset.listVersions(0, Optional.of(2L), true);
+        assertEquals(Arrays.asList(all.get(4), all.get(3)), newest);
+
+        List<Version> secondPage = dataset.listVersions(2, Optional.of(2L), true);
+        assertEquals(Arrays.asList(all.get(2), all.get(1)), secondPage);
+
+        List<Version> ascending = dataset.listVersions(3, Optional.empty(), false);
+        assertEquals(Arrays.asList(all.get(3), all.get(4)), ascending);
+
+        assertEquals(all, dataset.listVersions(0, Optional.empty(), false));
+        assertTrue(dataset.listVersions(5, Optional.of(2L), false).isEmpty());
+        assertTrue(dataset.listVersions(0, Optional.of(0L), false).isEmpty());
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> dataset.listVersions(-1, Optional.empty(), false));
+        assertThrows(
+            IllegalArgumentException.class, () -> dataset.listVersions(0, Optional.of(-1L), false));
       }
     }
   }
@@ -446,6 +642,14 @@ public class DatasetTest {
         assertEquals(2, dataset2.tags().list().size());
         dataset2.tags().delete("tag_on_branch");
         assertEquals(1, dataset2.tags().list().size());
+
+        dataset2.tags().update("tag1", 2);
+        assertEquals(2, dataset2.tags().getVersion("tag1"));
+        Dataset.Tags tags = dataset2.tags();
+        dataset2.close();
+        IllegalArgumentException closed =
+            assertThrows(IllegalArgumentException.class, () -> tags.update("tag1", 1));
+        assertTrue(closed.getMessage().contains("Dataset is closed"));
       }
     }
   }
@@ -656,6 +860,71 @@ public class DatasetTest {
       nameColumnAlteration = new ColumnAlteration.Builder("new_name_2").build();
       dataset.alterColumns(Collections.singletonList(nameColumnAlteration));
       assertNotNull(dataset.getSchema().findField("new_name_2"));
+    }
+  }
+
+  @Test
+  void testAlterColumnsCastType(@TempDir Path tempDir) {
+    String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
+    String datasetPath = tempDir.resolve(testMethodName).toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      dataset = testDataset.createEmptyDataset();
+
+      // Widen "id" from Int32 to Int64. The cast target type is a parameterized ArrowType, which
+      // must survive the trip to the native side; regression test for a dropped cast that left the
+      // stored type unchanged.
+      ColumnAlteration widenId =
+          new ColumnAlteration.Builder("id").castTo(new ArrowType.Int(64, true)).build();
+      dataset.alterColumns(Collections.singletonList(widenId));
+
+      assertEquals(new ArrowType.Int(64, true), dataset.getSchema().findField("id").getType());
+
+      // A cast combined with rename must apply both.
+      ColumnAlteration renameAndWiden =
+          new ColumnAlteration.Builder("id")
+              .rename("id_long")
+              .castTo(new ArrowType.Int(64, true))
+              .build();
+      dataset.alterColumns(Collections.singletonList(renameAndWiden));
+
+      List<String> fieldNames =
+          dataset.getSchema().getFields().stream().map(Field::getName).collect(Collectors.toList());
+      assertFalse(fieldNames.contains("id"));
+      assertTrue(fieldNames.contains("id_long"));
+      assertEquals(new ArrowType.Int(64, true), dataset.getSchema().findField("id_long").getType());
+    }
+  }
+
+  @Test
+  void testMigrateToNonReusableFieldIds(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testMigrateToNonReusableFieldIds").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      dataset = testDataset.createEmptyDataset();
+      dataset.addColumns(
+          new SqlExpressions.Builder().withExpression("double_id", "id * 2").build(),
+          Optional.empty());
+
+      long versionBeforeMigration = dataset.version();
+      dataset.migrateToNonReusableFieldIds();
+      assertEquals(versionBeforeMigration + 1, dataset.version());
+      dataset.migrateToNonReusableFieldIds();
+      assertEquals(versionBeforeMigration + 1, dataset.version());
+
+      dataset.dropColumns(Collections.singletonList("double_id"));
+      dataset.addColumns(
+          new SqlExpressions.Builder().withExpression("triple_id", "id * 3").build(),
+          Optional.empty());
+      // Without the migration, triple_id would take double_id's dropped ID (2).
+      LanceField tripleId =
+          dataset.getLanceSchema().fields().stream()
+              .filter(f -> f.getName().equals("triple_id"))
+              .findFirst()
+              .orElseThrow(AssertionError::new);
+      assertEquals(3, tripleId.getId());
     }
   }
 
@@ -880,6 +1149,23 @@ public class DatasetTest {
   }
 
   @Test
+  void testDropRejectsNonDatasetPath(@TempDir Path tempDir) {
+    Path warehouse = tempDir.resolve("warehouse");
+    Path tablePath = warehouse.resolve("table.lance");
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, tablePath.toString());
+      dataset = testDataset.createEmptyDataset();
+
+      // Pointing at the parent of a dataset must not wipe out the whole warehouse.
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> Dataset.drop(warehouse.toString(), new HashMap<>()));
+      assertTrue(Files.exists(tablePath));
+    }
+  }
+
+  @Test
   void testTake(@TempDir Path tempDir) throws IOException, ClosedChannelException {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();
@@ -958,6 +1244,65 @@ public class DatasetTest {
   }
 
   @Test
+  void testTakeStructProjection(@TempDir Path tempDir) throws Exception {
+    String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
+    String datasetPath = tempDir.resolve(testMethodName).toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset = createStructTakeDataset(allocator, datasetPath)) {
+      assertEquals(2, dataset.getFragments().size());
+      List<Long> rowIds = listRowIds(dataset);
+
+      try (ArrowReader reader = dataset.take(Arrays.asList(0L, 4L), Arrays.asList("id", "s.x"))) {
+        assertStructTakeResult(reader, new long[] {0L, 4L}, new Integer[] {0, 40});
+      }
+
+      // The row IDs come from a scan, so the selectors are physical and cross fragments.
+      try (ArrowReader reader =
+          dataset.takeRows(
+              Arrays.asList(rowIds.get(5), rowIds.get(0)), Arrays.asList("id", "s.x"))) {
+        assertStructTakeResult(reader, new long[] {5L, 0L}, new Integer[] {50, 0});
+      }
+    }
+  }
+
+  @ParameterizedTest(name = "{0} rejects {1}")
+  @MethodSource("missingStructProjections")
+  void testTakeRejectsMissingStructProjection(String api, String missingPath, @TempDir Path tempDir)
+      throws Exception {
+    Path datasetPath =
+        tempDir.resolve("testTakeRejectsMissingStructProjection-" + missingPath.replace('.', '-'));
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset = createStructTakeDataset(allocator, datasetPath.toString())) {
+      List<Long> selectors;
+      if (api.equals("take")) {
+        selectors = Arrays.asList(0L, 4L);
+      } else {
+        List<Long> rowIds = listRowIds(dataset);
+        selectors = Arrays.asList(rowIds.get(0), rowIds.get(5));
+      }
+      List<String> columns = Arrays.asList("id", missingPath);
+
+      RuntimeException error =
+          assertThrows(
+              RuntimeException.class,
+              () -> {
+                try (ArrowReader reader =
+                    api.equals("take")
+                        ? dataset.take(selectors, columns)
+                        : dataset.takeRows(selectors, columns)) {
+                  fail("expected " + api + " to reject the projection path " + missingPath);
+                }
+              });
+      // A Java precondition failure is an IllegalArgumentException, and a native call that
+      // failed to throw would leave null Arrow data and surface as a NullPointerException.
+      assertEquals(RuntimeException.class, error.getClass(), error.toString());
+      String message = error.getMessage();
+      assertNotNull(message);
+      assertTrue(message.contains("Field '" + missingPath + "' not found"), message);
+    }
+  }
+
+  @Test
   void testSample(@TempDir Path tempDir) throws IOException {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();
@@ -1030,7 +1375,7 @@ public class DatasetTest {
       dataset = testDataset.createEmptyDataset();
 
       try (Dataset dataset2 = testDataset.write(1, 5)) {
-        assertEquals(108, dataset2.calculateDataSize());
+        assertEquals(112, dataset2.calculateDataSize());
       }
     }
   }
@@ -1481,6 +1826,101 @@ public class DatasetTest {
   }
 
   @Test
+  void testMigrateToStableRowIds(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("migrate").toString());
+      testDataset.createEmptyDataset().close();
+      testDataset.write(1, 5).close();
+      try (Dataset ds = testDataset.write(2, 5)) {
+        assertFalse(ds.hasStableRowIds());
+
+        ds.migrateToStableRowIds();
+        assertTrue(ds.hasStableRowIds());
+        assertEquals(10, ds.countRows());
+
+        // A second call is a no-op and commits no new version.
+        long version = ds.version();
+        ds.migrateToStableRowIds();
+        assertEquals(version, ds.version());
+      }
+    }
+  }
+
+  @Test
+  void testGetRowAddresses(@TempDir Path tempDir) throws IOException {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("stable").toString());
+      dataset =
+          testDataset.createDatasetWithWriteParams(
+              new WriteParams.Builder().withEnableStableRowIds(true).build());
+      testDataset.write(1, 5).close();
+      try (Dataset ds = testDataset.write(2, 5)) {
+        // Row ids 0-4 live in the first fragment and 5-9 in the second.
+        long second = ds.getFragments().get(1).getId();
+        assertEquals(
+            Arrays.asList(second << 32 | 2, null), ds.getRowAddresses(Arrays.asList(7L, 99L)));
+
+        // Compaction moves every row into one new fragment but keeps its id; deleted rows
+        // (ids 2 and 7 hold id = 2) no longer resolve.
+        ds.compact();
+        ds.delete("id = 2");
+        assertEquals(1, ds.getFragments().size());
+        long compacted = ds.getFragments().get(0).getId();
+        assertEquals(
+            Arrays.asList(compacted << 32 | 8, null, compacted << 32 | 1, compacted << 32 | 8),
+            ds.getRowAddresses(Arrays.asList(8L, 7L, 1L, 8L)));
+        assertEquals(Collections.emptyList(), ds.getRowAddresses(Collections.emptyList()));
+      }
+    }
+
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("plain").toString());
+      testDataset.createEmptyDataset().close();
+      try (Dataset ds = testDataset.write(1, 5)) {
+        // Without stable row ids a row id is its address, so ids pass through unchanged.
+        List<Long> ids = Arrays.asList(3L, 1L << 32 | 9);
+        assertEquals(ids, ds.getRowAddresses(ids));
+      }
+    }
+
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      String datasetPath = tempDir.resolve("deletion-io").toString();
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset
+          .createDatasetWithWriteParams(
+              new WriteParams.Builder().withEnableStableRowIds(true).build())
+          .close();
+      testDataset.write(1, 5).close();
+
+      Path deletionFile;
+      try (Dataset ds = testDataset.write(2, 5)) {
+        ds.delete("id = 2");
+        Fragment fragment = ds.getFragments().get(0);
+        DeletionFile deletion = fragment.metadata().getDeletionFile();
+        assertNotNull(deletion);
+        String relativePath = deletion.getRelativePath(fragment.getId());
+        assertNotNull(relativePath);
+        deletionFile = Path.of(datasetPath).resolve(relativePath);
+      }
+
+      assertTrue(Files.deleteIfExists(deletionFile), "deletion file should exist");
+
+      try (Dataset ds = Dataset.open().allocator(allocator).uri(datasetPath).build()) {
+        // A cold empty lookup must return before loading row-id metadata or deletion files.
+        assertEquals(Collections.emptyList(), ds.getRowAddresses(Collections.emptyList()));
+        IOException error =
+            assertThrows(
+                IOException.class, () -> ds.getRowAddresses(Collections.singletonList(0L)));
+        assertTrue(error.getMessage().contains("_deletions"), error.getMessage());
+      }
+    }
+  }
+
+  @Test
   void testCompact(@TempDir Path tempDir) {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();
@@ -1838,6 +2278,386 @@ public class DatasetTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testCreateBranchDataset(boolean callerOwnsResources, @TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("table").toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Session session = Session.builder().build()) {
+      TestUtils.SimpleTestDataset suite = new TestUtils.SimpleTestDataset(allocator, path);
+      try (Dataset empty = suite.createEmptyDataset()) {
+        Append append = Append.builder().fragments(suite.createNewFragment(4, 2)).build();
+        empty.newTransactionBuilder().operation(append).build().commit().close();
+      }
+      OpenDatasetBuilder open = Dataset.open().uri(path);
+      if (callerOwnsResources) {
+        open.allocator(allocator).session(session);
+      }
+      try (Dataset parent = open.build();
+          Dataset branch =
+              callerOwnsResources
+                  ? parent.createBranch("dev", Ref.ofMain(), Map.of("allow_http", "true"))
+                  : parent.createBranch("dev", Ref.ofMain())) {
+        Session branchSession = branch.session();
+        assertNotNull(branchSession, "expected an initialized branch session");
+        assertEquals(suite.getSchema(), branch.getSchema());
+        try (Dataset sibling = open.build()) {
+          assertEquals(suite.getSchema(), sibling.getSchema());
+        }
+        assertEquals(suite.getSchema(), parent.getSchema());
+        BufferAllocator branchAllocator = branch.allocator();
+        if (callerOwnsResources) {
+          assertSame(allocator, branchAllocator);
+        }
+        try (LanceScanner scanner = branch.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          parent.close();
+          int rows = 0;
+          while (reader.loadNextBatch()) {
+            IntVector ids = (IntVector) reader.getVectorSchemaRoot().getVector("id");
+            for (int i = 0; i < ids.getValueCount(); i++) {
+              assertEquals(rows, ids.get(i));
+              rows++;
+            }
+          }
+          assertEquals(4, rows);
+          assertTrue(branchSession.sizeBytes() >= 0);
+        }
+        branch.close();
+        assertTrue(branchSession.isClosed());
+        if (!callerOwnsResources) {
+          assertThrows(IllegalStateException.class, branchAllocator::assertOpen);
+        }
+      }
+      allocator.assertOpen();
+      assertFalse(session.isClosed());
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+  void testCreateBranchFromCheckout(
+      boolean closeBranchFirst, boolean callerOwnsAllocator, @TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("table").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset suite = new TestUtils.SimpleTestDataset(allocator, path);
+      try (Dataset empty = suite.createEmptyDataset()) {
+        suite.write(empty.version(), 2).close();
+      }
+      OpenDatasetBuilder open = Dataset.open().uri(path);
+      if (callerOwnsAllocator) {
+        open.allocator(allocator);
+      }
+      try (Dataset parent = open.build();
+          Dataset checkout = parent.checkoutVersion(parent.version());
+          Dataset branch = checkout.createBranch("dev", Ref.ofMain())) {
+        BufferAllocator checkoutAllocator = checkout.allocator();
+        BufferAllocator branchAllocator = branch.allocator();
+        Dataset readerSource = closeBranchFirst ? checkout : branch;
+        try (LanceScanner scanner = readerSource.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          parent.close();
+          (closeBranchFirst ? branch : checkout).close();
+          if (callerOwnsAllocator) {
+            readerSource.close();
+          }
+          assertTrue(reader.loadNextBatch());
+          assertEquals(2, reader.getVectorSchemaRoot().getRowCount());
+          IntVector ids = (IntVector) reader.getVectorSchemaRoot().getVector("id");
+          assertEquals(0, ids.get(0));
+          assertEquals(1, ids.get(1));
+          assertFalse(reader.loadNextBatch());
+        }
+        readerSource.close();
+        if (callerOwnsAllocator) {
+          assertSame(allocator, checkoutAllocator);
+          assertSame(allocator, branchAllocator);
+          allocator.assertOpen();
+        } else {
+          assertThrows(IllegalStateException.class, checkoutAllocator::assertOpen);
+          assertThrows(IllegalStateException.class, branchAllocator::assertOpen);
+        }
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+  void testFragmentCommitDataset(boolean overwrite, boolean callerOwnsAllocator, @TempDir Path dir)
+      throws Exception {
+    String path = dir.resolve("table").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset suite = new TestUtils.SimpleTestDataset(allocator, path);
+      suite.createEmptyDataset().close();
+      List<FragmentMetadata> fragments = suite.createNewFragment(4, 2);
+      Optional<Long> version = Optional.of(1L);
+      Dataset committed;
+      if (callerOwnsAllocator) {
+        FragmentOperation operation =
+            overwrite
+                ? new FragmentOperation.Overwrite(fragments, suite.getSchema())
+                : new FragmentOperation.Append(fragments);
+        committed = Dataset.commit(allocator, path, operation, version);
+      } else if (overwrite) {
+        try (ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
+          Data.exportSchema(allocator, suite.getSchema(), null, schema);
+          committed =
+              Dataset.commitOverwrite(path, schema.memoryAddress(), version, fragments, Map.of());
+        }
+      } else {
+        committed = Dataset.commitAppend(path, version, fragments, Map.of());
+      }
+      BufferAllocator resultAllocator = committed.allocator();
+      Session session = committed.session();
+      try (committed) {
+        assertEquals(suite.getSchema(), committed.getSchema());
+        assertNotNull(session);
+        assertFalse(session.isClosed());
+        if (callerOwnsAllocator) {
+          assertSame(allocator, resultAllocator);
+        }
+        try (LanceScanner scanner = committed.newScan()) {
+          suite.validateScanResults(committed, scanner, 4, 2, 0);
+        }
+      }
+      assertTrue(session.isClosed());
+      allocator.assertOpen();
+      if (!callerOwnsAllocator) {
+        assertThrows(IllegalStateException.class, resultAllocator::assertOpen);
+      }
+    }
+  }
+
+  @Test
+  void testCustomFragmentCommitAllocator(@TempDir Path dir) throws Exception {
+    String path = dir.resolve("table").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset suite = new TestUtils.SimpleTestDataset(allocator, path);
+      suite.createEmptyDataset().close();
+      List<FragmentMetadata> fragments = suite.createNewFragment(2, 1);
+      class DirectAppend extends FragmentOperation {
+        BufferAllocator commitAllocator;
+        LanceScanner scanner;
+        ArrowReader reader;
+
+        @Override
+        public Dataset commit(
+            BufferAllocator caller,
+            String uri,
+            Optional<Long> version,
+            Map<String, String> options) {
+          Dataset.commitAppend(uri, version, fragments, options).close();
+          Dataset result = Dataset.open(uri);
+          commitAllocator = result.allocator();
+          scanner = result.newScan();
+          reader = scanner.scanBatches();
+          try {
+            assertTrue(reader.loadNextBatch());
+          } catch (IOException e) {
+            throw new UncheckedIOException(e);
+          }
+          return result;
+        }
+      }
+      DirectAppend operation = new DirectAppend();
+      try (Dataset result = Dataset.commit(allocator, path, operation, Optional.of(1L));
+          Dataset branch = result.createBranch("dev", Ref.ofMain());
+          Dataset checkout = result.checkoutVersion(result.version())) {
+        assertEquals(2L, result.version());
+        assertSame(allocator, result.allocator());
+        assertSame(allocator, branch.allocator());
+        assertSame(allocator, checkout.allocator());
+        try (LanceScanner scanner = operation.scanner;
+            ArrowReader reader = operation.reader) {
+          assertEquals(0, reader.getVectorSchemaRoot().getVector("id").getObject(0));
+          assertTrue(reader.loadNextBatch());
+          assertEquals(1, reader.getVectorSchemaRoot().getVector("id").getObject(0));
+          assertFalse(reader.loadNextBatch());
+        }
+        result.close();
+        assertThrows(IllegalStateException.class, operation.commitAllocator::assertOpen);
+        try (LanceScanner scanner = branch.newScan()) {
+          suite.validateScanResults(branch, scanner, 2, 1, 0);
+        }
+      }
+      allocator.assertOpen();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testCreateBranchFromCommit(boolean nativeCommit, @TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("table").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset suite = new TestUtils.SimpleTestDataset(allocator, path);
+      suite.createEmptyDataset().close();
+      List<FragmentMetadata> fragments = suite.createNewFragment(4, 2);
+      try (Dataset parent = Dataset.open().uri(path).build();
+          Transaction update =
+              new Transaction.Builder()
+                  .readVersion(parent.version())
+                  .operation(Append.builder().fragments(fragments).build())
+                  .build();
+          Dataset committed =
+              nativeCommit
+                  ? Dataset.commitAppend(path, Optional.of(parent.version()), fragments, Map.of())
+                  : new CommitBuilder(parent).execute(update);
+          Dataset branch = committed.createBranch("dev", Ref.ofMain());
+          Dataset checkout = branch.checkoutVersion(branch.version())) {
+        if (!nativeCommit) {
+          assertSame(parent.allocator(), committed.allocator());
+        }
+        BufferAllocator branchAllocator = branch.allocator();
+        assertNotSame(parent.allocator(), branchAllocator);
+        committed.close();
+        parent.close();
+        assertEquals(suite.getSchema(), branch.getSchema());
+        branch.close();
+        try (LanceScanner scanner = checkout.newScan()) {
+          suite.validateScanResults(checkout, scanner, 4, 2, 0);
+        }
+        checkout.close();
+        assertThrows(IllegalStateException.class, branchAllocator::assertOpen);
+      }
+    }
+  }
+
+  @Test
+  void testCreateBranchConfig(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("table").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset suite = new TestUtils.SimpleTestDataset(allocator, path);
+      try (Dataset empty = suite.createEmptyDataset()) {
+        suite.write(empty.version(), 2).close();
+      }
+      try (Dataset parent = Dataset.open().uri(path).build();
+          Dataset branch = parent.createBranch("dev", Ref.ofMain());
+          LanceScanner scanner = branch.newScan();
+          ArrowReader reader = scanner.scanBatches()) {
+        Session branchSession = branch.session();
+        long version = branch.version();
+        branch.updateConfig(Map.of("key", "value"));
+        assertEquals("value", branch.getConfig().get("key"));
+        branch.deleteConfigKeys(Collections.singleton("key"));
+        assertFalse(branch.getConfig().containsKey("key"));
+        assertEquals(version + 2, branch.version());
+        assertSame(branchSession, branch.session());
+        assertFalse(branchSession.isClosed());
+        assertEquals(suite.getSchema(), branch.getSchema());
+        assertTrue(reader.loadNextBatch());
+        assertEquals(2, reader.getVectorSchemaRoot().getRowCount());
+      }
+    }
+  }
+
+  @Test
+  void testDeepCloneAllowsSourceReads(@TempDir Path tempDir) throws Exception {
+    HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    CountDownLatch requestStarted = new CountDownLatch(1);
+    CountDownLatch releaseRequest = new CountDownLatch(1);
+    target.createContext(
+        "/",
+        exchange -> {
+          requestStarted.countDown();
+          try {
+            releaseRequest.await();
+            exchange.sendResponseHeaders(403, -1);
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+          } finally {
+            exchange.close();
+          }
+        });
+    target.start();
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset source =
+            new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("src").toString())
+                .createEmptyDataset()) {
+      Map<String, String> options =
+          Map.of(
+              "aws_endpoint", "http://127.0.0.1:" + target.getAddress().getPort(),
+              "allow_http", "true",
+              "aws_region", "us-east-1",
+              "client_max_retries", "0",
+              "aws_access_key_id", "test",
+              "aws_secret_access_key", "test");
+      Future<Dataset> clone =
+          executor.submit(() -> source.deepClone("s3://bucket/clone", Ref.ofMain(), options));
+      try {
+        assertTrue(requestStarted.await(10, TimeUnit.SECONDS), "clone did not reach destination");
+        Future<Long> rows = executor.submit(() -> source.countRows());
+        assertEquals(0L, rows.get(5, TimeUnit.SECONDS).longValue());
+      } finally {
+        releaseRequest.countDown();
+      }
+      ExecutionException failure =
+          assertThrows(ExecutionException.class, () -> clone.get(10, TimeUnit.SECONDS));
+      assertTrue(failure.getCause().getMessage().contains("403"), failure::toString);
+    } finally {
+      releaseRequest.countDown();
+      executor.shutdownNow();
+      target.stop(0);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testDeepClone(boolean callerOwnsResources, @TempDir Path tempDir) throws Exception {
+    String srcPath = tempDir.resolve("deep_clone_src").toString();
+    String dstPath = tempDir.resolve("deep_clone_dst").toString();
+
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Session session = Session.builder().build()) {
+      TestUtils.SimpleTestDataset suite = new TestUtils.SimpleTestDataset(allocator, srcPath);
+      try (Dataset empty = suite.createEmptyDataset()) {
+        assertEquals(1, empty.version());
+      }
+
+      suite.write(1, 5).close();
+      OpenDatasetBuilder open = Dataset.open().uri(srcPath);
+      if (callerOwnsResources) {
+        open.allocator(allocator).session(session);
+      }
+      try (Dataset src = open.build()) {
+        BufferAllocator cloneAllocator;
+        Session cloneSession;
+        try (Dataset clone = src.deepClone(dstPath, Ref.ofMain(src.version()))) {
+          assertEquals(dstPath, clone.uri());
+          cloneSession = clone.session();
+          assertNotNull(cloneSession);
+          cloneAllocator = clone.allocator();
+          try (Dataset checkout = clone.checkoutVersion(clone.version())) {
+            assertTrue(cloneSession.isSameAs(checkout.session()));
+          }
+          if (callerOwnsResources) {
+            assertSame(allocator, cloneAllocator);
+          }
+          src.close();
+          assertEquals(suite.getSchema().getFields(), clone.getSchema().getFields());
+          assertEquals(5, clone.countRows());
+        }
+        assertTrue(cloneSession.isClosed());
+        if (callerOwnsResources) {
+          allocator.assertOpen();
+          assertFalse(session.isClosed());
+        } else {
+          assertThrows(IllegalStateException.class, cloneAllocator::assertOpen);
+        }
+
+        // A deep clone owns its data files, unlike a shallow clone that references the source.
+        try (Stream<Path> files = Files.walk(Path.of(dstPath, "data"))) {
+          assertTrue(files.anyMatch(file -> file.toString().endsWith(".lance")));
+        }
+        try (Dataset opened = Dataset.open(allocator, dstPath, new ReadOptions.Builder().build())) {
+          assertEquals(5, opened.countRows());
+        }
+      }
+    }
+  }
+
   @Test
   void testBranches(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("testBranches").toString();
@@ -1929,8 +2749,32 @@ public class DatasetTest {
                   assertTrue(branch2Meta.getCreateAt() > 0);
                   assertTrue(branch2Meta.getManifestSize() > 0);
 
-                  // Delete branch1 and verify listing
+                  // Delete branch2 and reject checkout and writes through its stale handle.
                   mainV2.branches().delete("branch2");
+                  assertEquals(1, mainV2.branches().list().size());
+                  RuntimeException deletedBranch =
+                      assertThrows(
+                          RuntimeException.class, () -> mainV2.checkout(Ref.ofBranch("branch2")));
+                  assertTrue(
+                      deletedBranch
+                          .getMessage()
+                          .contains("Ref not found error: branch branch2 does not exist"),
+                      deletedBranch.getMessage());
+                  RuntimeException staleCommit =
+                      assertThrows(
+                          RuntimeException.class,
+                          () ->
+                              branch2V4
+                                  .newTransactionBuilder()
+                                  .operation(appendC)
+                                  .build()
+                                  .commit());
+                  assertTrue(
+                      staleCommit
+                          .getMessage()
+                          .contains("Ref not found error: branch branch2 does not exist"),
+                      staleCommit.getMessage());
+                  assertEquals(4, branch2V4.version());
                   assertEquals(1, mainV2.branches().list().size());
 
                   // Step 6. use checkout_branch to checkout branch1
@@ -1944,6 +2788,73 @@ public class DatasetTest {
                     assertEquals(2, branch2V4New.version());
                     assertEquals(5, branch2V4New.countRows()); // A(5)
                   }
+
+                  // Step 8. open the dataset directly at a reference
+                  mainV2.tags().create("main_tag", Ref.ofMain(2));
+                  try (Dataset opened = openAt(allocator, datasetPath, Ref.ofBranch("branch1"))) {
+                    assertEquals(3, opened.version());
+                    assertEquals(8, opened.countRows()); // A(5) + B(3)
+                    assertTrue(opened.uri().contains("tree/branch1"), opened.uri());
+                  }
+                  try (Dataset opened =
+                      openAt(allocator, datasetPath, Ref.ofBranch("branch1", 2))) {
+                    assertEquals(2, opened.version());
+                    assertEquals(5, opened.countRows()); // A(5)
+                    assertTrue(opened.uri().contains("tree/branch1"), opened.uri());
+                  }
+                  // main has no version 3, only branch1 does.
+                  try (Dataset opened =
+                      openAt(allocator, datasetPath, Ref.ofBranch("branch1", 3))) {
+                    assertEquals(3, opened.version());
+                    assertEquals(8, opened.countRows()); // A(5) + B(3)
+                    assertTrue(opened.uri().contains("tree/branch1"), opened.uri());
+                  }
+                  try (Dataset opened = openAt(allocator, datasetPath, Ref.ofMain(1))) {
+                    assertEquals(1, opened.version());
+                    assertEquals(0, opened.countRows());
+                    assertFalse(opened.uri().contains("tree/"), opened.uri());
+                  }
+                  try (Dataset opened = openAt(allocator, datasetPath, Ref.ofMain())) {
+                    assertEquals(2, opened.version());
+                    assertEquals(5, opened.countRows()); // A(5)
+                    assertFalse(opened.uri().contains("tree/"), opened.uri());
+                  }
+                  try (Dataset opened = openAt(allocator, datasetPath, Ref.ofBranch("main", 1))) {
+                    assertEquals(1, opened.version());
+                    assertFalse(opened.uri().contains("tree/"), opened.uri());
+                  }
+                  try (Dataset opened = openAt(allocator, datasetPath, Ref.ofTag("main_tag"))) {
+                    assertEquals(2, opened.version());
+                    assertEquals(5, opened.countRows()); // A(5)
+                    assertFalse(opened.uri().contains("tree/"), opened.uri());
+                  }
+                  // "tag" points at branch1:3, so it opens branch1, not version 3 of main.
+                  try (Dataset opened = openAt(allocator, datasetPath, Ref.ofTag("tag"))) {
+                    assertEquals(3, opened.version());
+                    assertEquals(8, opened.countRows()); // A(5) + B(3)
+                    assertTrue(opened.uri().contains("tree/branch1"), opened.uri());
+                  }
+                  RuntimeException missingBranch =
+                      assertThrows(
+                          RuntimeException.class,
+                          () -> openAt(allocator, datasetPath, Ref.ofBranch("no_such_branch")));
+                  assertTrue(
+                      missingBranch
+                          .getMessage()
+                          .contains("Ref not found error: branch no_such_branch does not exist"),
+                      missingBranch.getMessage());
+                  RuntimeException missingTag =
+                      assertThrows(
+                          RuntimeException.class,
+                          () -> openAt(allocator, datasetPath, Ref.ofTag("no_such_tag")));
+                  assertTrue(
+                      missingTag.getMessage().contains("no_such_tag"), missingTag.getMessage());
+                  IllegalArgumentException missingVersion =
+                      assertThrows(
+                          IllegalArgumentException.class,
+                          () -> openAt(allocator, datasetPath, Ref.ofBranch("branch1", 99)));
+                  assertTrue(
+                      missingVersion.getMessage().contains("branch1"), missingVersion.getMessage());
                 }
               }
             }
@@ -1951,6 +2862,25 @@ public class DatasetTest {
         }
       }
     }
+  }
+
+  private static Dataset openAt(BufferAllocator allocator, String path, Ref ref) {
+    return Dataset.open(allocator, path, new ReadOptions.Builder().setRef(ref).build());
+  }
+
+  @Test
+  void testReadOptionsRejectsConflictingRef() {
+    ReadOptions.Builder withVersion =
+        new ReadOptions.Builder().setVersion(1).setRef(Ref.ofBranch("branch1"));
+    IllegalArgumentException e = assertThrows(IllegalArgumentException.class, withVersion::build);
+    assertTrue(e.getMessage().contains("both version (1) and ref"), e.getMessage());
+
+    ReadOptions.Builder withManifest =
+        new ReadOptions.Builder()
+            .setSerializedManifest(ByteBuffer.allocateDirect(1))
+            .setRef(Ref.ofBranch("branch1"));
+    e = assertThrows(IllegalArgumentException.class, withManifest::build);
+    assertTrue(e.getMessage().contains("serialized manifest and ref"), e.getMessage());
   }
 
   @Test
@@ -2013,6 +2943,359 @@ public class DatasetTest {
   }
 
   // ===== Blob API tests =====
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testTakeBlobsSelectorsAcrossCompaction(boolean buffered, @TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("blob_selectors").toString();
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset original = createBlobV2SelectorDataset(allocator, path);
+        Dataset current = Dataset.open().allocator(allocator).uri(path).build()) {
+      assertTrue(original.hasStableRowIds());
+      assertEquals(2, original.getFragments().size());
+      List<Long> originalAddresses = assertBlobSelectors(original, false, buffered);
+      assertNotEquals(3L, originalAddresses.get(0).longValue());
+
+      IllegalArgumentException missingId =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> current.takeBlobs(Arrays.asList(3L, 6L, 1L), "blobs"));
+      assertTrue(missingId.getMessage().contains("first missing row ID 6"));
+      IllegalArgumentException addressAsId =
+          assertThrows(
+              IllegalArgumentException.class, () -> current.takeBlobs(originalAddresses, "blobs"));
+      assertTrue(
+          addressAsId.getMessage().contains("first missing row ID " + originalAddresses.get(0)));
+      IllegalArgumentException missingIndex =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> current.takeBlobsByIndices(Collections.singletonList(6L), "blobs"));
+      assertTrue(missingIndex.getMessage().contains("non-existent fragment"));
+      IllegalArgumentException missingAddress =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> current.takeBlobsByAddresses(Collections.singletonList(-1L), "blobs"));
+      assertTrue(missingAddress.getMessage().contains("non-existent fragment: 4294967295"));
+
+      current.delete("id = 0");
+      IllegalArgumentException deletedId =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> current.takeBlobs(Arrays.asList(3L, 0L, 1L), "blobs"));
+      assertTrue(deletedId.getMessage().contains("first missing row ID 0"));
+      UnsupportedOperationException deletedAddress =
+          assertThrows(
+              UnsupportedOperationException.class,
+              () -> current.takeBlobsByAddresses(Collections.singletonList(0L), "blobs"));
+      assertTrue(deletedAddress.getMessage().contains("must not target deleted rows"));
+      assertBlobSelectors(current, true, buffered);
+
+      current.compact(CompactionOptions.builder().withTargetRowsPerFragment(6L).build());
+      assertTrue(current.version() > original.version());
+      assertEquals(1, current.getFragments().size());
+      List<Long> compactedAddresses = assertBlobSelectors(current, true, buffered);
+      assertNotEquals(originalAddresses, compactedAddresses);
+      IllegalArgumentException staleAddress =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  current.takeBlobsByAddresses(
+                      Collections.singletonList(originalAddresses.get(0)), "blobs"));
+      assertTrue(staleAddress.getMessage().contains("non-existent fragment"));
+
+      for (List<Long> addresses :
+          List.of(
+              List.of(0L, 1L << 32),
+              List.of(1L << 32, 0L),
+              originalAddresses,
+              List.of(compactedAddresses.get(0), 0L))) {
+        IllegalArgumentException staleAddresses =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> {
+                  if (buffered) {
+                    current.takeBlobsByAddresses(addresses, "blobs", 16L);
+                  } else {
+                    current.takeBlobsByAddresses(addresses, "blobs");
+                  }
+                });
+        assertTrue(staleAddresses.getMessage().contains("fragment"));
+      }
+
+      assertEquals(originalAddresses, assertBlobSelectors(original, false, buffered));
+      try (Dataset reopened = current.checkoutVersion(original.version())) {
+        assertEquals(originalAddresses, assertBlobSelectors(reopened, false, buffered));
+        try (BlobFile blob = reopened.takeBlobsByAddresses(List.of(0L), "blobs").get(0)) {
+          assertArrayEquals(new byte[] {0, 10}, blob.read());
+        }
+      }
+    }
+  }
+
+  private static Dataset createBlobV2SelectorDataset(BufferAllocator allocator, String path) {
+    Field blobField =
+        new Field(
+            "blobs",
+            new FieldType(
+                true,
+                ArrowType.Struct.INSTANCE,
+                null,
+                Collections.singletonMap("ARROW:extension:name", "lance.blob.v2")),
+            Arrays.asList(
+                Field.nullable("data", ArrowType.LargeBinary.INSTANCE),
+                Field.nullable("uri", ArrowType.Utf8.INSTANCE)));
+    Schema schema =
+        new Schema(Arrays.asList(Field.notNullable("id", new ArrowType.Int(32, true)), blobField));
+    try (Dataset empty =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(path)
+                .schema(schema)
+                .enableStableRowIds(true)
+                .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_2_2)
+                .execute();
+        VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      IntVector ids = (IntVector) root.getVector("id");
+      StructVector blobs = (StructVector) root.getVector("blobs");
+      LargeVarBinaryVector data = (LargeVarBinaryVector) blobs.getChild("data");
+      for (int i = 0; i < 6; i++) {
+        ids.setSafe(i, i);
+        if (i % 3 == 1) {
+          blobs.setNull(i);
+        } else {
+          blobs.setIndexDefined(i);
+          data.setSafe(i, i % 3 == 2 ? new byte[0] : new byte[] {(byte) i, 10});
+        }
+      }
+      root.setRowCount(6);
+      List<FragmentMetadata> fragments =
+          Fragment.create(
+              path,
+              allocator,
+              root,
+              new WriteParams.Builder()
+                  .withMode(WriteParams.WriteMode.APPEND)
+                  .withEnableStableRowIds(true)
+                  .withDataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_2_2)
+                  .withMaxRowsPerFile(3)
+                  .build());
+      try (Transaction transaction =
+          new Transaction.Builder()
+              .readVersion(empty.version())
+              .operation(Append.builder().fragments(fragments).build())
+              .build()) {
+        return new CommitBuilder(empty).execute(transaction);
+      }
+    }
+  }
+
+  private static List<Long> assertBlobSelectors(Dataset dataset, boolean deleted, boolean buffered)
+      throws Exception {
+    Map<Long, Long> addressesById = new HashMap<>();
+    try (LanceScanner scanner =
+            dataset.newScan(
+                new ScanOptions.Builder()
+                    .columns(List.of("id"))
+                    .withRowId(true)
+                    .withRowAddress(true)
+                    .build());
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        IntVector ids = (IntVector) root.getVector("id");
+        UInt8Vector rowIds = (UInt8Vector) root.getVector("_rowid");
+        UInt8Vector rowAddresses = (UInt8Vector) root.getVector("_rowaddr");
+        for (int i = 0; i < root.getRowCount(); i++) {
+          assertEquals(ids.get(i), rowIds.get(i));
+          addressesById.put(rowIds.get(i), rowAddresses.get(i));
+        }
+      }
+    }
+    List<Long> rowIds = Arrays.asList(3L, 1L, 5L, 3L, 4L, 2L, 1L, 5L);
+    List<Long> rowAddresses = rowIds.stream().map(addressesById::get).collect(Collectors.toList());
+    List<Long> rowIndices =
+        rowIds.stream().map(id -> deleted ? id - 1 : id).collect(Collectors.toList());
+    assertBlobSelection(dataset.takeBlobs(rowIds, "blobs"));
+    assertBlobSelection(dataset.takeBlobsByIndices(rowIndices, "blobs"));
+    assertBlobSelection(
+        buffered
+            ? dataset.takeBlobsByAddresses(rowAddresses, "blobs", 16L)
+            : dataset.takeBlobsByAddresses(rowAddresses, "blobs"));
+    return rowAddresses;
+  }
+
+  private static void assertBlobSelection(List<BlobFile> blobs) throws IOException {
+    byte[][] expected = {
+      new byte[] {3, 10},
+      null,
+      new byte[0],
+      new byte[] {3, 10},
+      null,
+      new byte[0],
+      null,
+      new byte[0]
+    };
+    try {
+      assertEquals(expected.length, blobs.size());
+      for (int i = 0; i < expected.length; i++) {
+        if (expected[i] == null) {
+          assertNull(blobs.get(i));
+        } else {
+          assertNotNull(blobs.get(i));
+          assertEquals(expected[i].length, blobs.get(i).size());
+          assertArrayEquals(expected[i], blobs.get(i).read());
+        }
+      }
+    } finally {
+      for (BlobFile blob : blobs) {
+        if (blob != null) {
+          blob.close();
+        }
+      }
+    }
+  }
+
+  private static Dataset createStructTakeDataset(BufferAllocator allocator, String path) {
+    Field structField =
+        new Field(
+            "s",
+            FieldType.nullable(new ArrowType.Struct()),
+            Collections.singletonList(Field.nullable("x", new ArrowType.Int(32, true))));
+    Schema schema =
+        new Schema(
+            Arrays.asList(Field.notNullable("id", new ArrowType.Int(32, true)), structField));
+    try (Dataset empty =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(path)
+                .schema(schema)
+                .enableStableRowIds(true)
+                .execute();
+        VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      IntVector ids = (IntVector) root.getVector("id");
+      StructVector struct = (StructVector) root.getVector("s");
+      IntVector x = (IntVector) struct.getChild("x");
+      for (int i = 0; i < 6; i++) {
+        ids.setSafe(i, i);
+        if (i == 2) {
+          struct.setNull(i);
+        } else {
+          struct.setIndexDefined(i);
+          x.setSafe(i, i * 10);
+        }
+      }
+      root.setRowCount(6);
+      List<FragmentMetadata> fragments =
+          Fragment.create(
+              path,
+              allocator,
+              root,
+              new WriteParams.Builder()
+                  .withMode(WriteParams.WriteMode.APPEND)
+                  .withEnableStableRowIds(true)
+                  .withMaxRowsPerFile(3)
+                  .build());
+      try (Transaction transaction =
+          new Transaction.Builder()
+              .readVersion(empty.version())
+              .operation(Append.builder().fragments(fragments).build())
+              .build()) {
+        return new CommitBuilder(empty).execute(transaction);
+      }
+    }
+  }
+
+  private static List<Long> listRowIds(Dataset dataset) throws Exception {
+    List<Long> rowIds = new ArrayList<>();
+    Set<Long> fragmentIds = new HashSet<>();
+    try (LanceScanner scanner =
+            dataset.newScan(
+                new ScanOptions.Builder()
+                    .columns(List.of("id"))
+                    .withRowId(true)
+                    .withRowAddress(true)
+                    .build());
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        UInt8Vector ids = (UInt8Vector) root.getVector("_rowid");
+        UInt8Vector addresses = (UInt8Vector) root.getVector("_rowaddr");
+        for (int i = 0; i < root.getRowCount(); i++) {
+          rowIds.add(ids.get(i));
+          fragmentIds.add(addresses.get(i) >>> 32);
+        }
+      }
+    }
+    assertEquals(2, fragmentIds.size(), "expected row addresses in both fragments");
+    return rowIds;
+  }
+
+  private static Stream<Arguments> missingStructProjections() {
+    List<String> paths = Arrays.asList("missing", "s.missing", "id.child", "_rowid.child");
+    return Stream.of("take", "takeRows")
+        .flatMap(api -> paths.stream().map(path -> Arguments.of(api, path)));
+  }
+
+  private static void assertStructTakeResult(
+      ArrowReader reader, long[] expectedIds, Integer[] expectedX) throws IOException {
+    assertTrue(reader.loadNextBatch());
+    VectorSchemaRoot root = reader.getVectorSchemaRoot();
+    assertEquals(expectedIds.length, root.getRowCount());
+    IntVector ids = (IntVector) root.getVector("id");
+    StructVector struct = (StructVector) root.getVector("s");
+    IntVector x = (IntVector) struct.getChild("x");
+    for (int i = 0; i < expectedIds.length; i++) {
+      assertEquals(expectedIds[i], ids.get(i));
+      assertEquals(expectedX[i], x.getObject(i));
+    }
+    assertFalse(reader.loadNextBatch());
+  }
+
+  @Test
+  void testTakeBlobsByAddressesValidatesInputs(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            createBlobV2SelectorDataset(allocator, tempDir.resolve("blobs").toString())) {
+      IllegalArgumentException nullList =
+          assertThrows(
+              IllegalArgumentException.class, () -> dataset.takeBlobsByAddresses(null, "blobs"));
+      assertTrue(nullList.getMessage().contains("rowAddresses cannot be null or empty"));
+      IllegalArgumentException emptyList =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> dataset.takeBlobsByAddresses(Collections.emptyList(), "blobs"));
+      assertTrue(emptyList.getMessage().contains("rowAddresses cannot be null or empty"));
+      IllegalArgumentException nullAddress =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> dataset.takeBlobsByAddresses(Arrays.asList(0L, null), "blobs"));
+      assertTrue(nullAddress.getMessage().contains("rowAddresses[1] cannot be null"));
+      for (String column : Arrays.asList(null, "")) {
+        IllegalArgumentException invalidColumn =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> dataset.takeBlobsByAddresses(List.of(0L), column));
+        assertTrue(invalidColumn.getMessage().contains("column cannot be null or empty"));
+      }
+      IllegalArgumentException negativeBuffer =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> dataset.takeBlobsByAddresses(Collections.emptyList(), "blobs", -1L));
+      assertTrue(negativeBuffer.getMessage().contains("bufferSize must be non-negative"));
+      try (BlobFile blob = dataset.takeBlobsByAddresses(List.of(0L), "blobs", 0L).get(0)) {
+        assertArrayEquals(new byte[] {0, 10}, blob.read());
+      }
+      dataset.close();
+      IllegalArgumentException closed =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> dataset.takeBlobsByAddresses(List.of(0L), "blobs"));
+      assertTrue(closed.getMessage().contains("Dataset is closed"));
+    }
+  }
+
   @Test
   void testReadZeroLengthBlob(@TempDir Path tempDir) throws Exception {
     String base = tempDir.resolve("testReadZeroLengthBlob").toString();
@@ -2023,6 +3306,16 @@ public class DatasetTest {
       assertEquals(0L, blobFile.size());
       assertArrayEquals(new byte[0], blobFile.read());
       blobFile.close();
+    }
+  }
+
+  @Test
+  void testTakeNullBlobPreservesSelection(@TempDir Path tempDir) throws Exception {
+    String base = tempDir.resolve("testTakeNullBlobPreservesSelection").toString();
+    try (Dataset ds = TestUtils.createBlobDataset(base, 128, 8)) {
+      List<BlobFile> blobs = ds.takeBlobsByIndices(Collections.singletonList(15L), "blobs");
+      assertEquals(1, blobs.size());
+      assertNull(blobs.get(0));
     }
   }
 
@@ -2076,6 +3369,69 @@ public class DatasetTest {
   }
 
   @Test
+  void testReadUpToFillsAcrossReadAheadBoundary(@TempDir Path tempDir) throws Exception {
+    String base = tempDir.resolve("testReadUpToFillsAcrossReadAheadBoundary").toString();
+    try (Dataset ds = TestUtils.createBlobDataset(base, 64, 4)) {
+      List<BlobFile> blobs = ds.takeBlobsByIndices(Collections.singletonList(2L), "blobs", 16L);
+      BlobFile blobFile = blobs.get(0);
+      byte[] first = blobFile.readUpTo(4);
+      assertEquals(4, first.length);
+      byte[] second = blobFile.readUpTo(20);
+      assertEquals(20, second.length);
+      assertEquals(24L, blobFile.tell());
+      blobFile.seek(0);
+      byte[] all = blobFile.read();
+      assertArrayEquals(Arrays.copyOfRange(all, 0, 4), first);
+      assertArrayEquals(Arrays.copyOfRange(all, 4, 24), second);
+      blobFile.close();
+    }
+  }
+
+  @Test
+  void testSetReadBufferSizeZeroStillReadsPayload(@TempDir Path tempDir) throws Exception {
+    String base = tempDir.resolve("testSetReadBufferSizeZeroStillReadsPayload").toString();
+    try (Dataset ds = TestUtils.createBlobDataset(base, 64, 4)) {
+      List<BlobFile> blobs = ds.takeBlobsByIndices(Collections.singletonList(2L), "blobs", 0L);
+      BlobFile blobFile = blobs.get(0);
+      byte[] first = blobFile.readUpTo(64);
+      byte[] rest = blobFile.read();
+      blobFile.seek(0);
+      byte[] all = blobFile.read();
+      byte[] combined = new byte[first.length + rest.length];
+      System.arraycopy(first, 0, combined, 0, first.length);
+      System.arraycopy(rest, 0, combined, first.length, rest.length);
+      assertArrayEquals(all, combined);
+      blobFile.close();
+    }
+  }
+
+  @Test
+  void testTakeBlobsRejectsNegativeBufferSizeForEmptySelection(@TempDir Path tempDir)
+      throws Exception {
+    String base =
+        tempDir.resolve("testTakeBlobsRejectsNegativeBufferSizeForEmptySelection").toString();
+    try (Dataset ds = TestUtils.createBlobDataset(base, 64, 4)) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> ds.takeBlobsByIndices(Collections.emptyList(), "blobs", -1L));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> ds.takeBlobs(Collections.emptyList(), "blobs", -1L));
+    }
+  }
+
+  @Test
+  void testSetReadBufferSizeFailureClosesOpenedHandles(@TempDir Path tempDir) throws Exception {
+    String base = tempDir.resolve("testSetReadBufferSizeFailureClosesOpenedHandles").toString();
+    try (Dataset ds = TestUtils.createBlobDataset(base, 64, 4)) {
+      List<BlobFile> blobs = ds.takeBlobsByIndices(Arrays.asList(0L, 1L), "blobs");
+      blobs.get(1).close();
+      assertThrows(RuntimeException.class, () -> Dataset.setBlobReadBufferSize(blobs, 1024L));
+      assertThrows(RuntimeException.class, () -> blobs.get(0).readUpTo(1));
+    }
+  }
+
+  @Test
   public void testIndexStatistics(@TempDir Path tempDir) throws Exception {
     Path datasetPath = tempDir.resolve("testIndexStatistics");
 
@@ -2102,6 +3458,139 @@ public class DatasetTest {
             "BTree",
             stats.get("index_type"),
             "Index statistics should contain index_type information");
+
+        Index physicalSegment =
+            dataset.getIndexes().stream()
+                .filter(index -> TestVectorDataset.indexName.equals(index.name()))
+                .findFirst()
+                .orElseThrow();
+        IndexSegmentStatistics segmentStatistics =
+            dataset
+                .getIndexSegmentStatistics(
+                    TestVectorDataset.indexName, Collections.singletonList(physicalSegment.uuid()))
+                .get(0);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
+          output.writeObject(segmentStatistics);
+        }
+        IndexSegmentStatistics restored;
+        try (ObjectInputStream input =
+            new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+          restored = (IndexSegmentStatistics) input.readObject();
+        }
+        assertEquals(segmentStatistics.getIndexUuid(), restored.getIndexUuid());
+        assertEquals(
+            stats,
+            dataset.getIndexStatisticsFromSegments(
+                TestVectorDataset.indexName, Collections.singletonList(restored)));
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                dataset.getIndexStatisticsFromSegments(
+                    TestVectorDataset.indexName, Arrays.asList(restored, restored)));
+        dataset.delete("i = 0");
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                dataset.getIndexStatisticsFromSegments(
+                    TestVectorDataset.indexName, Collections.singletonList(restored)));
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                dataset.getIndexSegmentStatistics(
+                    "", Collections.singletonList(physicalSegment.uuid())));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> dataset.getIndexSegmentStatistics(TestVectorDataset.indexName, null));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> dataset.getIndexStatisticsFromSegments(TestVectorDataset.indexName, null));
+      }
+    }
+  }
+
+  @Test
+  public void testIndexStatisticsForDetachedVersion(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.toString());
+      testDataset.createEmptyDataset(true).close();
+      try (Dataset dataset = testDataset.write(1, 5)) {
+        dataset.createIndex(
+            Collections.singletonList("id"),
+            IndexType.BTREE,
+            Optional.of("id_idx"),
+            IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("btree")).build(),
+            true);
+        Append append =
+            Append.builder()
+                .fragments(Collections.singletonList(testDataset.createNewFragment(3)))
+                .build();
+        SourcedTransaction transaction = dataset.newTransactionBuilder().operation(append).build();
+        try (Dataset detached = dataset.commitTransaction(transaction.transaction(), true, false)) {
+          assertTrue(detached.version() < 0);
+          Map<String, Object> expected = detached.getIndexStatistics("id_idx");
+          assertEquals(5L, ((Number) expected.get("num_indexed_rows")).longValue());
+          assertEquals(3L, ((Number) expected.get("num_unindexed_rows")).longValue());
+          List<IndexSegmentStatistics> statistics =
+              detached.getIndexSegmentStatistics(
+                  "id_idx", Collections.singletonList(detached.getIndexes().get(0).uuid()));
+          assertEquals(1, statistics.size());
+          assertEquals(detached.version(), statistics.get(0).getReadVersion());
+          assertEquals(expected, detached.getIndexStatisticsFromSegments("id_idx", statistics));
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> dataset.getIndexStatisticsFromSegments("id_idx", statistics));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testDescribeIndicesAfterDeferredCompaction(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.toString());
+      testDataset.createEmptyDataset().close();
+      testDataset.write(1, 4).close();
+      try (Dataset dataset = testDataset.write(2, 4)) {
+        assertEquals(2, dataset.getFragments().size());
+        dataset.createIndex(
+            Collections.singletonList("id"),
+            IndexType.BTREE,
+            Optional.of("id_idx"),
+            IndexParams.builder().setScalarIndexParams(BTreeIndexParams.builder().build()).build(),
+            false);
+        String indexDetails = dataset.describeIndices().get(0).getDetailsJson();
+
+        dataset.compact(
+            CompactionOptions.builder()
+                .withTargetRowsPerFragment(8)
+                .withDeferIndexRemap(true)
+                .build());
+        assertEquals(1, dataset.getFragments().size());
+        assertEquals(8, dataset.countRows());
+
+        List<IndexDescription> descriptions = dataset.describeIndices();
+        assertEquals(2, descriptions.size());
+        IndexDescription systemIndex = descriptions.get(0);
+        assertEquals("__lance_frag_reuse", systemIndex.getName());
+        assertEquals("FragmentReuse", systemIndex.getIndexType());
+        assertEquals("{}", systemIndex.getDetailsJson());
+        assertEquals(1, systemIndex.getSegments().size());
+        assertFalse(systemIndex.getFragmentCoverage().isPresent());
+        IndexDescription userIndex = descriptions.get(1);
+        assertEquals("id_idx", userIndex.getName());
+        assertEquals(indexDetails, userIndex.getDetailsJson());
+        assertEquals(1, userIndex.getSegments().size());
+
+        List<IndexDescription> summaries = dataset.describeIndexSummaries();
+        assertEquals(2, summaries.size());
+        assertEquals(systemIndex.getName(), summaries.get(0).getName());
+        assertEquals(systemIndex.getDetailsJson(), summaries.get(0).getDetailsJson());
+        assertEquals(userIndex.getName(), summaries.get(1).getName());
+        assertEquals(indexDetails, summaries.get(1).getDetailsJson());
+        assertTrue(summaries.stream().allMatch(summary -> summary.getSegments().isEmpty()));
       }
     }
   }
@@ -2142,6 +3631,44 @@ public class DatasetTest {
 
         assertEquals(1, desc.getSegments().size(), "Expected exactly one physical segment");
         assertEquals("index1", desc.getSegments().get(0).name());
+        assertEquals(
+            Collections.emptyList(),
+            desc.getSegments().get(0).coveringFields(),
+            "no covering columns are declared yet");
+        assertTrue(
+            desc.getSegments().get(0).getSizeBytes().orElse(0L) > 0,
+            "segment size should be positive");
+        assertEquals(
+            desc.getSegments().get(0).getSizeBytes(),
+            desc.getTotalSizeBytes(),
+            "single-segment size should equal the logical index size");
+        IndexFragmentCoverage coverage =
+            desc.getFragmentCoverage().orElseThrow(AssertionError::new);
+        assertTrue(coverage.getCurrentFragmentCount() > 0);
+        assertEquals(coverage.getCurrentFragmentCount(), coverage.getCoveredFragmentCount());
+        assertEquals(0, coverage.getMissingFragmentCount());
+        assertEquals(0, coverage.getStaleFragmentCount());
+        assertTrue(coverage.getFragmentBitmapSizeBytes() > 0);
+        assertEquals(1.0, coverage.getCoverageRatio().orElseThrow(AssertionError::new));
+
+        List<IndexDescription> summaries = dataset.describeIndexSummaries(criteria);
+        assertEquals(1, summaries.size());
+        IndexDescription summary = summaries.get(0);
+        assertEquals(desc.getName(), summary.getName());
+        assertEquals(desc.getRowsIndexed(), summary.getRowsIndexed());
+        assertEquals(desc.getTotalSizeBytes(), summary.getTotalSizeBytes());
+        assertTrue(summary.getSegments().isEmpty());
+        IndexFragmentCoverage summaryCoverage =
+            summary.getFragmentCoverage().orElseThrow(AssertionError::new);
+        assertEquals(coverage.getCoveredFragmentCount(), summaryCoverage.getCoveredFragmentCount());
+        assertEquals(coverage.getCurrentFragmentCount(), summaryCoverage.getCurrentFragmentCount());
+        assertEquals(coverage.getMissingFragmentCount(), summaryCoverage.getMissingFragmentCount());
+        assertEquals(coverage.getStaleFragmentCount(), summaryCoverage.getStaleFragmentCount());
+        assertEquals(
+            coverage.getFragmentBitmapSizeBytes(), summaryCoverage.getFragmentBitmapSizeBytes());
+        assertTrue(
+            new IndexFragmentCoverage(0, 0, 0, 0, 0).getCoverageRatio().isEmpty(),
+            "an empty fragment set has no coverage ratio");
 
         descriptions = dataset.describeIndices();
         assertEquals(2, descriptions.size(), "Expected exactly one matching index");
@@ -2154,6 +3681,8 @@ public class DatasetTest {
               indexDesc.getSegments(),
               "segments alias should match metadata");
           assertNotNull(indexDesc.getDetailsJson(), "Details JSON should not be null");
+          assertTrue(
+              indexDesc.getTotalSizeBytes().orElse(0L) > 0, "total index size should be positive");
         }
       }
     }

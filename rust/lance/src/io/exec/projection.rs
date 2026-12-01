@@ -44,12 +44,15 @@ pub fn project(input: Arc<dyn ExecutionPlan>, projection: &ArrowSchema) -> Resul
 
     let field_names = projection.fields().iter().map(|f| f.name()).cloned();
 
-    for (name, selection) in field_names.zip(selections.into_iter()) {
+    for (name, selection) in field_names.zip(selections) {
         let expr = selection_as_expr(&selection, input_schema.fields(), None);
         exprs.push((expr, name));
     }
 
-    ProjectionExec::try_new(exprs, input)
+    // Carry the requested schema's metadata rather than the input's, so the output
+    // schema is the one asked for. `UnionExec` relabels any input whose schema,
+    // metadata included, differs from the union's.
+    ProjectionExec::try_new_with_schema_metadata(exprs, input, projection)
 }
 
 fn selection_as_expr(

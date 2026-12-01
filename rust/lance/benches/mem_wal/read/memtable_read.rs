@@ -34,7 +34,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use futures::TryStreamExt;
-use lance::dataset::mem_wal::write::{CacheConfig, IndexStore, MemTable};
+use lance::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
+use lance::dataset::mem_wal::memtable::{CacheConfig, MemTable};
 use lance::dataset::{Dataset, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
@@ -184,9 +185,15 @@ async fn setup_memtable(
     // Compute total rows for HNSW capacity sizing.
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
+    let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap();
     // Field IDs: id=0, text=1, vector=2
-    let mut index_store = IndexStore::new();
-    index_store.add_btree("id_idx".to_string(), 0, "id".to_string());
+    let mut index_store = IndexStore::from_specs(
+        &[MemIndexSpec::btree("id_idx", 0, "id")],
+        &lance_schema,
+        total_rows.max(1),
+        num_batches,
+    )
+    .unwrap();
     index_store.add_fts("text_idx".to_string(), 1, "text".to_string());
     index_store.add_hnsw(
         "vector_idx".to_string(),
@@ -773,8 +780,14 @@ fn bench_fts(c: &mut Criterion) {
                 async move {
                     let mut total_found = 0usize;
                     for (mut scanner, term) in scanners.into_iter().zip(terms.iter()) {
+                        scanner
+                            .full_text_search(
+                                FullTextSearchQuery::new(term.to_string())
+                                    .with_column("text".to_string())
+                                    .unwrap(),
+                            )
+                            .unwrap();
                         let batches: Vec<RecordBatch> = scanner
-                            .full_text_search("text", term)
                             .try_into_stream()
                             .await
                             .unwrap()
@@ -947,11 +960,14 @@ fn bench_vector_search(c: &mut Criterion) {
             let query_array: Arc<dyn arrow_array::Array> = Arc::new(Float32Array::from(q.clone()));
             b.to_async(&rt).iter(|| {
                 let query_array = query_array.clone();
-                async {
+                let memtable = &memtable;
+                async move {
                     let mut scanner = memtable.scan();
+                    scanner
+                        .nearest("vector", query_array.as_ref(), k)
+                        .unwrap()
+                        .nprobes(8);
                     let batches: Vec<RecordBatch> = scanner
-                        .nearest("vector", query_array, k)
-                        .nprobes(8)
                         .try_into_stream()
                         .await
                         .unwrap()

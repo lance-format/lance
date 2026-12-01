@@ -5,38 +5,55 @@
 //!
 //! Provides efficient primary key-based point lookups across LSM levels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{Array, RecordBatch};
-use arrow_schema::SchemaRef;
+use arrow::compute::{filter_record_batch, not};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, BooleanArray, RecordBatch};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
 use datafusion::common::ScalarValue;
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_expr::expressions::{Column, Literal, NotExpr};
+use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::{Expr, SessionContext};
 use futures::TryStreamExt;
+use lance_arrow::RecordBatchExt;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Result, is_system_column};
 use lance_datafusion::exec::OneShotExec;
 use tracing::instrument;
 
-use crate::dataset::mem_wal::index::IndexStore;
+use crate::dataset::blob::prepared_blob_batch_to_descriptors;
+use crate::dataset::mem_wal::index::{IndexStore, MemTableVisibility};
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+use crate::dataset::mem_wal::{TOMBSTONE, relax_non_pk_nullability};
 
-use super::collector::LsmDataSourceCollector;
+use super::collector::{InMemoryMemTableRef, LsmDataSourceCollector};
 use super::data_source::LsmDataSource;
 use super::exec::{
-    BloomFilterGuardExec, CoalesceFirstExec, DedupDirection, WithinSourceDedupExec,
-    compute_pk_hash_from_scalars,
+    BloomFilterGuardExec, CoalesceFirstExec, SsTablePointLookupExec, compute_pk_hash_from_scalars,
 };
-use super::flushed_cache::{FlushedMemTableCache, open_flushed_dataset};
+use super::generation_read::{GenerationRead, memtable_matches_table};
 use super::projection::{
-    build_scanner_projection, canonical_output_schema, null_columns, project_to_canonical,
-    wants_row_address, wants_row_id,
+    DISTANCE_COLUMN, build_scanner_projection, canonical_output_schema, force_schema, null_columns,
+    project_to_canonical, validate_projection_names, wants_row_address, wants_row_id,
 };
+use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
+use crate::dataset::mem_wal::reconcile::relabel_to;
 use crate::session::Session;
+use lance_io::object_store::ObjectStoreParams;
+
+/// Keys resolved per on-disk pass. Each unresolved key becomes a literal in
+/// every source's `IN` filter, so planning memory grows with the key count;
+/// past this many keys, the sources are scanned once per chunk instead.
+const ON_DISK_LOOKUP_CHUNK_KEYS: usize = 4096;
 
 /// Plans point lookup queries over LSM data.
 ///
@@ -49,8 +66,8 @@ use crate::session::Session;
 ///
 /// # Query Plan Structure
 ///
-/// Since data is stored in reverse order (newest first), we use `GlobalLimitExec`
-/// with limit=1 to take the first (most recent) matching row.
+/// Each source returns its newest visible match first. `GlobalLimitExec`
+/// with limit=1 keeps that row before the newest-first coalesce.
 ///
 /// ```text
 /// CoalesceFirstExec: return_first_non_null
@@ -60,12 +77,10 @@ use crate::session::Session;
 ///         ScanExec: memtable_gen_3
 ///   BloomFilterGuardExec: gen=2
 ///     GlobalLimitExec: limit=1
-///       FilterExec: pk = target
-///         ScanExec: flushed_gen_2
+///       SsTablePointLookupExec: PK sidecar -> single-row take
 ///   BloomFilterGuardExec: gen=1
 ///     GlobalLimitExec: limit=1
-///       FilterExec: pk = target
-///         ScanExec: flushed_gen_1
+///       SsTablePointLookupExec: PK sidecar -> single-row take
 ///   GlobalLimitExec: limit=1
 ///     FilterExec: pk = target
 ///       ScanExec: base_table
@@ -84,10 +99,14 @@ pub struct LsmPointLookupPlanner {
     /// Bloom filters for each memtable generation.
     /// Map: generation -> bloom filter
     bloom_filters: std::collections::HashMap<u64, Arc<Sbbf>>,
-    /// Session threaded into flushed-generation opens (shared caches).
+    /// Session threaded into SSTable opens (shared caches).
     session: Option<Arc<Session>>,
-    /// Cache of opened flushed-generation datasets.
-    flushed_cache: Option<Arc<FlushedMemTableCache>>,
+    /// Store params for opening SSTables, reusing the base dataset's store.
+    store_params: Option<ObjectStoreParams>,
+    /// Cache of opened SSTable datasets.
+    sstable_cache: Option<Arc<dyn DatasetCache>>,
+    /// Optional warmer fired on first open of an SSTable.
+    warmer: Option<Arc<dyn SsTableWarmer>>,
     /// Precomputed canonical output schema for the no-projection case, so the
     /// hot `lookup(.., None)` path clones an `Arc` instead of rebuilding the
     /// schema on every call.
@@ -97,6 +116,28 @@ pub struct LsmPointLookupPlanner {
     /// on the plan fallback path (the part of point-lookup latency that doesn't
     /// scale with generation count).
     task_ctx: Arc<TaskContext>,
+    /// Prefix of the in-memory memtables this planner reads. Applies to the fast
+    /// BTree probe and the plan fallback alike, so both resolve a key the same.
+    visibility: MemTableVisibility,
+    /// `base_schema` with each field's id, which is what resolves a flushed
+    /// generation's columns to the table's. Defaults to `base_schema`, which
+    /// carries them when the caller built it from a Lance schema.
+    identity_schema: SchemaRef,
+    /// Whether every in-memory memtable uses the table's current schema. The
+    /// fast paths read columns by the table's names, so if any memtable was
+    /// created before a schema change, lookups take the slower plan path.
+    in_memory_matches_table: bool,
+    /// Source scans built so far, so tests can tell which sources a call read.
+    #[cfg(test)]
+    source_scans: std::sync::atomic::AtomicUsize,
+}
+
+/// Whether every in-memory memtable `collector` holds matches `table_schema`.
+fn in_memory_matches_table(collector: &LsmDataSourceCollector, table_schema: &Schema) -> bool {
+    collector
+        .in_memory_refs_newest_first()
+        .iter()
+        .all(|m| memtable_matches_table(&m.schema, table_schema))
 }
 
 impl LsmPointLookupPlanner {
@@ -111,34 +152,67 @@ impl LsmPointLookupPlanner {
         collector: LsmDataSourceCollector,
         pk_columns: Vec<String>,
         base_schema: SchemaRef,
-    ) -> Self {
-        let none_target = canonical_output_schema(None, &base_schema, &pk_columns, false);
-        Self {
+    ) -> Result<Self> {
+        let none_target = canonical_output_schema(None, &base_schema, &pk_columns, false)?;
+        let in_memory_matches_table = in_memory_matches_table(&collector, &base_schema);
+        Ok(Self {
             collector,
             pk_columns,
-            base_schema,
+            base_schema: Arc::clone(&base_schema),
             bloom_filters: std::collections::HashMap::new(),
             session: None,
-            flushed_cache: None,
+            store_params: None,
+            sstable_cache: None,
+            warmer: None,
             none_target,
             task_ctx: SessionContext::new().task_ctx(),
-        }
+            visibility: MemTableVisibility::Published,
+            identity_schema: base_schema,
+            in_memory_matches_table,
+            #[cfg(test)]
+            source_scans: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
-    /// Thread a session into flushed-generation opens so the first open
-    /// populates the shared index / file-metadata caches.
+    /// Supply the table's field ids, when `base_schema` was built without them.
+    pub fn with_identity_schema(mut self, identity_schema: SchemaRef) -> Self {
+        self.in_memory_matches_table = in_memory_matches_table(&self.collector, &identity_schema);
+        self.identity_schema = identity_schema;
+        self
+    }
+
+    /// Read the in-memory memtables at `visibility`. See
+    /// [`MemTableVisibility::Indexed`] for when a wider bound is sound.
+    pub fn with_visibility(mut self, visibility: MemTableVisibility) -> Self {
+        self.visibility = visibility;
+        self
+    }
+
+    /// Set the session used to open SSTables.
     pub fn with_session(mut self, session: Arc<Session>) -> Self {
         self.session = Some(session);
         self
     }
 
-    /// Inject a cache of opened flushed-generation datasets, making repeated
+    /// Set the store params used to open SSTables.
+    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+        self.store_params = Some(store_params);
+        self
+    }
+
+    /// Inject a cache of opened SSTable datasets, making repeated
     /// lookups against the same generation a pure `Arc::clone`. Populate it up
     /// front during scan setup via
     /// [`DatasetMemWalExt::prewarm_mem_wal`](crate::dataset::mem_wal::DatasetMemWalExt::prewarm_mem_wal)
     /// so the first gen-key lookup does not pay the dataset open.
-    pub fn with_flushed_cache(mut self, cache: Arc<FlushedMemTableCache>) -> Self {
-        self.flushed_cache = Some(cache);
+    pub fn with_sstable_cache(mut self, cache: Arc<dyn DatasetCache>) -> Self {
+        self.sstable_cache = Some(cache);
+        self
+    }
+
+    /// Inject the warmer fired on first open of an SSTable.
+    pub fn with_warmer(mut self, warmer: Arc<dyn SsTableWarmer>) -> Self {
+        self.warmer = Some(warmer);
         self
     }
 
@@ -177,6 +251,38 @@ impl LsmPointLookupPlanner {
         pk_values: &[ScalarValue],
         projection: Option<&[String]>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        match self.plan_lookup_coalesced(pk_values, projection).await? {
+            // Tombstones are dropped AFTER the coalesce, never per-source: the
+            // tombstone wins the newest-first coalesce (its source is the newest
+            // non-empty arm), so filtering it here yields "not found". Filtering
+            // per-source would empty the newest arm and let `CoalesceFirstExec`
+            // fall through to an older arm — resurrecting the deleted row. Then
+            // the carried `_tombstone` column is projected away.
+            Some(coalesced) => {
+                let canonical = canonical_output_schema(
+                    projection,
+                    &self.base_schema,
+                    &self.pk_columns,
+                    false,
+                )?;
+                filter_tombstones_after_coalesce(coalesced, &canonical)
+            }
+            None => self.empty_plan(projection),
+        }
+    }
+
+    /// Build the coalesced point-lookup plan: each source scanned newest-first,
+    /// unioned under `CoalesceFirstExec`, output in the *carry* schema (canonical
+    /// output + the `_tombstone` marker). `None` when there are no sources at
+    /// all. [`Self::plan_lookup`] drops the tombstone on top of this;
+    /// [`Self::lookup_keep_tombstone`] keeps it so partial-update merge can tell
+    /// a fresh-deleted key from an absent one.
+    async fn plan_lookup_coalesced(
+        &self,
+        pk_values: &[ScalarValue],
+        projection: Option<&[String]>,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        validate_projection_names(projection, &self.base_schema, &[])?;
         if pk_values.len() != self.pk_columns.len() {
             return Err(lance_core::Error::invalid_input(format!(
                 "Expected {} primary key values, got {}",
@@ -190,7 +296,7 @@ impl LsmPointLookupPlanner {
         let sources = self.collector.collect()?;
 
         if sources.is_empty() {
-            return self.empty_plan(projection);
+            return Ok(None);
         }
 
         // Sort by generation DESC (newest first)
@@ -202,11 +308,16 @@ impl LsmPointLookupPlanner {
         for source in sources {
             let generation = source.generation().as_u64();
 
-            let scan = self
-                .build_source_scan(&source, projection, &filter_expr)
-                .await?;
+            // Type-erased, not merely boxed: the `Send` proof recurses
+            // through a boxed future's concrete type but stops at a trait
+            // object. An arm resolves a generation's schema before it
+            // scans, which nests deeply enough to need that.
+            let arm: futures::future::BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> = Box::pin(
+                self.build_source_scan(&source, projection, &filter_expr, Some(pk_values)),
+            );
+            let scan = arm.await?;
 
-            // Data is stored in reverse order, so first match is newest
+            // Each source emits its newest visible match first.
             let limited: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 0, Some(1)));
 
             let guarded_plan: Arc<dyn ExecutionPlan> =
@@ -224,13 +335,101 @@ impl LsmPointLookupPlanner {
             source_plans.push(guarded_plan);
         }
 
-        let plan: Arc<dyn ExecutionPlan> = if source_plans.len() == 1 {
-            source_plans.remove(0)
-        } else {
-            Arc::new(CoalesceFirstExec::new(source_plans))
-        };
+        // Always coalesce, even for a single source: besides picking the newest
+        // non-empty arm, `CoalesceFirstExec` normalizes child statistics to a
+        // schema-sized "unknown", which the downstream tombstone `FilterExec`
+        // needs (the in-memory mem_wal execs report empty column statistics, and
+        // datafusion's projection statistics would index out of bounds without
+        // this normalization).
+        Ok(Some(Arc::new(CoalesceFirstExec::new(source_plans))))
+    }
 
-        Ok(plan)
+    /// Like [`Self::lookup`] but does NOT drop a tombstone: the returned 1-row
+    /// batch carries the `_tombstone` marker (`true` ⇒ the key's newest fresh
+    /// version is a delete); `None` still means the key is absent from every
+    /// source. Partial-update merge uses this to treat a fresh-deleted PK as
+    /// absent, so it never resurrects stale, not-yet-compacted base columns.
+    /// Always plans (no in-memory fast path) — used off the hot read path, on
+    /// small partial-update batches.
+    pub async fn lookup_keep_tombstone(
+        &self,
+        pk_values: &[ScalarValue],
+        projection: Option<&[String]>,
+    ) -> Result<Option<RecordBatch>> {
+        let Some(plan) = self.plan_lookup_coalesced(pk_values, projection).await? else {
+            return Ok(None);
+        };
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, self.task_ctx.clone())?
+            .try_collect()
+            .await?;
+        for batch in batches {
+            if batch.num_rows() > 0 {
+                return Ok(Some(batch.slice(0, 1)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Tombstone-preserving [`Self::lookup_many`] for single- or multi-column
+    /// keys: returns each found key's newest version in the carry schema
+    /// (canonical output + `_tombstone`); keys absent from every source are
+    /// omitted. Several keys that [`Self::lookup_many`] would batch are resolved
+    /// the same way, with the memtables probed and each on-disk source scanned
+    /// once; any other call resolves each key with [`Self::lookup_keep_tombstone`].
+    pub async fn lookup_many_keep_tombstone(
+        &self,
+        keys: &[Vec<ScalarValue>],
+        projection: Option<&[String]>,
+    ) -> Result<RecordBatch> {
+        let canonical =
+            canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?;
+        let target = carry_schema(&canonical, &self.pk_columns);
+        let single_column: Option<Vec<ScalarValue>> = keys
+            .iter()
+            .map(|key| match key.as_slice() {
+                [value] => Some(value.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(single_column) = single_column
+            && self.batchable(&single_column, &canonical)
+        {
+            let distinct = distinct_keys(&single_column);
+            let refs = self.collector.in_memory_refs_newest_first();
+            if let Some((hits, pending)) = self.probe_in_memory(&refs, &distinct, true)? {
+                // Memtable rows keep a deleted key's nulls, so they are gathered
+                // at the carry schema's nullability.
+                let widened = relax_non_pk_nullability(&canonical, &self.pk_columns);
+                let mut out = Vec::with_capacity(hits.len() + 1);
+                for ((ri, batch_idx), rows) in hits {
+                    let store = &refs[ri].batch_store;
+                    let gathered = gather_rows(store, batch_idx, &rows, &widened)?;
+                    let tombstones = rows
+                        .iter()
+                        .map(|&row| is_tombstone_at(store, batch_idx, row as usize))
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut columns = gathered.columns().to_vec();
+                    columns.push(Arc::new(BooleanArray::from(tombstones)));
+                    out.push(RecordBatch::try_new(target.clone(), columns)?);
+                }
+                if !pending.is_empty() && self.collector.has_on_disk_sources() {
+                    out.extend(self.lookup_many_on_disk(pending, projection).await?);
+                }
+                return Ok(arrow_select::concat::concat_batches(&target, &out)?);
+            }
+        }
+        let mut out: Vec<RecordBatch> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(b) = self.lookup_keep_tombstone(key, projection).await? {
+                out.push(b);
+            }
+        }
+        match out.len() {
+            0 => Ok(RecordBatch::new_empty(target)),
+            1 => Ok(out.pop().unwrap()),
+            _ => Ok(arrow_select::concat::concat_batches(&target, &out)?),
+        }
     }
 
     /// Resolve a single-row point lookup, returning the newest matching row (a
@@ -239,7 +438,7 @@ impl LsmPointLookupPlanner {
     /// For a single-column primary key this probes the in-memory memtables'
     /// BTree index directly — no DataFusion plan — newest generation first, and
     /// returns on the first hit. Only when the lookup must consult an on-disk
-    /// source (a flushed generation or the base table), a memtable lacks a
+    /// source (an SSTable or the base table), a memtable lacks a
     /// BTree on the key, the key is multi-column, or the projection requests
     /// system columns does it fall back to [`Self::plan_lookup`]. The result is
     /// identical to executing `plan_lookup` and taking the first row; the fast
@@ -260,7 +459,8 @@ impl LsmPointLookupPlanner {
         // requirement avoids the `OrderableScalarValue` panic on comparing
         // mismatched variants — the plan path coerces, so a coercible-but-
         // different literal (e.g. `Int64` for an `Int32` PK) falls back.
-        let fast_eligible = pk_values.len() == 1
+        let fast_eligible = self.in_memory_matches_table
+            && pk_values.len() == 1
             && self.pk_columns.len() == 1
             && self
                 .base_schema
@@ -281,7 +481,7 @@ impl LsmPointLookupPlanner {
                         &self.base_schema,
                         &self.pk_columns,
                         false,
-                    );
+                    )?;
                     &projected
                 }
             };
@@ -294,11 +494,12 @@ impl LsmPointLookupPlanner {
                         match probe_memtable(
                             &m.batch_store,
                             &m.index_store,
-                            &self.pk_columns[0],
                             &pk_values[0],
                             target,
+                            self.visibility,
                         )? {
                             Probe::Hit(batch) => Ok(Some(FastOutcome::Hit(batch))),
+                            Probe::Deleted => Ok(Some(FastOutcome::Deleted)),
                             Probe::Miss => Ok(None),
                             Probe::NoIndex => Ok(Some(FastOutcome::NeedsFallback)),
                         }
@@ -306,11 +507,14 @@ impl LsmPointLookupPlanner {
                 )?;
                 match outcome {
                     Some(FastOutcome::Hit(batch)) => return Ok(Some(batch)),
+                    // Newest version is a tombstone → deleted; do not consult
+                    // older (on-disk) sources.
+                    Some(FastOutcome::Deleted) => return Ok(None),
                     Some(FastOutcome::NeedsFallback) => { /* fall through to plan */ }
                     None => {
                         // Every in-memory memtable missed. If there is no
                         // on-disk source, the key does not exist; otherwise the
-                        // plan path consults the base table / flushed gens.
+                        // plan path consults the base table / SSTables.
                         if !self.collector.has_on_disk_sources() {
                             return Ok(None);
                         }
@@ -355,7 +559,7 @@ impl LsmPointLookupPlanner {
         let target = match projection {
             None => self.none_target.clone(),
             Some(_) => {
-                canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)
+                canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?
             }
         };
         if keys.is_empty() {
@@ -372,55 +576,18 @@ impl LsmPointLookupPlanner {
                 .unwrap_or_else(|| RecordBatch::new_empty(target)));
         }
 
-        // Fast path: single pk column, every key matches the pk Arrow type, no
-        // system columns in the output. Otherwise the per-key path (correct for
-        // multi-column keys, coercible types, system-column projections).
-        let pk_type = self
-            .pk_columns
-            .first()
-            .and_then(|c| self.base_schema.field_with_name(c).ok())
-            .map(|f| f.data_type().clone());
-        let fast_eligible = self.pk_columns.len() == 1
-            && !target.fields().iter().any(|f| is_system_column(f.name()))
-            && pk_type
-                .as_ref()
-                .map(|t| keys.iter().all(|k| &k.data_type() == t))
-                .unwrap_or(false);
-        if !fast_eligible {
+        if !self.batchable(keys, &target) {
             return self
                 .lookup_many_via_per_key(keys, projection, &target)
                 .await;
         }
-
-        let pk_col = &self.pk_columns[0];
+        let keys = distinct_keys(keys);
         let refs = self.collector.in_memory_refs_newest_first();
-        // Hits grouped by (memtable index, batch index) so each source batch is
-        // gathered with a single `take`.
-        let mut hits: HashMap<(usize, usize), Vec<u32>> = HashMap::new();
-        let mut pending: Vec<ScalarValue> = Vec::new();
-        for key in keys {
-            let mut resolved = false;
-            for (ri, m) in refs.iter().enumerate() {
-                match probe_position(&m.batch_store, &m.index_store, pk_col, key)? {
-                    ProbePos::Found { batch_idx, row } => {
-                        hits.entry((ri, batch_idx)).or_default().push(row as u32);
-                        resolved = true;
-                        break;
-                    }
-                    ProbePos::Miss => continue,
-                    ProbePos::NoIndex => {
-                        // A memtable without the pk BTree can't be batch-probed;
-                        // fall back to the fully-correct per-key path.
-                        return self
-                            .lookup_many_via_per_key(keys, projection, &target)
-                            .await;
-                    }
-                }
-            }
-            if !resolved {
-                pending.push(key.clone());
-            }
-        }
+        let Some((hits, pending)) = self.probe_in_memory(&refs, &keys, false)? else {
+            return self
+                .lookup_many_via_per_key(&keys, projection, &target)
+                .await;
+        };
 
         let mut out: Vec<RecordBatch> = Vec::with_capacity(hits.len() + 1);
         for ((ri, batch_idx), rows) in hits {
@@ -431,13 +598,17 @@ impl LsmPointLookupPlanner {
                 &target,
             )?);
         }
-        // Keys absent from every in-memory memtable may live on disk; resolve
-        // those via the plan path. (All-in-memory hit case: `pending` is empty.)
+        // Keys absent from every in-memory memtable may live on disk. A key
+        // whose newest version there is a delete is not found.
         if !pending.is_empty() && self.collector.has_on_disk_sources() {
-            out.push(
-                self.lookup_many_via_per_key(&pending, projection, &target)
-                    .await?,
-            );
+            for batch in self.lookup_many_on_disk(pending, projection).await? {
+                let tombstones = batch.column(batch.num_columns() - 1).as_boolean();
+                let live = filter_record_batch(&batch, &not(tombstones)?)?;
+                // Drop `_tombstone`, the carry schema's last column.
+                let mut columns = live.columns().to_vec();
+                columns.pop();
+                out.push(RecordBatch::try_new(target.clone(), columns)?);
+            }
         }
 
         match out.len() {
@@ -445,6 +616,127 @@ impl LsmPointLookupPlanner {
             1 => Ok(out.pop().unwrap()),
             _ => Ok(arrow_select::concat::concat_batches(&target, &out)?),
         }
+    }
+
+    /// Whether [`Self::lookup_many`] can resolve `keys` together: several keys
+    /// on a single-column primary key, each exactly the key column's type (the
+    /// per-key path coerces other types, the batched one compares values as
+    /// given), every in-memory memtable on the table's schema, and no system
+    /// columns in `target`.
+    fn batchable(&self, keys: &[ScalarValue], target: &SchemaRef) -> bool {
+        let pk_type = match self.pk_columns.as_slice() {
+            [pk] => self
+                .base_schema
+                .field_with_name(pk)
+                .ok()
+                .map(|f| f.data_type()),
+            _ => None,
+        };
+        self.in_memory_matches_table
+            && keys.len() > 1
+            && !target.fields().iter().any(|f| is_system_column(f.name()))
+            && pk_type.is_some_and(|t| keys.iter().all(|k| &k.data_type() == t))
+    }
+
+    /// Probe the in-memory memtables (`refs`, newest first) for each key's
+    /// newest visible row. Returns those rows and the keys no memtable holds.
+    /// A key whose newest version is a delete is resolved without a row unless
+    /// `keep_tombstones`. `None` when a memtable has no primary-key index.
+    fn probe_in_memory(
+        &self,
+        refs: &[&InMemoryMemTableRef],
+        keys: &[ScalarValue],
+        keep_tombstones: bool,
+    ) -> Result<Option<(RowsByBatch, Vec<ScalarValue>)>> {
+        let mut hits = RowsByBatch::new();
+        let mut pending: Vec<ScalarValue> = Vec::new();
+        'keys: for key in keys {
+            for (ri, m) in refs.iter().enumerate() {
+                match probe_position(&m.batch_store, &m.index_store, key, self.visibility)? {
+                    ProbePos::Found { batch_idx, row } => {
+                        if keep_tombstones || !is_tombstone_at(&m.batch_store, batch_idx, row)? {
+                            hits.entry((ri, batch_idx)).or_default().push(row as u32);
+                        }
+                        continue 'keys;
+                    }
+                    ProbePos::Miss => continue,
+                    ProbePos::NoIndex => return Ok(None),
+                }
+            }
+            pending.push(key.clone());
+        }
+        Ok(Some((hits, pending)))
+    }
+
+    /// Resolve single-column `keys` from the on-disk sources, newest generation
+    /// first, in the carry schema. Each source is scanned once, for the keys no
+    /// newer source held (and its bloom filter admits), and reading stops once
+    /// every key is resolved. A source lists its rows newest first, so a key's
+    /// first row is its newest version there. Keys are resolved
+    /// [`ON_DISK_LOOKUP_CHUNK_KEYS`] at a time.
+    async fn lookup_many_on_disk(
+        &self,
+        keys: Vec<ScalarValue>,
+        projection: Option<&[String]>,
+    ) -> Result<Vec<RecordBatch>> {
+        use datafusion::prelude::{col, lit};
+
+        let pk = &self.pk_columns[0];
+        let mut sources: Vec<LsmDataSource> = self
+            .collector
+            .collect()?
+            .into_iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    LsmDataSource::BaseTable { .. } | LsmDataSource::SsTable { .. }
+                )
+            })
+            .collect();
+        sources.sort_by_key(|s| std::cmp::Reverse(s.generation()));
+
+        let mut out = Vec::new();
+        for chunk in keys.chunks(ON_DISK_LOOKUP_CHUNK_KEYS) {
+            let mut pending: HashSet<ScalarValue> = chunk.iter().cloned().collect();
+            for source in &sources {
+                let bloom = self.bloom_filters.get(&source.generation().as_u64());
+                let candidates: Vec<Expr> = pending
+                    .iter()
+                    .filter(|k| {
+                        bloom.is_none_or(|bf| {
+                            bf.check_hash(compute_pk_hash_from_scalars(std::slice::from_ref(*k)))
+                        })
+                    })
+                    .map(|k| lit(k.clone()))
+                    .collect();
+                if candidates.is_empty() {
+                    continue;
+                }
+                let filter = col(pk.as_str()).in_list(candidates, false);
+                // Type-erased for the same `Send`-proof depth as `plan_lookup_coalesced`.
+                let arm: futures::future::BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> =
+                    Box::pin(self.build_source_scan(source, projection, &filter, None));
+                let mut stream = arm.await?.execute(0, self.task_ctx.clone())?;
+                while let Some(batch) = stream.try_next().await? {
+                    let pk_values = batch.column_by_name(pk).ok_or_else(|| {
+                        lance_core::Error::internal(
+                            "point-lookup: scan output lacks the primary key",
+                        )
+                    })?;
+                    let first = (0..batch.num_rows())
+                        .map(|i| Ok(pending.remove(&ScalarValue::try_from_array(pk_values, i)?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    let first = filter_record_batch(&batch, &BooleanArray::from(first))?;
+                    if first.num_rows() > 0 {
+                        out.push(first);
+                    }
+                    if pending.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Correctness fallback for [`Self::lookup_many`]: resolve each key with
@@ -485,7 +777,7 @@ impl LsmPointLookupPlanner {
                     &self.base_schema,
                     &self.pk_columns,
                     false,
-                )),
+                )?),
             }
         } else {
             self.lookup_many(keys, projection).await?
@@ -524,16 +816,23 @@ impl LsmPointLookupPlanner {
         source: &LsmDataSource,
         projection: Option<&[String]>,
         filter: &Expr,
+        pk_values: Option<&[ScalarValue]>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        #[cfg(test)]
+        self.source_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let cols = build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
         let target =
-            canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false);
+            canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?;
         let want_row_id = wants_row_id(projection);
         let want_row_addr = wants_row_address(projection);
         let scan: Arc<dyn ExecutionPlan> = match source {
             LsmDataSource::BaseTable { dataset } => {
                 let mut scanner = dataset.scan();
-                scanner.project(&cols.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
+                // Resolve against the *source* schema so a nested path narrows the
+                // struct rather than flattening it; expressions cannot express a
+                // partial nested projection, only a schema can.
+                scanner.project_with_schema(&dataset.schema().project(&cols)?)?;
                 // Only the base produces row IDs callers can use against the
                 // dataset (e.g. `take_rows`); non-base arms NULL via canonical.
                 if want_row_id {
@@ -543,16 +842,72 @@ impl LsmPointLookupPlanner {
                     scanner.with_row_address();
                 }
                 scanner.filter_expr(filter.clone());
-                scanner.create_plan().await?
+                // Box at the call site: `create_plan`'s inlined async layout exceeds
+                // rustc's depth limit up this point-lookup chain, and boxing inside
+                // `create_plan` instead triggers a `Box<Future>: Send` solver overflow
+                // (E0275 downstream). Same for the other arms below.
+                let scan = Box::pin(scanner.create_plan()).await?;
+                // The source schema narrows a struct in declaration order, the
+                // canonical one in selection order; cast the children by name.
+                project_to_canonical(scan, &target)?
             }
-            LsmDataSource::FlushedMemTable { path, .. } => {
-                let dataset =
-                    open_flushed_dataset(path, self.session.as_ref(), self.flushed_cache.as_ref())
-                        .await?;
-                let mut scanner = dataset.scan();
-                scanner.project(&cols.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
-                scanner.filter_expr(filter.clone());
-                scanner.create_plan().await?
+            LsmDataSource::SsTable { path, .. } => {
+                let dataset = open_sstable(
+                    path,
+                    self.session.as_ref(),
+                    self.store_params.as_ref(),
+                    self.sstable_cache.as_ref(),
+                    self.warmer.as_ref(),
+                )
+                .await?;
+                // A flushed generation holds the names the table had when it was
+                // frozen, so the projection, the key filter and the output all
+                // go through the same resolution the scanner uses.
+                let cols = cols_with_tombstone(&cols, dataset.schema().field(TOMBSTONE).is_some());
+                let generation = GenerationRead::new(
+                    dataset.schema(),
+                    &self.identity_schema,
+                    &self.pk_columns,
+                    cols,
+                );
+                // Every generation stores every primary key column — a key
+                // cannot be added or dropped — so the key filter always moves.
+                let stored_filter = generation.to_stored(filter).ok_or_else(|| {
+                    lance_core::Error::internal(format!(
+                        "point lookup: `{filter}` names a column generation {} does not store",
+                        source.generation()
+                    ))
+                })?;
+                let stored_projection =
+                    dataset.schema().project(&generation.stored_projection())?;
+                // The index compares typed keys directly. Keep DataFusion's
+                // coercion semantics for literals of a different type, and the
+                // batched IN path's one scan per source.
+                let pk_columns = generation.stored_pk_columns()?;
+                let indexed_key = pk_values.filter(|values| {
+                    pk_columns.iter().zip(*values).all(|(column, value)| {
+                        dataset
+                            .schema()
+                            .field(column)
+                            .is_some_and(|field| field.data_type() == value.data_type())
+                    })
+                });
+                let scan: Arc<dyn ExecutionPlan> = if let Some(values) = indexed_key {
+                    Arc::new(SsTablePointLookupExec::try_new(
+                        dataset,
+                        values,
+                        stored_projection,
+                    )?)
+                } else {
+                    let mut scanner = dataset.scan();
+                    scanner.project_with_schema(&stored_projection)?;
+                    scanner.filter_expr(stored_filter);
+                    Box::pin(scanner.create_plan()).await?
+                };
+                // `_tombstone` is carried through so the post-coalesce filter
+                // can drop a deleted key; a generation written before deletes
+                // existed lacks it and `project_to_carry` synthesizes `false`.
+                generation.reconcile(scan)?
             }
             LsmDataSource::ActiveMemTable {
                 batch_store,
@@ -562,33 +917,91 @@ impl LsmPointLookupPlanner {
             } => {
                 use crate::dataset::mem_wal::memtable::scanner::MemTableScanner;
 
-                let mut scanner =
-                    MemTableScanner::new(batch_store.clone(), index_store.clone(), schema.clone());
-                scanner.project(&cols.iter().map(|s| s.as_str()).collect::<Vec<_>>());
-                scanner.filter_expr(filter.clone());
+                let mut scanner = MemTableScanner::new_at_visibility(
+                    batch_store.clone(),
+                    index_store.clone(),
+                    schema.clone(),
+                    self.visibility,
+                );
+                // Carry `_tombstone` through so the post-coalesce filter can drop
+                // a deleted key; it survives the sort below.
+                let cols = cols_with_tombstone(&cols, schema.column_with_name(TOMBSTONE).is_some());
+                // A memtable created before a schema change still uses the old
+                // column names, so read it like a flushed generation of that age.
+                let generation =
+                    (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
+                        GenerationRead::for_memtable(
+                            schema,
+                            &self.identity_schema,
+                            &self.pk_columns,
+                            cols.clone(),
+                        )
+                    });
+                match &generation {
+                    None => {
+                        scanner.project(&cols.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
+                        scanner.filter_expr(filter.clone());
+                    }
+                    Some(generation) => {
+                        let stored_filter = generation.to_stored(filter).ok_or_else(|| {
+                            lance_core::Error::internal(format!(
+                                "point lookup: `{filter}` names a column memtable {} does not store",
+                                source.generation()
+                            ))
+                        })?;
+                        scanner.project(&generation.stored_projection())?;
+                        scanner.filter_expr(stored_filter);
+                    }
+                }
                 // Expose `_rowid` (the BatchStore row offset, monotonic with
                 // insert order) so we can pick the most recently inserted
                 // duplicate below. Without this, a `FilterExec → LIMIT 1`
                 // over insert-ordered scan would return the *oldest* of
                 // multiple rows sharing the target primary key.
                 scanner.with_row_id();
-                let raw = scanner.create_plan().await?;
-                // Within the active memtable, larger `_rowid` = newer
-                // insert. After dedup there is exactly one row per PK.
-                let deduped: Arc<dyn ExecutionPlan> = Arc::new(WithinSourceDedupExec::new(
-                    raw,
-                    self.pk_columns.clone(),
-                    lance_core::ROW_ID,
-                    DedupDirection::KeepMaxRowAddr,
-                ));
+                let raw = Box::pin(scanner.create_plan()).await?;
+                // `_rowid` is not a table column; it passes through unchanged.
+                let raw = match &generation {
+                    None => raw,
+                    Some(generation) => generation.reconcile(raw)?,
+                };
+                // The filter already restricts to the exact PK value, so the
+                // scan yields that key's insert history. Within the active
+                // memtable larger `_rowid` = newer insert, so sorting `_rowid`
+                // DESC and keeping the first row picks the newest version — one
+                // row per (value-exact) PK.
+                let rowid_idx = raw.schema().index_of(lance_core::ROW_ID)?;
+                let ordering = LexOrdering::new(vec![PhysicalSortExpr {
+                    expr: Arc::new(Column::new(lance_core::ROW_ID, rowid_idx)),
+                    options: SortOptions {
+                        descending: true,
+                        nulls_first: false,
+                    },
+                }])
+                .ok_or_else(|| {
+                    lance_core::Error::internal("point-lookup: failed to build _rowid ordering")
+                })?;
+                let newest: Arc<dyn ExecutionPlan> =
+                    Arc::new(SortExec::new(ordering, raw).with_fetch(Some(1)));
                 // Per-source `_rowid` would collide with the base table's;
                 // NULL it before canonicalization (the value is internal to
                 // this arm). project_to_canonical drops it entirely when
                 // the user didn't request `_rowid` in the projection.
-                null_columns(deduped, &[lance_core::ROW_ID])?
+                null_columns(newest, &[lance_core::ROW_ID])?
             }
         };
-        project_to_canonical(scan, &target)
+        // Output carries `_tombstone` (canonical + the marker) so it survives
+        // the union/coalesce to the post-coalesce filter; base / legacy sources
+        // that lack the column get a synthesized `false`.
+        let plan = project_to_carry(scan, &target, &self.pk_columns)?;
+        // Lookups read partition 0 and take a key's first row as its newest.
+        let partitions = plan.output_partitioning().partition_count();
+        if partitions != 1 {
+            return Err(lance_core::Error::internal(format!(
+                "point-lookup: source scan has {partitions} partitions, expected 1"
+            )));
+        }
+        Ok(plan)
     }
 
     /// Create an empty execution plan with the canonical output schema.
@@ -596,15 +1009,139 @@ impl LsmPointLookupPlanner {
         use datafusion::physical_plan::empty::EmptyExec;
 
         let schema =
-            canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false);
+            canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?;
         Ok(Arc::new(EmptyExec::new(schema)))
     }
+}
+
+/// Append `_tombstone` to a scanner projection when the source carries it, so
+/// the column survives to the post-coalesce tombstone filter. Sources without
+/// it (base table, generations written before deletes existed) are left alone
+/// and have `false` synthesized by [`project_to_carry`].
+fn cols_with_tombstone(cols: &[String], present: bool) -> Vec<String> {
+    if !present {
+        return cols.to_vec();
+    }
+    let mut out = cols.to_vec();
+    if !out.iter().any(|c| c == TOMBSTONE) {
+        out.push(TOMBSTONE.to_string());
+    }
+    out
+}
+
+/// Carry schema = canonical output widened to the storage schema's
+/// nullability, plus a trailing non-nullable `_tombstone` Boolean.
+///
+/// Widened because tombstone rows — null in every non-PK column — are still in
+/// flight; [`filter_tombstones_after_coalesce`] drops them past
+/// `CoalesceFirstExec`, and only then does the plan narrow back to the logical
+/// schema. `_tombstone` stays non-nullable so the base arm's synthesized
+/// `Literal(false)` matches the WAL arms' real column under
+/// `CoalesceFirstExec`'s exact-schema check.
+fn carry_schema(canonical: &SchemaRef, pk_columns: &[String]) -> SchemaRef {
+    let widened = relax_non_pk_nullability(canonical, pk_columns);
+    let mut fields: Vec<Arc<Field>> = widened.fields().iter().cloned().collect();
+    fields.push(Arc::new(Field::new(TOMBSTONE, DataType::Boolean, false)));
+    Arc::new(Schema::new(fields))
+}
+
+/// Project a source scan to the carry schema: existing columns are forwarded, a
+/// missing `_tombstone` becomes `false` (base table / legacy generations carry
+/// no tombstones), and missing system / `_distance` columns are NULL-filled
+/// (mirroring [`project_to_canonical`]).
+fn project_to_carry(
+    plan: Arc<dyn ExecutionPlan>,
+    canonical: &SchemaRef,
+    pk_columns: &[String],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let input = plan.schema();
+    let carry = carry_schema(canonical, pk_columns);
+    let mut project_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
+        Vec::with_capacity(carry.fields().len());
+    for field in carry.fields() {
+        let name = field.name();
+        let expr: Arc<dyn PhysicalExpr> = match input.column_with_name(name) {
+            Some((idx, _)) => Arc::new(Column::new(name, idx)),
+            None if name == TOMBSTONE => Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))),
+            None if is_system_column(name) => Arc::new(Literal::new(ScalarValue::UInt64(None))),
+            None if name == DISTANCE_COLUMN => Arc::new(Literal::new(ScalarValue::Float32(None))),
+            None => {
+                return Err(lance_core::Error::internal(format!(
+                    "Column '{}' missing from point-lookup carry source schema (have: {:?})",
+                    name,
+                    input
+                        .fields()
+                        .iter()
+                        .map(|f| f.name().clone())
+                        .collect::<Vec<_>>()
+                )));
+            }
+        };
+        project_exprs.push((expr, name.clone()));
+    }
+    let projected = Arc::new(ProjectionExec::try_new(project_exprs, plan).map_err(|e| {
+        lance_core::Error::internal(format!("Failed to build carry ProjectionExec: {}", e))
+    })?);
+    // `CoalesceFirstExec` panics unless every arm lands on exactly `carry`.
+    Ok(force_schema(projected, &carry))
+}
+
+/// Drop tombstone rows after `CoalesceFirstExec` has already picked the newest
+/// source, then project the carried `_tombstone` column away (back to the
+/// canonical schema).
+fn filter_tombstones_after_coalesce(
+    plan: Arc<dyn ExecutionPlan>,
+    canonical: &SchemaRef,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let idx = plan.schema().index_of(TOMBSTONE).map_err(|e| {
+        lance_core::Error::internal(format!("point-lookup carry plan missing _tombstone: {}", e))
+    })?;
+    let predicate: Arc<dyn PhysicalExpr> =
+        Arc::new(NotExpr::new(Arc::new(Column::new(TOMBSTONE, idx))));
+    let filtered: Arc<dyn ExecutionPlan> =
+        Arc::new(FilterExec::try_new(predicate, plan).map_err(|e| {
+            lance_core::Error::internal(format!("Failed to build tombstone FilterExec: {}", e))
+        })?);
+    project_to_canonical(filtered, canonical)
+}
+
+/// Whether the row at `(batch_idx, row)` of `batch_store` is a tombstone.
+/// Memtables without the `_tombstone` column (legacy / direct-construction
+/// tests) are treated as carrying no tombstones.
+fn is_tombstone_at(batch_store: &BatchStore, batch_idx: usize, row: usize) -> Result<bool> {
+    let stored = batch_store.get(batch_idx).ok_or_else(|| {
+        lance_core::Error::internal("point-lookup: tombstone-check batch missing")
+    })?;
+    let Some(col) = stored.data.column_by_name(TOMBSTONE) else {
+        return Ok(false);
+    };
+    let arr = col.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
+        lance_core::Error::internal("point-lookup: _tombstone column is not Boolean")
+    })?;
+    Ok(arr.is_valid(row) && arr.value(row))
+}
+
+/// Memtable rows to gather, keyed by (memtable, batch) so each batch is
+/// gathered with one `take`.
+type RowsByBatch = HashMap<(usize, usize), Vec<u32>>;
+
+/// `keys` without nulls, which match no row, or repeats.
+fn distinct_keys(keys: &[ScalarValue]) -> Vec<ScalarValue> {
+    let mut seen = HashSet::with_capacity(keys.len());
+    keys.iter()
+        .filter(|k| !k.is_null() && seen.insert(*k))
+        .cloned()
+        .collect()
 }
 
 /// Result of probing the in-memory memtables newest-first in `lookup()`.
 enum FastOutcome {
     /// A visible row was found; here it is, projected.
     Hit(RecordBatch),
+    /// The newest visible version of the key is a tombstone — the key is
+    /// deleted. The search stops here (no fall-through to older sources) and
+    /// resolves to "not found".
+    Deleted,
     /// A memtable could not be probed directly (no BTree on the key) — the
     /// caller must fall back to the plan path.
     NeedsFallback,
@@ -614,6 +1151,9 @@ enum FastOutcome {
 enum Probe {
     /// The key was found; here is the newest visible row, projected.
     Hit(RecordBatch),
+    /// The newest visible version of the key is a tombstone — deleted. Stop the
+    /// search and return "not found".
+    Deleted,
     /// The key is not present in this memtable (but may be in an older source).
     Miss,
     /// This memtable has no BTree on the key column, so it cannot be probed
@@ -633,19 +1173,15 @@ enum ProbePos {
 }
 
 /// Resolve the `(batch_idx, row)` of a key's newest *visible* row in one
-/// in-memory memtable via a seek-and-stop on the ordered skiplist
-/// (`BTreeMemIndex::get_newest_visible`), honoring the MVCC watermark. No
+/// in-memory memtable with one seek on its primary-key index
+/// ([`IndexStore::pk_newest_visible`]), honoring the MVCC watermark. No
 /// materialization.
 fn probe_position(
     batch_store: &BatchStore,
     index_store: &IndexStore,
-    pk_column: &str,
     pk_value: &ScalarValue,
+    visibility: MemTableVisibility,
 ) -> Result<ProbePos> {
-    let Some(btree) = index_store.get_btree_by_column(pk_column) else {
-        return Ok(ProbePos::NoIndex);
-    };
-
     // Visible batches are the committed prefix [0, last_visible_idx]; each
     // `StoredBatch` carries its cumulative `row_offset`, so visibility and the
     // position→batch mapping are O(1)/O(log) with no per-probe allocation.
@@ -653,7 +1189,12 @@ fn probe_position(
     if len == 0 {
         return Ok(ProbePos::Miss);
     }
-    let last_visible_idx = index_store.max_visible_batch_position().min(len - 1);
+    // The cursor is an exclusive count, so the last readable batch sits at
+    // `count - 1`. A count of 0 means nothing is readable yet — not "batch 0".
+    let readable_count = index_store.prefix_count(visibility).min(len);
+    let Some(last_visible_idx) = readable_count.checked_sub(1) else {
+        return Ok(ProbePos::Miss);
+    };
     let last = batch_store.get(last_visible_idx).ok_or_else(|| {
         lance_core::Error::internal("point-lookup: visible batch index out of range")
     })?;
@@ -661,22 +1202,36 @@ fn probe_position(
     if visible_end == 0 {
         return Ok(ProbePos::Miss);
     }
+    let max_visible_row = visible_end - 1;
 
-    // Newest visible position of the key — a single seek-and-stop on the
-    // ordered skiplist (largest key ≤ (value, max_visible_row)). No range
-    // collect, no allocation.
-    let Some(pos) = btree.get_newest_visible(pk_value, visible_end - 1) else {
+    // One seek on the primary-key index, no re-check; without one the caller
+    // plans instead.
+    if !index_store.has_pk_index() {
+        return Ok(ProbePos::NoIndex);
+    }
+    let Some(pos) = index_store.pk_newest_visible(std::slice::from_ref(pk_value), max_visible_row)
+    else {
         return Ok(ProbePos::Miss);
     };
+    let (batch_idx, row) = resolve_position(batch_store, last_visible_idx, pos)?;
+    Ok(ProbePos::Found { batch_idx, row })
+}
 
-    // Binary-search the owning batch by `row_offset` (appended in order).
+/// Map a global row `position` to its `(batch_idx, row_in_batch)` by binary
+/// searching the visible batch prefix on cumulative `row_offset` (batches are
+/// appended in order).
+fn resolve_position(
+    batch_store: &BatchStore,
+    last_visible_idx: usize,
+    position: u64,
+) -> Result<(usize, usize)> {
     let (mut lo, mut hi) = (0usize, last_visible_idx);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         let off = batch_store.get(mid).map(|b| b.row_offset).ok_or_else(|| {
             lance_core::Error::internal("point-lookup: batch index out of range during search")
         })?;
-        if off <= pos {
+        if off <= position {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -685,15 +1240,17 @@ fn probe_position(
     let stored = batch_store
         .get(lo)
         .ok_or_else(|| lance_core::Error::internal("point-lookup: resolved batch missing"))?;
-    Ok(ProbePos::Found {
-        batch_idx: lo,
-        row: (pos - stored.row_offset) as usize,
-    })
+    Ok((lo, (position - stored.row_offset) as usize))
 }
 
 /// Gather `rows` from `batch_store`'s batch `batch_idx` into the `target`
 /// schema. A single row is a zero-copy `slice` (the common point-lookup case);
 /// multiple rows use one vectorized `take` per column.
+///
+/// Columns are stored whole, so a nested projection (`meta.a` -> `meta:
+/// Struct<a>`) leaves the gathered array wider than `target`. Those columns are
+/// narrowed with one `project_by_schema` pass; a projection that selects only
+/// whole columns matches the stored types and skips it.
 fn gather_rows(
     batch_store: &BatchStore,
     batch_idx: usize,
@@ -708,26 +1265,43 @@ fn gather_rows(
     // shared schema `Arc`, and under concurrency that refcount cache line
     // ping-pongs across cores. `schema_ref()` borrows it.
     let stored_schema = stored.data.schema_ref();
-    let cols: Vec<Arc<dyn Array>> = target
-        .fields()
+    let mut cols: Vec<Arc<dyn Array>> = Vec::with_capacity(target.fields().len());
+    let mut stored_fields: Vec<Arc<Field>> = Vec::with_capacity(target.fields().len());
+    let mut differs = false;
+    for f in target.fields() {
+        let idx = stored_schema.index_of(f.name()).map_err(|_| {
+            lance_core::Error::invalid_input(format!(
+                "point-lookup projection column '{}' not found in memtable batch",
+                f.name()
+            ))
+        })?;
+        let stored_field = &stored_schema.fields()[idx];
+        differs |= stored_field.data_type() != f.data_type();
+        stored_fields.push(stored_field.clone());
+        let col = stored.data.column(idx);
+        // Single row: zero-copy `slice` (the common point-lookup case, and
+        // measurably faster than `take` — copying regressed single-thread
+        // ~30% with no N-thread gain). Multiple rows: one vectorized `take`.
+        cols.push(match &indices {
+            None => col.slice(rows[0] as usize, 1),
+            Some(idxs) => arrow_select::take::take(col.as_ref(), idxs, None)?,
+        });
+    }
+    if !differs {
+        return Ok(RecordBatch::try_new(target.clone(), cols)?);
+    }
+    // A stored column can differ from the target by the field ids the memtable
+    // keeps inside a nested type, by a narrower nested shape the caller asked
+    // for, or by both. Relabelling needs the two types to agree on their
+    // children, so the shape is settled first.
+    let gathered = RecordBatch::try_new(Arc::new(Schema::new(stored_fields)), cols)?;
+    let gathered = prepared_blob_batch_to_descriptors(&gathered)?;
+    let narrowed = gathered.project_by_schema(target)?;
+    let cols = narrowed
+        .columns()
         .iter()
-        .map(|f| {
-            let idx = stored_schema.index_of(f.name()).map_err(|_| {
-                lance_core::Error::invalid_input(format!(
-                    "point-lookup projection column '{}' not found in memtable batch",
-                    f.name()
-                ))
-            })?;
-            let col = stored.data.column(idx);
-            // Single row: zero-copy `slice` (the common point-lookup case, and
-            // measurably faster than `take` — copying regressed single-thread
-            // ~30% with no N-thread gain). Multiple rows: one vectorized `take`.
-            match &indices {
-                None => Ok(col.slice(rows[0] as usize, 1)),
-                Some(idxs) => arrow_select::take::take(col.as_ref(), idxs, None)
-                    .map_err(lance_core::Error::from),
-            }
-        })
+        .zip(target.fields())
+        .map(|(col, f)| relabel_to(col, f.data_type()))
         .collect::<Result<Vec<_>>>()?;
     Ok(RecordBatch::try_new(target.clone(), cols)?)
 }
@@ -738,28 +1312,41 @@ fn gather_rows(
 fn probe_memtable(
     batch_store: &BatchStore,
     index_store: &IndexStore,
-    pk_column: &str,
     pk_value: &ScalarValue,
     target: &SchemaRef,
+    visibility: MemTableVisibility,
 ) -> Result<Probe> {
-    match probe_position(batch_store, index_store, pk_column, pk_value)? {
+    match probe_position(batch_store, index_store, pk_value, visibility)? {
         ProbePos::NoIndex => Ok(Probe::NoIndex),
         ProbePos::Miss => Ok(Probe::Miss),
-        ProbePos::Found { batch_idx, row } => Ok(Probe::Hit(gather_rows(
-            batch_store,
-            batch_idx,
-            &[row as u32],
-            target,
-        )?)),
+        ProbePos::Found { batch_idx, row } => {
+            // The newest visible version is a tombstone → the key is deleted.
+            // Stop here rather than materializing or falling through to an
+            // older source.
+            if is_tombstone_at(batch_store, batch_idx, row)? {
+                return Ok(Probe::Deleted);
+            }
+            Ok(Probe::Hit(gather_rows(
+                batch_store,
+                batch_idx,
+                &[row as u32],
+                target,
+            )?))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+    use arrow_array::cast::AsArray;
+    use arrow_array::{
+        ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+    };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use datafusion::physical_plan::displayable;
+    use lance_arrow::json::{JsonArray, is_json_field, json_field};
+    use rstest::rstest;
     use std::collections::HashMap;
     use uuid::Uuid;
 
@@ -797,10 +1384,16 @@ mod tests {
 
     async fn create_dataset(uri: &str, batches: Vec<RecordBatch>) -> Dataset {
         let schema = batches[0].schema();
-        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-        Dataset::write(reader, uri, Some(WriteParams::default()))
+        let reader = RecordBatchIterator::new(batches.clone().into_iter().map(Ok), schema);
+        let dataset = Dataset::write(reader, uri, Some(WriteParams::default()))
             .await
-            .unwrap()
+            .unwrap();
+        if uri.contains("/_mem_wal/") {
+            super::super::block_list::write_pk_sidecar(uri, &batches, &["id"])
+                .await
+                .unwrap();
+        }
+        dataset
     }
 
     #[tokio::test]
@@ -817,7 +1410,8 @@ mod tests {
         // Create collector without memtables
         let collector = LsmDataSourceCollector::new(base_dataset, vec![]);
 
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone());
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone()).unwrap();
 
         let pk_values = vec![ScalarValue::Int32(Some(2))];
         let plan = planner.plan_lookup(&pk_values, None).await.unwrap();
@@ -852,12 +1446,13 @@ mod tests {
 
         let shard_snapshot = ShardSnapshot::new(shard_id)
             .with_current_generation(2)
-            .with_flushed_generation(1, "gen_1".to_string());
+            .with_sstable(1, "gen_1".to_string());
 
         // Create collector
         let collector = LsmDataSourceCollector::new(base_dataset, vec![shard_snapshot]);
 
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone());
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone()).unwrap();
 
         let pk_values = vec![ScalarValue::Int32(Some(2))];
         let plan = planner.plan_lookup(&pk_values, None).await.unwrap();
@@ -892,6 +1487,7 @@ mod tests {
         bf.insert_hash(pk_hash);
 
         let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone())
+            .unwrap()
             .with_bloom_filter(1, Arc::new(bf));
 
         let pk_values = vec![ScalarValue::Int32(Some(2))];
@@ -911,7 +1507,8 @@ mod tests {
 
         let collector = LsmDataSourceCollector::new(base_dataset, vec![]);
 
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         let pk_values = vec![ScalarValue::Int32(Some(42))];
         let expr = planner.build_pk_filter_expr(&pk_values).unwrap();
@@ -933,10 +1530,10 @@ mod tests {
         let base_path = temp_dir.path().to_str().unwrap();
 
         // No base dataset is created. We still need a base URI so the collector
-        // can resolve flushed-generation paths.
+        // can resolve SSTable paths.
         let base_uri = format!("{}/base", base_path);
 
-        // Create a flushed generation under {base_uri}/_mem_wal/{shard}/gen_1
+        // Create an SSTable under {base_uri}/_mem_wal/{shard}/gen_1
         let shard_id = Uuid::new_v4();
         let gen1_uri = format!("{}/_mem_wal/{}/gen_1", base_uri, shard_id);
         let gen1_batch = create_test_batch(&schema, &[2, 3], "gen1");
@@ -944,12 +1541,13 @@ mod tests {
 
         let shard_snapshot = ShardSnapshot::new(shard_id)
             .with_current_generation(2)
-            .with_flushed_generation(1, "gen_1".to_string());
+            .with_sstable(1, "gen_1".to_string());
 
         let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![shard_snapshot]);
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
-        // id=3 lives in the flushed generation
+        // id=3 lives in the SSTable
         let pk_values = vec![ScalarValue::Int32(Some(3))];
         let plan = planner.plan_lookup(&pk_values, None).await.unwrap();
 
@@ -993,7 +1591,8 @@ mod tests {
         let base_dataset = Arc::new(create_dataset(&base_uri, vec![base_batch]).await);
 
         let collector = LsmDataSourceCollector::new(base_dataset, vec![]);
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         // User requests `_rowaddr` between `id` and `name`, plus `_rowoffset` at end.
         let projection = vec![
@@ -1060,7 +1659,8 @@ mod tests {
         let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
 
         let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![]);
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         let projection = vec![
             "id".to_string(),
@@ -1093,14 +1693,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_point_lookup_rejects_missing_projection_column() {
+        let schema = create_pk_schema();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
+
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![]);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
+
+        let projection = vec!["missing".to_string()];
+        let pk_values = vec![ScalarValue::Int32(Some(2))];
+        let err = planner
+            .plan_lookup(&pk_values, Some(&projection))
+            .await
+            .expect_err("unknown projection column should fail planning");
+        assert!(
+            err.to_string().contains("missing"),
+            "unexpected missing-column projection error: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_point_lookup_active_memtable_returns_newest_duplicate() {
         // Regression: same primary key inserted twice into one active
         // memtable must return the *newest* row. The bug was that
         // `FilterExec → LIMIT 1` over an insert-ordered scan returned the
-        // first (oldest) match. `WithinSourceDedupExec` collapses by PK,
-        // keeping the row with the largest `_rowid` (insert order).
+        // first (oldest) match. The plan-path active arm now sorts `_rowid`
+        // DESC and keeps the first row (largest `_rowid` = newest insert).
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
-        use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
         use futures::TryStreamExt;
 
         let schema = create_pk_schema();
@@ -1108,27 +1730,25 @@ mod tests {
         let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
-        let mut index_store = IndexStore::new();
-        // BTree on the PK so that `max_visible_batch_position` advances as
-        // we insert, otherwise the scanner sees no batches at all.
-        index_store.add_btree("id_idx".to_string(), 0, "id".to_string());
+        // A B-tree on the key, so the active arm's filter goes through it.
+        let index_store = btree_on_id(&schema);
 
         // Two writes to pk=1, then an unrelated pk=2. The "new" row goes
         // *second* so its `_rowid` is larger.
         let b_old = create_test_batch(&schema, &[1], "old");
         let b_new = create_test_batch(&schema, &[1], "new");
         let b_other = create_test_batch(&schema, &[2], "two");
-        let (_, _, bp_old) = batch_store.append(b_old.clone()).unwrap();
+        let (bp_old, off_old, _) = batch_store.append(b_old.clone()).unwrap();
         index_store
-            .insert_with_batch_position(&b_old, 0, Some(bp_old))
+            .insert_with_batch_position(&b_old, off_old, Some(bp_old))
             .unwrap();
-        let (_, _, bp_new) = batch_store.append(b_new.clone()).unwrap();
+        let (bp_new, off_new, _) = batch_store.append(b_new.clone()).unwrap();
         index_store
-            .insert_with_batch_position(&b_new, 1, Some(bp_new))
+            .insert_with_batch_position(&b_new, off_new, Some(bp_new))
             .unwrap();
-        let (_, _, bp_other) = batch_store.append(b_other.clone()).unwrap();
+        let (bp_other, off_other, _) = batch_store.append(b_other.clone()).unwrap();
         index_store
-            .insert_with_batch_position(&b_other, 2, Some(bp_other))
+            .insert_with_batch_position(&b_other, off_other, Some(bp_other))
             .unwrap();
         let index_store = Arc::new(index_store);
 
@@ -1147,7 +1767,8 @@ mod tests {
                 },
             );
 
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         let plan = planner
             .plan_lookup(&[ScalarValue::Int32(Some(1))], None)
@@ -1169,10 +1790,179 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_point_lookup_flushed_memtable_returns_newest_duplicate() {
-        // Regression / invariant pin: when a flushed memtable contains two
+    async fn test_point_lookup_probes_auto_created_pk_btree() {
+        // No user `add_btree` on the PK column — only `enable_pk_index`, which
+        // auto-creates a BTree on the primary key (the production default). The
+        // fast probe must resolve the newest visible version through that
+        // collision-free BTree rather than falling back to the plan path.
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+        use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
+
+        let schema = create_pk_schema();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
+
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut index_store = IndexStore::new();
+        // No `add_btree` — `enable_pk_index` auto-creates the PK BTree.
+        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+
+        // pk=1 written twice (the newer second), plus an unrelated pk=2.
+        let b_old = create_test_batch(&schema, &[1], "old");
+        let b_new = create_test_batch(&schema, &[1], "new");
+        let b_other = create_test_batch(&schema, &[2], "two");
+        let (bp_old, off_old, _) = batch_store.append(b_old.clone()).unwrap();
+        index_store
+            .insert_with_batch_position(&b_old, off_old, Some(bp_old))
+            .unwrap();
+        let (bp_new, off_new, _) = batch_store.append(b_new.clone()).unwrap();
+        index_store
+            .insert_with_batch_position(&b_new, off_new, Some(bp_new))
+            .unwrap();
+        let (bp_other, off_other, _) = batch_store.append(b_other.clone()).unwrap();
+        index_store
+            .insert_with_batch_position(&b_other, off_other, Some(bp_other))
+            .unwrap();
+        let index_store = Arc::new(index_store);
+
+        let shard_id = Uuid::new_v4();
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                shard_id,
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
+
+        // `lookup` takes the fast probe path (single-column PK, no system cols).
+        let hit = planner
+            .lookup(&[ScalarValue::Int32(Some(1))], None)
+            .await
+            .unwrap()
+            .expect("pk=1 must be found via the PK-position index probe");
+        assert_eq!(hit.num_rows(), 1);
+        let name = hit
+            .column_by_name("name")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(
+            name.value(0),
+            "new_1",
+            "probe must return the newest version"
+        );
+
+        // An absent key resolves to None (no on-disk sources to consult).
+        assert!(
+            planner
+                .lookup(&[ScalarValue::Int32(Some(999))], None)
+                .await
+                .unwrap()
+                .is_none(),
+            "absent key must miss"
+        );
+    }
+
+    /// The writer's own read at [`MemTableVisibility::Indexed`] resolves a row
+    /// whose WAL append is still outstanding, while the default `Published`
+    /// bound does not. The projection selects which read path runs: the fast
+    /// BTree probe, or the `MemTableScanner` plan fallback (a system column in
+    /// the output disqualifies the probe). Both must resolve the key alike.
+    #[rstest]
+    #[case::fast_btree_probe(None)]
+    #[case::scanner_fallback(Some(vec![
+        "id".to_string(),
+        "name".to_string(),
+        "_rowid".to_string(),
+    ]))]
+    #[tokio::test]
+    async fn test_indexed_visibility_reads_the_undurable_prefix(
+        #[case] projection: Option<Vec<String>>,
+    ) {
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::index::MemTableVisibility;
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+        use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
+        use crate::dataset::mem_wal::wal::WriterCursors;
+
+        let schema = create_pk_schema();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
+
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut index_store = IndexStore::new();
+        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        // A writer whose durability cursor never advances: the batch indexes,
+        // but its append stays outstanding, so it never publishes.
+        index_store.set_durability(Arc::new(WriterCursors::new(true)), 0);
+
+        let batch = create_test_batch(&schema, &[1], "pending");
+        let (bp, off, _) = batch_store.append(batch.clone()).unwrap();
+        index_store
+            .insert_with_batch_position(&batch, off, Some(bp))
+            .unwrap();
+        assert_eq!(index_store.indexed_count(), 1);
+        assert_eq!(index_store.visible_count(), 0, "the append is outstanding");
+        let index_store = Arc::new(index_store);
+
+        let shard_id = Uuid::new_v4();
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                shard_id,
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
+        let key = [ScalarValue::Int32(Some(1))];
+
+        assert!(
+            planner
+                .lookup(&key, projection.as_deref())
+                .await
+                .unwrap()
+                .is_none(),
+            "a row whose append is outstanding must stay invisible at Published"
+        );
+
+        let planner = planner.with_visibility(MemTableVisibility::Indexed);
+        let hit = planner
+            .lookup(&key, projection.as_deref())
+            .await
+            .unwrap()
+            .expect("the writer must read its own indexed prefix");
+        assert_eq!(hit.num_rows(), 1);
+        let name = hit
+            .column_by_name("name")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(name.value(0), "pending_1");
+    }
+
+    #[tokio::test]
+    async fn test_point_lookup_sstable_returns_newest_duplicate() {
+        // Regression / invariant pin: when an SSTable contains two
         // rows for the same PK, the lookup must return the newer one. The
-        // flushed dataset is reverse-written (newest at the smallest
+        // SSTable dataset is reverse-written (newest at the smallest
         // physical position), so we simulate that here by writing the
         // dataset with the new row first. The point-lookup plan today
         // returns the first match (smallest `_rowid`) under reverse-write,
@@ -1193,10 +1983,11 @@ mod tests {
 
         let shard_snapshot = ShardSnapshot::new(shard_id)
             .with_current_generation(2)
-            .with_flushed_generation(1, "gen_1".to_string());
+            .with_sstable(1, "gen_1".to_string());
 
         let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![shard_snapshot]);
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         let plan = planner
             .plan_lookup(&[ScalarValue::Int32(Some(1))], None)
@@ -1213,12 +2004,297 @@ mod tests {
         assert_eq!(
             name_arr.value(0),
             "new_1",
-            "flushed-arm lookup must return the row at the smallest _rowid (newest under reverse-write)"
+            "SSTable-arm lookup must return the row at the smallest _rowid (newest under reverse-write)"
         );
     }
 
-    /// Build an in-memory active memtable ref from batches, with a BTree on
-    /// `id` and the visibility watermark advanced so every row is visible.
+    #[rstest]
+    #[case::integer(vec!["id"], vec![ScalarValue::Int64(Some(1))])]
+    #[case::string(vec!["key"], vec![ScalarValue::Utf8(Some("one".into()))])]
+    #[case::composite(
+        vec!["id", "key"],
+        vec![ScalarValue::Int64(Some(1)), ScalarValue::Utf8(Some("one".into()))]
+    )]
+    #[tokio::test]
+    async fn test_sstable_point_lookup_takes_indexed_physical_row(
+        #[case] pk_columns: Vec<&str>,
+        #[case] key: Vec<ScalarValue>,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int64, [0, 1, 2, 1, 3, 1]),
+            ("key", Utf8, ["zero", "one", "two", "one", "three", "one"]),
+            ("version", Int32, [0, 1, 2, 3, 4, 5]),
+            (
+                "_tombstone",
+                Boolean,
+                [false, false, false, false, false, true]
+            )
+        )
+        .unwrap();
+        let meta = create_nested_batch(&create_nested_schema(), &[0, 1, 2, 3, 4, 5]);
+        let batch = batch
+            .try_with_column(
+                meta.schema().field_with_name("meta").unwrap().clone(),
+                meta["meta"].clone(),
+            )
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = temp.path().to_str().unwrap();
+        let shard_id = Uuid::new_v4();
+        let uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_1");
+        // Put the live duplicate in the second fragment, beyond deleted rows.
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            &uri,
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        super::super::block_list::write_pk_sidecar(&uri, std::slice::from_ref(&batch), &pk_columns)
+            .await
+            .unwrap();
+        dataset.delete("version = 1 OR version = 3").await.unwrap();
+        let shard = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        let collector =
+            LsmDataSourceCollector::without_base_table(base_uri.to_string(), vec![shard]);
+        let planner = LsmPointLookupPlanner::new(
+            collector,
+            pk_columns.iter().map(|s| s.to_string()).collect(),
+            batch.drop_column(TOMBSTONE).unwrap().schema(),
+        )
+        .unwrap();
+        let projection = ["version", "meta.b", "_rowid", "_rowaddr"].map(String::from);
+        let plan = planner.plan_lookup(&key, Some(&projection)).await.unwrap();
+        let display = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(display.contains("SsTablePointLookupExec"), "{display}");
+        assert!(!display.contains("LanceScan"), "{display}");
+        // The newest live physical position is a tombstone. It must win the
+        // coalesce, and ordinary lookup must then report the key as deleted.
+        assert!(
+            planner
+                .lookup(&key, Some(&projection))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let row = planner
+            .lookup_keep_tombstone(&key, Some(&projection))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.num_rows(), 1);
+        assert_eq!(
+            row["version"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .value(0),
+            5
+        );
+        assert_eq!(meta_children(&row), vec!["b"]);
+        assert_eq!(
+            row["meta"].as_struct()["b"].as_string::<i32>().value(0),
+            "b_5"
+        );
+        assert!(row["_rowid"].is_null(0));
+        assert!(row["_rowaddr"].is_null(0));
+        assert!(tombstone_at(&row));
+        let live_key: Vec<_> = pk_columns
+            .iter()
+            .map(|column| ScalarValue::try_from_array(&batch[*column], 4).unwrap())
+            .collect();
+        let live = planner.lookup(&live_key, None).await.unwrap().unwrap();
+        assert_eq!(live.num_rows(), 1);
+        assert_eq!(
+            live["version"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .value(0),
+            4
+        );
+        assert_eq!(meta_children(&live), vec!["a", "b"]);
+        let null_key: Vec<_> = key
+            .iter()
+            .map(|k| ScalarValue::try_from(&k.data_type()).unwrap())
+            .collect();
+        assert!(planner.lookup(&null_key, None).await.unwrap().is_none());
+        let missing: Vec<_> = pk_columns
+            .iter()
+            .map(|column| match *column {
+                "id" => ScalarValue::Int64(Some(99)),
+                _ => ScalarValue::Utf8(Some("absent".into())),
+            })
+            .collect();
+        assert!(planner.lookup(&missing, None).await.unwrap().is_none());
+    }
+
+    #[rstest]
+    #[case::top_level(false)]
+    #[case::nested(true)]
+    #[tokio::test]
+    async fn test_sstable_point_lookup_preserves_json_payload(#[case] is_nested: bool) {
+        let json: ArrayRef = Arc::new(
+            JsonArray::try_from_iter([
+                Some(r#"{"name":"Alice"}"#),
+                None,
+                Some("null"),
+                Some(r#"{"name":"Bob"}"#),
+            ])
+            .unwrap()
+            .into_inner(),
+        );
+        let doc_field = json_field("doc", true);
+        let (field, payload, json_projection) = if is_nested {
+            let payload = StructArray::new(vec![doc_field].into(), vec![json], None);
+            (
+                Field::new("meta", payload.data_type().clone(), false),
+                Arc::new(payload) as ArrayRef,
+                "meta.doc",
+            )
+        } else {
+            (doc_field, json, "doc")
+        };
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3, 4]))
+            .unwrap()
+            .try_with_column(field, payload)
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = temp.path().to_str().unwrap();
+        let shard_id = Uuid::new_v4();
+        let uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_1");
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        super::super::block_list::write_pk_sidecar(&uri, std::slice::from_ref(&batch), &["id"])
+            .await
+            .unwrap();
+        let shard = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        let collector =
+            LsmDataSourceCollector::without_base_table(base_uri.to_string(), vec![shard]);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".into()], batch.schema()).unwrap();
+        for (projection, has_json) in [
+            (None, true),
+            (Some(vec![json_projection.to_string()]), true),
+            (Some(vec!["id".to_string()]), false),
+        ] {
+            let projection = projection.as_deref();
+            let plan = planner
+                .plan_lookup(&[ScalarValue::Int32(Some(1))], projection)
+                .await
+                .unwrap();
+            let display = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(display.contains("SsTablePointLookupExec"), "{display}");
+            assert!(!display.contains("LanceScan"), "{display}");
+            for id in 1..=4 {
+                let indexed = planner
+                    .lookup(&[ScalarValue::Int32(Some(id))], projection)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                // A wider literal exercises the retained scan/coercion path.
+                let scanned = planner
+                    .lookup(&[ScalarValue::Int64(Some(i64::from(id)))], projection)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(indexed.num_rows(), 1);
+                assert_eq!(indexed, scanned);
+                if has_json {
+                    let schema = indexed.schema();
+                    let field = if is_nested {
+                        let DataType::Struct(fields) =
+                            schema.field_with_name("meta").unwrap().data_type()
+                        else {
+                            panic!("expected struct payload");
+                        };
+                        fields[0].as_ref()
+                    } else {
+                        schema.field_with_name("doc").unwrap()
+                    };
+                    assert!(is_json_field(field));
+                    assert_eq!(field.data_type(), &DataType::LargeBinary);
+                }
+            }
+            assert!(
+                planner
+                    .lookup(&[ScalarValue::Int32(Some(99))], projection)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sstable_point_lookup_skips_unused_sidecars() {
+        let schema = create_pk_schema();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = temp.path().to_str().unwrap();
+        let shard_id = Uuid::new_v4();
+        for generation in [1, 2] {
+            let uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_{generation}");
+            create_dataset(&uri, vec![create_test_batch(&schema, &[1], "value")]).await;
+        }
+        // Opening this sidecar would fail. Both the newest-first hit and a
+        // negative bloom check must avoid opening it, even during planning.
+        std::fs::remove_dir_all(format!("{base_uri}/_mem_wal/{shard_id}/gen_1/_pk_index")).unwrap();
+        let shard = ShardSnapshot::new(shard_id)
+            .with_current_generation(3)
+            .with_sstable(1, "gen_1".to_string())
+            .with_sstable(2, "gen_2".to_string());
+        let collector =
+            LsmDataSourceCollector::without_base_table(base_uri.to_string(), vec![shard]);
+        let planner = LsmPointLookupPlanner::new(collector, vec!["id".into()], schema).unwrap();
+        assert!(
+            planner
+                .lookup(&[ScalarValue::Int32(Some(1))], None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let planner = planner.with_bloom_filter(1, Arc::new(Sbbf::with_ndv_fpp(1, 0.01).unwrap()));
+        assert!(
+            planner
+                .lookup(&[ScalarValue::Int32(Some(2))], None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// An index store with a B-tree on `id`, which filters reach.
+    fn btree_on_id(schema: &ArrowSchema) -> IndexStore {
+        let lance = lance_core::datatypes::Schema::try_from(schema).unwrap();
+        let field_id = lance.field("id").unwrap().id;
+        IndexStore::from_specs(
+            &[crate::dataset::mem_wal::index::MemIndexSpec::btree(
+                "id_idx", field_id, "id",
+            )],
+            &lance,
+            1_000,
+            64,
+        )
+        .unwrap()
+    }
+
+    /// Build an in-memory active memtable ref from batches, with a B-tree and
+    /// the primary-key index on `id` and the visibility watermark advanced so
+    /// every row is visible.
     fn active_memtable_ref(
         schema: &Arc<ArrowSchema>,
         batches: &[RecordBatch],
@@ -1226,8 +2302,8 @@ mod tests {
     ) -> crate::dataset::mem_wal::scanner::collector::InMemoryMemTableRef {
         use crate::dataset::mem_wal::scanner::collector::InMemoryMemTableRef;
         let batch_store = Arc::new(BatchStore::with_capacity(64));
-        let mut index_store = IndexStore::new();
-        index_store.add_btree("id_idx".to_string(), 0, "id".to_string());
+        let mut index_store = btree_on_id(schema);
+        index_store.enable_pk_index(&[("id".to_string(), 0)]);
         for b in batches {
             let (idx, row_offset, _) = batch_store.append(b.clone()).unwrap();
             index_store
@@ -1282,7 +2358,8 @@ mod tests {
                     frozen: vec![],
                 },
             );
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone());
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone()).unwrap();
 
         let row = planner
             .lookup(&[ScalarValue::Int32(Some(20))], None)
@@ -1325,7 +2402,8 @@ mod tests {
                     frozen: vec![],
                 },
             );
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         let row = planner
             .lookup(&[ScalarValue::Int32(Some(5))], None)
@@ -1356,7 +2434,8 @@ mod tests {
                 frozen: vec![],
             },
         );
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone());
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone()).unwrap();
 
         // In active only → fast-path hit.
         let row = planner
@@ -1404,7 +2483,8 @@ mod tests {
                     frozen: vec![],
                 },
             );
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         let row = planner
             .lookup(&[ScalarValue::Int32(Some(20))], Some(&["name".to_string()]))
@@ -1422,6 +2502,161 @@ mod tests {
         assert_eq!(names, vec!["name", "id"]);
         assert_eq!(name_at(&row), "v_20");
         assert_eq!(id_at(&row), 20);
+    }
+
+    /// `id` (PK) + `meta: Struct<a: Int64, b: Utf8>`, one row per id.
+    fn create_nested_schema() -> Arc<ArrowSchema> {
+        let mut id_metadata = HashMap::new();
+        id_metadata.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(id_metadata),
+            Field::new("meta", DataType::Struct(nested_meta_fields()), true),
+        ]))
+    }
+
+    fn nested_meta_fields() -> arrow_schema::Fields {
+        arrow_schema::Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ])
+    }
+
+    fn create_nested_batch(schema: &Arc<ArrowSchema>, ids: &[i32]) -> RecordBatch {
+        let a: Vec<i64> = ids.iter().map(|id| *id as i64 * 10).collect();
+        let b: Vec<String> = ids.iter().map(|id| format!("b_{}", id)).collect();
+        let meta = arrow_array::StructArray::new(
+            nested_meta_fields(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(a)) as Arc<dyn Array>,
+                Arc::new(StringArray::from(b)) as Arc<dyn Array>,
+            ],
+            None,
+        );
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(ids.to_vec())), Arc::new(meta)],
+        )
+        .unwrap()
+    }
+
+    fn nested_planner(schema: &Arc<ArrowSchema>, ids: &[i32]) -> LsmPointLookupPlanner {
+        use crate::dataset::mem_wal::scanner::collector::InMemoryMemTables;
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let active = active_memtable_ref(schema, &[create_nested_batch(schema, ids)], 1);
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                Uuid::new_v4(),
+                InMemoryMemTables {
+                    active,
+                    frozen: vec![],
+                },
+            );
+        LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone()).unwrap()
+    }
+
+    /// The children `meta` carries in `batch`, in order.
+    fn meta_children(batch: &RecordBatch) -> Vec<String> {
+        let arrow_schema::DataType::Struct(fields) = batch
+            .schema()
+            .field_with_name("meta")
+            .unwrap()
+            .data_type()
+            .clone()
+        else {
+            panic!("meta is not a struct");
+        };
+        fields.iter().map(|f| f.name().clone()).collect()
+    }
+
+    /// A nested projection narrows the canonical schema to `meta: Struct<a>`,
+    /// but the memtable stores `meta` whole. The fast-path gather has to narrow
+    /// the stored column to match — handing the whole `Struct<a, b>` to
+    /// `RecordBatch::try_new` against a `Struct<a>` schema is a type error.
+    #[tokio::test]
+    async fn test_lookup_nested_projection_narrows_struct() {
+        let schema = create_nested_schema();
+        let planner = nested_planner(&schema, &[1, 2]);
+
+        let row = planner
+            .lookup(
+                &[ScalarValue::Int32(Some(1))],
+                Some(&["meta.a".to_string()]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let row_schema = row.schema();
+        let names: Vec<&str> = row_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(names, vec!["meta", "id"]);
+        assert_eq!(meta_children(&row), vec!["a"]);
+        assert_eq!(id_at(&row), 1);
+        let meta = row.column_by_name("meta").unwrap().as_struct();
+        assert_eq!(
+            meta.column_by_name("a")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap()
+                .value(0),
+            10
+        );
+    }
+
+    /// `lookup_many` reaches the same gather through the batched
+    /// group-by-source path, so it narrows identically.
+    #[tokio::test]
+    async fn test_lookup_many_nested_projection_narrows_struct() {
+        let schema = create_nested_schema();
+        let planner = nested_planner(&schema, &[1, 2]);
+
+        let batch = planner
+            .lookup_many(
+                &[ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))],
+                Some(&["meta.a".to_string()]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(meta_children(&batch), vec!["a"]);
+        let a = batch
+            .column_by_name("meta")
+            .unwrap()
+            .as_struct()
+            .column_by_name("a")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap()
+            .clone();
+        let mut values: Vec<i64> = (0..batch.num_rows()).map(|i| a.value(i)).collect();
+        values.sort();
+        assert_eq!(values, vec![10, 20]);
+    }
+
+    /// Control for the two tests above: projecting the whole struct leaves the
+    /// stored column untouched, so the narrowing pass must stay skipped.
+    #[tokio::test]
+    async fn test_lookup_whole_struct_projection_passes_through() {
+        let schema = create_nested_schema();
+        let planner = nested_planner(&schema, &[1]);
+
+        let row = planner
+            .lookup(&[ScalarValue::Int32(Some(1))], Some(&["meta".to_string()]))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(meta_children(&row), vec!["a", "b"]);
     }
 
     #[tokio::test]
@@ -1446,7 +2681,8 @@ mod tests {
                     frozen: vec![],
                 },
             );
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         let row = planner
             .lookup(&[ScalarValue::Int64(Some(20))], None)
@@ -1474,7 +2710,8 @@ mod tests {
                     frozen: vec![],
                 },
             );
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         let err = planner.lookup(&[], None).await;
         assert!(err.is_err(), "empty pk_values must error, not panic");
@@ -1506,7 +2743,7 @@ mod tests {
                     frozen: vec![],
                 },
             );
-        LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema)
+        LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap()
     }
 
     #[tokio::test]
@@ -1604,26 +2841,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_lookup_against_from_configs_built_index() {
-        // A point lookup against an index built the production way
-        // (`IndexStore::from_configs`) resolves correctly via the seek-and-stop
-        // skiplist probe.
-        use crate::dataset::mem_wal::index::{BTreeIndexConfig, IndexStore, MemIndexConfig};
+    async fn test_lookup_against_from_specs_built_index() {
+        // An index built as a writer builds it answers through the key index.
+        use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
 
         let schema = create_pk_schema();
         let batch = create_test_batch(&schema, &[10, 20, 30], "v");
         let batch_store = Arc::new(BatchStore::with_capacity(16));
-        let index_store = IndexStore::from_configs(
-            &[MemIndexConfig::BTree(BTreeIndexConfig {
-                name: "id_idx".to_string(),
-                field_id: 0,
-                column: "id".to_string(),
-            })],
+        let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap();
+        let mut index_store = IndexStore::from_specs(
+            &[MemIndexSpec::btree("id_idx", 0, "id")],
+            &lance_schema,
             1000,
             100,
         )
         .unwrap();
+        index_store.enable_pk_index(&[("id".to_string(), 0)]);
         let (idx, row_offset, _) = batch_store.append(batch.clone()).unwrap();
         index_store
             .insert_with_batch_position(&batch, row_offset, Some(idx))
@@ -1644,13 +2878,14 @@ mod tests {
                     frozen: vec![],
                 },
             );
-        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
 
         let row = planner
             .lookup(&[ScalarValue::Int32(Some(20))], None)
             .await
             .unwrap()
-            .expect("range fallback must find the row");
+            .expect("the key index finds the row");
         assert_eq!(id_at(&row), 20);
         assert!(
             planner
@@ -1660,5 +2895,743 @@ mod tests {
                 .is_none(),
             "absent key must miss"
         );
+    }
+
+    // ----- tombstone (delete) point-lookup tests -----
+
+    /// Memtable schema = base (`id`, `name`) + the `_tombstone` marker.
+    fn pk_ts_schema() -> Arc<ArrowSchema> {
+        let mut id_metadata = HashMap::new();
+        id_metadata.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        let id = Field::new("id", DataType::Int32, false).with_metadata(id_metadata);
+        Arc::new(ArrowSchema::new(vec![
+            id,
+            Field::new("name", DataType::Utf8, true),
+            Field::new(TOMBSTONE, DataType::Boolean, false),
+        ]))
+    }
+
+    fn ts_real(schema: &Arc<ArrowSchema>, ids: &[i32], prefix: &str) -> RecordBatch {
+        let names: Vec<String> = ids.iter().map(|i| format!("{}_{}", prefix, i)).collect();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(names)),
+                Arc::new(arrow_array::BooleanArray::from(vec![false; ids.len()])),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn ts_tomb(schema: &Arc<ArrowSchema>, ids: &[i32]) -> RecordBatch {
+        let names: Vec<Option<String>> = ids.iter().map(|_| None).collect();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(names)),
+                Arc::new(arrow_array::BooleanArray::from(vec![true; ids.len()])),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Active-only planner whose memtable carries `_tombstone`; the planner's
+    /// base schema stays tombstone-free (as the base table is in production).
+    fn active_ts_planner(batches: &[RecordBatch]) -> LsmPointLookupPlanner {
+        use crate::dataset::mem_wal::scanner::collector::InMemoryMemTables;
+        let base_schema = create_pk_schema();
+        let mem_schema = pk_ts_schema();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let active = active_memtable_ref(&mem_schema, batches, 1);
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                Uuid::new_v4(),
+                InMemoryMemTables {
+                    active,
+                    frozen: vec![],
+                },
+            );
+        LsmPointLookupPlanner::new(collector, vec!["id".to_string()], base_schema).unwrap()
+    }
+
+    /// Read the `_tombstone` marker from row 0 of a keep-tombstone result.
+    fn tombstone_at(b: &RecordBatch) -> bool {
+        let idx = b.schema().index_of(TOMBSTONE).expect("_tombstone column");
+        b.column(idx)
+            .as_any()
+            .downcast_ref::<arrow_array::BooleanArray>()
+            .expect("_tombstone is Boolean")
+            .value(0)
+    }
+
+    #[tokio::test]
+    async fn test_lookup_keep_tombstone_returns_deleted_row_with_marker() {
+        // The tombstone-preserving variant keeps a deleted key that the filtered
+        // `lookup` would drop: id=1 deleted, id=2 live, id=99 absent.
+        let schema = pk_ts_schema();
+        let planner = active_ts_planner(&[ts_real(&schema, &[1, 2], "v"), ts_tomb(&schema, &[1])]);
+
+        // Deleted key: present with `_tombstone = true` (vs `None` from `lookup`).
+        let deleted = planner
+            .lookup_keep_tombstone(&[ScalarValue::Int32(Some(1))], None)
+            .await
+            .unwrap()
+            .expect("deleted key kept by lookup_keep_tombstone");
+        assert_eq!(id_at(&deleted), 1);
+        assert!(
+            tombstone_at(&deleted),
+            "deleted key carries _tombstone = true"
+        );
+
+        // Live key: present with `_tombstone = false`.
+        let live = planner
+            .lookup_keep_tombstone(&[ScalarValue::Int32(Some(2))], None)
+            .await
+            .unwrap()
+            .expect("live key found");
+        assert_eq!(id_at(&live), 2);
+        assert!(!tombstone_at(&live), "live key carries _tombstone = false");
+
+        // Absent key: still `None` — no fresh entry at all to distinguish.
+        assert!(
+            planner
+                .lookup_keep_tombstone(&[ScalarValue::Int32(Some(99))], None)
+                .await
+                .unwrap()
+                .is_none(),
+            "absent key has no fresh entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_keep_tombstone_includes_tombstoned_keys() {
+        // Batched variant: the tombstoned key is INCLUDED (carrying its marker),
+        // unlike `lookup_many` which omits it. id=2 deleted; 1 and 3 live.
+        let schema = pk_ts_schema();
+        let planner =
+            active_ts_planner(&[ts_real(&schema, &[1, 2, 3], "v"), ts_tomb(&schema, &[2])]);
+        let batch = planner
+            .lookup_many_keep_tombstone(&int32_keys([1, 2, 3]), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.num_rows(),
+            3,
+            "all three keys kept, including the tombstone"
+        );
+        // Exactly one row (id=2) is marked deleted.
+        let deleted: Vec<i32> = (0..batch.num_rows())
+            .map(|r| batch.slice(r, 1))
+            .filter(tombstone_at)
+            .map(|b| id_at(&b))
+            .collect();
+        assert_eq!(deleted, vec![2], "only id=2 is marked deleted");
+    }
+
+    #[tokio::test]
+    async fn test_lookup_tombstone_within_active_not_found() {
+        // Fast path: id=1 written then tombstoned (newer); id=2 is a control.
+        let schema = pk_ts_schema();
+        let planner = active_ts_planner(&[ts_real(&schema, &[1, 2], "v"), ts_tomb(&schema, &[1])]);
+
+        assert!(
+            planner
+                .lookup(&[ScalarValue::Int32(Some(1))], None)
+                .await
+                .unwrap()
+                .is_none(),
+            "deleted key must resolve to not-found, not the older real row"
+        );
+        let row = planner
+            .lookup(&[ScalarValue::Int32(Some(2))], None)
+            .await
+            .unwrap()
+            .expect("untouched key still found");
+        assert_eq!(id_at(&row), 2);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_tombstone_then_reinsert() {
+        // delete then re-insert the same key → the re-insert is newest.
+        let schema = pk_ts_schema();
+        let planner = active_ts_planner(&[
+            ts_real(&schema, &[1], "old"),
+            ts_tomb(&schema, &[1]),
+            ts_real(&schema, &[1], "new"),
+        ]);
+        let row = planner
+            .lookup(&[ScalarValue::Int32(Some(1))], None)
+            .await
+            .unwrap()
+            .expect("re-inserted key must be found");
+        assert_eq!(name_at(&row), "new_1");
+    }
+
+    #[tokio::test]
+    async fn test_lookup_tombstone_of_absent_key_is_noop() {
+        // Deleting a key that never existed is a no-op miss.
+        let schema = pk_ts_schema();
+        let planner = active_ts_planner(&[ts_real(&schema, &[1], "v"), ts_tomb(&schema, &[99])]);
+        assert!(
+            planner
+                .lookup(&[ScalarValue::Int32(Some(99))], None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let row = planner
+            .lookup(&[ScalarValue::Int32(Some(1))], None)
+            .await
+            .unwrap()
+            .expect("unrelated key unaffected");
+        assert_eq!(id_at(&row), 1);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_tombstone_plan_path_resurrection_guard() {
+        // Force the plan path (project a system column) so the after-coalesce
+        // filter — not the fast-path short-circuit — must drop the tombstone.
+        // Real row lives in base; the newer active arm holds only its tombstone.
+        use crate::dataset::mem_wal::scanner::collector::InMemoryMemTables;
+        let base_schema = create_pk_schema();
+        let mem_schema = pk_ts_schema();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let base = Arc::new(
+            create_dataset(
+                &base_uri,
+                vec![create_test_batch(&base_schema, &[1, 2], "base")],
+            )
+            .await,
+        );
+        let active = active_memtable_ref(&mem_schema, &[ts_tomb(&mem_schema, &[1])], 2);
+        let collector = LsmDataSourceCollector::new(base, vec![]).with_in_memory_memtables(
+            Uuid::new_v4(),
+            InMemoryMemTables {
+                active,
+                frozen: vec![],
+            },
+        );
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], base_schema).unwrap();
+
+        let proj = vec!["id".to_string(), "_rowid".to_string()];
+        assert!(
+            planner
+                .lookup(&[ScalarValue::Int32(Some(1))], Some(&proj))
+                .await
+                .unwrap()
+                .is_none(),
+            "plan path must not fall through to the base row for a deleted key"
+        );
+        let row = planner
+            .lookup(&[ScalarValue::Int32(Some(2))], Some(&proj))
+            .await
+            .unwrap()
+            .expect("untouched base row found");
+        assert_eq!(id_at(&row), 2);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_skips_tombstoned_keys() {
+        // Batched lookup: a tombstoned key is omitted, others resolved.
+        let schema = pk_ts_schema();
+        let planner =
+            active_ts_planner(&[ts_real(&schema, &[1, 2, 3], "v"), ts_tomb(&schema, &[2])]);
+        let keys = [
+            ScalarValue::Int32(Some(1)),
+            ScalarValue::Int32(Some(2)),
+            ScalarValue::Int32(Some(3)),
+        ];
+        let batch = planner.lookup_many(&keys, None).await.unwrap();
+        assert_eq!(batch.num_rows(), 2, "the tombstoned key is omitted");
+        assert_eq!(sorted_ids(&batch), vec![1, 3]);
+    }
+
+    /// A lookup projecting a nested field still finds the row after an
+    /// unrelated column is added.
+    #[tokio::test]
+    async fn a_nested_point_lookup_survives_an_unrelated_column_add() {
+        let stored_schema = create_nested_schema();
+        let mut fields = stored_schema.fields().to_vec();
+        fields.push(Arc::new(Field::new("extra", DataType::Int64, true)));
+        let evolved_schema = Arc::new(ArrowSchema::new(fields));
+        for table_schema in [stored_schema.clone(), evolved_schema] {
+            let active = active_memtable_ref(
+                &stored_schema,
+                &[create_nested_batch(&stored_schema, &[1])],
+                1,
+            );
+            let collector =
+                LsmDataSourceCollector::without_base_table("memory://".to_string(), vec![])
+                    .with_in_memory_memtables(
+                        Uuid::new_v4(),
+                        crate::dataset::mem_wal::scanner::collector::InMemoryMemTables {
+                            active,
+                            frozen: vec![],
+                        },
+                    );
+            let planner =
+                LsmPointLookupPlanner::new(collector, vec!["id".to_string()], table_schema)
+                    .unwrap();
+            let row = planner
+                .lookup(
+                    &[ScalarValue::Int32(Some(1))],
+                    Some(&["meta.a".to_string()]),
+                )
+                .await
+                .expect("an unrelated added column must preserve a nested point lookup")
+                .expect("the row is still present");
+            assert_eq!(meta_children(&row), vec!["a"]);
+            assert_eq!(id_at(&row), 1);
+            let meta = row.column_by_name("meta").unwrap().as_struct();
+            assert_eq!(
+                meta.column_by_name("a")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .value(0),
+                10,
+            );
+        }
+    }
+
+    /// Struct children selected out of declaration order come back in the
+    /// selected order, so no child gets another child's values.
+    #[tokio::test]
+    async fn a_nested_projection_keeps_selection_order() {
+        let stored_schema = create_nested_schema();
+        let mut fields = stored_schema.fields().to_vec();
+        fields.push(Arc::new(Field::new("extra", DataType::Int64, true)));
+        let evolved_schema = Arc::new(ArrowSchema::new(fields));
+        for table_schema in [stored_schema.clone(), evolved_schema] {
+            let active = active_memtable_ref(
+                &stored_schema,
+                &[create_nested_batch(&stored_schema, &[1])],
+                1,
+            );
+            let collector =
+                LsmDataSourceCollector::without_base_table("memory://".to_string(), vec![])
+                    .with_in_memory_memtables(
+                        Uuid::new_v4(),
+                        crate::dataset::mem_wal::scanner::collector::InMemoryMemTables {
+                            active,
+                            frozen: vec![],
+                        },
+                    );
+            let planner =
+                LsmPointLookupPlanner::new(collector, vec!["id".to_string()], table_schema)
+                    .unwrap();
+            let row = planner
+                .lookup(
+                    &[ScalarValue::Int32(Some(1))],
+                    Some(&["meta.b".to_string(), "meta.a".to_string()]),
+                )
+                .await
+                .expect("a reversed nested selection still resolves")
+                .expect("the row is still present");
+            assert_eq!(
+                meta_children(&row),
+                vec!["b", "a"],
+                "the output follows the selection, not the declaration"
+            );
+        }
+    }
+
+    /// Where the planned lookup reads the key from.
+    #[derive(Clone, Copy, Debug)]
+    enum NestedArm {
+        Base,
+        SsTable,
+        ActiveMemTable,
+    }
+
+    /// The planned lookup (not the in-memory fast path) narrows a struct the
+    /// way the fast path does, from whichever source holds the key. A WAL shard
+    /// sends a nested selection as its leaf paths, so `meta` itself is never
+    /// named.
+    #[rstest]
+    #[case::base(NestedArm::Base)]
+    #[case::sstable(NestedArm::SsTable)]
+    #[case::active_memtable(NestedArm::ActiveMemTable)]
+    #[tokio::test]
+    async fn a_planned_lookup_narrows_a_struct_selected_by_leaf_paths(#[case] arm: NestedArm) {
+        use crate::dataset::mem_wal::scanner::collector::InMemoryMemTables;
+        use futures::TryStreamExt;
+
+        let schema = create_nested_schema();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let batch = create_nested_batch(&schema, &[1, 2]);
+        let collector = match arm {
+            NestedArm::Base => {
+                let base = Arc::new(create_dataset(&base_uri, vec![batch]).await);
+                LsmDataSourceCollector::new(base, vec![])
+            }
+            NestedArm::SsTable => {
+                let shard_id = Uuid::new_v4();
+                let gen1_uri = format!("{}/_mem_wal/{}/gen_1", base_uri, shard_id);
+                create_dataset(&gen1_uri, vec![batch]).await;
+                let shard = ShardSnapshot::new(shard_id)
+                    .with_current_generation(2)
+                    .with_sstable(1, "gen_1".to_string());
+                LsmDataSourceCollector::without_base_table(base_uri, vec![shard])
+            }
+            NestedArm::ActiveMemTable => {
+                LsmDataSourceCollector::without_base_table(base_uri, vec![])
+                    .with_in_memory_memtables(
+                        Uuid::new_v4(),
+                        InMemoryMemTables {
+                            active: active_memtable_ref(&schema, &[batch], 1),
+                            frozen: vec![],
+                        },
+                    )
+            }
+        };
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema).unwrap();
+
+        let projection = ["id", "meta.b", "meta.a"].map(String::from);
+        let plan = planner
+            .plan_lookup(&[ScalarValue::Int32(Some(2))], Some(&projection))
+            .await
+            .unwrap();
+        let ctx = datafusion::prelude::SessionContext::new();
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, ctx.task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let rows: Vec<&RecordBatch> = batches.iter().filter(|b| b.num_rows() > 0).collect();
+        assert_eq!(rows.len(), 1, "expected exactly one row for pk=2");
+        let row = rows[0];
+
+        assert_eq!(id_at(row), 2);
+        assert_eq!(meta_children(row), vec!["b", "a"]);
+        let meta = row.column_by_name("meta").unwrap().as_struct();
+        assert_eq!(
+            meta.column_by_name("a")
+                .unwrap()
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .value(0),
+            20
+        );
+        assert_eq!(
+            meta.column_by_name("b")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "b_2"
+        );
+    }
+
+    /// The newest version of key `id` in a keep-tombstone result, as
+    /// `(name, _tombstone)`; `None` when the key is absent.
+    fn version_of(batch: &RecordBatch, id: i32) -> Option<(Option<String>, bool)> {
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<arrow_array::types::Int32Type>();
+        let names = batch.column_by_name("name").unwrap().as_string::<i32>();
+        let rows: Vec<usize> = (0..batch.num_rows())
+            .filter(|&r| ids.value(r) == id)
+            .collect();
+        assert!(rows.len() <= 1, "key {id} appears {} times", rows.len());
+        rows.first().map(|&r| {
+            let name = names.is_valid(r).then(|| names.value(r).to_string());
+            (name, tombstone_at(&batch.slice(r, 1)))
+        })
+    }
+
+    /// Base table, two SSTables and two in-memory memtables, each newer one
+    /// shadowing some keys of the older ones:
+    ///
+    /// | key | base | gen 1 | gen 2 | frozen gen 3 | active gen 4 | newest |
+    /// | --- | --- | --- | --- | --- | --- | --- |
+    /// | 1 | base | | | | | base |
+    /// | 2 | base | g1 | | | | g1 |
+    /// | 3 | base | tombstone | | g3 | | g3 |
+    /// | 4 | base | | tombstone | | | tombstone |
+    /// | 5 | base | | g2 | | tombstone | tombstone |
+    /// | 6 | base | | | g3 | g4a then g4b | g4b |
+    /// | 7 | | g1 | | | | g1 |
+    /// | 8 | | | | | tombstone | tombstone |
+    /// | 9 | | | | | | absent |
+    /// | 10 | | | g2b then g2a | | | g2b |
+    async fn layered_ts_planner() -> (tempfile::TempDir, LsmPointLookupPlanner) {
+        use crate::dataset::mem_wal::scanner::collector::InMemoryMemTables;
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let base_schema = create_pk_schema();
+        let ts = pk_ts_schema();
+        let base = Arc::new(
+            create_dataset(
+                &base_uri,
+                vec![create_test_batch(&base_schema, &[1, 2, 3, 4, 5, 6], "base")],
+            )
+            .await,
+        );
+        let shard_id = Uuid::new_v4();
+        let gen_uri = |g: u64| format!("{}/_mem_wal/{}/gen_{}", base_uri, shard_id, g);
+        create_dataset(
+            &gen_uri(1),
+            vec![ts_real(&ts, &[2, 7], "g1"), ts_tomb(&ts, &[3])],
+        )
+        .await;
+        create_dataset(
+            &gen_uri(2),
+            // A flush writes newest first and keeps every version.
+            vec![
+                ts_real(&ts, &[10], "g2b"),
+                ts_real(&ts, &[10], "g2a"),
+                ts_real(&ts, &[5], "g2"),
+                ts_tomb(&ts, &[4]),
+            ],
+        )
+        .await;
+        let shard = ShardSnapshot::new(shard_id)
+            .with_current_generation(4)
+            .with_sstable(1, "gen_1".to_string())
+            .with_sstable(2, "gen_2".to_string());
+        let frozen = active_memtable_ref(&ts, &[ts_real(&ts, &[3, 6], "g3")], 3);
+        let active = active_memtable_ref(
+            &ts,
+            &[
+                ts_tomb(&ts, &[5, 8]),
+                ts_real(&ts, &[6], "g4a"),
+                ts_real(&ts, &[6], "g4b"),
+            ],
+            4,
+        );
+        let collector = LsmDataSourceCollector::new(base, vec![shard]).with_in_memory_memtables(
+            shard_id,
+            InMemoryMemTables {
+                active,
+                frozen: vec![frozen],
+            },
+        );
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], base_schema).unwrap();
+        (temp, planner)
+    }
+
+    fn int32_keys(ids: impl IntoIterator<Item = i32>) -> Vec<Vec<ScalarValue>> {
+        ids.into_iter()
+            .map(|i| vec![ScalarValue::Int32(Some(i))])
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_keep_tombstone_newest_source_wins() {
+        let (_temp, planner) = layered_ts_planner().await;
+
+        // Keys 2 and 6 twice: a repeated key comes back once. A null key
+        // matches nothing.
+        let mut keys = int32_keys([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2, 6]);
+        keys.push(vec![ScalarValue::Int32(None)]);
+        let batch = planner
+            .lookup_many_keep_tombstone(&keys, None)
+            .await
+            .unwrap();
+
+        let live = |name: &str| Some((Some(name.to_string()), false));
+        let deleted = || Some((None, true));
+        let expected = [
+            (1, live("base_1")),
+            (2, live("g1_2")),  // gen 1 shadows base
+            (3, live("g3_3")),  // re-insert shadows tombstone
+            (4, deleted()),     // tombstone shadows base
+            (5, deleted()),     // tombstone shadows gen 2
+            (6, live("g4b_6")), // newest within a memtable
+            (7, live("g1_7")),
+            (8, deleted()),       // tombstone of a key held nowhere else
+            (9, None),            // absent key omitted
+            (10, live("g2b_10")), // newest within an SSTable
+        ];
+        assert_eq!(batch.num_rows(), 9);
+        for (id, want) in expected {
+            assert_eq!(version_of(&batch, id), want, "key {id}");
+            let single = planner
+                .lookup_keep_tombstone(&[ScalarValue::Int32(Some(id))], None)
+                .await
+                .unwrap();
+            assert_eq!(
+                single.and_then(|b| version_of(&b, id)),
+                want,
+                "key {id} per key"
+            );
+        }
+    }
+
+    /// `lookup_many` answers the keys no memtable holds with one scan per
+    /// on-disk source, leaves out deleted keys, and agrees with
+    /// [`LsmPointLookupPlanner::lookup`].
+    #[tokio::test]
+    async fn test_lookup_many_resolves_on_disk_keys_once_per_source() {
+        use std::sync::atomic::Ordering;
+        let (_temp, planner) = layered_ts_planner().await;
+        let keys: Vec<ScalarValue> = (1..=10).map(|i| ScalarValue::Int32(Some(i))).collect();
+
+        let batch = planner.lookup_many(&keys, None).await.unwrap();
+        assert_eq!(planner.source_scans.load(Ordering::Relaxed), 3);
+        assert_eq!(sorted_ids(&batch), vec![1, 2, 3, 6, 7, 10]);
+
+        for id in 1..=10 {
+            let single = planner
+                .lookup(&[ScalarValue::Int32(Some(id))], None)
+                .await
+                .unwrap();
+            let many = (0..batch.num_rows())
+                .map(|r| batch.slice(r, 1))
+                .find(|row| id_at(row) == id);
+            assert_eq!(
+                many.as_ref().map(name_at),
+                single.as_ref().map(name_at),
+                "key {id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_keep_tombstone_scans_each_on_disk_source_once() {
+        use std::sync::atomic::Ordering;
+        let (_temp, planner) = layered_ts_planner().await;
+
+        // The memtables are probed, not scanned. An absent key keeps every
+        // on-disk source in play, so each is scanned once whether the call
+        // carries ten keys or a thousand, and once per chunk past a chunk.
+        let two_chunks = 2 * ON_DISK_LOOKUP_CHUNK_KEYS as i32;
+        for (n, scans) in [(10, 3), (1_000, 3), (two_chunks, 6)] {
+            planner.source_scans.store(0, Ordering::Relaxed);
+            let batch = planner
+                .lookup_many_keep_tombstone(&int32_keys(1..=n), None)
+                .await
+                .unwrap();
+            assert_eq!(batch.num_rows(), 9);
+            assert_eq!(
+                planner.source_scans.load(Ordering::Relaxed),
+                scans,
+                "{n} keys"
+            );
+        }
+
+        // Keys the memtables resolve, including one with several versions,
+        // read nothing on disk; a null key never keeps a source in play.
+        planner.source_scans.store(0, Ordering::Relaxed);
+        let mut keys = int32_keys([5, 6, 8]);
+        keys.push(vec![ScalarValue::Int32(None)]);
+        let batch = planner
+            .lookup_many_keep_tombstone(&keys, None)
+            .await
+            .unwrap();
+        assert_eq!(planner.source_scans.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            version_of(&batch, 6),
+            Some((Some("g4b_6".to_string()), false))
+        );
+
+        // Keys gen 2 resolves leave gen 1 and the base unread.
+        planner.source_scans.store(0, Ordering::Relaxed);
+        planner
+            .lookup_many_keep_tombstone(&int32_keys([4, 10]), None)
+            .await
+            .unwrap();
+        assert_eq!(planner.source_scans.load(Ordering::Relaxed), 1);
+
+        // Gen 2's bloom filter rules out 7 and 9, so only gen 1 and the base are read.
+        let mut bloom = Sbbf::with_ndv_fpp(100, 0.01).unwrap();
+        for id in [4, 5, 10] {
+            bloom.insert_hash(compute_pk_hash_from_scalars(&[ScalarValue::Int32(Some(
+                id,
+            ))]));
+        }
+        let planner = planner.with_bloom_filter(2, Arc::new(bloom));
+        planner.source_scans.store(0, Ordering::Relaxed);
+        let batch = planner
+            .lookup_many_keep_tombstone(&int32_keys([7, 9]), None)
+            .await
+            .unwrap();
+        assert_eq!(planner.source_scans.load(Ordering::Relaxed), 2);
+        assert_eq!(sorted_ids(&batch), vec![7]);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_keys_of_another_type_resolve_per_key() {
+        // A key of another type than the key column is coerced per key as a
+        // single lookup would: 1.9 matches no Int32 key, an out-of-range Int64
+        // matches nothing rather than erroring, and Int64 6 finds the active
+        // memtable's version, not the base table's.
+        let (_temp, planner) = layered_ts_planner().await;
+        let keys = [
+            ScalarValue::Float64(Some(1.9)),
+            ScalarValue::Int64(Some(i64::MAX)),
+            ScalarValue::Int32(Some(2)),
+            ScalarValue::Int64(Some(6)),
+        ];
+        let batch = planner.lookup_many(&keys, None).await.unwrap();
+        assert_eq!(sorted_ids(&batch), vec![2, 6]);
+        assert!((0..batch.num_rows()).any(|r| name_at(&batch.slice(r, 1)) == "g4b_6"));
+
+        let keys: Vec<Vec<ScalarValue>> = keys.into_iter().map(|k| vec![k]).collect();
+        let batch = planner
+            .lookup_many_keep_tombstone(&keys, None)
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(&batch), vec![2, 6]);
+        assert_eq!(
+            version_of(&batch, 6),
+            Some((Some("g4b_6".to_string()), false))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lookup_many_keep_tombstone_composite_key_matches_whole_key() {
+        let mut pk = HashMap::new();
+        pk.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("a", DataType::Int32, false).with_metadata(pk.clone()),
+            Field::new("b", DataType::Int32, false).with_metadata(pk),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1, 2, 2])),
+                Arc::new(Int32Array::from(vec![1, 2, 1, 2])),
+                Arc::new(StringArray::from(vec!["11", "12", "21", "22"])),
+            ],
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let base = Arc::new(create_dataset(&base_uri, vec![batch]).await);
+        let planner = LsmPointLookupPlanner::new(
+            LsmDataSourceCollector::new(base, vec![]),
+            vec!["a".to_string(), "b".to_string()],
+            schema,
+        )
+        .unwrap();
+        let keys = vec![
+            vec![ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(1))],
+            vec![ScalarValue::Int32(Some(2)), ScalarValue::Int32(Some(2))],
+            vec![ScalarValue::Int32(Some(3)), ScalarValue::Int32(Some(1))],
+        ];
+        let out = planner
+            .lookup_many_keep_tombstone(&keys, None)
+            .await
+            .unwrap();
+        let names = out.column_by_name("name").unwrap().as_string::<i32>();
+        let mut got: Vec<&str> = (0..out.num_rows()).map(|r| names.value(r)).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec!["11", "22"]);
     }
 }

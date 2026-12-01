@@ -18,6 +18,8 @@ pub enum JavaExceptionClass {
     AlreadyInException,
     LanceNamespaceException,
     LanceTimeoutException,
+    DatasetNotFoundException,
+    DatasetAlreadyExistsException,
 }
 
 impl JavaExceptionClass {
@@ -31,6 +33,8 @@ impl JavaExceptionClass {
             Self::AlreadyInException => "AlreadyInException",
             Self::LanceNamespaceException => "org/lance/namespace/errors/LanceNamespaceException",
             Self::LanceTimeoutException => "org/lance/LanceTimeoutException",
+            Self::DatasetNotFoundException => "org/lance/DatasetNotFoundException",
+            Self::DatasetAlreadyExistsException => "org/lance/DatasetAlreadyExistsException",
         }
     }
 }
@@ -73,6 +77,14 @@ impl Error {
 
     pub fn timeout_error(message: String) -> Self {
         Self::new(message, JavaExceptionClass::LanceTimeoutException)
+    }
+
+    pub fn dataset_not_found_error(message: String) -> Self {
+        Self::new(message, JavaExceptionClass::DatasetNotFoundException)
+    }
+
+    pub fn dataset_already_exists_error(message: String) -> Self {
+        Self::new(message, JavaExceptionClass::DatasetAlreadyExistsException)
     }
 
     pub fn namespace_error(code: u32, message: String) -> Self {
@@ -181,29 +193,41 @@ impl std::fmt::Display for Error {
 
 impl From<LanceError> for Error {
     fn from(err: LanceError) -> Self {
-        match &err {
-            LanceError::DatasetNotFound { .. }
-            | LanceError::DatasetAlreadyExists { .. }
-            | LanceError::CommitConflict { .. }
-            | LanceError::InvalidInput { .. } => Self::input_error(err.to_string()),
-            LanceError::IO { .. } => Self::io_error(err.to_string()),
-            LanceError::Timeout { .. } => Self::timeout_error(err.to_string()),
-            LanceError::NotSupported { .. } => Self::unsupported_error(err.to_string()),
-            LanceError::NotFound { .. } => Self::io_error(err.to_string()),
+        let backtrace_suffix = err
+            .backtrace()
+            .map(|bt| format!("\n\nRust backtrace:\n{}", bt))
+            .unwrap_or_default();
+        let message = format!("{}{}", err, backtrace_suffix);
+
+        // Classify by the root error so a coalesced `Error::Shared(..)` maps to
+        // the same Java exception as the error it wraps, not a RuntimeException.
+        match err.find_root() {
+            // Both Java classes extend IllegalArgumentException, which these errors mapped to
+            // before, so existing handlers still catch them.
+            LanceError::DatasetNotFound { .. } => Self::dataset_not_found_error(message),
+            LanceError::DatasetAlreadyExists { .. } => Self::dataset_already_exists_error(message),
+            LanceError::CommitConflict { .. } | LanceError::InvalidInput { .. } => {
+                Self::input_error(message)
+            }
+            LanceError::IO { .. } => Self::io_error(message),
+            LanceError::Timeout { .. } => Self::timeout_error(message),
+            LanceError::NotSupported { .. } => Self::unsupported_error(message),
+            LanceError::NotFound { .. } => Self::io_error(message),
             LanceError::Namespace { source, .. } => {
                 // Try to downcast to NamespaceError and get the error code
                 if let Some(ns_err) = source.downcast_ref::<NamespaceError>() {
-                    Self::namespace_error(ns_err.code().as_u32(), ns_err.to_string())
+                    let ns_message = format!("{}{}", ns_err, backtrace_suffix);
+                    Self::namespace_error(ns_err.code().as_u32(), ns_message)
                 } else {
                     log::warn!(
                         "Failed to downcast NamespaceError source, falling back to runtime error. \
                          This may indicate a version mismatch. Source type: {:?}",
                         source
                     );
-                    Self::runtime_error(err.to_string())
+                    Self::runtime_error(message)
                 }
             }
-            _ => Self::runtime_error(err.to_string()),
+            _ => Self::runtime_error(message),
         }
     }
 }
@@ -239,5 +263,133 @@ impl From<JniError> for Error {
 impl From<Utf8Error> for Error {
     fn from(err: Utf8Error) -> Self {
         Self::input_error(err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Helper: extract the java_class from an Error via Display output
+    fn java_class(err: &Error) -> &JavaExceptionClass {
+        &err.java_class
+    }
+
+    #[test]
+    fn test_invalid_input_maps_to_illegal_argument() {
+        let lance_err = LanceError::invalid_input("bad input");
+        let jni_err: Error = lance_err.into();
+        assert_eq!(
+            *java_class(&jni_err),
+            JavaExceptionClass::IllegalArgumentException
+        );
+        assert!(jni_err.message.contains("bad input"));
+    }
+
+    #[test]
+    fn test_dataset_not_found_maps_to_dataset_not_found() {
+        let lance_err = LanceError::dataset_not_found("my_dataset", "not found".to_string().into());
+        let jni_err: Error = lance_err.into();
+        assert_eq!(
+            *java_class(&jni_err),
+            JavaExceptionClass::DatasetNotFoundException
+        );
+        assert!(jni_err.message.contains("my_dataset"));
+    }
+
+    #[test]
+    fn test_dataset_already_exists_maps_to_dataset_already_exists() {
+        let lance_err = LanceError::dataset_already_exists("my_dataset");
+        let jni_err: Error = lance_err.into();
+        assert_eq!(
+            *java_class(&jni_err),
+            JavaExceptionClass::DatasetAlreadyExistsException
+        );
+        assert!(jni_err.message.contains("my_dataset"));
+    }
+
+    #[test]
+    fn test_shared_dataset_not_found_maps_to_dataset_not_found() {
+        let lance_err = LanceError::Shared {
+            source: std::sync::Arc::new(LanceError::dataset_not_found(
+                "my_dataset",
+                "not found".to_string().into(),
+            )),
+        };
+        let jni_err: Error = lance_err.into();
+        assert_eq!(
+            *java_class(&jni_err),
+            JavaExceptionClass::DatasetNotFoundException
+        );
+    }
+
+    #[test]
+    fn test_commit_conflict_maps_to_illegal_argument() {
+        let lance_err = LanceError::commit_conflict_source(42, "conflict".to_string().into());
+        let jni_err: Error = lance_err.into();
+        assert_eq!(
+            *java_class(&jni_err),
+            JavaExceptionClass::IllegalArgumentException
+        );
+    }
+
+    #[test]
+    fn test_io_maps_to_ioexception() {
+        let lance_err = LanceError::io("disk failure");
+        let jni_err: Error = lance_err.into();
+        assert_eq!(*java_class(&jni_err), JavaExceptionClass::IOException);
+        assert!(jni_err.message.contains("disk failure"));
+    }
+
+    #[test]
+    fn test_not_supported_maps_to_unsupported() {
+        let lance_err = LanceError::not_supported("nope");
+        let jni_err: Error = lance_err.into();
+        assert_eq!(
+            *java_class(&jni_err),
+            JavaExceptionClass::UnsupportedOperationException
+        );
+        assert!(jni_err.message.contains("nope"));
+    }
+
+    #[test]
+    fn test_not_found_maps_to_ioexception() {
+        let lance_err = LanceError::not_found("missing_uri");
+        let jni_err: Error = lance_err.into();
+        assert_eq!(*java_class(&jni_err), JavaExceptionClass::IOException);
+        assert!(jni_err.message.contains("missing_uri"));
+    }
+
+    #[test]
+    fn test_fallthrough_maps_to_runtime() {
+        let lance_err = LanceError::internal("internal oops");
+        let jni_err: Error = lance_err.into();
+        assert_eq!(*java_class(&jni_err), JavaExceptionClass::RuntimeException);
+        assert!(jni_err.message.contains("internal oops"));
+    }
+
+    #[test]
+    fn test_no_backtrace_suffix_when_backtrace_is_none() {
+        // Without the backtrace feature enabled in lance-core default tests,
+        // backtrace() returns None, so no suffix should be appended.
+        let lance_err = LanceError::io("clean message");
+        let jni_err: Error = lance_err.into();
+        assert!(
+            !jni_err.message.contains("Rust backtrace:"),
+            "Expected no backtrace suffix, got: {}",
+            jni_err.message
+        );
+    }
+
+    #[test]
+    fn test_shared_io_maps_to_ioexception_not_runtime() {
+        // A coalesced cache/IO error arrives wrapped in Error::Shared; it must
+        // still map to IOException, not fall through to RuntimeException.
+        let lance_err = LanceError::Shared {
+            source: std::sync::Arc::new(LanceError::io("disk failure")),
+        };
+        let jni_err: Error = lance_err.into();
+        assert_eq!(*java_class(&jni_err), JavaExceptionClass::IOException);
+        assert!(jni_err.message.contains("disk failure"));
     }
 }

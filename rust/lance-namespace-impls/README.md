@@ -20,6 +20,28 @@ The REST namespace implementation provides a client for connecting to remote Lan
 
 The directory namespace implementation stores tables as Lance datasets in a directory structure on local or cloud storage.
 
+Manifest object IDs separate namespace levels with `$`. Within each name, `%`
+is encoded as `%25` and `$` as `%24`, so `a$b` as a single name is distinct from
+the two-level ID `["a", "b"]`. A mutation that needs escaping atomically upgrades
+the catalog IDs and sets reader and writer feature flags. Clients that do not
+support these flags must upgrade before accessing the catalog. Existing
+unescaped `$` keys retain their historical interpretation as namespace levels;
+the original name boundaries cannot be recovered from those keys.
+
+Directory migration preserves each `.lance` directory name as a single root
+table name, including literal `$`. Register an explicit multipart ID to
+place an existing table in a nested namespace.
+
+To read the full version history with `list_table_versions`, omit `limit`.
+The directory namespace lists manifest metadata once and returns the versions in
+ascending order. For ascending listings, a positive limit bounds the size of
+each response and the memory used to select it. On ordered S3 stores, a
+continuation can seek directly to consecutive V2 versions. If a version is
+missing, the page crosses a decimal digit boundary, or a V1 filename could
+overlap the window, the namespace scans the directory and selects the page in
+numeric order. For the latest version of a V2 table, use `descending=true` and
+`limit=1` so an ordered store can stop at the first committed manifest.
+
 Supported storage backends:
 - Local filesystem (always available)
 - AWS S3 (feature: `dir-aws`)

@@ -26,12 +26,13 @@ use jni::objects::{JClass, JMap, JObject, JString, JValueGen};
 use jni::sys::{jdouble, jint, jlong};
 use lance::dataset::Dataset as LanceDataset;
 use lance::dataset::mem_wal::scanner::{
-    FlushedGeneration, LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner,
+    LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner, SsTable,
+    parse_filter_expr as parse_lsm_filter_expr, write_pk_sidecar,
 };
-use lance::dataset::mem_wal::write::{MemTableStats, WriteStatsSnapshot};
+use lance::dataset::mem_wal::write::{MemTableStats, ShardMemory, WriteStatsSnapshot};
 use lance::dataset::mem_wal::{
     DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, ShardWriterConfig,
-    evaluate_sharding_spec_with_source_columns,
+    arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_columns,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
@@ -40,7 +41,6 @@ use lance_io::ffi::to_ffi_arrow_array_stream;
 use lance_linalg::distance::DistanceType;
 use uuid::Uuid;
 
-use crate::RT;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -48,6 +48,7 @@ use crate::traits::{
     FromJString, IntoJava, export_vec, import_vec, import_vec_from_method, import_vec_to_rust,
 };
 use crate::utils::to_rust_map;
+use crate::{RT, block_on};
 
 const NATIVE_SHARD_WRITER: &str = "nativeShardWriterHandle";
 const NATIVE_LSM_SCANNER: &str = "nativeLsmScannerHandle";
@@ -125,7 +126,7 @@ fn inner_create_shard_writer<'local>(
         Arc::new(guard.inner.clone())
     };
 
-    let writer = RT.block_on(dataset.mem_wal_writer(uuid, writer_config))?;
+    let writer = block_on(dataset.mem_wal_writer(uuid, writer_config))?;
     let blocking = BlockingShardWriter {
         writer,
         shard_id: uuid,
@@ -176,7 +177,66 @@ fn inner_put(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> 
 
     let guard =
         unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
-    RT.block_on(guard.writer.put(batches))?;
+    block_on(guard.writer.put(batches))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativeDelete(
+    mut env: JNIEnv,
+    this: JObject,
+    stream_addr: jlong,
+) {
+    ok_or_throw_without_return!(env, inner_delete(&mut env, this, stream_addr));
+}
+
+fn inner_delete(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> {
+    let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
+    let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
+    if batches.is_empty() {
+        return Ok(());
+    }
+
+    let guard =
+        unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
+    block_on(guard.writer.delete(batches))?;
+    Ok(())
+}
+
+/// Test-support: write a primary-key dedup sidecar (`_pk_index/`) for an
+/// SSTable dataset already staged at `gen_path`, mirroring what
+/// production flush emits. Lets Java tests stage a *faithful* SSTable
+/// (dataset + sidecar); production always writes the sidecar during
+/// flush, so a dataset-without-sidecar is not a state the system produces.
+/// Mirrors the Python `_write_pk_sidecar` binding.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_memwal_MemWalTest_nativeWritePkSidecar(
+    mut env: JNIEnv,
+    _class: JClass,
+    gen_path: JString,
+    stream_addr: jlong,
+    pk_columns: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_write_pk_sidecar(&mut env, gen_path, stream_addr, pk_columns)
+    );
+}
+
+fn inner_write_pk_sidecar(
+    env: &mut JNIEnv,
+    gen_path: JString,
+    stream_addr: jlong,
+    pk_columns: JObject,
+) -> Result<()> {
+    let gen_path: String = env.get_string(&gen_path)?.into();
+    let pk_columns = env.get_strings(&pk_columns)?;
+    let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
+    let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
+    let pk_refs: Vec<&str> = pk_columns.iter().map(String::as_str).collect();
+    block_on(write_pk_sidecar(&gen_path, &batches, &pk_refs))?;
     Ok(())
 }
 
@@ -212,12 +272,16 @@ fn inner_memtable_stats<'local>(
     env: &mut JNIEnv<'local>,
     this: JObject<'local>,
 ) -> Result<JObject<'local>> {
-    let stats = {
+    let (stats, memory) = {
         let guard =
             unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
-        RT.block_on(guard.writer.memtable_stats())?
+        // Byte totals live on `memory()` now, not on `MemTableStats`.
+        (
+            block_on(guard.writer.memtable_stats())?,
+            guard.writer.memory(),
+        )
     };
-    memtable_stats_to_java(env, &stats)
+    memtable_stats_to_java(env, &stats, &memory)
 }
 
 #[unsafe(no_mangle)]
@@ -232,6 +296,8 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativeLsmScanner<'local
     )
 }
 
+/// Build an LSM scanner over `shard_snapshots` plus this writer's own snapshot
+/// and in-memory memtables.
 fn inner_writer_lsm_scanner<'local>(
     env: &mut JNIEnv<'local>,
     this: JObject<'local>,
@@ -239,16 +305,15 @@ fn inner_writer_lsm_scanner<'local>(
 ) -> Result<JObject<'local>> {
     let mut snapshots = read_shard_snapshots(env, &shard_snapshots)?;
 
-    let (in_memory_memtables, writer_snapshot, dataset, shard_id, pk_columns) = {
+    let (in_memory_memtables, writer_snapshot, dataset, shard_id, pk_columns, dir_id) = {
         let guard =
             unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
         let pk_columns = get_pk_columns(&guard.dataset)?;
         // Capture the active memtable *and* any frozen-awaiting-flush memtables
         // so a concurrent flush rollover cannot hide acknowledged writes from
         // this read-your-writes scanner.
-        let in_memory_memtables = RT.block_on(guard.writer.in_memory_memtable_refs())?;
-        let writer_snapshot = RT
-            .block_on(guard.writer.manifest())?
+        let in_memory_memtables = block_on(guard.writer.in_memory_memtable_refs())?;
+        let writer_snapshot = block_on(guard.writer.manifest())?
             .map(shard_snapshot_from_manifest)
             .unwrap_or_else(|| ShardSnapshot::new(guard.shard_id));
         (
@@ -257,6 +322,7 @@ fn inner_writer_lsm_scanner<'local>(
             guard.dataset.clone(),
             guard.shard_id,
             pk_columns,
+            guard.writer.config().dir_id.clone(),
         )
     };
 
@@ -264,6 +330,7 @@ fn inner_writer_lsm_scanner<'local>(
     snapshots.push(writer_snapshot);
 
     let scanner = LsmScanner::new(dataset, snapshots, pk_columns)
+        .with_mem_wal_dir_id(dir_id)
         .with_in_memory_memtables(shard_id, in_memory_memtables);
     attach_lsm_scanner(env, scanner)
 }
@@ -279,7 +346,7 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_releaseNativeShardWrite
 
 fn inner_release_shard_writer(env: &mut JNIEnv, this: JObject) -> Result<()> {
     let blocking: BlockingShardWriter = unsafe { env.take_rust_field(&this, NATIVE_SHARD_WRITER) }?;
-    RT.block_on(blocking.writer.close())?;
+    block_on(blocking.writer.close())?;
     Ok(())
 }
 
@@ -300,6 +367,7 @@ pub extern "system" fn Java_org_lance_memwal_LsmScanner_createFromSnapshots<'loc
     )
 }
 
+/// Build an LSM scanner over `dataset` and `shard_snapshots`.
 fn inner_lsm_scanner_from_snapshots<'local>(
     env: &mut JNIEnv<'local>,
     dataset: JObject<'local>,
@@ -312,8 +380,15 @@ fn inner_lsm_scanner_from_snapshots<'local>(
         Arc::new(guard.inner.clone())
     };
     let pk_columns = get_pk_columns(&dataset)?;
-    let scanner = LsmScanner::new(dataset, snapshots, pk_columns);
+    let dir_id = mem_wal_dir_id(&dataset)?;
+    let scanner = LsmScanner::new(dataset, snapshots, pk_columns).with_mem_wal_dir_id(dir_id);
     attach_lsm_scanner(env, scanner)
+}
+
+/// The dataset's MemWAL `dir_id`; empty when it has no MemWAL.
+fn mem_wal_dir_id(dataset: &LanceDataset) -> Result<String> {
+    let details = block_on(dataset.mem_wal_index_details())?;
+    Ok(details.map(|details| details.dir_id).unwrap_or_default())
 }
 
 fn attach_lsm_scanner<'local>(
@@ -361,7 +436,7 @@ fn inner_scanner_project(env: &mut JNIEnv, this: JObject, columns: JObject) -> R
     let columns = env.get_strings(&columns)?;
     with_lsm_scanner(env, &this, |scanner| {
         let cols: Vec<&str> = columns.iter().map(String::as_str).collect();
-        Ok(scanner.project(&cols))
+        Ok(scanner.project(&cols)?)
     })
 }
 
@@ -383,7 +458,7 @@ fn inner_scanner_filter(env: &mut JNIEnv, this: JObject, expr: JString) -> Resul
 pub extern "system" fn Java_org_lance_memwal_LsmScanner_nativeLimit(
     mut env: JNIEnv,
     this: JObject,
-    limit: jlong,
+    limit: JObject,
     offset: JObject,
 ) {
     ok_or_throw_without_return!(env, inner_scanner_limit(&mut env, this, limit, offset));
@@ -392,13 +467,12 @@ pub extern "system" fn Java_org_lance_memwal_LsmScanner_nativeLimit(
 fn inner_scanner_limit(
     env: &mut JNIEnv,
     this: JObject,
-    limit: jlong,
+    limit: JObject,
     offset: JObject,
 ) -> Result<()> {
-    let offset = env.get_u64_opt(&offset)?.map(|v| v as usize);
-    with_lsm_scanner(env, &this, |scanner| {
-        Ok(scanner.limit(limit as usize, offset))
-    })
+    let limit = env.get_u64_opt(&limit)?.map(|v| v as i64);
+    let offset = env.get_u64_opt(&offset)?.map(|v| v as i64);
+    with_lsm_scanner(env, &this, |scanner| Ok(scanner.limit(limit, offset)?))
 }
 
 #[unsafe(no_mangle)]
@@ -439,7 +513,7 @@ fn inner_scanner_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong
         let scanner = guard.inner.as_ref().ok_or_else(|| {
             Error::runtime_error("LsmScanner is no longer usable because an earlier builder call (e.g. filter) failed; create a new scanner".to_string())
         })?;
-        RT.block_on(scanner.try_into_stream())?
+        block_on(scanner.try_into_stream())?
     };
     let ffi_stream =
         to_ffi_arrow_array_stream(DatasetRecordBatchStream::new(stream), RT.handle().clone())?;
@@ -462,7 +536,7 @@ fn inner_scanner_count_rows(env: &mut JNIEnv, this: JObject) -> Result<u64> {
         .inner
         .as_ref()
         .ok_or_else(|| Error::runtime_error("LsmScanner is no longer usable because an earlier builder call (e.g. filter) failed; create a new scanner".to_string()))?;
-    Ok(RT.block_on(scanner.count_rows())?)
+    Ok(block_on(scanner.count_rows())?)
 }
 
 #[unsafe(no_mangle)]
@@ -589,12 +663,11 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
         guard.plan.clone()
     };
     let schema = plan.schema();
-    let batches = RT
-        .block_on(async move {
-            let ctx = SessionContext::new();
-            collect(plan, ctx.task_ctx()).await
-        })
-        .map_err(|e| Error::io_error(format!("Plan execution failed: {}", e)))?;
+    let batches = block_on(async move {
+        let ctx = SessionContext::new();
+        collect(plan, ctx.task_ctx()).await
+    })
+    .map_err(|e| Error::io_error(format!("Plan execution failed: {}", e)))?;
 
     let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
         batches.into_iter().map(Ok),
@@ -694,6 +767,7 @@ pub extern "system" fn Java_org_lance_memwal_LsmPointLookupPlanner_nativeCreate(
     );
 }
 
+/// Build a point-lookup planner over `shard_snapshots` and attach it to `this`.
 fn inner_create_lookup_planner(
     env: &mut JNIEnv,
     this: JObject,
@@ -713,8 +787,14 @@ fn inner_create_lookup_planner(
         None => get_pk_columns(&dataset)?,
     };
     let base_schema = Arc::new(ArrowSchema::from(dataset.schema()));
-    let collector = LsmDataSourceCollector::new(dataset, snapshots);
-    let planner = LsmPointLookupPlanner::new(collector, pk_columns.clone(), base_schema.clone());
+    // A flushed generation stores the names it was written with, so the planner
+    // resolves its columns by id; `base_schema` carries none. Built before the
+    // collector takes the dataset.
+    let identity_schema = Arc::new(arrow_schema_with_field_ids(dataset.schema()));
+    let collector = LsmDataSourceCollector::new(dataset.clone(), snapshots)
+        .with_mem_wal_dir_id(mem_wal_dir_id(&dataset)?);
+    let planner = LsmPointLookupPlanner::new(collector, pk_columns.clone(), base_schema.clone())?
+        .with_identity_schema(identity_schema);
 
     let blocking = BlockingLsmPointLookupPlanner {
         planner,
@@ -754,7 +834,7 @@ fn inner_plan_lookup<'local>(
             env.get_rust_field::<_, _, BlockingLsmPointLookupPlanner>(&this, NATIVE_LOOKUP_PLANNER)
         }?;
         let pk_values = scalar_values_from_pk_value(pk_value.as_ref(), &guard.pk_columns)?;
-        let plan = RT.block_on(guard.planner.plan_lookup(&pk_values, columns.as_deref()))?;
+        let plan = block_on(guard.planner.plan_lookup(&pk_values, columns.as_deref()))?;
         (plan, guard.dataset_schema.clone())
     };
     attach_execution_plan(env, plan, dataset_schema)
@@ -788,6 +868,7 @@ pub extern "system" fn Java_org_lance_memwal_LsmVectorSearchPlanner_nativeCreate
     vector_column: JString,
     pk_columns: JObject,
     distance_type: JObject,
+    filter: JObject,
 ) {
     ok_or_throw_without_return!(
         env,
@@ -799,10 +880,12 @@ pub extern "system" fn Java_org_lance_memwal_LsmVectorSearchPlanner_nativeCreate
             vector_column,
             pk_columns,
             distance_type,
+            filter,
         )
     );
 }
 
+/// Build a vector-search planner over `shard_snapshots` and attach it to `this`.
 #[allow(clippy::too_many_arguments)]
 fn inner_create_vector_planner(
     env: &mut JNIEnv,
@@ -812,11 +895,13 @@ fn inner_create_vector_planner(
     vector_column: JString,
     pk_columns: JObject,
     distance_type: JObject,
+    filter: JObject,
 ) -> Result<()> {
     let snapshots = read_shard_snapshots(env, &shard_snapshots)?;
     let vector_column: String = env.get_string(&vector_column)?.into();
     let pk_columns = env.get_strings_opt(&pk_columns)?;
     let distance_type = env.get_string_opt(&distance_type)?;
+    let filter = env.get_string_opt(&filter)?;
     let dataset = {
         let guard =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(&dataset, NATIVE_DATASET) }?;
@@ -827,18 +912,29 @@ fn inner_create_vector_planner(
         None => get_pk_columns(&dataset)?,
     };
     let base_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    // See the point-lookup planner: a rename moves a name and keeps the id.
+    let identity_schema = Arc::new(arrow_schema_with_field_ids(dataset.schema()));
     let dist_type = parse_distance_type(distance_type.as_deref().unwrap_or("l2"))?;
     let vector_dim = get_vector_dim(&dataset, &vector_column)?;
+    let filter = filter
+        .as_deref()
+        .map(|filter| parse_lsm_filter_expr(base_schema.as_ref(), filter).map_err(Error::from))
+        .transpose()?;
 
-    let collector = LsmDataSourceCollector::new(dataset.clone(), snapshots);
-    let planner = LsmVectorSearchPlanner::new(
+    let collector = LsmDataSourceCollector::new(dataset.clone(), snapshots)
+        .with_mem_wal_dir_id(mem_wal_dir_id(&dataset)?);
+    let mut planner = LsmVectorSearchPlanner::new(
         collector,
         pk_columns,
         base_schema.clone(),
         vector_column,
         dist_type,
     )
+    .with_identity_schema(identity_schema)
     .with_dataset(dataset);
+    if let Some(filter) = filter {
+        planner = planner.with_filter(Some(filter));
+    }
 
     let blocking = BlockingLsmVectorSearchPlanner {
         planner,
@@ -914,7 +1010,7 @@ fn inner_plan_search<'local>(
             Arc::new(float32_array.clone()),
             None,
         )?;
-        let plan = RT.block_on(guard.planner.plan_search(
+        let plan = block_on(guard.planner.plan_search(
             &fsl,
             k as usize,
             nprobes as usize,
@@ -956,10 +1052,10 @@ pub extern "system" fn Java_org_lance_Dataset_nativeInitializeMemWal(
 }
 
 fn inner_initialize_mem_wal(env: &mut JNIEnv, jdataset: JObject, params: JObject) -> Result<()> {
-    let maintained_list = env
-        .call_method(&params, "maintainedIndexes", "()Ljava/util/List;", &[])?
-        .l()?;
-    let maintained_indexes = env.get_strings(&maintained_list)?;
+    let maintained_indexes =
+        env.get_optional_from_method(&params, "maintainedIndexes", |env, list| {
+            env.get_strings(&list)
+        })?;
     let bucket_column = env.get_optional_string_from_method(&params, "bucketColumn")?;
     let num_buckets = env.get_optional_u32_from_method(&params, "numBuckets")?;
     let identity_column = env.get_optional_string_from_method(&params, "identityColumn")?;
@@ -998,11 +1094,15 @@ fn inner_initialize_mem_wal(env: &mut JNIEnv, jdataset: JObject, params: JObject
     } else if unsharded {
         builder = builder.unsharded();
     }
-    builder = builder.maintained_indexes(maintained_indexes);
+    // Flattening an absent list to an empty one here would ask for no index
+    // at all rather than every one.
+    if let Some(maintained_indexes) = maintained_indexes {
+        builder = builder.maintained_indexes(maintained_indexes);
+    }
     if let Some(config) = writer_config {
         builder = builder.writer_config_defaults(config);
     }
-    RT.block_on(builder.execute())?;
+    block_on(builder.execute())?;
     Ok(())
 }
 
@@ -1021,7 +1121,7 @@ fn inner_mem_wal_index_details<'local>(
     let details = {
         let guard =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(&jdataset, NATIVE_DATASET) }?;
-        RT.block_on(guard.inner.mem_wal_index_details())?
+        block_on(guard.inner.mem_wal_index_details())?
     };
     match details {
         Some(details) => index_details_to_java(env, &details),
@@ -1049,13 +1149,13 @@ fn read_shard_snapshots(env: &mut JNIEnv, list_obj: &JObject) -> Result<Vec<Shar
             .with_spec_id(spec_id)
             .with_current_generation(current_generation);
 
-        let flushed_list = env
-            .call_method(&obj, "flushedGenerations", "()Ljava/util/List;", &[])?
+        let sstable_list = env
+            .call_method(&obj, "sstables", "()Ljava/util/List;", &[])?
             .l()?;
-        for flushed in import_vec(env, &flushed_list)? {
-            let generation = env.get_u64_from_method(&flushed, "generation")?;
-            let path = env.get_string_from_method(&flushed, "path")?;
-            snapshot = snapshot.with_flushed_generation(generation, path);
+        for sstable in import_vec(env, &sstable_list)? {
+            let generation = env.get_u64_from_method(&sstable, "generation")?;
+            let path = env.get_string_from_method(&sstable, "path")?;
+            snapshot = snapshot.with_sstable(generation, path);
         }
         Ok(snapshot)
     })
@@ -1067,12 +1167,12 @@ fn shard_snapshot_from_manifest(manifest: ShardManifest) -> ShardSnapshot {
         shard_id: manifest.shard_id,
         spec_id: manifest.shard_spec_id,
         current_generation: manifest.current_generation,
-        flushed_generations: manifest
-            .flushed_generations
+        sstables: manifest
+            .sstables
             .into_iter()
-            .map(|generation| FlushedGeneration {
-                generation: generation.generation,
-                path: generation.path,
+            .map(|sstable| SsTable {
+                generation: sstable.generation,
+                path: sstable.path,
             })
             .collect(),
     }
@@ -1195,9 +1295,6 @@ fn build_writer_config(env: &mut JNIEnv, config: &JObject) -> Result<ShardWriter
     if let Some(v) = read_optional_bool(env, config, "durableWrite")? {
         writer_config = writer_config.with_durable_write(v);
     }
-    if let Some(v) = read_optional_bool(env, config, "syncIndexedWrite")? {
-        writer_config = writer_config.with_sync_indexed_write(v);
-    }
     if let Some(v) = read_optional_u64(env, config, "maxWalBufferSize")? {
         writer_config = writer_config.with_max_wal_buffer_size(v as usize);
     }
@@ -1218,12 +1315,6 @@ fn build_writer_config(env: &mut JNIEnv, config: &JObject) -> Result<ShardWriter
     }
     if let Some(v) = read_optional_u64(env, config, "manifestScanBatchSize")? {
         writer_config = writer_config.with_manifest_scan_batch_size(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "asyncIndexBufferRows")? {
-        writer_config = writer_config.with_async_index_buffer_rows(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "asyncIndexIntervalMs")? {
-        writer_config = writer_config.with_async_index_interval(Duration::from_millis(v));
     }
     if let Some(v) = read_optional_u64(env, config, "backpressureLogIntervalMs")? {
         writer_config = writer_config.with_backpressure_log_interval(Duration::from_millis(v));
@@ -1282,7 +1373,7 @@ fn write_stats_to_java<'a>(
 ) -> Result<JObject<'a>> {
     Ok(env.new_object(
         "org/lance/memwal/WriteStats",
-        "(JJJJJJJJ)V",
+        "(JJJJJJJJJ)V",
         &[
             JValueGen::Long(stats.put_count as i64),
             JValueGen::Long(stats.put_time.as_millis() as i64),
@@ -1292,30 +1383,38 @@ fn write_stats_to_java<'a>(
             JValueGen::Long(stats.memtable_flush_count as i64),
             JValueGen::Long(stats.memtable_flush_rows as i64),
             JValueGen::Long(stats.memtable_flush_time.as_millis() as i64),
+            JValueGen::Long(stats.memtable_flush_failures as i64),
         ],
     )?)
 }
 
-fn memtable_stats_to_java<'a>(env: &mut JNIEnv<'a>, stats: &MemTableStats) -> Result<JObject<'a>> {
+fn memtable_stats_to_java<'a>(
+    env: &mut JNIEnv<'a>,
+    stats: &MemTableStats,
+    memory: &ShardMemory,
+) -> Result<JObject<'a>> {
     let max_buffered = box_u64_opt(env, stats.max_buffered_batch_position)?;
-    let max_flushed = box_u64_opt(env, stats.max_flushed_batch_position)?;
     let pending_start = box_u64_opt(env, stats.pending_wal_start_batch_position)?;
     let pending_end = box_u64_opt(env, stats.pending_wal_end_batch_position)?;
     Ok(env.new_object(
         "org/lance/memwal/MemTableStats",
-        "(JJJJLjava/lang/Long;Ljava/lang/Long;Ljava/lang/Long;Ljava/lang/Long;JJJ)V",
+        "(JJJJLjava/lang/Long;JJLjava/lang/Long;Ljava/lang/Long;JJJJJJ)V",
         &[
             JValueGen::Long(stats.row_count as i64),
             JValueGen::Long(stats.batch_count as i64),
-            JValueGen::Long(stats.estimated_size as i64),
+            JValueGen::Long(memory.row_bytes() as i64),
             JValueGen::Long(stats.generation as i64),
             JValueGen::Object(&max_buffered),
-            JValueGen::Object(&max_flushed),
+            JValueGen::Long(stats.durable_batch_count as i64),
+            JValueGen::Long(stats.global_offset as i64),
             JValueGen::Object(&pending_start),
             JValueGen::Object(&pending_end),
             JValueGen::Long(stats.pending_wal_batch_count as i64),
             JValueGen::Long(stats.pending_wal_row_count as i64),
             JValueGen::Long(stats.pending_wal_estimated_bytes as i64),
+            JValueGen::Long(memory.index_bytes() as i64),
+            JValueGen::Long(memory.grace_bytes() as i64),
+            JValueGen::Long(memory.retained_bytes() as i64),
         ],
     )?)
 }
@@ -1327,6 +1426,7 @@ fn box_u64_opt<'a>(env: &mut JNIEnv<'a>, value: Option<usize>) -> Result<JObject
     }
 }
 
+/// Convert `details` to a Java `MemWalIndexDetails`.
 fn index_details_to_java<'a>(
     env: &mut JNIEnv<'a>,
     details: &MemWalIndexDetails,
@@ -1345,14 +1445,17 @@ fn index_details_to_java<'a>(
         )?;
     }
 
+    let dir_id = env.new_string(&details.dir_id)?;
     Ok(env.new_object(
         "org/lance/memwal/MemWalIndexDetails",
-        "(JLjava/util/List;Ljava/util/Map;Ljava/util/List;)V",
+        "(JLjava/util/List;ZLjava/util/Map;Ljava/util/List;Ljava/lang/String;)V",
         &[
             JValueGen::Long(details.num_shards as i64),
             JValueGen::Object(&maintained_indexes),
+            JValueGen::Bool(u8::from(details.maintain_all_indexes)),
             JValueGen::Object(&writer_config_defaults),
             JValueGen::Object(&sharding_specs),
+            JValueGen::Object(&dir_id),
         ],
     )?)
 }

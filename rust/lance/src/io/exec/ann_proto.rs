@@ -16,10 +16,12 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema as ArrowSchema};
 use lance_core::{Error, Result};
 use lance_index::pb as index_pb;
-use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, Query};
+use lance_index::vector::segment_ef::{SegmentEfParams, SegmentEfPolicy};
+use lance_index::vector::{ApproxMode, DEFAULT_QUERY_PARALLELISM, Query, RqGraphScoring};
 use lance_linalg::distance::DistanceType;
 use lance_table::format::IndexMetadata;
 use lance_table::format::pb as table_pb;
+use uuid::Uuid;
 
 use crate::Dataset;
 use crate::pb;
@@ -79,7 +81,41 @@ fn query_vector_from_ipc_bytes(bytes: &[u8]) -> Result<arrow_array::ArrayRef> {
     Ok(batches[0].column(0).clone())
 }
 
+fn approx_mode_to_proto(mode: ApproxMode) -> pb::VectorApproxMode {
+    match mode {
+        ApproxMode::Fast => pb::VectorApproxMode::Fast,
+        ApproxMode::Normal => pb::VectorApproxMode::Normal,
+        ApproxMode::Accurate => pb::VectorApproxMode::Accurate,
+    }
+}
+
+fn approx_mode_from_proto(value: i32) -> ApproxMode {
+    match pb::VectorApproxMode::try_from(value).unwrap_or(pb::VectorApproxMode::Normal) {
+        pb::VectorApproxMode::Fast => ApproxMode::Fast,
+        pb::VectorApproxMode::Normal => ApproxMode::Normal,
+        pb::VectorApproxMode::Accurate => ApproxMode::Accurate,
+    }
+}
+
+fn rq_graph_scoring_to_proto(scoring: RqGraphScoring) -> pb::VectorRqGraphScoring {
+    match scoring {
+        RqGraphScoring::MultiBit => pb::VectorRqGraphScoring::MultiBit,
+        RqGraphScoring::OneBitRerank => pb::VectorRqGraphScoring::OneBitRerank,
+    }
+}
+
+fn rq_graph_scoring_from_proto(value: i32) -> Result<RqGraphScoring> {
+    match pb::VectorRqGraphScoring::try_from(value) {
+        Ok(pb::VectorRqGraphScoring::MultiBit) => Ok(RqGraphScoring::MultiBit),
+        Ok(pb::VectorRqGraphScoring::OneBitRerank) => Ok(RqGraphScoring::OneBitRerank),
+        Err(_) => Err(Error::internal(format!(
+            "Invalid VectorRqGraphScoring value: {value}"
+        ))),
+    }
+}
+
 pub fn query_to_proto(query: &Query) -> Result<pb::VectorQueryProto> {
+    query.validate_search_effort()?;
     let query_vector_arrow_ipc = query_vector_to_ipc_bytes(query.key.as_ref())?;
 
     let metric_type = query
@@ -94,13 +130,67 @@ pub fn query_to_proto(query: &Query) -> Result<pb::VectorQueryProto> {
         upper_bound: query.upper_bound,
         minimum_nprobes: Some(query.minimum_nprobes as u32),
         maximum_nprobes: query.maximum_nprobes.map(|n| n as u32),
+        search_effort: (query.search_effort != 0.5).then_some(query.search_effort),
         ef: query.ef.map(|n| n as u32),
         refine_factor: query.refine_factor,
         metric_type,
         use_index: query.use_index,
         dist_q_c: Some(query.dist_q_c),
         query_parallelism: Some(query.query_parallelism),
+        approx_mode: approx_mode_to_proto(query.approx_mode) as i32,
+        rq_graph_scoring: rq_graph_scoring_to_proto(query.rq_graph_scoring) as i32,
+        // No planner narrows the covering projection yet, so this is always absent:
+        // "materialize every covering column declared". See `CoveringProjection`.
+        covering_projection: None,
+        segment_ef: Some(segment_ef_to_proto(&query.segment_ef)),
     })
+}
+
+fn segment_ef_to_proto(params: &SegmentEfParams) -> pb::SegmentEfProto {
+    let (policy, divisor, multiplier) = match params.policy {
+        SegmentEfPolicy::Uniform => (pb::SegmentEfPolicyKind::Uniform, 0, 0.0),
+        SegmentEfPolicy::Capped { divisor } => {
+            (pb::SegmentEfPolicyKind::Capped, divisor as u32, 0.0)
+        }
+        SegmentEfPolicy::Proportional { multiplier } => {
+            (pb::SegmentEfPolicyKind::Proportional, 0, multiplier)
+        }
+    };
+    pb::SegmentEfProto {
+        policy: policy as i32,
+        divisor,
+        multiplier,
+        floor: params.floor as u32,
+        scale_floor_by_dead: params.scale_floor_by_dead,
+    }
+}
+
+fn segment_ef_from_proto(proto: Option<pb::SegmentEfProto>) -> Result<SegmentEfParams> {
+    let Some(proto) = proto else {
+        return Ok(SegmentEfParams::default());
+    };
+    let policy = match pb::SegmentEfPolicyKind::try_from(proto.policy) {
+        Ok(pb::SegmentEfPolicyKind::Uniform) => SegmentEfPolicy::Uniform,
+        Ok(pb::SegmentEfPolicyKind::Capped) => SegmentEfPolicy::Capped {
+            divisor: proto.divisor as usize,
+        },
+        Ok(pb::SegmentEfPolicyKind::Proportional) => SegmentEfPolicy::Proportional {
+            multiplier: proto.multiplier,
+        },
+        Err(_) => {
+            return Err(Error::invalid_input(format!(
+                "invalid SegmentEfPolicyKind value: {}",
+                proto.policy
+            )));
+        }
+    };
+    let params = SegmentEfParams {
+        policy,
+        floor: proto.floor as usize,
+        scale_floor_by_dead: proto.scale_floor_by_dead,
+    };
+    params.validate()?;
+    Ok(params)
 }
 
 pub fn query_from_proto(proto: pb::VectorQueryProto) -> Result<Query> {
@@ -115,7 +205,7 @@ pub fn query_from_proto(proto: pb::VectorQueryProto) -> Result<Query> {
         })
         .transpose()?;
 
-    Ok(Query {
+    let query = Query {
         column: proto.column,
         key,
         k: proto.k as usize,
@@ -123,13 +213,19 @@ pub fn query_from_proto(proto: pb::VectorQueryProto) -> Result<Query> {
         upper_bound: proto.upper_bound,
         minimum_nprobes: proto.minimum_nprobes.unwrap_or(1) as usize,
         maximum_nprobes: proto.maximum_nprobes.map(|n| n as usize),
+        search_effort: proto.search_effort.unwrap_or(0.5),
         ef: proto.ef.map(|n| n as usize),
         refine_factor: proto.refine_factor,
         metric_type,
         use_index: proto.use_index,
         query_parallelism: proto.query_parallelism.unwrap_or(DEFAULT_QUERY_PARALLELISM),
         dist_q_c: proto.dist_q_c.unwrap_or(0.0),
-    })
+        approx_mode: approx_mode_from_proto(proto.approx_mode),
+        segment_ef: segment_ef_from_proto(proto.segment_ef)?,
+        rq_graph_scoring: rq_graph_scoring_from_proto(proto.rq_graph_scoring)?,
+    };
+    query.validate_search_effort()?;
+    Ok(query)
 }
 
 // =============================================================================
@@ -146,7 +242,7 @@ pub async fn ann_ivf_partition_exec_to_proto(
     Ok(pb::AnnIvfPartitionExecProto {
         query: Some(query),
         table: Some(table),
-        index_uuids: exec.index_uuids.clone(),
+        index_uuids: exec.index_uuids.iter().map(Uuid::to_string).collect(),
     })
 }
 
@@ -168,7 +264,17 @@ pub async fn ann_ivf_partition_exec_from_proto(
         ));
     }
 
-    ANNIvfPartitionExec::try_new(dataset, proto.index_uuids, query)
+    let index_uuids: Vec<Uuid> = proto
+        .index_uuids
+        .iter()
+        .map(|s| Uuid::parse_str(s))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| {
+            Error::invalid_input_source(
+                format!("Invalid UUID in AnnIvfPartitionExecProto: {e}").into(),
+            )
+        })?;
+    ANNIvfPartitionExec::try_new(dataset, index_uuids, query)
 }
 
 // =============================================================================
@@ -307,8 +413,8 @@ mod tests {
         assert_eq!(arr.len(), back.len());
     }
 
-    #[test]
-    fn test_query_roundtrip() {
+    #[rstest::rstest]
+    fn test_query_roundtrip(#[values(0.0, 0.25, 0.5, 0.75, 1.0)] effort: f64) {
         let key: ArrayRef = Arc::new(Float32Array::from(vec![0.1, 0.2, 0.3]));
         let query = Query {
             column: "vector".to_string(),
@@ -318,15 +424,20 @@ mod tests {
             upper_bound: Some(1.5),
             minimum_nprobes: 4,
             maximum_nprobes: Some(16),
+            search_effort: effort,
             ef: Some(64),
             refine_factor: Some(2),
             metric_type: Some(DistanceType::Cosine),
             use_index: true,
             query_parallelism: -1,
             dist_q_c: 0.42,
+            approx_mode: ApproxMode::Accurate,
+            segment_ef: Default::default(),
+            rq_graph_scoring: RqGraphScoring::OneBitRerank,
         };
 
         let proto = query_to_proto(&query).unwrap();
+        assert_eq!(proto.search_effort, (effort != 0.5).then_some(effort));
         let back = query_from_proto(proto).unwrap();
 
         assert_eq!(query.column, back.column);
@@ -335,14 +446,60 @@ mod tests {
         assert_eq!(query.upper_bound, back.upper_bound);
         assert_eq!(query.minimum_nprobes, back.minimum_nprobes);
         assert_eq!(query.maximum_nprobes, back.maximum_nprobes);
+        assert_eq!(query.search_effort, back.search_effort);
         assert_eq!(query.ef, back.ef);
         assert_eq!(query.refine_factor, back.refine_factor);
         assert_eq!(query.metric_type, back.metric_type);
         assert_eq!(query.use_index, back.use_index);
         assert_eq!(query.query_parallelism, back.query_parallelism);
         assert_eq!(query.dist_q_c, back.dist_q_c);
+        assert_eq!(query.approx_mode, back.approx_mode);
+        assert_eq!(query.rq_graph_scoring, back.rq_graph_scoring);
         assert_eq!(query.key.len(), back.key.len());
         assert_eq!(query.key.data_type(), back.key.data_type());
+    }
+
+    #[rstest::rstest]
+    #[case::uniform(SegmentEfPolicy::Uniform)]
+    #[case::capped(SegmentEfPolicy::Capped { divisor: 4 })]
+    #[case::proportional(SegmentEfPolicy::Proportional { multiplier: 4.0 })]
+    fn test_segment_ef_roundtrip(#[case] policy: SegmentEfPolicy) {
+        let params = SegmentEfParams {
+            policy,
+            floor: 48,
+            scale_floor_by_dead: true,
+        };
+        let back = segment_ef_from_proto(Some(segment_ef_to_proto(&params))).unwrap();
+        assert_eq!(back, params);
+    }
+
+    #[test]
+    fn test_segment_ef_from_proto_defaults_and_rejects() {
+        // A producer that predates the field keeps searching every segment
+        // with its explicit ef.
+        assert_eq!(
+            segment_ef_from_proto(None).unwrap().policy,
+            SegmentEfPolicy::Uniform
+        );
+
+        let invalid = pb::SegmentEfProto {
+            policy: pb::SegmentEfPolicyKind::Capped as i32,
+            divisor: 0,
+            ..Default::default()
+        };
+        let error = segment_ef_from_proto(Some(invalid)).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("divisor"), "{error}");
+
+        let unknown = pb::SegmentEfProto {
+            policy: 7,
+            ..Default::default()
+        };
+        let error = segment_ef_from_proto(Some(unknown)).unwrap_err();
+        assert!(
+            error.to_string().contains("SegmentEfPolicyKind value: 7"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -356,18 +513,49 @@ mod tests {
             upper_bound: None,
             minimum_nprobes: 1,
             maximum_nprobes: None,
+            search_effort: 0.5,
             ef: None,
             refine_factor: None,
             metric_type: None,
             use_index: false,
             query_parallelism: DEFAULT_QUERY_PARALLELISM,
             dist_q_c: 0.0,
+            approx_mode: ApproxMode::Normal,
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
         };
 
         let proto = query_to_proto(&query).unwrap();
         let back = query_from_proto(proto).unwrap();
         assert!(back.metric_type.is_none());
         assert!(!back.use_index);
+        assert_eq!(back.approx_mode, ApproxMode::Normal);
+        assert_eq!(back.rq_graph_scoring, RqGraphScoring::MultiBit);
+        assert_eq!(back.search_effort, 0.5);
+
+        let mut proto = query_to_proto(&query).unwrap();
+        proto.rq_graph_scoring = i32::MAX;
+        let error = query_from_proto(proto).unwrap_err();
+        assert!(error.to_string().contains("VectorRqGraphScoring"));
+
+        for effort in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut proto = query_to_proto(&query).unwrap();
+            proto.search_effort = Some(effort);
+            let error = query_from_proto(proto).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("search_effort"));
+        }
+        let mut proto = query_to_proto(&query).unwrap();
+        proto.maximum_nprobes = proto.minimum_nprobes;
+        proto.search_effort = Some(0.75);
+        let back = query_from_proto(proto).unwrap();
+        assert_eq!(back.search_effort, 0.75);
+        assert_eq!(back.maximum_nprobes, Some(back.minimum_nprobes));
+
+        let mut proto = query_to_proto(&query).unwrap();
+        proto.approx_mode = i32::MAX;
+        let back = query_from_proto(proto).unwrap();
+        assert_eq!(back.approx_mode, ApproxMode::Normal);
     }
 
     async fn make_vector_dataset() -> (Arc<Dataset>, tempfile::TempDir) {
@@ -427,17 +615,21 @@ mod tests {
             upper_bound: None,
             minimum_nprobes: 2,
             maximum_nprobes: Some(4),
+            search_effort: 0.5,
             ef: None,
             refine_factor: Some(2),
             metric_type: Some(DistanceType::L2),
             use_index: true,
             query_parallelism: DEFAULT_QUERY_PARALLELISM,
             dist_q_c: 0.0,
+            approx_mode: ApproxMode::Normal,
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
         };
 
         let exec = ANNIvfPartitionExec::try_new(
             dataset.clone(),
-            indices.iter().map(|idx| idx.uuid.to_string()).collect(),
+            indices.iter().map(|idx| idx.uuid).collect(),
             query,
         )
         .unwrap();
@@ -474,12 +666,16 @@ mod tests {
             upper_bound: None,
             minimum_nprobes: 2,
             maximum_nprobes: Some(4),
+            search_effort: 0.5,
             ef: None,
             refine_factor: Some(2),
             metric_type: Some(DistanceType::L2),
             use_index: true,
             query_parallelism: DEFAULT_QUERY_PARALLELISM,
             dist_q_c: 0.0,
+            approx_mode: ApproxMode::Normal,
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
         };
 
         // Use a TestMemoryExec as a mock input child (provides the KNN_PARTITION_SCHEMA)
@@ -537,12 +733,16 @@ mod tests {
             upper_bound: None,
             minimum_nprobes: 2,
             maximum_nprobes: None,
+            search_effort: 0.5,
             ef: None,
             refine_factor: None,
             metric_type: Some(DistanceType::L2),
             use_index: true,
             query_parallelism: DEFAULT_QUERY_PARALLELISM,
             dist_q_c: 0.0,
+            approx_mode: ApproxMode::Normal,
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
         };
         let input: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
             TestMemoryExec::try_new_exec(
@@ -606,12 +806,24 @@ mod tests {
     #[tokio::test]
     async fn test_sub_index_proto_roundtrip_scalar_index_query() {
         let (dataset, _dir) = make_indexed_dataset().await;
-        let scalar_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "result",
-            arrow_schema::DataType::Binary,
-            true,
-        )]));
-        let prefilter_plan = make_dummy_prefilter_plan(scalar_schema.clone());
+        let format = lance_select::result::IndexExprResultWireFormat::ThreeVariant;
+        let prefilter_plan: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
+            Arc::new(super::super::prefilter_union::PrefilterUnionExec::new(
+                dataset.clone(),
+                make_dummy_prefilter_plan(format.schema().clone()),
+                None,
+                dataset
+                    .fragments()
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect(),
+                dataset
+                    .fragments()
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect(),
+                format,
+            ));
         let exec = build_sub_index_exec(
             &dataset,
             PreFilterSource::ScalarIndexQuery(prefilter_plan.clone()),
@@ -635,7 +847,7 @@ mod tests {
             proto,
             Some(dataset.clone()),
             input,
-            Some(make_dummy_prefilter_plan(scalar_schema)),
+            Some(prefilter_plan.clone()),
         )
         .await
         .unwrap();
@@ -643,6 +855,9 @@ mod tests {
             back.prefilter_source(),
             PreFilterSource::ScalarIndexQuery(_)
         ));
+        if let PreFilterSource::ScalarIndexQuery(child) = back.prefilter_source() {
+            assert!(Arc::ptr_eq(child, &prefilter_plan));
+        }
     }
 
     #[tokio::test]

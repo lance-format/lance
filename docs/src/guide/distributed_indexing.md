@@ -18,9 +18,10 @@ write:
 3. Lance plans and builds index artifacts from the worker outputs supplied by the caller
 4. the built artifacts are committed into the dataset manifest
 
-For vector indices, the worker outputs are segments stored directly
-under `indices/<segment_uuid>/`. Lance can turn these outputs into one or more
-physical segments and then commit them as one logical index.
+For vector indices and segment-native scalar indices, the worker outputs are
+segments stored directly under `indices/<segment_uuid>/`. Lance can turn these
+outputs into one or more physical segments and then commit them as one logical
+index.
 
 ![Distributed Vector Segment Build](../images/distributed_vector_segment_build.svg)
 
@@ -81,7 +82,7 @@ launching workers and driving the overall workflow.
 
 ## Current Model
 
-The current model for distributed vector indexing has two layers of parallelism.
+The current model for distributed indexing has two layers of parallelism.
 
 ### Worker Build
 
@@ -91,6 +92,27 @@ First, multiple workers build segments in parallel:
    `create_index_builder(...).fragments(...).execute_uncommitted()`
    or Python `create_index_uncommitted(..., fragment_ids=...)`
 2. each worker writes one segment under `indices/<segment_uuid>/`
+
+### Worker Shuffle Memory
+
+Vector workers using the two-file IVF shuffler can set
+`LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES` to control the maximum allocated bytes
+retained for the shuffle offsets table. The default is `268435456` (256 MiB).
+Set it before starting the shuffle; reopened shuffle readers also use the setting.
+Values must be non-negative integers in bytes. `0` disables offset preloading;
+invalid values return an error.
+
+For example, allow up to 512 MiB per shuffle:
+
+```shell
+export LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES=536870912
+```
+
+When offsets fit, the reader can combine adjacent partitions into read windows.
+If the limit is exceeded or allocation fails, the reader uses offsets from disk
+and reads partitions individually. The limit applies to each shuffle, so memory
+use adds up across concurrent builds. It does not include decoded data, index
+construction, or other buffers, and it does not limit total process memory.
 
 ### Segment Merge
 
@@ -105,9 +127,56 @@ or merged into larger segments:
 
 Within a single commit, built segments must have disjoint fragment coverage.
 
+`merge_existing_index_segments(...)` currently supports vector, inverted,
+bitmap, BTree, and zone map segments. Other scalar index families can still
+commit multiple compatible segments directly when their build path supports
+fragment-scoped segments, but cannot be merged into a larger physical segment
+until they add a merge implementation.
+
+### Vector Model Scope
+
+Distributed vector builds support two model scopes.
+
+**Shared model artifacts**: the caller trains or provides IVF centroids once and
+passes the same artifacts to every worker. For IVF-PQ segments that should be
+physically mergeable, workers should also use the same PQ codebook. For IVF-RQ,
+they should use the same rotation model: pass one `rabitq_model` from
+`lance.lance.indices.build_rq_model` to every `create_index_uncommitted(...)`
+call (`RQBuildParams.Builder.setModel` in Java). Otherwise each IVF-RQ build
+draws its own random rotation, and merging the segments fails. This makes
+partition ids and quantizer state have the same meaning across segments.
+
+**Independent segment models**: each worker trains the IVF/PQ model for its own
+`fragment_ids`. The resulting segments can be committed together as one logical
+index without sharing centroids or codebooks.
+
+At query time, Lance searches each physical segment independently:
+
+1. Lance opens each segment by index UUID
+2. each segment ranks IVF partitions using its own centroids
+3. each segment searches the selected partitions using its own quantizer storage
+4. Lance merges the candidate rows from all segments by `_distance`
+
+Because partition ids are interpreted only within a segment during this fanout
+query path, independently trained committed segments can return valid results.
+For L2 and cosine IVF-PQ, each segment computes residuals against its own IVF
+centroid during both build and query, so distances remain estimates of the
+original query-to-vector metric.
+
+Each physical segment adds its own search work to every query, so many small
+segments are slower to query than one segment over the same rows. In a benchmark
+with 1M 128-dimensional vectors in 10 fragments (IVF-RQ, batched queries), 10
+unmerged segments took 2.2-2.7× as long to search as one index, and merging them
+brought search time back to within 2-11% of one index.
+
+Physical merge is a separate operation. It rewrites several segment artifacts
+into one artifact with one model metadata scope. Use shared compatible model
+artifacts for segments you plan to merge physically, or keep independently
+trained segments as separate physical segments.
+
 ## Internal Finalize Model
 
-Internally, Lance models distributed vector segment build as:
+Internally, Lance models distributed segment build as:
 
 1. **build** one uncommitted segment per worker
 2. **optionally merge** caller-defined groups of existing segments

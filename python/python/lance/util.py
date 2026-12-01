@@ -3,18 +3,32 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Iterator, Literal, Optional, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Iterable,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Union,
+    cast,
+)
 
 import pyarrow as pa
 
-from .dependencies import _check_for_numpy, _check_for_pandas
+from .dependencies import _PANDAS_AVAILABLE, _check_for_numpy, _check_for_pandas
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .lance import _Hnsw, _KMeans
 
 if TYPE_CHECKING:
-    ts_types = Union[datetime, pd.Timestamp, str]
+    from pandas.api.typing import NaTType
+
+    # ``pd.Timestamp`` is a ``datetime``, but pandas types its constructor as
+    # ``Timestamp | NaTType``; ``sanitize_ts`` rejects ``NaT`` at runtime.
+    ts_types = Union[datetime, NaTType, str]
 
 MetricType = Literal["l2", "euclidean", "dot", "cosine"]
 
@@ -30,25 +44,52 @@ def _normalize_metric_type(metric_type: str) -> MetricType:
 
 def sanitize_ts(ts: ts_types) -> datetime:
     """Returns a python datetime object from various timestamp input types."""
-    if _check_for_pandas(ts) and isinstance(ts, str):
-        ts = pd.to_datetime(ts).to_pydatetime()
-    elif isinstance(ts, str):
-        try:
-            ts = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            raise ValueError(
-                f"Failed to parse timestamp string {ts}. Try installing Pandas."
-            )
-    elif _check_for_pandas(ts) and isinstance(ts, pd.Timestamp):
-        ts = ts.to_pydatetime()
-    elif not isinstance(ts, datetime):
-        raise TypeError(f"Unrecognized version timestamp {ts} of type {type(ts)}")
-    return ts
+    if isinstance(ts, str):
+        if not _PANDAS_AVAILABLE:
+            try:
+                return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                raise ValueError(
+                    f"Failed to parse timestamp string {ts}. Try installing Pandas."
+                ) from None
+        ts = pd.to_datetime(ts)
+    if _check_for_pandas(ts):
+        # ``NaT`` subclasses ``datetime`` but compares false against every version.
+        if ts is pd.NaT:
+            raise ValueError("NaT is not a valid version timestamp")
+        if isinstance(ts, pd.Timestamp):
+            ts = ts.to_pydatetime()
+    if isinstance(ts, datetime):
+        return ts
+    raise TypeError(f"Unrecognized version timestamp {ts} of type {type(ts)}")
 
 
 def td_to_micros(td: timedelta) -> int:
     """Returns the number of microseconds in a timedelta object."""
     return round(td / timedelta(microseconds=1))
+
+
+def _normalize_index_segment_ids(
+    index_segments: Optional[Iterable[Union[str, uuid.UUID]]],
+) -> Optional[List[str]]:
+    """Normalize a physical index segment selection to a list of UUID strings."""
+    if index_segments is None:
+        return None
+    if isinstance(index_segments, (str, uuid.UUID)):
+        raise TypeError(
+            "index_segments must be an iterable of str or uuid.UUID, "
+            f"not a single {type(index_segments)}."
+        )
+    segment_ids = []
+    for segment_id in index_segments:
+        if isinstance(segment_id, (str, uuid.UUID)):
+            segment_ids.append(str(segment_id))
+        else:
+            raise TypeError(
+                "index_segments must be an iterable of str or uuid.UUID. "
+                f"Got {type(segment_id)} instead."
+            )
+    return segment_ids
 
 
 class KMeans:
@@ -90,7 +131,9 @@ class KMeans:
             The number of clusters to create.
         metric_type: str, default="l2"
             The metric to use for calculating distances between vectors.
-            Supported distance metrics: "l2", "cosine", "dot"
+            Supported distance metrics: "l2", "cosine", "dot". "cosine"
+            normalizes the vectors to unit length and clusters them with "l2",
+            so ``predict`` normalizes its input the same way.
         max_iters: int
             The maximum number of iterations to run the KMeans algorithm. Default: 50.
         centroids (pyarrow.FixedSizeListArray, optional.) – Provide existing centroids.

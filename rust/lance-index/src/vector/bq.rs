@@ -18,13 +18,30 @@ use crate::vector::bq::storage::RabitQuantizationMetadata;
 use crate::vector::quantizer::QuantizerBuildParams;
 
 pub mod builder;
+pub(crate) mod dist_table_quant;
+pub mod ex_dot;
+pub mod layered;
+pub(crate) mod pairwise;
+pub mod partition_codes;
+mod plane_cache;
+pub mod planes;
+pub mod prune;
+pub mod raw_body;
+pub(crate) mod resident;
 pub mod rotation;
+pub(crate) mod row_addresses;
+pub mod scan_stats;
+#[cfg(target_arch = "x86_64")]
+mod sign_unpack;
 pub mod storage;
 pub mod transform;
+mod walk;
 
 pub const RABIT_MIN_NUM_BITS: u8 = 1;
 pub const RABIT_MAX_NUM_BITS: u8 = 9;
 pub const RABIT_BINARY_NUM_BITS: u8 = 1;
+/// Default number of bits per dimension for IVF_RQ indexes.
+pub(crate) const RABIT_DEFAULT_NUM_BITS: u8 = 5;
 
 #[derive(Clone, Default)]
 pub struct BinaryQuantization {}
@@ -62,8 +79,9 @@ impl BinaryQuantization {
 ///
 /// Use the sign bit of the float vector to represent the binary vector.
 fn binary_quantization<T: Float>(data: &[T]) -> impl Iterator<Item = u8> + '_ {
-    let iter = data.chunks_exact(8);
-    iter.clone()
+    let (chunks, remainder) = data.as_chunks::<8>();
+    chunks
+        .iter()
         .map(|c| {
             // Auto vectorized.
             // Before changing this code, please check the assembly output.
@@ -75,7 +93,7 @@ fn binary_quantization<T: Float>(data: &[T]) -> impl Iterator<Item = u8> + '_ {
         })
         .chain(once(0).map(move |_| {
             let mut bits: u8 = 0;
-            iter.remainder().iter().enumerate().for_each(|(idx, v)| {
+            remainder.iter().enumerate().for_each(|(idx, v)| {
                 bits |= (v.is_sign_positive() as u8) << idx;
             });
             bits
@@ -107,6 +125,7 @@ impl FromStr for RQRotationType {
 
 #[derive(Clone, Debug)]
 pub struct RQBuildParams {
+    /// Number of bits per dimension. Defaults to 5.
     pub num_bits: u8,
     pub rotation_type: RQRotationType,
     /// Optional pre-built rotation to reuse instead of generating a fresh random one.
@@ -128,14 +147,7 @@ pub fn validate_rq_num_bits(num_bits: u8) -> Result<()> {
 }
 
 pub fn validate_supported_rq_num_bits(num_bits: u8) -> Result<()> {
-    validate_rq_num_bits(num_bits)?;
-    if num_bits != RABIT_BINARY_NUM_BITS {
-        return Err(Error::not_supported(format!(
-            "IVF_RQ num_bits={} index creation is not supported until split-code search support is implemented",
-            num_bits
-        )));
-    }
-    Ok(())
+    validate_rq_num_bits(num_bits)
 }
 
 pub fn rabit_ex_bits(num_bits: u8) -> Result<u8> {
@@ -197,7 +209,7 @@ impl QuantizerBuildParams for RQBuildParams {
 impl Default for RQBuildParams {
     fn default() -> Self {
         Self {
-            num_bits: 1,
+            num_bits: RABIT_DEFAULT_NUM_BITS,
             rotation_type: RQRotationType::default(),
             rotation: None,
         }
@@ -242,6 +254,11 @@ mod tests {
     }
 
     #[test]
+    fn test_rq_build_params_default_num_bits() {
+        assert_eq!(RQBuildParams::default().num_bits, 5);
+    }
+
+    #[test]
     fn test_rabit_num_bits_validation() {
         validate_rq_num_bits(1).unwrap();
         validate_rq_num_bits(9).unwrap();
@@ -261,13 +278,7 @@ mod tests {
         );
 
         validate_supported_rq_num_bits(1).unwrap();
-        let err = validate_supported_rq_num_bits(9).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("num_bits=9 index creation is not supported"),
-            "{}",
-            err
-        );
+        validate_supported_rq_num_bits(9).unwrap();
     }
 
     #[test]
@@ -284,3 +295,6 @@ mod tests {
         assert_eq!(rabit_ex_code_bytes(129, 3).unwrap(), 49);
     }
 }
+
+#[cfg(test)]
+mod scan_tests;

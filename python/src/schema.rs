@@ -129,8 +129,9 @@ impl LanceSchema {
 
     /// Create a Lance schema from a PyArrow schema.
     ///
-    /// This will assign field ids in depth-first order. Be aware this may not
-    /// match the correct schema for a particular table.
+    /// Fields keep the ID in their `lance:field_id` metadata; fields without one
+    /// get IDs in depth-first order above the largest. These IDs may not match
+    /// an existing table's.
     #[staticmethod]
     pub fn from_pyarrow(schema: PyArrowType<ArrowSchema>) -> PyResult<Self> {
         let schema = Schema::try_from(&schema.0)
@@ -179,7 +180,8 @@ impl LanceSchema {
             fields: Fields(fields),
             metadata,
         };
-        let schema = Schema::from(fields_with_meta);
+        let schema = Schema::try_from(fields_with_meta)
+            .map_err(|err| PyValueError::new_err(format!("Failed to reconstruct schema: {err}")))?;
         Ok(Self(schema))
     }
 

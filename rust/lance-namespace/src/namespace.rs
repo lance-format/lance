@@ -12,13 +12,17 @@ use lance_namespace_reqwest_client::models::{
     AlterTableAlterColumnsResponse, AlterTableBackfillColumnsRequest,
     AlterTableBackfillColumnsResponse, AlterTableDropColumnsRequest, AlterTableDropColumnsResponse,
     AlterTransactionRequest, AlterTransactionResponse, AnalyzeTableQueryPlanRequest,
-    BatchDeleteTableVersionsRequest, BatchDeleteTableVersionsResponse, CountTableRowsRequest,
-    CreateMaterializedViewRequest, CreateMaterializedViewResponse, CreateNamespaceRequest,
-    CreateNamespaceResponse, CreateTableIndexRequest, CreateTableIndexResponse, CreateTableRequest,
-    CreateTableResponse, CreateTableScalarIndexResponse, CreateTableTagRequest,
-    CreateTableTagResponse, CreateTableVersionRequest, CreateTableVersionResponse,
-    DeclareTableRequest, DeclareTableResponse, DeleteFromTableRequest, DeleteFromTableResponse,
-    DeleteTableTagRequest, DeleteTableTagResponse, DeregisterTableRequest, DeregisterTableResponse,
+    BatchCommitTablesRequest, BatchCommitTablesResponse, BatchCreateTableVersionsRequest,
+    BatchCreateTableVersionsResponse, BatchDeleteTableVersionsRequest,
+    BatchDeleteTableVersionsResponse, CountTableRowsRequest, CreateMaterializedViewRequest,
+    CreateMaterializedViewResponse, CreateNamespaceRequest, CreateNamespaceResponse,
+    CreateTableBranchRequest, CreateTableBranchResponse, CreateTableIndexRequest,
+    CreateTableIndexResponse, CreateTableRequest, CreateTableResponse,
+    CreateTableScalarIndexResponse, CreateTableTagRequest, CreateTableTagResponse,
+    CreateTableVersionRequest, CreateTableVersionResponse, DeclareTableRequest,
+    DeclareTableResponse, DeleteFromTableRequest, DeleteFromTableResponse,
+    DeleteTableBranchRequest, DeleteTableBranchResponse, DeleteTableTagRequest,
+    DeleteTableTagResponse, DeregisterTableRequest, DeregisterTableResponse,
     DescribeNamespaceRequest, DescribeNamespaceResponse, DescribeTableIndexStatsRequest,
     DescribeTableIndexStatsResponse, DescribeTableRequest, DescribeTableResponse,
     DescribeTableVersionRequest, DescribeTableVersionResponse, DescribeTransactionRequest,
@@ -27,14 +31,16 @@ use lance_namespace_reqwest_client::models::{
     ExplainTableQueryPlanRequest, GetTableStatsRequest, GetTableStatsResponse,
     GetTableTagVersionRequest, GetTableTagVersionResponse, InsertIntoTableRequest,
     InsertIntoTableResponse, ListNamespacesRequest, ListNamespacesResponse,
-    ListTableIndicesRequest, ListTableIndicesResponse, ListTableTagsRequest, ListTableTagsResponse,
+    ListTableBranchesRequest, ListTableBranchesResponse, ListTableIndicesRequest,
+    ListTableIndicesResponse, ListTableTagsRequest, ListTableTagsResponse,
     ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest, ListTablesResponse,
     MergeInsertIntoTableRequest, MergeInsertIntoTableResponse, NamespaceExistsRequest,
     QueryTableRequest, RefreshMaterializedViewRequest, RefreshMaterializedViewResponse,
     RegisterTableRequest, RegisterTableResponse, RenameTableRequest, RenameTableResponse,
-    RestoreTableRequest, RestoreTableResponse, TableExistsRequest, UpdateTableRequest,
-    UpdateTableResponse, UpdateTableSchemaMetadataRequest, UpdateTableSchemaMetadataResponse,
-    UpdateTableTagRequest, UpdateTableTagResponse,
+    RestoreTableRequest, RestoreTableResponse, TableExistsRequest, UpdateFieldMetadataRequest,
+    UpdateFieldMetadataResponse, UpdateTableRequest, UpdateTableResponse,
+    UpdateTableSchemaMetadataRequest, UpdateTableSchemaMetadataResponse, UpdateTableTagRequest,
+    UpdateTableTagResponse,
 };
 
 /// Base trait for Lance Namespace implementations.
@@ -173,7 +179,7 @@ pub trait LanceNamespace: Send + Sync + std::fmt::Debug {
         Err(Error::not_supported("declare_table not implemented"))
     }
 
-    /// Insert data into a table.
+    /// Insert data into a table, returning the inserted row count and commit version.
     async fn insert_into_table(
         &self,
         _request: InsertIntoTableRequest,
@@ -359,6 +365,26 @@ pub trait LanceNamespace: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Create version entries for one or more tables atomically: either every
+    /// entry is created, or none is.
+    async fn batch_create_table_versions(
+        &self,
+        _request: BatchCreateTableVersionsRequest,
+    ) -> Result<BatchCreateTableVersionsResponse> {
+        Err(Error::not_supported(
+            "batch_create_table_versions not implemented",
+        ))
+    }
+
+    /// Commit operations on one or more tables atomically: either every
+    /// operation is applied, or none is.
+    async fn batch_commit_tables(
+        &self,
+        _request: BatchCommitTablesRequest,
+    ) -> Result<BatchCommitTablesResponse> {
+        Err(Error::not_supported("batch_commit_tables not implemented"))
+    }
+
     /// Update table schema metadata.
     async fn update_table_schema_metadata(
         &self,
@@ -366,6 +392,16 @@ pub trait LanceNamespace: Send + Sync + std::fmt::Debug {
     ) -> Result<UpdateTableSchemaMetadataResponse> {
         Err(Error::not_supported(
             "update_table_schema_metadata not implemented",
+        ))
+    }
+
+    /// Update the metadata of fields in a table's schema.
+    async fn update_field_metadata(
+        &self,
+        _request: UpdateFieldMetadataRequest,
+    ) -> Result<UpdateFieldMetadataResponse> {
+        Err(Error::not_supported(
+            "update_field_metadata not implemented",
         ))
     }
 
@@ -498,6 +534,44 @@ pub trait LanceNamespace: Send + Sync + std::fmt::Debug {
         _request: UpdateTableTagRequest,
     ) -> Result<UpdateTableTagResponse> {
         Err(Error::not_supported("update_table_tag not implemented"))
+    }
+
+    /// Create a branch for a table.
+    ///
+    /// The new branch forks from the source ref selected by `from_branch` and
+    /// `from_version`, defaulting to the latest version of the main branch when
+    /// both are omitted.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`crate::ErrorCode::TableBranchAlreadyExists`] if a branch with the same name already exists.
+    /// - Returns [`crate::ErrorCode::TableNotFound`] if the table does not exist.
+    /// - Returns [`crate::ErrorCode::InvalidInput`] if `from_branch` or `from_version` references a source that does not exist.
+    async fn create_table_branch(
+        &self,
+        _request: CreateTableBranchRequest,
+    ) -> Result<CreateTableBranchResponse> {
+        Err(Error::not_supported("create_table_branch not implemented"))
+    }
+
+    /// List all branches for a table.
+    async fn list_table_branches(
+        &self,
+        _request: ListTableBranchesRequest,
+    ) -> Result<ListTableBranchesResponse> {
+        Err(Error::not_supported("list_table_branches not implemented"))
+    }
+
+    /// Delete a branch from a table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ErrorCode::TableBranchNotFound`] if the branch does not exist.
+    async fn delete_table_branch(
+        &self,
+        _request: DeleteTableBranchRequest,
+    ) -> Result<DeleteTableBranchResponse> {
+        Err(Error::not_supported("delete_table_branch not implemented"))
     }
 
     /// Return a human-readable unique identifier for this namespace instance.

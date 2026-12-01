@@ -9,6 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use lance_namespace::LanceNamespace as LanceNamespaceTrait;
+use lance_namespace::compat::merge_insert_request_from_json;
 use lance_namespace::models::{
     AlterTableAddColumnsRequest, AlterTableAlterColumnsRequest, AlterTableBackfillColumnsRequest,
     AlterTableDropColumnsRequest, AlterTransactionRequest, AnalyzeTableQueryPlanRequest,
@@ -19,10 +20,9 @@ use lance_namespace::models::{
     DescribeTableVersionResponse, DescribeTransactionRequest, DropTableIndexRequest,
     ExplainTableQueryPlanRequest, GetTableStatsRequest, GetTableTagVersionRequest,
     InsertIntoTableRequest, ListTableIndicesRequest, ListTableTagsRequest,
-    ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest,
-    MergeInsertIntoTableRequest, QueryTableRequest, RefreshMaterializedViewRequest,
-    RestoreTableRequest, UpdateTableRequest, UpdateTableSchemaMetadataRequest,
-    UpdateTableTagRequest,
+    ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest, QueryTableRequest,
+    RefreshMaterializedViewRequest, RestoreTableRequest, UpdateTableRequest,
+    UpdateTableSchemaMetadataRequest, UpdateTableTagRequest,
 };
 use lance_namespace_impls::RestNamespaceBuilder;
 use lance_namespace_impls::{ConnectBuilder, RestAdapter, RestAdapterConfig, RestAdapterHandle};
@@ -33,6 +33,8 @@ use lance_namespace_impls::{
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use pythonize::{depythonize, pythonize};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::error::PythonErrorExt;
 use crate::session::Session;
@@ -392,6 +394,44 @@ impl PyDirectoryNamespace {
         pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
+    // Table branch operations
+
+    fn create_table_branch<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = depythonize(request)?;
+        let response = crate::rt()
+            .block_on(Some(py), self.inner.create_table_branch(request))?
+            .infer_error()?;
+        pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+
+    fn list_table_branches<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = depythonize(request)?;
+        let response = crate::rt()
+            .block_on(Some(py), self.inner.list_table_branches(request))?
+            .infer_error()?;
+        pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+
+    fn delete_table_branch<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = depythonize(request)?;
+        let response = crate::rt()
+            .block_on(Some(py), self.inner.delete_table_branch(request))?
+            .infer_error()?;
+        pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+
     // Data manipulation operations
 
     fn count_table_rows(&self, py: Python, request: &Bound<'_, PyAny>) -> PyResult<i64> {
@@ -422,7 +462,7 @@ impl PyDirectoryNamespace {
         request: &Bound<'_, PyAny>,
         request_data: &Bound<'_, PyBytes>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let request: MergeInsertIntoTableRequest = depythonize(request)?;
+        let request = merge_insert_request_from_json(depythonize(request)?).infer_error()?;
         let data = Bytes::copy_from_slice(request_data.as_bytes());
         let response = crate::rt()
             .block_on(Some(py), self.inner.merge_insert_into_table(request, data))?
@@ -778,6 +818,53 @@ impl PyDirectoryNamespace {
     fn reset_ops_metrics(&self) {
         self.inner.reset_ops_metrics()
     }
+}
+
+/// A generated request struct plus whatever the caller's Python object set
+/// that the struct has no field for -- e.g. a newer Geneva tuning kwarg the
+/// namespace schema hasn't caught up to yet.
+///
+/// Deserializing straight into `T` (plain `depythonize`) silently drops
+/// those extras -- there's no `deny_unknown_fields` and no flatten
+/// catch-all on the generated namespace request models, so a knob like
+/// that just disappears before the request is even built. This combined
+/// struct recovers it: `#[serde(flatten)]` on both fields makes serde
+/// attribute every key either to `typed` (if `T` declares it) or to
+/// `extra` (everything else), in one deserialization pass.
+///
+/// That's deliberately not "deserialize `T`, then diff its own
+/// *serialization* against the raw object to see what's left over" --
+/// the generated structs mark every optional field
+/// `skip_serializing_if = "Option::is_none"`, so an unset field is
+/// *absent* from `T`'s own serialized JSON but *present* (as `null`) in
+/// the caller's raw object. A diff-based approach reads that mismatch as
+/// "extra" and sends the field back as an explicit `null` on the wire --
+/// which some namespace implementations reject for a field that's
+/// optional (may be absent) but not nullable (may not be `null`).
+/// Flatten-based deserialization doesn't have this problem: it's about
+/// which keys `T::deserialize` recognizes, independent of how `T` itself
+/// would serialize.
+///
+/// Also deliberately not "read the caller's object's `model_extra`
+/// directly" -- by the time a request reaches here, the Python-level
+/// `RestNamespace` wrapper (`python/lance/namespace.py`) has already
+/// called `request.model_dump()` on it, so `py_request` is a plain dict,
+/// not a live pydantic model; `model_extra` isn't available to read.
+#[derive(Deserialize)]
+struct WithExtraOptions<T> {
+    #[serde(flatten)]
+    typed: T,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn depythonize_with_extras<T: DeserializeOwned>(
+    py_request: &Bound<'_, PyAny>,
+) -> PyResult<(T, serde_json::Map<String, serde_json::Value>)> {
+    let raw: serde_json::Value = depythonize(py_request)?;
+    let combined: WithExtraOptions<T> = serde_json::from_value(raw)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok((combined.typed, combined.extra))
 }
 
 /// Python wrapper for RestNamespace
@@ -1054,6 +1141,44 @@ impl PyRestNamespace {
         pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
+    // Table branch operations
+
+    fn create_table_branch<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = depythonize(request)?;
+        let response = crate::rt()
+            .block_on(Some(py), self.inner.create_table_branch(request))?
+            .infer_error()?;
+        pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+
+    fn list_table_branches<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = depythonize(request)?;
+        let response = crate::rt()
+            .block_on(Some(py), self.inner.list_table_branches(request))?
+            .infer_error()?;
+        pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+
+    fn delete_table_branch<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = depythonize(request)?;
+        let response = crate::rt()
+            .block_on(Some(py), self.inner.delete_table_branch(request))?
+            .infer_error()?;
+        pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+
     // Data manipulation operations
 
     fn count_table_rows(&self, py: Python, request: &Bound<'_, PyAny>) -> PyResult<i64> {
@@ -1084,7 +1209,7 @@ impl PyRestNamespace {
         request: &Bound<'_, PyAny>,
         request_data: &Bound<'_, PyBytes>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let request: MergeInsertIntoTableRequest = depythonize(request)?;
+        let request = merge_insert_request_from_json(depythonize(request)?).infer_error()?;
         let data = Bytes::copy_from_slice(request_data.as_bytes());
         let response = crate::rt()
             .block_on(Some(py), self.inner.merge_insert_into_table(request, data))?
@@ -1329,9 +1454,14 @@ impl PyRestNamespace {
         py: Python<'py>,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let request: AlterTableBackfillColumnsRequest = depythonize(request)?;
+        let (typed, extra): (AlterTableBackfillColumnsRequest, _) =
+            depythonize_with_extras(request)?;
         let response = crate::rt()
-            .block_on(Some(py), self.inner.alter_table_backfill_columns(request))?
+            .block_on(
+                Some(py),
+                self.inner
+                    .alter_table_backfill_columns_with_extra(typed, extra),
+            )?
             .infer_error()?;
         pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
@@ -1341,9 +1471,13 @@ impl PyRestNamespace {
         py: Python<'py>,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let request: RefreshMaterializedViewRequest = depythonize(request)?;
+        let (typed, extra): (RefreshMaterializedViewRequest, _) = depythonize_with_extras(request)?;
         let response = crate::rt()
-            .block_on(Some(py), self.inner.refresh_materialized_view(request))?
+            .block_on(
+                Some(py),
+                self.inner
+                    .refresh_materialized_view_with_extra(typed, extra),
+            )?
             .infer_error()?;
         pythonize(py, &response).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
@@ -1472,6 +1606,44 @@ fn get_dict_with_model_dump_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> 
     Ok(class)
 }
 
+/// Convert a Python namespace exception into a lance error, preserving the
+/// namespace error identity when the exception is a `lance_namespace`
+/// `LanceNamespaceError` carrying an error `code`, so callers can react to
+/// e.g. TableNotFound the same way they do for native clients. Foreign
+/// exceptions that happen to carry an integer `code` (e.g. SystemExit) must
+/// not be reinterpreted, so the extraction is gated on the exception type.
+fn namespace_error_from_py(method_name: &'static str, e: PyErr) -> lance_core::Error {
+    Python::attach(|py| {
+        let value = e.value(py);
+        let is_namespace_error = py
+            .import("lance_namespace.errors")
+            .and_then(|module| module.getattr("LanceNamespaceError"))
+            .and_then(|class| value.is_instance(&class))
+            .unwrap_or(false);
+        if is_namespace_error
+            && let Ok(code) = value.getattr("code").and_then(|code| code.extract::<u32>())
+        {
+            let message = value.to_string();
+            if code == lance_namespace::error::ErrorCode::Throttling.as_u32() {
+                // PyO3's Duration conversion reads the timedelta components
+                // and rejects negative delays; an absent or None attribute
+                // maps to None.
+                let retry_after = value
+                    .getattr("retry_after")
+                    .ok()
+                    .and_then(|attr| attr.extract::<std::time::Duration>().ok());
+                return lance_namespace::error::NamespaceError::Throttling {
+                    message,
+                    retry_after,
+                }
+                .into();
+            }
+            return lance_namespace::error::NamespaceError::from_code(code, message).into();
+        }
+        lance_core::Error::io(format!("Python error in {}: {}", method_name, e))
+    })
+}
+
 /// Helper to call a Python namespace method with JSON serialization.
 /// For methods that take a request and return a response.
 /// Uses DictWithModelDump to pass a dict that also has model_dump() method,
@@ -1519,7 +1691,7 @@ where
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))?;
+    .map_err(|e: PyErr| namespace_error_from_py(method_name, e))?;
 
     serde_json::from_str(&response_json).map_err(|e| {
         lance_core::Error::io(format!(

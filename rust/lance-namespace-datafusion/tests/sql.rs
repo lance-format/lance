@@ -3,15 +3,15 @@
 
 use std::sync::Arc;
 
+use arrow_array::record_batch;
 use arrow_array::{Int32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::Schema;
-use datafusion::common::record_batch;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::prelude::SessionContext;
 use lance::Dataset;
 use lance::dataset::{WriteMode, WriteParams};
 use lance_namespace::LanceNamespace;
-use lance_namespace::models::CreateNamespaceRequest;
+use lance_namespace::models::{CreateNamespaceRequest, RegisterTableRequest};
 use lance_namespace_datafusion::{NamespaceLevel, SessionBuilder};
 use lance_namespace_impls::DirectoryNamespaceBuilder;
 use tempfile::TempDir;
@@ -199,15 +199,37 @@ async fn setup_test_context() -> DFResult<Context> {
         .await
         .map_err(|e| DataFusionError::Execution(e.to_string()))?;
 
-    root_dir_ns
-        .migrate()
-        .await
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-
-    extra_dir_ns
-        .migrate()
-        .await
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    // Directory migration preserves `$` in root table names, so register the
+    // intended namespace boundaries explicitly instead of inferring them from filenames.
+    for (namespace, id, location) in [
+        (
+            &root_dir_ns,
+            ["retail", "sales", "customers"],
+            "retail$sales$customers.lance",
+        ),
+        (
+            &root_dir_ns,
+            ["retail", "sales", "orders"],
+            "retail$sales$orders.lance",
+        ),
+        (
+            &root_dir_ns,
+            ["wholesale", "sales2", "orders2"],
+            "wholesale$sales2$orders2.lance",
+        ),
+        (
+            &extra_dir_ns,
+            ["crm", "dim", "customers_dim"],
+            "crm$dim$customers_dim.lance",
+        ),
+    ] {
+        let mut request = RegisterTableRequest::new(location.to_string());
+        request.id = Some(id.into_iter().map(str::to_string).collect());
+        namespace
+            .register_table(request)
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    }
 
     let root_ns: Arc<dyn LanceNamespace> = Arc::new(root_dir_ns);
     let extra_ns: Arc<dyn LanceNamespace> = Arc::new(extra_dir_ns);
@@ -376,5 +398,95 @@ async fn cte_view_customer_orders() -> DFResult<()> {
     assert_eq!(name_col.value(0), "Alice");
     assert_eq!(amount_col.value(0), 100);
 
+    Ok(())
+}
+
+/// A cached table that fell behind the committed version is replaced on the
+/// next lookup. The lookup runs on its own thread because the deadlock this
+/// guards against would otherwise never return.
+#[tokio::test]
+async fn stale_table_is_reloaded_without_deadlocking() -> DFResult<()> {
+    use std::time::Duration;
+
+    use datafusion::catalog::SchemaProvider;
+    use datafusion::datasource::TableProvider;
+    use lance::datafusion::LanceTableProvider;
+    use lance_namespace_datafusion::LanceSchemaProvider;
+
+    let dir = TempDir::new()?;
+    let (schema, batch) = customers_data();
+    let location = "retail$sales$customers.lance";
+    write_table(&dir, location, schema.clone(), batch.clone()).await?;
+
+    let root_path = dir.path().to_string_lossy().to_string();
+    let namespace = DirectoryNamespaceBuilder::new(root_path)
+        .manifest_enabled(true)
+        .dir_listing_enabled(true)
+        .build()
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    for id in [vec!["retail"], vec!["retail", "sales"]] {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(id.into_iter().map(str::to_string).collect());
+        namespace
+            .create_namespace(request)
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    }
+    let mut request = RegisterTableRequest::new(location.to_string());
+    request.id = Some(vec![
+        "retail".to_string(),
+        "sales".to_string(),
+        "customers".to_string(),
+    ]);
+    namespace
+        .register_table(request)
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+
+    let level = NamespaceLevel::from_namespace(
+        Arc::new(namespace) as Arc<dyn LanceNamespace>,
+        vec!["retail".to_string(), "sales".to_string()],
+    );
+    let provider = Arc::new(LanceSchemaProvider::try_new(level).await?);
+    let version_of = |table: &Arc<dyn TableProvider>| {
+        table
+            .downcast_ref::<LanceTableProvider>()
+            .unwrap()
+            .dataset()
+            .version()
+            .version
+    };
+    let first = provider.table("customers").await?.unwrap();
+    let first_version = version_of(&first);
+
+    // Another writer commits a new version.
+    let uri = dir.path().join(location).to_string_lossy().to_string();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    Dataset::open(&uri)
+        .await?
+        .append(reader, None)
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lookup = {
+        let provider = Arc::clone(&provider);
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tx.send(provider.table("customers").await).ok();
+                })
+        })
+    };
+    let reloaded = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("looking up a stale table must not deadlock")?
+        .unwrap();
+    assert!(version_of(&reloaded) > first_version);
+    lookup.join().unwrap();
     Ok(())
 }

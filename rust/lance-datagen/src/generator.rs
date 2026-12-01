@@ -5,7 +5,7 @@ use std::{collections::HashMap, iter, marker::PhantomData, sync::Arc, sync::Lazy
 
 use arrow::{
     array::{ArrayData, AsArray, Float32Builder, GenericBinaryBuilder, GenericStringBuilder},
-    buffer::{BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer},
+    buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer},
     datatypes::{
         ArrowPrimitiveType, Float32Type, Int32Type, Int64Type, IntervalDayTime,
         IntervalMonthDayNano, UInt32Type,
@@ -21,7 +21,6 @@ use arrow_schema::{ArrowError, DataType, Field, Fields, IntervalUnit, Schema, Sc
 use futures::{StreamExt, stream::BoxStream};
 use rand::{Rng, RngCore, SeedableRng, distr::Uniform};
 use rand_distr::Zipf;
-use random_word;
 
 use self::array::rand_with_distribution;
 
@@ -111,6 +110,57 @@ pub trait ArrayGenerator: Send + Sync + std::fmt::Debug {
     ///
     /// The size of each element in bytes.  Will be None if the size varies by element.
     fn element_size_bytes(&self) -> Option<ByteCount>;
+}
+
+/// Build validity for `len` logical values while satisfying ArrayData's
+/// `len + source_offset` backing-buffer requirement.
+fn null_buffer_for_array(
+    validity: Buffer,
+    len: usize,
+    source_offset: usize,
+    null_count: Option<usize>,
+) -> NullBuffer {
+    let validity = if source_offset == 0 {
+        validity
+    } else {
+        let validity = BooleanBuffer::new(validity, 0, len);
+        BooleanBuffer::from_iter(iter::repeat_n(true, source_offset).chain(validity.iter()))
+            .into_inner()
+    };
+    let validity = BooleanBuffer::new(validity, source_offset, len);
+    match null_count {
+        Some(null_count) => {
+            // SAFETY: the caller counted nulls in exactly the `len` visible
+            // bits. The offset prefix is outside this BooleanBuffer window.
+            unsafe { NullBuffer::new_unchecked(validity, null_count) }
+        }
+        None => NullBuffer::new(validity),
+    }
+}
+
+fn replace_validity(
+    data: ArrayData,
+    nulls: Option<NullBuffer>,
+) -> Result<Arc<dyn Array>, ArrowError> {
+    let len = data.len();
+    let nulls = nulls.filter(|mask| mask.null_count() > 0);
+    // A parent mask can hide logical nulls in non-nullable children even when the
+    // child has no physical bitmap. The typed constructors check those nulls.
+    match data.data_type() {
+        DataType::Struct(_) => {
+            let (fields, children, _) = StructArray::from(data).into_parts();
+            Ok(Arc::new(StructArray::try_new_with_length(
+                fields, children, nulls, len,
+            )?))
+        }
+        DataType::FixedSizeList(_, _) => {
+            let (field, size, values, _) = FixedSizeListArray::from(data).into_parts();
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                field, size, values, nulls, len,
+            )?))
+        }
+        _ => Ok(make_array(data.into_builder().nulls(nulls).build()?)),
+    }
 }
 
 #[derive(Debug)]
@@ -239,18 +289,13 @@ impl ArrayGenerator for CycleNullGenerator {
         let validity_bitmap = BooleanBuffer::from_iter(validity_itr);
 
         self.idx = (self.idx + (length.0 as usize)) % self.validity.len();
-        unsafe {
-            let new_data = ArrayData::new_unchecked(
-                data.data_type().clone(),
-                data.len(),
-                None,
-                Some(validity_bitmap.into_inner()),
-                data.offset(),
-                data.buffers().to_vec(),
-                data.child_data().into(),
-            );
-            Ok(make_array(new_data))
-        }
+        let nulls = null_buffer_for_array(
+            validity_bitmap.into_inner(),
+            data.len(),
+            data.offset(),
+            None,
+        );
+        replace_validity(data, Some(nulls))
     }
 
     fn data_type(&self) -> &DataType {
@@ -356,18 +401,10 @@ impl ArrayGenerator for NullGenerator {
             (null_count, Some(new_validity))
         };
 
-        unsafe {
-            let new_data = ArrayData::new_unchecked(
-                data.data_type().clone(),
-                data.len(),
-                Some(null_count),
-                new_validity,
-                data.offset(),
-                data.buffers().to_vec(),
-                data.child_data().into(),
-            );
-            Ok(make_array(new_data))
-        }
+        let nulls = new_validity.map(|validity| {
+            null_buffer_for_array(validity, data.len(), data.offset(), Some(null_count))
+        });
+        replace_validity(data, nulls)
     }
 
     fn metadata(&self) -> Option<HashMap<String, String>> {
@@ -570,7 +607,19 @@ where
         };
         self.leftover_count = ((self.leftover_count as u64 + length.0) % self.repeat as u64) as u32;
         self.leftover = values.last().copied().unwrap_or(T::default());
-        Ok(Arc::new(ArrayType::from(values)))
+        let array = ArrayType::from(values);
+        // `ArrayType::from` uses the primitive type's default metadata. For
+        // timezone-aware timestamps this drops the timezone, so restore the
+        // generator's declared type when it differs.
+        if array.data_type() == &self.data_type {
+            return Ok(Arc::new(array));
+        }
+        let data = array
+            .into_data()
+            .into_builder()
+            .data_type(self.data_type.clone())
+            .build()?;
+        Ok(make_array(data))
     }
 
     fn data_type(&self) -> &DataType {
@@ -815,9 +864,9 @@ impl<T: ArrowPrimitiveType + Send + Sync> ArrayGenerator for RandomBytesGenerato
         rng: &mut rand_xoshiro::Xoshiro256PlusPlus,
     ) -> Result<Arc<dyn arrow_array::Array>, ArrowError> {
         let num_bytes = length.0 * Self::byte_width()?;
-        let mut bytes = vec![0; num_bytes as usize];
-        rng.fill_bytes(&mut bytes);
-        let bytes = ScalarBuffer::new(Buffer::from(bytes), 0, length.0 as usize);
+        let mut bytes = MutableBuffer::from_len_zeroed(num_bytes as usize);
+        rng.fill_bytes(bytes.as_slice_mut());
+        let bytes = ScalarBuffer::new(bytes.into(), 0, length.0 as usize);
         Ok(Arc::new(
             PrimitiveArray::<T>::new(bytes, None).with_data_type(self.data_type.clone()),
         ))
@@ -973,13 +1022,16 @@ impl ArrayGenerator for RandomBinaryGenerator {
                 length.0 as usize,
             ));
             if self.scale_to_utf8 {
-                // This is safe because we are only using printable characters
+                // SAFETY: the offsets split `bytes` into `length` complete slices,
+                // and every generated byte is printable ASCII, hence valid UTF-8.
                 unsafe {
                     Ok(Arc::new(arrow_array::LargeStringArray::new_unchecked(
                         offsets, bytes, None,
                     )))
                 }
             } else {
+                // SAFETY: the offsets split `bytes` into `length` complete
+                // slices of `bytes_per_element` bytes each.
                 unsafe {
                     Ok(Arc::new(arrow_array::LargeBinaryArray::new_unchecked(
                         offsets, bytes, None,
@@ -992,13 +1044,16 @@ impl ArrayGenerator for RandomBinaryGenerator {
                 length.0 as usize,
             ));
             if self.scale_to_utf8 {
-                // This is safe because we are only using printable characters
+                // SAFETY: the offsets split `bytes` into `length` complete slices,
+                // and every generated byte is printable ASCII, hence valid UTF-8.
                 unsafe {
                     Ok(Arc::new(arrow_array::StringArray::new_unchecked(
                         offsets, bytes, None,
                     )))
                 }
             } else {
+                // SAFETY: the offsets split `bytes` into `length` complete
+                // slices of `bytes_per_element` bytes each.
                 unsafe {
                     Ok(Arc::new(arrow_array::BinaryArray::new_unchecked(
                         offsets, bytes, None,
@@ -1172,24 +1227,223 @@ impl ArrayGenerator for BinaryPrefixPlusCounterGenerator {
     }
 }
 
-// Common English stop words placed at the front to be sampled more frequently
+// Common English stop words placed at the front to be sampled more frequently.
 const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it",
     "no", "not", "of", "on", "or", "such", "that", "the", "their", "then", "there", "these",
     "they", "this", "to", "was", "will", "with",
 ];
 
+const ENGLISH_WORDS: &[&str] = &[
+    "ability",
+    "able",
+    "about",
+    "above",
+    "accept",
+    "access",
+    "account",
+    "across",
+    "action",
+    "active",
+    "activity",
+    "actual",
+    "address",
+    "adjust",
+    "admin",
+    "advance",
+    "agent",
+    "align",
+    "allow",
+    "amount",
+    "analysis",
+    "answer",
+    "application",
+    "archive",
+    "array",
+    "asset",
+    "async",
+    "attribute",
+    "available",
+    "balance",
+    "batch",
+    "binary",
+    "bitmap",
+    "block",
+    "branch",
+    "buffer",
+    "build",
+    "cache",
+    "capacity",
+    "catalog",
+    "change",
+    "chunk",
+    "client",
+    "cluster",
+    "column",
+    "commit",
+    "common",
+    "compare",
+    "compile",
+    "compute",
+    "condition",
+    "config",
+    "connect",
+    "content",
+    "context",
+    "control",
+    "convert",
+    "copy",
+    "core",
+    "count",
+    "create",
+    "current",
+    "cursor",
+    "data",
+    "dataset",
+    "decode",
+    "default",
+    "delete",
+    "delta",
+    "depend",
+    "derive",
+    "design",
+    "detail",
+    "detect",
+    "device",
+    "direct",
+    "display",
+    "document",
+    "domain",
+    "drive",
+    "dynamic",
+    "encode",
+    "engine",
+    "error",
+    "event",
+    "example",
+    "execute",
+    "expand",
+    "expect",
+    "export",
+    "extend",
+    "feature",
+    "field",
+    "filter",
+    "final",
+    "finish",
+    "format",
+    "fragment",
+    "future",
+    "generate",
+    "global",
+    "group",
+    "handle",
+    "header",
+    "index",
+    "input",
+    "insert",
+    "inspect",
+    "instance",
+    "integer",
+    "internal",
+    "item",
+    "join",
+    "kernel",
+    "large",
+    "layer",
+    "layout",
+    "length",
+    "level",
+    "limit",
+    "linear",
+    "local",
+    "logical",
+    "lookup",
+    "manage",
+    "manifest",
+    "memory",
+    "merge",
+    "metric",
+    "model",
+    "module",
+    "namespace",
+    "native",
+    "node",
+    "normal",
+    "number",
+    "object",
+    "offset",
+    "option",
+    "output",
+    "package",
+    "page",
+    "parallel",
+    "parse",
+    "partition",
+    "pattern",
+    "physical",
+    "plan",
+    "policy",
+    "prefix",
+    "prepare",
+    "primary",
+    "process",
+    "profile",
+    "project",
+    "property",
+    "query",
+    "range",
+    "reader",
+    "record",
+    "region",
+    "registry",
+    "request",
+    "resolve",
+    "resource",
+    "result",
+    "return",
+    "row",
+    "runtime",
+    "scalar",
+    "scan",
+    "schema",
+    "search",
+    "segment",
+    "select",
+    "session",
+    "setting",
+    "source",
+    "stable",
+    "stage",
+    "state",
+    "static",
+    "storage",
+    "stream",
+    "string",
+    "struct",
+    "table",
+    "target",
+    "task",
+    "thread",
+    "token",
+    "trace",
+    "transform",
+    "type",
+    "update",
+    "upload",
+    "value",
+    "vector",
+    "version",
+    "view",
+    "write",
+    "writer",
+];
+
 /// Word list with stop words at the front for Zipf sampling, computed once.
 static SENTENCE_WORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    let all_words = random_word::all(random_word::Lang::En);
-    let mut words = Vec::with_capacity(STOP_WORDS.len() + all_words.len());
+    let mut words = Vec::with_capacity(STOP_WORDS.len() + ENGLISH_WORDS.len());
     words.extend(STOP_WORDS.iter().copied());
-    words.extend(
-        all_words
-            .iter()
-            .filter(|w| !STOP_WORDS.contains(w))
-            .copied(),
-    );
+    words.extend(ENGLISH_WORDS.iter().copied());
     words
 });
 
@@ -1279,7 +1533,7 @@ struct RandomWordGenerator {
 
 impl RandomWordGenerator {
     pub fn new(is_large: bool) -> Self {
-        let words = random_word::all(random_word::Lang::En);
+        let words = ENGLISH_WORDS;
         Self { words, is_large }
     }
 }
@@ -2055,7 +2309,6 @@ impl FixedSizeBatchGenerator {
             let arr = genn.generate(self.batch_size, &mut self.rng)?;
             arrays.push(arr);
         }
-        self.num_batches.0 -= 1;
         Ok(RecordBatch::try_new_with_options(
             self.schema.clone(),
             arrays,
@@ -2072,7 +2325,14 @@ impl Iterator for FixedSizeBatchGenerator {
         if self.num_batches.0 == 0 {
             return None;
         }
-        Some(self.gen_next())
+        let batch = self.gen_next();
+        // Earlier columns may already have advanced when a later generator fails.
+        self.num_batches.0 = if batch.is_ok() {
+            self.num_batches.0 - 1
+        } else {
+            0
+        };
+        Some(batch)
     }
 }
 
@@ -2620,14 +2880,29 @@ pub mod array {
         Box::new(RandomIntervalGenerator::new(unit))
     }
 
+    /// The default sampling range for temporal generators: the 365 days ending at
+    /// 2024-01-01T00:00:00Z (exclusive)
+    ///
+    /// The range must be a fixed anchor and not derived from the wall clock
+    /// (e.g. `Utc::now()`), otherwise the same RNG seed would generate different
+    /// values depending on when the generator was created, breaking
+    /// reproducibility (e.g. of saved fuzz inputs).  Callers that need a
+    /// time-relative range can use the `*_in_range` variants.
+    fn default_temporal_range() -> (chrono::DateTime<Utc>, chrono::DateTime<Utc>) {
+        let end = chrono::DateTime::<Utc>::from_timestamp(1_704_067_200, 0)
+            .expect("2024-01-01T00:00:00Z is a valid timestamp");
+        let start = end - chrono::TimeDelta::try_days(365).expect("TimeDelta try_days");
+        (start, end)
+    }
+
     /// Create a generator of randomly sampled date32 values
     ///
-    /// Instead of sampling the entire range, all values will be drawn from the last year as this
-    /// is a more common use pattern
+    /// Instead of sampling the entire range, all values will be drawn from a fixed
+    /// one-year range (the 365 days ending at 2024-01-01 UTC) as this is a more
+    /// common use pattern.  Use [`rand_date32_in_range`] to control the range.
     pub fn rand_date32() -> Box<dyn ArrayGenerator> {
-        let now = chrono::Utc::now();
-        let one_year_ago = now - chrono::TimeDelta::try_days(365).expect("TimeDelta try days");
-        rand_date32_in_range(one_year_ago, now)
+        let (start, end) = default_temporal_range();
+        rand_date32_in_range(start, end)
     }
 
     /// Create a generator of randomly sampled date32 values in the given range
@@ -2655,12 +2930,12 @@ pub mod array {
 
     /// Create a generator of randomly sampled date64 values
     ///
-    /// Instead of sampling the entire range, all values will be drawn from the last year as this
-    /// is a more common use pattern
+    /// Instead of sampling the entire range, all values will be drawn from a fixed
+    /// one-year range (the 365 days ending at 2024-01-01 UTC) as this is a more
+    /// common use pattern.  Use [`rand_date64_in_range`] to control the range.
     pub fn rand_date64() -> Box<dyn ArrayGenerator> {
-        let now = chrono::Utc::now();
-        let one_year_ago = now - chrono::TimeDelta::try_days(365).expect("TimeDelta try_days");
-        rand_date64_in_range(one_year_ago, now)
+        let (start, end) = default_temporal_range();
+        rand_date64_in_range(start, end)
     }
 
     /// Create a generator of randomly sampled timestamp values in the given range
@@ -2716,10 +2991,14 @@ pub mod array {
         }
     }
 
+    /// Create a generator of randomly sampled timestamp values
+    ///
+    /// Instead of sampling the entire range, all values will be drawn from a fixed
+    /// one-year range (the 365 days ending at 2024-01-01 UTC) as this is a more
+    /// common use pattern.  Use [`rand_timestamp_in_range`] to control the range.
     pub fn rand_timestamp(data_type: &DataType) -> Box<dyn ArrayGenerator> {
-        let now = chrono::Utc::now();
-        let one_year_ago = now - chrono::Duration::try_days(365).unwrap();
-        rand_timestamp_in_range(one_year_ago, now, data_type)
+        let (start, end) = default_temporal_range();
+        rand_timestamp_in_range(start, end, data_type)
     }
 
     /// Create a generator of randomly sampled date64 values
@@ -3016,10 +3295,54 @@ pub fn rand(schema: &Schema) -> BatchGeneratorBuilder {
 #[cfg(test)]
 mod tests {
 
-    use arrow::datatypes::{Float32Type, Int8Type, Int16Type, UInt32Type};
-    use arrow_array::{BooleanArray, Float32Array, Int8Array, Int16Array, Int32Array, UInt32Array};
+    use arrow::datatypes::{Float32Type, Int8Type, Int16Type, TimeUnit, UInt32Type};
+    use arrow_array::{
+        BooleanArray, Date32Array, Date64Array, Float32Array, Int8Array, Int16Array, Int32Array,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt32Array,
+    };
+    use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::float16(DataType::Float16)]
+    #[case::decimal128(DataType::Decimal128(38, 10))]
+    #[case::decimal256(DataType::Decimal256(76, 10))]
+    fn test_random_bytes_generator_alignment(#[case] data_type: DataType) {
+        for length in [0, 3] {
+            let generated = array::rand_type(&data_type)
+                .generate_default(RowCount::from(length))
+                .unwrap();
+            assert_eq!(generated.data_type(), &data_type);
+            assert_eq!(generated.len(), length as usize);
+        }
+    }
+
+    #[test]
+    fn test_timestamp_timezone_is_preserved() {
+        let data_type = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+        let mut generator = array::rand_type(&data_type);
+        let generated = generator.generate_default(RowCount::from(2)).unwrap();
+        assert_eq!(generated.data_type(), &data_type);
+
+        let fields = Fields::from(vec![Field::new("timestamp", data_type, true)]);
+        let mut generator = array::rand_struct(fields.clone());
+        let generated = generator.generate_default(RowCount::from(2)).unwrap();
+        assert_eq!(generated.data_type(), &DataType::Struct(fields));
+    }
+
+    #[test]
+    fn test_fn_gen_propagates_array_data_build_error() {
+        // FnGen constructors are internal. Use an incompatible declared type to
+        // verify that ArrayDataBuilder validation failures are propagated.
+        let mut generator = FnGen::<i32, Int32Array, _>::new_unknown_size(DataType::Utf8, |_| 0, 1);
+
+        assert!(matches!(
+            generator.generate_default(RowCount::from(1)),
+            Err(ArrowError::InvalidArgumentError(_))
+        ));
+    }
 
     #[test]
     fn test_step() {
@@ -3190,9 +3513,75 @@ mod tests {
         assert_eq!(
             *genn.generate(RowCount::from(3), &mut rng).unwrap(),
             arrow_array::BinaryArray::from_iter_values([
-                vec![174, 178],
-                vec![64, 122, 207, 248],
-                vec![124, 3, 58]
+                vec![111, 9, 80],
+                vec![86, 118, 13, 209],
+                vec![68, 33, 202]
+            ])
+        );
+    }
+
+    #[test]
+    fn test_rng_temporal_deterministic() {
+        // The default temporal generators must not depend on the wall clock: the
+        // same seed must produce the same values no matter when the generator is
+        // created (https://github.com/lance-format/lance/issues/7913).  These
+        // exact values pin both the RNG stream and the fixed default sampling
+        // range (the 365 days ending at 2024-01-01 UTC).
+        fn gen_values(mut genn: Box<dyn ArrayGenerator>) -> Arc<dyn Array> {
+            let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(DEFAULT_SEED.0);
+            genn.generate(RowCount::from(3), &mut rng).unwrap()
+        }
+
+        assert_eq!(
+            *gen_values(array::rand_date32()),
+            Date32Array::from(vec![19655, 19474, 19717])
+        );
+        assert_eq!(
+            *gen_values(array::rand_date64()),
+            Date64Array::from(vec![
+                1_698_192_000_000,
+                1_682_553_600_000,
+                1_703_548_800_000
+            ])
+        );
+        assert_eq!(
+            *gen_values(array::rand_timestamp(&DataType::Timestamp(
+                TimeUnit::Second,
+                None
+            ))),
+            TimestampSecondArray::from(vec![1_698_211_127, 1_682_585_540, 1_703_559_286])
+        );
+        assert_eq!(
+            *gen_values(array::rand_timestamp(&DataType::Timestamp(
+                TimeUnit::Millisecond,
+                None
+            ))),
+            TimestampMillisecondArray::from(vec![
+                1_698_211_127_056,
+                1_682_585_540_319,
+                1_703_559_286_487
+            ])
+        );
+        assert_eq!(
+            *gen_values(array::rand_timestamp(&DataType::Timestamp(
+                TimeUnit::Microsecond,
+                None
+            ))),
+            TimestampMicrosecondArray::from(vec![
+                1_698_211_127_056_596,
+                1_682_585_540_319_384,
+                1_703_559_286_487_645
+            ])
+        );
+        assert_eq!(
+            *gen_values(array::rand_timestamp(&DataType::Timestamp(
+                TimeUnit::Nanosecond,
+                None
+            ))),
+            TimestampNanosecondArray::from(vec![
+                1_698_211_127_056_596_085,
+                1_682_585_540_319_384_548,
+                1_703_559_286_487_645_287
             ])
         );
     }
@@ -3272,6 +3661,92 @@ mod tests {
         assert!((3..5).all(|idx| arr.is_valid(idx)));
         assert!(arr.is_null(5));
         assert!(arr.is_valid(6));
+    }
+
+    #[derive(Debug)]
+    struct TestArrayGenerator(Arc<dyn Array>);
+
+    impl ArrayGenerator for TestArrayGenerator {
+        fn generate(
+            &mut self,
+            length: RowCount,
+            _rng: &mut rand_xoshiro::Xoshiro256PlusPlus,
+        ) -> Result<Arc<dyn Array>, ArrowError> {
+            Ok(self.0.slice(0, length.0 as usize))
+        }
+
+        fn data_type(&self) -> &DataType {
+            self.0.data_type()
+        }
+
+        fn element_size_bytes(&self) -> Option<ByteCount> {
+            None
+        }
+    }
+
+    fn sliced_booleans() -> Box<dyn ArrayGenerator> {
+        let source = BooleanArray::from(vec![
+            false, false, false, false, false, false, true, false, false, true, false,
+        ]);
+        Box::new(TestArrayGenerator(Arc::new(source.slice(6, 5))))
+    }
+
+    #[rstest]
+    #[case::cyclic(
+        sliced_booleans().with_validity(&[true, false, true]),
+        [Some(true), None, Some(false), Some(true), None]
+    )]
+    #[case::seeded_random(
+        sliced_booleans().with_random_nulls(0.45),
+        [Some(true), Some(false), None, None, None]
+    )]
+    fn test_nulls_on_sliced_boolean_array(
+        #[case] mut generator: Box<dyn ArrayGenerator>,
+        #[case] expected: [Option<bool>; 5],
+    ) {
+        let array = generator.generate_default(RowCount::from(5)).unwrap();
+        let data = array.to_data();
+        assert_eq!(data.offset(), 6);
+        assert_eq!(array.as_boolean().iter().collect::<Vec<_>>(), expected);
+        data.validate_full().unwrap();
+    }
+
+    #[test]
+    fn test_nulls_reject_bitmap_on_null_type() {
+        let mut reader = gen_batch()
+            .col("value", array::null_type().with_nulls(&[true]))
+            .into_reader_rows(RowCount::from(1), BatchCount::from(2));
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(
+            matches!(err, ArrowError::InvalidArgumentError(msg) if msg.contains("cannot contain a null bitmask"))
+        );
+        assert!(reader.next().is_none());
+    }
+
+    #[rstest]
+    #[case::struct_child(Arc::new(StructArray::new_null(
+        vec![Field::new("value", DataType::Null, false)].into(), 2,
+    )))]
+    #[case::list_child(Arc::new(FixedSizeListArray::new_null(
+        Arc::new(Field::new("item", DataType::Null, false)),
+        2,
+        2,
+    )))]
+    fn test_nulls_must_mask_non_nullable_child(#[case] parent: Arc<dyn Array>) {
+        let source = || -> Box<dyn ArrayGenerator> { Box::new(TestArrayGenerator(parent.clone())) };
+        let masked = source()
+            .with_nulls(&[true])
+            .generate_default(RowCount::from(2))
+            .unwrap();
+        assert_eq!(masked.to_data(), parent.to_data());
+
+        let err = source()
+            .with_random_nulls(0.0)
+            .generate_default(RowCount::from(2))
+            .unwrap_err();
+        assert!(
+            matches!(err, ArrowError::InvalidArgumentError(msg) if msg.contains("unmasked nulls for non-nullable"))
+        );
     }
 
     #[test]
