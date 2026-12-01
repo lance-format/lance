@@ -458,13 +458,15 @@ class LanceDataset(pa.dataset.Dataset):
         """
         if storage_options is None:
             storage_options = self._storage_options
+        else:
+            storage_options = dict(storage_options)
         new_ds = self._ds.create_branch(
             branch, reference, storage_options, metadata=metadata
         )
         ds = LanceDataset.__new__(LanceDataset)
         ds._ds = new_ds
         ds._uri = new_ds.uri
-        ds._storage_options = self._storage_options
+        ds._storage_options = storage_options
         ds._base_store_params = self._base_store_params
         ds._namespace_client = self._namespace_client
         ds._table_id = self._table_id
