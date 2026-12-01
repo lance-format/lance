@@ -124,7 +124,10 @@ impl Serialize for RawJsonb<'_> {
                 if !self.entry_count_fits(index - 4, header_len) {
                     return Err(ser::Error::custom("Invalid jsonb".to_string()));
                 }
-                let mut keys = VecDeque::with_capacity(header_len);
+                // Two JEntries per entry bound the keys the data can hold; a
+                // malformed header claims far more than the data has room for.
+                let key_capacity = header_len.min(self.len().saturating_sub(index) / 8);
+                let mut keys = VecDeque::with_capacity(key_capacity);
                 let mut payload_start = index + 8 * header_len;
                 for _ in 0..header_len {
                     let jentry = self
