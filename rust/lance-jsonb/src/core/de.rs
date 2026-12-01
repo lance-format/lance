@@ -666,11 +666,14 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         self.deserialize_str(visitor)
     }
 
-    fn deserialize_ignored_any<V>(self, _visitor: V) -> Result<V::Value>
+    fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
     {
-        todo!()
+        // serde reaches this for any value it has no type for: the unknown
+        // keys of a derived struct, a field it skips, an `IgnoredAny` seed.
+        // Those visitors drain whatever `deserialize_any` hands them.
+        self.deserialize_any(visitor)
     }
 
     #[inline]
