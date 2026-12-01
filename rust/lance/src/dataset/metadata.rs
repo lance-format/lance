@@ -1673,10 +1673,8 @@ mod tests {
 
     /// Edits that keep a packed struct's packed key keep how appends lay it
     /// out, so rows appended after them read back with the rows written before
-    /// them, from a reopened dataset. Switching to the other spelling of the
-    /// key, or setting `packed` to `false`, is refused: beside
-    /// `lance-encoding:packed` the 2.0 struct writer lets `packed` decide, and
-    /// would append the struct unpacked.
+    /// them, from a reopened dataset. Changes to the raw encoding metadata
+    /// are still refused, even when the parsed configuration is equivalent.
     #[rstest]
     #[tokio::test]
     async fn test_packed_struct_edits_keep_appends_readable(
@@ -1758,5 +1756,55 @@ mod tests {
             .unwrap();
         let expected = struct_batch(&[], 0..8);
         assert_eq!(batch["s"].as_ref(), expected["s"].as_ref());
+    }
+
+    #[rstest]
+    #[case::unpacked(&[], false)]
+    #[case::legacy_one(&[("packed", "1")], true)]
+    #[case::legacy_yes(&[("packed", "yes")], true)]
+    #[case::namespaced_one(&[("lance-encoding:packed", "1")], true)]
+    #[case::namespaced_yes(&[("lance-encoding:packed", "YES")], true)]
+    #[case::legacy_false(&[("packed", "false")], false)]
+    #[case::namespaced_false(&[("lance-encoding:packed", "false")], false)]
+    #[case::namespaced_unknown(&[("lance-encoding:packed", "unknown")], false)]
+    #[case::legacy_truthy(&[("packed", "yes"), ("lance-encoding:packed", "false")], true)]
+    #[case::namespaced_truthy(&[("packed", "false"), ("lance-encoding:packed", "true")], true)]
+    #[case::both_false(&[("packed", "false"), ("lance-encoding:packed", "false")], false)]
+    #[tokio::test]
+    async fn test_struct_encoding_metadata_round_trip(
+        #[case] metadata: &[(&str, &str)],
+        #[case] is_packed: bool,
+        #[values(
+            LanceFileVersion::V2_0,
+            LanceFileVersion::V2_1,
+            LanceFileVersion::V2_2,
+            LanceFileVersion::V2_3
+        )]
+        version: LanceFileVersion,
+    ) {
+        let tmp_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let uri = tmp_dir.as_str();
+        let input = struct_batch(metadata, 0..4);
+        let schema = input.schema();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(input.clone())], schema),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let dataset = DatasetBuilder::from_uri(uri).load().await.unwrap();
+        assert_eq!(
+            dataset.schema().field("s").unwrap().is_packed_struct(),
+            is_packed
+        );
+        let actual = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(actual["id"].as_ref(), input["id"].as_ref());
+        assert_eq!(actual["s"].as_ref(), input["s"].as_ref());
     }
 }
