@@ -36,7 +36,10 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, ROW_ID, Result};
-use lance_encoding::decoder::FilterExpression;
+use lance_encoding::decoder::{FilterExpression, PageEncoding};
+use lance_encoding::format::metadata::{
+    CompressiveEncoding, RepDefLayer, compressive_encoding::Compression, page_layout::Layout,
+};
 use lance_file::reader::{FileReader, ReaderProjection};
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_row_ids_async, remap_row_ids_preserving_layout_async,
@@ -1573,6 +1576,9 @@ pub struct IvfQuantizationStorage<Q: Quantization> {
     /// every plane's projection of the file and a
     /// native partition's; see [`Self::plane_schema`].
     attach_schemas: AttachSchemas,
+    /// Missing ex-plane bytes per row when file metadata proves that whole
+    /// plane reads (including cache hits) use exact, non-null buffers.
+    exact_rabit_ex_row_bytes: OnceLock<Option<usize>>,
 }
 
 impl<Q: Quantization> DeepSizeOf for IvfQuantizationStorage<Q> {
@@ -1583,7 +1589,137 @@ impl<Q: Quantization> DeepSizeOf for IvfQuantizationStorage<Q> {
     }
 }
 
+fn fixed_width_page_has_no_nulls(encoding: &PageEncoding) -> bool {
+    let PageEncoding::Structural(encoding) = encoding else {
+        return false;
+    };
+    let (layers, values_have_no_nulls) = match encoding.layout.as_ref() {
+        Some(Layout::MiniBlockLayout(layout)) if layout.dictionary.is_none() => (
+            &layout.layers,
+            layout
+                .value_compression
+                .as_ref()
+                .is_some_and(fixed_width_values_have_no_nulls),
+        ),
+        Some(Layout::FullZipLayout(layout)) => (
+            &layout.layers,
+            layout
+                .value_compression
+                .as_ref()
+                .is_some_and(fixed_width_values_have_no_nulls),
+        ),
+        Some(Layout::ConstantLayout(layout)) if layout.inline_value.is_some() => {
+            (&layout.layers, true)
+        }
+        _ => return false,
+    };
+    !layers.is_empty()
+        && layers.iter().all(|&layer| {
+            layer == RepDefLayer::RepdefAllValidItem as i32
+                || layer == RepDefLayer::RepdefAllValidList as i32
+        })
+        && values_have_no_nulls
+}
+
+fn fixed_width_values_have_no_nulls(encoding: &CompressiveEncoding) -> bool {
+    match encoding.compression.as_ref() {
+        // Structural fixed-size-list value encodings can keep child validity
+        // in the values themselves, outside the page's definition levels.
+        Some(Compression::FixedSizeList(list)) => {
+            !list.has_validity
+                && list
+                    .values
+                    .as_deref()
+                    .is_some_and(fixed_width_values_have_no_nulls)
+        }
+        Some(Compression::Constant(value)) => value.value.is_some(),
+        Some(Compression::General(compressed)) => compressed
+            .values
+            .as_deref()
+            .is_some_and(fixed_width_values_have_no_nulls),
+        Some(Compression::ByteStreamSplit(compressed)) => compressed
+            .values
+            .as_deref()
+            .is_some_and(fixed_width_values_have_no_nulls),
+        Some(
+            Compression::Flat(_)
+            | Compression::OutOfLineBitpacking(_)
+            | Compression::InlineBitpacking(_)
+            | Compression::Range(_)
+            | Compression::Pcodec(_)
+            | Compression::Alp(_),
+        ) => true,
+        _ => false,
+    }
+}
+
 impl IvfQuantizationStorage<RabitQuantizer> {
+    /// Extra bytes charged by the eager flat RaBitQ partition over its sign
+    /// view. Without a proof, shared-heap scheduling must load the whole
+    /// partition to preserve the partition grouping and cutoff tie order.
+    #[doc(hidden)]
+    pub fn fast_sign_eager_extra_bytes(&self, part_id: usize) -> Option<usize> {
+        if cfg!(target_endian = "big")
+            || self.resident_columns_enabled()
+            || self.entry_columns() != EntryColumns::All
+            || self.frag_reuse_index.is_some()
+            || self.batch_remapper.is_some()
+        {
+            // Resident attaches can view or copy buffers. Remapping can rebuild
+            // or compact the eager batch even when every row in the sign view
+            // survives. Neither is covered by the exact file-read allocation.
+            return None;
+        }
+        (*self.exact_rabit_ex_row_bytes.get_or_init(|| {
+            let file = self.reader.metadata();
+            let schema = self.reader.schema();
+            // Index schemas may declare nullable fields even when all encoded
+            // pages are valid. Only those pages are normalized by exact reads
+            // without retaining validity or padded decoder buffers.
+            for plane in [0, 1] {
+                let projection = lance_file::versions::reader_projection_from_column_names(
+                    file.version(),
+                    schema,
+                    plane_columns(plane),
+                )
+                .ok()?;
+                for column in projection.column_indices {
+                    if !file
+                        .column_infos
+                        .get(column as usize)?
+                        .page_infos
+                        .iter()
+                        .all(|page| fixed_width_page_has_no_nulls(&page.encoding))
+                    {
+                        return None;
+                    }
+                }
+            }
+            // The current blocked ex array aliases its original batch column,
+            // and gated storage builds no second packed copy. The ex cache
+            // codec allocates each value buffer at its exact length too.
+            let mut columns = plane_columns(1).iter().map(|name| schema.field(name));
+            let code = columns.next()??.data_type();
+            let arrow_schema::DataType::FixedSizeList(item, width) = code else {
+                return None;
+            };
+            if item.data_type() != &arrow_schema::DataType::UInt8
+                || usize::try_from(width).ok()?
+                    != blocked_ex_code_bytes(
+                        self.metadata.rotated_dim(),
+                        self.metadata.num_bits.checked_sub(1)?,
+                    )
+                || !columns.all(|field| {
+                    field.is_some_and(|field| field.data_type() == arrow_schema::DataType::Float32)
+                })
+            {
+                return None;
+            }
+            (width as usize).checked_add(EX_PLANE_FACTOR_BYTES)
+        }))?
+        .checked_mul(self.partition_size(part_id))
+    }
+
     /// Load a Fast sign view only if physical and compacted offsets agree.
     pub async fn load_fast_sign_stage(
         &self,
@@ -1702,6 +1838,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             entry_columns: EntryColumns::default(),
             resident_attach: ResidentAttach::default(),
             attach_schemas: AttachSchemas::default(),
+            exact_rabit_ex_row_bytes: OnceLock::new(),
         })
     }
 
@@ -1758,6 +1895,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             entry_columns: EntryColumns::default(),
             resident_attach: ResidentAttach::default(),
             attach_schemas: AttachSchemas::default(),
+            exact_rabit_ex_row_bytes: OnceLock::new(),
         }
     }
 

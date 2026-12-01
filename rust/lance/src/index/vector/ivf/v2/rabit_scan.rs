@@ -317,21 +317,34 @@ impl RabitScanContext {
         !self.index.use_query_residual && self.raw_query.is_some()
     }
 
+    pub(super) fn supports_fast_signs(&self) -> bool {
+        self.query.approx_mode == ApproxMode::Fast
+            && self.index.uses_rabit_plane_cache()
+            && self.storage().supports_candidate_reads()
+            && self.has_raw_query_bounds()
+    }
+
     /// Build the ordinary Fast scorer from its sign plane. Compaction can
     /// remove physical offsets from eager storage. Keep its native reader
     /// for those partitions so the filtered path and heap order stay exact.
-    async fn prepare_fast_signs(
+    pub(super) async fn prepare_fast_signs(
         &self,
         partition_id: usize,
         dist_q_c: f32,
+        shared_heap: bool,
     ) -> Result<Option<PreparedPartitionSearch<FlatIndex, RabitQuantizer>>> {
-        if self.query.approx_mode != ApproxMode::Fast
-            || !self.index.uses_rabit_plane_cache()
-            || !self.storage().supports_candidate_reads()
-            || !self.has_raw_query_bounds()
-        {
+        if !self.supports_fast_signs() {
             return Ok(None);
         }
+        self.index.check_plane_partition_id(partition_id)?;
+        let extra_bytes = if shared_heap {
+            let Some(extra_bytes) = self.storage().fast_sign_eager_extra_bytes(partition_id) else {
+                return Ok(None);
+            };
+            Some(extra_bytes)
+        } else {
+            None
+        };
         let _prepare_timer = IndexTimer::new(self.metrics.as_ref(), IndexTiming::PartitionPrepare);
         self.pre_filter.wait_for_ready().await?;
         let io = self.metrics.io_stats();
@@ -353,16 +366,28 @@ impl RabitScanContext {
             self.pre_filter.clone(),
         )
         .await?;
+        // Plane entries cache row coverage separately from their storage. Use
+        // the entry's charge after filter preparation, as eager scoring does.
+        let scheduling_bytes = if let Some(extra_bytes) = extra_bytes {
+            let Some(bytes) = entry.size_bytes().checked_add(extra_bytes) else {
+                return Ok(None);
+            };
+            Some(bytes)
+        } else {
+            None
+        };
         let mut query = self.query.clone();
         query.dist_q_c = dist_q_c;
-        Ok(Some(self.index.prepared_search(
+        let mut prepared = self.index.prepared_search(
             partition_id,
             Arc::new(query),
             dist_q_c,
             filter,
             self.raw_query.clone(),
             entry,
-        )))
+        );
+        prepared.scheduling_bytes = scheduling_bytes;
+        Ok(Some(prepared))
     }
 
     /// Prepare whole ex codes with the same address view as candidate gathers.
@@ -389,7 +414,10 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RabitPreparedPartition> {
-        if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
+        if let Some(signs) = self
+            .prepare_fast_signs(partition_id, dist_q_c, false)
+            .await?
+        {
             return Ok(RabitPreparedPartition(PreparedRabitPartition::Ordinary(
                 signs,
             )));
@@ -596,7 +624,10 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RecordBatch> {
-        if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
+        if let Some(signs) = self
+            .prepare_fast_signs(partition_id, dist_q_c, false)
+            .await?
+        {
             let metrics = self.metrics.clone();
             let pool = self.index.scratch_pool.clone();
             let queued = Instant::now();

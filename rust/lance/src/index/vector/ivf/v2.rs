@@ -833,6 +833,8 @@ struct PreparedPartitionSearch<S: IvfSubIndex, Q: Quantization> {
     rq_search_cache: Option<Arc<RabitSearchCache>>,
     raw_query_context: Option<Arc<RabitRawQueryContext>>,
     part_entry: Arc<PartitionEntry<S, Q>>,
+    /// The whole partition's charge when this search pins only its sign plane.
+    scheduling_bytes: Option<usize>,
     use_query_residual: bool,
     use_residual_scratch: bool,
     /// Released together with `part_entry`, so the tracker's live count is the
@@ -1893,6 +1895,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             rq_search_cache: self.rq_search_cache.clone(),
             raw_query_context,
             part_entry,
+            scheduling_bytes: None,
             use_query_residual: self.use_query_residual,
             use_residual_scratch: self.use_residual_scratch,
             _in_flight: self.prepared_partitions.track(),
@@ -2650,6 +2653,16 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         Ok(Arc::new(entry))
     }
 
+    fn check_plane_partition_id(&self, partition_id: usize) -> Result<()> {
+        if partition_id >= self.ivf.num_partitions() {
+            return Err(Error::invalid_input(format!(
+                "partition id {partition_id} is out of range of {} partitions",
+                self.ivf.num_partitions()
+            )));
+        }
+        Ok(())
+    }
+
     async fn load_query_partition(
         &self,
         partition_id: usize,
@@ -2658,12 +2671,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         if !self.uses_rabit_plane_cache() {
             return self.load_partition(partition_id, true, metrics).await;
         }
-        if partition_id >= self.ivf.num_partitions() {
-            return Err(Error::invalid_input(format!(
-                "partition id {partition_id} is out of range of {} partitions",
-                self.ivf.num_partitions()
-            )));
-        }
+        self.check_plane_partition_id(partition_id)?;
         let mut entry = self
             .load_plane_partition_entry(partition_id, metrics.io_stats())
             .await?;
@@ -4070,6 +4078,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PreparedPartition
     for PreparedPartitionSearch<S, Q>
 {
     fn size_bytes(&self) -> usize {
+        self.scheduling_bytes
+            .unwrap_or_else(|| self.part_entry.size_bytes())
+    }
+
+    #[cfg(test)]
+    fn pinned_size_bytes(&self) -> usize {
         self.part_entry.size_bytes()
     }
 
