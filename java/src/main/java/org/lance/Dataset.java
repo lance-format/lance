@@ -884,6 +884,35 @@ public class Dataset implements Closeable {
   private native void nativeMigrateToStableRowIds();
 
   /**
+   * Stop reusing field IDs in this dataset.
+   *
+   * <p>By default, the highest field ID can be reused after its column is dropped. The migration
+   * records the largest currently referenced field ID as a persistent high-water mark. Later schema
+   * changes assign new IDs above this mark and advance it as needed.
+   *
+   * <p>Activation commits a new version and updates this dataset handle. The migration is one-way
+   * and idempotent.
+   *
+   * <p>WARNING: before running this, make sure every client that writes to the dataset enforces
+   * writer feature flags. A client that ignores them may discard the high-water mark and reuse
+   * field IDs.
+   *
+   * <pre>{@code
+   * try (Dataset dataset = Dataset.open(path)) {
+   *   dataset.migrateToNonReusableFieldIds();
+   * }
+   * }</pre>
+   */
+  public void migrateToNonReusableFieldIds() {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeMigrateToNonReusableFieldIds();
+    }
+  }
+
+  private native void nativeMigrateToNonReusableFieldIds();
+
+  /**
    * Add columns to the dataset.
    *
    * @param sqlExpressions The SQL expressions to add columns

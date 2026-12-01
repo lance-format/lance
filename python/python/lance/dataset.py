@@ -5551,6 +5551,31 @@ class LanceDataset(pa.dataset.Dataset):
         """
         self._ds.migrate_to_stable_row_ids()
 
+    def migrate_to_non_reusable_field_ids(self) -> None:
+        """
+        Stop reusing field IDs in this dataset.
+
+        By default, the highest field ID can be reused after its column is
+        dropped. The migration records the largest currently referenced field
+        ID as a persistent high-water mark. Later schema changes assign new
+        IDs above this mark and advance it as needed.
+
+        Activation commits a new version and updates this dataset handle.
+        The migration is one-way and idempotent.
+
+        WARNING: before running this, make sure every client that writes to the
+        dataset enforces writer feature flags. A client that ignores them may
+        discard the high-water mark and reuse field IDs.
+
+        Examples
+        --------
+        To migrate an existing dataset::
+
+            dataset = lance.dataset("example.lance")
+            dataset.migrate_to_non_reusable_field_ids()
+        """
+        self._ds.migrate_to_non_reusable_field_ids()
+
     def delete_config_keys(self, keys: list[str]) -> None:
         """Delete specified configuration keys from the dataset.
 
