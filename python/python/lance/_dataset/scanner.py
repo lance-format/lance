@@ -814,6 +814,7 @@ class ScannerBuilder:
         self._include_deleted_rows = None
         self._scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None
         self._strict_batch_size = False
+        self._ordered_results = True
         self._orderings = None
         self._disable_scoring_autoprojection = False
         self._substrait_aggregate = None
@@ -1437,6 +1438,11 @@ class ScannerBuilder:
         self._orderings = normalized_orderings
         return self
 
+    def ordered_results(self, ordered: bool) -> ScannerBuilder:
+        """Require score-ordered results for vector or full-text searches."""
+        self._ordered_results = ordered
+        return self
+
     def disable_scoring_autoprojection(self, disable: bool = True) -> ScannerBuilder:
         self._disable_scoring_autoprojection = disable
         return self
@@ -1502,6 +1508,7 @@ class ScannerBuilder:
             self._row_addr_allowlist,
             self._row_addr_blocklist,
             self._minhash_query,
+            self._ordered_results,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
