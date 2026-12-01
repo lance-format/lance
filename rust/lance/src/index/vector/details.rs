@@ -858,12 +858,25 @@ pub(super) async fn validate_stored_rq_layout(
         let file = scheduler
             .open_file(&path, &CachedFileSize::unknown())
             .await?;
-        let (schema, buffers) = FileReader::read_schema_and_global_buffers(&file).await?;
-        Ok::<_, Error>((file, schema, buffers))
+        match FileReader::read_schema_and_global_buffers(&file).await {
+            Ok((schema, buffers)) => Ok(Some((file, schema, buffers))),
+            Err(error @ Error::CorruptFile { .. }) if declared.is_none() => {
+                // An extension can use index.idx for its own non-Lance data.
+                // Keep errors from a damaged Lance root rather than skipping it.
+                let tail = read_last_block(file.reader().as_ref()).await?;
+                if tail.ends_with(lance_file::format::MAGIC) {
+                    Err(error)
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
     .await;
     let (file, schema, buffers) = match root {
-        Ok(root) => root,
+        Ok(Some(root)) => root,
+        Ok(None) => return Ok(()),
         Err(error) if error.is_not_found() => {
             return if declared.is_some() {
                 Err(Error::invalid_input(format!(

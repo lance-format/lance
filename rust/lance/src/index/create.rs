@@ -773,9 +773,12 @@ impl<'a> CreateIndexBuilder<'a> {
             .instrument(tracing::info_span!("execute_uncommitted"))
             .await?;
         let index_uuid = new_idx.uuid;
-        let built_native_unpadded = self.params.index_name() == LANCE_VECTOR_INDEX
-            && self.index_type.is_vector()
-            && new_idx.index_version < lance_table::format::PADDED_RQ_INDEX_VERSION as i32;
+        let built_native_unpadded = if self.index_type.is_vector() {
+            self.params.index_name() == LANCE_VECTOR_INDEX
+                && new_idx.index_version < lance_table::format::PADDED_RQ_INDEX_VERSION as i32
+        } else {
+            lance_index::scalar::BuiltinIndexType::try_from(self.index_type).is_ok()
+        };
         let removed_indices = if self.replace {
             load_all_indices(self.dataset)
                 .await?
