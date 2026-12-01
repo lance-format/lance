@@ -12701,6 +12701,12 @@ def test_ordered_results_preserves_winners(tmp_path, search):
         query = {"full_text_query": "apple", "limit": 3}
         expected = [4, 3, 2]
     else:
+        ds.create_index(
+            "vector",
+            "IVF_FLAT",
+            num_partitions=1,
+            ivf_centroids=np.array([[2.0]], dtype=np.float32),
+        )
         query = {"nearest": {"column": "vector", "q": [0.0], "k": 3}}
         expected = [0, 1, 2]
     options = {"columns": ["id", "payload"], "batch_size_bytes": 512, **query}
@@ -12715,3 +12721,23 @@ def test_ordered_results_preserves_winners(tmp_path, search):
         expected_page = ds.to_table(**page)
         assert len(expected_page) >= 2
         assert ds.to_table(ordered_results=False, **page).equals(expected_page)
+
+    ds.delete("id = 3")
+    tail = pa.Table.from_pylist(
+        [
+            {
+                "id": 5,
+                "vector": [0.25],
+                "text": "apple " * 15,
+                "payload": bytes([5]) * 512,
+            }
+        ],
+        schema=table.schema,
+    )
+    ds = lance.write_dataset(tail, tmp_path, mode="append")
+    mixed = ds.to_table(**options)
+    assert 5 in mixed["id"].to_pylist()
+    assert 3 not in mixed["id"].to_pylist()
+    assert mixed.sort_by("id").equals(
+        ds.to_table(ordered_results=False, **options).sort_by("id")
+    )

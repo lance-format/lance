@@ -23,7 +23,9 @@ impl RowStreamRead {
             .collect();
         if positions.len() != keys.len() - keys.null_count() {
             let admission = self.materialization_context.admission();
-            let batches = self.execute_batch(batch, batch_index, admission).await?;
+            let batches = self
+                .execute_batch(batch, batch_index, admission, decode_parallelism)
+                .await?;
             return Ok(futures::stream::iter(batches.into_iter().map(Ok)).boxed());
         }
 
@@ -194,12 +196,18 @@ impl RowStreamRead {
                     let batch = batch?;
                     let this = self.clone();
                     let admission = this.materialization_context.admission();
+                    let decode_parallelism = this.decode_parallelism();
                     DataFusionResult::Ok(
                         // SpawnedTask aborts on drop: cancelling the query
                         // cancels in-flight batches
                         SpawnedTask::spawn(
-                            this.execute_batch(batch, batch_index as u32, admission)
-                                .in_current_span(),
+                            this.execute_batch(
+                                batch,
+                                batch_index as u32,
+                                admission,
+                                decode_parallelism,
+                            )
+                            .in_current_span(),
                         )
                         .map(|res| match res {
                             Ok(result) => result,
@@ -237,3 +245,35 @@ impl RowStreamRead {
             })
     }
 }
+
+/// Counts futures actually under poll at the storage/decode boundary. The
+/// yield lets eligible sibling tasks start even on an in-memory fixture.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct DecodeProbe {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    polls: AtomicUsize,
+}
+
+#[cfg(test)]
+impl DecodeProbe {
+    pub(super) fn observe(
+        self: Arc<Self>,
+        task: MaterializedReadBatchesFut,
+    ) -> MaterializedReadBatchesFut {
+        async move {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+            self.peak.fetch_max(active, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            let result = task.await;
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            result
+        }
+        .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests;

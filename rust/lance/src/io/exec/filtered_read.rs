@@ -762,6 +762,13 @@ impl FilteredReadStream {
             })
             .buffered(fragment_readahead);
         let task_stream = fragment_streams.try_flatten().boxed();
+        #[cfg(test)]
+        let task_stream = match options.decode_probe {
+            Some(probe) => task_stream
+                .map_ok(move |task| probe.clone().observe(task))
+                .boxed(),
+            None => task_stream,
+        };
 
         // A batch never spans fragments, so a plan touching many fragments
         // with few rows each emits one tiny batch per fragment. Fragments
@@ -2153,6 +2160,8 @@ pub struct FilteredReadOptions {
     pub(crate) unordered_row_stream: bool,
     /// Upper bound on already selected, reorderable search hits, when known.
     pub(crate) selected_page_rows: Option<usize>,
+    #[cfg(test)]
+    decode_probe: Option<Arc<row_stream::DecodeProbe>>,
     /// The range of rows to read before applying the filter.
     pub scan_range_before_filter: Option<Range<u64>>,
     /// The range of rows to read after applying the filter.
@@ -2256,6 +2265,8 @@ impl FilteredReadOptions {
         Self {
             unordered_row_stream: false,
             selected_page_rows: None,
+            #[cfg(test)]
+            decode_probe: None,
             scan_range_before_filter: None,
             scan_range_after_filter: None,
             with_deleted_rows: false,
@@ -3954,6 +3965,7 @@ impl RowStreamRead {
         batch: RecordBatch,
         batch_index: u32,
         admission: crate::dataset::blob::BlobMaterializationAdmission,
+        decode_parallelism: usize,
     ) -> DataFusionResult<Vec<MaterializedBlobBatch>> {
         if batch.num_rows() == 0 {
             return Ok(vec![MaterializedBlobBatch::unreserved(
@@ -3962,7 +3974,7 @@ impl RowStreamRead {
         }
         let (internal_plan, options) = self.plan_batch(self.key_array(&batch, "input")?).await?;
         let read = self.planned_read(internal_plan, options, batch_index)?;
-        let read_batches = read.collect_all(self.decode_parallelism()).await?;
+        let read_batches = read.collect_all(decode_parallelism).await?;
         let read_data = MaterializedBlobBatch::concat(&read.output_schema, read_batches)?;
         let attached = self.attach_columns(batch, read_data)?;
         let batch_size_bytes = self
