@@ -136,6 +136,9 @@ pub(super) enum Scenario {
 /// treat them alike: a different fragment is visible in the fragment ids a
 /// transaction carries, while a different column of the *same* fragment is only
 /// visible to something that reasons about fields.
+///
+/// Not to be confused with lance-table's `Footprint`, the parts a transaction
+/// touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Placement {
     /// Fragment 0, field `c` — exactly what `ours` touches.
@@ -731,7 +734,7 @@ async fn stage_merge(dataset: &Arc<Dataset>, preserves_nullability: bool) -> Res
 
 /// A BTree over `a`, covering only `fragment`.
 ///
-/// Scoped rather than whole-dataset so the index has a placement at all: the
+/// Scoped rather than whole-dataset so the index covers specific fragments: the
 /// `fragment_bitmap` it carries is what the rewrite arms of
 /// `check_create_index_txn` compare against.
 async fn stage_create_index(dataset: &Arc<Dataset>, fragment: usize) -> Result<Staged> {

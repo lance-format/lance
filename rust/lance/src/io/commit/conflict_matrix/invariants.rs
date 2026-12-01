@@ -28,6 +28,7 @@ use lance_table::format::Fragment;
 
 use super::scenarios::{Scenario, row_counts};
 use crate::Dataset;
+use crate::index::DatasetIndexExt;
 
 /// Check every invariant against a landing, panicking with `context` on the
 /// first failure.
@@ -52,7 +53,6 @@ pub(super) async fn check_all(before: &Dataset, after: &Dataset, ours: Scenario,
 /// returns. An index segment left describing values a concurrent writer
 /// replaced, or covering rows twice, shows up here and nowhere else.
 async fn indexed_queries_match_a_full_scan(after: &Dataset, context: &str) {
-    use crate::index::DatasetIndexExt;
     let has_index_on_a = after
         .load_indices()
         .await

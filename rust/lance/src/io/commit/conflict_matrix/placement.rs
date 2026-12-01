@@ -21,8 +21,8 @@
 //!   reasons about fields, so a resolver can distinguish the fragment case and
 //!   still miss this one.
 //!
-//! A cell where the answers differ is a pair legacy resolves by what it touches. A
-//! cell where they agree is one it resolves by opcode alone — which may be
+//! A cell where the answers differ is a pair legacy resolves by what it touches.
+//! A cell where they agree is one it resolves by opcode alone — which may be
 //! correct, or may be conservatism worth revisiting, but either way it is now
 //! recorded rather than unasked.
 //!

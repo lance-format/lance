@@ -195,8 +195,8 @@ const PARITY_GAPS: &[(Scenario, &str)] = &[
     (Scenario::ActionAppendAndConfig, MIXED_PAIRS_FAIL_CLOSED),
 ];
 
-const MIXED_PAIRS_FAIL_CLOSED: &str = "check_action_txn fails every mixed pair closed; \
-     conflict parity 1/5 (Append + ConfigUpdate) gives legacy operations footprints";
+const MIXED_PAIRS_FAIL_CLOSED: &str = "named operations have no footprint yet, so a pair of \
+     an action set and a named operation always conflicts; #10473 gives them one";
 
 fn parity_gap_reason(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
     [ours, theirs].into_iter().find_map(|scenario| {
