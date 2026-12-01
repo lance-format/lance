@@ -345,12 +345,11 @@ impl DatasetDelta {
         // window is empty, and so a reversed pair names the caller's dates.
         if let (Some(begin_ts), Some(end_ts)) =
             (self.caller_begin_timestamp, self.caller_end_timestamp)
+            && begin_ts > end_ts
         {
-            if begin_ts > end_ts {
-                return Err(Error::invalid_input(format!(
-                    "begin date {begin_ts} is newer than end date {end_ts}"
-                )));
-            }
+            return Err(Error::invalid_input(format!(
+                "begin date {begin_ts} is newer than end date {end_ts}"
+            )));
         }
         let dates = (self.begin_timestamp, self.end_timestamp);
         let (begin_version, end_version) = if let (Some(begin_ts), Some(end_ts)) = dates {
