@@ -495,7 +495,7 @@ impl Payload {
         }
         let cache = &self.dataset.index_cache;
         let mut checked = HashSet::new();
-        let mut scratch = MemoryConsumer::new("FTS covering route").register(pool);
+        let scratch = MemoryConsumer::new("FTS covering route").register(pool);
         for row in 0..batch.num_rows() {
             let Some((uuid, part, _)) = fts_doc_location(batch, row)? else {
                 continue;
@@ -1032,7 +1032,7 @@ impl ExecutionPlan for FtsCoveringExec {
                         } else {
                             batch.slice(start, step.min(rows - start))
                         };
-                        Ok((part, take))
+                        Ok::<_, datafusion::error::DataFusionError>((part, take))
                     })))
                 }
             })
