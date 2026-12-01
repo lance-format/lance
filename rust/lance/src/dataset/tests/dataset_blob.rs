@@ -4113,9 +4113,13 @@ impl object_store::ObjectStore for HeadProbeStore {
 }
 
 /// External blobs written without a range have no stored size. Reading a batch
-/// of them must look up each distinct object once, with the lookups overlapping.
+/// of them, by take or by a scan that returns blob bytes, must look up each
+/// distinct object once, with the lookups overlapping.
+#[rstest]
+#[case::take(false)]
+#[case::scan(true)]
 #[tokio::test]
-async fn test_external_blob_unknown_sizes_are_resolved_once_and_concurrently() {
+async fn test_external_blob_unknown_sizes_are_resolved_once_and_concurrently(#[case] scan: bool) {
     const OBJECTS: usize = 16;
     const ROWS_PER_OBJECT: usize = 2;
 
@@ -4159,18 +4163,29 @@ async fn test_external_blob_unknown_sizes_are_resolved_once_and_concurrently() {
         .unwrap();
 
     probe.heads.store(0, Ordering::SeqCst);
-    let indices: Vec<u64> = (0..(OBJECTS * ROWS_PER_OBJECT) as u64).collect();
-    let files = dataset
-        .take_blobs_by_indices(&indices, "blob")
-        .await
-        .unwrap();
+    if scan {
+        let mut scanner = dataset.scan();
+        scanner.blob_handling(BlobHandling::AllBinary);
+        let batch = scanner.try_into_batch().await.unwrap();
+        let bytes = batch["blob"].as_binary::<i64>();
+        assert_eq!(bytes.len(), OBJECTS * ROWS_PER_OBJECT);
+        for (row, value) in bytes.iter().enumerate() {
+            assert_eq!(value.unwrap(), payloads[row / ROWS_PER_OBJECT].as_slice());
+        }
+    } else {
+        let indices: Vec<u64> = (0..(OBJECTS * ROWS_PER_OBJECT) as u64).collect();
+        let files = dataset
+            .take_blobs_by_indices(&indices, "blob")
+            .await
+            .unwrap();
 
-    for (row, file) in files.iter().enumerate() {
-        let payload = &payloads[row / ROWS_PER_OBJECT];
-        let file = file.as_ref().unwrap();
-        assert_eq!(file.base_id(), None);
-        assert_eq!(file.size(), payload.len() as u64);
-        assert_eq!(file.read().await.unwrap().as_ref(), payload.as_slice());
+        for (row, file) in files.iter().enumerate() {
+            let payload = &payloads[row / ROWS_PER_OBJECT];
+            let file = file.as_ref().unwrap();
+            assert_eq!(file.base_id(), None);
+            assert_eq!(file.size(), payload.len() as u64);
+            assert_eq!(file.read().await.unwrap().as_ref(), payload.as_slice());
+        }
     }
     assert_eq!(
         probe.heads.load(Ordering::SeqCst),

@@ -229,6 +229,7 @@ pub(super) async fn search_prepared_segments(
     pre_filter: Arc<dyn PreFilter>,
     metrics: Arc<FtsIndexMetrics>,
     initial_score_floor: Option<f32>,
+    unordered_results: bool,
 ) -> Result<Vec<ScoredDoc>> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
     let searches = indices
@@ -265,12 +266,13 @@ pub(super) async fn search_prepared_segments(
         })
         .collect::<Vec<_>>();
     let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
-    merge_ranked_segments(searches, limit).await
+    merge_ranked_segments(searches, limit, unordered_results).await
 }
 
 pub(super) async fn merge_ranked_segments<D: Ord>(
     searches: impl futures::Stream<Item = Result<Vec<D>>>,
     limit: usize,
+    unordered_results: bool,
 ) -> Result<Vec<D>> {
     let mut candidates: std::collections::BinaryHeap<std::cmp::Reverse<D>> = Default::default();
     futures::pin_mut!(searches);
@@ -285,8 +287,12 @@ pub(super) async fn merge_ranked_segments<D: Ord>(
         }
     }
 
-    Ok(candidates
-        .into_sorted_vec()
+    let documents = if unordered_results {
+        candidates.into_vec()
+    } else {
+        candidates.into_sorted_vec()
+    };
+    Ok(documents
         .into_iter()
         .map(|std::cmp::Reverse(document)| document)
         .collect())

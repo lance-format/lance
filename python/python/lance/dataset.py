@@ -11,7 +11,7 @@ import random
 import re
 import time
 import warnings
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -185,7 +185,6 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
-        self._uri = uri
         self._storage_options = storage_options
         self._base_store_params = base_store_params
 
@@ -224,6 +223,7 @@ class LanceDataset(pa.dataset.Dataset):
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             base_store_params=base_store_params,
         )
+        self._uri = self._ds.uri
         self._default_scan_options = _snapshot_scan_scope_defaults(default_scan_options)
         self._read_params = read_params
 
@@ -458,13 +458,15 @@ class LanceDataset(pa.dataset.Dataset):
         """
         if storage_options is None:
             storage_options = self._storage_options
+        else:
+            storage_options = dict(storage_options)
         new_ds = self._ds.create_branch(
             branch, reference, storage_options, metadata=metadata
         )
         ds = LanceDataset.__new__(LanceDataset)
         ds._ds = new_ds
         ds._uri = new_ds.uri
-        ds._storage_options = self._storage_options
+        ds._storage_options = storage_options
         ds._base_store_params = self._base_store_params
         ds._namespace_client = self._namespace_client
         ds._table_id = self._table_id
@@ -618,6 +620,7 @@ class LanceDataset(pa.dataset.Dataset):
         strict_batch_size: Optional[bool] = None,
         order_by: Optional[List[Union[ColumnOrdering, str]]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
+        ordered_results: Optional[bool] = None,
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
     ) -> LanceScanner:
@@ -846,6 +849,11 @@ class LanceDataset(pa.dataset.Dataset):
             if scan_in_order is true. Otherwise it will fellow as a random order.
             If specified, the return rows will follow the orderings. If a string is
             specified, it will assume ascending and nulls last ordering.
+        ordered_results: bool, default True
+            Vector and full-text searches normally return rows in score order.
+            Set False when you need the selected hits and scores in any order.
+            Ties at the cutoff follow the search's usual tie handling.
+            Explicit order_by and pages with a positive offset retain their order.
         disable_scoring_autoprojection: bool, default False
             Currently, when a search (vector or full text) is performed, the scoring
             column (_distance, _score) is added to the end of the output even when a
@@ -966,6 +974,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.scan_stats_callback, scan_stats_callback)
         setopt(builder.strict_batch_size, strict_batch_size)
         setopt(builder.order_by, order_by)
+        setopt(builder.ordered_results, ordered_results)
         setopt(builder.disable_scoring_autoprojection, disable_scoring_autoprojection)
         # columns=None has a special meaning. we can't treat it as "user didn't specify"
         if self._default_scan_options is None:
@@ -1107,6 +1116,7 @@ class LanceDataset(pa.dataset.Dataset):
         include_deleted_rows: Optional[bool] = None,
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
+        ordered_results: Optional[bool] = None,
     ) -> pa.Table:
         """Read the data into memory as a :py:class:`pyarrow.Table`
 
@@ -1205,6 +1215,11 @@ class LanceDataset(pa.dataset.Dataset):
             if scan_in_order is true. Otherwise it will fellow as a random order.
             If specified, the return rows will follow the orderings. If a string is
             specified, it will assume ascending and nulls last ordering.
+        ordered_results: bool, default True
+            Vector and full-text searches normally return rows in score order.
+            Set False when you need the selected hits and scores in any order.
+            Ties at the cutoff follow the search's usual tie handling.
+            Explicit order_by and pages with a positive offset retain their order.
         disable_scoring_autoprojection: bool, default False
             Currently, when a search (vector or full text) is performed, the scoring
             column (_distance, _score) is added to the end of the output even when a
@@ -1247,6 +1262,7 @@ class LanceDataset(pa.dataset.Dataset):
             include_deleted_rows=include_deleted_rows,
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
+            ordered_results=ordered_results,
         ).to_table()
 
     def to_pandas(
@@ -1270,11 +1286,13 @@ class LanceDataset(pa.dataset.Dataset):
         io_buffer_size: Optional[int] = None,
         late_materialization: Optional[bool | List[str]] = None,
         blob_mode: str = _BLOB_PANDAS_MODE_LAZY,
+        batch_size_bytes: Optional[int] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         include_deleted_rows: Optional[bool] = None,
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
+        ordered_results: Optional[bool] = None,
         **kwargs,
     ) -> "pd.DataFrame":
         """Read the data into a :py:class:`pandas.DataFrame`.
@@ -1284,6 +1302,8 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
+        batch_size_bytes: int, optional
+            Approximate byte target per scan batch.
         blob_mode: str, default "lazy"
             Controls how blob columns are returned.
 
@@ -1300,6 +1320,7 @@ class LanceDataset(pa.dataset.Dataset):
             offset=offset,
             nearest=nearest,
             batch_size=batch_size,
+            batch_size_bytes=batch_size_bytes,
             io_buffer_size=io_buffer_size,
             batch_readahead=batch_readahead,
             fragment_readahead=fragment_readahead,
@@ -1316,6 +1337,7 @@ class LanceDataset(pa.dataset.Dataset):
             include_deleted_rows=include_deleted_rows,
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
+            ordered_results=ordered_results,
         ).to_pandas(blob_mode=blob_mode, **kwargs)
 
     @property
@@ -1568,24 +1590,47 @@ class LanceDataset(pa.dataset.Dataset):
         # Use the new path-based Rust function directly
         self._ds.update_field_metadata_by_path(field_updates, replace=replace)
 
-    def get_fragments(self, filter: Optional[Expression] = None) -> List[LanceFragment]:
-        """Get all fragments from the dataset.
+    def get_fragments(
+        self, filter: Optional[Union[str, Expression]] = None
+    ) -> List[LanceFragment]:
+        """Get candidate fragments in manifest order.
 
-        Note: filter is not supported yet.
+        If supplied, a SQL predicate or PyArrow expression can rule out
+        fragments using scalar index metadata. Read the returned fragments at
+        the same dataset version with the same resolved filter. Bind
+        query-scoped values such as ``now()`` once before planning and reuse
+        that filter on workers. With no filter, return all fragments.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> dataset = lance.write_dataset(
+        ...     pa.table({"x": [0, 1, 2, 3]}), "memory://", max_rows_per_file=2
+        ... )
+        >>> dataset.create_scalar_index("x", "ZONEMAP")
+        >>> fragments = dataset.get_fragments(filter="x >= 2")
+        >>> scan = dataset.scanner(fragments=fragments, filter="x >= 2")
+        >>> scan.to_table()["x"].to_pylist()
+        [2, 3]
         """
-        if filter is not None:
-            raise ValueError("get_fragments() does not support filter yet")
         snapshot = copy.copy(self)
+        encoded_filter = snapshot._encode_fragment_filter(filter)
         return [
             LanceFragment(snapshot, None, fragment=fragment, _dataset_is_snapshot=True)
-            for fragment in snapshot._ds.get_fragments()
+            for fragment in snapshot._ds.get_fragments(encoded_filter)
         ]
 
-    def fragment_ids(self) -> Bitmap:
-        """Get the ids of all fragments in the currently checked out version.
+    def fragment_ids(self, filter: Optional[Union[str, Expression]] = None) -> Bitmap:
+        """Get candidate fragment IDs in the currently checked out version.
 
-        Unlike :meth:`get_fragments`, this does not create an object for every
-        fragment.
+        If supplied, a SQL predicate or PyArrow expression can rule out
+        fragments using scalar index metadata. Fragments with incomplete index
+        coverage or inconclusive statistics are retained. Apply the same
+        resolved filter at the same dataset version when reading or updating
+        candidates. Bind query-scoped values such as ``now()`` once before
+        planning and reuse that filter on workers.
+        With no filter, return all fragment IDs.
 
         Examples
         --------
@@ -1597,8 +1642,20 @@ class LanceDataset(pa.dataset.Dataset):
         ... )
         >>> list(dataset.fragment_ids())
         [0, 1]
+        >>> dataset.create_scalar_index("x", "ZONEMAP")
+        >>> list(dataset.fragment_ids(filter=pa.compute.field("x") >= 2))
+        [1]
         """
-        return self._ds.fragment_ids()
+        return self._ds.fragment_ids(self._encode_fragment_filter(filter))
+
+    def _encode_fragment_filter(
+        self, filter: Optional[Union[str, Expression]]
+    ) -> Optional[Union[str, bytes]]:
+        if isinstance(filter, pa.compute.Expression):
+            return _serialize_expression(filter, self._ds.schema)
+        if filter is not None and not isinstance(filter, str):
+            raise TypeError("filter must be a SQL string or a PyArrow expression")
+        return filter
 
     def get_fragment(self, fragment_id: int) -> Optional[LanceFragment]:
         """Get the fragment with fragment id."""
@@ -1717,6 +1774,7 @@ class LanceDataset(pa.dataset.Dataset):
         strict_batch_size: Optional[bool] = None,
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
+        ordered_results: Optional[bool] = None,
         **kwargs,
     ) -> Iterator[pa.RecordBatch]:
         """Read the dataset as materialized record batches.
@@ -1754,6 +1812,7 @@ class LanceDataset(pa.dataset.Dataset):
             strict_batch_size=strict_batch_size,
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
+            ordered_results=ordered_results,
         ).to_batches()
 
     def sample(
@@ -2944,6 +3003,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds = copy.copy(self)
         if version != ds.version:
             ds._ds = self._ds.checkout_version(version)
+            ds._uri = ds._ds.uri
         return ds
 
     def restore(self):
@@ -3865,6 +3925,7 @@ class LanceDataset(pa.dataset.Dataset):
         streaming_sample_rate: Optional[int] = None,
         streaming_coreset_rate: Optional[int] = None,
         streaming_refine_passes: Optional[int] = None,
+        kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
         require_commit: bool = True,
@@ -4094,6 +4155,8 @@ class LanceDataset(pa.dataset.Dataset):
                 kwargs["streaming_coreset_rate"] = streaming_coreset_rate
             if streaming_refine_passes is not None:
                 kwargs["streaming_refine_passes"] = streaming_refine_passes
+            if kmeans_algorithm is not None:
+                kwargs["kmeans_algorithm"] = kmeans_algorithm
 
             if (precomputed_partition_dataset is not None) and (ivf_centroids is None):
                 raise ValueError(
@@ -4276,6 +4339,7 @@ class LanceDataset(pa.dataset.Dataset):
         streaming_sample_rate: Optional[int] = None,
         streaming_coreset_rate: Optional[int] = None,
         streaming_refine_passes: Optional[int] = None,
+        kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         **kwargs,
@@ -4395,6 +4459,15 @@ class LanceDataset(pa.dataset.Dataset):
             Number of extra streaming Lloyd refinement passes to run after streaming
             coreset training. Each pass loads at most
             ``num_partitions * streaming_sample_rate`` raw vectors at a time.
+        kmeans_algorithm : str, optional
+            The clustering that trains IVF centroids and PQ codebooks:
+            ``"lloyd"`` (the default) or ``"emeans"``. e-means supports only
+            ``l2`` and ``cosine``; other metrics are rejected, even with
+            ``ivf_centroids``. It ignores ``max_iters``. IVF uses it at each
+            node of hierarchical k-means, when more than 256 partitions are
+            trained from a sample; streaming training and retraining from
+            ``ivf_centroids`` always run Lloyd. PQ uses it for codebooks trained
+            from scratch on at least 16 rows per code.
         kwargs :
             Parameters passed to the index building process.
 
@@ -4519,6 +4592,7 @@ class LanceDataset(pa.dataset.Dataset):
             streaming_sample_rate=streaming_sample_rate,
             streaming_coreset_rate=streaming_coreset_rate,
             streaming_refine_passes=streaming_refine_passes,
+            kmeans_algorithm=kmeans_algorithm,
             skip_transpose=skip_transpose,
             require_commit=True,
             **kwargs,
@@ -4556,6 +4630,7 @@ class LanceDataset(pa.dataset.Dataset):
         streaming_sample_rate: Optional[int] = None,
         streaming_coreset_rate: Optional[int] = None,
         streaming_refine_passes: Optional[int] = None,
+        kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
         covering_columns: Optional[list[str]] = None,
@@ -4673,6 +4748,7 @@ class LanceDataset(pa.dataset.Dataset):
             streaming_sample_rate=streaming_sample_rate,
             streaming_coreset_rate=streaming_coreset_rate,
             streaming_refine_passes=streaming_refine_passes,
+            kmeans_algorithm=kmeans_algorithm,
             skip_transpose=skip_transpose,
             rabitq_model=rabitq_model,
             require_commit=False,
@@ -5541,13 +5617,15 @@ class LanceDataset(pa.dataset.Dataset):
         *,
         begin_version: Optional[int] = None,
         end_version: Optional[int] = None,
+        begin_date: Optional[datetime] = None,
+        end_date: Optional[datetime] = None,
     ) -> "DatasetDelta":
         """
         Compare changes between two versions of this dataset.
 
         You must specify either ``compared_against`` (shorthand for comparing the
-        current version against a specific version) or both ``begin_version``
-        and ``end_version`` for an explicit range.
+        current version against a specific version), both ``begin_version``
+        and ``end_version`` for an explicit range, or a ``begin_date`` window.
 
         Delta accessors raise ``ValueError`` if ``begin_version`` is greater than
         ``end_version``.
@@ -5567,6 +5645,25 @@ class LanceDataset(pa.dataset.Dataset):
         end_version : int, optional
             The end version (inclusive) for the comparison range.
             Must be used together with ``begin_version``.
+        begin_date : datetime, optional
+            Exclusive start of a time window. A naive datetime, or one whose
+            ``utcoffset()`` is ``None``, is a local wall time, matching
+            :meth:`versions` and ``asof``. An aware datetime converts as an
+            instant. Must not be combined with a version range.
+
+            Bounds use the microsecond precision :meth:`versions` and
+            :meth:`get_version` expose. Those methods floor manifest
+            nanoseconds; passing a reported timestamp back selects that same
+            commit. The latest commit at or before this microsecond is
+            excluded. Commits that share a microsecond are one boundary, the
+            later commit, so this start skips every commit in that microsecond.
+        end_date : datetime, optional
+            Inclusive end of a time window, interpreted the same way as
+            ``begin_date``. The latest commit at or before this microsecond is
+            included, which keeps every commit that shares it. Requires
+            ``begin_date``. When omitted, the latest committed version is the
+            end, including commits from another writer, and row reads use that
+            same snapshot.
 
         Returns
         -------
@@ -5615,6 +5712,10 @@ class LanceDataset(pa.dataset.Dataset):
             builder = builder.with_begin_version(begin_version)
         if end_version is not None:
             builder = builder.with_end_version(end_version)
+        if begin_date is not None:
+            builder = builder.with_begin_date(begin_date)
+        if end_date is not None:
+            builder = builder.with_end_date(end_date)
 
         return builder.build()
 
@@ -6038,6 +6139,8 @@ def write_dataset(
         The data to be written. Acceptable types are:
         - Pandas DataFrame, Polars DataFrame
         - Pyarrow Table, RecordBatch, Dataset, Scanner, or RecordBatchReader
+        - An object exposing the Arrow PyCapsule stream protocol (requires
+          PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)
         - A dict of columns, or a non-empty list of row dicts
         - A non-empty list of instances of the same Pydantic model class

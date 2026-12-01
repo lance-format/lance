@@ -167,6 +167,7 @@ impl PartialEq for LocatedMatch {
 }
 impl Eq for LocatedMatch {}
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn search_with_locations(
     indices: &[Arc<InvertedIndex>],
     segments: &[IndexMetadata],
@@ -175,6 +176,7 @@ pub(super) async fn search_with_locations(
     prefilter: Arc<dyn PreFilter>,
     metrics: Arc<FtsIndexMetrics>,
     boost: f32,
+    unordered_results: bool,
 ) -> Result<RecordBatch> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
     if indices.len() != segments.len() {
@@ -221,7 +223,7 @@ pub(super) async fn search_with_locations(
             }
         })
         .buffer_unordered(get_num_compute_intensive_cpus());
-    let hits = merge_ranked_segments(searches, limit).await?;
+    let hits = merge_ranked_segments(searches, limit, unordered_results).await?;
     let (docs, locations): (Vec<_>, Vec<_>) = hits
         .into_iter()
         .map(|mut hit| {

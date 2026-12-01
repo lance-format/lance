@@ -1780,6 +1780,11 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
     sample_loss: SampleLoss,
 ) -> Result<IvfModel> {
+    // Checked before supplied centroids skip training, so the request is
+    // rejected either way.
+    params
+        .kmeans_algorithm
+        .validate_metric(metric_type, "IVF")?;
     let num_partitions = params.num_partitions.unwrap();
     let centroids = params.centroids.clone();
     if let (Some(centroids), false) = (centroids.as_deref(), params.retrain) {
@@ -1960,6 +1965,9 @@ async fn train_ivf_model_from_sample_with_loss(
             metric_type
         )));
     }
+    params
+        .kmeans_algorithm
+        .validate_metric(metric_type, "IVF")?;
     if let Some(centroids) = &params.centroids {
         if !params.retrain {
             return Err(Error::invalid_input(
@@ -3520,6 +3528,7 @@ where
     };
     let kmeans_params = KMeansParams::new(centroids, params.max_iters as u32, REDOS, metric_type)
         .with_balance_factor(1.0)
+        .with_hierarchical_node_algorithm(params.kmeans_algorithm.clone())
         .with_on_progress(on_progress);
     let kmeans = lance_index::vector::kmeans::train_kmeans::<T>(
         data,
@@ -6000,6 +6009,7 @@ async fn train_ivf_model(
 mod tests {
     use super::*;
     use lance_core::utils::row_addr_remap::RowAddrRemap;
+    use lance_index::vector::kmeans::KMeansAlgorithm;
 
     use std::collections::HashSet;
     use std::f32::consts::TAU;
@@ -6367,6 +6377,7 @@ mod tests {
                     query_parallelism: lance_index::vector::DEFAULT_QUERY_PARALLELISM,
                     dist_q_c: 0.0,
                     approx_mode: Default::default(),
+                    segment_ef: Default::default(),
                     rq_graph_scoring: Default::default(),
                 };
                 let (partitions, _) = index.find_partitions(&query).unwrap();
@@ -7257,6 +7268,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn train_ivf_from_sample_defaults_to_lloyd_and_rejects_emeans_for_dot() {
+        let sample = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]),
+            2,
+        )
+        .unwrap();
+        let lloyd = IvfBuildParams::new(1);
+        train_ivf_model_from_sample(sample.clone(), MetricType::Dot, &lloyd, noop_progress())
+            .await
+            .unwrap();
+        let params = IvfBuildParams {
+            kmeans_algorithm: KMeansAlgorithm::EMeans(Default::default()),
+            ..lloyd
+        };
+        let error = train_ivf_model_from_sample(sample, MetricType::Dot, &params, noop_progress())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("e-means supports only the l2 and cosine metrics, got dot"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn train_ivf_from_sample_retrains_initial_centroids() {
         let sample = FixedSizeListArray::try_new_from_values(
             Float32Array::from(vec![3.0, 4.0, 5.0, 6.0]),
@@ -7285,6 +7323,61 @@ mod tests {
                 .values()
                 .as_ref(),
             &[4.0, 5.0]
+        );
+    }
+
+    #[rstest]
+    #[case::lloyd(KMeansAlgorithm::Lloyd)]
+    #[case::emeans(KMeansAlgorithm::EMeans(Default::default()))]
+    #[tokio::test]
+    async fn train_ivf_from_sample_retrains_many_initial_centroids(
+        #[case] kmeans_algorithm: KMeansAlgorithm,
+    ) {
+        // Above 256 partitions, training without seeds would build a hierarchy;
+        // supplied seeds must still get exactly one Lloyd update.
+        const NUM_PARTITIONS: usize = 257;
+        let seeds = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(
+                (0..NUM_PARTITIONS)
+                    .flat_map(|i| [10.0 * i as f32, 0.0])
+                    .collect::<Vec<_>>(),
+            ),
+            2,
+        )
+        .unwrap();
+        let sample = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(
+                (0..NUM_PARTITIONS)
+                    .flat_map(|i| {
+                        let x = 10.0 * i as f32;
+                        [x - 1.0, 2.0, x + 3.0, 2.0]
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            2,
+        )
+        .unwrap();
+        let mut params =
+            IvfBuildParams::try_with_centroids(NUM_PARTITIONS, Arc::new(seeds)).unwrap();
+        params.retrain = true;
+        params.max_iters = 1;
+        params.kmeans_algorithm = kmeans_algorithm;
+        let model = train_ivf_model_from_sample(sample, MetricType::L2, &params, noop_progress())
+            .await
+            .unwrap();
+        let expected = (0..NUM_PARTITIONS)
+            .flat_map(|i| [10.0 * i as f32 + 1.0, 2.0])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            model
+                .centroids
+                .as_ref()
+                .unwrap()
+                .values()
+                .as_primitive::<Float32Type>()
+                .values()
+                .as_ref(),
+            expected.as_slice()
         );
     }
 

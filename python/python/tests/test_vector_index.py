@@ -3281,6 +3281,43 @@ def test_optimize_indices(indexed_dataset):
     assert stats["num_indices"] == 2
 
 
+@pytest.mark.parametrize(
+    "enable_partition_rebalancing, expect_split", [(None, False), (True, True)]
+)
+def test_optimize_indices_partition_rebalancing_with_merge_count(
+    tmp_path, enable_partition_rebalancing, expect_split
+):
+    rng = np.random.default_rng(42)
+    dataset = lance.write_dataset(
+        vec_to_table(rng.standard_normal((400, 8), dtype=np.float32)), tmp_path
+    )
+    # 400 rows at 200 per partition: two partitions, split above 800 rows.
+    dataset = dataset.create_index(
+        "vector", index_type="IVF_FLAT", target_partition_size=200
+    )
+    dataset = lance.write_dataset(
+        vec_to_table(rng.standard_normal((2000, 8), dtype=np.float32)),
+        dataset.uri,
+        mode="append",
+    )
+
+    dataset.optimize.optimize_indices(
+        num_indices_to_merge=1,
+        enable_partition_rebalancing=enable_partition_rebalancing,
+    )
+    stats = dataset.stats.index_stats("vector_idx")
+    assert stats["num_indices"] == 1
+    num_partitions = stats["indices"][0]["num_partitions"]
+    assert (num_partitions > 2) == expect_split, num_partitions
+
+
+def test_optimize_indices_partition_rebalancing_rejects_append(indexed_dataset):
+    with pytest.raises(OSError, match="enable_partition_rebalancing"):
+        indexed_dataset.optimize.optimize_indices(
+            num_indices_to_merge=0, enable_partition_rebalancing=True
+        )
+
+
 @pytest.mark.parametrize("enable_stable_row_ids", [False, True])
 def test_segment_ownership_filter_precedes_partition_topk(
     tmp_path, enable_stable_row_ids

@@ -790,6 +790,20 @@ async fn prepare_vector_segment_build(
         )));
     };
 
+    // Checked against the index metric: supplied IVF centroids skip IVF
+    // training, and PQ trains with L2 whatever the metric.
+    for stage in stages {
+        match stage {
+            StageParams::Ivf(ivf) => ivf
+                .kmeans_algorithm
+                .validate_metric(params.metric_type, "IVF")?,
+            StageParams::PQ(pq) => pq
+                .kmeans_algorithm
+                .validate_metric(params.metric_type, "PQ")?,
+            _ => {}
+        }
+    }
+
     if ivf_params0.target_partition_size == Some(0) {
         return Err(Error::invalid_input(
             "target_partition_size must be greater than zero",
@@ -2466,6 +2480,7 @@ fn derive_ivf_params(ivf_model: &IvfModel) -> IvfBuildParams {
         streaming_sample_rate: None,
         streaming_coreset_rate: None,
         streaming_refine_passes: 0,
+        kmeans_algorithm: Default::default(),
         precomputed_partitions_file: None,
         precomputed_shuffle_buffers: None,
         shuffle_partition_batches: 1024 * 10, // Default
@@ -2482,6 +2497,7 @@ fn derive_pq_params(pq_quantizer: &ProductQuantizer) -> PQBuildParams {
         num_bits: pq_quantizer.num_bits as usize,
         max_iters: 50,   // Default
         kmeans_redos: 1, // Default
+        kmeans_algorithm: Default::default(),
         codebook: Some(Arc::new(pq_quantizer.codebook.clone())),
         sample_rate: 256, // Default
     }
@@ -2682,6 +2698,7 @@ mod tests {
     use lance_file::writer::FileWriterOptions;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::vector::ivf::builder::IvfBuildParams;
+    use lance_index::vector::kmeans::KMeansAlgorithm;
     use lance_linalg::distance::MetricType;
     use roaring::RoaringTreemap;
 
@@ -2838,6 +2855,89 @@ mod tests {
                 .contains(&format!("{index_type} does not support the hamming metric")),
             "expected the up-front metric rejection, got: {err}"
         );
+    }
+
+    /// e-means supports only L2 and cosine. Supplied IVF centroids skip IVF
+    /// training, and PQ trains with L2 whatever the metric, so neither trainer
+    /// would see the dot metric unless the build checks it first.
+    #[rstest::rstest]
+    #[case::trained_lloyd(false, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
+    #[case::supplied_lloyd(true, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
+    #[case::trained_emeans(
+        false,
+        KMeansAlgorithm::EMeans(Default::default()),
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("IVF")
+    )]
+    #[case::supplied_emeans(
+        true,
+        KMeansAlgorithm::EMeans(Default::default()),
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("IVF")
+    )]
+    #[case::trained_pq_emeans(
+        false,
+        KMeansAlgorithm::Lloyd,
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("PQ")
+    )]
+    #[case::supplied_pq_emeans(
+        true,
+        KMeansAlgorithm::Lloyd,
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("PQ")
+    )]
+    #[tokio::test]
+    async fn test_build_ivf_pq_checks_kmeans_algorithm_metric(
+        #[case] supply_centroids: bool,
+        #[case] ivf_algorithm: KMeansAlgorithm,
+        #[case] pq_algorithm: KMeansAlgorithm,
+        #[case] rejected_trainer: Option<&str>,
+    ) {
+        let dim = 8;
+        let mut dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(dim)),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(512))
+            .await
+            .unwrap();
+
+        let mut ivf = if supply_centroids {
+            let centroid =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 8]), 8)
+                    .unwrap();
+            IvfBuildParams::try_with_centroids(1, Arc::new(centroid)).unwrap()
+        } else {
+            IvfBuildParams::new(1)
+        };
+        ivf.kmeans_algorithm = ivf_algorithm;
+        let pq = PQBuildParams {
+            num_sub_vectors: 2,
+            num_bits: 4,
+            kmeans_algorithm: pq_algorithm,
+            ..Default::default()
+        };
+        let params = VectorIndexParams::with_ivf_pq_params(MetricType::Dot, ivf, pq);
+        let result = dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await;
+        match rejected_trainer {
+            None => {
+                result.unwrap();
+            }
+            Some(trainer) => {
+                let err = result.unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+                assert!(
+                    err.to_string().contains(&format!(
+                        "{trainer} kmeans_algorithm e-means supports only the l2 and cosine metrics, got dot"
+                    )),
+                    "{err}"
+                );
+            }
+        }
     }
 
     #[test]
