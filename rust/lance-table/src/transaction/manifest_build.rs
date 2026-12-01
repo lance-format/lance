@@ -1518,7 +1518,6 @@ impl Transaction {
                 });
                 for new_index in new_indices {
                     new_index.validate_covering_fields()?;
-                    new_index.validate_rabit_padding_version()?;
                 }
                 // Every entry is a segment this commit publishes, whether a new
                 // build, a delta, a merge or a remap carrying its source's
@@ -1541,7 +1540,6 @@ impl Transaction {
                         continue;
                     }
                     if let Some(first) = first_segments.get(index.name.as_str()) {
-                        first.validate_vector_row_id_domain_with(index)?;
                         if first.results_are_row_addrs() != index.results_are_row_addrs() {
                             return Err(Error::invalid_input(format!(
                                 "Index '{}' mixes row-ID and row-address segments {} (version {}) \

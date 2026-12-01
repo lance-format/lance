@@ -3395,6 +3395,12 @@ enum IncomingDetails {
     false,
     "cannot verify a common row-ID domain"
 )]
+#[case::detached_unknown_row_domain(
+    VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::L2),
+    IncomingDetails::Newer,
+    true,
+    "cannot verify a common row-ID domain"
+)]
 #[case::newer_version_metric(
     VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
     IncomingDetails::SameNewerDeclaration,

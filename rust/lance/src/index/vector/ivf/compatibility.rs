@@ -168,6 +168,7 @@ pub async fn validate_committed_vector_segments(
     }
 
     for (name, segments) in segments_by_name {
+        TableIndexMetadata::validate_vector_row_domains(segments.iter().copied())?;
         // A search picks a name by a segment keyed on the queried vector
         // column, then merges the other segments of that name with it.
         let keyed_on_a_vector_column = segments.iter().any(|segment| {

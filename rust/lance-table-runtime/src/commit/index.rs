@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::{Error, Result};
-use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::format::{IndexMetadata, Manifest, PADDED_RQ_INDEX_VERSION};
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
@@ -245,6 +245,14 @@ pub(super) async fn validate_new_segments(
     };
     for name in added_names {
         let mut segments = indices.iter().filter(|index| index.name == name);
+        IndexMetadata::validate_vector_row_domains(segments.clone())?;
+        if segments.clone().any(|index| {
+            index.index_version == PADDED_RQ_INDEX_VERSION as i32 && index.declares_rabit_padding()
+        }) {
+            return Err(Error::not_supported(format!(
+                "Cannot validate the padding of index '{name}' without a commit index hook"
+            )));
+        }
         if segments.clone().count() > 1
             && segments.any(|index| {
                 index

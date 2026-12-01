@@ -138,7 +138,6 @@ impl AddIndexSegment {
         // Belt and braces: `lower_covering` builds the legacy form by
         // construction, so a failure here means the two have drifted apart.
         metadata.validate_covering_fields()?;
-        metadata.validate_rabit_padding_version()?;
 
         state.add_index_segment(metadata)
     }

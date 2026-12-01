@@ -1517,7 +1517,6 @@ fn validate_index_segment_sets(
                     type_url(first)
                 )));
             }
-            first.validate_vector_row_id_domain_with(segment)?;
             let Some(bitmap) = &segment.fragment_bitmap else {
                 continue;
             };

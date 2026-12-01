@@ -410,27 +410,22 @@ impl IndexMetadata {
         row_id_domain(details, self.index_version) == Some(RowIdDomain::StableIds)
     }
 
+    /// Whether the canonical vector details declare RabitQ zero-padding.
+    pub fn declares_rabit_padding(&self) -> bool {
+        self.index_details
+            .as_deref()
+            .is_some_and(declares_rabit_zero_pad)
+    }
+
     /// An explicit padding request below v4 contradicts the stored version.
     pub fn has_unversioned_rabit_padding(&self) -> bool {
-        self.index_version < PADDED_RQ_INDEX_VERSION as i32
-            && self
-                .index_details
-                .as_deref()
-                .is_some_and(declares_rabit_zero_pad)
+        self.index_version < PADDED_RQ_INDEX_VERSION as i32 && self.declares_rabit_padding()
     }
 
-    pub(crate) fn validate_rabit_padding_version(&self) -> Result<()> {
-        if self.has_unversioned_rabit_padding() {
-            return Err(Error::invalid_input(
-                "RabitQ zero-padding requires index version 4",
-            ));
-        }
-        Ok(())
-    }
-
-    /// A future vector encoding can share a type URL and version with a
-    /// supported encoding while using a different identifier domain.
-    pub(crate) fn validate_vector_row_id_domain_with(&self, other: &Self) -> Result<()> {
+    /// Validate padding declarations and the identifier domains of a logical index's
+    /// final segment set before publication. A future vector encoding can use the
+    /// same type URL as a supported encoding while using a different domain.
+    pub fn validate_vector_row_domains<'a>(segments: impl Iterator<Item = &'a Self>) -> Result<()> {
         fn opaque_vector(index: &IndexMetadata) -> bool {
             index.index_version >= PADDED_RQ_INDEX_VERSION as i32
                 && index.index_details.as_ref().is_some_and(|details| {
@@ -438,15 +433,30 @@ impl IndexMetadata {
                         && !index.can_follow_stable_row_ids()
                 })
         }
-
-        if (opaque_vector(self) || opaque_vector(other))
-            && (self.index_version != other.index_version
-                || self.index_details != other.index_details)
-        {
-            return Err(Error::invalid_input(format!(
-                "Index '{}' cannot verify a common row-ID domain for segments {} (version {}) and {} (version {})",
-                self.name, self.uuid, self.index_version, other.uuid, other.index_version,
-            )));
+        let mut segments = segments.peekable();
+        let Some(&first) = segments.peek() else {
+            return Ok(());
+        };
+        let first_is_opaque = opaque_vector(first);
+        for segment in segments {
+            if segment.has_unversioned_rabit_padding() {
+                return Err(Error::invalid_input(
+                    "RabitQ zero-padding requires index version 4",
+                ));
+            }
+            if (first_is_opaque || opaque_vector(segment))
+                && (first.index_version != segment.index_version
+                    || first.index_details != segment.index_details)
+            {
+                return Err(Error::invalid_input(format!(
+                    "Index '{}' cannot verify a common row-ID domain for segments {} (version {}) and {} (version {})",
+                    first.name,
+                    first.uuid,
+                    first.index_version,
+                    segment.uuid,
+                    segment.index_version,
+                )));
+            }
         }
         Ok(())
     }
@@ -1597,15 +1607,17 @@ mod tests {
             value: vec![0x32, 2, 0x18, 1],
         }));
         assert!(padded.can_follow_stable_row_ids());
-        aligned.validate_vector_row_id_domain_with(&padded).unwrap();
+        IndexMetadata::validate_vector_row_domains([&aligned, &padded].into_iter()).unwrap();
         let mut pca = aligned;
         pca.index_version = 4;
         assert!(!pca.can_follow_stable_row_ids());
-        assert!(pca.validate_vector_row_id_domain_with(&padded).is_err());
+        assert!(IndexMetadata::validate_vector_row_domains([&pca, &padded].into_iter()).is_err());
         let mut future = padded.clone();
         future.index_version = 5;
         assert!(!future.can_follow_stable_row_ids());
-        assert!(future.validate_vector_row_id_domain_with(&padded).is_err());
+        assert!(
+            IndexMetadata::validate_vector_row_domains([&future, &padded].into_iter()).is_err()
+        );
         padded.index_version = 2;
         assert!(padded.has_unversioned_rabit_padding());
     }
