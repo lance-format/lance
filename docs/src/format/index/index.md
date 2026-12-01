@@ -111,8 +111,7 @@ Index segments are created and updated through a transactional process:
    - `index_details`: Index-specific configuration and parameters
    - `version`: The format version of this index type
    - `index_feature_flags`: The capabilities a client needs to use this segment that are
-     independent of its version. Zero unless the writer used such a capability
-     (see [Index feature flags](#index-feature-flags)).
+     independent of its version.
    - See the full protobuf definition in [table.proto](https://github.com/lance-format/lance/blob/main/protos/table.proto).
 
 3. **Commit the transaction**: Write a new manifest that includes the new index segment
@@ -161,26 +160,9 @@ requires, so an absent field and a zero field are the same statement.
 
 #### Why a word rather than a version bump
 
-`index_version` orders the successive forms of one index type. Expressing a capability as
-a version bump therefore orders it against every other change to that type, and every
-later version inherits it. Two capabilities that have nothing to do with each other end
-up ranked, and a segment cannot carry the second without also carrying the first.
+Supporting backwards compatibility requires that new features remain opt-in for some amount of time.  To support rapid development we often implement many new features either concurrently or back-to-back.
 
-Two capabilities already in the format show the cost:
-
-- The [PCA pre-transform](vector/index.md#pca-pre-transform) is optional within a vector
-  index. It took its own `index_version` (4) purely so that readers without PCA support
-  skip the segment, which also pulled in the row-address domain that version 3
-  introduced. An `IVF_RQ` segment cannot declare "carries a PCA model" without also
-  declaring "uses row addresses".
-- The row-id to row-address migration is one cross-cutting change to what a segment's
-  payload means, but it raised the `index_version` of each built-in scalar index
-  separately and at a different number per type: 1 for B-tree, bitmap, and n-gram, 2 for
-  [label list](scalar/label_list.md), already in effect at 0 for zone maps and bloom
-  filters. Nothing in the metadata ties those numbers together.
-
-A flag states one capability on one segment, orthogonally to the version and shared
-across index types.
+As indexes develop multiple opt-in features we need some way to turn capabilities on individually.  For example, if we add features A and B we might have users that want to use "just feature A" and other users that want "just feature B".  If we only have a version number then we can't handle both scenarios.
 
 #### Client rules
 
@@ -197,12 +179,6 @@ an unsupported `index_version`.
 A client that does recognize every set bit must preserve the word on any segment it
 carries forward. A new segment does not inherit the word from the segments it was built
 from: its writer declares what the segment it actually wrote requires.
-
-One word covers both use and maintenance, rather than the manifest's split into a reader
-and a writer word. A client cannot tell whether an unrecognized bit constrains only
-writers without already knowing that bit, so a bit that matters only to maintenance still
-costs unaware readers a scan fallback. The split would only pay off for a client that
-could act on it, and no client that lacks the bit can.
 
 #### Manifest fence
 
@@ -225,9 +201,6 @@ Setting a segment-level flag raises a table's reader requirements, so every
 maintenance operations such as compaction, optimize, and incremental indexing preserve a
 segment's existing form rather than introducing a flag on a table that does not already
 carry one. Turning a bit on by default is a breaking change.
-
-`FLAG_INDEX_FEATURE_FLAGS` is reserved. Readers and writers reject it until they check
-the segment-level word.
 
 ### Covering-field contracts
 
