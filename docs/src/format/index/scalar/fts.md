@@ -48,58 +48,45 @@ loaded, is file corruption.
 
 ### Optional covering columns
 
-A row-level FTS segment may carry top-level dataset fields declared in
-`IndexMetadata.covering_fields`. Each carried field in a fragment has its own
-Lance file in the segment directory. An empty declaration adds no files or
-requirements. The normal postings and document file schemas remain valid for
-readers that interpret the manifest's covering-field feature flags and use the
-base table for projection.
+A row-level FTS segment may store fields declared by
+`IndexMetadata.covering_fields` in its partition document files. In each
+`part_<id>_docs.lance`, the document address and token count remain the first
+two columns. Writers append one column per carried field, preserving its
+Arrow type and nullability. Document ordinal `i` in the partition's posting
+lists selects row `i` of every column in that document file. Empty or null
+values occupy their document's ordinary position.
 
-The relative file name is
-`fts_covering_v1_<field_id>_<fragment_id>_<source_digest>.lance`. The two IDs
-are unsigned decimal integers without padding. The digest identifies the
-immutable source of this field at build time. Resolve the top-level field to a
-single base data file and its physical column index. In a legacy file without a
-column-index mapping, use the field's zero-based ordinal in the file's field-ID
-list. A fragment with an overlay for this field or without a unique physical
-binding cannot supply this field from a v1 covering file.
+Use the schema metadata key `covering_field_ids` for the comma-separated
+decimal dataset field IDs in physical column order after the two system
+columns. Use `__covering_<field_id>` as the physical column name. For example,
+a file carrying fields 3 and 7 has the following suffix:
 
-Compute the 32-byte BLAKE3 digest over the concatenation of the following
-values in order, and encode the digest as 64 lowercase hexadecimal digits.
-
-1. One byte `0` for an absent base ID, or one byte `1` followed by the
-   little-endian uint32 base ID from the data file.
-2. The length in bytes of the data file's manifest path, as a little-endian
-   uint64, followed by its UTF-8 bytes without a terminator.
-3. The physical column index as a little-endian uint32.
-
-The following schema uses the source field's Arrow type and nullability.
-`covering_field_ids` is a UTF-8 decimal field ID. Field identity survives a
-column rename.
-
-```python
-pa.schema(
-    [pa.field(source_field.name, source_field.type, nullable=source_field.nullable)],
-    metadata={"covering_field_ids": str(field_id)},
-)
+```text
+__covering_3: utf8
+__covering_7: uint64
+schema metadata: covering_field_ids="3,7"
 ```
 
-A file contains one value for each **physical** row offset in its fragment,
-including positions masked by deletions. Writers list completed files in the
-segment's file inventory. When reading a ranked hit, resolve a stable row ID
-against the selected snapshot to obtain a physical fragment and offset. Apply
-the snapshot's visibility and deletion rules. Check that the segment covers
-the fragment, declares the field, and lists a file matching the current source
-digest. Verify the field-ID metadata and Arrow type before selecting the value
-at that offset. A missing binding, incompatible schema, or absent inventory
-entry requires reading the field from the selected snapshot's base table.
+An ordinary document file has only its existing system columns and omits
+`covering_field_ids`. Scoring and row-ID retrieval project the required
+system columns. A reader serving a carried value must verify the file's
+ordered field-ID binding, its declaration in the selected segment, and the
+requested Arrow type against the pinned dataset schema. An absent, ambiguous
+or incompatible binding requires a table take for the affected winners.
+Readers bind by logical ID across dataset column renames.
 
-Each segment and fragment is checked independently. Rows contributed by an
-unindexed fragment can therefore be returned alongside covered rows in score
-order. Updates, rewrites and restores follow the
-[common index maintenance rules](../index.md#serving-carried-columns).
-Rebuilding a segment can create new files from its build snapshot or withdraw
-storage for some or all declared fields.
+The segment, partition and document ordinal of a ranked hit identify its
+value directly. A document ordinal is local to that physical partition.
+Apply the usual visibility and deletion filters. Rows returned by an
+unindexed scan or a segment without verified coverage obtain their values
+from the same dataset snapshot. Combining the results preserves rank order.
+
+Writers that move or filter documents during indexing, partition merge or
+compaction must apply the same permutation or selection to the carried
+columns and postings. Remapping only the row address preserves the carried
+values. A writer may withdraw physical coverage when it cannot maintain
+these invariants. Updates, overlays, schema evolution and restore follow
+the [common rules for serving carried columns](../index.md#serving-carried-columns).
 
 ### FTS List File Schema
 
