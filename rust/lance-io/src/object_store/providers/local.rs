@@ -165,7 +165,7 @@ impl ObjectStoreProvider for FileStoreProvider {
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: false,
-            io_parallelism: DEFAULT_LOCAL_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_LOCAL_IO_PARALLELISM)?,
             download_retry_count,
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
@@ -315,7 +315,9 @@ mod tests {
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: false,
-            io_parallelism: DEFAULT_LOCAL_IO_PARALLELISM,
+            io_parallelism: ObjectStoreParams::default()
+                .resolved_io_parallelism(DEFAULT_LOCAL_IO_PARALLELISM)
+                .unwrap(),
             download_retry_count: 0,
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),

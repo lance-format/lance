@@ -310,6 +310,7 @@ pub struct LocalObjectReader {
 
     /// Block size, in bytes.
     block_size: usize,
+    io_parallelism: usize,
 
     /// Shared with outstanding reads so later polls can skip the probe once
     /// the kernel or filesystem has rejected `RWF_NOWAIT`.
@@ -347,7 +348,14 @@ impl LocalObjectReader {
         block_size: usize,
         known_size: Option<usize>,
     ) -> Result<Box<dyn Reader>> {
-        Self::open_with_tracker(path, block_size, known_size, Default::default()).await
+        Self::open_with_tracker(
+            path,
+            block_size,
+            known_size,
+            Default::default(),
+            DEFAULT_LOCAL_IO_PARALLELISM,
+        )
+        .await
     }
 
     /// Open a local object reader with optional IO tracking.
@@ -357,6 +365,7 @@ impl LocalObjectReader {
         block_size: usize,
         known_size: Option<usize>,
         io_tracker: Arc<IOTracker>,
+        io_parallelism: usize,
     ) -> Result<Box<dyn Reader>> {
         let path = path.clone();
         let local_path = to_local_path(&path);
@@ -369,6 +378,7 @@ impl LocalObjectReader {
             Ok(Box::new(Self {
                 file: Arc::new(file),
                 block_size,
+                io_parallelism,
                 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
                 nowait_unsupported: Arc::default(),
                 size,
@@ -390,7 +400,7 @@ impl Reader for LocalObjectReader {
     }
 
     fn io_parallelism(&self) -> usize {
-        DEFAULT_LOCAL_IO_PARALLELISM
+        self.io_parallelism
     }
 
     /// Returns the file size.

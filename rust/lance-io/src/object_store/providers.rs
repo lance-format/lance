@@ -349,6 +349,13 @@ impl ObjectStoreRegistry {
         if let Some(block_size) = params.resolved_block_size()? {
             store.block_size = block_size;
         }
+        // Also apply the option to out-of-tree providers that construct a store
+        // without consulting these params. Built-in providers already set it.
+        if let Some(io_parallelism) = params.io_parallelism
+            && store.io_parallelism.configured.get() != Some(&Some(io_parallelism))
+        {
+            store = store.with_io_parallelism(io_parallelism)?;
+        }
         // Providers construct the physical store, while the registry owns policies
         // that affect how the shared store is consumed. Applying the validated mode
         // here covers built-in and out-of-tree providers uniformly.
@@ -948,13 +955,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_registry_applies_scheduler_error_mode_to_custom_provider_store() {
+    async fn test_registry_applies_options_to_custom_provider_store() {
         let registry = ObjectStoreRegistry::empty();
         registry.insert(
             "custom-memory",
             Arc::new(SchedulerModeIgnoringStoreProvider),
         );
         let params = ObjectStoreParams {
+            io_parallelism: Some(3),
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([(
                     SCHEDULER_ERROR_MODE_STORAGE_OPTION.to_string(),
@@ -970,6 +978,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.scheduler_error_mode(), SchedulerErrorMode::FailFast);
+        assert_eq!(store.io_parallelism(), 3);
     }
 
     #[test]
