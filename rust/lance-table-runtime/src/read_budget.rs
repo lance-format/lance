@@ -3,10 +3,10 @@
 
 //! Reading fragments under a session's read memory budget.
 //!
-//! A budgeted scan splits each fragment's ranges into chunks and reserves a
-//! chunk's pages and decoded size before requesting the pages. Each output
+//! A budgeted scan splits each fragment's ranges into units and reserves a
+//! unit's pages and decoded size before requesting the pages. Each output
 //! batch takes its share of that reservation until the scan emits it; the
-//! rest is released once the chunk is decoded. Chunks are admitted in the
+//! rest is released once the unit is decoded. Units are admitted in the
 //! order the scan consumes them.
 //!
 //! Page metadata gives the decoded size of fixed-width and dictionary pages.
@@ -37,73 +37,73 @@ const DECODED_FALL_WEIGHT: f64 = 0.25;
 const UNMEASURED_DECODED_PER_RAW: f64 = 4.0;
 
 /// Ranges of one fragment that a budgeted scan admits and reads together.
-pub struct ReadChunk {
+pub struct ReadUnit {
     pub ranges: Vec<Range<u64>>,
     pub estimate: ReadEstimate,
 }
 
-impl ReadChunk {
+impl ReadUnit {
     pub fn rows(&self) -> u64 {
         self.ranges.iter().map(|r| r.end - r.start).sum()
     }
 }
 
-/// Splits sorted `ranges` into consecutive groups of `rows_per_chunk` rows (the
+/// Splits sorted `ranges` into consecutive groups of `rows_per_unit` rows (the
 /// last group may be smaller).
-pub fn split_ranges(ranges: &[Range<u64>], rows_per_chunk: u64) -> Vec<Vec<Range<u64>>> {
-    let mut chunks = Vec::new();
-    let mut chunk = Vec::new();
-    let mut chunk_rows = 0;
+pub fn split_ranges(ranges: &[Range<u64>], rows_per_unit: u64) -> Vec<Vec<Range<u64>>> {
+    let mut units = Vec::new();
+    let mut unit = Vec::new();
+    let mut unit_rows = 0;
     for range in ranges {
         let mut start = range.start;
         while start < range.end {
-            let end = range.end.min(start + rows_per_chunk - chunk_rows);
-            chunk.push(start..end);
-            chunk_rows += end - start;
+            let end = range.end.min(start + rows_per_unit - unit_rows);
+            unit.push(start..end);
+            unit_rows += end - start;
             start = end;
-            if chunk_rows == rows_per_chunk {
-                chunks.push(std::mem::take(&mut chunk));
-                chunk_rows = 0;
+            if unit_rows == rows_per_unit {
+                units.push(std::mem::take(&mut unit));
+                unit_rows = 0;
             }
         }
     }
-    if !chunk.is_empty() {
-        chunks.push(chunk);
+    if !unit.is_empty() {
+        units.push(unit);
     }
-    chunks
+    units
 }
 
-/// Splits `ranges` of `reader` into chunks of about one `chunk_size` of
+/// Splits `ranges` of `reader` into units of about one `unit_size` of
 /// memory each.
-pub async fn plan_chunks(
+pub async fn plan_units(
     reader: &FragmentReader,
     ranges: &[Range<u64>],
     batch_size: u32,
-    chunk_size: &ChunkSize,
-) -> Result<Vec<ReadChunk>> {
+    unit_size: &UnitSize,
+) -> Result<Vec<ReadUnit>> {
     let estimate = reader.estimate_read(ranges.to_vec().into()).await?;
     let rows: u64 = ranges.iter().map(|r| r.end - r.start).sum();
     let batch_size = (batch_size as u64).max(1);
-    let chunks = (chunk_size.memory(estimate) / chunk_size.chunk_bytes as f64).ceil();
-    let rows_per_chunk = rows.div_ceil((chunks as u64).max(1));
-    // Whole batches avoid short batches at chunk ends, but a chunk smaller than
+    let units = (unit_size.memory(estimate) / unit_size.unit_bytes as f64).ceil();
+    let rows_per_unit = rows.div_ceil((units as u64).max(1));
+    // Whole batches avoid short batches at unit ends, but a unit smaller than
     // one batch is decoded as its own smaller batch rather than rounded up past
     // the target.
-    let rows_per_chunk = if rows_per_chunk >= batch_size {
-        rows_per_chunk.next_multiple_of(batch_size)
+    let rows_per_unit = if rows_per_unit >= batch_size {
+        rows_per_unit.next_multiple_of(batch_size)
     } else {
-        rows_per_chunk
+        rows_per_unit
     };
-    if rows_per_chunk >= rows {
-        return Ok(vec![ReadChunk {
+    if rows_per_unit >= rows {
+        return Ok(vec![ReadUnit {
             ranges: ranges.to_vec(),
             estimate,
         }]);
     }
-    futures::future::try_join_all(split_ranges(ranges, rows_per_chunk).into_iter().map(
+    futures::future::try_join_all(split_ranges(ranges, rows_per_unit).into_iter().map(
         |ranges| async move {
             let estimate = reader.estimate_read(ranges.clone().into()).await?;
-            Ok(ReadChunk { ranges, estimate })
+            Ok(ReadUnit { ranges, estimate })
         },
     ))
     .await
@@ -177,16 +177,16 @@ impl DecodedSize {
     }
 
     /// What to reserve for `estimate`'s decoded data. Until a batch is
-    /// decoded, the assumed ratio may raise it only up to `chunk_bytes` in
-    /// all, so a unit larger than a chunk, such as a take's whole batch, does
+    /// decoded, the assumed ratio may raise it only up to `unit_bytes` in
+    /// all, so a unit larger than a unit, such as a take's whole batch, does
     /// not reserve several times its size.
-    fn decoded(&self, estimate: ReadEstimate, chunk_bytes: u64) -> u64 {
+    fn decoded(&self, estimate: ReadEstimate, unit_bytes: u64) -> u64 {
         if self.learned().is_some() {
             return self.expected(estimate).round() as u64;
         }
         let known = known_decoded(estimate);
         let unknown = estimate.unknown_bytes as f64;
-        let room = chunk_bytes as f64 - estimate.bytes as f64 - known;
+        let room = unit_bytes as f64 - estimate.bytes as f64 - known;
         (known
             + (unknown * UNMEASURED_DECODED_PER_RAW)
                 .min(room)
@@ -266,7 +266,7 @@ impl ScanBudget {
     }
 
     /// A budget that reserves a whole read at once: its consumer collects all
-    /// of the read before using any, so reserving it in chunks would make it
+    /// of the read before using any, so reserving it in units would make it
     /// wait for itself.
     pub fn whole_read(reader: BudgetReader, wait_time: WaitTime) -> Self {
         Self {
@@ -296,36 +296,36 @@ impl ScanBudget {
         self.reader.sibling()
     }
 
-    /// The memory per chunk the scan splits fragments into.
-    pub fn chunk_size(&self) -> ChunkSize {
-        ChunkSize {
-            chunk_bytes: self.reader.chunk_bytes(),
+    /// The memory per unit the scan splits fragments into.
+    pub fn unit_size(&self) -> UnitSize {
+        UnitSize {
+            unit_bytes: self.reader.unit_bytes(),
             decoded: self.decoded.clone(),
         }
     }
 
-    /// The next chunk's place in line. Call in the order the scan consumes
-    /// its chunks.
-    pub fn admission(&self) -> ChunkAdmission {
-        ChunkAdmission {
+    /// The next unit's place in line. Call in the order the scan consumes
+    /// its units.
+    pub fn admission(&self) -> UnitAdmission {
+        UnitAdmission {
             admission: self.reader.admission(),
             reader: self.reader.clone(),
             decoded: self.decoded.clone(),
             gate: self.gate.clone(),
-            chunk_bytes: self.reader.chunk_bytes(),
+            unit_bytes: self.reader.unit_bytes(),
             wait_time: self.wait_time.clone(),
         }
     }
 }
 
-/// The memory, pages plus decoded data, that a scan's chunks aim for.
+/// The memory, pages plus decoded data, that a scan's units aim for.
 #[derive(Clone)]
-pub struct ChunkSize {
-    pub chunk_bytes: u64,
+pub struct UnitSize {
+    pub unit_bytes: u64,
     decoded: Arc<DecodedSize>,
 }
 
-impl ChunkSize {
+impl UnitSize {
     /// The memory a read of `estimate` is expected to take: its pages and
     /// their decoded data.
     pub fn memory(&self, estimate: ReadEstimate) -> f64 {
@@ -333,19 +333,19 @@ impl ChunkSize {
     }
 }
 
-pub struct ChunkAdmission {
+pub struct UnitAdmission {
     admission: Admission,
     reader: BudgetReader,
     decoded: Arc<DecodedSize>,
     gate: Arc<StartGate>,
-    chunk_bytes: u64,
+    unit_bytes: u64,
     wait_time: WaitTime,
 }
 
-impl ChunkAdmission {
+impl UnitAdmission {
     /// Waits until `rows` loading `estimate` may be read and reserves their
     /// pages and decoded data, which are in memory at once.
-    pub async fn reserve(self, rows: u64, estimate: ReadEstimate) -> Arc<ChunkBudget> {
+    pub async fn reserve(self, rows: u64, estimate: ReadEstimate) -> Arc<UnitBudget> {
         let probe = Mutex::new(None);
         let reservation = {
             let _waiting = self.wait_time.timer();
@@ -368,18 +368,18 @@ impl ChunkAdmission {
                     }
                     // Sized in turn, so a unit admitted once the scan has
                     // measured a batch reserves the measured size.
-                    Some(estimate.bytes + decoded.decoded(estimate, self.chunk_bytes))
+                    Some(estimate.bytes + decoded.decoded(estimate, self.unit_bytes))
                 })
                 .await
         };
         let probe = probe.into_inner().unwrap();
-        Arc::new(ChunkBudget {
+        Arc::new(UnitBudget {
             reservation,
             reader: self.reader,
             estimate,
             rows,
             decoded: self.decoded,
-            loaded: Mutex::new(ChunkLoad {
+            loaded: Mutex::new(UnitLoad {
                 measured: false,
                 requested: 0,
                 reserved_pages: estimate.bytes,
@@ -389,16 +389,16 @@ impl ChunkAdmission {
     }
 }
 
-/// The memory reserved for decoding one chunk: its pages and decoded data,
-/// released once the chunk is decoded. Its output batches move their share
-/// out with [`ChunkBudget::charge_output`] and keep it until emitted.
+/// The memory reserved for decoding one unit: its pages and decoded data,
+/// released once the unit is decoded. Its output batches move their share
+/// out with [`UnitBudget::charge_output`] and keep it until emitted.
 ///
-/// The estimate splits a page's bytes evenly over its rows, so a chunk whose
+/// The estimate splits a page's bytes evenly over its rows, so a unit whose
 /// rows hold most of a page's bytes, such as the only non-null rows of a
-/// mostly-null page, requests more than estimated. The chunk records its
+/// mostly-null page, requests more than estimated. The unit records its
 /// requests as they are submitted, before their data arrives, and grows its
 /// reservation to cover them.
-pub struct ChunkBudget {
+pub struct UnitBudget {
     reservation: Reservation,
     reader: BudgetReader,
     estimate: ReadEstimate,
@@ -406,12 +406,12 @@ pub struct ChunkBudget {
     decoded: Arc<DecodedSize>,
     /// Held while the reservation is resized, so no batch moves its share out
     /// of a reservation that is about to be replaced.
-    loaded: Mutex<ChunkLoad>,
+    loaded: Mutex<UnitLoad>,
 }
 
-impl std::fmt::Debug for ChunkBudget {
+impl std::fmt::Debug for UnitBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChunkBudget")
+        f.debug_struct("UnitBudget")
             .field("estimate", &self.estimate)
             .field("rows", &self.rows)
             .field("loaded", &self.loaded)
@@ -419,9 +419,9 @@ impl std::fmt::Debug for ChunkBudget {
     }
 }
 
-/// What a chunk has requested and reserved for its pages so far.
+/// What a unit has requested and reserved for its pages so far.
 #[derive(Debug)]
-struct ChunkLoad {
+struct UnitLoad {
     /// Whether the first batch has resized the reservation.
     measured: bool,
     /// Bytes requested from storage.
@@ -434,21 +434,21 @@ struct ChunkLoad {
     probe: Option<GateProbe>,
 }
 
-impl ChunkBudget {
-    /// Charges an output batch of the chunk until the batch is dropped, taken
-    /// from the chunk's decoded share so it is not counted twice. Never waits.
+impl UnitBudget {
+    /// Charges an output batch of the unit until the batch is dropped, taken
+    /// from the unit's decoded share so it is not counted twice. Never waits.
     pub fn charge_output(&self, bytes: u64) -> Reservation {
         let pages = self.loaded.lock().unwrap().reserved_pages;
         self.reservation.split_off(bytes, pages)
     }
 
-    /// A reader for the blob payloads of the chunk's batches, which are
-    /// admitted after the chunk itself.
+    /// A reader for the blob payloads of the unit's batches, which are
+    /// admitted after the unit itself.
     pub fn payload_reader(&self) -> BudgetReader {
         self.reader.sibling()
     }
 
-    /// Resizes the reservation from the chunk's first decoded batch, and
+    /// Resizes the reservation from the unit's first decoded batch, and
     /// teaches the scan's decoded size from every batch.
     pub fn observe_decoded(&self, batch: &RecordBatch) {
         // Files without page metadata (v1) estimate nothing to correct.
@@ -486,8 +486,8 @@ impl ChunkBudget {
     }
 }
 
-impl IoStatsRecorder for ChunkBudget {
-    /// Grows the reservation once the chunk has requested more than it
+impl IoStatsRecorder for UnitBudget {
+    /// Grows the reservation once the unit has requested more than it
     /// reserved for its pages, with their expected decoded size until the
     /// first batch has measured it. Never waits: the requests are already
     /// submitted.
@@ -531,14 +531,14 @@ mod tests {
         (budget, scan)
     }
 
-    /// Before a batch is decoded, chunks reserve what the metadata knows plus
+    /// Before a batch is decoded, units reserve what the metadata knows plus
     /// the assumed ratio for the rest; after, what batches decoded to per
     /// unknown byte read.
     #[tokio::test]
-    async fn test_chunk_budget_learns_decoded_size() {
+    async fn test_unit_budget_learns_decoded_size() {
         let (budget, scan) = scan_budget();
         let unmeasured = 1000 + 100 + (500.0 * UNMEASURED_DECODED_PER_RAW) as u64;
-        let chunk = scan
+        let unit = scan
             .admission()
             .reserve(100, estimate(1000, 100, 500))
             .await;
@@ -559,9 +559,9 @@ mod tests {
         let batch =
             arrow_array::record_batch!(("x", Int32, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).unwrap();
         let decoded = (batch.get_array_memory_size() as f64 * 10.0) as u64;
-        chunk.observe_decoded(&batch);
+        unit.observe_decoded(&batch);
         assert_eq!(budget.reserved_bytes(), 1000 + decoded);
-        // The next chunk keeps the known 100 and learns the rest per unknown
+        // The next unit keeps the known 100 and learns the rest per unknown
         // byte.
         let per_unknown = (decoded as f64 - 100.0) / 500.0;
         assert_eq!(scan.decoded.learned(), Some(per_unknown));
@@ -633,22 +633,22 @@ mod tests {
         third.await.unwrap();
     }
 
-    /// A chunk that requests more than estimated grows its reservation for
+    /// A unit that requests more than estimated grows its reservation for
     /// the extra bytes and, until a batch is measured, their expected decoded
     /// size; the scan learns its decoded size per byte actually read.
     #[tokio::test]
-    async fn test_chunk_budget_grows_to_what_it_requests() {
+    async fn test_unit_budget_grows_to_what_it_requests() {
         let (budget, scan) = scan_budget();
-        let chunk = scan
+        let unit = scan
             .admission()
             .reserve(100, estimate(1000, 100, 500))
             .await;
         let unmeasured = 1000 + 100 + 500 * UNMEASURED_DECODED_PER_RAW as u64;
         // Within the estimate: nothing changes.
-        chunk.record_request(&[0..400, 400..1000]);
+        unit.record_request(&[0..400, 400..1000]);
         assert_eq!(budget.reserved_bytes(), unmeasured);
         // Past it: the extra bytes and their expected decoded size.
-        chunk.record_request(&[1000..1300]);
+        unit.record_request(&[1000..1300]);
         let grown = 300 + 300 * UNMEASURED_DECODED_PER_RAW as u64;
         assert_eq!(budget.reserved_bytes(), unmeasured + grown);
         assert_eq!(budget.stats().grown_bytes, grown);
@@ -656,20 +656,20 @@ mod tests {
         let batch =
             arrow_array::record_batch!(("x", Int32, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).unwrap();
         let decoded = (batch.get_array_memory_size() as f64 * 10.0) as u64;
-        chunk.observe_decoded(&batch);
+        unit.observe_decoded(&batch);
         assert_eq!(budget.reserved_bytes(), 1300 + decoded);
         // 1300 bytes read, of which the 500 of known pages decode to 100.
         let per_unknown = (decoded as f64 - 100.0) / 800.0;
         assert_eq!(scan.decoded.learned(), Some(per_unknown));
         // Once measured, later requests add only their bytes.
-        chunk.record_request(&[2000..2100]);
+        unit.record_request(&[2000..2100]);
         assert_eq!(budget.reserved_bytes(), 1300 + decoded + 100);
-        drop(chunk);
+        drop(unit);
         assert_eq!(budget.reserved_bytes(), 0);
     }
 
-    /// Output is taken from its chunk's decoded share and charged until
-    /// dropped; past that share it is charged on top, since the chunk still
+    /// Output is taken from its unit's decoded share and charged until
+    /// dropped; past that share it is charged on top, since the unit still
     /// holds its pages.
     #[rstest::rstest]
     #[case::within_the_decoded_share(400, 1500)]
@@ -677,10 +677,10 @@ mod tests {
     #[tokio::test]
     async fn test_charge_output(#[case] output: u64, #[case] reserved: u64) {
         let (budget, scan) = scan_budget();
-        let chunk = scan.admission().reserve(100, estimate(1000, 500, 0)).await;
-        let output = chunk.charge_output(output);
+        let unit = scan.admission().reserve(100, estimate(1000, 500, 0)).await;
+        let output = unit.charge_output(output);
         assert_eq!(budget.reserved_bytes(), reserved);
-        drop(chunk);
+        drop(unit);
         assert_eq!(budget.reserved_bytes(), output.bytes());
         drop(output);
         assert_eq!(budget.reserved_bytes(), 0);
@@ -706,7 +706,7 @@ mod tests {
             split_ranges(&[0..10], 4),
             vec![vec![0..4], vec![4..8], vec![8..10]]
         );
-        // A chunk can take rows from several ranges, and a range can span chunks.
+        // A unit can take rows from several ranges, and a range can span units.
         assert_eq!(
             split_ranges(&[0..3, 5..6, 10..15], 4),
             vec![vec![0..3, 5..6], vec![10..14], vec![14..15]]

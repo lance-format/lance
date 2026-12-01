@@ -55,7 +55,7 @@ use crate::datatypes::Schema;
 use crate::index::prefilter::DatasetPreFilter;
 
 use super::column_width::MeasuredWidths;
-use super::read_budget::{ChunkAdmission, ScanBudget};
+use super::read_budget::{ScanBudget, UnitAdmission};
 use super::utils::{IoMetrics, estimated_bytes_per_row, estimated_total_byte_size};
 
 pub mod batch;
@@ -277,7 +277,7 @@ impl TakeStream {
         self: Arc<Self>,
         batch: RecordBatch,
         batch_number: u32,
-        admission: Option<ChunkAdmission>,
+        admission: Option<UnitAdmission>,
     ) -> DataFusionResult<TakenBatches> {
         let compute_timer = self.metrics.baseline_metrics.elapsed_compute().timer();
         let (row_addrs_arr, validity_mask) = self.get_row_addrs(&batch).await?;
@@ -369,7 +369,7 @@ impl TakeStream {
 
         // The whole batch is taken and collected at once, so it is one unit of
         // the read budget.
-        let chunk_budget = match admission {
+        let unit_budget = match admission {
             Some(admission) => {
                 let mut estimate = ReadEstimate::default();
                 for ((_, offsets), reader) in groups.iter().zip(&readers) {
@@ -391,11 +391,11 @@ impl TakeStream {
 
         let mut futures = FuturesOrdered::new();
         for ((_, offsets), reader) in groups.into_iter().zip(readers) {
-            let chunk_budget = chunk_budget.clone();
+            let unit_budget = unit_budget.clone();
             // The take records its requests so its reservation covers what it
             // loads.
-            let reader = match &chunk_budget {
-                Some(chunk_budget) => Arc::new(reader.with_io_stats(chunk_budget.clone())),
+            let reader = match &unit_budget {
+                Some(unit_budget) => Arc::new(reader.with_io_stats(unit_budget.clone())),
                 None => reader,
             };
             futures.push_back(
@@ -405,8 +405,8 @@ impl TakeStream {
                         .await?
                         .buffered(get_num_compute_intensive_cpus())
                         .inspect_ok(move |batch| {
-                            if let Some(chunk_budget) = &chunk_budget {
-                                chunk_budget.observe_decoded(batch);
+                            if let Some(unit_budget) = &unit_budget {
+                                unit_budget.observe_decoded(batch);
                             }
                         })
                         .try_collect::<Vec<_>>()
@@ -472,12 +472,12 @@ impl TakeStream {
         // The taken data keeps its share until emitted; the rest is released
         // when this returns. Blob payloads are admitted before they are read.
         let mut reservations: Vec<Arc<dyn Send + Sync>> = Vec::new();
-        if let Some(chunk_budget) = &chunk_budget {
+        if let Some(unit_budget) = &unit_budget {
             let bytes = taken
                 .iter()
                 .map(RecordBatch::get_array_memory_size)
                 .sum::<usize>();
-            reservations.push(Arc::new(chunk_budget.charge_output(bytes as u64)));
+            reservations.push(Arc::new(unit_budget.charge_output(bytes as u64)));
         }
         let mut output = Vec::with_capacity(taken.len());
         let mut offset = 0;
@@ -486,9 +486,9 @@ impl TakeStream {
                 let context = BlobMaterializationContext::new(None, None);
                 // Each part's payloads wait on their own reader, so a part never
                 // waits for the payloads of an earlier one it still holds.
-                let payloads = chunk_budget
+                let payloads = unit_budget
                     .as_ref()
-                    .map(|chunk_budget| chunk_budget.payload_reader().admission());
+                    .map(|unit_budget| unit_budget.payload_reader().admission());
                 let (materialized, payload_reservations) =
                     materialize_blob_v2_binary_batch_with_admission(
                         &self.dataset,

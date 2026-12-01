@@ -381,7 +381,7 @@ async fn test_budgeted_reads_match_unbudgeted(
         assert_eq!(concurrent, expected);
     })
     .await;
-    // Where chunks are small next to the limit, reads stay close to it.
+    // Where units are small next to the limit, reads stay close to it.
     let peak = budget.stats().peak_reserved_bytes;
     if limit == 64 * 1024 * 1024 {
         assert!(
@@ -599,7 +599,7 @@ async fn test_budgeted_index_reads() {
 }
 
 /// A read dropped after its first batch releases everything it reserved,
-/// including what its spawned chunk reads held, even while its plan is kept.
+/// including what its spawned unit reads held, even while its plan is kept.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_cancelled_budgeted_reads_release(
@@ -701,7 +701,7 @@ async fn test_paused_scan_does_not_block_other_reads(#[case] limit: u64, #[case]
     assert_released(&dataset);
 }
 
-/// Partitions admit their chunks independently: a partition holding a chunk
+/// Partitions admit their units independently: a partition holding a unit
 /// it has not emitted never blocks another partition, even while another
 /// query fills the budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -717,7 +717,7 @@ async fn test_budgeted_partitions_never_wait_for_each_other() {
         .unwrap()
         .reader(QueryId::unique())
         .charge(limit);
-    // Chunks of many batches each.
+    // Units of many batches each.
     let mut options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(256);
     options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(2);
     let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
@@ -842,11 +842,11 @@ async fn test_estimate_covers_bytes_read(
     let dir = TempStrDir::default();
     let rows = write(&dir, version, shape, 1, max_page_bytes).await;
     let schema = open(&dir, None).await.schema().project(&["value"]).unwrap();
-    let chunk = rows / 16;
+    let unit = rows / 16;
     let cases: Vec<(&str, Vec<Range<u64>>)> = vec![
         ("whole", vec![0..rows]),
-        ("first chunk", vec![0..chunk]),
-        ("middle chunk", vec![rows / 2..rows / 2 + chunk]),
+        ("first unit", vec![0..unit]),
+        ("middle unit", vec![rows / 2..rows / 2 + unit]),
         (
             "scattered",
             (0..rows - 2)

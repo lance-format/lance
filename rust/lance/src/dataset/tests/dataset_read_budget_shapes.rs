@@ -111,11 +111,11 @@ async fn write(dir: &str, version: LanceFileVersion, shape: Uneven, rows: usize)
     write_fragments(dir, version, shape, rows, None).await;
 }
 
-/// Reads the `value` column of the dataset's only fragment in `chunks` equal
-/// row ranges, one at a time, each as a budgeted chunk that records its
-/// requests and charges its batches. Returns, per chunk, the bytes it read and
+/// Reads the `value` column of the dataset's only fragment in `units` equal
+/// row ranges, one at a time, each as a budgeted unit that records its
+/// requests and charges its batches. Returns, per unit, the bytes it read and
 /// decoded, and what the budget held for it once its batches were charged.
-async fn read_budgeted_chunks(dataset: &Arc<Dataset>, chunks: u64) -> Vec<(u64, u64, u64)> {
+async fn read_budgeted_units(dataset: &Arc<Dataset>, units: u64) -> Vec<(u64, u64, u64)> {
     let fragment = dataset.get_fragments().remove(0);
     let projection = dataset.schema().project(&["value"]).unwrap();
     let reader = fragment
@@ -126,15 +126,14 @@ async fn read_budgeted_chunks(dataset: &Arc<Dataset>, chunks: u64) -> Vec<(u64, 
     let budget = Arc::new(ReadMemoryBudget::new(u64::MAX));
     let scan = ScanBudget::new(budget.reader(QueryId::unique()), Default::default());
     let mut reads = Vec::new();
-    for chunk in 0..chunks {
-        let ranges: Arc<[Range<u64>]> =
-            vec![chunk * rows / chunks..(chunk + 1) * rows / chunks].into();
+    for unit in 0..units {
+        let ranges: Arc<[Range<u64>]> = vec![unit * rows / units..(unit + 1) * rows / units].into();
         let estimate = reader.estimate_read(ranges.clone()).await.unwrap();
-        let chunk_rows = ranges[0].end - ranges[0].start;
-        let chunk_budget = scan.admission().reserve(chunk_rows, estimate).await;
+        let unit_rows = ranges[0].end - ranges[0].start;
+        let unit_budget = scan.admission().reserve(unit_rows, estimate).await;
         dataset.table_state.object_store.io_stats_incremental();
         let batches: Vec<RecordBatch> = reader
-            .with_io_stats(chunk_budget.clone())
+            .with_io_stats(unit_budget.clone())
             .read_ranges(ranges, 1024)
             .await
             .unwrap()
@@ -150,14 +149,14 @@ async fn read_budgeted_chunks(dataset: &Arc<Dataset>, chunks: u64) -> Vec<(u64, 
         let mut outputs = Vec::new();
         let mut decoded = 0;
         for batch in &batches {
-            chunk_budget.observe_decoded(batch);
+            unit_budget.observe_decoded(batch);
             let bytes = batch.get_array_memory_size() as u64;
             decoded += bytes;
-            outputs.push(chunk_budget.charge_output(bytes));
+            outputs.push(unit_budget.charge_output(bytes));
         }
         reads.push((read_bytes, decoded, budget.reserved_bytes()));
         drop(outputs);
-        drop(chunk_budget);
+        drop(unit_budget);
         assert_eq!(budget.reserved_bytes(), 0);
     }
     reads
@@ -176,7 +175,7 @@ const SHAPES: [(LanceFileVersion, Uneven, usize); 8] = [
     (LanceFileVersion::V2_3, Uneven::LongOutliers, 8 * 1024),
 ];
 
-/// A chunk whose rows hold more of a page's bytes than their share, such as
+/// A unit whose rows hold more of a page's bytes than their share, such as
 /// the only non-null rows of the page, reads more than estimated. Its
 /// reservation still covers every byte it read and every batch it decoded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -185,14 +184,14 @@ async fn test_chunk_reservations_cover_what_they_load() {
         let dir = TempStrDir::default();
         write(&dir, version, shape, rows).await;
         let dataset = open(&dir, None).await;
-        for (chunk, (read, decoded, reserved)) in read_budgeted_chunks(&dataset, 16)
+        for (unit, (read, decoded, reserved)) in read_budgeted_units(&dataset, 16)
             .await
             .into_iter()
             .enumerate()
         {
             assert!(
                 reserved >= read + decoded,
-                "{version:?} {shape:?} chunk {chunk}: reserved {reserved} for {read} bytes read \
+                "{version:?} {shape:?} unit {unit}: reserved {reserved} for {read} bytes read \
                  and {decoded} decoded"
             );
         }

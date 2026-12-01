@@ -54,7 +54,7 @@ use crate::datatypes::Schema;
 
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
-use super::read_budget::{ReadChunk, ScanBudget, plan_chunks};
+use super::read_budget::{ReadUnit, ScanBudget, plan_units};
 use super::utils::{
     IoMetrics, buffered_fragment_opens, estimated_bytes_per_row, estimated_total_byte_size,
 };
@@ -111,8 +111,8 @@ async fn open_scan_fragment(
 
 type FragmentBatchStream = BoxStream<'static, Result<BoxFuture<'static, Result<RecordBatch>>>>;
 
-/// Reads `file_fragments` a chunk at a time under a read memory budget,
-/// admitting chunks in the order the scan consumes them.
+/// Reads `file_fragments` a unit at a time under a read memory budget,
+/// admitting units in the order the scan consumes them.
 #[allow(clippy::too_many_arguments)]
 fn budgeted_fragment_batches(
     file_fragments: Vec<FragmentWithRange>,
@@ -124,11 +124,11 @@ fn budgeted_fragment_batches(
     force_row_address: bool,
     scan_budget: ScanBudget,
 ) -> BoxStream<'static, Result<FragmentBatchStream>> {
-    let chunk_size = scan_budget.chunk_size();
+    let unit_size = scan_budget.unit_size();
     let batch_size = config.batch_size as u32;
     stream::iter(file_fragments.into_iter().enumerate())
         .map(move |(priority, file_fragment)| {
-            let chunk_size = chunk_size.clone();
+            let unit_size = unit_size.clone();
             let open = open_scan_fragment(
                 file_fragment.fragment.clone(),
                 projection.clone(),
@@ -149,9 +149,9 @@ fn budgeted_fragment_batches(
                         Some(range) => range.start as u64..range.end as u64,
                         None => 0..file_fragment.fragment.physical_rows().await? as u64,
                     };
-                    let chunks = plan_chunks(&reader, &[rows], batch_size, &chunk_size).await?;
-                    Ok::<_, DataFusionError>(stream::iter(chunks.into_iter().map(move |chunk| {
-                        Ok::<_, DataFusionError>((reader.clone(), range.is_some(), chunk))
+                    let units = plan_units(&reader, &[rows], batch_size, &unit_size).await?;
+                    Ok::<_, DataFusionError>(stream::iter(units.into_iter().map(move |unit| {
+                        Ok::<_, DataFusionError>((reader.clone(), range.is_some(), unit))
                     })))
                 }
                 .in_current_span(),
@@ -160,48 +160,45 @@ fn budgeted_fragment_batches(
         })
         .buffered(readahead)
         .try_flatten()
-        .map(
-            move |chunk: Result<(Arc<FragmentReader>, bool, ReadChunk)>| {
-                // Admissions are taken here, in order; the rest runs in its own
-                // task so chunks are set up in parallel.
-                let admission = scan_budget.admission();
-                let read = async move {
-                    let (reader, has_scan_range, chunk) = chunk?;
-                    let chunk_budget = admission.reserve(chunk.rows(), chunk.estimate).await;
-                    // The chunk records its requests so its reservation covers
-                    // what it loads.
-                    let reader = reader.with_io_stats(chunk_budget.clone());
-                    let batches = if has_scan_range {
-                        // A chunk of one range is one contiguous range.
-                        let range = chunk.ranges[0].start as u32
-                            ..chunk.ranges[chunk.ranges.len() - 1].end as u32;
-                        reader.read_range(range, batch_size).await?
-                    } else {
-                        reader.read_ranges(chunk.ranges.into(), batch_size).await?
-                    };
-                    // Held until the chunk's last batch is decoded.
-                    Result::Ok(
-                        batches
-                            .map(move |batch_fut| {
-                                let chunk_budget = chunk_budget.clone();
-                                Result::Ok(
-                                    batch_fut
-                                        .map(move |batch| {
-                                            let batch = batch.map_err(|e| {
-                                                DataFusionError::External(Box::new(e))
-                                            })?;
-                                            chunk_budget.observe_decoded(&batch);
-                                            Ok(batch)
-                                        })
-                                        .boxed(),
-                                )
-                            })
-                            .boxed(),
-                    )
+        .map(move |unit: Result<(Arc<FragmentReader>, bool, ReadUnit)>| {
+            // Admissions are taken here, in order; the rest runs in its own
+            // task so units are set up in parallel.
+            let admission = scan_budget.admission();
+            let read = async move {
+                let (reader, has_scan_range, unit) = unit?;
+                let unit_budget = admission.reserve(unit.rows(), unit.estimate).await;
+                // The unit records its requests so its reservation covers
+                // what it loads.
+                let reader = reader.with_io_stats(unit_budget.clone());
+                let batches = if has_scan_range {
+                    // A unit of one range is one contiguous range.
+                    let range =
+                        unit.ranges[0].start as u32..unit.ranges[unit.ranges.len() - 1].end as u32;
+                    reader.read_range(range, batch_size).await?
+                } else {
+                    reader.read_ranges(unit.ranges.into(), batch_size).await?
                 };
-                SpawnedTask::spawn(read.in_current_span()).map(|res| res.unwrap())
-            },
-        )
+                // Held until the unit's last batch is decoded.
+                Result::Ok(
+                    batches
+                        .map(move |batch_fut| {
+                            let unit_budget = unit_budget.clone();
+                            Result::Ok(
+                                batch_fut
+                                    .map(move |batch| {
+                                        let batch = batch
+                                            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                                        unit_budget.observe_decoded(&batch);
+                                        Ok(batch)
+                                    })
+                                    .boxed(),
+                            )
+                        })
+                        .boxed(),
+                )
+            };
+            SpawnedTask::spawn(read.in_current_span()).map(|res| res.unwrap())
+        })
         .buffered(readahead)
         .boxed()
 }

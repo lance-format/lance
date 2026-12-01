@@ -93,7 +93,7 @@ use read_schemas::FragmentReadSchemas;
 
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
-use super::read_budget::{self, ChunkAdmission, ChunkBudget, ChunkSize, ReadChunk, ScanBudget};
+use super::read_budget::{self, ReadUnit, ScanBudget, UnitAdmission, UnitBudget, UnitSize};
 use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
 };
@@ -101,58 +101,58 @@ use super::utils::{
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
 type MaterializedReadBatchesFut =
     futures::future::BoxFuture<'static, Result<Vec<MaterializedBlobBatch>>>;
-type FragmentChunk = (Arc<OpenedFragmentRead>, ReadChunk);
-type FragmentChunkStream = BoxStream<'static, Result<FragmentChunk>>;
+type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);
+type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
 
-/// The chunks of a budgeted read that its partitions take from.
-struct SharedChunks {
-    chunks: Arc<ChunkQueue>,
+/// The units of a budgeted read that its partitions take from.
+struct SharedUnits {
+    units: Arc<UnitQueue>,
     scan_budget: ScanBudget,
-    /// Chunks each partition reads ahead: the scan's read-ahead split among
+    /// Units each partition reads ahead: the scan's read-ahead split among
     /// its partitions.
     readahead: usize,
 }
 
-/// The chunks of a budgeted read, shared by its partitions through a bounded
+/// The units of a budgeted read, shared by its partitions through a bounded
 /// channel, so a partition whose consumer stops polling holds no lock the
 /// others need.
-struct ChunkQueue {
-    receiver: async_channel::Receiver<Result<FragmentChunk>>,
-    /// The chunks and their sender, until the first partition starts the
+struct UnitQueue {
+    receiver: async_channel::Receiver<Result<FragmentUnit>>,
+    /// The units and their sender, until the first partition starts the
     /// producer task; the read is planned outside a runtime.
     unstarted: std::sync::Mutex<
         Option<(
-            FragmentChunkStream,
-            async_channel::Sender<Result<FragmentChunk>>,
+            FragmentUnitStream,
+            async_channel::Sender<Result<FragmentUnit>>,
         )>,
     >,
     producer: std::sync::OnceLock<SpawnedTask<()>>,
 }
 
-impl ChunkQueue {
-    fn new(chunks: FragmentChunkStream, capacity: usize) -> Arc<Self> {
+impl UnitQueue {
+    fn new(units: FragmentUnitStream, capacity: usize) -> Arc<Self> {
         let (sender, receiver) = async_channel::bounded(capacity.max(1));
         Arc::new(Self {
             receiver,
-            unstarted: std::sync::Mutex::new(Some((chunks, sender))),
+            unstarted: std::sync::Mutex::new(Some((units, sender))),
             producer: Default::default(),
         })
     }
 
-    /// The next chunk, or `None` once the read has none left. Shaped for
+    /// The next unit, or `None` once the read has none left. Shaped for
     /// [`futures::stream::unfold`].
-    async fn pop(self: Arc<Self>) -> Option<(Result<FragmentChunk>, Arc<Self>)> {
-        if let Some((mut chunks, sender)) = self.unstarted.lock().unwrap().take() {
+    async fn pop(self: Arc<Self>) -> Option<(Result<FragmentUnit>, Arc<Self>)> {
+        if let Some((mut units, sender)) = self.unstarted.lock().unwrap().take() {
             let _ = self.producer.set(SpawnedTask::spawn(async move {
-                while let Some(chunk) = chunks.next().await {
-                    if sender.send(chunk).await.is_err() {
+                while let Some(unit) = units.next().await {
+                    if sender.send(unit).await.is_err() {
                         return;
                     }
                 }
             }));
         }
-        let chunk = self.receiver.recv().await.ok()?;
-        Some((chunk, self))
+        let unit = self.receiver.recv().await.ok()?;
+        Some((unit, self))
     }
 }
 
@@ -518,7 +518,7 @@ pub enum FilteredReadThreadingMode {
 }
 
 /// A fragment opened for reading. A scan reads its planned ranges either all at
-/// once or, under a read memory budget, a chunk at a time.
+/// once or, under a read memory budget, a unit at a time.
 struct OpenedFragmentRead {
     dataset: Arc<Dataset>,
     reader: FragmentReader,
@@ -541,7 +541,7 @@ struct OpenedFragmentRead {
     range_tracker: Arc<Mutex<RangeMetricsTracker>>,
     /// Stop reading the fragment after this many rows.
     soft_limit: Option<u64>,
-    /// Rows read so far, across all chunks.
+    /// Rows read so far, across all units.
     rows_read: Arc<AtomicUsize>,
 }
 
@@ -551,14 +551,14 @@ impl OpenedFragmentRead {
             .is_some_and(|limit| self.rows_read.load(Ordering::Relaxed) >= limit as usize)
     }
 
-    async fn plan_chunks(&self, chunk_size: &ChunkSize) -> Result<Vec<ReadChunk>> {
-        read_budget::plan_chunks(&self.reader, &self.ranges, self.batch_size, chunk_size).await
+    async fn plan_units(&self, unit_size: &UnitSize) -> Result<Vec<ReadUnit>> {
+        read_budget::plan_units(&self.reader, &self.ranges, self.batch_size, unit_size).await
     }
 
     async fn read_ranges(
         &self,
         ranges: Vec<Range<u64>>,
-        chunk_budget: Option<Arc<ChunkBudget>>,
+        unit_budget: Option<Arc<UnitBudget>>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
         let dataset = self.dataset.clone();
         let global_metrics = self.global_metrics.clone();
@@ -574,13 +574,13 @@ impl OpenedFragmentRead {
         let drop_row_addr = self.drop_row_addr;
         let fragment_id = self.fragment_id;
         let fragment_id_column = self.fragment_id_column.clone();
-        let chunk_budget_for_output = chunk_budget.clone();
-        let payload_reader = chunk_budget.as_ref().map(|chunk| chunk.payload_reader());
-        // A chunk records its requests so its reservation covers what it loads.
-        let chunk_reader = chunk_budget
+        let unit_budget_for_output = unit_budget.clone();
+        let payload_reader = unit_budget.as_ref().map(|unit| unit.payload_reader());
+        // A unit records its requests so its reservation covers what it loads.
+        let unit_reader = unit_budget
             .as_ref()
-            .map(|chunk| self.reader.with_io_stats(chunk.clone()));
-        let fragment_stream = chunk_reader
+            .map(|unit| self.reader.with_io_stats(unit.clone()));
+        let fragment_stream = unit_reader
             .as_ref()
             .unwrap_or(&self.reader)
             .read_ranges(ranges.into(), self.batch_size)
@@ -589,11 +589,11 @@ impl OpenedFragmentRead {
                 let global_metrics = global_metrics.clone();
                 let fragment_counted = fragment_counted.clone();
                 let range_tracker = range_tracker.clone();
-                let decoded_budget = chunk_budget.clone();
+                let decoded_budget = unit_budget.clone();
                 let batch_fut = batch_fut
                     .inspect_ok(move |batch| {
-                        if let Some(chunk_budget) = &decoded_budget {
-                            chunk_budget.observe_decoded(batch);
+                        if let Some(unit_budget) = &decoded_budget {
+                            unit_budget.observe_decoded(batch);
                         }
                         let num_rows = batch.num_rows();
                         global_metrics.rows_scanned.add(num_rows);
@@ -632,13 +632,13 @@ impl OpenedFragmentRead {
                     let materialization_context = materialization_context.clone();
                     let admission = materialization_context
                         .admission(payload_reader.as_ref().map(BudgetReader::admission));
-                    let chunk_budget = chunk_budget.clone();
+                    let unit_budget = unit_budget.clone();
                     batch_fut
                         .and_then(move |batch| async move {
                             // The descriptors are charged as output; the
                             // payloads are admitted before they are read.
-                            let descriptors = chunk_budget.map(|chunk_budget| {
-                                chunk_budget.charge_output(batch.get_array_memory_size() as u64)
+                            let descriptors = unit_budget.map(|unit_budget| {
+                                unit_budget.charge_output(batch.get_array_memory_size() as u64)
                             });
                             let materialized =
                                 crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
@@ -670,7 +670,7 @@ impl OpenedFragmentRead {
             })
             .map(move |batch_fut_result| {
                 let batch_fut = batch_fut_result?;
-                let chunk_budget = chunk_budget_for_output.clone();
+                let unit_budget = unit_budget_for_output.clone();
                 let fragment_id_column = fragment_id_column.clone();
                 Ok(batch_fut
                     .and_then(move |mut batch| async move {
@@ -679,10 +679,10 @@ impl OpenedFragmentRead {
                             batch = batch.with_batch(tagged);
                         }
                         // Blob batches were charged before materialization.
-                        let batch = match chunk_budget.filter(|_| !materialize_blob_v2_binary) {
-                            Some(chunk_budget) => {
+                        let batch = match unit_budget.filter(|_| !materialize_blob_v2_binary) {
+                            Some(unit_budget) => {
                                 let bytes = batch.batch().get_array_memory_size() as u64;
-                                batch.with_reservation(Arc::new(chunk_budget.charge_output(bytes)))
+                                batch.with_reservation(Arc::new(unit_budget.charge_output(bytes)))
                             }
                             None => batch,
                         };
@@ -737,8 +737,8 @@ struct FilteredReadStream {
     /// This stream can be shared by multiple partitions
     task_stream: Arc<AsyncMutex<BoxStream<'static, Result<MaterializedReadBatchesFut>>>>,
     /// Under a read memory budget with multiple partitions, the partitions
-    /// take chunks from here instead and `task_stream` is empty.
-    budgeted_chunks: Option<SharedChunks>,
+    /// take units from here instead and `task_stream` is empty.
+    budgeted_units: Option<SharedUnits>,
     /// The scan scheduler for the scan
     scan_scheduler: Arc<ScanScheduler>,
     /// The global metrics for the scan
@@ -1013,7 +1013,7 @@ impl FilteredReadStream {
         }
 
         let limit = scan_range_after_filter.as_ref().map(|r| r.end);
-        let mut budgeted_chunks = None;
+        let mut budgeted_units = None;
         let task_stream = match scan_budget {
             Some(scan_budget) if scan_budget.is_whole_read() => Self::budgeted_whole_read_stream(
                 dataset,
@@ -1025,22 +1025,22 @@ impl FilteredReadStream {
                 scan_budget,
             ),
             Some(scan_budget) => {
-                let chunks = Self::budgeted_chunk_stream(
+                let units = Self::budgeted_chunk_stream(
                     dataset,
                     scoped_fragments,
                     global_metrics.clone(),
                     limit,
                     materialization_context,
                     fragment_readahead,
-                    scan_budget.chunk_size(),
+                    scan_budget.unit_size(),
                 );
                 match threading_mode {
                     FilteredReadThreadingMode::OnePartitionMultipleThreads(_) => {
-                        Self::budgeted_task_stream(chunks, fragment_readahead, scan_budget)
+                        Self::budgeted_task_stream(units, fragment_readahead, scan_budget)
                     }
                     FilteredReadThreadingMode::MultiplePartitions(partitions) => {
-                        budgeted_chunks = Some(SharedChunks {
-                            chunks: ChunkQueue::new(chunks, fragment_readahead),
+                        budgeted_units = Some(SharedUnits {
+                            units: UnitQueue::new(units, fragment_readahead),
                             scan_budget,
                             readahead: fragment_readahead.div_ceil(partitions.max(1)),
                         });
@@ -1103,7 +1103,7 @@ impl FilteredReadStream {
         Ok(Self {
             output_schema,
             task_stream: Arc::new(AsyncMutex::new(task_stream)),
-            budgeted_chunks,
+            budgeted_units,
             scan_scheduler,
             metrics: global_metrics,
             active_partitions_counter: Arc::new(AtomicUsize::new(0)),
@@ -2063,7 +2063,7 @@ impl FilteredReadStream {
             FilteredReadThreadingMode::MultiplePartitions(num_partitions) => {
                 assert!(partition < num_partitions);
                 let output_schema = self.output_schema.clone();
-                let task_stream = match &self.budgeted_chunks {
+                let task_stream = match &self.budgeted_units {
                     Some(shared) => Arc::new(AsyncMutex::new(Self::partition_task_stream(shared))),
                     None => self.task_stream.clone(),
                 };
@@ -2126,8 +2126,8 @@ impl FilteredReadStream {
         }
     }
 
-    /// Opens the fragments and splits each one's ranges into chunks of about
-    /// `chunk_size` of memory.
+    /// Opens the fragments and splits each one's ranges into units of about
+    /// `unit_size` of memory.
     #[allow(clippy::too_many_arguments)]
     fn budgeted_chunk_stream(
         dataset: Arc<Dataset>,
@@ -2136,11 +2136,11 @@ impl FilteredReadStream {
         fragment_soft_limit: Option<u64>,
         materialization_context: Arc<BlobMaterializationContext>,
         readahead: usize,
-        chunk_size: ChunkSize,
-    ) -> FragmentChunkStream {
+        unit_size: UnitSize,
+    ) -> FragmentUnitStream {
         futures::stream::iter(scoped_fragments)
             .map(move |scoped_fragment| {
-                let chunk_size = chunk_size.clone();
+                let unit_size = unit_size.clone();
                 let open = Self::open_fragment(
                     dataset.clone(),
                     scoped_fragment,
@@ -2151,11 +2151,11 @@ impl FilteredReadStream {
                 SpawnedTask::spawn(
                     async move {
                         let fragment = open.await?;
-                        let chunks = fragment.plan_chunks(&chunk_size).await?;
+                        let units = fragment.plan_units(&unit_size).await?;
                         Ok::<_, Error>(futures::stream::iter(
-                            chunks
+                            units
                                 .into_iter()
-                                .map(move |chunk| Ok((fragment.clone(), chunk))),
+                                .map(move |unit| Ok((fragment.clone(), unit))),
                         ))
                     }
                     .in_current_span(),
@@ -2167,45 +2167,45 @@ impl FilteredReadStream {
             .boxed()
     }
 
-    /// Reads a chunk once the budget admits it, in its own task so chunks are
+    /// Reads a unit once the budget admits it, in its own task so units are
     /// set up in parallel.
-    fn read_budgeted_chunk(
-        admission: ChunkAdmission,
-        chunk: Result<FragmentChunk>,
+    fn read_budgeted_unit(
+        admission: UnitAdmission,
+        unit: Result<FragmentUnit>,
     ) -> impl Future<Output = Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>>> {
         let read = async move {
-            let (fragment, chunk) = chunk?;
+            let (fragment, unit) = unit?;
             if fragment.reached_soft_limit() {
                 return Ok::<_, Error>(futures::stream::empty().boxed());
             }
-            let chunk_budget = admission.reserve(chunk.rows(), chunk.estimate).await;
-            fragment.read_ranges(chunk.ranges, Some(chunk_budget)).await
+            let unit_budget = admission.reserve(unit.rows(), unit.estimate).await;
+            fragment.read_ranges(unit.ranges, Some(unit_budget)).await
         };
         SpawnedTask::spawn(read.in_current_span()).map(|thread_result| thread_result.unwrap())
     }
 
-    /// Reads the chunks with up to `readahead` of them admitted ahead, taking
-    /// admissions in the order the scan consumes the chunks.
+    /// Reads the units with up to `readahead` of them admitted ahead, taking
+    /// admissions in the order the scan consumes the units.
     fn budgeted_task_stream(
-        chunks: FragmentChunkStream,
+        units: FragmentUnitStream,
         readahead: usize,
         scan_budget: ScanBudget,
     ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
-        chunks
-            .map(move |chunk| Self::read_budgeted_chunk(scan_budget.admission(), chunk))
+        units
+            .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
             .buffered(readahead)
             .try_flatten()
             .boxed()
     }
 
-    /// One partition's tasks from the shared chunks, admitted with its own
+    /// One partition's tasks from the shared units, admitted with its own
     /// reader since partitions are consumed independently.
     fn partition_task_stream(
-        shared: &SharedChunks,
+        shared: &SharedUnits,
     ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
         let scan_budget = shared.scan_budget.sibling();
-        futures::stream::unfold(shared.chunks.clone(), ChunkQueue::pop)
-            .map(move |chunk| Self::read_budgeted_chunk(scan_budget.admission(), chunk))
+        futures::stream::unfold(shared.units.clone(), UnitQueue::pop)
+            .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
             .buffered(shared.readahead.max(1))
             .try_flatten()
             .boxed()
@@ -2247,9 +2247,9 @@ impl FilteredReadStream {
                         .estimate_read(fragment.ranges.clone().into())
                         .await?;
             }
-            let chunk_budget = admission.reserve(rows, estimate).await;
+            let unit_budget = admission.reserve(rows, estimate).await;
             let reads = futures::future::try_join_all(fragments.iter().map(|fragment| {
-                fragment.read_ranges(fragment.ranges.clone(), Some(chunk_budget.clone()))
+                fragment.read_ranges(fragment.ranges.clone(), Some(unit_budget.clone()))
             }))
             .await?;
             Ok::<_, Error>(futures::stream::iter(reads).flatten())
@@ -3948,7 +3948,7 @@ impl RowStreamRead {
     }
 
     /// Under a read memory budget, the rows per batch that keep one batch's
-    /// read to about one chunk, estimated from single rows spread over the
+    /// read to about one unit, estimated from single rows spread over the
     /// first fragment, as if the stream's rows were scattered. A dense stream
     /// then gets smaller batches than it needs; that costs batches, not
     /// memory, since each batch's read is reserved from its own rows. Falls
@@ -3994,9 +3994,9 @@ impl RowStreamRead {
                 return batch_rows;
             }
         };
-        let chunk_size = scan_budget.chunk_size();
-        let memory_per_row = (chunk_size.memory(estimate) / rows as f64).max(1.0);
-        (chunk_size.chunk_bytes as f64 / memory_per_row).clamp(1.0, batch_rows as f64) as usize
+        let unit_size = scan_budget.unit_size();
+        let memory_per_row = (unit_size.memory(estimate) / rows as f64).max(1.0);
+        (unit_size.unit_bytes as f64 / memory_per_row).clamp(1.0, batch_rows as f64) as usize
     }
 
     async fn load_stable_row_id_fragments(&self) -> Result<&StableRowIdFragments> {

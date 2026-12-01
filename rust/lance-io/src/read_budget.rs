@@ -72,13 +72,13 @@ impl std::fmt::Debug for QueryId {
 /// for readers' first units and for readers holding no more than it.
 const SMALL_READ_SHARE: u64 = 8;
 
-/// Reads are split into chunks of about `1 / DEFAULT_CHUNKS_PER_LIMIT` of the
+/// Reads are split into units of about `1 / DEFAULT_UNITS_PER_LIMIT` of the
 /// limit, so many readers can read ahead at once and the overdraft is small.
-const DEFAULT_CHUNKS_PER_LIMIT: u64 = 16;
+const DEFAULT_UNITS_PER_LIMIT: u64 = 16;
 
-/// Chunks are at least this large, since each costs an estimate and a task.
-/// Under a smaller limit, every chunk is admitted through the overdraft.
-const MIN_CHUNK_BYTES: u64 = 1024 * 1024;
+/// Units are at least this large, since each costs an estimate and a task.
+/// Under a smaller limit, every unit is admitted through the overdraft.
+const MIN_UNIT_BYTES: u64 = 1024 * 1024;
 
 /// A read that waits this long logs what holds the budget, once.
 const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -86,7 +86,7 @@ const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// A memory limit shared by every reader of a session.
 pub struct ReadMemoryBudget {
     limit: u64,
-    chunks_per_limit: u64,
+    units_per_limit: u64,
     state: Mutex<BudgetState>,
     notify: Notify,
     /// Total time admissions spent waiting for memory, in nanoseconds.
@@ -241,7 +241,7 @@ impl ReadMemoryBudget {
     pub fn new(limit: u64) -> Self {
         Self {
             limit,
-            chunks_per_limit: DEFAULT_CHUNKS_PER_LIMIT,
+            units_per_limit: DEFAULT_UNITS_PER_LIMIT,
             state: Mutex::default(),
             notify: Notify::new(),
             waited_nanos: AtomicU64::new(0),
@@ -268,12 +268,12 @@ impl ReadMemoryBudget {
         state.peak_reserved = state.reserved();
     }
 
-    /// Splits reads into chunks of about `1 / chunks_per_limit` of the limit
-    /// (default 16, at least 1 MiB each). Fewer chunks suit rows that are large
+    /// Splits reads into units of about `1 / units_per_limit` of the limit
+    /// (default 16, at least 1 MiB each). Fewer units suit rows that are large
     /// next to the limit; more let more readers read ahead at once.
-    pub fn with_chunks_per_limit(self, chunks_per_limit: u64) -> Self {
+    pub fn with_units_per_limit(self, units_per_limit: u64) -> Self {
         Self {
-            chunks_per_limit: chunks_per_limit.max(1),
+            units_per_limit: units_per_limit.max(1),
             ..self
         }
     }
@@ -284,8 +284,8 @@ impl ReadMemoryBudget {
 
     /// The size reads are split into, counting what they load and decode.
     #[doc(hidden)]
-    pub fn chunk_bytes(&self) -> u64 {
-        (self.limit / self.chunks_per_limit).max(MIN_CHUNK_BYTES)
+    pub fn unit_bytes(&self) -> u64 {
+        (self.limit / self.units_per_limit).max(MIN_UNIT_BYTES)
     }
 
     /// Bytes currently reserved by readers.
@@ -353,9 +353,9 @@ impl std::fmt::Debug for BudgetReader {
 }
 
 impl BudgetReader {
-    /// The chunk size of the budget this reader draws on.
-    pub fn chunk_bytes(&self) -> u64 {
-        self.0.budget.chunk_bytes()
+    /// The unit size of the budget this reader draws on.
+    pub fn unit_bytes(&self) -> u64 {
+        self.0.budget.unit_bytes()
     }
 
     /// Another reader for the same query, with its own line. Use one per
@@ -724,11 +724,11 @@ mod tests {
     }
 
     #[test]
-    fn test_chunk_bytes() {
-        assert_eq!(ReadMemoryBudget::new(64 << 20).chunk_bytes(), 4 << 20);
-        let budget = ReadMemoryBudget::new(64 << 20).with_chunks_per_limit(4);
-        assert_eq!(budget.chunk_bytes(), 16 << 20);
-        assert_eq!(ReadMemoryBudget::new(4 << 20).chunk_bytes(), 1 << 20);
+    fn test_unit_bytes() {
+        assert_eq!(ReadMemoryBudget::new(64 << 20).unit_bytes(), 4 << 20);
+        let budget = ReadMemoryBudget::new(64 << 20).with_units_per_limit(4);
+        assert_eq!(budget.unit_bytes(), 16 << 20);
+        assert_eq!(ReadMemoryBudget::new(4 << 20).unit_bytes(), 1 << 20);
     }
 
     /// The budget reports the most it held and how long reads waited.

@@ -421,7 +421,7 @@ impl Session {
     }
 
     /// [`Self::with_read_memory_limit`] with a budget configured beyond its
-    /// limit, such as its chunk size.
+    /// limit, such as how many units it splits reads into.
     pub fn with_read_memory_budget(mut self, budget: ReadMemoryBudget) -> Self {
         self.table_session = Arc::new(
             self.table_session
