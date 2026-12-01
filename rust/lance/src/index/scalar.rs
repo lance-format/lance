@@ -869,11 +869,12 @@ pub async fn load_scalar_segment_params(
     if details.supports_fts() {
         let inverted_details = InvertedIndexDetails::decode(details.0.value.as_slice())?;
         let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-        return InvertedIndex::load_training_params(
+        let params = InvertedIndex::load_training_params(
             &store,
             inverted_details.document_granularity.try_into()?,
         )
-        .await;
+        .await?;
+        return inverted::covering_training_params(dataset, params, &segment.covering_fields);
     }
 
     open_scalar_index(dataset, &column, segment, &NoOpMetricsCollector)
