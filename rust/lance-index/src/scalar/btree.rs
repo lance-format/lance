@@ -38,6 +38,7 @@ use crate::{
         },
     },
 };
+use arrow::compute::cast;
 use arrow_arith::numeric::add;
 use arrow_array::{
     Array, ArrayAccessor, ArrayRef, ArrowNativeTypeOp, PrimitiveArray, RecordBatch, UInt32Array,
@@ -1205,14 +1206,29 @@ impl BTreeLookup {
             nulls_first: true,
         };
         // Bounds become 1-row arrays of the column type so arrow's type-dispatched
-        // comparator can compare them against the `min`/`max` columns.
+        // comparator can compare them against the `min`/`max` columns. The bounds
+        // of a LIKE prefix on a dictionary column are plain values of the
+        // dictionary's value type, so only those are wrapped in the dictionary
+        // type of the statistics. Any other mismatched bound is left as is and
+        // the comparator rejects it.
+        let bound_array = |value: &OrderableScalarValue| -> Result<ArrayRef> {
+            let array = value.0.to_array_of_size(1)?;
+            match mins.data_type() {
+                DataType::Dictionary(_, value_type)
+                    if !value.0.is_null() && array.data_type() == value_type.as_ref() =>
+                {
+                    Ok(cast(&array, mins.data_type())?)
+                }
+                _ => Ok(array),
+            }
+        };
         let lower_arr = match range.0 {
             Bound::Unbounded => None,
-            Bound::Included(v) | Bound::Excluded(v) => Some(v.0.to_array_of_size(1)?),
+            Bound::Included(v) | Bound::Excluded(v) => Some(bound_array(v)?),
         };
         let upper_arr = match range.1 {
             Bound::Unbounded => None,
-            Bound::Included(v) | Bound::Excluded(v) => Some(v.0.to_array_of_size(1)?),
+            Bound::Included(v) | Bound::Excluded(v) => Some(bound_array(v)?),
         };
 
         // Start row: peek a little to the left of the lower bound. A query for 7
@@ -2795,17 +2811,13 @@ impl BTreeIndex {
         // Every source stream below is built before any is consumed, and `data_stream`
         // schedules a whole-file read eagerly. Each segment carries its own store, so without
         // rescoping the merge holds one full byte budget per source, none of it visible to
-        // the memory pool. Count and parallelism come from the sources actually read:
-        // `segments[0]` may be one of the skipped ones, and segments under different base
-        // paths carry different parallelism.
-        let (num_sources, io_parallelism) = segments
+        // the memory pool. Divide one scheduler's budget among live sources.
+        let num_sources = old_data_filters
             .iter()
-            .zip(old_data_filters)
-            .filter(|(_, filter)| !filter_keeps_nothing(filter))
-            .fold((0_u64, 0_usize), |(count, parallelism), (segment, _)| {
-                (count + 1, parallelism.max(segment.store.io_parallelism()))
-            });
-        let source_io_buffer_size = merge_io_buffer_size(io_parallelism, num_sources);
+            .filter(|filter| !filter_keeps_nothing(filter))
+            .count() as u64;
+        let source_io_buffer_size =
+            merge_io_buffer_size(SchedulerConfig::default_io_buffer_bytes(), num_sources);
 
         let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(segments.len() + 1);
         for (segment, old_data_filter) in segments.iter().zip(old_data_filters) {
@@ -2894,11 +2906,8 @@ fn filter_row_ids(
 /// One merge source's share of the byte budget a single scan would have been given.
 ///
 /// The aggregate is `max(one scan's budget, num_sources * MERGE_MIN_BYTES_PER_SOURCE)`, so
-/// the division conserves one scan's budget only while `num_sources <= io_parallelism` — 8
-/// sources on local storage, 64 on cloud. Past that the floor binds, the aggregate grows
-/// with the source count, and a caller wanting a fixed total must merge in passes.
-fn merge_io_buffer_size(io_parallelism: usize, num_sources: u64) -> u64 {
-    let total = SchedulerConfig::max_bandwidth_bytes(io_parallelism);
+/// the division conserves one scan's budget until the per-source floor binds.
+fn merge_io_buffer_size(total: u64, num_sources: u64) -> u64 {
     (total / num_sources.max(1)).max(MERGE_MIN_BYTES_PER_SOURCE)
 }
 
@@ -4428,6 +4437,10 @@ impl ScalarIndexPlugin for BTreeIndexPlugin {
         )))
     }
 
+    fn query_domain_recovery_support(&self, _index_details: &prost_types::Any) -> Option<bool> {
+        Some(true)
+    }
+
     async fn recover_query_domain(
         &self,
         index_name: String,
@@ -4552,8 +4565,8 @@ mod tests {
 
     use arrow::datatypes::{Float32Type, Float64Type, Int32Type, UInt64Type};
     use arrow_array::{
-        Array, ArrayRef, FixedSizeListArray, Float64Array, Int64Array, UInt64Array,
-        new_empty_array, new_null_array, record_batch,
+        Array, ArrayRef, FixedSizeListArray, Float64Array, Int64Array, StringArray, UInt64Array,
+        cast::AsArray, new_empty_array, new_null_array, record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_common::{DataFusionError, ScalarValue};
@@ -4573,16 +4586,22 @@ mod tests {
     use lance_io::object_store::ObjectStore;
     use lance_select::{RowAddrTreeMap, RowSetOps};
     use object_store::path::Path;
+    use roaring::RoaringTreemap;
+    use uuid::Uuid;
 
     use crate::Index;
+    use crate::frag_reuse::{
+        CompactFragReuseIndex, CompactFragReuseIndexHandle, FragDigest, FragReuseGroup,
+        FragReuseIndexDetails, FragReuseVersion,
+    };
     use crate::metrics::LocalMetricsCollector;
     use crate::progress::{IndexBuildProgress, noop_progress};
     use crate::{
         metrics::NoOpMetricsCollector,
         pbold,
         scalar::{
-            IndexStore, LOOKUP_BATCH_SIZE, OldIndexDataFilter, SargableQuery, ScalarIndex,
-            SearchOptions, SearchResult,
+            IndexStore, LOOKUP_BATCH_SIZE, OldIndexDataFilter, RowIdRemapper, SargableQuery,
+            ScalarIndex, SearchOptions, SearchResult,
             btree::{
                 BTREE_INDEX_VERSION, BTREE_PAGES_NAME, BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeIndex,
             },
@@ -5900,6 +5919,114 @@ mod tests {
             }
             _ => panic!("Expected Exact result"),
         }
+    }
+
+    /// Trains a BTree index with two values per page over sorted dictionary values.
+    async fn train_dictionary_btree(values: ArrayRef) -> (TempObjDir, Arc<BTreeIndex>) {
+        let tmpdir = TempObjDir::default();
+        let test_store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let num_rows = values.len();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", values.data_type().clone(), false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                values,
+                Arc::new(arrow_array::UInt64Array::from_iter_values(
+                    0..num_rows as u64,
+                )),
+            ],
+        )
+        .unwrap();
+        let batches = (0..num_rows)
+            .step_by(2)
+            .map(|offset| Ok(batch.slice(offset, 2.min(num_rows - offset))))
+            .collect::<Vec<_>>();
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
+        train_btree_index(stream, test_store.as_ref(), 2, None, None)
+            .await
+            .unwrap();
+        let index = BTreeIndex::load(test_store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        (tmpdir, index)
+    }
+
+    #[tokio::test]
+    async fn test_like_prefix_search_dictionary() {
+        use arrow_array::{DictionaryArray, types::Int16Type};
+
+        // Sorted, with two values per page, so the prefix prunes pages.
+        let values: DictionaryArray<Int16Type> = vec!["app", "apple", "application", "banana"]
+            .into_iter()
+            .collect();
+        let (_tmpdir, index) = train_dictionary_btree(Arc::new(values)).await;
+
+        // The planner passes the LIKE pattern of a dictionary column as a plain string.
+        let query = SargableQuery::LikePrefix(ScalarValue::Utf8(Some("appl".to_string())));
+        match index.search(&query, &NoOpMetricsCollector).await.unwrap() {
+            SearchResult::Exact(row_ids) => {
+                let ids: Vec<u64> = row_ids
+                    .true_rows()
+                    .row_addrs()
+                    .unwrap()
+                    .map(u64::from)
+                    .collect();
+                assert_eq!(ids, vec![1, 2]);
+            }
+            _ => panic!("Expected Exact result"),
+        }
+
+        // A range bound of another type is still rejected instead of being cast.
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int64(Some(5))),
+            Bound::Unbounded,
+        );
+        assert!(index.search(&query, &NoOpMetricsCollector).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_range_search_dictionary_rejects_unrepresentable_bound() {
+        use arrow_array::{DictionaryArray, types::Int16Type};
+
+        let values: DictionaryArray<Int16Type> = DictionaryArray::new(
+            arrow_array::Int16Array::from(vec![0, 1, 2, 3]),
+            Arc::new(arrow_array::Int32Array::from(vec![1, 2, 3, 4])),
+        );
+        let (_tmpdir, index) = train_dictionary_btree(Arc::new(values)).await;
+
+        // A matching bound type is wrapped in the dictionary type and searched.
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int32(Some(3))),
+            Bound::Unbounded,
+        );
+        match index.search(&query, &NoOpMetricsCollector).await.unwrap() {
+            SearchResult::Exact(row_ids) => {
+                let ids: Vec<u64> = row_ids
+                    .true_rows()
+                    .row_addrs()
+                    .unwrap()
+                    .map(u64::from)
+                    .collect();
+                assert_eq!(ids, vec![2, 3]);
+            }
+            _ => panic!("Expected Exact result"),
+        }
+
+        // i64::MAX does not fit in Int32. A cast would turn it into NULL, which
+        // sorts first and would match every page, so the bound must be rejected.
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int64(Some(i64::MAX))),
+            Bound::Unbounded,
+        );
+        assert!(index.search(&query, &NoOpMetricsCollector).await.is_err());
     }
 
     #[tokio::test]
@@ -8942,6 +9069,174 @@ mod tests {
         );
     }
 
+    /// A deferred compaction leaves B-tree pages as they were and remaps them
+    /// through the fragment reuse index at query time. A page with carried
+    /// columns after `values` and `ids` must answer like a scan of the
+    /// compacted table.
+    #[tokio::test]
+    async fn test_btree_search_remaps_page_with_carried_columns() {
+        const FRAGMENTS: u32 = 4;
+        const ROWS_PER_FRAGMENT: u32 = 10;
+        const PAGE_SIZE: u64 = 10;
+        const COMPACTED_FRAGMENT: u32 = 10;
+        let row_addr =
+            |fragment: u32, offset: u32| u64::from(RowAddress::new_from_parts(fragment, offset));
+        // Value `v` sits at offset `v / 4` of fragment `v % 4`, so every page
+        // holds rows of all four fragments.
+        let location = |value: u32| (value % FRAGMENTS, value / FRAGMENTS);
+        let num_rows = FRAGMENTS * ROWS_PER_FRAGMENT;
+
+        // Fragments 0 and 1, each with one deleted row, compact into one new
+        // fragment in read order. Fragments 2 and 3 are not compacted.
+        let deleted = [(0, 3), (1, 5)];
+        let compacted: Vec<(u32, u32)> = (0..2)
+            .flat_map(|fragment| (0..ROWS_PER_FRAGMENT).map(move |offset| (fragment, offset)))
+            .filter(|row| !deleted.contains(row))
+            .collect();
+        // The row address a scan of the compacted table reads for each value.
+        let scanned_addr = |value: u32| {
+            let (fragment, offset) = location(value);
+            if fragment >= 2 {
+                return Some(row_addr(fragment, offset));
+            }
+            compacted
+                .iter()
+                .position(|&row| row == (fragment, offset))
+                .map(|rank| row_addr(COMPACTED_FRAGMENT, rank as u32))
+        };
+
+        let mut changed_row_addrs = Vec::new();
+        RoaringTreemap::from_iter(
+            compacted
+                .iter()
+                .map(|&(fragment, offset)| row_addr(fragment, offset)),
+        )
+        .serialize_into(&mut changed_row_addrs)
+        .unwrap();
+        let digest = |id: u32, physical_rows: usize, num_deleted_rows: usize| FragDigest {
+            id: id.into(),
+            physical_rows,
+            num_deleted_rows,
+        };
+        let frag_reuse_index = CompactFragReuseIndex::try_new(
+            Uuid::new_v4(),
+            FragReuseIndexDetails {
+                versions: vec![FragReuseVersion {
+                    dataset_version: 2,
+                    groups: vec![FragReuseGroup {
+                        changed_row_addrs,
+                        old_frags: vec![
+                            digest(0, ROWS_PER_FRAGMENT as usize, 1),
+                            digest(1, ROWS_PER_FRAGMENT as usize, 1),
+                        ],
+                        new_frags: vec![digest(COMPACTED_FRAGMENT, compacted.len(), 0)],
+                    }],
+                }],
+            },
+        )
+        .unwrap();
+
+        let train_dir = TempObjDir::default();
+        let train_store = LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            train_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let stream = gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .col(
+                "_rowaddr",
+                array::cycle::<UInt64Type>(
+                    (0..num_rows)
+                        .map(|value| {
+                            let (fragment, offset) = location(value);
+                            row_addr(fragment, offset)
+                        })
+                        .collect(),
+                ),
+            )
+            .into_df_stream(RowCount::from(num_rows as u64), BatchCount::from(1));
+        train_btree_index(stream, &train_store, PAGE_SIZE, None, None)
+            .await
+            .unwrap();
+
+        // Rewrite the page file with a nullable Int64 and a Utf8 column after
+        // `values` and `ids`, keeping the lookup file as trained.
+        let page_dir = TempObjDir::default();
+        let page_store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            page_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        train_store
+            .copy_index_file(BTREE_LOOKUP_NAME, page_store.as_ref())
+            .await
+            .unwrap();
+        let pages = train_store.open_index_file(BTREE_PAGES_NAME).await.unwrap();
+        let page = pages.read_range(0..pages.num_rows(), None).await.unwrap();
+        let keys = page["values"].as_primitive::<Int32Type>();
+        let carried_int: Int64Array = keys
+            .iter()
+            .map(|key| key.filter(|key| key % 3 != 0).map(i64::from))
+            .collect();
+        let carried_str: StringArray = keys
+            .iter()
+            .map(|key| key.filter(|key| key % 5 != 0).map(|key| format!("s{key}")))
+            .collect();
+        let mut fields: Vec<Field> = page
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        fields.push(Field::new("x", DataType::Int64, true));
+        fields.push(Field::new("s", DataType::Utf8, true));
+        let mut columns = page.columns().to_vec();
+        columns.push(Arc::new(carried_int));
+        columns.push(Arc::new(carried_str));
+        let carried_page = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let mut writer = page_store
+            .new_index_file(BTREE_PAGES_NAME, carried_page.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(carried_page).await.unwrap();
+        writer
+            .finish_with_metadata(pages.schema().metadata.clone())
+            .await
+            .unwrap();
+
+        let frag_reuse_index: Arc<dyn RowIdRemapper> =
+            Arc::new(CompactFragReuseIndexHandle(Arc::new(frag_reuse_index)));
+        let index = BTreeIndex::load(
+            page_store,
+            Some(frag_reuse_index),
+            &LanceCache::no_cache(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Values 5 to 29 span three pages, both deleted rows, and all four fragments.
+        let query = SargableQuery::Range(
+            Bound::Included(ScalarValue::Int32(Some(5))),
+            Bound::Excluded(ScalarValue::Int32(Some(30))),
+        );
+        let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        let mut row_addrs: Vec<u64> = match &result {
+            SearchResult::Exact(rows) => rows
+                .true_rows()
+                .row_addrs()
+                .unwrap()
+                .map(u64::from)
+                .collect(),
+            other => panic!("expected an exact result, got {other:?}"),
+        };
+        row_addrs.sort_unstable();
+        let mut expected: Vec<u64> = (5..30).filter_map(scanned_addr).collect();
+        expected.sort_unstable();
+        assert_eq!(row_addrs, expected);
+    }
+
     #[tokio::test]
     async fn test_btree_index_state_range_partitioned_plugin_cache_roundtrip() {
         // Build a range-partitioned BTree (two range partitions merged into one index) and
@@ -9416,7 +9711,8 @@ mod tests {
         .await
         .unwrap();
 
-        let share = super::merge_io_buffer_size(ObjectStore::local().io_parallelism(), 2);
+        let share =
+            super::merge_io_buffer_size(super::SchedulerConfig::default_io_buffer_bytes(), 2);
         assert_eq!(
             [
                 recorders[0].seen(),
@@ -9431,36 +9727,17 @@ mod tests {
 
     #[test]
     fn test_merge_io_buffer_size_divides_one_scans_budget() {
-        use super::{MERGE_MIN_BYTES_PER_SOURCE as FLOOR, SchedulerConfig, merge_io_buffer_size};
+        use super::{MERGE_MIN_BYTES_PER_SOURCE as FLOOR, merge_io_buffer_size};
 
-        // One source gets what a single scan would have had.
-        let one_scan = SchedulerConfig::max_bandwidth_bytes(64);
-        assert_eq!(merge_io_buffer_size(64, 1), one_scan);
-
-        // Several sources divide that budget rather than each taking it whole.
-        for sources in [2, 4, 8, 16, 32, 64] {
-            assert_eq!(
-                merge_io_buffer_size(64, sources) * sources,
-                one_scan,
-                "{sources} sources should still total one scan's budget"
-            );
+        let one_scan = 8 * FLOOR;
+        assert_eq!(merge_io_buffer_size(one_scan, 1), one_scan);
+        assert_eq!(merge_io_buffer_size(one_scan, 0), one_scan);
+        for sources in [2, 4, 8] {
+            assert_eq!(merge_io_buffer_size(one_scan, sources) * sources, one_scan);
         }
-
-        // Conservation holds only while sources <= io_parallelism, and local storage has a
-        // parallelism of 8, so the floor binds there from the 9th source.
-        let one_local_scan = SchedulerConfig::max_bandwidth_bytes(8);
-        assert_eq!(merge_io_buffer_size(8, 8) * 8, one_local_scan);
-        assert_eq!(merge_io_buffer_size(8, 9), FLOOR);
-        assert_eq!(merge_io_buffer_size(8, 9) * 9, one_local_scan + FLOOR);
-
-        // Past that each source keeps one storage page and the aggregate grows.
-        assert_eq!(merge_io_buffer_size(64, 128), FLOOR);
-        assert_eq!(merge_io_buffer_size(64, 1024), FLOOR);
-
-        // Degenerate inputs neither divide by zero nor hand out a zero budget, which the
-        // scheduler reads as "no backpressure" rather than "the smallest budget".
+        assert_eq!(merge_io_buffer_size(one_scan, 9), FLOOR);
+        assert_eq!(merge_io_buffer_size(one_scan, 1024), FLOOR);
         assert_eq!(merge_io_buffer_size(0, 0), FLOOR);
-        assert_eq!(merge_io_buffer_size(8, 0), FLOOR * 8);
     }
 
     #[tokio::test]
