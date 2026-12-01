@@ -2042,7 +2042,10 @@ async fn test_remap_to_empty_posting_list() {
     )
     .await
     .unwrap();
-    let mut builder = index.into_builder().await.unwrap();
+    let mut builder = index
+        .into_builder_for_format(current_fts_format_version())
+        .await
+        .unwrap();
 
     let mapping = HashMap::from([(0, None), (2, Some(3))]);
     builder.remap(&RowAddrRemap::direct(mapping)).await.unwrap();

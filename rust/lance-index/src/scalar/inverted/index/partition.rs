@@ -1638,12 +1638,33 @@ impl InvertedPartition {
         Ok(hits)
     }
 
-    pub async fn into_builder(self) -> Result<InnerBuilder> {
-        let format_version = self.inverted_list.reader.format_version()?;
-        self.into_builder_for_format(format_version).await
+    pub(in crate::scalar::inverted) fn remap_format(
+        &self,
+        segment_format: InvertedListFormatVersion,
+        segment_block_size: usize,
+    ) -> Result<InvertedListFormatVersion> {
+        // Old distributed builds could copy partitions with different physical formats.
+        // Remap rewrites each independently and can preserve its encoding.
+        if self.inverted_list.posting_tail_codec() == segment_format.posting_tail_codec()
+            && self.inverted_list.block_size() == segment_block_size
+        {
+            Ok(segment_format)
+        } else {
+            self.inverted_list.reader.format_version()
+        }
     }
 
-    pub(in crate::scalar::inverted) async fn into_builder_for_format(
+    /// Load this partition into a builder using a target posting format compatible
+    /// with its encoded postings.
+    ///
+    /// ```
+    /// # use lance_index::scalar::inverted::{InvertedListFormatVersion, InvertedPartition};
+    /// # async fn rewrite(partition: InvertedPartition, format: InvertedListFormatVersion) -> lance_core::Result<()> {
+    /// let builder = partition.into_builder_for_format(format).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn into_builder_for_format(
         self,
         format_version: InvertedListFormatVersion,
     ) -> Result<InnerBuilder> {

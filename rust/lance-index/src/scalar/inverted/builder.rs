@@ -766,7 +766,8 @@ impl InvertedIndexBuilder {
                 self.token_set_format,
             )
             .await?;
-            let mut builder = part.into_builder_for_format(self.format_version).await?;
+            let format_version = part.remap_format(self.format_version, self.params.block_size)?;
+            let mut builder = part.into_builder_for_format(format_version).await?;
             builder.remap_with(mapping).await?;
             files.extend(
                 builder
@@ -1172,7 +1173,8 @@ impl InvertedIndexBuilder {
                 group,
                 &budget,
                 memory_limit_bytes,
-                (self.token_set_format, self.format_version),
+                self.token_set_format,
+                self.format_version,
                 &progress,
                 match &self.src_store {
                     Some(store) => ConsolidationSource::Incremental {
@@ -3088,7 +3090,7 @@ async fn read_staged_metadata(
     let mut partition_ids = Vec::new();
     let mut params = None;
     let mut token_set_format = None;
-    let mut format_version = None;
+    let mut posting_format = None;
     let mut deleted_fragments = RoaringBitmap::new();
     progress
         .stage_start(
@@ -3134,8 +3136,14 @@ async fn read_staged_metadata(
         {
             token_set_format = Some(TokenSetFormat::from_str(name)?);
         }
-        if format_version.is_none() {
-            format_version = Some(parse_format_version_from_metadata(metadata)?);
+        let version = parse_format_version_from_metadata(metadata)?;
+        let block_size = parse_posting_block_size(metadata)?;
+        let (expected_version, expected_block_size) =
+            *posting_format.get_or_insert((version, block_size));
+        if version != expected_version || block_size != expected_block_size {
+            return Err(Error::index(format!(
+                "inconsistent staged FTS posting format in {file_name}: found {version:?} with block size {block_size}, expected {expected_version:?} with block size {expected_block_size}"
+            )));
         }
 
         if reader.num_rows() > 0 {
@@ -3161,7 +3169,8 @@ async fn read_staged_metadata(
         partition_ids,
         params: params.unwrap_or_default(),
         token_set_format: token_set_format.unwrap_or(TokenSetFormat::Arrow),
-        format_version: format_version.unwrap_or(InvertedListFormatVersion::V1),
+        format_version: posting_format
+            .map_or(InvertedListFormatVersion::V1, |(version, _)| version),
         deleted_fragments,
     })
 }
@@ -3313,7 +3322,6 @@ async fn finalize_staged_partitions(
         let dest = dest.clone();
         let budget = budget.clone();
         let file_progress = file_progress.clone();
-        let formats = (staged.token_set_format, staged.format_version);
         let merge_slots = merge_slots.clone();
         tasks.spawn(capture_compute_concurrency(async move {
             let _slot = merge_slots.acquire().await.map_err(|error| {
@@ -3324,7 +3332,8 @@ async fn finalize_staged_partitions(
                 group,
                 &budget,
                 memory_limit_bytes,
-                formats,
+                staged.token_set_format,
+                staged.format_version,
                 &file_progress,
                 ConsolidationSource::Stored(&source, PartitionWriteTarget::Staged),
             )
@@ -3387,12 +3396,14 @@ enum ConsolidationSource<'a> {
 /// the final layout under the group's reserved ids. The decoded memory guard
 /// is the build's own: a merge that would reach the worker limit is written
 /// out first, so a group may produce more than one partition.
+#[allow(clippy::too_many_arguments)]
 async fn consolidate_group(
     store: Arc<dyn IndexStore>,
     group: ConsolidationGroup,
     budget: &FinalizeBudget,
     memory_limit_bytes: u64,
-    (token_set_format, format_version): (TokenSetFormat, InvertedListFormatVersion),
+    token_set_format: TokenSetFormat,
+    format_version: InvertedListFormatVersion,
     file_progress: &FileProgress,
     source: ConsolidationSource<'_>,
 ) -> Result<(Vec<u64>, Vec<IndexFile>)> {
@@ -8059,8 +8070,17 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case::different_codecs(FinalizeOptions::default(), InvertedListFormatVersion::V1, 128)]
+    #[case::copy_only(FinalizeOptions::copy_only(), InvertedListFormatVersion::V1, 128)]
+    #[case::different_markers(FinalizeOptions::copy_only(), InvertedListFormatVersion::V2, 128)]
+    #[case::different_blocks(FinalizeOptions::copy_only(), InvertedListFormatVersion::V3, 256)]
     #[tokio::test]
-    async fn test_staged_consolidation_rejects_incompatible_posting_codec() -> Result<()> {
+    async fn test_staged_finalize_rejects_mixed_posting_formats(
+        #[case] options: FinalizeOptions,
+        #[case] worker_version: InvertedListFormatVersion,
+        #[case] worker_block_size: usize,
+    ) -> Result<()> {
         let root = TempDir::default();
         let object_store = Arc::new(ObjectStore::local());
         let store = Arc::new(LanceIndexStore::new(
@@ -8068,36 +8088,29 @@ mod tests {
             root.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
-        let modern_text = (0..80)
-            .map(|i| format!("modern{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        for (fragment, version, text) in [
-            (0, InvertedListFormatVersion::V2, modern_text.as_str()),
-            (1, InvertedListFormatVersion::V1, "legacy"),
+        for (fragment, version, block_size) in [
+            (0, InvertedListFormatVersion::V3, 128),
+            (1, worker_version, worker_block_size),
         ] {
             let fragment_mask = u64::from(RowAddress::new_from_parts(fragment, 0));
-            let batch = make_doc_batch(text, fragment_mask);
+            let batch = make_doc_batch("hello", fragment_mask);
             let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
             InvertedIndexBuilder::new_with_fragment_mask(
                 consolidation_params()
                     .with_position(false)
                     .num_workers(1)
+                    .block_size(block_size)?
                     .format_version(version),
                 Some(fragment_mask),
             )
             .update(Box::pin(input), store.as_ref(), None)
             .await?;
         }
-        // Supply V2 metadata first. Consolidation visits the smaller V1 partition first.
-        let mut files = list_index_files(object_store.as_ref(), &root.obj_path()).await?;
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        let err = finalize_staged_partitions(
+        let err = merge_index_files_with_options(
             object_store.as_ref(),
+            &root.obj_path(),
             store,
-            None,
-            &files,
-            FinalizeOptions::default(),
+            options,
             noop_progress(),
         )
         .await
@@ -8105,7 +8118,7 @@ mod tests {
         assert!(matches!(err, Error::Index { .. }), "{err}");
         assert!(
             err.to_string()
-                .contains("incompatible posting tail codec Fixed32"),
+                .contains("inconsistent staged FTS posting format"),
             "{err}"
         );
         assert!(
@@ -8155,7 +8168,8 @@ mod tests {
             group,
             &budget,
             1,
-            (staged.token_set_format, staged.format_version),
+            staged.token_set_format,
+            staged.format_version,
             &file_progress,
             ConsolidationSource::Stored(&store_dyn, PartitionWriteTarget::Staged),
         )

@@ -378,7 +378,10 @@ async fn test_merge_segments_preserves_arrow_token_set_format() -> Result<()> {
 enum Maintenance {
     Merge,
     Update,
-    Remap(InvertedListFormatVersion),
+    Remap {
+        source: InvertedListFormatVersion,
+        expected: InvertedListFormatVersion,
+    },
 }
 
 #[rstest::rstest]
@@ -388,13 +391,18 @@ enum Maintenance {
 #[case::merge_v3_256(Maintenance::Merge, InvertedListFormatVersion::V3, 256)]
 #[case::update_v1(Maintenance::Update, InvertedListFormatVersion::V1, LEGACY_BLOCK_SIZE)]
 #[case::remap_v3_128(
-    Maintenance::Remap(InvertedListFormatVersion::V3),
+    Maintenance::Remap { source: InvertedListFormatVersion::V3, expected: InvertedListFormatVersion::V3 },
     InvertedListFormatVersion::V3,
     LEGACY_BLOCK_SIZE
 )]
 #[case::remap_v3_with_v2_postings(
-    Maintenance::Remap(InvertedListFormatVersion::V2),
+    Maintenance::Remap { source: InvertedListFormatVersion::V2, expected: InvertedListFormatVersion::V3 },
     InvertedListFormatVersion::V3,
+    LEGACY_BLOCK_SIZE
+)]
+#[case::remap_v2_with_v1_postings(
+    Maintenance::Remap { source: InvertedListFormatVersion::V1, expected: InvertedListFormatVersion::V1 },
+    InvertedListFormatVersion::V2,
     LEGACY_BLOCK_SIZE
 )]
 #[tokio::test]
@@ -419,9 +427,9 @@ async fn test_maintenance_preserves_format_version(
         .block_size(block_size)?
         .format_version(format_version);
 
-    let posting_format = match operation {
-        Maintenance::Remap(source_format) => source_format,
-        _ => format_version,
+    let (posting_format, expected_posting_format) = match operation {
+        Maintenance::Remap { source, expected } => (source, expected),
+        _ => (format_version, format_version),
     };
     let mut index = write_single_partition_index(
         src_store.clone(),
@@ -433,7 +441,7 @@ async fn test_maintenance_preserves_format_version(
     )
     .await?;
     if posting_format != format_version {
-        // Older remaps could leave V2 posting files under V3 segment metadata.
+        // Older writers could publish a partition whose marker differs from the segment root.
         write_test_metadata(&src_store, vec![0], params).await;
         index = InvertedIndex::load(src_store, None, &LanceCache::no_cache())
             .in_legacy_row_id_domain()
@@ -457,7 +465,7 @@ async fn test_maintenance_preserves_format_version(
                 .update(empty_doc_stream(), dest_store.as_ref(), None)
                 .await?
         }
-        Maintenance::Remap(_) => {
+        Maintenance::Remap { .. } => {
             index
                 .remap(
                     &RowAddrRemap::direct([(100, Some(101))].into()),
@@ -486,7 +494,7 @@ async fn test_maintenance_preserves_format_version(
             .await?;
         assert_eq!(
             reader.schema().metadata.get(FTS_FORMAT_VERSION_KEY),
-            Some(&format_version.index_version().to_string())
+            Some(&expected_posting_format.index_version().to_string())
         );
     }
     let (row_ids, _) = reopened
@@ -501,7 +509,7 @@ async fn test_maintenance_preserves_format_version(
         .await?;
     assert_eq!(
         row_ids,
-        vec![if matches!(operation, Maintenance::Remap(_)) {
+        vec![if matches!(operation, Maintenance::Remap { .. }) {
             101
         } else {
             100
