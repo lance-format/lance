@@ -18,9 +18,9 @@ use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef, SortOptions};
 use arrow_select::concat::concat_batches;
 use datafusion::catalog::Session;
-use datafusion::common::exec_datafusion_err;
+use datafusion::common::{ScalarValue, exec_datafusion_err};
 use datafusion::config::ConfigOptions;
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
@@ -29,13 +29,14 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec as DFProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, expressions};
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion_physical_expr::{Distribution, LexOrdering, PhysicalExpr};
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use futures::{FutureExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::{Field, OnMissing, Projection};
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
 use lance_datafusion::exec::{
@@ -123,7 +124,7 @@ impl Scanner {
     ///
     /// This is the schema of the dataset, any metadata columns like _rowid or _rowaddr
     /// and any extra columns like _distance or _score
-    fn filterable_schema(&self) -> Result<Arc<Schema>> {
+    pub(in crate::dataset) fn filterable_schema(&self) -> Result<Arc<Schema>> {
         let fts_document_granularity = self
             .full_text_query
             .as_ref()
@@ -240,6 +241,21 @@ impl Scanner {
                 let row_addr_expr = output_expr.remove(row_addr_pos);
                 output_expr.push(row_addr_expr);
             }
+        }
+
+        if let Some(name) = &self.fragment_id_column {
+            let fragment_id = if current_schema.field_with_name(name).is_ok() {
+                expressions::col(name, current_schema)?
+            } else {
+                Arc::new(BinaryExpr::new(
+                    expressions::col(ROW_ADDR, current_schema)?,
+                    Operator::Divide,
+                    Arc::new(Literal::new(ScalarValue::UInt64(Some(
+                        RowAddress::FRAGMENT_SIZE,
+                    )))),
+                ))
+            };
+            output_expr.push((fragment_id, name.clone()));
         }
 
         Ok(output_expr)
@@ -598,21 +614,17 @@ impl Scanner {
             let expr = planner.optimize_expr(
                 filter.to_datafusion(self.dataset.schema(), filter_schema.as_ref())?,
             )?;
-            let index_info = match self.scalar_index_selection.as_ref() {
-                Some(selection) => {
-                    self.dataset
-                        .scalar_index_info_for_segments_ignoring(
-                            selection.segments.as_ref(),
-                            &self.ignored_scalar_index_names,
-                        )
-                        .await?
-                }
-                None => {
-                    self.dataset
-                        .scalar_index_info_ignoring(&self.ignored_scalar_index_names)
-                        .await?
-                }
-            };
+            let index_info = self
+                .dataset
+                .scalar_index_info_for_filter(
+                    &expr,
+                    self.scalar_index_selection
+                        .as_ref()
+                        .map(|selection| selection.segments.as_slice()),
+                    &self.ignored_scalar_index_names,
+                    use_scalar_index,
+                )
+                .await?;
             let filter_plan = create_filter_plan(expr.clone(), &index_info, use_scalar_index)?;
 
             // This tests if any of the fragments are missing the physical_rows property (old style)
@@ -949,6 +961,38 @@ impl Scanner {
             }
         };
 
+        let allow_unordered = !self.ordered_results
+            && self.offset.unwrap_or(0) == 0
+            && self.ordering.is_none()
+            && !self.is_batch_nearest
+            && self.aggregate.is_none()
+            && (self.nearest.is_some() || full_text_query.is_some());
+
+        let mut unordered_ranked_page = false;
+        // Only elide a leaf's final ranking when no downstream operator uses
+        // its order to select a smaller page.
+        if allow_unordered
+            && self.filter.query_filter.is_none()
+            && !filter_plan.expr_filter_plan.has_refine()
+        {
+            if let Some(leaf) = plan.downcast_ref::<crate::io::exec::fts::MatchQueryExec>()
+                && self
+                    .limit
+                    .is_none_or(|limit| leaf.params().limit.is_some_and(|k| k <= limit as usize))
+            {
+                plan = Arc::new(leaf.with_unordered_results());
+                unordered_ranked_page = true;
+            } else if self.nearest.is_some()
+                && let Some(sort) = plan.downcast_ref::<SortExec>()
+                && let Some(k) = sort.fetch()
+                && self.limit.is_none_or(|limit| k <= limit as usize)
+                && let Some(selection) = crate::io::exec::knn::UnorderedAnnTopK::from_sort(sort, k)
+            {
+                plan = Arc::new(selection);
+                unordered_ranked_page = true;
+            }
+        }
+
         // Load columns needed for filter and ordering
         let mut pre_filter_projection = self.dataset.empty_projection();
 
@@ -1043,7 +1087,30 @@ impl Scanner {
         }
 
         // Take remaining columns required for projection
-        plan = self.take(plan, self.projection_plan.physical_projection.clone())?;
+        let page = plan;
+        plan = self.take(
+            page.clone(),
+            self.projection_plan.physical_projection.clone(),
+        )?;
+        if allow_unordered
+            && !Arc::ptr_eq(&page, &plan)
+            && let Some(read) = plan.downcast_ref::<FilteredReadExec>()
+            && read.row_stream_input().is_some()
+        {
+            let mut options = read.options().clone();
+            options.unordered_row_stream = true;
+            if unordered_ranked_page {
+                options.selected_page_rows = self
+                    .limit
+                    .map(|k| k as usize)
+                    .or_else(|| self.nearest.as_ref().map(|query| query.k));
+            }
+            plan = Arc::new(FilteredReadExec::try_new(
+                self.dataset.clone(),
+                options,
+                Some(page),
+            )?);
+        }
 
         // Add system columns, if requested
         if self.projection_plan.must_add_row_offset {

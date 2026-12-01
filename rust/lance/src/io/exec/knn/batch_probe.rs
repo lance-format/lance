@@ -141,11 +141,14 @@ pub(super) async fn plan_batch_probes(
     query: Query,
     query_count: usize,
     dim: usize,
+    prefilter: &dyn PreFilter,
+    segment_prefilter: &dyn PreFilter,
 ) -> DataFusionResult<Vec<QueryProbePlan>> {
     // The policy depends on k, the probe bounds, search effort and the metric,
     // which every query of the batch shares, not on the vector. It reads
     // environment overrides, so it is selected here rather than on the CPU pool.
-    let policy = AutoProbePolicy::from_env(&query, index.as_ref())?;
+    let policy =
+        AutoProbePolicy::from_env(&query, index.as_ref(), prefilter, segment_prefilter).await?;
     spawn_cpu(move || -> DataFusionResult<Vec<QueryProbePlan>> {
         let metric = index.metric_type();
         let mut plans = Vec::with_capacity(query_count);
@@ -394,7 +397,8 @@ pub(super) async fn late_search(
     // makes the dependency explicit before reading the mask.
     pre_filter.wait_for_ready().await?;
     let prefilter_mask = pre_filter.mask();
-    let stop = LateSearchBudget::new(&prefilter_mask, k);
+    // Every delta holds the same batch query, so any one carries its range.
+    let stop = LateSearchBudget::new(&prefilter_mask, k).with_distance_range_of(&deltas[0].query);
     let budget = stop.stop_at();
 
     // Rows found so far, counted like the single-query `initial_ids` (capped at k).

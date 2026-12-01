@@ -26,10 +26,18 @@ impl MergeInsertBuilder {
     ///  - rows in the old data that do not match will be left as-is
     ///
     /// Use the methods on this builder to customize that behavior
+    ///
+    /// Join keys must identify top-level columns, including when inferred from
+    /// the schema's unenforced primary key.
     pub fn try_new(dataset: Arc<Dataset>, on: Vec<String>) -> Result<Self> {
         // Determine the join keys to use. If `on` is empty, fall back to the
         // schema's unenforced primary key (if configured).
         let schema = dataset.schema();
+        let nested_key = |path: &str| {
+            Error::invalid_input(format!(
+                "Merge insert key '{path}' must be a top-level column"
+            ))
+        };
         let resolved_on = if on.is_empty() {
             let primary_key = schema.unenforced_primary_key();
             if primary_key.is_empty() {
@@ -40,20 +48,29 @@ impl MergeInsertBuilder {
 
             primary_key
                 .iter()
-                .map(|field| schema.field_path(field.id))
+                .map(|field| {
+                    let path = schema.field_path(field.id)?;
+                    if field.parent_id >= 0 {
+                        return Err(nested_key(&path));
+                    }
+                    Ok(path)
+                })
                 .collect::<Result<Vec<_>>>()?
         } else {
             // Resolve column names using case-insensitive matching to handle
             // lowercased column names from SQL parsing or user input
             let mut columns = on
                 .iter()
-                .map(|col| {
-                    schema.field_case_insensitive(col).ok_or_else(|| {
+                .map(|path| {
+                    let fields = schema.resolve_case_insensitive(path).ok_or_else(|| {
                         Error::invalid_input(format!(
-                            "Merge insert key column '{}' does not exist in schema",
-                            col
+                            "Merge insert key column '{path}' does not exist in schema"
                         ))
-                    })
+                    })?;
+                    match fields.as_slice() {
+                        [field] => Ok(*field),
+                        _ => Err(nested_key(path)),
+                    }
                 })
                 .collect::<Result<Vec<_>>>()?;
             // Equality joins are order-independent. Encode composite primary keys

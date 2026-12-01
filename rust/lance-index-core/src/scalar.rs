@@ -413,6 +413,13 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
         false
     }
 
+    /// Whether keeping an index reader alive can pin a local file descriptor.
+    /// Stores that open persistent local file handles should opt in so wide
+    /// merges can release their readers between reads.
+    fn readers_may_pin_local_files(&self) -> bool {
+        false
+    }
+
     /// Suggested I/O parallelism for the store
     fn io_parallelism(&self) -> usize;
 
@@ -854,6 +861,19 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
         metrics: &dyn MetricsCollector,
     ) -> Result<SearchResult> {
         self.search(query, metrics).await
+    }
+
+    /// Return a superset of matching fragment IDs in this segment's current
+    /// physical address domain. An empty bitmap proves no match within the
+    /// segment's coverage. Return `None` when the query cannot be answered.
+    ///
+    /// The caller accounts for index coverage and changes since index creation.
+    async fn candidate_fragment_ids(
+        &self,
+        _query: &dyn AnyQuery,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<Option<RoaringBitmap>> {
+        Ok(None)
     }
 
     /// This index as an [`OrderedScalarIndex`], or `None` when it cannot
