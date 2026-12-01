@@ -13,6 +13,10 @@ IndexSegment = _lance.indices.IndexSegment
 IndexScanCoverage = _lance.indices.IndexScanCoverage
 IndexScanIvfStatistics = _lance.indices.IndexScanIvfStatistics
 IndexScanSegmentStatistics = _lance.indices.IndexScanSegmentStatistics
+IndexScanEntryCount = _lance.indices.IndexScanEntryCount
+IndexScanFtsStatistics = _lance.indices.IndexScanFtsStatistics
+IndexScanScalarStatistics = _lance.indices.IndexScanScalarStatistics
+IndexTermStatistics = _lance.indices.IndexTermStatistics
 IndexScanStatistics = _lance.indices.IndexScanStatistics
 
 __all__ = [
@@ -26,6 +30,10 @@ __all__ = [
     "IndexScanCoverage",
     "IndexScanIvfStatistics",
     "IndexScanSegmentStatistics",
+    "IndexScanEntryCount",
+    "IndexScanFtsStatistics",
+    "IndexScanScalarStatistics",
+    "IndexTermStatistics",
     "IndexScanStatistics",
 ]
 

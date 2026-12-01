@@ -117,7 +117,11 @@ if TYPE_CHECKING:
     from . import mem_wal
     from ._dataset.index import Index, IndexInformation
     from .commit import CommitLock
-    from .lance.indices import IndexDescription, IndexScanStatistics
+    from .lance.indices import (
+        IndexDescription,
+        IndexScanStatistics,
+        IndexTermStatistics,
+    )
     from .progress import FragmentWriteProgress, IndexProgress
     from .types import ReaderLike
 
@@ -525,7 +529,13 @@ class LanceDataset(pa.dataset.Dataset):
         return self._ds.remap_row_addrs(addrs)
 
     def index_scan_statistics(
-        self, index_name: str, *, include_segment_stats: bool = False
+        self,
+        index_name: str,
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
     ) -> IndexScanStatistics:
         """Inspect a named data index at this dataset version.
 
@@ -538,7 +548,16 @@ class LanceDataset(pa.dataset.Dataset):
         For overlapping legacy vector segments that store stable row IDs,
         coverage remains unknown even in detailed mode. Detailed statistics
         return one entry count per partition of each eligible vector segment.
-        Each data byte total counts a file once by storage base and path.
+        Each data byte total counts a whole file once by storage base and path.
+        A file shared by covered and uncovered fragments contributes once to
+        each coverage total. Set ``resolve_data_file_sizes=True`` to issue HEAD
+        requests for sizes missing from the manifest.
+
+        Set ``include_scalar_stats=True`` to read native scalar lookup files,
+        summaries, and footers. Set ``include_fts_stats=True`` to read document
+        footers, token dictionaries, and posting length metadata for physical
+        FTS corpus statistics. These flags preserve the default coverage
+        inspection. Stored entries may refer to stale or deleted rows.
         JSON details report ``target_index_type`` and include
         ``target_index_version`` when the wrapper recorded a version.
 
@@ -554,8 +573,52 @@ class LanceDataset(pa.dataset.Dataset):
         True
         """
         return self._ds.index_scan_statistics(
-            index_name, include_segment_stats=include_segment_stats
+            index_name,
+            include_segment_stats=include_segment_stats,
+            resolve_data_file_sizes=resolve_data_file_sizes,
+            include_scalar_stats=include_scalar_stats,
+            include_fts_stats=include_fts_stats,
         )
+
+    def index_scan_statistics_many(
+        self,
+        index_names: Sequence[str],
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+    ) -> list[IndexScanStatistics]:
+        """Inspect named indices at this version in input order.
+
+        Repeated names share work. An empty sequence requires no reads.
+        The first absent name raises ``KeyError``. The options have the same
+        read costs as :meth:`index_scan_statistics`.
+        """
+        return self._ds.index_scan_statistics_many(
+            index_names,
+            include_segment_stats=include_segment_stats,
+            resolve_data_file_sizes=resolve_data_file_sizes,
+            include_scalar_stats=include_scalar_stats,
+            include_fts_stats=include_fts_stats,
+        )
+
+    def index_term_statistics(
+        self, index_name: str, terms: Sequence[str]
+    ) -> list[IndexTermStatistics]:
+        """Look up exact dictionary tokens for a named full-text index.
+
+        Pass terms already normalized for the target index. Results preserve
+        input order and repeats. Frequencies count stored documents, including
+        individual list elements, and can include stale entries. Missing tokens
+        have frequency zero when all contributing segments can be inspected.
+        Unsupported contributors yield ``None`` for unknown frequencies.
+
+        This reads index metadata, dictionaries, and matching posting lengths.
+        Encoded posting bytes are currently unknown. An absent index raises
+        ``KeyError``. An index of another family raises ``ValueError``.
+        """
+        return self._ds.index_term_statistics(index_name, terms)
 
     def index_statistics(self, index_name: str) -> Dict[str, Any]:
         warnings.warn(

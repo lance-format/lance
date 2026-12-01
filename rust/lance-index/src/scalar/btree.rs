@@ -891,6 +891,24 @@ impl BTreeLookup {
         })
     }
 
+    fn value_bounds(&self) -> Result<(Option<ScalarValue>, Option<ScalarValue>)> {
+        let num_pages = self.batch.num_rows();
+        if self.search_start >= num_pages {
+            return Ok((None, None));
+        }
+        // Value pages are sorted by minimum, with all-null pages first.
+        Ok((
+            Some(ScalarValue::try_from_array(
+                self.batch.column(0),
+                self.search_start,
+            )?),
+            Some(ScalarValue::try_from_array(
+                self.batch.column(1),
+                num_pages - 1,
+            )?),
+        ))
+    }
+
     fn page_numbers(&self) -> Result<&UInt32Array> {
         self.batch
             .column(3)
@@ -3041,27 +3059,11 @@ impl Index for BTreeIndex {
     }
 
     fn statistics(&self) -> Result<serde_json::Value> {
-        let lookup = &self.page_lookup;
-        let batch = &lookup.batch;
-        let num_rows = batch.num_rows();
-        // The batch is sorted by `min`, so the smallest searchable value is the
-        // `min` of the first non-all-null page and the largest is the `max` of the
-        // last page.
-        let (min, max) = if lookup.search_start >= num_rows {
-            (None, None)
-        } else {
-            let min = OrderableScalarValue(ScalarValue::try_from_array(
-                batch.column(0),
-                lookup.search_start,
-            )?);
-            let max =
-                OrderableScalarValue(ScalarValue::try_from_array(batch.column(1), num_rows - 1)?);
-            (Some(min), Some(max))
-        };
+        let (min, max) = self.page_lookup.value_bounds()?;
         serde_json::to_value(&BTreeStatistics {
-            num_pages: num_rows as u32,
-            min,
-            max,
+            num_pages: self.page_lookup.batch.num_rows() as u32,
+            min: min.map(OrderableScalarValue),
+            max: max.map(OrderableScalarValue),
         })
         .map_err(|err| err.into())
     }
@@ -3718,6 +3720,100 @@ async fn open_lookup(store: &dyn IndexStore) -> Result<(Arc<dyn IndexReader>, Op
         }
         Err(other_err) => Err(other_err),
     }
+}
+
+/// Physical summary of a BTree segment read from the lookup and page footers.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BTreeScanSummary {
+    pub num_pages: u64,
+    pub min: Option<ScalarValue>,
+    pub max: Option<ScalarValue>,
+    pub stored_rows: Option<u64>,
+}
+
+/// Read a BTree lookup and, for the current layout, the row count in each page file footer.
+pub async fn read_btree_scan_summary(
+    store: &dyn IndexStore,
+    index_version: u32,
+    key_type: &DataType,
+) -> Result<Option<BTreeScanSummary>> {
+    let (reader, standalone_page) = open_lookup(store).await?;
+    if lookup_key_type(reader.as_ref()).as_ref() != Some(key_type) {
+        return Ok(None);
+    }
+    let batch = reader.read_range(0..reader.num_rows(), None).await?;
+    if batch.num_columns() < 4 || batch.column(1).data_type() != key_type {
+        return Err(Error::corrupt_file_named(
+            BTREE_LOOKUP_NAME,
+            "invalid BTree lookup columns",
+        ));
+    }
+    let lookup = BTreeLookup::try_new(batch)?;
+    let (min, max) = lookup.value_bounds()?;
+    let num_pages = lookup.batch.num_rows() as u64;
+    // Tables with stable row IDs still write the row-ID domain version.
+    // The row key domain does not change how leaf rows are counted.
+    let stored_rows = if !matches!(
+        index_version,
+        BTREE_ROW_ID_DOMAIN_VERSION | BTREE_ROW_ADDR_DOMAIN_VERSION
+    ) {
+        None
+    } else {
+        let metadata = &reader.schema().metadata;
+        let range_partitioned = metadata
+            .get(RANGE_PARTITIONED_META_KEY)
+            .map(|value| value.parse::<bool>())
+            .transpose()
+            .map_err(|error| Error::corrupt_file_named(BTREE_LOOKUP_NAME, error.to_string()))?
+            .unwrap_or(DEFAULT_RANGE_PARTITIONED);
+        let page_files = if let Some(page) = standalone_page {
+            vec![page]
+        } else if range_partitioned {
+            let counts = metadata
+                .get(PAGE_NUM_PER_RANGE_PARTITION_META_KEY)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        BTREE_LOOKUP_NAME,
+                        "missing range partition page counts",
+                    )
+                })?;
+            let counts: Vec<(u64, u32)> = serde_json::from_str(counts)?;
+            let mut ids = std::collections::HashSet::with_capacity(counts.len());
+            if !counts.iter().all(|(id, _)| ids.insert(*id))
+                || counts
+                    .iter()
+                    .map(|(_, count)| u64::from(*count))
+                    .sum::<u64>()
+                    != num_pages
+            {
+                return Err(Error::corrupt_file_named(
+                    BTREE_LOOKUP_NAME,
+                    "invalid range partition page counts",
+                ));
+            }
+            counts
+                .into_iter()
+                .map(|(id, _)| part_page_data_file_path(id))
+                .collect()
+        } else {
+            vec![BTREE_PAGES_NAME.to_owned()]
+        };
+        let mut rows = 0u64;
+        for path in page_files {
+            let reader = store.open_index_file(&path).await?;
+            rows = rows.checked_add(reader.num_rows() as u64).ok_or_else(|| {
+                Error::corrupt_file_named(&path, "BTree leaf row count overflows u64")
+            })?;
+        }
+        Some(rows)
+    };
+    Ok(Some(BTreeScanSummary {
+        num_pages,
+        min,
+        max,
+        stored_rows,
+    }))
 }
 
 fn find_single_partition_files(files: &[super::IndexFile]) -> Result<Option<(&str, &str)>> {

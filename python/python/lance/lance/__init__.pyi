@@ -69,6 +69,7 @@ from .fragment import (
 from .indices import IndexDescription as IndexDescription
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
+from .indices import IndexTermStatistics as IndexTermStatistics
 from .lance import PySearchFilter
 from .optimize import (
     Compaction as Compaction,
@@ -509,8 +510,26 @@ class _Dataset:
     def has_stable_row_ids(self) -> bool: ...
     def index_statistics(self, index_name: str) -> str: ...
     def index_scan_statistics(
-        self, index_name: str, *, include_segment_stats: bool = False
+        self,
+        index_name: str,
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
     ) -> IndexScanStatistics: ...
+    def index_scan_statistics_many(
+        self,
+        index_names: Sequence[str],
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+    ) -> list[IndexScanStatistics]: ...
+    def index_term_statistics(
+        self, index_name: str, terms: Sequence[str]
+    ) -> list[IndexTermStatistics]: ...
     def serialized_manifest(self) -> bytes: ...
     def base_paths(self) -> Dict[int, DatasetBasePath]: ...
     def describe_indices(self) -> List[IndexDescription]: ...
