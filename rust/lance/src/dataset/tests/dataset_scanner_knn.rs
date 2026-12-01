@@ -2728,6 +2728,40 @@ async fn test_knn_no_metric_uses_index_metric() {
     );
 }
 
+#[tokio::test]
+async fn test_refined_knn_merges_tied_indexed_and_appended_rows() {
+    let fixture = FragmentVectorFixture::new(true, true).await;
+    let query = Float32Array::from(vec![101.0, 0.0, 0.0, 0.0]);
+    // The indexed row at x=100 and the appended row at x=102 tie on the
+    // inclusive lower bound. The indexed x=101 and x=103 are outside [1, 4).
+    let expected_ids = [16, 48];
+    let expected_x = [100.0, 102.0];
+    for k in [1, 2, 3] {
+        let mut scan = fixture.dataset.scan();
+        scan.nearest("vec", &query, k)
+            .unwrap()
+            .nprobes(1)
+            .refine(2)
+            .distance_range(Some(1.0), Some(4.0))
+            .project(&["id", "vec", DIST_COL])
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>().values();
+        assert_eq!(ids.as_ref(), &expected_ids[..k.min(2)]);
+        for (row, x) in expected_x.iter().take(batch.num_rows()).enumerate() {
+            assert_eq!(
+                batch[DIST_COL].as_primitive::<Float32Type>().value(row),
+                1.0
+            );
+            let vector = batch["vec"].as_fixed_size_list().value(row);
+            assert_eq!(
+                vector.as_primitive::<Float32Type>().values().as_ref(),
+                &[*x, 0.0, 0.0, 0.0]
+            );
+        }
+    }
+}
+
 /// A cosine SQ index ranks as twice `1 - cos`, so a refined search that also
 /// applied the range inside the index would drop rows whose exact distance
 /// is in range.
@@ -4544,7 +4578,10 @@ async fn test_quantized_refinement_merges_unindexed_distance_scales(
         );
     }
     let plan = scanner.explain_plan(false).await.unwrap();
-    if !exact_refine {
+    if exact_refine {
+        // Score indexed candidates and unindexed rows once each before merging.
+        assert_eq!(plan.matches("KNNVectorDistance").count(), 2, "{plan}");
+    } else {
         // Only the unindexed scan computes vector distances. Indexed rows
         // retain their quantized scores without taking their original vectors.
         assert_eq!(plan.matches("KNNVectorDistance").count(), 1, "{plan}");
