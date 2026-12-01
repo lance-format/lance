@@ -588,6 +588,12 @@ class _Dataset:
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
     ) -> pa.RecordBatch: ...
+    def open_blob_files(
+        self,
+        field_id: int,
+        fragment_ids: list[int],
+        descriptions: pa.StructArray,
+    ) -> list[Optional[LanceBlobFile]]: ...
     def take_blobs(
         self,
         row_ids: List[int],

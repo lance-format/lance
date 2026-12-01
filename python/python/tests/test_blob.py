@@ -508,6 +508,37 @@ def dataset_with_mixed_blob_v2(tmp_path):
     return dataset, payloads
 
 
+def test_open_scanned_blob_files(dataset_with_mixed_blob_v2):
+    dataset, payloads = dataset_with_mixed_blob_v2
+    table = dataset.to_table(columns=["blobs"], with_row_address=True)
+    selected = [3, 0, 4, 5, 2, 1, 3]
+    descriptors = table["blobs"].combine_chunks().take(pa.array(selected))
+    fragments = [table["_rowaddr"][i].as_py() >> 32 for i in selected]
+    field_id = dataset.lance_schema.field("blobs").id()
+    handles = dataset.open_blob_files(field_id, fragments, descriptors)
+    try:
+        assert [value for _, value in lance.read_blob_files(handles)] == [
+            payloads[i] for i in selected
+        ]
+        ranges = [
+            (handle, 0, 0 if payloads[i] == b"" else 1)
+            for handle, i in zip(handles, selected)
+        ]
+        assert [value for _, value in lance.read_blob_file_ranges(ranges)] == [
+            None if payloads[i] is None else payloads[i][:1] for i in selected
+        ]
+    finally:
+        for handle in handles:
+            if handle is not None:
+                handle.close()
+    with pytest.raises(ValueError, match="fragment_ids length"):
+        dataset.open_blob_files(field_id, [], descriptors)
+    with pytest.raises(ValueError, match="missing fragment_id"):
+        dataset.open_blob_files(field_id, [999] * len(selected), descriptors)
+    with pytest.raises(TypeError, match="StructArray"):
+        dataset.open_blob_files(field_id, [0], pa.array([1]))
+
+
 def test_blob_files(dataset_with_blobs):
     row_ids = (
         dataset_with_blobs.to_table(columns=[], with_row_id=True)
