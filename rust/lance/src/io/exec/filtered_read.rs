@@ -2147,6 +2147,10 @@ fn projected_column_names(projection: &Projection) -> Vec<String> {
 /// Options for a filtered read.
 #[derive(Debug, Clone)]
 pub struct FilteredReadOptions {
+    /// A terminal ranked page may attach columns in storage or completion order.
+    pub(crate) unordered_row_stream: bool,
+    /// Upper bound on already selected, reorderable search hits, when known.
+    pub(crate) selected_page_rows: Option<usize>,
     /// The range of rows to read before applying the filter.
     pub scan_range_before_filter: Option<Range<u64>>,
     /// The range of rows to read after applying the filter.
@@ -2248,6 +2252,8 @@ impl FilteredReadOptions {
 
     pub fn new(projection: Projection) -> Self {
         Self {
+            unordered_row_stream: false,
+            selected_page_rows: None,
             scan_range_before_filter: None,
             scan_range_after_filter: None,
             with_deleted_rows: false,
@@ -2887,6 +2893,7 @@ impl FilteredReadExec {
             .equivalence_properties()
             .oeq_class()
             .iter()
+            .filter(|_| !options.unordered_row_stream)
             .filter_map(|ordering| project_ordering(ordering, &output_schema));
         let equivalence_properties =
             EquivalenceProperties::new_with_orderings(output_schema.clone(), orderings);
@@ -3881,12 +3888,12 @@ impl RowStreamRead {
     /// Read the batch's planned ranges through the same executor as a scan,
     /// returning the rows in storage order, deduplicated, with the key
     /// column included
-    async fn read_batch(
+    fn planned_read(
         &self,
         internal_plan: FilteredReadInternalPlan,
         options: FilteredReadOptions,
         batch_index: u32,
-    ) -> DataFusionResult<MaterializedBlobBatch> {
+    ) -> DataFusionResult<FilteredReadStream> {
         let fragment_count = self
             .source
             .read_options
@@ -3896,7 +3903,7 @@ impl RowStreamRead {
             .len();
         // Use the full scope as the stride even when this batch reads a subset.
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
-        let read = FilteredReadStream::try_new(
+        Ok(FilteredReadStream::try_new(
             self.dataset.clone(),
             options,
             self.global_metrics.clone(),
@@ -3907,16 +3914,15 @@ impl RowStreamRead {
             false,
             self.materialization_context.clone(),
             false,
-        )?;
-        let decode_parallelism = match self.source.read_options.threading_mode {
+        )?)
+    }
+
+    fn decode_parallelism(&self) -> usize {
+        match self.source.read_options.threading_mode {
             FilteredReadThreadingMode::OnePartitionMultipleThreads(n) => n,
             FilteredReadThreadingMode::MultiplePartitions(n) => n,
-        };
-        let read_batches = read.collect_all(decode_parallelism.max(1)).await?;
-        Ok(MaterializedBlobBatch::concat(
-            &read.output_schema,
-            read_batches,
-        )?)
+        }
+        .max(1)
     }
 
     /// Align the read rows back to the batch's row order and merge the
@@ -3953,7 +3959,9 @@ impl RowStreamRead {
             )]);
         }
         let (internal_plan, options) = self.plan_batch(self.key_array(&batch, "input")?).await?;
-        let read_data = self.read_batch(internal_plan, options, batch_index).await?;
+        let read = self.planned_read(internal_plan, options, batch_index)?;
+        let read_batches = read.collect_all(self.decode_parallelism()).await?;
+        let read_data = MaterializedBlobBatch::concat(&read.output_schema, read_batches)?;
         let attached = self.attach_columns(batch, read_data)?;
         let batch_size_bytes = self
             .source
@@ -3981,6 +3989,82 @@ impl RowStreamRead {
         }
     }
 
+    /// For unique selected keys, gather the carried columns into the storage
+    /// batch's order. Each decoded payload batch passes through independently.
+    /// Repeated keys (e.g. list-element hits) use occurrence-aware expansion.
+    async fn unordered_batch(
+        self: Arc<Self>,
+        batch: RecordBatch,
+        batch_index: u32,
+        decode_parallelism: usize,
+    ) -> DataFusionResult<BoxStream<'static, DataFusionResult<MaterializedBlobBatch>>> {
+        let keys = self.key_array(&batch, "input")?;
+        let positions: HashMap<u64, u32> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, key)| key.map(|key| (key, i as u32)))
+            .collect();
+        if positions.len() != keys.len() - keys.null_count() {
+            let admission = self.materialization_context.admission();
+            let batches = self.execute_batch(batch, batch_index, admission).await?;
+            return Ok(futures::stream::iter(batches.into_iter().map(Ok)).boxed());
+        }
+
+        let (plan, options) = self.plan_batch(keys).await?;
+        let read = self.planned_read(plan, options, batch_index)?;
+        let carried = batch.project_by_schema(self.carried_schema.as_ref())?;
+        let budget = self
+            .source
+            .read_options
+            .file_reader_options
+            .as_ref()
+            .and_then(|o| o.batch_size_bytes);
+        let tasks = futures::stream::unfold(read, |read| async move {
+            let item = read.task_stream.lock().await.next().await?;
+            Some((item, read))
+        });
+        Ok(tasks
+            .try_buffered(decode_parallelism)
+            .map_err(DataFusionError::from)
+            .map_ok(|parts| futures::stream::iter(parts.into_iter().map(Ok::<_, DataFusionError>)))
+            .try_flatten()
+            .and_then(move |part| {
+                let result = (|| {
+                    let read_keys = self.key_array(part.batch(), "read")?;
+                    let indices = read_keys
+                        .values()
+                        .iter()
+                        .map(|key| {
+                            positions.get(key).copied().ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "row-stream read returned unrequested key {key}"
+                                ))
+                            })
+                        })
+                        .collect::<DataFusionResult<Vec<_>>>()?;
+                    let carried = arrow_select::take::take_record_batch(
+                        &carried,
+                        &UInt32Array::from(indices),
+                    )?;
+                    let payload = part
+                        .batch()
+                        .project_by_schema(self.source.new_fields_schema.as_ref())?;
+                    let merged =
+                        carried.merge_with_schema(&payload, self.output_schema.as_ref())?;
+                    let output = part.with_batch(merged);
+                    if let Some(budget) = budget {
+                        Ok(output.split_by_bytes((budget * 2) as usize)?)
+                    } else {
+                        Ok(vec![output])
+                    }
+                })();
+                future::ready(result)
+            })
+            .map_ok(|parts| futures::stream::iter(parts.into_iter().map(Ok)))
+            .try_flatten()
+            .boxed())
+    }
+
     fn apply(
         self: Arc<Self>,
         input: SendableRecordBatchStream,
@@ -3996,34 +4080,123 @@ impl RowStreamRead {
         let on_done = self.clone();
         // Bound the number of input keys before fetching and concatenating their
         // columns. A row-only coalescer passes large input batches through whole.
+        // A large scattered list of narrow winners can keep many wide decoder
+        // allocations active. Group only the selected keys by physical address;
+        // the join still carries every occurrence's score and metadata.
+        let options = &self.source.read_options;
+        let storage_key = if self
+            .source
+            .plan
+            .schema()
+            .column_with_name(ROW_ADDR)
+            .is_some()
+        {
+            Some(ROW_ADDR)
+        } else if !self.dataset.manifest.uses_stable_row_ids() {
+            Some(ROW_ID)
+        } else {
+            None
+        };
+        let key_window = fixed_row_limit
+            .filter(|&rows| {
+                rows < batch_target_rows && options.selected_page_rows.is_some_and(|k| k > rows)
+            })
+            .and_then(|_| {
+                let key_schema = input.schema();
+                if !key_schema
+                    .fields()
+                    .iter()
+                    .all(|field| schema_fixes_width(field.data_type()))
+                {
+                    return None;
+                }
+                let width = estimated_bytes_per_row(
+                    key_schema.as_ref(),
+                    self.dataset.schema(),
+                    &MeasuredWidths::default(),
+                )?;
+                let budget = options.file_reader_options.as_ref()?.batch_size_bytes?;
+                // One input copy, the permutation vector and one permuted copy.
+                let per_key = 2.0 * width + std::mem::size_of::<u32>() as f64;
+                Some(((budget as f64 / per_key) as usize).clamp(1, u32::MAX as usize))
+            });
+        let layout = key_window.zip(storage_key);
+        let input = if let Some((window, name)) = layout {
+            let schema = input.schema();
+            let grouped = StrictBatchSizeStream::new(input, window).and_then(move |batch| {
+                future::ready((|| {
+                    let keys = batch.column_by_name(name).ok_or_else(|| {
+                        DataFusionError::Internal(format!("missing physical take key {name}"))
+                    })?;
+                    let order = arrow::compute::sort_to_indices(keys, None, None)?;
+                    Ok(arrow_select::take::take_record_batch(&batch, &order)?)
+                })())
+            });
+            Box::pin(RecordBatchStreamAdapter::new(schema, grouped)) as SendableRecordBatchStream
+        } else {
+            input
+        };
+        // The decoder, storage and Arrow output can simultaneously own wide
+        // buffers. Spend a fraction of the existing byte target on each
+        // physical run, and finish it before allocating for the next.
+        let fixed_row_limit = if layout.is_some() {
+            fixed_row_limit.map(|n| (n / 8).max(1))
+        } else {
+            fixed_row_limit
+        };
         let batches = if let Some(rows) = fixed_row_limit.filter(|&rows| rows < batch_target_rows) {
             StrictBatchSizeStream::new(input, rows).left_stream()
         } else {
             coalesce_batches(input, batch_target_rows).right_stream()
         };
-        batches
-            .enumerate()
-            .map(move |(batch_index, batch)| {
-                let batch = batch?;
-                let this = self.clone();
-                let admission = this.materialization_context.admission();
-                DataFusionResult::Ok(
-                    // SpawnedTask aborts on drop: cancelling the query
-                    // cancels in-flight batches
-                    SpawnedTask::spawn(
-                        this.execute_batch(batch, batch_index as u32, admission)
-                            .in_current_span(),
+        let batches = if self.source.read_options.unordered_row_stream
+            && self.source.materialization_output_schema.is_none()
+        {
+            let (active_batches, decode_parallelism) = if layout.is_some() {
+                (1, 1)
+            } else {
+                (ROW_STREAM_CONCURRENT_BATCHES, self.decode_parallelism())
+            };
+            batches
+                .enumerate()
+                .map(move |(i, batch)| {
+                    let this = self.clone();
+                    futures::stream::once(async move {
+                        this.unordered_batch(batch?, i as u32, decode_parallelism)
+                            .await
+                    })
+                    .try_flatten()
+                    .boxed()
+                })
+                .flatten_unordered(active_batches)
+                .left_stream()
+        } else {
+            batches
+                .enumerate()
+                .map(move |(batch_index, batch)| {
+                    let batch = batch?;
+                    let this = self.clone();
+                    let admission = this.materialization_context.admission();
+                    DataFusionResult::Ok(
+                        // SpawnedTask aborts on drop: cancelling the query
+                        // cancels in-flight batches
+                        SpawnedTask::spawn(
+                            this.execute_batch(batch, batch_index as u32, admission)
+                                .in_current_span(),
+                        )
+                        .map(|res| match res {
+                            Ok(result) => result,
+                            Err(join_error) => Err(DataFusionError::External(Box::new(join_error))),
+                        }),
                     )
-                    .map(|res| match res {
-                        Ok(result) => result,
-                        Err(join_error) => Err(DataFusionError::External(Box::new(join_error))),
-                    }),
-                )
-            })
-            .boxed()
-            .try_buffered(ROW_STREAM_CONCURRENT_BATCHES)
-            .map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)))
-            .try_flatten()
+                })
+                .boxed()
+                .try_buffered(ROW_STREAM_CONCURRENT_BATCHES)
+                .map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)))
+                .try_flatten()
+                .right_stream()
+        };
+        batches
             .map_ok(MaterializedBlobBatch::into_batch)
             .map(move |result| {
                 on_result
@@ -4121,11 +4294,16 @@ impl DisplayAs for FilteredReadExec {
                 .map(|f| f.name().as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let order = if self.options.unordered_row_stream {
+                ", output_order=unspecified"
+            } else {
+                ""
+            };
             return match t {
                 DisplayFormatType::Default | DisplayFormatType::Verbose => {
                     write!(
                         f,
-                        "LanceRead: uri={}, projection=[{}], source=stream({})",
+                        "LanceRead: uri={}, projection=[{}], source=stream({}){order}",
                         self.dataset.data_dir(),
                         columns,
                         source.key_column,
@@ -4134,7 +4312,7 @@ impl DisplayAs for FilteredReadExec {
                 DisplayFormatType::TreeRender => {
                     write!(
                         f,
-                        "LanceRead\nuri={}\nprojection=[{}]\nsource=stream({})",
+                        "LanceRead\nuri={}\nprojection=[{}]\nsource=stream({}){order}",
                         self.dataset.data_dir(),
                         columns,
                         source.key_column,
@@ -4228,7 +4406,10 @@ impl ExecutionPlan for FilteredReadExec {
     fn maintains_input_order(&self) -> Vec<bool> {
         // Row-stream reads realign fetched rows to the incoming keys and emit
         // concurrent batches in input order. Row-set inputs only select scan rows.
-        vec![self.row_stream_input().is_some(); self.children().len()]
+        vec![
+            self.row_stream_input().is_some() && !self.options.unordered_row_stream;
+            self.children().len()
+        ]
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -8025,6 +8206,53 @@ mod tests {
                     "{stats:?}"
                 );
             }
+        }
+
+        #[rstest]
+        #[case::unique(vec![Some(14_u64), None, Some(2), Some(13)], vec![(2, 2), (14, 0)])]
+        #[case::duplicate(vec![Some(14_u64), None, Some(2), Some(13), Some(2)], vec![(2, 2), (2, 4), (14, 0)])]
+        #[tokio::test]
+        async fn unordered_row_stream_keeps_occurrence_payload(
+            #[case] keys: Vec<Option<u64>>,
+            #[case] expected: Vec<(i32, u32)>,
+        ) {
+            let (_dir, dataset) = row_id_fixture(true).await;
+            let dataset = Arc::new(dataset);
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new(ROW_ID, DataType::UInt64, true),
+                ArrowField::new("occurrence", DataType::UInt32, false),
+            ]));
+            let input = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(UInt64Array::from(keys.clone())),
+                    Arc::new(UInt32Array::from_iter_values(0..keys.len() as u32)),
+                ],
+            )
+            .unwrap();
+            let mut options = FilteredReadOptions::basic_full_read(&dataset);
+            options.unordered_row_stream = true;
+            let read =
+                FilteredReadExec::try_new(dataset, options, Some(rows_input(vec![input]))).unwrap();
+            assert_eq!(read.maintains_input_order(), [false]);
+            assert!(read.properties().output_ordering().is_none());
+            let batches = run(&read).await;
+            let result = concat_batches(&read.schema(), &batches).unwrap();
+            let mut pairs: Vec<_> = result["i"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+                .zip(
+                    result["occurrence"]
+                        .as_primitive::<arrow_array::types::UInt32Type>()
+                        .values()
+                        .iter()
+                        .copied(),
+                )
+                .collect();
+            pairs.sort_unstable();
+            assert_eq!(pairs, expected);
         }
 
         #[rstest]

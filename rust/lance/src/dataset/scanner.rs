@@ -525,6 +525,7 @@ pub struct Scanner {
     ///
     /// This field is ignored if `ordering` is defined
     ordered: bool,
+    ordered_results: bool,
 
     /// If set, this scanner serves only these fragments.
     fragments: Option<Vec<Fragment>>,
