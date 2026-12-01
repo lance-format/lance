@@ -647,13 +647,12 @@ impl IndexMetadata {
     /// stores it and a reader decodes it again.
     ///
     /// A commit caches its index list in this shape, so the session that wrote
-    /// a manifest reads the same entries a fresh reader would.
-    /// The caller must exclude timestamps outside the manifest decoder's
-    /// unsigned millisecond domain before caching the listing.
+    /// a manifest reads the same entries a fresh reader would. The caller must
+    /// exclude timestamps outside the manifest decoder's unsigned millisecond
+    /// domain before caching the listing; the cache keeps the writer's
+    /// sub-millisecond precision, which callers that report persisted metadata
+    /// must narrow themselves.
     pub fn into_stored_shape(mut self, contract: CoveringContract) -> Self {
-        self.created_at = self
-            .created_at
-            .and_then(|created_at| DateTime::from_timestamp_millis(created_at.timestamp_millis()));
         self.files = self.files.filter(|files| !files.is_empty());
         if contract == CoveringContract::Independent {
             if let Some(key_count) = suffix_layout_key_count(&self.fields, &self.covering_fields) {
@@ -1263,7 +1262,14 @@ mod tests {
             recovered.files,
             original.files.clone().filter(|files| !files.is_empty())
         );
-        assert_eq!(original.into_stored_shape(contract), recovered);
+        let mut stored = original.clone();
+        stored.created_at = recovered.created_at;
+        assert_eq!(stored.into_stored_shape(contract), recovered);
+        assert_eq!(
+            original.clone().into_stored_shape(contract).created_at,
+            original.created_at,
+            "the commit cache keeps the writer's timestamp precision"
+        );
     }
 
     /// Under the independent contract both lists are stored as declared: the

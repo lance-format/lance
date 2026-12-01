@@ -673,10 +673,16 @@ async fn collect_manifest_statistics(
             })
             .transpose()?
             .flatten();
+        // The manifest stores millisecond precision. A commit cache may retain
+        // the writer's sub-millisecond value, so narrow it here to report the
+        // same timestamp a reopened snapshot would.
+        let created_at = stored
+            .created_at
+            .and_then(|created_at| DateTime::from_timestamp_millis(created_at.timestamp_millis()));
         result_segments.push(IndexScanSegmentStatistics {
             uuid: stored.uuid,
             index_version: stored.index_version,
-            created_at: stored.created_at,
+            created_at,
             base_id: stored.base_id,
             dataset_version_at_last_update: stored.dataset_version,
             size_bytes,
