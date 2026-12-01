@@ -221,6 +221,16 @@ fn moving_update(fragment: u64) -> Operation {
     set(actions)
 }
 
+/// `fragment` removed as a data change, and its surviving rows written anew
+/// in a fragment of its own.
+fn removal_with_an_append(fragment: u64) -> Operation {
+    let mut actions = vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
+        fragment,
+    )))];
+    actions.extend(append_actions());
+    set(actions)
+}
+
 /// [`moving_update`] asserting the keys in `hashes` over `a`.
 fn merge_insert(hashes: &[u64]) -> Operation {
     let mut actions = append_actions();
@@ -411,6 +421,16 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 #[case::a_removal_and_a_rewrite(remove(0), replace_c(0), Conflicts, Conflicts)]
 #[case::a_removal_and_an_added_column(remove(0), add_column(true), Conflicts, Conflicts)]
 #[case::a_removal_and_a_delete(remove(0), delete_rows(0), Conflicts, Conflicts)]
+// Delete and repack: the surviving rows are copied as read, so an overlay
+// over them is lost, whether the removal is a compaction's or a data change
+// beside an append.
+#[case::a_compaction_and_an_overlay(compaction(0), overlay(0), Conflicts, Conflicts)]
+#[case::a_removal_with_an_append_and_an_overlay(
+    removal_with_an_append(0),
+    overlay(0),
+    Conflicts,
+    Conflicts
+)]
 // Overlays commute with each other and with a re-encode of the data beneath.
 // New base values tombstone every overlay on the column as they land, a newer
 // one included, so they conflict with an overlay in either order.
