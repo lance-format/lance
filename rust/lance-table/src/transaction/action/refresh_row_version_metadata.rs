@@ -93,6 +93,8 @@ impl RefreshRowVersionMetadata {
                         fragment,
                         new_version,
                     )
+                    // A full refresh reads no existing lineage; it fails only
+                    // encoding the uniform sequence it built.
                     .map_err(ApplyError::Internal)?;
                 }
                 SelectedRows::Offsets(offsets) => {
@@ -125,6 +127,9 @@ impl RefreshRowVersionMetadata {
                         1,
                         spilled,
                     )
+                    // A partial refresh fails when the lineage it keeps is
+                    // stored outside the manifest and was not loaded, which
+                    // would take IO apply does not do.
                     .map_err(ApplyError::Unsupported)?;
                 }
             }
