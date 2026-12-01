@@ -60,8 +60,7 @@ unsupported type, or a field on a list-element index has no carried-value
 capability under this specification. A reader obtains those values through
 ordinary snapshot materialization.
 
-In each
-`part_<id>_docs.lance`, the document address and token count remain the first
+In each `part_<id>_docs.lance`, the document address and token count remain the first
 two columns. Writers append one column per carried field, using its dataset
 Arrow type. A writer may make the physical field nullable to represent an
 invisible document retained until maintenance. Every visible document must
@@ -80,11 +79,14 @@ A writer carrying a logical field such as `_doc_index_0` must give it a
 unique physical alias outside the reserved namespace. It records the original
 dataset field ID at the alias's ordinal. A reader checks the roles of the
 system columns and rejects a carried binding that uses a reserved physical
-name. In the following example, the file carries dataset fields 3 and 7.
+name. This example carries dataset field 3 (`id`) and field 7 (a business
+field named `_doc_index_0`) in a row-ID document file.
 
 ```text
+_rowid: uint64
+_num_tokens: uint32
 id: utf8
-tenant: uint64
+__covering_7: uint32
 schema metadata: covering_field_ids="3,7"
 ```
 
