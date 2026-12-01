@@ -34,7 +34,7 @@ use super::{
     selection::FtsIndexMetrics,
 };
 
-pub(crate) const FTS_DOC_LOCATION: &str = "__lance_fts_doc_location";
+pub(super) const FTS_DOC_LOCATION: &str = "__lance_fts_doc_location";
 const WIDTH: usize = 28;
 
 pub(super) fn location_schema() -> SchemaRef {
@@ -47,7 +47,7 @@ pub(super) fn location_schema() -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
-pub(crate) fn fts_doc_location(
+pub fn fts_doc_location(
     batch: &RecordBatch,
     row: usize,
 ) -> Result<Option<(Uuid, u64, u32)>> {
@@ -71,7 +71,7 @@ pub(crate) fn fts_doc_location(
 
 /// Rebuild only known row-preserving operators above an indexed root Match.
 /// A residual branch emits null locations and stays bound to its shared scorer.
-pub(crate) fn with_fts_doc_locations(
+pub fn with_fts_doc_locations(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(m) = plan.downcast_ref::<MatchQueryExec>() {
