@@ -38,7 +38,8 @@ use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache},
     datatypes::{BLOB_V2_DESC_LANCE_FIELD, Field, Schema},
 };
-use lance_encoding::format::metadata::page_layout;
+use lance_encoding::encodings::logical::primitive::MiniBlockBuffers;
+use lance_encoding::format::metadata::{MiniBlockLayout, page_layout};
 use lance_encoding::format::pb as pbenc;
 use lance_encoding::format::pb21 as pbenc21;
 use lance_io::{
@@ -2998,32 +2999,29 @@ fn estimate_read_in_ranges<'a>(
 /// items, which every value decodes to. A few distinct wide values can store
 /// in a few bytes per row and decode to megabytes.
 fn dictionary_item_bytes(page: &PageInfo) -> Option<f64> {
-    let PageEncoding::Structural(layout) = &page.encoding else {
-        return None;
-    };
-    let Some(page_layout::Layout::MiniBlockLayout(mini_block)) = &layout.layout else {
-        return None;
-    };
-    if mini_block.dictionary.is_none() || mini_block.num_dictionary_items == 0 {
-        return None;
-    }
-    let (_, dictionary_bytes) = *page.buffer_offsets_and_sizes.get(2)?;
-    Some(dictionary_bytes as f64 / mini_block.num_dictionary_items as f64)
+    let (buffers, layout) = mini_block_buffers(page)?;
+    let (_, dictionary_bytes) = buffers.dictionary?;
+    (layout.num_dictionary_items > 0)
+        .then(|| dictionary_bytes as f64 / layout.num_dictionary_items as f64)
 }
 
 /// The number of chunks of a mini-block page and the size of its chunk data,
-/// or `None` for other layouts. Each chunk has one metadata word.
+/// or `None` for other layouts.
 fn mini_block_chunks(page: &PageInfo) -> Option<(u64, u64)> {
+    let (buffers, _) = mini_block_buffers(page)?;
+    Some((buffers.num_chunks(), buffers.chunk_data.1))
+}
+
+/// A mini-block page's buffers, read as its scheduler reads them.
+fn mini_block_buffers(page: &PageInfo) -> Option<(MiniBlockBuffers, &MiniBlockLayout)> {
     let PageEncoding::Structural(layout) = &page.encoding else {
         return None;
     };
     let Some(page_layout::Layout::MiniBlockLayout(mini_block)) = &layout.layout else {
         return None;
     };
-    let word_bytes = if mini_block.has_large_chunk { 4 } else { 2 };
-    let (_, metadata_bytes) = *page.buffer_offsets_and_sizes.first()?;
-    let (_, data_bytes) = *page.buffer_offsets_and_sizes.get(1)?;
-    Some(((metadata_bytes / word_bytes).max(1), data_bytes))
+    let buffers = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, mini_block).ok()?;
+    Some((buffers, mini_block))
 }
 
 /// Inspects a page and returns a String describing the page's encoding
