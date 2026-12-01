@@ -1156,6 +1156,157 @@ async fn test_alter_columns_cast_keeps_key_columns() -> crate::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_cast_field_metadata_general_option() -> crate::Result<()> {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("value", DataType::Int32, false).with_metadata(HashMap::from([(
+            "comment".to_string(),
+            "retain".to_string(),
+        )])),
+    ]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])?;
+    let test_dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &test_dir,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    Arc::make_mut(&mut dataset.manifest).schema.fields[0]
+        .metadata
+        .insert("lance-encoding:general".to_string(), "on".to_string());
+
+    dataset
+        .alter_columns(&[ColumnAlteration::new("value".into()).cast_to(DataType::Int64)])
+        .await?;
+    dataset.validate().await?;
+    let reopened = Dataset::open(&test_dir).await?;
+    for dataset in [&dataset, &reopened] {
+        let field = dataset.schema().field("value").unwrap();
+        assert_eq!(field.data_type(), DataType::Int64);
+        assert!(!field.metadata.contains_key("lance-encoding:general"));
+        assert_eq!(
+            field.metadata.get("comment").map(String::as_str),
+            Some("retain")
+        );
+    }
+    let data = reopened.scan().try_into_batch().await?;
+    assert_eq!(data["value"].as_ref(), &Int64Array::from(vec![1, 2]));
+    Ok(())
+}
+
+async fn write_list_metadata_source(
+    test_dir: &TempStrDir,
+) -> crate::Result<(Dataset, RecordBatch)> {
+    let list = ListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        arrow_buffer::OffsetBuffer::new(arrow_buffer::ScalarBuffer::from(vec![0i32, 2, 3])),
+        Arc::new(Int32Array::from(vec![1, 2, 3])),
+        None,
+    );
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "items",
+        list.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list)])?;
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        test_dir,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    assert_eq!(dataset.fragments().len(), 2);
+    Ok((dataset, batch))
+}
+
+#[tokio::test]
+async fn test_cast_field_metadata_list_child_preserved() -> crate::Result<()> {
+    let test_dir = TempStrDir::default();
+    let (mut dataset, _) = write_list_metadata_source(&test_dir).await?;
+    let element = &mut Arc::make_mut(&mut dataset.manifest).schema.fields[0].children[0];
+    element.metadata.extend([
+        ("comment".to_string(), "element".to_string()),
+        ("vendor:annotation".to_string(), "retain".to_string()),
+        ("lance-encoding:general".to_string(), "on".to_string()),
+    ]);
+
+    dataset
+        .alter_columns(&[ColumnAlteration::new("items".into())
+            .cast_to(DataType::new_list(DataType::Int64, true))])
+        .await?;
+    dataset.validate().await?;
+    let reopened = Dataset::open(&test_dir).await?;
+    for dataset in [&dataset, &reopened] {
+        let list = dataset.schema().field("items").unwrap();
+        assert!(list.logical_type.is_list());
+        let element = &list.children[0];
+        assert_eq!(element.data_type(), DataType::Int64);
+        assert_eq!(element.name, "item");
+        assert!(element.nullable);
+        assert_eq!(
+            element.metadata.get("comment").map(String::as_str),
+            Some("element")
+        );
+        assert_eq!(
+            element
+                .metadata
+                .get("vendor:annotation")
+                .map(String::as_str),
+            Some("retain")
+        );
+        assert!(!element.metadata.contains_key("lance-encoding:general"));
+    }
+    let data = reopened.scan().try_into_batch().await?;
+    let list = data["items"].as_any().downcast_ref::<ListArray>().unwrap();
+    assert_eq!(list.values().as_ref(), &Int64Array::from(vec![1, 2, 3]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cast_field_metadata_list_child_extension_rejected() -> crate::Result<()> {
+    let test_dir = TempStrDir::default();
+    let (mut dataset, batch) = write_list_metadata_source(&test_dir).await?;
+    Arc::make_mut(&mut dataset.manifest).schema.fields[0].children[0]
+        .metadata
+        .insert(
+            lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+            "vendor.extension".to_string(),
+        );
+    let original_schema = dataset.schema().clone();
+    let original_fragments = dataset.fragments().to_vec();
+    let original_version = dataset.version().version;
+
+    let error = dataset
+        .alter_columns(&[ColumnAlteration::new("items".into())
+            .cast_to(DataType::new_list(DataType::Int64, true))])
+        .await
+        .expect_err("an element extension must reject a cast of the parent list");
+    assert!(matches!(error, crate::Error::InvalidInput { .. }));
+    let message = error.to_string();
+    assert!(
+        message.contains("Cannot cast column \"items\""),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains(lance_arrow::ARROW_EXT_NAME_KEY),
+        "unexpected error: {message}"
+    );
+    assert_eq!(dataset.schema(), &original_schema);
+    assert_eq!(dataset.fragments().as_ref(), &original_fragments);
+    assert_eq!(dataset.version().version, original_version);
+    let reopened = Dataset::open(&test_dir).await?;
+    assert_eq!(reopened.version().version, original_version);
+    assert_eq!(reopened.scan().try_into_batch().await?, batch);
+    Ok(())
+}
+
 /// Filtering on a child added to a struct reads it from new fragments and as
 /// null from old ones, whatever else the scan projects.
 #[rstest]

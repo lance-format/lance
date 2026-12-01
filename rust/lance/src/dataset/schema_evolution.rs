@@ -38,7 +38,7 @@ use lance_datafusion::utils::StreamingWriteSource;
 use lance_encoding::constants::{
     ALP_META_KEY, AXIS_DELTA_META_KEY, BSS_META_KEY, COMPRESSION_LEVEL_META_KEY,
     COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY, DICT_MAX_SIZE_META_KEY, DICT_SIZE_RATIO_META_KEY,
-    DICT_VALUES_COMPRESSION_LEVEL_META_KEY, DICT_VALUES_COMPRESSION_META_KEY,
+    DICT_VALUES_COMPRESSION_LEVEL_META_KEY, DICT_VALUES_COMPRESSION_META_KEY, GENERAL_META_KEY,
     MINICHUNK_SIZE_META_KEY, PACKED_STRUCT_LEGACY_META_KEY, PACKED_STRUCT_META_KEY,
     RLE_THRESHOLD_META_KEY, STRUCTURAL_ENCODING_META_KEY,
 };
@@ -60,10 +60,11 @@ const KEY_METADATA: [&str; 3] = [
 
 // Casts assign new field IDs and write replacement files, so field IDs and
 // writer-only encoding options are reset instead of copied.
-const RESET_ON_CAST_METADATA: [&str; 19] = [
+const RESET_ON_CAST_METADATA: [&str; 20] = [
     LANCE_FIELD_ID_KEY,
     COMPRESSION_META_KEY,
     COMPRESSION_LEVEL_META_KEY,
+    GENERAL_META_KEY,
     AXIS_DELTA_META_KEY,
     RLE_THRESHOLD_META_KEY,
     MINICHUNK_SIZE_META_KEY,
@@ -84,28 +85,24 @@ const RESET_ON_CAST_METADATA: [&str; 19] = [
 const RESERVED_METADATA_PREFIXES: [&str; 4] =
     ["lance:", "lance-schema:", "lance-encoding:", "ARROW:"];
 
-fn cast_field_metadata(
-    schema: &Schema,
-    field: &Field,
-    path: &str,
-) -> Result<HashMap<String, String>> {
-    let ancestry = schema.field_ancestry_by_id(field.id).ok_or_else(|| {
-        Error::invalid_input(format!("Column \"{path}\" does not exist in the dataset"))
-    })?;
-    for ancestor in ancestry {
-        if let Some(key) = ancestor.metadata.keys().find(|key| {
-            matches!(
-                key.as_str(),
-                BLOB_META_KEY | ARROW_EXT_NAME_KEY | ARROW_EXT_META_KEY
-            )
-        }) {
-            return Err(Error::invalid_input(format!(
-                "Cannot cast column \"{path}\" because field \"{}\" has metadata key \"{key}\": \
-                 casts cannot preserve logical or decoding metadata",
-                ancestor.name
-            )));
-        }
+fn validate_cast_decoding_metadata(field: &Field, path: &str) -> Result<()> {
+    if let Some(key) = field.metadata.keys().find(|key| {
+        matches!(
+            key.as_str(),
+            BLOB_META_KEY | ARROW_EXT_NAME_KEY | ARROW_EXT_META_KEY
+        )
+    }) {
+        return Err(Error::invalid_input(format!(
+            "Cannot cast column \"{path}\" because field \"{}\" has metadata key \"{key}\": \
+             casts cannot preserve logical or decoding metadata",
+            field.name
+        )));
     }
+    Ok(())
+}
+
+fn cast_own_field_metadata(field: &Field, path: &str) -> Result<HashMap<String, String>> {
+    validate_cast_decoding_metadata(field, path)?;
 
     let mut metadata = HashMap::with_capacity(field.metadata.len());
     for (key, value) in &field.metadata {
@@ -125,6 +122,46 @@ fn cast_field_metadata(
         metadata.insert(key.clone(), value.clone());
     }
     Ok(metadata)
+}
+
+fn cast_field_metadata(
+    schema: &Schema,
+    field: &Field,
+    path: &str,
+) -> Result<HashMap<String, String>> {
+    let ancestry = schema.field_ancestry_by_id(field.id).ok_or_else(|| {
+        Error::invalid_input(format!("Column \"{path}\" does not exist in the dataset"))
+    })?;
+    for ancestor in ancestry {
+        validate_cast_decoding_metadata(ancestor, path)?;
+    }
+
+    cast_own_field_metadata(field, path)
+}
+
+fn apply_cast_metadata_to_children(source: &Field, target: &mut Field, path: &str) -> Result<()> {
+    if source.children.len() != target.children.len() {
+        return Err(Error::invalid_input(format!(
+            "Cannot cast column \"{path}\" because source field \"{}\" has {} children \
+             but target field \"{}\" has {}",
+            source.name,
+            source.children.len(),
+            target.name,
+            target.children.len()
+        )));
+    }
+
+    for (source_child, target_child) in source.children.iter().zip(&mut target.children) {
+        let mut metadata = cast_own_field_metadata(source_child, path)?;
+        for (key, value) in std::mem::take(&mut target_child.metadata) {
+            if !RESET_ON_CAST_METADATA.contains(&key.as_str()) {
+                metadata.insert(key, value);
+            }
+        }
+        target_child.metadata = metadata;
+        apply_cast_metadata_to_children(source_child, target_child, path)?;
+    }
+    Ok(())
 }
 
 async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &str) -> Result<()> {
@@ -1298,7 +1335,9 @@ pub(super) async fn alter_columns(
                 field_src,
                 &alteration.path,
             )?);
-            *field_dest = Field::try_from(&arrow_field)?;
+            let mut cast_field = Field::try_from(&arrow_field)?;
+            apply_cast_metadata_to_children(field_src, &mut cast_field, &alteration.path)?;
+            *field_dest = cast_field;
             field_dest.try_set_id(field_src.parent_id, &mut next_field_id)?;
             if let Some(position) = field_src.unenforced_primary_key_position {
                 field_dest.unenforced_primary_key_position = Some(position);
@@ -6554,6 +6593,8 @@ mod test {
             for key in RESET_ON_CAST_METADATA {
                 let value = if key == LANCE_FIELD_ID_KEY {
                     original_field_id.to_string()
+                } else if key == GENERAL_META_KEY {
+                    "on".to_string()
                 } else {
                     "reset".to_string()
                 };
