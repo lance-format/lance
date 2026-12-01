@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use crate::{dataset::WriteParams, index::DatasetIndexExt};
 
-#[tokio::test]
-async fn cloud_points_fill_on_reuse_and_drain_on_cancel() -> Result<()> {
+async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
     let uri = "s3://example-bucket/remote-covering-test";
     let backing = Arc::new(ThrottledStore::new(InMemory::new(), Default::default()));
     #[allow(deprecated)]
@@ -24,12 +23,14 @@ async fn cloud_points_fill_on_reuse_and_drain_on_cancel() -> Result<()> {
     let batch = RecordBatch::try_from_iter([
         (
             "text",
-            Arc::new(StringArray::from(vec!["match"; 12])) as ArrayRef,
+            Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|i| if i == 0 { "match rare" } else { "match" }),
+            )) as ArrayRef,
         ),
         (
             "id",
             Arc::new(StringArray::from_iter_values(
-                (0..12).map(|i| format!("winner-{i}")),
+                (0..rows).map(|i| format!("winner-{i}")),
             )) as ArrayRef,
         ),
     ])?;
@@ -81,6 +82,12 @@ async fn cloud_points_fill_on_reuse_and_drain_on_cancel() -> Result<()> {
             segments: vec![0],
         },
     };
+    Ok((payload, uuid, partition, backing))
+}
+
+#[tokio::test]
+async fn cloud_points_fill_on_reuse_and_drain_on_cancel() -> Result<()> {
+    let (payload, uuid, partition, backing) = fixture(12).await?;
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let metrics = Arc::new(CoveringMetrics::default());
     let offsets: Vec<u64> = (0..12).collect();
@@ -125,5 +132,55 @@ async fn cloud_points_fill_on_reuse_and_drain_on_cancel() -> Result<()> {
     })
     .await
     .unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_cloud_winner_pages_take_in_rank_order() -> Result<()> {
+    let (payload, _, _, _) = fixture(128).await?;
+    let ds = &payload.dataset;
+    let run = |query: &'static str, k: i64| async move {
+        let mut scan = ds.scan();
+        scan.full_text_search(FullTextSearchQuery::new(query.into()))
+            .unwrap()
+            .with_row_id()
+            .project(&["id", "_score"])
+            .unwrap()
+            .limit(Some(k), None)
+            .unwrap()
+            .batch_size(8)
+            .strict_batch_size(true);
+        let plan = scan.create_plan().await.unwrap();
+        let batches =
+            datafusion_physical_plan::collect(plan.clone(), Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        let result = arrow_select::concat::concat_batches(&plan.schema(), &batches).unwrap();
+        let mut plan: &dyn ExecutionPlan = plan.as_ref();
+        while !plan.is::<FtsCoveringExec>() {
+            plan = plan.children()[0].as_ref();
+        }
+        let metrics = &plan.downcast_ref::<FtsCoveringExec>().unwrap().metrics;
+        (
+            result,
+            metrics.take_rows.value(),
+            metrics.demand_rows.value(),
+        )
+    };
+
+    // Two accesses at ample capacity populate the encoded field.
+    run("match", 10).await;
+    run("match", 10).await;
+    let (resident, taken, demand) = run("match", 128).await;
+    assert_eq!(resident.num_rows(), 128);
+    assert_eq!((taken, demand), (0, 0));
+
+    ds.session.set_index_cache_capacity(512)?;
+    let (from_table, taken, demand) = run("match", 128).await;
+    assert_eq!(from_table, resident);
+    assert_eq!((taken, demand), (128, 0));
+    let (small, taken, demand) = run("rare", 128).await;
+    assert_eq!(small.num_rows(), 1);
+    assert_eq!((taken, demand), (0, 1));
     Ok(())
 }

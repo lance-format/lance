@@ -2,7 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Project optional document columns at partition-local winning document ordinals.
-use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{Field, Schema};
@@ -25,7 +30,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Projection;
 use lance_core::{
     ROW_ID,
-    cache::{CacheKey, LanceCache},
+    cache::{CacheKey, CacheTier, LanceCache},
 };
 use lance_index::scalar::{
     FullTextSearchQuery,
@@ -476,6 +481,67 @@ struct Payload {
 }
 
 impl Payload {
+    /// Decide before splitting a ranked page for point decoding. If no selected
+    /// cloud partition can serve this field from cache, a large page benefits
+    /// from the scanner grouping all its winners by fragment in one Take.
+    async fn prefer_batch_take(
+        &self,
+        batch: &RecordBatch,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<bool> {
+        use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
+        if batch.num_rows() < DEFAULT_CLOUD_IO_PARALLELISM {
+            return Ok(false);
+        }
+        let cache = &self.dataset.index_cache;
+        let mut checked = HashSet::new();
+        let mut scratch = MemoryConsumer::new("FTS covering route").register(pool);
+        for row in 0..batch.num_rows() {
+            let Some((uuid, part, _)) = fts_doc_location(batch, row)? else {
+                continue;
+            };
+            if checked.contains(&(uuid, part)) {
+                continue;
+            }
+            let Some((segment, file)) = self.files.get(uuid, part) else {
+                continue;
+            };
+            let store = self.dataset.object_store_for_index(segment).await?;
+            if !store.is_cloud() || batch.num_rows() < store.io_parallelism() {
+                return Ok(false);
+            }
+            // Distinct-partition descriptors are transient and optional.
+            // Decline this optimization if the task cannot hold the next entry.
+            if scratch.try_grow(128).is_err() {
+                return Ok(false);
+            }
+            checked.insert((uuid, part));
+            let key = PayloadKey(format!("{uuid}/{part}/{}", self.id));
+            if cache.peek_tier_with_key(&key).await != CacheTier::Absent {
+                return Ok(false);
+            }
+            let capacity = cache.capacity_bytes().unwrap_or_default();
+            let max_entry = cache.max_entry_bytes().unwrap_or_default();
+            if capacity == 0 || max_entry == 0 {
+                continue;
+            }
+            let index = LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
+            let docs = match index.open_covering_file(&file.path, file.size_bytes).await {
+                Ok(docs) => docs,
+                Err(e) if e.is_not_found() => continue,
+                Err(e) => return Err(e),
+            };
+            if let Some(name) = self.physical_name(docs.schema())
+                && let Some(buffers) = docs.column_buffers(name)?
+                && !buffers.miniblock_only()
+                && CoveringFill::reservation_size(buffers.size(), capacity, max_entry).is_some()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn read(
         &self,
         uuid: Uuid,
@@ -676,42 +742,50 @@ impl Payload {
                 None => None,
             };
             let base = arrays.len();
+            let stored = points.is_some();
             if let Some(points) = points {
                 arrays.extend(points);
             } else {
                 // The finite-pool caller routes the input through the scanner's
                 // same-snapshot Take. Do not run an unchecked table decode here.
-                if !matches!(pool.memory_limit(), MemoryLimit::Infinite) {
+                if !matches!(pool.memory_limit(), MemoryLimit::Infinite)
+                    || rows.len() == batch.num_rows()
+                {
                     return Ok(None);
                 }
                 let projection = self
                     .dataset
                     .schema()
                     .project(&[self.field.name().as_str()])?;
-                for (id, _) in &unique {
-                    let taken = self
-                        .dataset
-                        .take_rows(std::slice::from_ref(id), projection.clone())
-                        .await?;
-                    if taken.num_rows() != 1 {
-                        return Err(Error::internal(
-                            "FTS covering materialization lost a live row",
-                        ));
-                    }
-                    let value = taken.column(0).clone();
-                    staging.try_grow(value.get_array_memory_size())?;
-                    arrays.push(value);
-                    metrics.take_rows.add(1);
+                let ids = unique.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                let taken = self.dataset.take_rows(&ids, projection).await?;
+                if taken.num_rows() != ids.len() {
+                    return Err(Error::internal(
+                        "FTS covering materialization lost a live row",
+                    ));
                 }
+                let values = taken.column(0).clone();
+                staging.try_grow(values.get_array_memory_size())?;
+                arrays.push(values);
+                metrics.take_rows.add(ids.len());
             }
             for (position, _, ordinal) in rows {
                 let within = offsets
                     .binary_search(&ordinal)
                     .expect("ordinal present in winning rows");
-                let array = base + within;
+                let (array, element) = if stored {
+                    (base + within, 0)
+                } else {
+                    (base, within)
+                };
                 // Includes repeated winners before allocating the final Arrow array.
-                staging.try_grow(array_size(arrays[array].as_ref())?)?;
-                slots[position] = (array, 0);
+                let bytes = if stored {
+                    array_size(arrays[array].as_ref())?
+                } else {
+                    array_size(arrays[array].slice(element, 1).as_ref())?
+                };
+                staging.try_grow(bytes)?;
+                slots[position] = (array, element);
             }
         }
         let mut columns = batch.columns().to_vec();
@@ -939,29 +1013,51 @@ impl ExecutionPlan for FtsCoveringExec {
         context: Arc<TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
         let source = self.input.execute(partition, context.clone())?;
-        let source =
-            lance_datafusion::chunker::break_stream(source, context.session_config().batch_size())
-                .map_err(datafusion::error::DataFusionError::from);
+        let batch_size = context.session_config().batch_size();
+        let route_payload = self.payload.clone();
+        let pool = context.memory_pool().clone();
+        let source = source
+            .and_then(move |batch| {
+                let payload = route_payload.clone();
+                let pool = pool.clone();
+                async move {
+                    let take = payload.prefer_batch_take(&batch, &pool).await?;
+                    let rows = batch.num_rows();
+                    // Leave complete native Take inputs available for fragment grouping.
+                    // Bound only the points path by the execution context's batch size.
+                    let step = if take { rows.max(1) } else { batch_size };
+                    Ok(stream::iter((0..rows).step_by(step).map(move |start| {
+                        let part = if step >= rows {
+                            batch.clone()
+                        } else {
+                            batch.slice(start, step.min(rows - start))
+                        };
+                        Ok((part, take))
+                    })))
+                }
+            })
+            .try_flatten();
         let schema = self.schema();
         let payload = self.payload.clone();
         let metrics = self.metrics.clone();
         let fallback = self.fallback.clone();
         let stream = source
-            .and_then(move |batch| {
+            .and_then(move |(batch, take)| {
                 let payload = payload.clone();
                 let metrics = metrics.clone();
                 let schema = schema.clone();
                 let context = context.clone();
                 let fallback = fallback.clone();
                 async move {
-                    if let Some(result) = payload
-                        .apply(
-                            batch.clone(),
-                            schema.clone(),
-                            context.memory_pool(),
-                            &metrics,
-                        )
-                        .await?
+                    if !take
+                        && let Some(result) = payload
+                            .apply(
+                                batch.clone(),
+                                schema.clone(),
+                                context.memory_pool(),
+                                &metrics,
+                            )
+                            .await?
                     {
                         return Ok(Box::pin(RecordBatchStreamAdapter::new(
                             schema,
