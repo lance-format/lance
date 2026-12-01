@@ -927,3 +927,25 @@ fn test_to_string() {
         assert_eq!(res, expect);
     }
 }
+
+/// A NUMBER_FLOAT payload is the tag and eight bytes; any other length is
+/// malformed.
+#[test]
+fn test_float_payload_length_is_checked() {
+    let short = OwnedJsonb::from(vec![
+        0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x03, 0x60, 0x3F, 0xF8,
+    ]);
+    assert!(matches!(
+        short.as_raw().as_number(),
+        Err(Error::InvalidJsonbNumber)
+    ));
+
+    let mut overlong = vec![0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x0A, 0x60];
+    overlong.extend_from_slice(&1.5f64.to_be_bytes());
+    overlong.push(0x00);
+    let overlong = OwnedJsonb::from(overlong);
+    assert!(matches!(
+        overlong.as_raw().as_number(),
+        Err(Error::InvalidJsonbNumber)
+    ));
+}
