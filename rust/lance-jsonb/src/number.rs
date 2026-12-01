@@ -67,53 +67,6 @@ const I128_POWERS_OF_10: [i128; 39] = [
     100000000000000000000000000000000000000,
 ];
 
-// Pre-calculate leading zeros to avoid repeated computation
-const LEADING_ZEROS: [&str; 38] = [
-    "",
-    "0",
-    "00",
-    "000",
-    "0000",
-    "00000",
-    "000000",
-    "0000000",
-    "00000000",
-    "000000000",
-    "0000000000",
-    "00000000000",
-    "000000000000",
-    "0000000000000",
-    "00000000000000",
-    "000000000000000",
-    "0000000000000000",
-    "00000000000000000",
-    "000000000000000000",
-    "0000000000000000000",
-    "00000000000000000000",
-    "000000000000000000000",
-    "0000000000000000000000",
-    "00000000000000000000000",
-    "000000000000000000000000",
-    "0000000000000000000000000",
-    "00000000000000000000000000",
-    "000000000000000000000000000",
-    "0000000000000000000000000000",
-    "00000000000000000000000000000",
-    "000000000000000000000000000000",
-    "0000000000000000000000000000000",
-    "00000000000000000000000000000000",
-    "000000000000000000000000000000000",
-    "0000000000000000000000000000000000",
-    "00000000000000000000000000000000000",
-    "000000000000000000000000000000000000",
-    "0000000000000000000000000000000000000",
-];
-
-const I128_SCALE: usize = 38;
-
-static I256_DIVIDE_SCALE: std::sync::LazyLock<i256> =
-    std::sync::LazyLock::new(|| i256::from(100000000000000000000000000000000000000_i128));
-
 /// Represents a decimal number with 64-bit precision.
 ///
 /// This structure stores a decimal value as an integer with a scale factor,
@@ -1149,166 +1102,114 @@ impl Display for Number {
                 let s = buffer.format(*v);
                 write!(f, "{}", s)
             }
-            Self::Decimal64(v) => format_decimal_i128(f, v.value as i128, v.scale as usize),
-            Self::Decimal128(v) => format_decimal_i128(f, v.value, v.scale as usize),
-            Self::Decimal256(v) => format_decimal_i256(f, v.value, v.scale as usize),
+            Self::Decimal64(v) => {
+                let mut digits = itoa::Buffer::new();
+                write_decimal(
+                    f,
+                    v.value < 0,
+                    digits.format(v.value.unsigned_abs()),
+                    v.scale,
+                )
+            }
+            Self::Decimal128(v) => {
+                let mut digits = itoa::Buffer::new();
+                write_decimal(
+                    f,
+                    v.value < 0,
+                    digits.format(v.value.unsigned_abs()),
+                    v.scale,
+                )
+            }
+            Self::Decimal256(v) => {
+                let mut digits = [0u8; U256_DIGITS];
+                write_decimal(
+                    f,
+                    v.value < i256::ZERO,
+                    u256_digits(&mut digits, v.value.unsigned_abs())?,
+                    v.scale,
+                )
+            }
         }
     }
 }
 
-/// Helper function to format a decimal i128 value to a formatter without string allocations
+/// The decimal digits of a 256-bit magnitude: at most 77.
+const U256_DIGITS: usize = 80;
+
+/// Writes `±digits / 10^scale` as plain decimal text: a `-` for a negative
+/// value, the integer digits and, for a nonzero scale, a `.` and exactly
+/// `scale` fractional digits, so a value of `-5` at scale 3 writes `-0.005`.
 ///
-/// This function efficiently formats a decimal number with the following optimizations:
-/// 1. Uses stack-allocated buffers instead of heap allocations
-/// 2. Handles the sign separately to simplify the formatting logic
-/// 3. Uses the fast itoa library for integer-to-string conversion
-/// 4. Pre-computed zero strings for padding fractional parts
-fn format_decimal_i128(
+/// Any scale is written, even one beyond the precision of the type: stored
+/// bytes carry the scale as a plain byte.
+fn write_decimal(
     f: &mut impl std::fmt::Write,
-    value: i128,
-    scale: usize,
+    negative: bool,
+    digits: &str,
+    scale: u8,
 ) -> std::fmt::Result {
-    let mut itoa_buf = itoa::Buffer::new();
-    if scale == 0 {
-        f.write_str(itoa_buf.format(value))
-    } else {
-        // Handle negative numbers by writing the minus sign and working with absolute value
-        let value = if value < 0 {
-            f.write_str("-")?;
-            -value
-        } else {
-            value
-        };
-        let pow_scale = I128_POWERS_OF_10[scale];
-        // Split the value into integer and fractional parts
-        let integer_part = value / pow_scale;
-        f.write_str(itoa_buf.format(integer_part))?;
-        f.write_str(".")?;
-
-        // Format the fractional part with leading zeros if needed
-        let fractional_part = (value % pow_scale).abs();
-        let fractional_str = itoa_buf.format(fractional_part);
-
-        let leading_zeros_count = scale - fractional_str.len();
-        if leading_zeros_count > 0 {
-            let zeros = LEADING_ZEROS[leading_zeros_count];
-            f.write_str(zeros)?;
-        }
-        f.write_str(fractional_str)
+    const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+    let scale = usize::from(scale);
+    if negative {
+        f.write_char('-')?;
     }
+    if scale == 0 {
+        return f.write_str(digits);
+    }
+    if digits.len() > scale {
+        let (integer, fraction) = digits.split_at(digits.len() - scale);
+        f.write_str(integer)?;
+        f.write_char('.')?;
+        return f.write_str(fraction);
+    }
+    f.write_str("0.")?;
+    let mut zeros = scale - digits.len();
+    while zeros > 0 {
+        let n = zeros.min(ZEROS.len());
+        f.write_str(&ZEROS[..n])?;
+        zeros -= n;
+    }
+    f.write_str(digits)
 }
 
-/// Formats a decimal i256 value to a formatter without heap allocations.
+/// Writes the decimal digits of `magnitude` into `buf`, on the stack, and
+/// returns them.
 ///
-/// This function efficiently formats a 256-bit decimal number with the specified scale
-/// (number of decimal places) by splitting it into high and low 128-bit parts.
-fn format_decimal_i256(
-    f: &mut impl std::fmt::Write,
-    value: i256,
-    scale: usize,
-) -> std::fmt::Result {
-    // Handle negative values by writing the minus sign and negating the value
-    let value = if value < i256::ZERO {
-        f.write_str("-")?;
-        -value
-    } else {
-        value
-    };
-
-    // Split the i256 value into high and low parts for easier formatting
-    let high_part = (value / *I256_DIVIDE_SCALE).as_i128();
-    let low_part = (value % *I256_DIVIDE_SCALE).as_i128();
+/// The magnitude is taken apart in remainders of 10^19, five of which cover
+/// 10^95: a 256-bit value has at most 77 digits. Cutting the high part off
+/// with a division by 10^38 and narrowing it to 128 bits instead lost the
+/// leading digits of every value above about 1.7 * 10^76.
+fn u256_digits(
+    buf: &mut [u8; U256_DIGITS],
+    magnitude: U256,
+) -> std::result::Result<&str, std::fmt::Error> {
+    let base = U256::from(10_000_000_000_000_000_000u64);
+    let mut chunks = [0u64; 5];
+    let mut rest = magnitude;
+    for chunk in &mut chunks {
+        let (quotient, remainder) = rest.div_rem(base);
+        *chunk = remainder.as_u128() as u64;
+        rest = quotient;
+    }
     let mut itoa_buf = itoa::Buffer::new();
-
-    // Case 1: Integer-only formatting (no decimal places)
-    if scale == 0 {
-        if high_part > 0 {
-            // Format high part first (most significant digits)
-            f.write_str(itoa_buf.format(high_part))?;
-
-            // Format low part with proper zero padding to maintain place value
-            let low_str = itoa_buf.format(low_part);
-            let zeros_count = I128_SCALE - low_str.len();
-            if zeros_count > 0 {
-                let zeros = LEADING_ZEROS[zeros_count];
-                f.write_str(zeros)?;
-            }
-            f.write_str(low_str)
-        } else {
-            // Only low part has non-zero value
-            f.write_str(itoa_buf.format(low_part))
+    let mut pos = 0;
+    // The most significant nonzero chunk is written without padding; an all
+    // zero magnitude is written by its last chunk alone.
+    let chunks = &chunks[..chunks
+        .iter()
+        .rposition(|chunk| *chunk != 0)
+        .map_or(chunks.len() - 1, |first| first + 1)];
+    for (i, chunk) in chunks.iter().rev().enumerate() {
+        let text = itoa_buf.format(*chunk);
+        let padding = if i == 0 { 0 } else { 19 - text.len() };
+        for _ in 0..padding {
+            buf[pos] = b'0';
+            pos += 1;
         }
+        buf[pos..pos + text.len()].copy_from_slice(text.as_bytes());
+        pos += text.len();
     }
-    // Case 2: Decimal point falls within the high part (large scale)
-    else if scale >= I128_SCALE {
-        // Calculate how many decimal places are in the high part
-        let high_scale = scale - I128_SCALE;
-        let pow_scale = I128_POWERS_OF_10[high_scale];
-
-        // Format the integer portion from the high part
-        let int_part = high_part / pow_scale;
-        f.write_str(itoa_buf.format(int_part))?;
-        f.write_str(".")?;
-
-        // Format the fractional portion from the high part
-        if high_scale > 0 {
-            let high_frac_part = high_part % pow_scale;
-            let high_frac_str = itoa_buf.format(high_frac_part);
-
-            // Add leading zeros if needed
-            let high_zeros_count = high_scale - high_frac_str.len();
-            if high_zeros_count > 0 {
-                let zeros = LEADING_ZEROS[high_zeros_count];
-                f.write_str(zeros)?;
-            }
-            f.write_str(high_frac_str)?;
-        }
-
-        // Format the low part with proper zero padding
-        let mut low_buf = itoa::Buffer::new();
-        let low_frac_str = low_buf.format(low_part);
-        let low_zeros_count = I128_SCALE - low_frac_str.len();
-        if low_zeros_count > 0 {
-            let low_zeros = LEADING_ZEROS[low_zeros_count];
-            f.write_str(low_zeros)?;
-        }
-        f.write_str(low_frac_str)
-    }
-    // Case 3: Decimal point falls within the low part
-    else {
-        // Format high part if it exists (integer portion)
-        if high_part > 0 {
-            f.write_str(itoa_buf.format(high_part))?;
-        }
-        let pow_scale = I128_POWERS_OF_10[scale];
-
-        // Calculate integer part from low component
-        let int_part = low_part / pow_scale;
-        let int_str = itoa_buf.format(int_part);
-
-        // If high part exists, we need to ensure proper place value with padding
-        if high_part > 0 {
-            let int_zeros_count = I128_SCALE - scale - int_str.len();
-            if int_zeros_count > 0 {
-                let int_zeros = LEADING_ZEROS[int_zeros_count];
-                f.write_str(int_zeros)?;
-            }
-        }
-        f.write_str(int_str)?;
-        f.write_str(".")?;
-
-        // Format fractional part from low component with proper zero padding
-        let frac_part = low_part % pow_scale;
-        let mut frac_buf = itoa::Buffer::new();
-        let frac_str = frac_buf.format(frac_part);
-
-        let frac_zeros_count = scale - frac_str.len();
-        if frac_zeros_count > 0 {
-            let frac_zeros = LEADING_ZEROS[frac_zeros_count];
-            f.write_str(frac_zeros)?;
-        }
-        f.write_str(frac_str)
-    }
+    std::str::from_utf8(&buf[..pos]).map_err(|_| std::fmt::Error)
 }
 
 #[cfg(test)]
@@ -1861,5 +1762,52 @@ mod tests {
             Number::Int64(i64::MIN).rem(Number::UInt64(9223372036854775808)),
             Ok(Number::Int64(0))
         ));
+    }
+
+    #[test]
+    fn test_decimal_display_at_the_bounds() {
+        let d64 = |value: i64, scale: u8| Number::Decimal64(Decimal64 { scale, value });
+        let d128 = |value: i128, scale: u8| Number::Decimal128(Decimal128 { scale, value });
+        let d256 = |value: i256, scale: u8| Number::Decimal256(Decimal256 { scale, value });
+
+        assert_eq!(d64(1234, 2).to_string(), "12.34");
+        assert_eq!(d64(-5, 5).to_string(), "-0.00005");
+        assert_eq!(d64(0, 3).to_string(), "0.000");
+        assert_eq!(d64(0, 0).to_string(), "0");
+        assert_eq!(d64(-100, 0).to_string(), "-100");
+
+        assert_eq!(
+            d128(i128::MIN, 1).to_string(),
+            "-17014118346046923173168730371588410572.8"
+        );
+        assert_eq!(d128(1, 38).to_string(), format!("0.{}1", "0".repeat(37)));
+        assert_eq!(d128(1, 39).to_string(), format!("0.{}1", "0".repeat(38)));
+        assert_eq!(d64(1, 255).to_string(), format!("0.{}1", "0".repeat(254)));
+
+        let wide = i256::from(1i128) << 127;
+        let huge = wide * i256::from(10u8).pow(38u32);
+        assert_eq!(
+            d256(huge, 0).to_string(),
+            format!("170141183460469231731687303715884105728{}", "0".repeat(38))
+        );
+        assert_eq!(
+            d256(-huge, 38).to_string(),
+            format!(
+                "-170141183460469231731687303715884105728.{}",
+                "0".repeat(38)
+            )
+        );
+        assert_eq!(
+            d256(i256::MIN, 0).to_string(),
+            "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+        );
+        assert_eq!(
+            d256(i256::from(1), 77).to_string(),
+            format!("0.{}1", "0".repeat(76))
+        );
+        assert_eq!(
+            d256(i256::from(1), 200).to_string(),
+            format!("0.{}1", "0".repeat(199))
+        );
     }
 }
