@@ -189,6 +189,7 @@ impl From<&RQBuildParams> for RabitQuantization {
     fn from(value: &RQBuildParams) -> Self {
         use crate::pb::vector_index_details::rabit_quantization::RotationType;
         Self {
+            zero_pad: false,
             num_bits: value.num_bits as u32,
             rotation_type: match value.rotation_type {
                 RQRotationType::Fast => RotationType::Fast as i32,

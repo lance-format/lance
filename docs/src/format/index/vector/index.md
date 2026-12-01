@@ -49,9 +49,9 @@ Here are the commonly used combinations:
 
 ### Versioning
 
-The Lance vector index format has gone through 3 versions so far.
-This document currently only records version 3 which is the latest version.
-The specific version of the vector index is recorded in the `index_version` field of the generic [index metadata](../index.md#loading-an-index).
+The manifest records a segment’s compatibility version in the generic
+[index metadata](../index.md#loading-an-index). The index file and auxiliary
+file also have their own physical formats.
 
 A segment persisted below version 3 stores logical row IDs in `_rowid`.
 Segments using the row-address format introduced in version 3 store physical
@@ -363,17 +363,24 @@ For **RabitQ (RQ)**:
 
 The input width, `input_dim`, is the positive number of coordinates in an IVF
 centroid after any PCA projection. Readers derive it from the stored IVF model.
-The manifest uses the existing `lance.index.pb.VectorIndexDetails` type
-with RabitQ compression for both aligned and padded segments. When
-`input_dim` is divisible by eight, `code_dim` equals `input_dim`. An ordinary
-aligned `IVF_RQ` segment continues to use `index_version = 2`.
+The manifest stores `lance.index.pb.VectorIndexDetails` with RabitQ compression.
+When `input_dim` is divisible by eight, `code_dim` equals `input_dim` and
+`rq.zero_pad` is false (the protobuf default). Ordinary aligned `IVF_RQ`
+continues to use `index_version = 2`. Aligned `IVF_HNSW_RQ` uses version 3.
 
-A segment that requires zero-padding before rotation must use
-`index_version = 4`. Readers whose maximum supported vector index version
-is less than 4 skip the segment and scan its uncovered fragments under the
-[index compatibility rules](../index.md#index-compatibility). Readers that
-support v4 must also support every feature required by the segment before
-selecting it for indexed search.
+A segment with an unaligned centroid width must set `index_version = 4` and
+`rq.zero_pad = true`. This combination denotes padding-only `IVF_RQ` or
+`IVF_HNSW_RQ`. It stores logical row IDs in `_rowid` and has no PCA model.
+An older reader whose maximum vector index version is below 4 skips the segment
+and scans its uncovered fragments under the [index compatibility rules](../index.md#index-compatibility).
+
+A reader supporting padded v4 segments must check the RQ discriminator and
+`rq.zero_pad` before selecting the segment. A v4 segment with a missing or
+false padding field requires independent support for its encoding (for example,
+the PCA encoding above). On opening a padded segment, the reader must check the
+persisted centroid and rotation widths and reject a PCA model. A merge requires
+compatible models, padding settings and row domains. Writers that retain a
+segment must preserve its version and compression details.
 
 For a padded segment, the existing `code_dim` in the RabitQ metadata must equal
 `8 * ceil(input_dim / 8)`. IVF stores centroids and assigns partitions at
