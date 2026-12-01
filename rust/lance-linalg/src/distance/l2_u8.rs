@@ -189,16 +189,16 @@ mod arm {
         pub(super) fn l2_u8_dotprod(a: &[u8], b: &[u8]) -> u32 {
             let len = a.len().min(b.len());
             let mut sum = vdupq_n_u32(0);
-            let mut left = a[..len].chunks_exact(16);
-            let mut right = b[..len].chunks_exact(16);
-            for (left, right) in left.by_ref().zip(right.by_ref()) {
+            let (left, left_tail) = a[..len].as_chunks::<16>();
+            let (right, right_tail) = b[..len].as_chunks::<16>();
+            for (left, right) in left.iter().zip(right) {
                 // SAFETY: Each chunk contains 16 bytes and NEON loads can be unaligned.
                 let diff = vabdq_u8(unsafe { vld1q_u8(left.as_ptr()) }, unsafe {
                     vld1q_u8(right.as_ptr())
                 });
                 sum = vdotq_u32(sum, diff, diff);
             }
-            vaddvq_u32(sum).wrapping_add(l2_u8_scalar(left.remainder(), right.remainder()))
+            vaddvq_u32(sum).wrapping_add(l2_u8_scalar(left_tail, right_tail))
         }
     }
 }
