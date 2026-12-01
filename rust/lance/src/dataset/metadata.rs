@@ -181,12 +181,14 @@ impl<'a> UpdateFieldMetadataBuilder<'a> {
     /// not restated are removed.
     ///
     /// Restate every annotation needed to decode or interpret the values the
-    /// field already holds: the packed markers (`packed`,
-    /// `lance-encoding:packed`), the blob marker (`lance-encoding:blob`), and
+    /// field already holds: the packed keys (`packed`,
+    /// `lance-encoding:packed`), the blob key (`lance-encoding:blob`), and
     /// extension-type metadata (`ARROW:extension:name`,
-    /// `ARROW:extension:metadata`). A replace that changes how stored data
-    /// decodes is refused. Other extension-type metadata is not checked, and
-    /// dropping it makes readers return the values as their storage type.
+    /// `ARROW:extension:metadata`), with their values unchanged. The update is
+    /// refused if it changes, adds or drops a packed or blob key, or the
+    /// extension name of a Blob v2 field. Other extension-type metadata is
+    /// not checked, and dropping it makes readers return the values as their
+    /// storage type.
     pub fn replace<'b>(
         self,
         field: impl Into<FieldRef<'b>> + 'b,
@@ -1570,9 +1572,8 @@ mod tests {
         assert!(err.to_string().contains("field 'n.inner'"), "{err}");
     }
 
-    /// Updates that leave a field's decoding alone still apply to packed and
-    /// blob columns: other keys, and a replace that restates the encoding
-    /// under the other spelling of the packed key.
+    /// Updates that leave a field's decoding keys alone still apply to packed
+    /// and blob columns: other keys, and a replace that restates them.
     #[rstest]
     #[tokio::test]
     async fn test_update_field_metadata_keeps_decoding_when_allowed(
@@ -1591,7 +1592,7 @@ mod tests {
             .unwrap();
         dataset
             .update_field_metadata()
-            .replace("s", [("lance-encoding:packed", "true")])
+            .replace("s", [("packed", "true"), ("description", "replaced")])
             .unwrap()
             .await
             .unwrap();
@@ -1670,12 +1671,12 @@ mod tests {
         .unwrap()
     }
 
-    /// Ordinary edits of a packed struct under either spelling of the packed
-    /// key keep how appends lay it out, so rows appended after the edits read
-    /// back with the rows written before them, from a reopened dataset. Setting
-    /// `packed` to `false` is refused under either spelling: beside
-    /// `lance-encoding:packed` the 2.0 struct writer lets it decide, and would
-    /// append the struct unpacked.
+    /// Edits that keep a packed struct's packed key keep how appends lay it
+    /// out, so rows appended after them read back with the rows written before
+    /// them, from a reopened dataset. Switching to the other spelling of the
+    /// key, or setting `packed` to `false`, is refused: beside
+    /// `lance-encoding:packed` the 2.0 struct writer lets `packed` decide, and
+    /// would append the struct unpacked.
     #[rstest]
     #[tokio::test]
     async fn test_packed_struct_edits_keep_appends_readable(
@@ -1683,11 +1684,6 @@ mod tests {
         version: LanceFileVersion,
         #[values("packed", "lance-encoding:packed")] key: &str,
     ) {
-        let other_key = if key == "packed" {
-            "lance-encoding:packed"
-        } else {
-            "packed"
-        };
         let tmp_dir = lance_core::utils::tempfile::TempStrDir::default();
         let uri = tmp_dir.as_str();
         let first = struct_batch(&[(key, "true")], 0..4);
@@ -1713,25 +1709,32 @@ mod tests {
             .unwrap();
         dataset
             .update_field_metadata()
-            .replace("s", [(other_key, "true")])
+            .replace("s", [(key, "true")])
             .unwrap()
             .await
             .unwrap();
         let version_after_edits = dataset.version_id();
-        let err = dataset
-            .update_field_metadata()
-            .update("s", [("packed", "false")])
-            .unwrap()
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
-        assert!(err.to_string().contains("field 's'"), "{err}");
+        let other_key = if key == "packed" {
+            "lance-encoding:packed"
+        } else {
+            "packed"
+        };
+        for refused in [(other_key, "true"), ("packed", "false")] {
+            let err = dataset
+                .update_field_metadata()
+                .update("s", [refused])
+                .unwrap()
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            assert!(err.to_string().contains("field 's'"), "{err}");
+        }
         assert_eq!(
             dataset.latest_version_id().await.unwrap(),
             version_after_edits
         );
 
-        let second = struct_batch(&[(other_key, "true")], 4..8);
+        let second = struct_batch(&[(key, "true")], 4..8);
         let schema = second.schema();
         Dataset::write(
             RecordBatchIterator::new(vec![Ok(second)], schema),

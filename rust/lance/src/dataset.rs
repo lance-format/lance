@@ -4045,7 +4045,9 @@ impl Dataset {
     ///     .update(12, [("key", "value")])?
     ///     .await?;
     ///
-    /// // Clear field metadata
+    /// // Clear field metadata. This is refused for a packed or blob field,
+    /// // whose replace must restate those keys: see
+    /// // `UpdateFieldMetadataBuilder::replace`.
     /// dataset.update_field_metadata()
     ///     .replace("path.to_field", [] as [UpdateMapEntry; 0])?
     ///     .replace(12, [] as [UpdateMapEntry; 0])?

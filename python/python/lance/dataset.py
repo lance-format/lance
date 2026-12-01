@@ -1506,10 +1506,11 @@ class LanceDataset(pa.dataset.Dataset):
             already holds: the packed markers (``packed``,
             ``lance-encoding:packed``), the blob marker
             (``lance-encoding:blob``), and extension-type metadata
-            (``ARROW:extension:name``, ``ARROW:extension:metadata``). A
-            replace that changes how stored data decodes is refused. Other
-            extension-type metadata is not checked, and dropping it makes
-            readers return the values as their storage type.
+            (``ARROW:extension:name``, ``ARROW:extension:metadata``), with
+            their values unchanged. The update is refused if it changes, adds
+            or drops a packed or blob key, or the extension name of a Blob v2
+            field. Other extension-type metadata is not checked, and dropping
+            it makes readers return the values as their storage type.
 
         Examples
         --------
