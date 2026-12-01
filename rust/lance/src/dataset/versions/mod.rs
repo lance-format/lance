@@ -46,10 +46,18 @@ pub fn create_scan_stream(
     config: LanceScanConfig,
     metrics: &ExecutionPlanMetricsSet,
     partition: usize,
+    fragment_id_column: Option<crate::io::exec::FragmentIdColumn>,
 ) -> datafusion::error::Result<LanceStream> {
     match version {
         ConcreteFileVersion::V1 => LanceStream::try_new_v1(
-            dataset, fragments, offsets, projection, config, metrics, partition,
+            dataset,
+            fragments,
+            offsets,
+            projection,
+            config,
+            metrics,
+            partition,
+            fragment_id_column,
         ),
         ConcreteFileVersion::V2_0
         | ConcreteFileVersion::V2_1
@@ -435,6 +443,14 @@ pub fn merge_insert_indexed_take(
                 Some(index_mapper),
             )?))
         }
+    }
+}
+
+/// Whether the file reader supports structural byte-sized decoding.
+pub fn supports_byte_bounded_decode(version: ConcreteFileVersion) -> bool {
+    match version {
+        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => false,
+        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => true,
     }
 }
 

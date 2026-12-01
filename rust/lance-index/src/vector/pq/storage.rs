@@ -1158,6 +1158,50 @@ impl DistCalculator for PQDistCalculator {
         }
     }
 
+    fn try_visit_selected_distances(
+        &self,
+        offsets: &[u32],
+        scratch: &mut Vec<f32>,
+        mut visit: impl FnMut(u32, f32),
+    ) -> bool {
+        let code = self.pq_code.values();
+        let correction = if self.distance_type == DistanceType::Dot {
+            self.num_sub_vectors as f32 - 1.0
+        } else {
+            0.0
+        };
+        // Four-bit dense and selected kernels use identical accumulation order.
+        // Only go dense when the full scan costs at most 25% more scores.
+        if self.num_bits == 4
+            && !offsets.is_empty()
+            && code.len() / (self.num_sub_vectors / 2) <= offsets.len() + offsets.len() / 4
+        {
+            compute_pq_distance_into(&self.distance_table, 4, self.num_sub_vectors, code, scratch);
+            for &id in offsets {
+                visit(id, scratch[id as usize] - correction);
+            }
+            return true;
+        }
+        for ids in offsets.chunks(256) {
+            scratch.resize(ids.len(), 0.0);
+            if self.num_bits == 4 {
+                compute_pq_distance_4bit_rows(&self.distance_table, code, ids, scratch);
+            } else {
+                compute_pq_distance_8bit_rows(
+                    &self.distance_table,
+                    self.num_sub_vectors,
+                    code,
+                    ids,
+                    scratch,
+                );
+            }
+            for (&id, &distance) in ids.iter().zip(scratch.iter()) {
+                visit(id, distance - correction);
+            }
+        }
+        true
+    }
+
     /// Scores the accepted rows with the selected-rows kernels instead of a
     /// `distance` call per row, which a prefiltered partition scan otherwise
     /// spends most of its time in.
@@ -2071,6 +2115,23 @@ mod tests {
                 expected.pop();
                 expected.push(OrderedNode::new(row_id, dist));
             }
+        }
+        // Both highly selective offsets and a nearly complete partition must
+        // agree with the individual score, including the partial final block.
+        for modulus in [2, 13] {
+            let ids: Vec<_> = (0..rows as u32).filter(|id| id % modulus != 0).collect();
+            let mut actual = Vec::new();
+            assert!(
+                calc.try_visit_selected_distances(&ids, &mut Vec::new(), |id, score| {
+                    actual.push((id, score.to_bits()));
+                })
+            );
+            assert_eq!(
+                actual,
+                ids.iter()
+                    .map(|&id| (id, calc.distance(id).to_bits()))
+                    .collect::<Vec<_>>()
+            );
         }
         let mut scratch = QueryScratch::new();
         calc.accumulate_filtered_topk_with_scratch(

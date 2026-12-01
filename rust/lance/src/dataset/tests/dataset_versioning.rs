@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::fd::AsRawFd;
 use std::process::Command;
 use std::sync::{
     Arc, Mutex,
@@ -37,10 +39,13 @@ use lance_file::version::LanceFileVersion;
 use lance_io::local::to_local_path;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreProvider};
 use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+use lance_table::format::is_detached_version;
 use mock_instant::thread_local::MockClock;
 use tokio::sync::Barrier;
 
-use crate::dataset::refs::{Refs, base_branches_contents_path, branch_contents_path, tag_path};
+use crate::dataset::refs::{
+    Ref, Refs, base_branches_contents_path, branch_contents_path, tag_path,
+};
 use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure, copy_test_data_to_tmp};
 use futures::StreamExt as _;
 use futures::TryStreamExt;
@@ -609,7 +614,7 @@ async fn test_restore_preserves_row_id_high_water_mark() {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum EmptyTableCopy {
+enum CopyKind {
     ShallowClone,
     Branch,
     DeepClone,
@@ -620,11 +625,11 @@ enum EmptyTableCopy {
 /// hand out row addresses from the namespace the source has already issued ids
 /// from.
 #[rstest]
-#[case::shallow_clone(EmptyTableCopy::ShallowClone)]
-#[case::branch(EmptyTableCopy::Branch)]
-#[case::deep_clone(EmptyTableCopy::DeepClone)]
+#[case::shallow_clone(CopyKind::ShallowClone)]
+#[case::branch(CopyKind::Branch)]
+#[case::deep_clone(CopyKind::DeepClone)]
 #[tokio::test]
-async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: EmptyTableCopy) {
+async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: CopyKind) {
     let test_dir = TempStrDir::default();
     let source_uri = format!("{}/source", test_dir.as_str());
     let copy_uri = format!("{}/copy", test_dir.as_str());
@@ -648,29 +653,27 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: EmptyTabl
 
     let version = source.version().version;
     match copy {
-        EmptyTableCopy::ShallowClone => {
+        CopyKind::ShallowClone => {
             source
                 .shallow_clone(&copy_uri, version, None)
                 .await
                 .unwrap();
         }
-        EmptyTableCopy::Branch => {
+        CopyKind::Branch => {
             source.create_branch("copy", version, None).await.unwrap();
         }
-        EmptyTableCopy::DeepClone => {
+        CopyKind::DeepClone => {
             source.deep_clone(&copy_uri, version, None).await.unwrap();
         }
     }
     let open_copy = async || match copy {
-        EmptyTableCopy::Branch => Dataset::open(&source_uri)
+        CopyKind::Branch => Dataset::open(&source_uri)
             .await
             .unwrap()
             .checkout_branch("copy")
             .await
             .unwrap(),
-        EmptyTableCopy::ShallowClone | EmptyTableCopy::DeepClone => {
-            Dataset::open(&copy_uri).await.unwrap()
-        }
+        CopyKind::ShallowClone | CopyKind::DeepClone => Dataset::open(&copy_uri).await.unwrap(),
     };
     let mut copied = open_copy().await;
     assert!(copied.manifest.fragments.is_empty());
@@ -699,6 +702,287 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: EmptyTabl
         scan_row_ids(&open_copy().await).await,
         (next_row_id..next_row_id + 5).collect::<Vec<_>>()
     );
+}
+
+/// Commit `rows` on top of `dataset` as a detached version.
+async fn commit_detached_append(dataset: &Dataset, rows: std::ops::Range<u32>) -> Dataset {
+    let batch = u32_batch(rows);
+    let append = crate::dataset::write::InsertBuilder::new(Arc::new(dataset.clone()))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![batch])
+        .await
+        .unwrap();
+    let detached = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_detached(true)
+        .execute(append)
+        .await
+        .unwrap();
+    assert!(is_detached_version(detached.version().version));
+    detached
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DetachedSource {
+    /// A detached version of the main branch, by number.
+    Version,
+    /// A tag that points at a detached version of the main branch.
+    Tag,
+    /// A detached version of another branch, by branch and number.
+    BranchVersion,
+}
+
+/// A detached version is not part of the dataset's history. A copy started
+/// from one used to keep its detached version number, so the copy's only
+/// manifest was itself detached: the clone or branch reported success but
+/// could not be opened as its latest version, and a later append to the
+/// clone's URI silently created a new, unrelated dataset in its place.
+#[rstest]
+#[case::shallow_clone(CopyKind::ShallowClone)]
+#[case::branch(CopyKind::Branch)]
+#[case::deep_clone(CopyKind::DeepClone)]
+#[tokio::test]
+async fn test_copy_of_detached_version_is_rejected(
+    #[case] copy: CopyKind,
+    #[values(
+        DetachedSource::Version,
+        DetachedSource::Tag,
+        DetachedSource::BranchVersion
+    )]
+    source_ref: DetachedSource,
+) {
+    let test_dir = TempStrDir::default();
+    let source_uri = format!("{}/source", test_dir.as_str());
+    let copy_uri = format!("{}/copy", test_dir.as_str());
+    let batch = u32_batch(0..10);
+    let mut source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &source_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let staged_on = match source_ref {
+        DetachedSource::BranchVersion => source.create_branch("dev", 1, None).await.unwrap(),
+        DetachedSource::Version | DetachedSource::Tag => source.clone(),
+    };
+    let detached_version = commit_detached_append(&staged_on, 10..15)
+        .await
+        .version()
+        .version;
+    if matches!(source_ref, DetachedSource::Tag) {
+        source
+            .tags()
+            .create("staged", detached_version)
+            .await
+            .unwrap();
+    }
+    let reference = |version: u64| -> Ref {
+        match source_ref {
+            DetachedSource::Version => Ref::VersionNumber(version),
+            DetachedSource::Tag if version == detached_version => Ref::Tag("staged".to_string()),
+            DetachedSource::Tag => Ref::VersionNumber(version),
+            DetachedSource::BranchVersion => Ref::Version(Some("dev".to_string()), Some(version)),
+        }
+    };
+
+    let error = match copy {
+        CopyKind::ShallowClone => source
+            .shallow_clone(&copy_uri, reference(detached_version), None)
+            .await
+            .map(|_| ()),
+        CopyKind::Branch => source
+            .create_branch("copy", reference(detached_version), None)
+            .await
+            .map(|_| ()),
+        CopyKind::DeepClone => source
+            .deep_clone(&copy_uri, reference(detached_version), None)
+            .await
+            .map(|_| ()),
+    }
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("detached version {detached_version}")),
+        "{error}"
+    );
+
+    // Nothing was published or copied for the rejected copy, so the branch
+    // name stays free and the target stays empty.
+    assert!(!source.list_branches().await.unwrap().contains_key("copy"));
+    assert!(!std::path::Path::new(&copy_uri).exists());
+
+    // Restoring the detached version brings it into the history, and the
+    // restored version can be copied.
+    let mut staged = source
+        .checkout_version(reference(detached_version))
+        .await
+        .unwrap();
+    staged.restore().await.unwrap();
+    let restored = staged.version().version;
+    let copied = match copy {
+        CopyKind::ShallowClone => {
+            source
+                .shallow_clone(&copy_uri, reference(restored), None)
+                .await
+                .unwrap();
+            Dataset::open(&copy_uri).await.unwrap()
+        }
+        CopyKind::Branch => {
+            source
+                .create_branch("copy", reference(restored), None)
+                .await
+                .unwrap();
+            Dataset::open(&source_uri)
+                .await
+                .unwrap()
+                .checkout_branch("copy")
+                .await
+                .unwrap()
+        }
+        CopyKind::DeepClone => {
+            source
+                .deep_clone(&copy_uri, reference(restored), None)
+                .await
+                .unwrap();
+            Dataset::open(&copy_uri).await.unwrap()
+        }
+    };
+    assert_eq!(copied.version().version, restored);
+    assert_eq!(copied.count_rows(None).await.unwrap(), 15);
+}
+
+/// The commit API takes the clone source as plain fields, so the check cannot
+/// rely on `shallow_clone` having resolved the reference.
+#[tokio::test]
+async fn test_clone_transaction_from_detached_version_is_rejected() {
+    let test_dir = TempStrDir::default();
+    let source_uri = format!("{}/source", test_dir.as_str());
+    let copy_uri = format!("{}/copy", test_dir.as_str());
+    let batch = u32_batch(0..10);
+    let source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &source_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let detached_version = commit_detached_append(&source, 10..15)
+        .await
+        .version()
+        .version;
+
+    let clone = Operation::Clone {
+        is_shallow: true,
+        ref_name: None,
+        ref_version: detached_version,
+        ref_path: source_uri.clone(),
+        branch_name: None,
+    };
+    let error = CommitBuilder::new(copy_uri.as_str())
+        .execute(Transaction::new(detached_version, clone, None))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("detached version {detached_version}")),
+        "{error}"
+    );
+    assert!(!std::path::Path::new(&copy_uri).exists());
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WriteFromDetached {
+    Append,
+    Delete,
+    UpdateConfig,
+    Compact,
+    RawCommit,
+}
+
+/// A write through a detached checkout has no version to follow in the
+/// history; it used to fail with an internal error that asked for a bug
+/// report. It is invalid input instead, and the dataset is left as it was.
+#[rstest]
+#[case::append(WriteFromDetached::Append)]
+#[case::delete(WriteFromDetached::Delete)]
+#[case::update_config(WriteFromDetached::UpdateConfig)]
+#[case::compact(WriteFromDetached::Compact)]
+#[case::raw_commit(WriteFromDetached::RawCommit)]
+#[tokio::test]
+async fn test_attached_commit_from_detached_version_is_rejected(#[case] write: WriteFromDetached) {
+    let test_dir = TempStrDir::default();
+    let batch = u32_batch(0..10);
+    let source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        test_dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 5,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let detached_version = commit_detached_append(&source, 10..15)
+        .await
+        .version()
+        .version;
+    let mut checkout = source.checkout_version(detached_version).await.unwrap();
+
+    let result = match write {
+        WriteFromDetached::Append => {
+            let batch = u32_batch(15..20);
+            checkout
+                .append(
+                    RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                    None,
+                )
+                .await
+        }
+        WriteFromDetached::Delete => checkout.delete("i < 3").await.map(|_| ()),
+        WriteFromDetached::UpdateConfig => {
+            checkout.update_config([("key", "value")]).await.map(|_| ())
+        }
+        WriteFromDetached::Compact => crate::dataset::optimize::compact_files(
+            &mut checkout,
+            crate::dataset::optimize::CompactionOptions::default(),
+            None,
+        )
+        .await
+        .map(|_| ()),
+        WriteFromDetached::RawCommit => CommitBuilder::new(test_dir.as_str())
+            .execute(Transaction::new(
+                detached_version,
+                Operation::Append { fragments: vec![] },
+                None,
+            ))
+            .await
+            .map(|_| ()),
+    };
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("detached version {detached_version}")),
+        "{error}"
+    );
+
+    let latest = Dataset::open(test_dir.as_str()).await.unwrap();
+    assert_eq!(latest.version().version, source.version().version);
+    assert_eq!(latest.count_rows(None).await.unwrap(), 10);
+    let staged = latest.checkout_version(detached_version).await.unwrap();
+    assert_eq!(staged.count_rows(None).await.unwrap(), 15);
+
+    // A detached commit on top of the detached version is still allowed.
+    let restacked = commit_detached_append(&staged, 15..20).await;
+    assert_eq!(restacked.count_rows(None).await.unwrap(), 20);
 }
 
 #[rstest]
@@ -923,6 +1207,264 @@ async fn test_tag(
         dataset = dataset.checkout_version("tag1").await.unwrap();
         assert_eq!(dataset.manifest.version, version);
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+struct PublishDuringTagResolution {
+    uri: String,
+    mutation: &'static str,
+    inner: Arc<dyn CommitHandler>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[async_trait::async_trait]
+impl CommitHandler for PublishDuringTagResolution {
+    async fn resolve_version_location(
+        &self,
+        base: &Path,
+        version: u64,
+        store: &dyn OSObjectStore,
+    ) -> lance_core::Result<ManifestLocation> {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dataset::tests::dataset_versioning::test_tag_mutation_child",
+                "--nocapture",
+            ])
+            .env("LANCE_TEST_TAG_URI", &self.uri)
+            .env("LANCE_TEST_TAG_MUTATION", self.mutation)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.inner
+            .resolve_version_location(base, version, store)
+            .await
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut lance_table::format::Manifest,
+        indices: Option<Vec<lance_table::format::IndexMetadata>>,
+        base: &Path,
+        store: &ObjectStore,
+        writer: ManifestWriter,
+        scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.inner
+            .commit(manifest, indices, base, store, writer, scheme, transaction)
+            .await
+    }
+}
+
+// Keep the fixture independent of the tag implementation so the same race
+// runs when replaying this test on older versions.
+#[cfg(target_os = "linux")]
+fn supports_tag_race_fixture(dir: &std::fs::File) -> bool {
+    let Ok(fdinfo) =
+        std::fs::read_to_string(format!("/proc/thread-self/fdinfo/{}", dir.as_raw_fd()))
+    else {
+        return false;
+    };
+    let Some(id) = fdinfo.lines().find_map(|line| line.strip_prefix("mnt_id:")) else {
+        return false;
+    };
+    let Ok(mounts) = std::fs::read("/proc/thread-self/mountinfo") else {
+        return false;
+    };
+    String::from_utf8_lossy(&mounts).lines().any(|line| {
+        let Some((mount_id, rest)) = line.split_once(' ') else {
+            return false;
+        };
+        mount_id == id.trim_ascii()
+            && rest.split_once(" - ").is_some_and(|(_, fs)| {
+                matches!(
+                    fs.split_ascii_whitespace().next(),
+                    Some("ext4" | "overlay" | "tmpfs")
+                )
+            })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn supports_tag_race_fixture(dir: &std::fs::File) -> bool {
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_OBJTAG,
+        volattr: libc::ATTR_VOL_INFO,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut reply = [0_u32; 2]; // byte length, then volume root vnode tag
+    // SAFETY: attrs and reply are live, aligned buffers of the declared sizes.
+    let status = unsafe {
+        libc::fgetattrlist(
+            dir.as_raw_fd(),
+            (&raw mut attrs).cast(),
+            reply.as_mut_ptr().cast(),
+            size_of_val(&reply),
+            0,
+        )
+    };
+    assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+    reply == [size_of_val(&reply) as u32, 25] // VT_APFS in <sys/vnode.h>
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[rstest]
+#[case::metadata("metadata")]
+#[case::delete("delete")]
+#[case::recreate("recreate")]
+#[tokio::test]
+async fn test_tag_retarget_observes_concurrent_writer(#[case] mutation: &'static str) {
+    let temp = TempStdDir::default();
+    if !supports_tag_race_fixture(&std::fs::File::open(&*temp).unwrap()) {
+        return;
+    }
+    let table = temp.join("space %2F");
+    let path = table.to_str().unwrap();
+    let mut first = Dataset::write(id_rows(0, 2), path, None).await.unwrap();
+    first.delete("id = 0").await.unwrap();
+    first.tags().create("发布", 1).await.unwrap();
+    let original_creation = first.tags().get("发布").await.unwrap().created_at.unwrap();
+
+    let peer = PublishDuringTagResolution {
+        uri: format!(
+            "file-object-store://{}",
+            Url::from_directory_path(&table).unwrap().path()
+        ),
+        mutation,
+        inner: first.commit_handler(),
+    };
+    first.refs = Refs::new(
+        first.table_state.object_store.clone(),
+        Arc::new(peer),
+        first.branch_location(),
+    );
+    let result = first.tags().update("发布", 2).await;
+    let fresh = Dataset::open(path).await.unwrap();
+    let observed = fresh.tags().get("发布").await;
+    if mutation == "delete" {
+        assert!(
+            matches!(observed, Err(Error::RefNotFound { .. })),
+            "retarget={result:?}, fresh={observed:?}"
+        );
+    } else {
+        let tag = observed.unwrap();
+        assert_eq!(
+            tag.metadata.get("owner").map(String::as_str),
+            Some(mutation),
+            "retarget={result:?}, fresh={tag:?}"
+        );
+        assert!(
+            tag.updated_at >= tag.created_at,
+            "retarget={result:?}, fresh={tag:?}"
+        );
+        if mutation == "recreate" {
+            assert_ne!(tag.created_at, Some(original_creation));
+        } else {
+            assert_eq!(tag.created_at, Some(original_creation));
+        }
+        if mutation == "recreate" && result.is_ok() {
+            // A serialized retarget can precede deletion or follow recreation.
+            assert!(matches!(tag.version, 1 | 2), "fresh={tag:?}");
+        } else {
+            assert_eq!(tag.version, if result.is_ok() { 2 } else { 1 });
+        }
+    }
+    assert!(
+        matches!(
+            result,
+            Ok(()) | Err(Error::RefConflict { .. } | Error::RefNotFound { .. })
+        ),
+        "{result:?}"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn test_tag_mutation_child() {
+    let Ok(uri) = std::env::var("LANCE_TEST_TAG_URI") else {
+        return;
+    };
+    let mutation = std::env::var("LANCE_TEST_TAG_MUTATION").unwrap();
+    let dataset = Dataset::open(&uri).await.unwrap();
+    let tags = dataset.tags();
+    if mutation != "metadata" {
+        tags.delete("发布").await.unwrap();
+        if mutation == "delete" {
+            return;
+        }
+        tags.create("发布", 1).await.unwrap();
+    }
+    tags.replace_metadata("发布", HashMap::from([("owner".to_owned(), mutation)]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_create_ref_metadata_without_overwrite() {
+    let mut dataset = Dataset::write(id_rows(0, 2), "memory://", None)
+        .await
+        .unwrap();
+    let tag = tag_path(&dataset.table_state.base, "release");
+    let branch = branch_contents_path(&dataset.table_state.base, "experiment");
+    let written = Arc::new(Mutex::new(HashSet::new()));
+    let mut policy = ProxyObjectStorePolicy::new();
+    let ref_writes = written.clone();
+    policy.set_before_policy(
+        "create_only_refs",
+        Arc::new(move |method, path| {
+            if matches!(method, "put" | "put_multipart")
+                && (path == &tag || path == &branch)
+                && !ref_writes.lock().unwrap().insert(path.clone())
+            {
+                return Err(object_store::Error::PermissionDenied {
+                    path: path.to_string(),
+                    source: "ref overwrites are disabled".into(),
+                }
+                .into());
+            }
+            Ok(())
+        }),
+    );
+    let mut store = dataset.table_state.object_store.as_ref().clone();
+    store.inner = Arc::new(ProxyObjectStore::new(
+        store.inner.clone(),
+        Arc::new(Mutex::new(policy)),
+    ));
+    dataset.refs = Refs::new(
+        Arc::new(store),
+        dataset.commit_handler(),
+        dataset.branch_location(),
+    );
+
+    let metadata = HashMap::from([("owner".to_string(), "analytics".to_string())]);
+    dataset
+        .tags()
+        .create_with_metadata("release", 1, metadata.clone())
+        .await
+        .unwrap();
+    dataset
+        .create_branch_with_metadata("experiment", "release", None, metadata.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset.tags().get("release").await.unwrap().metadata,
+        metadata
+    );
+    assert_eq!(
+        dataset.branches().get("experiment").await.unwrap().metadata,
+        metadata
+    );
+    assert_eq!(written.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -2043,6 +2585,165 @@ async fn test_reserve_branch_pins_source_until_completion() {
     );
 }
 
+#[rstest]
+#[case::local(false)]
+#[case::file_object_store(true)]
+#[tokio::test]
+async fn test_delete_with_pending_reservation(#[case] use_object_store: bool) {
+    let dir = TempDir::default();
+    let uri = if use_object_store {
+        let prefix = if cfg!(windows) { "/" } else { "" };
+        format!("file-object-store://{prefix}{}", dir.path_str())
+    } else {
+        dir.path_str()
+    };
+    let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
+    let expected = root.scan().try_into_batch().await.unwrap();
+    let mut target = root.create_branch("a", 1, None).await.unwrap();
+    target.append(id_rows(10, 1), None).await.unwrap();
+    let reservation = root.reserve_branch("b", 1).await.unwrap();
+
+    root.delete_branch("a").await.unwrap();
+    let branches = root.list_branches().await.unwrap();
+    assert!(!branches.contains_key("a"));
+    assert!(branches.contains_key("b"));
+    let error = root.checkout_branch("a").await.unwrap_err();
+    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+    assert!(error.to_string().contains("branch a"), "{error}");
+    let replacement = root.create_branch("a", 1, None).await;
+    let completed = root.complete_branch(reservation, None).await.unwrap();
+    assert_eq!(completed.scan().try_into_batch().await.unwrap(), expected);
+    let replacement = replacement.expect("successful deletion must free the name");
+    assert_eq!(replacement.versions().await.unwrap().len(), 1);
+    assert_eq!(replacement.scan().try_into_batch().await.unwrap(), expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_delete_with_pending_reservation_through_symlink() {
+    let dir = TempDir::default();
+    let mut root = Dataset::write(id_rows(0, 1), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let expected = root.scan().try_into_batch().await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let tree = dir.std_path().join("tree");
+    let destination = dir.std_path().join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    std::os::unix::fs::symlink(&destination, tree.join("a/gateway")).unwrap();
+    std::os::unix::fs::symlink("a/gateway", tree.join("route")).unwrap();
+    let reservation = root.reserve_branch("route/b", 1).await.unwrap();
+
+    let error = root.delete_branch("a").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("route/b"), "{error}");
+    assert_eq!(
+        std::fs::canonicalize(tree.join("route")).unwrap(),
+        std::fs::canonicalize(&destination).unwrap()
+    );
+    let completed = root.complete_branch(reservation, None).await.unwrap();
+    assert_eq!(completed.scan().try_into_batch().await.unwrap(), expected);
+    assert_eq!(
+        root.checkout_branch("a")
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap(),
+        expected
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::external(false)]
+#[case::nested(true)]
+#[tokio::test]
+async fn test_delete_with_pending_reservation_and_relocated_versions(#[case] within_branch: bool) {
+    let dir = TempDir::default();
+    let uri = format!("file-object-store://{}", dir.path_str());
+    let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
+    let expected = root.scan().try_into_batch().await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let versions = dir.std_path().join("tree/a/_versions");
+    let relocated = if within_branch {
+        dir.std_path().join("tree/a/nested")
+    } else {
+        dir.std_path().join("relocated_versions")
+    };
+    std::fs::rename(&versions, &relocated).unwrap();
+    std::os::unix::fs::symlink(&relocated, &versions).unwrap();
+    let reservation = root.reserve_branch("b", 1).await.unwrap();
+
+    let error = root.delete_branch("a").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("_versions"), "{error}");
+    assert_eq!(
+        root.checkout_branch("a")
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap(),
+        expected
+    );
+    std::fs::remove_file(&versions).unwrap();
+    std::fs::rename(relocated, versions).unwrap();
+    root.delete_branch("a").await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let completed = root.complete_branch(reservation, None).await.unwrap();
+    assert_eq!(completed.scan().try_into_batch().await.unwrap(), expected);
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::main(false)]
+#[case::surviving_branch(true)]
+#[tokio::test]
+async fn test_delete_with_pending_reservation_and_unresolved_storage(
+    #[case] on_branch: bool,
+    #[values(false, true)] use_object_store: bool,
+) {
+    let dir = TempDir::default();
+    let uri = if use_object_store {
+        format!("file-object-store://{}", dir.path_str())
+    } else {
+        dir.path_str()
+    };
+    let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let data_dir = if on_branch {
+        let mut retained = root.create_branch("retained", 1, None).await.unwrap();
+        retained.append(id_rows(1, 1), None).await.unwrap();
+        dir.std_path().join("tree/retained/data")
+    } else {
+        dir.std_path().join("data")
+    };
+    let alias = data_dir.join("alias");
+    std::os::unix::fs::symlink("missing", &alias).unwrap();
+    let reservation = root.reserve_branch("b", 1).await.unwrap();
+
+    let error = root.delete_branch("a").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("retained storage"), "{error}");
+    assert_eq!(
+        root.checkout_branch("a")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        1
+    );
+    std::fs::remove_file(alias).unwrap();
+    root.delete_branch("a").await.unwrap();
+    root.create_branch("a", 1, None).await.unwrap();
+    let completed = root.complete_branch(reservation, None).await.unwrap();
+    assert_eq!(completed.count_rows(None).await.unwrap(), 1);
+}
+
 #[tokio::test]
 async fn test_reserve_branch_pins_latest_version_of_source_branch() {
     let tempdir = TempStrDir::default();
@@ -2753,7 +3454,10 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
 #[case::local(false)]
 #[case::object_store(true)]
 #[tokio::test]
-async fn test_delete_preserves_branch_created_before_ref_removal(#[case] use_object_store: bool) {
+async fn test_delete_preserves_branch_created_during_cleanup(
+    #[case] use_object_store: bool,
+    #[values(false, true)] after_cleanup_listing: bool,
+) {
     let tempdir = TempDir::default();
     let uri = if use_object_store {
         let path_prefix = if cfg!(windows) { "/" } else { "" };
@@ -2774,6 +3478,11 @@ async fn test_delete_preserves_branch_created_before_ref_removal(#[case] use_obj
     assert_eq!(dataset.get_fragments().len(), 2);
     dataset.create_branch("a", 1, None).await.unwrap();
 
+    let reservation = if after_cleanup_listing {
+        Some(dataset.reserve_branch("b", 1).await.unwrap())
+    } else {
+        None
+    };
     let mut creator = dataset.clone();
     let (start_tx, start_rx) = std::sync::mpsc::sync_channel(1);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
@@ -2794,16 +3503,30 @@ async fn test_delete_preserves_branch_created_before_ref_removal(#[case] use_obj
     });
 
     let target = branch_contents_path(&dataset.table_state.base, "a");
+    let pending_ref = branch_contents_path(&dataset.table_state.base, "b");
+    let unlink_started = AtomicBool::new(false);
+    let pending_reads = AtomicUsize::new(0);
     let done_rx = Mutex::new(done_rx);
     let has_created_child = AtomicBool::new(false);
     let mut policy = ProxyObjectStorePolicy::new();
     policy.set_before_policy(
-        "create_before_ref_removal",
+        "create_during_delete",
         Arc::new(move |method, path| {
-            if method == "delete"
-                && path == &target
-                && !has_created_child.swap(true, AtomicOrdering::SeqCst)
+            let start_creator = if method == "delete" && path == &target {
+                unlink_started.store(true, AtomicOrdering::SeqCst);
+                !after_cleanup_listing
+            } else if after_cleanup_listing
+                && unlink_started.load(AtomicOrdering::SeqCst)
+                && method == "get_opts"
+                && path == &pending_ref
             {
+                // Rechecking the pending ref happens after cleanup has collected the names.
+                // Only file-object-store also opens this ref through the proxy while listing.
+                pending_reads.fetch_add(1, AtomicOrdering::SeqCst) == usize::from(use_object_store)
+            } else {
+                false
+            };
+            if start_creator && !has_created_child.swap(true, AtomicOrdering::SeqCst) {
                 start_tx.send(()).unwrap();
                 done_rx
                     .lock()
@@ -2828,7 +3551,12 @@ async fn test_delete_preserves_branch_created_before_ref_removal(#[case] use_obj
     dataset.delete_branch("a").await.unwrap();
     creator_thread.join().unwrap();
     let branches = dataset.list_branches().await.unwrap();
-    assert_eq!(branches.len(), 1);
+    assert_eq!(branches.len(), 1 + usize::from(after_cleanup_listing));
+    if let Some(reservation) = reservation {
+        let independent = dataset.complete_branch(reservation, None).await.unwrap();
+        assert_eq!(independent.count_rows(None).await.unwrap(), 2);
+        dataset.create_branch("a", 1, None).await.unwrap();
+    }
     assert!(branches.contains_key("a/b"));
     let child = dataset.checkout_branch("a/b").await.unwrap();
     let batch = child.scan().try_into_batch().await.unwrap();
