@@ -27,6 +27,7 @@ use super::{CompositeOperation, FieldId, FieldRef, Ref};
 use crate::feature_flags::{
     FLAG_MANAGED_BLOBS, apply_index_object_metadata_flag, apply_zone_write_seeds_version_config,
     inherit_sticky_feature_flags, managed_blobs_enabled, validate_auto_cleanup_config,
+    validate_paired_feature_flags,
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
@@ -481,8 +482,25 @@ impl<'a> ApplyState<'a> {
         } else {
             Ok(())
         };
-        // Rejected: it fails on the schema and fragment list the set produced,
-        // promoting the blobs and deriving the feature flags they imply.
+        // Assembly carries the committed sticky flags into the new manifest and
+        // validates them there, where a half-set flag would read as the set's
+        // fault. The committed manifest is broken at every version.
+        validate_paired_feature_flags(current_manifest).map_err(ApplyError::Internal)?;
+        // Assembly reads every data file's version to promote legacy blobs. A
+        // version this Lance does not know is a capability gap, as it is for
+        // DropField, not a set that misfits the table.
+        if schema
+            .fields_pre_order()
+            .any(|field| field.is_blob() && !field.is_blob_v2())
+        {
+            for file in fragments.iter().flat_map(Fragment::referenced_lance_files) {
+                file.file_version().map_err(ApplyError::Unsupported)?;
+            }
+        }
+        // Rejected: with the committed flags and file versions checked above,
+        // what is left to fail is the schema and fragment list the set
+        // produced, promoting its blobs and deriving the feature flags it
+        // implies.
         let mut manifest = transaction
             .assemble_manifest(
                 Some(current_manifest),
