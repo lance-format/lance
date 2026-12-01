@@ -364,17 +364,14 @@ pub fn validate_zone_write_seeds_config(manifest: &Manifest) -> Result<()> {
         }
         match key.as_str() {
             ZONE_WRITE_SEEDS_ENABLED_KEY | ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY => {
-                if value != "true" && value != "false" {
+                if parse_zone_write_seeds_bool(value).is_none() {
                     return Err(Error::invalid_input(format!(
                         "{key} must be \"true\" or \"false\", got {value:?}"
                     )));
                 }
             }
             ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY => {
-                let valid = value
-                    .parse::<u64>()
-                    .is_ok_and(|rows| rows > 0 && rows <= u64::from(u32::MAX));
-                if !valid {
+                if parse_zone_write_seeds_rows_per_zone(value).is_none() {
                     return Err(Error::invalid_input(format!(
                         "{key} must be an integer between 1 and {}, got {value:?}",
                         u32::MAX
@@ -386,6 +383,20 @@ pub fn validate_zone_write_seeds_config(manifest: &Manifest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A zone write seed boolean value: exactly `"true"` or `"false"`.
+fn parse_zone_write_seeds_bool(value: &str) -> Option<bool> {
+    value.parse::<bool>().ok()
+}
+
+/// A zone write seed `rows_per_zone` value: an integer in `1..=u32::MAX`,
+/// since per-zone counts and in-fragment row offsets are 32-bit.
+fn parse_zone_write_seeds_rows_per_zone(value: &str) -> Option<u64> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|rows| (1..=u64::from(u32::MAX)).contains(rows))
 }
 
 /// The dataset-level zone write seed setting, parsed from the dataset config.
@@ -409,37 +420,34 @@ impl ZoneWriteSeedsConfig {
     /// them.
     pub fn from_config(config: &HashMap<String, String>) -> Option<Self> {
         let enabled = config.get(ZONE_WRITE_SEEDS_ENABLED_KEY)?;
-        match enabled.parse::<bool>() {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(err) => {
+        match parse_zone_write_seeds_bool(enabled) {
+            Some(true) => {}
+            Some(false) => return None,
+            None => {
                 log::warn!(
-                    "ignoring {ZONE_WRITE_SEEDS_ENABLED_KEY}={enabled:?} ({err}); zone write \
-                     seeds stay disabled"
+                    "ignoring {ZONE_WRITE_SEEDS_ENABLED_KEY}={enabled:?}: expected \"true\" or \
+                     \"false\"; zone write seeds stay disabled"
                 );
                 return None;
             }
         }
         let rows_per_zone = match config.get(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY) {
             None => ROWS_PER_ZONE_DEFAULT,
-            Some(value) => match value.parse::<u64>() {
-                Ok(rows) if rows > 0 && rows <= u64::from(u32::MAX) => rows,
-                _ => {
-                    log::warn!(
-                        "ignoring {ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY}={value:?}: expected an \
-                         integer between 1 and {}; using {ROWS_PER_ZONE_DEFAULT}",
-                        u32::MAX
-                    );
-                    ROWS_PER_ZONE_DEFAULT
-                }
-            },
+            Some(value) => parse_zone_write_seeds_rows_per_zone(value).unwrap_or_else(|| {
+                log::warn!(
+                    "ignoring {ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY}={value:?}: expected an \
+                     integer between 1 and {}; using {ROWS_PER_ZONE_DEFAULT}",
+                    u32::MAX
+                );
+                ROWS_PER_ZONE_DEFAULT
+            }),
         };
         let store_null_bitmap = match config.get(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY) {
             None => true,
-            Some(value) => value.parse::<bool>().unwrap_or_else(|err| {
+            Some(value) => parse_zone_write_seeds_bool(value).unwrap_or_else(|| {
                 log::warn!(
-                    "ignoring {ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY}={value:?} ({err}); zone \
-                     write seeds record null positions"
+                    "ignoring {ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY}={value:?}: expected \
+                     \"true\" or \"false\"; zone write seeds record null positions"
                 );
                 true
             }),
@@ -979,6 +987,34 @@ fn validated_sticky_paired_flags(manifest: &Manifest) -> Result<u64> {
 mod tests {
     use super::*;
     use crate::format::{BasePath, DeletionFile, DeletionFileType, Fragment};
+
+    #[rstest::rstest]
+    #[case::true_("true", Some(true))]
+    #[case::false_("false", Some(false))]
+    #[case::uppercase("TRUE", None)]
+    #[case::capitalized("False", None)]
+    #[case::number("1", None)]
+    #[case::padded(" true", None)]
+    #[case::empty("", None)]
+    fn test_parse_zone_write_seeds_bool(#[case] value: &str, #[case] expected: Option<bool>) {
+        assert_eq!(parse_zone_write_seeds_bool(value), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::one("1", Some(1))]
+    #[case::typical("8192", Some(8192))]
+    #[case::max("4294967295", Some(u64::from(u32::MAX)))]
+    #[case::zero("0", None)]
+    #[case::above_max("4294967296", None)]
+    #[case::negative("-1", None)]
+    #[case::not_a_number("abc", None)]
+    #[case::empty("", None)]
+    fn test_parse_zone_write_seeds_rows_per_zone(
+        #[case] value: &str,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(parse_zone_write_seeds_rows_per_zone(value), expected);
+    }
 
     #[rstest::rstest]
     #[case::missing(None, "requires a cleanup policy")]

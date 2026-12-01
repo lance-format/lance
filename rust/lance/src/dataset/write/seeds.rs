@@ -98,7 +98,7 @@ impl WriteSeedHook for LanceWriteSeedHook {
 
     async fn index_rows_per_zone(&self, table: &Table) -> Result<HashMap<i32, u64>> {
         let dataset = Dataset::from_committed_table(table.clone(), self.session.clone());
-        let mut rows_per_zone = HashMap::new();
+        let mut zone_maps: HashMap<i32, Vec<(bool, Option<u64>)>> = HashMap::new();
         for index in load_all_indices(&dataset)
             .await?
             .iter()
@@ -118,20 +118,37 @@ impl WriteSeedHook for LanceWriteSeedHook {
             let Ok(details) = fetch_index_details(&dataset, &field.name, index).await else {
                 continue;
             };
-            // Only seeded indices decide a column's seed zone size; several
-            // share the finest, as the write path chooses it.
-            if let Ok(zone_map) = details.to_msg::<pbold::ZoneMapIndexDetails>()
-                && zone_map.use_seeds.unwrap_or(false)
-                && let Some(configured) = zone_map.rows_per_zone
-            {
-                rows_per_zone
+            if let Ok(zone_map) = details.to_msg::<pbold::ZoneMapIndexDetails>() {
+                zone_maps
                     .entry(field_id)
-                    .and_modify(|rows: &mut u64| *rows = (*rows).min(configured))
-                    .or_insert(configured);
+                    .or_default()
+                    .push((zone_map.use_seeds.unwrap_or(false), zone_map.rows_per_zone));
             }
         }
-        Ok(rows_per_zone)
+        Ok(zone_maps
+            .into_iter()
+            .filter_map(|(field_id, indexes)| {
+                seeded_rows_per_zone(indexes).map(|rows_per_zone| (field_id, rows_per_zone))
+            })
+            .collect())
     }
+}
+
+/// The seed zone size of one column, given each of its ZoneMap indexes as
+/// `(use_seeds, rows_per_zone)`.
+///
+/// Only seeded indexes decide a column's seed zone size: an unseeded index
+/// never reads seeds, so its zone size must not shape them. Several seeded
+/// indexes share one seed of the finest size, which serves every coarser
+/// index through whole-record reuse, as the write path chooses it. An index
+/// without `rows_per_zone` contributes nothing. `None` means no seeded index
+/// decides the size, so the configured size applies.
+fn seeded_rows_per_zone(indexes: impl IntoIterator<Item = (bool, Option<u64>)>) -> Option<u64> {
+    indexes
+        .into_iter()
+        .filter(|(use_seeds, _)| *use_seeds)
+        .filter_map(|(_, rows_per_zone)| rows_per_zone)
+        .min()
 }
 
 pub async fn collect_write_seeds(
@@ -426,6 +443,19 @@ mod tests {
     fn test_config_seed_supports_type(#[case] data_type: DataType, #[case] expected: bool) {
         let field = Field::try_from(&arrow_schema::Field::new("col", data_type, true)).unwrap();
         assert_eq!(config_seed_supports(&field), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::no_indexes(vec![], None)]
+    #[case::only_unseeded(vec![(false, Some(8))], None)]
+    #[case::two_seeded(vec![(true, Some(8)), (true, Some(16))], Some(8))]
+    #[case::seeded_and_unseeded_finer(vec![(true, Some(16)), (false, Some(8))], Some(16))]
+    #[case::seeded_without_size(vec![(true, None)], None)]
+    fn test_seeded_rows_per_zone(
+        #[case] indexes: Vec<(bool, Option<u64>)>,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(seeded_rows_per_zone(indexes), expected);
     }
 
     #[test]

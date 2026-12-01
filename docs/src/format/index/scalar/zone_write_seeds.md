@@ -9,6 +9,17 @@ fragment or index segment pruning, or build an index without rereading the colum
 This proposal defines version 1 seeds. It does not change the ZoneMap index format
 or enable version 1 writes; implementation follows separately.
 
+## Table configuration
+
+Columns with a seeded ZoneMap index (`use_seeds=true`) get the seeds that index
+requests. Other columns are seeded only when the table sets
+`lance.zone_write_seeds.enabled`, with zone size and null-position collection
+controlled by `lance.zone_write_seeds.rows_per_zone` and
+`lance.zone_write_seeds.store_null_bitmap`. These keys only choose which
+columns are seeded; the seed version follows `lance.zone_write_seeds.version`.
+See [Table Config](../../table/table_config.md) for types, defaults, and
+supported column types.
+
 ## Arrow Rust ordering
 
 Zone statistics follow [Arrow Rust ordering](https://arrow.apache.org/rust/arrow_ord/sort/fn.sort.html).
