@@ -9993,8 +9993,11 @@ async fn test_shallow_clone_ivf_rq_uses_resolved_index_directory() {
 /// each partition on its own returns, from fewer reads, and cache the
 /// partitions they load. The build may train fewer partitions than asked
 /// for so few rows; every search probes all of them.
+///
+/// IVF_PQ uses four-dimensional sub-vectors to limit quantization error
+/// across random training initializations before exact reranking.
 #[rstest]
-#[case::ivf_pq(VectorIndexParams::ivf_pq(16, 8, 4, DistanceType::L2, 2))]
+#[case::ivf_pq(VectorIndexParams::ivf_pq(16, 8, 8, DistanceType::L2, 2))]
 #[case::ivf_sq(VectorIndexParams::with_ivf_sq_params(
     DistanceType::L2,
     IvfBuildParams::new(16),
@@ -10056,8 +10059,6 @@ async fn test_request_planner_preloads_partitions(
                 .unwrap()
                 .minimum_nprobes(NUM_PARTITIONS)
                 .use_index(use_index)
-                // 4 PQ sub-vectors of random 32-dim vectors rank poorly on
-                // their own; reranking keeps the recall check meaningful.
                 .refine(5)
                 .with_row_id()
                 .project(&["id"])
