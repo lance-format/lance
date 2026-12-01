@@ -7461,6 +7461,43 @@ def test_fts_covering_projection_without_table_reads(tmp_path, cache_bytes):
         )
 
 
+@pytest.mark.parametrize("cache_bytes", [0, 16 << 20], ids=["point", "cache"])
+def test_fts_covering_scalar_value_types(tmp_path, cache_bytes):
+    rows = pa.table(
+        {
+            "text": ["red", "red red", "red red red", "red red red red"],
+            "bin": pa.array([b"", None, b"\xff\x00", b"end"], pa.binary()),
+            "large_bin": pa.array([None, b"x", b"", b"x" * 5000], pa.large_binary()),
+            "fixed": pa.array([b"aa", b"\x00\xff", None, b"bb"], pa.binary(2)),
+            "flag": pa.array([True, False, True, None]),
+            "ts": pa.array([1, None, -1, 0], pa.timestamp("ns", tz="UTC")),
+            "money": pa.array(
+                [Decimal("-1.25"), Decimal("0.00"), None, Decimal("999.50")],
+                pa.decimal128(12, 2),
+            ),
+            "signed": pa.array([-(2**63), 0, None, 2**63 - 1], pa.int64()),
+        }
+    )
+    fields = rows.column_names[1:]
+    ds = lance.write_dataset(rows, tmp_path, max_rows_per_file=2)
+    ds.create_scalar_index("text", "FTS", covering_columns=fields)
+    ds = lance.dataset(
+        tmp_path, session=lance.Session(index_cache_size_bytes=cache_bytes)
+    )
+    query = MatchQuery("red", "text")
+    # Fetch the uncovered text so the reference follows the normal ranked table read.
+    reference = ds.to_table(
+        columns=["text", *fields, "_score"], full_text_query=query, with_row_id=True
+    )
+    assert reference.num_rows == 4
+    columns = [*reversed(fields), "_score"]
+    scan = ds.scanner(columns=columns, full_text_query=query, with_row_id=True)
+    assert "FtsCoveringExec" in scan.explain_plan()
+    for _ in range(2):
+        got = scan.to_table()
+        assert got.equals(reference.select(got.column_names))
+
+
 @pytest.mark.parametrize("columns", [["absent"], ["id", "id"], ["nested"]])
 def test_fts_covering_rejects_invalid_fields(tmp_path, columns):
     ds = lance.write_dataset(
