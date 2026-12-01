@@ -4319,8 +4319,14 @@ mod tests {
     #[test]
     fn evaluates_deep_zoned_comparisons_on_a_two_mib_stack() {
         std::thread::Builder::new()
+            .name("deep-zoned-comparison".into())
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
+                // Write directly to stderr so these markers survive a test process abort.
+                use std::io::Write;
+                let phase = |stage| {
+                    writeln!(std::io::stderr(), "deep zoned comparison: {stage}").unwrap();
+                };
                 const HOUR_MICROS: i64 = 3_600_000_000;
                 const MIDNIGHT_UTC: i64 = 1_705_276_800_000_000;
                 let times = TimestampMicrosecondArray::from(vec![
@@ -4343,22 +4349,29 @@ mod tests {
                     "ev.at >= timestamp '2024-01-15 00:00:00'{}",
                     " >= (id >= 0)".repeat(253)
                 );
+                phase("parse");
                 let filter = planner.parse_filter(&sql).unwrap();
+                phase("optimize");
                 let filter = planner.optimize_expr(filter).unwrap();
                 assert!(exceeds_filter_depth(&filter, MAX_SCALAR_INDEX_DEPTH).unwrap());
 
                 let index_info = MockIndexInfoProvider::new(vec![]);
+                phase("plan filter");
                 let plan = create_filter_plan(filter, &index_info, true).unwrap();
                 assert!(plan.index_query.is_none());
-                let result = planner
+                phase("plan physical expression");
+                let physical = planner
                     .create_physical_expr(plan.refine_expr.as_ref().unwrap())
-                    .unwrap()
+                    .unwrap();
+                phase("evaluate");
+                let result = physical
                     .evaluate(&batch)
                     .unwrap()
                     .into_array(batch.num_rows())
                     .unwrap();
                 let expected = BooleanArray::from(vec![Some(false), Some(true), Some(true), None]);
                 assert_eq!(result.as_ref(), &expected);
+                phase("drop");
             })
             .unwrap()
             .join()
