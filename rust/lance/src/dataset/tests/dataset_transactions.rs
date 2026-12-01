@@ -5301,13 +5301,15 @@ mod composite {
             .await
             .unwrap();
         let version = dataset.version_id();
-        let count = |subdir: &str| match std::fs::read_dir(format!("{dir}/{subdir}")) {
-            Ok(files) => files.count(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        let file_names = |subdir: &str| match std::fs::read_dir(format!("{dir}/{subdir}")) {
+            Ok(files) => files
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => panic!("Reading {subdir}: {e}"),
         };
-        let transactions = count("_transactions");
-        let manifests = count("_versions");
+        let transactions = file_names("_transactions");
+        let manifests = file_names("_versions");
 
         for (keys, metric, mismatch) in [
             (
@@ -5392,8 +5394,8 @@ mod composite {
                 error.to_string().contains(mismatch),
                 "{keys:?} {metric:?}: {error}"
             );
-            assert_eq!(count("_transactions"), transactions);
-            assert_eq!(count("_versions"), manifests);
+            assert_eq!(file_names("_transactions"), transactions);
+            assert_eq!(file_names("_versions"), manifests);
         }
         let latest = Dataset::open(dir.as_str()).await.unwrap();
         assert_eq!(latest.version_id(), version);
