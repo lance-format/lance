@@ -59,17 +59,35 @@ mod frag_reuse_history;
 /// Apply runs on state the commit path loaded ahead of it and does no IO, so
 /// nearly every failure is a [`Self::Rejected`]: the actions do not fit the
 /// version they were applied to. Each variant holds the error the caller
-/// sees, which [`From`] hands over unchanged.
+/// sees, which [`From`] hands over unchanged, so a wrapped error keeps the
+/// [`Error`] kind it had before apply was classified, even where that kind
+/// reads oddly for the variant (an [`Error::InvalidInput`] inside
+/// [`Self::Internal`], say).
+///
+/// Only a [`Self::Rejected`] failure is eligible for replay against the
+/// version the writer read: if the set applies there, the failure is a
+/// conflict with a concurrent commit rather than a mistake in the set. The
+/// other variants say nothing about fit, so a replay could not turn them
+/// into a conflict.
 #[derive(Debug)]
 pub enum ApplyError {
     /// The actions do not fit the table state they were applied to. Applied
     /// to another version, they might.
+    ///
+    /// Also covers a set that is inconsistent in itself, whatever it is
+    /// applied to: a duplicate or unbound local token, an exhausted id
+    /// counter, a wrong child count. Replaying such a set at the read version
+    /// is harmless, since it fails there too.
     Rejected(Error),
-    /// The table uses a format or feature this version of Lance cannot
-    /// maintain.
+    /// A capability apply lacks: the table uses a format or feature this
+    /// version of Lance cannot maintain (an unknown data file or fragment
+    /// reuse history version), the set hits an overlay or covering-index
+    /// limit, or a lineage refresh would need IO.
     Unsupported(Error),
-    /// Apply was handed state its caller should have ruled out, or found the
-    /// committed table unreadable.
+    /// The caller did not supply something apply needs (the read version's
+    /// manifest, a preloaded external fragment reuse history), or committed
+    /// state apply has to decode is unreadable (the fragment reuse history,
+    /// MemWAL details, sticky feature flags, row id sequences).
     Internal(Error),
 }
 
@@ -455,6 +473,7 @@ impl<'a> ApplyState<'a> {
                 read_version_state,
                 new_version,
             )
+            // It fails only decoding the committed MemWAL details.
             .map_err(ApplyError::Internal)?;
         }
 
@@ -467,6 +486,8 @@ impl<'a> ApplyState<'a> {
         } else {
             Ok(())
         };
+        // Rejected: it fails on the schema and fragment list the set produced,
+        // promoting the blobs and deriving the feature flags they imply.
         let mut manifest = transaction
             .assemble_manifest(
                 Some(current_manifest),
@@ -493,6 +514,8 @@ impl<'a> ApplyState<'a> {
                 .verify_primary_key()
                 .map_err(ApplyError::Rejected)?;
         }
+        // Internal: it validates the committed manifest's sticky flags, which
+        // no action can change.
         inherit_sticky_feature_flags(&mut manifest, current_manifest)
             .map_err(ApplyError::Internal)?;
         apply_index_object_metadata_flag(&mut manifest, &indices);
@@ -520,6 +543,10 @@ impl<'a> ApplyState<'a> {
         }
         validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
         // Both read the final schema and config, so they come after those land.
+        // Range segments decode every inline row id sequence. On a stable row
+        // id table the ones the set supplied were decoded when they were
+        // validated, so a failure here is a committed sequence that cannot be
+        // read.
         apply_range_segments(&mut manifest, Some(current_manifest))
             .map_err(ApplyError::Internal)?;
         if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Rejected)? {
@@ -1666,11 +1693,15 @@ mod tests {
         MANAGED_BLOBS_META_KEY,
     };
     use crate::format::DataFile;
+    use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
     use crate::rowids::version::{RowDatasetVersionMeta, RowDatasetVersionSequence};
     use crate::rowids::write_row_ids;
     use crate::system_index::mem_wal::{
         CompactedSsTable, IndexCatchupProgress, MemWalIndexDetails, load_mem_wal_index_details,
         new_mem_wal_index_meta,
+    };
+    use crate::transaction::action::test_support::frag_reuse::{
+        compaction, history, ordered, recorded, survivors, table,
     };
     use crate::transaction::action::test_support::{
         added_field, any_deletion_file, apply, apply_after_reading, apply_with_indices,
@@ -3078,14 +3109,11 @@ mod tests {
 
     /// `table(3)` with a one-transition history, compacting fragment 0.
     fn compaction_onto_history(entry: impl FnOnce(&mut IndexMetadata)) -> ApplyError {
-        use crate::transaction::action::test_support::frag_reuse::{
-            compaction, history, ordered, recorded, survivors, table,
-        };
-        let mut history = history(1, Vec::new(), vec![recorded(&[7], &[8])]);
-        entry(&mut history);
+        let mut current = history(1, Vec::new(), vec![recorded(&[7], &[8])]);
+        entry(&mut current);
         try_apply_onto(
             &table(3, false),
-            vec![history],
+            vec![current],
             compaction(&[0], 0, false, Some(ordered(survivors(&[0], &[])))),
         )
     }
@@ -3165,10 +3193,6 @@ mod tests {
     )]
     #[case::transition_consuming_an_overlaid_fragment(
         || {
-            use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
-            use crate::transaction::action::test_support::frag_reuse::{
-                compaction, ordered, survivors, table,
-            };
             let mut manifest = table(3, false);
             Arc::make_mut(&mut manifest.fragments)[0].overlays.push(DataOverlayFile {
                 data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
