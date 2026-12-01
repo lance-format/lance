@@ -427,7 +427,21 @@ impl<'a> ApplyState<'a> {
         Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
         validate_index_segment_sets(&indices, &touched_index_names)?;
 
-        Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::Rejected)?;
+        Transaction::normalize_fragments(&mut fragments).map_err(|error| {
+            // The lineage carrier check covers every fragment, so it also
+            // fails on a committed fragment that lost its carrier before this
+            // set ran. That table is broken at every version; replaying the
+            // set cannot help.
+            let inherits_lost_carrier = fragments.iter().any(|fragment| {
+                fragment.validate_row_lineage_carriers().is_err()
+                    && current_manifest.fragments.contains(fragment)
+            });
+            if inherits_lost_carrier {
+                ApplyError::Internal(error)
+            } else {
+                ApplyError::Rejected(error)
+            }
+        })?;
         check_required_fields_are_stored(current_manifest, &schema, &fragments)?;
 
         // Applied once the final index list is known, so it sees exactly the
