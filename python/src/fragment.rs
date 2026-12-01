@@ -244,6 +244,20 @@ impl FileFragment {
         })
     }
 
+    /// On-disk bytes for each current-schema field, as ``(field_id, bytes)``
+    /// sorted by field id.
+    ///
+    /// Fields with no bytes in this fragment are included as ``0``. Dropped
+    /// ids and tombstoned slots are omitted. A field stored in more than one
+    /// data file is reported once, with the sizes added together.
+    fn storage_stats(&self) -> PyResult<Vec<(u32, u64)>> {
+        // Release the GIL before waiting. A Python namespace refreshes expired
+        // credentials on a worker via `Python::attach`; holding the GIL here
+        // deadlocks that refresh and the call never returns.
+        rt().block_on(None, self.fragment.storage_stats())?
+            .infer_error()
+    }
+
     #[pyo3(signature=(columns=None, with_row_address=None))]
     fn open_session(
         self_: PyRef<'_, Self>,
@@ -647,8 +661,8 @@ impl FileFragment {
     /// scan), avoiding a redundant predicate evaluation.
     fn delete_rows(&self, offsets: Vec<u32>) -> PyResult<Option<Self>> {
         let old_fragment = self.fragment.clone();
-        // The core deletion path only errors once the deletion count reaches
-        // physical_rows, so out-of-range offsets must be rejected here.
+        // The core deletion path also rejects out-of-range offsets; checking
+        // here gives a message that names the offending offset.
         let updated_fragment = rt()
             .block_on(None, async {
                 let physical_rows = old_fragment.physical_rows().await?;

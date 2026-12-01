@@ -9,7 +9,7 @@ use datafusion::execution::context::SessionContext;
 
 use lance_core::cache::{
     CacheBackend, CacheDiagnostics, CacheMetricsKind, CacheSnapshotMode, LanceCache,
-    QuickCacheBackend, QuickCacheShardPolicy,
+    QuickCacheBackend,
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -17,6 +17,9 @@ use lance_index::IndexType;
 use lance_io::object_store::ObjectStoreRegistry;
 use lance_io::spill::{LocalSpillStore, SpillStore};
 
+pub use lance_core::utils::request_planner::{
+    RequestPlannerConfig, RequestTimeModel, RequestTimeSegment,
+};
 pub use lance_index::vector::storage::{OriginLatencyClass, ResidentColumnsSetting};
 
 use crate::index::vector::ivf::v2::rabit_scan::RabitScanFactory;
@@ -27,10 +30,6 @@ use crate::session::index_caches::GlobalIndexCache;
 use lance_table_runtime::TableSession;
 
 use self::index_extension::IndexExtension;
-
-/// Automatic index caches favor one shared budget because they commonly hold
-/// a small number of large, unequal partition entries.
-const AUTOMATIC_INDEX_CACHE_SHARD_POLICY: QuickCacheShardPolicy = QuickCacheShardPolicy::Single;
 
 pub(crate) use lance_table_runtime::caches;
 pub mod index_caches;
@@ -104,6 +103,11 @@ pub struct Session {
     /// resident; see [`Self::with_index_resident_columns`].
     index_resident_columns: ResidentColumnsSetting,
 
+    /// How the IVF indexes this session opens plan the reads of the
+    /// partitions a search probes; see [`Self::with_ivf_request_planner`].
+    /// `None` reads each partition on its own.
+    ivf_request_planner: Option<RequestPlannerConfig>,
+
     /// Optional runtime strategy, rebound for each opened index.
     pub(crate) rabit_scan_factory: Option<Arc<dyn RabitScanFactory>>,
 
@@ -149,6 +153,7 @@ impl std::fmt::Debug for Session {
             )
             .field("index_origin_latency", &self.index_origin_latency)
             .field("index_resident_columns", &self.index_resident_columns)
+            .field("ivf_request_planner", &self.ivf_request_planner)
             .field("has_rabit_scan_factory", &self.rabit_scan_factory.is_some())
             .field("has_datafusion_session", &self.datafusion_session.is_some())
             .finish()
@@ -161,7 +166,7 @@ impl Session {
     /// Parameters:
     ///
     /// - ***index_cache_size***: the weighted-entry budget of the index cache,
-    ///   backed by a single-shard [`QuickCacheBackend`]. The budget is shared
+    ///   backed by a sharded [`QuickCacheBackend`]. The budget is shared
     ///   by all indices in the session and is not a process RSS limit.
     /// - ***metadata_cache_size***: the size of the metadata cache, backed by
     ///   [`QuickCacheBackend`].
@@ -308,6 +313,43 @@ impl Session {
         self.index_resident_columns
     }
 
+    /// Plan the object-store reads of IVF searches with WaRP (see
+    /// [`lance_core::utils::request_planner`]). A search that scores every
+    /// partition it probes then reads all of the uncached ones in one request,
+    /// whose byte ranges the planner groups into range reads, instead of
+    /// reading each partition on its own. Results do not depend on it; only
+    /// the number and size of the reads change. `None` (the default) reads
+    /// each partition on its own.
+    ///
+    /// It applies to IVF indexes with a flat sub-index other than IVF_RQ
+    /// (e.g. IVF_PQ, IVF_SQ and IVF_FLAT), opened after it is set.
+    /// `LANCE_IVF_REQUEST_PLANNER` set to `off` or `warp` overrides it.
+    ///
+    /// Scoring waits until the planned read finishes, and that read holds all
+    /// of a search's uncached partitions in memory at once. Concurrent
+    /// searches that miss the same partitions each read them, where loading
+    /// partitions one at a time shares one in-flight read per partition.
+    ///
+    /// ```rust
+    /// # use lance::session::{RequestPlannerConfig, Session};
+    /// let session = Session::default().with_ivf_request_planner(Some(RequestPlannerConfig {
+    ///     parallelism: 16.0,
+    ///     ..Default::default()
+    /// }));
+    /// assert_eq!(session.ivf_request_planner().unwrap().parallelism, 16.0);
+    /// ```
+    pub fn with_ivf_request_planner(mut self, config: Option<RequestPlannerConfig>) -> Self {
+        self.ivf_request_planner = config;
+        self
+    }
+
+    /// The request planner configuration of the IVF indexes this session
+    /// opens, `None` when it reads each partition on its own; see
+    /// [`Self::with_ivf_request_planner`].
+    pub fn ivf_request_planner(&self) -> Option<&RequestPlannerConfig> {
+        self.ivf_request_planner.as_ref()
+    }
+
     /// Install a runtime scan strategy for native RaBitQ indices
     /// with current plane storage, including reconstruction from cached metadata.
     /// Without a factory, queries use Lance's built-in full scan.
@@ -405,13 +447,13 @@ impl Session {
         let index_cache = Self::build_cache(
             index_cache,
             DEFAULT_INDEX_CACHE_SIZE,
-            AUTOMATIC_INDEX_CACHE_SHARD_POLICY,
+            QuickCacheBackend::with_shared_capacity,
             CacheMetricsKind::Index,
         );
         let metadata_cache = Self::build_cache(
             metadata_cache,
             DEFAULT_METADATA_CACHE_SIZE,
-            QuickCacheShardPolicy::Recommended,
+            QuickCacheBackend::with_capacity,
             CacheMetricsKind::Metadata,
         );
         let index_cache = GlobalIndexCache(index_cache);
@@ -427,6 +469,7 @@ impl Session {
             spill_store: Arc::new(LocalSpillStore::default()),
             index_origin_latency: None,
             index_resident_columns: ResidentColumnsSetting::Auto,
+            ivf_request_planner: None,
             rabit_scan_factory: None,
             datafusion_session: None,
         }
@@ -435,31 +478,15 @@ impl Session {
     fn build_cache(
         spec: CacheSpec,
         default_size: usize,
-        shard_policy: QuickCacheShardPolicy,
+        make_backend: fn(usize) -> QuickCacheBackend,
         cache_kind: CacheMetricsKind,
     ) -> LanceCache {
-        match spec {
-            CacheSpec::Default => {
-                Self::build_automatic_quick_cache(default_size, shard_policy, cache_kind)
-            }
-            CacheSpec::Size(size) => {
-                Self::build_automatic_quick_cache(size, shard_policy, cache_kind)
-            }
-            CacheSpec::Backend(backend) => {
-                LanceCache::with_backend_and_metrics_kind(backend, cache_kind)
-            }
-        }
-    }
-
-    fn build_automatic_quick_cache(
-        capacity: usize,
-        shard_policy: QuickCacheShardPolicy,
-        cache_kind: CacheMetricsKind,
-    ) -> LanceCache {
-        LanceCache::with_backend_and_metrics_kind(
-            Arc::new(QuickCacheBackend::with_shard_policy(capacity, shard_policy)),
-            cache_kind,
-        )
+        let backend: Arc<dyn CacheBackend> = match spec {
+            CacheSpec::Default => Arc::new(make_backend(default_size)),
+            CacheSpec::Size(size) => Arc::new(make_backend(size)),
+            CacheSpec::Backend(backend) => backend,
+        };
+        LanceCache::with_backend_and_metrics_kind(backend, cache_kind)
     }
 
     /// Register a new index extension.
@@ -532,6 +559,29 @@ impl Session {
 
     pub(crate) fn metadata_cache(&self) -> &GlobalMetadataCache {
         self.table_session.metadata_cache()
+    }
+
+    /// Clone this session with both caches scoped to a snapshot identity.
+    ///
+    /// Equal identities reuse entries. Distinct identities share capacity and
+    /// keep their entries separate. An unknown identity disables caching.
+    /// Scoped manifest reads require an ETag because a branch can republish a version.
+    /// All handles retain the original providers and runtime settings.
+    ///
+    /// ```
+    /// use lance::session::Session;
+    ///
+    /// let session = Session::default();
+    /// let scoped = session.with_cache_identity(Some("generation-1"));
+    /// assert!(std::sync::Arc::ptr_eq(&session.store_registry(), &scoped.store_registry()));
+    /// ```
+    pub fn with_cache_identity(&self, identity: Option<&str>) -> Self {
+        let table_session = self.table_session.with_cache_identity(identity);
+        Self {
+            index_cache: GlobalIndexCache(table_session.index_cache().clone()),
+            table_session: Arc::new(table_session),
+            ..self.clone()
+        }
     }
 
     /// Get a reference to the raw metadata cache (for use in index reconstruction).
@@ -670,14 +720,28 @@ mod tests {
     #[tokio::test]
     async fn test_cache_diagnostics_both_tiers_and_shared_namespaces() {
         let session = Session::new(4096, 0, Default::default());
-        let first = session.index_cache.0.with_key_prefix("first-dataset");
-        let second = session.index_cache.0.with_key_prefix("second-dataset");
+        let first = session.with_cache_identity(Some("first-dataset"));
+        let second = session.with_cache_identity(Some("second-dataset"));
         first
+            .table_session
+            .index_cache()
             .get_or_insert_with_key(TestKey("entry"), || async { Ok(vec![1, 2, 3]) })
             .await
             .unwrap();
-        assert!(second.get_with_key(&TestKey("entry")).await.is_none());
-        assert!(first.get_with_key(&TestKey("entry")).await.is_some());
+        assert!(
+            second
+                .index_cache
+                .get_with_key(&TestKey("entry"))
+                .await
+                .is_none()
+        );
+        let same = session.with_cache_identity(Some("first-dataset"));
+        assert!(
+            same.index_cache
+                .get_with_key(&TestKey("entry"))
+                .await
+                .is_some()
+        );
         let snapshot = session.cache_diagnostics();
         assert_eq!(
             (snapshot.index.activity.hits, snapshot.index.activity.misses),
@@ -700,6 +764,9 @@ mod tests {
         assert_eq!(index_by_type.occupancy.unwrap().types[0].num_entries, 1);
         let legacy = session.index_cache_stats().await;
         assert_eq!((legacy.hits, legacy.misses, legacy.num_entries), (1, 2, 1));
+        let unknown = session.with_cache_identity(None).cache_diagnostics();
+        assert_eq!(unknown.index.backend.enabled, Some(false));
+        assert_eq!(unknown.metadata.backend.enabled, Some(false));
     }
 
     #[cfg(feature = "metrics")]
@@ -729,21 +796,23 @@ mod tests {
                 .unwrap();
             let session = Session::new(4096, 4096, Default::default());
             runtime.block_on(async {
-                assert!(
-                    session
-                        .index_cache
-                        .0
-                        .get_with_key(&TestKey("metrics-index"))
-                        .await
-                        .is_none()
-                );
-                assert!(
-                    session
-                        .file_metadata_cache()
-                        .get_with_key(&TestKey("metrics-metadata"))
-                        .await
-                        .is_none()
-                );
+                for session in [&session, &session.with_cache_identity(None)] {
+                    assert!(
+                        session
+                            .index_cache
+                            .0
+                            .get_with_key(&TestKey("metrics-index"))
+                            .await
+                            .is_none()
+                    );
+                    assert!(
+                        session
+                            .file_metadata_cache()
+                            .get_with_key(&TestKey("metrics-metadata"))
+                            .await
+                            .is_none()
+                    );
+                }
             });
         });
 
@@ -762,7 +831,7 @@ mod tests {
                         && labels.contains(&("backend", "quick"))
                         && labels.contains(&("type", "Test"))
                         && labels.contains(&("outcome", "miss"))
-                        && matches!(value, DebugValue::Counter(1))
+                        && matches!(value, DebugValue::Counter(2))
                 }),
                 "missing exact activity labels for {cache}"
             );
@@ -839,11 +908,6 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_index_caches_use_one_shared_weight_budget() {
-        assert_eq!(
-            AUTOMATIC_INDEX_CACHE_SHARD_POLICY,
-            QuickCacheShardPolicy::Single
-        );
-
         let session = Session::new(8 << 30, 0, Default::default());
         assert_fitting_working_set_is_resident(&session, &[3, 2, 2]).await;
 

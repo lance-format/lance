@@ -230,10 +230,15 @@ class IndexScenario:
 
     def exercise_and_check(self):
         self._run(self.exercise_ops)
-        ds = self._open()
         if self.kind == VECTOR_KIND:
-            self._check_vector_prefilter(ds)
+            import lance
+
+            # Historical readers can stall on a partially indexed prefilter when
+            # the index cache is disabled. Start cold for each vector readback.
+            session = lance.Session(metadata_cache_size_bytes=0)
+            self._check_vector_prefilter(lance.dataset(self.path, session=session))
             return
+        ds = self._open()
         if self.kind == "INVERTED":
             # Differential oracle: rebuild the token -> rows map from a full (unindexed)
             # scan, then require an FTS search for a spread of sampled terms to return

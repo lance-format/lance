@@ -34,7 +34,8 @@ use datafusion_common::ScalarValue;
 use futures::stream::{FuturesUnordered, StreamExt};
 use lance_core::{Error, Result};
 use lance_select::{
-    MaskDomain, NullableIndexExprResult, NullableRowAddrMask, NullableRowAddrSet, RowSetOps,
+    IndexExprResult, MaskDomain, NullableIndexExprResult, NullableRowAddrMask, NullableRowAddrSet,
+    RowAddrMask, RowSetOps,
 };
 use tokio::sync::{OnceCell, Semaphore};
 
@@ -80,7 +81,7 @@ pub(super) async fn evaluate_expr(
     index_loader: &dyn ScalarIndexLoader,
     metrics: &dyn MetricsCollector,
     track_nulls: bool,
-) -> Result<NullableIndexExprResult> {
+) -> Result<EvaluatedIndexExpr> {
     let result = {
         let ctx = EvalContext::new(expr, track_nulls);
         eval_node(expr, &ctx, index_loader, metrics, track_nulls, false).await?
@@ -184,8 +185,8 @@ struct LeafMeta {
 }
 
 struct CseSlot {
-    native: OnceCell<Arc<NullableIndexExprResult>>,
-    row_addr: OnceCell<Arc<NullableIndexExprResult>>,
+    native: OnceCell<Arc<EvaluatedIndexExpr>>,
+    row_addr: OnceCell<Arc<EvaluatedIndexExpr>>,
 }
 
 impl CseSlot {
@@ -296,27 +297,182 @@ impl EvalContext {
     }
 }
 
+/// Keep one mask for exact subtrees until a caller needs both endpoints.
+#[derive(Clone, Debug)]
+pub(super) enum EvaluatedIndexExpr {
+    ExactOwned(NullableRowAddrMask, MaskDomain),
+    Bounds(NullableIndexExprResult),
+}
+
+impl EvaluatedIndexExpr {
+    fn from_search_result(result: SearchResult, domain: MaskDomain) -> Self {
+        match result {
+            SearchResult::Exact(mask) => {
+                Self::ExactOwned(NullableRowAddrMask::AllowList(mask), domain)
+            }
+            SearchResult::AtMost(mask) => Self::Bounds(
+                NullableIndexExprResult::at_most(NullableRowAddrMask::AllowList(mask))
+                    .with_domain(domain),
+            ),
+            SearchResult::AtLeast(mask) => Self::Bounds(
+                NullableIndexExprResult::at_least(NullableRowAddrMask::AllowList(mask))
+                    .with_domain(domain),
+            ),
+        }
+    }
+
+    fn from_nullable(result: NullableIndexExprResult) -> Self {
+        if result.is_exact() {
+            Self::ExactOwned(result.upper, result.domain)
+        } else {
+            Self::Bounds(result)
+        }
+    }
+
+    pub(super) fn into_nullable(self) -> NullableIndexExprResult {
+        match self {
+            Self::ExactOwned(mask, domain) => {
+                NullableIndexExprResult::exact(mask).with_domain(domain)
+            }
+            Self::Bounds(result) => result,
+        }
+    }
+
+    pub(super) fn drop_nulls(self) -> IndexExprResult {
+        match self {
+            Self::ExactOwned(mask, domain) => {
+                IndexExprResult::exact(mask.drop_nulls()).with_domain(domain)
+            }
+            Self::Bounds(result) => result.drop_nulls(),
+        }
+    }
+
+    pub(super) fn into_prefilter(self) -> (RowAddrMask, MaskDomain) {
+        match self {
+            Self::ExactOwned(mask, domain) => (mask.drop_nulls(), domain),
+            Self::Bounds(result) => (result.upper.drop_nulls(), result.domain),
+        }
+    }
+
+    fn domain(&self) -> MaskDomain {
+        match self {
+            Self::ExactOwned(_, domain) => *domain,
+            Self::Bounds(result) => result.domain,
+        }
+    }
+
+    fn is_exact(&self) -> bool {
+        matches!(self, Self::ExactOwned(..))
+    }
+
+    fn bounds(&self) -> (&NullableRowAddrMask, &NullableRowAddrMask) {
+        match self {
+            Self::ExactOwned(mask, _) => (mask, mask),
+            Self::Bounds(result) => (&result.lower, &result.upper),
+        }
+    }
+
+    fn combine_borrowed(
+        self,
+        rhs: &Self,
+        combine_masks: fn(NullableRowAddrMask, &NullableRowAddrMask) -> NullableRowAddrMask,
+        combine_bounds: fn(
+            NullableIndexExprResult,
+            &NullableIndexExprResult,
+        ) -> NullableIndexExprResult,
+    ) -> Self {
+        debug_assert_eq!(self.domain(), rhs.domain());
+        match (self, rhs) {
+            (Self::ExactOwned(lhs, domain), Self::ExactOwned(rhs, _)) => {
+                Self::ExactOwned(combine_masks(lhs, rhs), domain)
+            }
+            (Self::Bounds(mut lhs), Self::ExactOwned(rhs, _)) => {
+                // Keep the original exactness flag even when the bounds converge.
+                lhs.lower = combine_masks(lhs.lower, rhs);
+                lhs.upper = combine_masks(lhs.upper, rhs);
+                Self::Bounds(lhs)
+            }
+            (lhs, Self::Bounds(rhs)) => Self::Bounds(combine_bounds(lhs.into_nullable(), rhs)),
+        }
+    }
+}
+
+impl std::ops::Not for EvaluatedIndexExpr {
+    type Output = Self;
+
+    fn not(self) -> Self {
+        match self {
+            Self::ExactOwned(mask, domain) => Self::ExactOwned(!mask, domain),
+            Self::Bounds(result) => Self::Bounds(!result),
+        }
+    }
+}
+
+impl std::ops::BitAnd for EvaluatedIndexExpr {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::ExactOwned(lhs, lhs_domain), Self::ExactOwned(rhs, rhs_domain)) => {
+                debug_assert_eq!(lhs_domain, rhs_domain);
+                Self::ExactOwned(lhs & rhs, lhs_domain)
+            }
+            (lhs, rhs) => Self::Bounds(lhs.into_nullable() & rhs.into_nullable()),
+        }
+    }
+}
+
+impl std::ops::BitAnd<&Self> for EvaluatedIndexExpr {
+    type Output = Self;
+
+    fn bitand(self, rhs: &Self) -> Self {
+        self.combine_borrowed(rhs, |lhs, rhs| lhs & rhs, |lhs, rhs| lhs & rhs)
+    }
+}
+
+impl std::ops::BitOr for EvaluatedIndexExpr {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::ExactOwned(lhs, lhs_domain), Self::ExactOwned(rhs, rhs_domain)) => {
+                debug_assert_eq!(lhs_domain, rhs_domain);
+                Self::ExactOwned(lhs | rhs, lhs_domain)
+            }
+            (lhs, rhs) => Self::Bounds(lhs.into_nullable() | rhs.into_nullable()),
+        }
+    }
+}
+
+impl std::ops::BitOr<&Self> for EvaluatedIndexExpr {
+    type Output = Self;
+
+    fn bitor(self, rhs: &Self) -> Self {
+        self.combine_borrowed(rhs, |lhs, rhs| lhs | rhs, |lhs, rhs| lhs | rhs)
+    }
+}
+
 /// Evaluation value that distinguishes unique owned masks from shared CSE masks.
 enum EvalValue {
-    Owned(NullableIndexExprResult),
+    Owned(EvaluatedIndexExpr),
     Shared {
-        result: Arc<NullableIndexExprResult>,
+        result: Arc<EvaluatedIndexExpr>,
         slot_id: Option<usize>,
     },
 }
 
 impl EvalValue {
-    fn as_result(&self) -> &NullableIndexExprResult {
+    fn as_result(&self) -> &EvaluatedIndexExpr {
         match self {
             Self::Owned(res) => res,
             Self::Shared { result, .. } => result.as_ref(),
         }
     }
 
-    fn into_owned(self) -> NullableIndexExprResult {
+    fn into_owned(self) -> EvaluatedIndexExpr {
         match self {
             Self::Owned(res) => res,
-            Self::Shared { result, .. } => Arc::try_unwrap(result).unwrap_or_else(|a| (*a).clone()),
+            Self::Shared { result, .. } => Arc::unwrap_or_clone(result),
         }
     }
 
@@ -331,11 +487,8 @@ impl EvalValue {
     fn combine(
         lhs: Self,
         rhs: Self,
-        owned_op: fn(NullableIndexExprResult, NullableIndexExprResult) -> NullableIndexExprResult,
-        borrowed_op: fn(
-            NullableIndexExprResult,
-            &NullableIndexExprResult,
-        ) -> NullableIndexExprResult,
+        owned_op: fn(EvaluatedIndexExpr, EvaluatedIndexExpr) -> EvaluatedIndexExpr,
+        borrowed_op: fn(EvaluatedIndexExpr, &EvaluatedIndexExpr) -> EvaluatedIndexExpr,
     ) -> Self {
         match (lhs, rhs) {
             (Self::Owned(a), Self::Owned(b)) => Self::Owned(owned_op(a, b)),
@@ -384,27 +537,13 @@ fn mask_size_hint(mask: &NullableRowAddrMask) -> u64 {
     }
 }
 
-fn result_size_hint(res: &NullableIndexExprResult) -> u64 {
+fn result_size_hint(res: &EvaluatedIndexExpr) -> u64 {
+    let (lower, upper) = res.bounds();
     if res.is_exact() {
-        mask_size_hint(&res.lower)
+        mask_size_hint(lower)
     } else {
-        mask_size_hint(&res.lower).saturating_add(mask_size_hint(&res.upper))
+        mask_size_hint(lower).saturating_add(mask_size_hint(upper))
     }
-}
-
-fn search_result_to_nullable(result: SearchResult, domain: MaskDomain) -> NullableIndexExprResult {
-    let result = match result {
-        SearchResult::Exact(mask) => {
-            NullableIndexExprResult::exact(NullableRowAddrMask::AllowList(mask))
-        }
-        SearchResult::AtMost(mask) => {
-            NullableIndexExprResult::at_most(NullableRowAddrMask::AllowList(mask))
-        }
-        SearchResult::AtLeast(mask) => {
-            NullableIndexExprResult::at_least(NullableRowAddrMask::AllowList(mask))
-        }
-    };
-    result.with_domain(domain)
 }
 
 async fn into_row_address(
@@ -412,37 +551,41 @@ async fn into_row_address(
     ctx: &EvalContext,
     index_loader: &dyn ScalarIndexLoader,
 ) -> Result<EvalValue> {
-    if val.as_result().domain == MaskDomain::RowAddress {
+    if val.as_result().domain() == MaskDomain::RowAddress {
         return Ok(val);
     }
-    match val {
-        EvalValue::Owned(res) => Ok(EvalValue::Owned(
-            index_loader.row_id_result_to_row_addrs(res).await?,
-        )),
-        EvalValue::Shared { result, slot_id } => {
-            if let Some(id) = slot_id
-                && let Some(slot) = ctx.slots.get(id)
-            {
-                let arc = slot
-                    .row_addr
-                    .get_or_try_init(|| async {
-                        let converted = index_loader
-                            .row_id_result_to_row_addrs((*result).clone())
-                            .await?;
-                        Ok::<_, Error>(Arc::new(converted))
-                    })
-                    .await?;
-                return Ok(EvalValue::Shared {
-                    result: Arc::clone(arc),
-                    slot_id: None,
-                });
-            }
-            let owned = Arc::try_unwrap(result).unwrap_or_else(|a| (*a).clone());
-            Ok(EvalValue::Owned(
-                index_loader.row_id_result_to_row_addrs(owned).await?,
-            ))
+    let result = match val {
+        EvalValue::Shared {
+            result,
+            slot_id: Some(slot_id),
+        } => {
+            let slot = ctx.slots.get(slot_id).ok_or_else(|| {
+                Error::internal(format!(
+                    "CSE slot {slot_id} missing while translating row IDs"
+                ))
+            })?;
+            let arc = slot
+                .row_addr
+                .get_or_try_init(|| async {
+                    let converted = index_loader
+                        .row_id_result_to_row_addrs((*result).clone().into_nullable())
+                        .await?;
+                    Ok::<_, Error>(Arc::new(EvaluatedIndexExpr::from_nullable(converted)))
+                })
+                .await?;
+            return Ok(EvalValue::Shared {
+                result: Arc::clone(arc),
+                slot_id: None,
+            });
         }
-    }
+        value => value.into_owned(),
+    };
+    let converted = index_loader
+        .row_id_result_to_row_addrs(result.into_nullable())
+        .await?;
+    Ok(EvalValue::Owned(EvaluatedIndexExpr::from_nullable(
+        converted,
+    )))
 }
 
 /// Reconcile mismatched mask domains before combining two [`EvalValue`]s with
@@ -454,7 +597,7 @@ async fn reconcile_eval_domains(
     ctx: &EvalContext,
     index_loader: &dyn ScalarIndexLoader,
 ) -> Result<(EvalValue, EvalValue)> {
-    match (lhs.as_result().domain, rhs.as_result().domain) {
+    match (lhs.as_result().domain(), rhs.as_result().domain()) {
         (MaskDomain::RowId, MaskDomain::RowAddress) => {
             Ok((into_row_address(lhs, ctx, index_loader).await?, rhs))
         }
@@ -555,7 +698,7 @@ async fn eval_search(
     index_loader: &dyn ScalarIndexLoader,
     metrics: &dyn MetricsCollector,
     track_nulls: bool,
-) -> Result<NullableIndexExprResult> {
+) -> Result<EvaluatedIndexExpr> {
     let index = index_loader
         .load_index(&search.column, &search.index_name, metrics)
         .await?;
@@ -574,7 +717,10 @@ async fn eval_search(
     } else {
         MaskDomain::RowId
     };
-    Ok(search_result_to_nullable(search_result, domain))
+    Ok(EvaluatedIndexExpr::from_search_result(
+        search_result,
+        domain,
+    ))
 }
 
 fn collect_or_branches<'a>(expr: &'a ScalarIndexExpr, out: &mut Vec<&'a ScalarIndexExpr>) {
@@ -773,7 +919,7 @@ fn conjunct_priority(
     }
 }
 
-fn is_all_true(result: &NullableIndexExprResult) -> bool {
+fn is_all_true(result: &EvaluatedIndexExpr) -> bool {
     let is_unblocked_empty = |mask: &NullableRowAddrMask| {
         matches!(
             mask,
@@ -781,7 +927,8 @@ fn is_all_true(result: &NullableIndexExprResult) -> bool {
                 if set.selected_rows().is_empty() && set.null_rows().is_empty()
         )
     };
-    is_unblocked_empty(&result.lower) && is_unblocked_empty(&result.upper)
+    let (lower, upper) = result.bounds();
+    is_unblocked_empty(lower) && is_unblocked_empty(upper)
 }
 
 fn has_no_true_rows(set: &NullableRowAddrSet) -> bool {
@@ -802,13 +949,14 @@ fn is_strictly_false_everywhere(mask: &NullableRowAddrMask) -> bool {
     )
 }
 
-fn can_short_circuit_and(result: &NullableIndexExprResult, track_nulls: bool) -> bool {
+fn can_short_circuit_and(result: &EvaluatedIndexExpr, track_nulls: bool) -> bool {
+    let (lower, upper) = result.bounds();
     if track_nulls {
         // Under NOT (or evaluate_nullable), NULL rows must be preserved because
         // NOT(NULL) == NULL != TRUE and NULL & FALSE == FALSE.
-        is_strictly_false_everywhere(&result.upper) && is_strictly_false_everywhere(&result.lower)
+        is_strictly_false_everywhere(upper) && is_strictly_false_everywhere(lower)
     } else {
-        matches!(&result.upper, NullableRowAddrMask::AllowList(set) if has_no_true_rows(set))
+        matches!(upper, NullableRowAddrMask::AllowList(set) if has_no_true_rows(set))
     }
 }
 
@@ -906,12 +1054,14 @@ async fn eval_or(
             && is_all_true(current.as_result())
         {
             let is_exact = current.as_result().is_exact() && pending_recheck_count == 0;
-            let domain = current.as_result().domain;
+            let domain = current.as_result().domain();
+            let all_rows = NullableRowAddrMask::all_rows();
             return Ok(EvalValue::Owned(if is_exact {
-                NullableIndexExprResult::exact(NullableRowAddrMask::all_rows()).with_domain(domain)
+                EvaluatedIndexExpr::ExactOwned(all_rows, domain)
             } else {
-                NullableIndexExprResult::at_least(NullableRowAddrMask::all_rows())
-                    .with_domain(domain)
+                EvaluatedIndexExpr::Bounds(
+                    NullableIndexExprResult::at_least(all_rows).with_domain(domain),
+                )
             }));
         }
 
@@ -947,12 +1097,14 @@ async fn fold_and_conjunct(
     };
     if can_short_circuit_and(current.as_result(), track_nulls) {
         let is_exact = current.as_result().is_exact() && *pending_recheck_count == 0;
-        let domain = current.as_result().domain;
+        let domain = current.as_result().domain();
+        let no_rows = NullableRowAddrMask::allow_nothing();
         return Ok(Some(EvalValue::Owned(if is_exact {
-            NullableIndexExprResult::exact(NullableRowAddrMask::allow_nothing()).with_domain(domain)
+            EvaluatedIndexExpr::ExactOwned(no_rows, domain)
         } else {
-            NullableIndexExprResult::at_most(NullableRowAddrMask::allow_nothing())
-                .with_domain(domain)
+            EvaluatedIndexExpr::Bounds(
+                NullableIndexExprResult::at_most(no_rows).with_domain(domain),
+            )
         })));
     }
     *acc = Some(current);

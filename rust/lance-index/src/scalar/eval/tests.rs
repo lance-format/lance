@@ -333,10 +333,9 @@ async fn reference_eval_nullable(
             };
             Ok(l | r)
         }
-        ScalarIndexExpr::Query(search) => {
-            let res = eval_search(search, loader, metrics, track_nulls).await?;
-            Ok(res)
-        }
+        ScalarIndexExpr::Query(search) => Ok(eval_search(search, loader, metrics, track_nulls)
+            .await?
+            .into_nullable()),
     }
 }
 
@@ -992,8 +991,9 @@ async fn test_conjunct_ordering_tiers() {
     let ready_slot = ready_ctx.meta(ready_search, false).slot_id.unwrap();
     ready_ctx.slots[ready_slot]
         .native
-        .set(Arc::new(NullableIndexExprResult::exact(
+        .set(Arc::new(EvaluatedIndexExpr::ExactOwned(
             NullableRowAddrMask::allow_nothing(),
+            MaskDomain::RowAddress,
         )))
         .unwrap();
     let mut sorted_conjuncts = Vec::new();
@@ -1299,54 +1299,42 @@ async fn test_exhaustive_kleene_and_interval_equivalence() {
         NullableIndexExprResult::new(block_lo, block_hi),
     ];
 
-    let mk_shared = |arc: &Arc<NullableIndexExprResult>| EvalValue::Shared {
+    let owned =
+        |result: &NullableIndexExprResult| EvaluatedIndexExpr::from_nullable(result.clone());
+    let mk_owned = |result: &NullableIndexExprResult| EvalValue::Owned(owned(result));
+    let mk_shared = |arc: &Arc<EvaluatedIndexExpr>| EvalValue::Shared {
         result: Arc::clone(arc),
         slot_id: None,
     };
+    let into_nullable = |value: EvalValue| value.into_owned().into_nullable();
 
     for a in &shapes {
-        let shared_a = Arc::new(a.clone());
+        let shared_a = Arc::new(owned(a));
         // ptr_eq fast path
-        let self_and = mk_shared(&shared_a)
-            .bit_and(mk_shared(&shared_a))
-            .into_owned();
+        let self_and = into_nullable(mk_shared(&shared_a).bit_and(mk_shared(&shared_a)));
         assert_eq!(self_and.lower, (a.clone() & a.clone()).lower);
         assert_eq!(self_and.upper, (a.clone() & a.clone()).upper);
-        let self_or = mk_shared(&shared_a)
-            .bit_or(mk_shared(&shared_a))
-            .into_owned();
+        let self_or = into_nullable(mk_shared(&shared_a).bit_or(mk_shared(&shared_a)));
         assert_eq!(self_or.lower, (a.clone() | a.clone()).lower);
         assert_eq!(self_or.upper, (a.clone() | a.clone()).upper);
 
         for b in &shapes {
-            let shared_b = Arc::new(b.clone());
+            let shared_b = Arc::new(owned(b));
             let ref_and = a.clone() & b.clone();
             let ref_or = a.clone() | b.clone();
 
             for (got_and, got_or) in [
                 (
-                    EvalValue::Owned(a.clone())
-                        .bit_and(mk_shared(&shared_b))
-                        .into_owned(),
-                    EvalValue::Owned(a.clone())
-                        .bit_or(mk_shared(&shared_b))
-                        .into_owned(),
+                    into_nullable(mk_owned(a).bit_and(mk_shared(&shared_b))),
+                    into_nullable(mk_owned(a).bit_or(mk_shared(&shared_b))),
                 ),
                 (
-                    mk_shared(&shared_a)
-                        .bit_and(EvalValue::Owned(b.clone()))
-                        .into_owned(),
-                    mk_shared(&shared_a)
-                        .bit_or(EvalValue::Owned(b.clone()))
-                        .into_owned(),
+                    into_nullable(mk_shared(&shared_a).bit_and(mk_owned(b))),
+                    into_nullable(mk_shared(&shared_a).bit_or(mk_owned(b))),
                 ),
                 (
-                    mk_shared(&shared_a)
-                        .bit_and(mk_shared(&shared_b))
-                        .into_owned(),
-                    mk_shared(&shared_a)
-                        .bit_or(mk_shared(&shared_b))
-                        .into_owned(),
+                    into_nullable(mk_shared(&shared_a).bit_and(mk_shared(&shared_b))),
+                    into_nullable(mk_shared(&shared_a).bit_or(mk_shared(&shared_b))),
                 ),
             ] {
                 assert_eq!(got_and.lower, ref_and.lower);
