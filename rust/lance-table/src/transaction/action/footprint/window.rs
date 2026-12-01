@@ -12,12 +12,16 @@ use lance_core::datatypes::{Field, LogicalType};
 use std::cell::Cell;
 use std::collections::HashMap;
 
-/// What changed between the manifest a pending transaction read and the
-/// latest one, and the footprints of the transactions committed in between.
+/// What changed between the manifest `since` and the latest one, and the
+/// footprints of the transactions committed in between.
+///
+/// On a first attempt, `since` is the manifest the pending transaction read.
+/// On a retry, it is the previous attempt's latest manifest: the commits
+/// before it were already checked.
 ///
 /// Parts are looked up by key on demand, never by diffing the manifests.
 pub struct Window<'a> {
-    read: &'a Manifest,
+    since: &'a Manifest,
     latest: &'a Manifest,
     committed: Vec<Footprint>,
     /// How many fragments the check looked up, so a test can pin that the
@@ -26,11 +30,11 @@ pub struct Window<'a> {
 }
 
 impl<'a> Window<'a> {
-    /// The change from `read` to `latest`, made by the transactions whose
+    /// The change from `since` to `latest`, made by the transactions whose
     /// footprints are `committed`.
-    pub fn new(read: &'a Manifest, latest: &'a Manifest, committed: Vec<Footprint>) -> Self {
+    pub fn new(since: &'a Manifest, latest: &'a Manifest, committed: Vec<Footprint>) -> Self {
         Self {
-            read,
+            since,
             latest,
             committed,
             fragment_lookups: Cell::new(0),
@@ -48,23 +52,23 @@ impl<'a> Window<'a> {
         self.fragment_lookups.get()
     }
 
-    /// Whether `part` differs between the read and the latest manifest.
+    /// Whether `part` differs between the `since` and the latest manifest.
     fn changed(&self, part: &Part) -> bool {
-        let (read, latest) = (self.read, self.latest);
+        let (since, latest) = (self.since, self.latest);
         match part {
             Part::FragmentExists(id) => {
-                self.fragment(read, *id).is_some() != self.fragment(latest, *id).is_some()
+                self.fragment(since, *id).is_some() != self.fragment(latest, *id).is_some()
             }
             Part::DataFiles(id)
             | Part::Overlays(id)
             | Part::RowVersions(id)
             | Part::Deletions(id) => self.piece_changed(*id, part),
             Part::FieldData { fragment, field } => {
-                self.fragment(read, *fragment).map(|f| backing(f, *field))
+                self.fragment(since, *fragment).map(|f| backing(f, *field))
                     != self.fragment(latest, *fragment).map(|f| backing(f, *field))
             }
             Part::Cells { fragment, field } => {
-                self.fragment(read, *fragment)
+                self.fragment(since, *fragment)
                     .map(|f| (backing(f, *field), overlays_over(f, *field)))
                     != self
                         .fragment(latest, *fragment)
@@ -72,12 +76,12 @@ impl<'a> Window<'a> {
             }
             Part::IndexedFieldData { fragment, field } => {
                 let (Some(was), Some(now)) = (
-                    self.fragment(read, *fragment).map(|f| self.live(f)),
+                    self.fragment(since, *fragment).map(|f| self.live(f)),
                     self.fragment(latest, *fragment).map(|f| self.live(f)),
                 ) else {
                     return false;
                 };
-                [&read.schema, &latest.schema].into_iter().any(|schema| {
+                [&since.schema, &latest.schema].into_iter().any(|schema| {
                     schema
                         .fields_pre_order()
                         .filter(|related| field_affects_index(related.id, &[*field], schema))
@@ -85,14 +89,14 @@ impl<'a> Window<'a> {
                 })
             }
             Part::FieldExists(id) => {
-                read.schema.field_by_id(*id).is_some() != latest.schema.field_by_id(*id).is_some()
+                since.schema.field_by_id(*id).is_some() != latest.schema.field_by_id(*id).is_some()
             }
             Part::FieldDefinition(id) => {
-                read.schema.field_by_id(*id).map(definition)
+                since.schema.field_by_id(*id).map(definition)
                     != latest.schema.field_by_id(*id).map(definition)
             }
             Part::NewRowSchema => {
-                let was: HashMap<i32, &Field> = read
+                let was: HashMap<i32, &Field> = since
                     .schema
                     .fields_pre_order()
                     .map(|field| (field.id, field))
@@ -106,10 +110,10 @@ impl<'a> Window<'a> {
                     })
             }
             Part::MapEntry { map, key } => {
-                map_of(read, map).and_then(|entries| entries.get(key))
+                map_of(since, map).and_then(|entries| entries.get(key))
                     != map_of(latest, map).and_then(|entries| entries.get(key))
             }
-            Part::Map(map) => map_of(read, map) != map_of(latest, map),
+            Part::Map(map) => map_of(since, map) != map_of(latest, map),
             Part::BaseName(name) => {
                 let named = |manifest: &Manifest| {
                     manifest
@@ -117,13 +121,13 @@ impl<'a> Window<'a> {
                         .values()
                         .any(|base| base.name.as_ref() == Some(name))
                 };
-                named(read) != named(latest)
+                named(since) != named(latest)
             }
             Part::BaseLocation(path) => {
                 let located = |manifest: &Manifest| {
                     manifest.base_paths.values().any(|base| &base.path == path)
                 };
-                located(read) != located(latest)
+                located(since) != located(latest)
             }
         }
     }
@@ -156,23 +160,23 @@ impl<'a> Window<'a> {
     }
 
     /// Whether the piece of fragment `id` that `part` names differs between
-    /// the read and the latest manifest, a fragment that is there in only one
+    /// the `since` and the latest manifest, a fragment that is there in only one
     /// of them included.
     fn piece_changed(&self, id: u64, part: &Part) -> bool {
         let live = |manifest: &Manifest| {
             self.fragment(manifest, id)
                 .map(|fragment| self.live(fragment))
         };
-        let (read, latest) = (live(self.read), live(self.latest));
-        let (Some(read), Some(latest)) = (&read, &latest) else {
-            return read.is_some() != latest.is_some();
+        let (since, latest) = (live(self.since), live(self.latest));
+        let (Some(since), Some(latest)) = (&since, &latest) else {
+            return since.is_some() != latest.is_some();
         };
-        let (read, latest) = (Pieces::of(read), Pieces::of(latest));
+        let (since, latest) = (Pieces::of(since), Pieces::of(latest));
         match part {
-            Part::DataFiles(_) => read.data_files != latest.data_files,
-            Part::Overlays(_) => read.overlays != latest.overlays,
-            Part::RowVersions(_) => read.row_versions != latest.row_versions,
-            Part::Deletions(_) => read.deletions != latest.deletions,
+            Part::DataFiles(_) => since.data_files != latest.data_files,
+            Part::Overlays(_) => since.overlays != latest.overlays,
+            Part::RowVersions(_) => since.row_versions != latest.row_versions,
+            Part::Deletions(_) => since.deletions != latest.deletions,
             _ => unreachable!("{part:?} is not a piece of a fragment"),
         }
     }
@@ -257,7 +261,7 @@ impl Footprint {
             if let Some(forbid) = self
                 .forbids
                 .iter()
-                .find(|forbid| forbid.occurs_in(&theirs.did, &window.read.schema))
+                .find(|forbid| forbid.occurs_in(&theirs.did, &window.since.schema))
             {
                 return Err(forbid.describe());
             }

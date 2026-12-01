@@ -143,11 +143,11 @@ async fn classify_failed_apply(
     )
 }
 
-/// Record in `rebase` what its footprint checks need of `transactions`, which
-/// committed on top of `since`, in version order: the latest manifest. Only
-/// the manifests either side of the commits are needed, never one per
-/// version.
-pub(super) async fn record_committed_history(
+/// Load the manifest `transactions`, committed on top of `since` in version
+/// order, left as the latest, and record the window from `since` to it in
+/// `rebase`, when any of its checks compares footprints. Only the manifests
+/// either side of the commits are needed, never one per version.
+pub(super) async fn load_window(
     rebase: &mut TransactionRebase<'_>,
     dataset: &Table,
     since: Arc<Manifest>,
@@ -637,7 +637,7 @@ async fn check_commit_window<'a>(
     .await?
     .with_read_version_dataset(read_version_dataset);
     rebase.load_current_lineage(&dataset).await?;
-    record_committed_history(
+    load_window(
         &mut rebase,
         &dataset,
         checked_since.clone(),
