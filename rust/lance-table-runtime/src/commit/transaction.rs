@@ -1209,13 +1209,18 @@ async fn commit_transaction_inner(
                     hooks.index,
                 )
                 .await?;
+                // The manifest build runs the last of the structural checks on
+                // what this attempt would publish -- an index set whose
+                // segments cannot coexist, say. A refusal there is as final as
+                // the two validations below, which already clean up, so this
+                // attempt's transaction file is orphaned the same way.
                 let built = attempt_transaction.build_manifest_prepared_or_apply_error(
                     Some(dataset.manifest.as_ref()),
                     prepared,
                     transaction_file,
                     &attempt_build_config,
                     read_version_state,
-                )?;
+                );
                 // Only a rejection can come from a concurrent commit; Unsupported
                 // and Internal would recur on retry. At the read version the
                 // replay would repeat this apply.
@@ -1223,7 +1228,7 @@ async fn commit_transaction_inner(
                 // Boxed with the failed build's error so neither is held in the
                 // commit future across the await.
                 let built = match built {
-                    Err(ApplyError::Rejected { error, step })
+                    Ok(Err(ApplyError::Rejected { error, step }))
                         if dataset.manifest.version != read_version_dataset.manifest.version =>
                     {
                         Err(Box::pin(async {
@@ -1249,9 +1254,21 @@ async fn commit_transaction_inner(
                         })
                         .await)
                     }
-                    built => built.map_err(Error::from),
+                    Ok(built) => built.map_err(Error::from),
+                    Err(error) => Err(error),
                 };
-                let (manifest, mut indices) = built?;
+                let (manifest, mut indices) = match built {
+                    Ok(built) => built,
+                    Err(error) => {
+                        cleanup_transaction_file(
+                            object_store,
+                            &dataset.state.base,
+                            &current_transaction_file,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
                 finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
                 (manifest, indices)
             }
