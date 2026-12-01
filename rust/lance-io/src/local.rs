@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{ErrorKind, Read, SeekFrom};
 use std::ops::Range;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // TODO: Clean up windows/unix stuff
@@ -209,49 +212,60 @@ pub(crate) async fn join_local_io<T>(
     }
 }
 
-/// Copy `range` out of the page cache without blocking. Returns the bytes, or
-/// `None` when any part is not cached so the caller falls back to a blocking
-/// read that also reports EOF and other errors. The flag is true when the file
-/// system does not support `RWF_NOWAIT` (Linux 4.14+; not tmpfs).
-#[cfg(target_os = "linux")]
-fn read_cached(file: &File, range: &Range<usize>) -> (Option<Bytes>, bool) {
-    use std::os::fd::AsRawFd;
-    let mut buf = BytesMut::with_capacity(range.len());
-    // Safety: the capacity is reserved above and only the prefix the kernel
-    // reports as filled is ever exposed.
-    unsafe { buf.set_len(range.len()) };
-    let mut filled = 0usize;
-    while filled < range.len() {
+/// Try a page-cache read with `RWF_NOWAIT`. The blocking path handles cache
+/// misses, short reads and errors.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn read_cached(
+    file: &File,
+    range: &Range<usize>,
+    nowait_unsupported: &AtomicBool,
+) -> Option<Bytes> {
+    if nowait_unsupported.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let len = range.len();
+    let mut buf = BytesMut::with_capacity(len);
+    let mut filled = 0;
+    while filled < len {
+        let position = libc::c_long::try_from(range.start + filled).ok()?;
         let iov = libc::iovec {
-            iov_base: buf[filled..].as_mut_ptr() as *mut libc::c_void,
-            iov_len: range.len() - filled,
+            iov_base: buf.spare_capacity_mut()[filled..].as_mut_ptr().cast(),
+            iov_len: len - filled,
         };
-        // Safety: `iov` points into `buf`, which outlives the call.
-        let n = unsafe {
-            libc::preadv2(
-                file.as_raw_fd(),
-                &iov,
-                1,
-                (range.start + filled) as libc::off64_t,
-                libc::RWF_NOWAIT,
+        // Call the kernel directly to avoid a dependency on glibc 2.26.
+        // The 64-bit Linux ABI takes the entire offset in pos_l and ignores pos_h.
+        let iov_count: libc::c_long = 1;
+        let pos_high: libc::c_long = 0;
+        // SAFETY: the descriptor remains open and the iovec points into the
+        // buffer's spare capacity for the duration of the call.
+        let read = unsafe {
+            libc::syscall(
+                libc::SYS_preadv2,
+                libc::c_long::from(file.as_raw_fd()),
+                std::ptr::from_ref(&iov),
+                iov_count,
+                position,
+                pos_high,
+                libc::c_long::from(libc::RWF_NOWAIT),
             )
         };
-        if n <= 0 {
-            let unsupported = n < 0
+        if read <= 0 {
+            if read < 0
                 && matches!(
                     std::io::Error::last_os_error().raw_os_error(),
-                    Some(libc::EOPNOTSUPP) | Some(libc::EINVAL)
-                );
-            return (None, unsupported);
+                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
+                )
+            {
+                nowait_unsupported.store(true, Ordering::Relaxed);
+            }
+            return None;
         }
-        filled += n as usize;
+        filled += read as usize;
     }
-    (Some(buf.freeze()), false)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_cached(_file: &File, _range: &Range<usize>) -> (Option<Bytes>, bool) {
-    (None, true)
+    // SAFETY: the kernel initialized the entire requested range.
+    unsafe { buf.set_len(len) };
+    Some(buf.freeze())
 }
 
 /// Object reader for local file system.
@@ -270,9 +284,10 @@ pub struct LocalObjectReader {
     /// Block size, in bytes.
     block_size: usize,
 
-    /// Set once the file system answers `RWF_NOWAIT` with `EOPNOTSUPP` (tmpfs,
-    /// some network file systems), so later reads skip the probe.
-    nowait_unsupported: AtomicBool,
+    /// Shared with outstanding reads so later polls can skip the probe once
+    /// the kernel or filesystem has rejected `RWF_NOWAIT`.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    nowait_unsupported: Arc<AtomicBool>,
 
     /// IO tracker for monitoring read operations.
     io_tracker: Arc<IOTracker>,
@@ -327,7 +342,8 @@ impl LocalObjectReader {
             Ok(Box::new(Self {
                 file: Arc::new(file),
                 block_size,
-                nowait_unsupported: AtomicBool::new(false),
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                nowait_unsupported: Arc::default(),
                 size,
                 path,
                 io_tracker,
@@ -377,21 +393,16 @@ impl Reader for LocalObjectReader {
         let path = self.path.clone();
         let num_bytes = range.len() as u64;
         let range_u64 = (range.start as u64)..(range.end as u64);
-        // A page-cache hit is a memcpy, so answering it on this thread is
-        // cheaper than the blocking-pool round trip; only reads the kernel
-        // would have to wait for take that hop.
-        let cached = if self.nowait_unsupported.load(Ordering::Relaxed) {
-            None
-        } else {
-            let (bytes, unsupported) = read_cached(&file, &range);
-            if unsupported {
-                self.nowait_unsupported.store(true, Ordering::Relaxed);
-            }
-            bytes
-        };
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let nowait_unsupported = self.nowait_unsupported.clone();
 
         Box::pin(async move {
             let metrics = io_tracker.begin_io("get");
+            // Serve cache hits inline to avoid the blocking-pool handoff.
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            let cached = read_cached(&file, &range, &nowait_unsupported);
+            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+            let cached = None;
             let result = match cached {
                 Some(bytes) => Ok(bytes),
                 None => {
@@ -523,23 +534,56 @@ impl Writer for tokio::fs::File {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object_store::ObjectStore;
 
     #[tokio::test]
     async fn test_get_range_cached_and_eof() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("data.bin");
-        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&path, &data).unwrap();
-        let reader =
-            LocalObjectReader::open(&Path::from_filesystem_path(&path).unwrap(), 4096, None)
-                .await
-                .unwrap();
-        // Freshly written, so this is served from the page cache on Linux
-        // and from the blocking path elsewhere; both must return the same bytes.
-        let bytes = reader.get_range(1000..150_000).await.unwrap();
-        assert_eq!(bytes.as_ref(), &data[1000..150_000]);
+        let file_path = dir.path().join("data.bin");
+        let mut data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file_path, &data).unwrap();
+        let (store, path) = ObjectStore::from_uri(file_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let reader = store.open(&path).await.unwrap();
+
+        // Rewrite the open file after creating the future. Even a warm-cache
+        // read must observe the bytes present when the future is polled.
+        let range = 1000..150_000;
+        let read = reader.get_range(range.clone());
+        data[range.start] ^= 0xff;
+        std::fs::write(&file_path, &data).unwrap();
+        let bytes = read.await.unwrap();
+        assert_eq!(bytes[0], data[range.start], "range read ran before polling");
+        assert_eq!(bytes.as_ref(), &data[range]);
         assert!(reader.get_range(1000..1000).await.unwrap().is_empty());
-        // Past EOF must still surface the blocking path's error, not a short buffer.
-        assert!(reader.get_range(199_000..300_000).await.is_err());
+
+        let err = reader.get_range(199_000..300_000).await.unwrap_err();
+        let object_store::Error::Generic { store, source } = err else {
+            panic!("expected a local filesystem error, got {err:?}");
+        };
+        assert_eq!(store, "LocalFileSystem");
+        assert_eq!(
+            source.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    async fn test_get_range_above_4_gib() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let offset = (1usize << 32) + 17;
+        file.as_file().write_all_at(b"low", 17).unwrap();
+        file.as_file().write_all_at(b"high", offset as u64).unwrap();
+        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let reader = store.open(&path).await.unwrap();
+
+        assert_eq!(
+            reader.get_range(offset..offset + 4).await.unwrap().as_ref(),
+            b"high"
+        );
     }
 }
