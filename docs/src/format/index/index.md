@@ -110,6 +110,9 @@ Index segments are created and updated through a transactional process:
      (see [Local fragment aliases](#local-fragment-aliases)).
    - `index_details`: Index-specific configuration and parameters
    - `version`: The format version of this index type
+   - `index_feature_flags`: The capabilities a client needs to use this segment that are
+     independent of its version. Zero unless the writer used such a capability
+     (see [Index feature flags](#index-feature-flags)).
    - See the full protobuf definition in [table.proto](https://github.com/lance-format/lance/blob/main/protos/table.proto).
 
 3. **Commit the transaction**: Write a new manifest that includes the new index segment
@@ -135,8 +138,96 @@ Before using an index segment, engines must verify they support it:
    skip this index segment. This allows index formats to evolve over time while
    maintaining backwards compatibility.
 
+3. **Check the feature flags**: The `index_feature_flags` field in `IndexMetadata` is a
+   bitmap of capabilities the segment requires that are independent of its version. If
+   the engine does not recognize every set bit, it should skip this index segment. See
+   [Index feature flags](#index-feature-flags).
+
 When an engine cannot use an index segment, it should fall back to scanning the
 fragments that would have been covered by that segment.
+
+### Index feature flags
+
+`IndexMetadata.index_feature_flags` (field 15) is a 64-bit word declaring the
+capabilities a client must implement to use that one segment. It is the segment-level
+counterpart of the manifest's `reader_feature_flags` and `writer_feature_flags`, and it
+is checked *in addition to* `index_version`, never instead of it.
+
+Zero, the default, means the segment requires nothing beyond its `index_details` type and
+its `index_version`. That is what every segment written before this field existed
+requires, so an absent field and a zero field are the same statement.
+
+**No bits are defined yet.** Every bit position is reserved.
+
+#### Why a word rather than a version bump
+
+`index_version` orders the successive forms of one index type. Expressing a capability as
+a version bump therefore orders it against every other change to that type, and every
+later version inherits it. Two capabilities that have nothing to do with each other end
+up ranked, and a segment cannot carry the second without also carrying the first.
+
+Two capabilities already in the format show the cost:
+
+- The [PCA pre-transform](vector/index.md#pca-pre-transform) is optional within a vector
+  index. It took its own `index_version` (4) purely so that readers without PCA support
+  skip the segment, which also pulled in the row-address domain that version 3
+  introduced. An `IVF_RQ` segment cannot declare "carries a PCA model" without also
+  declaring "uses row addresses".
+- The row-id to row-address migration is one cross-cutting change to what a segment's
+  payload means, but it raised the `index_version` of each built-in scalar index
+  separately and at a different number per type: 1 for B-tree, bitmap, and n-gram, 2 for
+  [label list](scalar/label_list.md), already in effect at 0 for zone maps and bloom
+  filters. Nothing in the metadata ties those numbers together.
+
+A flag states one capability on one segment, orthogonally to the version and shared
+across index types.
+
+#### Client rules
+
+A client that does not recognize every set bit of a segment's `index_feature_flags`:
+
+- must not answer queries from the segment;
+- must not rewrite, merge, or remap it;
+- must not extend its `fragment_bitmap`.
+
+It may carry the segment forward unchanged, and it may drop the segment. A reader that
+skips a segment falls back to scanning the fragments that segment covers, exactly as for
+an unsupported `index_version`.
+
+A client that does recognize every set bit must preserve the word on any segment it
+carries forward. A new segment does not inherit the word from the segments it was built
+from: its writer declares what the segment it actually wrote requires.
+
+One word covers both use and maintenance, rather than the manifest's split into a reader
+and a writer word. A client cannot tell whether an unrecognized bit constrains only
+writers without already knowing that bit, so a bit that matters only to maintenance still
+costs unaware readers a scan fallback. The split would only pay off for a client that
+could act on it, and no client that lacks the bit can.
+
+#### Manifest fence
+
+A nonzero `index_feature_flags` on any retained segment requires
+`FLAG_INDEX_FEATURE_FLAGS` (`2^24`) in both the `reader_feature_flags` and the
+`writer_feature_flags` of every manifest that retains it, set in the commit that first
+stores the value. Both bits are cleared once no retained segment declares flags. The bit
+is not sticky: it follows the segments, so a derived snapshot, including a clone or a
+restore, recomputes it from the segments that snapshot retains.
+
+The fence exists because the field is additive: a client written before it ignores an
+unknown proto field, so it would use a segment whose requirements it cannot honor and
+return wrong results with no error. The manifest bit is the only thing such a client
+does check. A client without the bit therefore refuses the whole table, while a client
+with the bit refuses only the individual segments whose declared flags it does not
+recognize.
+
+Setting a segment-level flag raises a table's reader requirements, so every
+`index_feature_flags` bit ships default-off: no default setting produces it, and
+maintenance operations such as compaction, optimize, and incremental indexing preserve a
+segment's existing form rather than introducing a flag on a table that does not already
+carry one. Turning a bit on by default is a breaking change.
+
+`FLAG_INDEX_FEATURE_FLAGS` is reserved. Readers and writers reject it until they check
+the segment-level word.
 
 ### Covering-field contracts
 
@@ -238,6 +329,10 @@ The `IndexMetadata` message contains important information about the index segme
   (see [Local fragment aliases](#local-fragment-aliases)).
 - `index_details`: a protobuf `Any` message that contains index-specific details, such as index type,
   parameters, and storage format. This allows different index types to store their own metadata.
+- `index_feature_flags`: capabilities required to use this segment that are independent of
+  its `index_version`. Zero means the segment requires nothing beyond its details type and
+  version. A client that does not recognize every set bit must skip the segment
+  (see [Index feature flags](#index-feature-flags)).
 
 <details>
   <summary>Full protobuf definitions</summary>
