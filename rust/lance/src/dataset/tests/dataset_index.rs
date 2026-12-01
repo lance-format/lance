@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod composition;
+mod total_hits;
 
 #[path = "dataset_index_json_recovery.rs"]
 mod json_recovery;
