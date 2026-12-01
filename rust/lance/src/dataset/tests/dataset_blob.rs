@@ -5463,3 +5463,76 @@ async fn test_blob_v2_metadata_update_rejects_binary_in_map() {
     assert!(!value.is_blob_v2());
     assert!(!value.metadata.contains_key(ARROW_EXT_NAME_KEY));
 }
+
+/// Compaction copies inline blob payloads into the new data files, with or
+/// without Managed Blobs. It must read them with planned, coalesced reads, not
+/// one storage request per row.
+#[rstest]
+#[case::managed(true)]
+#[case::unmanaged(false)]
+#[tokio::test]
+async fn test_compaction_reads_inline_blob_payloads_in_batches(#[case] managed: bool) {
+    const FRAGMENTS: usize = 2;
+    const ROWS_PER_FRAGMENT: usize = 64;
+    const PAYLOAD_SIZE: usize = 16;
+
+    let dataset_dir = TempStrDir::default();
+    let payload = |row: usize| vec![row as u8; PAYLOAD_SIZE];
+    let metadata = if managed {
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())])
+    } else {
+        HashMap::new()
+    };
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![blob_field("blob", true)],
+        metadata,
+    ));
+    for fragment in 0..FRAGMENTS {
+        let mut blobs = BlobArrayBuilder::new(ROWS_PER_FRAGMENT);
+        for row in 0..ROWS_PER_FRAGMENT {
+            blobs
+                .push_bytes(payload(fragment * ROWS_PER_FRAGMENT + row))
+                .unwrap();
+        }
+        let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+            &dataset_dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                mode: if fragment == 0 {
+                    WriteMode::Create
+                } else {
+                    WriteMode::Append
+                },
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let mut dataset = Dataset::open(&dataset_dir).await.unwrap();
+    assert_eq!(dataset.manifest.fragments.len(), FRAGMENTS);
+
+    let _ = dataset.table_state.object_store.io_stats_incremental();
+    crate::dataset::optimize::compact_files(&mut dataset, Default::default(), None)
+        .await
+        .unwrap();
+    let stats = dataset.table_state.object_store.io_stats_incremental();
+    assert_eq!(dataset.manifest.fragments.len(), 1);
+    assert!(
+        stats.read_iops < ROWS_PER_FRAGMENT as u64,
+        "expected coalesced payload reads, got {} read requests for {} rows",
+        stats.read_iops,
+        FRAGMENTS * ROWS_PER_FRAGMENT
+    );
+
+    let mut scanner = dataset.scan();
+    scanner.blob_handling(BlobHandling::AllBinary);
+    let batch = scanner.try_into_batch().await.unwrap();
+    let values = batch["blob"].as_binary::<i64>();
+    assert_eq!(values.len(), FRAGMENTS * ROWS_PER_FRAGMENT);
+    for (row, value) in values.iter().enumerate() {
+        assert_eq!(value.unwrap(), payload(row).as_slice());
+    }
+}
