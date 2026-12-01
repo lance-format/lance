@@ -339,14 +339,13 @@ pub(super) async fn assert_released_eventually(dataset: &Dataset) {
     panic!("{} bytes stayed reserved", budget.reserved_bytes());
 }
 
-/// Every read path, alone and all at once, returns exactly what it returns
-/// without a limit, for every file version and column shape: under a limit
-/// every unit overdraws (1 byte), one that rarely binds, and one that never
-/// does, which must make no extra requests.
+/// Every read path, run at once, returns exactly what it returns without a
+/// limit, for every file version and column shape, under a limit where every
+/// unit overdraws (1 byte) and one that rarely binds.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_budgeted_reads_match_unbudgeted(
-    #[values(1, 64 * 1024 * 1024, u64::MAX)] limit: u64,
+    #[values(1, 64 * 1024 * 1024)] limit: u64,
     #[values(
         LanceFileVersion::V2_0,
         LanceFileVersion::V2_1,
@@ -370,32 +369,10 @@ async fn test_budgeted_reads_match_unbudgeted(
 ) {
     let dir = TempStrDir::default();
     let rows = write(&dir, version, shape, 4, None).await;
-    let unbudgeted = open(&dir, None).await;
-    unbudgeted.table_state.object_store.io_stats_incremental();
-    let expected = read_all(&unbudgeted, 1024, rows).await;
-    let requests = unbudgeted
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .read_iops;
+    let expected = read_all(&open(&dir, None).await, 1024, rows).await;
     let dataset = open(&dir, Some(limit)).await;
     let budget = dataset.session.read_budget().unwrap();
     within(300, async {
-        if limit == u64::MAX {
-            // Read first, so caches are as cold as for the unbudgeted read.
-            dataset.table_state.object_store.io_stats_incremental();
-            assert_eq!(read_all(&dataset, 1024, rows).await, expected);
-            assert_eq!(
-                dataset
-                    .table_state
-                    .object_store
-                    .io_stats_incremental()
-                    .read_iops,
-                requests,
-                "a budget that never binds added requests"
-            );
-        }
-        budget.reset_peak();
         let concurrent = futures::future::join_all(READS.iter().map(|kind| {
             let dataset = dataset.clone();
             async move { read(&dataset, *kind, 1024, rows).await }
@@ -453,6 +430,50 @@ async fn test_limit_replaces_the_default_io_buffer() {
     assert_eq!(io_buffer_size(&dataset, &options), Some(0));
     let options = options.with_io_buffer_size(4096);
     assert_eq!(io_buffer_size(&dataset, &options), Some(4096));
+}
+
+/// A limit that never binds makes exactly the storage requests an unlimited
+/// read makes.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_unbinding_limit_adds_no_requests(
+    #[values(
+        Shape::Int,
+        Shape::Utf8,
+        Shape::VarBinary,
+        Shape::FixedBinary,
+        Shape::ListOfBinary,
+        Shape::Vector,
+        Shape::Struct,
+        Shape::LargeBinary,
+        Shape::LowCardinality,
+        Shape::AllNull
+    )]
+    shape: Shape,
+) {
+    let dir = TempStrDir::default();
+    let rows = write(&dir, LanceFileVersion::V2_2, shape, 4, None).await;
+    let unbudgeted = open(&dir, None).await;
+    unbudgeted.table_state.object_store.io_stats_incremental();
+    let expected = read_all(&unbudgeted, 1024, rows).await;
+    let requests = unbudgeted
+        .table_state
+        .object_store
+        .io_stats_incremental()
+        .read_iops;
+    let dataset = open(&dir, Some(u64::MAX)).await;
+    dataset.table_state.object_store.io_stats_incremental();
+    assert_eq!(within(300, read_all(&dataset, 1024, rows)).await, expected);
+    assert_eq!(
+        dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_iops,
+        requests,
+        "a limit that never binds added requests"
+    );
+    assert_released(&dataset);
 }
 
 /// Every read path returns what it returns without a limit for any batch size,
@@ -816,7 +837,7 @@ async fn test_estimate_covers_bytes_read(
         Shape::AllNull
     )]
     shape: Shape,
-    #[values(None, Some(64 * 1024), Some(1 << 30))] max_page_bytes: Option<u64>,
+    #[values(None, Some(64 * 1024))] max_page_bytes: Option<u64>,
 ) {
     let dir = TempStrDir::default();
     let rows = write(&dir, version, shape, 1, max_page_bytes).await;

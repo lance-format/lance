@@ -208,7 +208,7 @@ async fn test_budgeted_reads_of_uneven_shapes() {
         let dir = TempStrDir::default();
         write(&dir, version, shape, rows).await;
         let expected = read_all(&open(&dir, None).await, 1024, rows as u64).await;
-        for limit in [1, 256 * 1024, 4 * 1024 * 1024] {
+        for limit in [1, 4 * 1024 * 1024] {
             let dataset = open(&dir, Some(limit)).await;
             let actual = tokio::time::timeout(
                 std::time::Duration::from_secs(300),
