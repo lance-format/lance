@@ -120,8 +120,9 @@ async fn open(uri: &str, uuid: Uuid, session: Session) -> (Dataset, Arc<dyn Vect
     let dataset = DatasetBuilder::from_uri(uri)
         .with_session(Arc::new(session))
         .with_store_params(ObjectStoreParams {
-            // Keep physical ranges for separate code columns distinguishable.
-            block_size: Some(1),
+            // Fit both manifest and data-file footers while limiting the
+            // scheduler's coalescing gap for the physical I/O assertions.
+            block_size: Some(lance_file::reader::FOOTER_LEN),
             ..Default::default()
         })
         .load()
