@@ -727,7 +727,6 @@ fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> bool {
             let right = right.metadata(None);
             left.rotation_type == right.rotation_type
                 && left.code_dim == right.code_dim
-                && left.input_dim == right.input_dim
                 && left.num_bits == right.num_bits
                 && left.packed == right.packed
                 && left.query_estimator == right.query_estimator

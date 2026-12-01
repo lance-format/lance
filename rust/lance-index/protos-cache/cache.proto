@@ -242,6 +242,4 @@ message RabitPartitionHeader {
   optional bytes fast_rotation_signs = 5;
   // Estimator the RabitQ storage uses at query time (residual vs raw query).
   RabitQueryEstimator query_estimator = 6;
-  // Original width when rotation requires zero-padding to code_dim.
-  optional uint32 input_dim = 7;
 }

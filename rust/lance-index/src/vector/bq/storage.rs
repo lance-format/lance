@@ -331,9 +331,6 @@ pub struct RabitQuantizationMetadata {
     pub rotation_type: RQRotationType,
     #[serde(default)]
     pub code_dim: u32,
-    /// Input width before rotation. Omitted when the input already spans whole code bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_dim: Option<u32>,
     pub num_bits: u8,
     pub packed: bool,
     #[serde(default = "default_query_estimator_compat")]
@@ -352,19 +349,12 @@ impl RabitQuantizationMetadata {
         }
     }
 
-    /// Logical width of a vector passed to the quantizer.
-    pub fn input_dim(&self) -> usize {
-        self.input_dim
-            .map_or_else(|| self.rotated_dim(), |dim| dim as usize)
-    }
-
     pub(super) fn validate_dimensions(&self) -> Result<()> {
-        let input_dim = self.input_dim();
-        let code_dim = self.rotated_dim();
-        super::validate_rq_dimension(input_dim)?;
-        if input_dim.next_multiple_of(8) != code_dim {
+        let dim = self.rotated_dim();
+        super::validate_rq_dimension(dim)?;
+        if !dim.is_multiple_of(8) {
             return Err(Error::invalid_input(format!(
-                "RabitQ code dimension must be the input dimension rounded up to a multiple of 8, got input_dim={input_dim}, code_dim={code_dim}"
+                "RabitQ rotated dimension must be a multiple of 8, got {dim}"
             )));
         }
         Ok(())
@@ -3551,8 +3541,6 @@ mod tests {
     fn test_query_rotation_matches_explicit_padding(#[case] rotation: RQRotationType) {
         let rq = RabitQuantizer::new_with_rotation::<Float32Type>(5, 13, rotation);
         let metadata = rq.metadata(None);
-        let mut aligned = metadata.clone();
-        aligned.input_dim = None;
         // A nonzero last component catches kernels that ignore a partial byte.
         let query = Float32Array::from_iter_values((0..13).map(|i| (i as f32 - 4.0) / 8.0));
         let centroid = Float32Array::from_iter_values((0..13).map(|i| (i as f32 + 1.0) / 4.0));
@@ -3571,7 +3559,7 @@ mod tests {
                 residual.then_some(&centroid as &dyn Array),
                 &mut got,
             );
-            aligned.rotate_vector_with_residual_into(
+            metadata.rotate_vector_with_residual_into(
                 &padded_query,
                 residual.then_some(&padded_centroid as &dyn Array),
                 &mut expected,
@@ -3936,30 +3924,6 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::dimension_smaller_than_previous_byte(8)]
-    #[case::dimension_larger_than_code(17)]
-    #[case::zero(0)]
-    fn test_reject_mismatched_input_dim(#[case] input_dim: u32) {
-        let mut metadata = make_test_metadata(16);
-        metadata.input_dim = Some(input_dim);
-        let err = metadata.validate_for_build().unwrap_err();
-        assert!(matches!(err, Error::InvalidInput { .. }));
-        assert!(err.to_string().contains("dimension"), "{err}");
-    }
-
-    #[test]
-    fn test_input_dim_is_only_serialized_when_padded() {
-        for (input_dim, expected) in [(16, None), (11, Some(11))] {
-            let metadata = make_test_metadata(input_dim);
-            let json = serde_json::to_value(&metadata).unwrap();
-            assert_eq!(json.get("input_dim").map(|v| v.as_u64().unwrap()), expected);
-            let decoded: RabitQuantizationMetadata = serde_json::from_value(json).unwrap();
-            assert_eq!(decoded.input_dim(), input_dim);
-            assert_eq!(decoded.rotated_dim(), 16);
-        }
-    }
-
     #[test]
     fn test_rabit_metadata_defaults_old_indexes_to_residual_query() {
         let metadata: RabitQuantizationMetadata = serde_json::from_str(
@@ -4136,7 +4100,7 @@ mod tests {
             fast_rotation_signs: None,
             rotation_type: RQRotationType::Matrix,
             code_dim: code_dim as u32,
-            input_dim: None,
+
             num_bits: 2,
             packed: false,
             query_estimator: RabitQueryEstimator::RawQuery,
@@ -4263,7 +4227,7 @@ mod tests {
                         fast_rotation_signs: None,
                         rotation_type: RQRotationType::Matrix,
                         code_dim: code_dim as u32,
-                        input_dim: None,
+
                         num_bits,
                         packed: false,
                         query_estimator: RabitQueryEstimator::RawQuery,
@@ -4428,7 +4392,7 @@ mod tests {
             fast_rotation_signs: None,
             rotation_type: RQRotationType::Matrix,
             code_dim: code_dim as u32,
-            input_dim: None,
+
             num_bits: 2,
             packed: false,
             query_estimator: RabitQueryEstimator::RawQuery,
@@ -4610,7 +4574,7 @@ mod tests {
             fast_rotation_signs: None,
             rotation_type: RQRotationType::Matrix,
             code_dim: code_dim as u32,
-            input_dim: None,
+
             num_bits,
             packed: false,
             query_estimator: RabitQueryEstimator::RawQuery,
@@ -4815,7 +4779,7 @@ mod tests {
             fast_rotation_signs: None,
             rotation_type: RQRotationType::Matrix,
             code_dim: code_dim as u32,
-            input_dim: None,
+
             num_bits,
             packed: false,
             query_estimator: RabitQueryEstimator::RawQuery,
@@ -4900,7 +4864,7 @@ mod tests {
             fast_rotation_signs: None,
             rotation_type: RQRotationType::Matrix,
             code_dim: code_dim as u32,
-            input_dim: None,
+
             num_bits,
             packed: false,
             query_estimator: RabitQueryEstimator::RawQuery,
@@ -5402,7 +5366,7 @@ mod tests {
             fast_rotation_signs: None,
             rotation_type: RQRotationType::Matrix,
             code_dim: code_dim as u32,
-            input_dim: None,
+
             num_bits: 1,
             packed: false,
             query_estimator: RabitQueryEstimator::RawQuery,
@@ -5437,7 +5401,7 @@ mod tests {
             fast_rotation_signs: None,
             rotation_type: RQRotationType::Matrix,
             code_dim: code_dim as u32,
-            input_dim: None,
+
             num_bits: 2,
             packed: false,
             query_estimator: RabitQueryEstimator::RawQuery,

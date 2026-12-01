@@ -14,10 +14,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use lance_file::reader::FileReaderOptions;
-use lance_index::pb::VectorIndexDetails;
-use lance_index::pb::VectorMetricType;
 use lance_index::pb::index::Implementation;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
+use lance_index::pb::{PaddedRabitIndexDetails, VectorIndexDetails, VectorMetricType};
 use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, pb};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Reader;
@@ -88,10 +87,33 @@ enum CompressionDetailsJson {
 /// `built_target` is the vectors per partition the build settled on, which
 /// `params` may not carry: an index built from a partition count or centroids
 /// records the size they gave. A target in `params` wins.
+#[cfg(test)]
 pub fn vector_index_details(
     params: &VectorIndexParams,
     built_target: Option<usize>,
 ) -> prost_types::Any {
+    encode_vector_details(build_vector_details(params, built_target), false)
+}
+
+/// Write padded RQ under a distinct manifest identity so older readers fall back to flat search.
+pub(crate) fn vector_index_details_for_column(
+    dataset: &Dataset,
+    column: &str,
+    params: &VectorIndexParams,
+    built_target: Option<usize>,
+) -> Result<prost_types::Any> {
+    let padded = matches!(params.stages.last(), Some(StageParams::RQ(_)))
+        && !super::utils::get_vector_dim(dataset.schema(), column)?.is_multiple_of(8);
+    Ok(encode_vector_details(
+        build_vector_details(params, built_target),
+        padded,
+    ))
+}
+
+fn build_vector_details(
+    params: &VectorIndexParams,
+    built_target: Option<usize>,
+) -> VectorIndexDetails {
     let metric_type = match params.metric_type {
         lance_linalg::distance::DistanceType::L2 => VectorMetricType::L2,
         lance_linalg::distance::DistanceType::Cosine => VectorMetricType::Cosine,
@@ -164,14 +186,24 @@ pub fn vector_index_details(
 
     let compression = compression.or(Some(Compression::Flat(FlatCompression {})));
 
-    let details = VectorIndexDetails {
+    VectorIndexDetails {
         metric_type: metric_type.into(),
         target_partition_size,
         hnsw_index_config,
         compression,
         runtime_hints,
-    };
-    prost_types::Any::from_msg(&details).unwrap()
+    }
+}
+
+fn encode_vector_details(details: VectorIndexDetails, padded: bool) -> prost_types::Any {
+    if padded {
+        prost_types::Any::from_msg(&PaddedRabitIndexDetails {
+            vector: Some(details),
+        })
+        .unwrap()
+    } else {
+        prost_types::Any::from_msg(&details).unwrap()
+    }
 }
 
 pub fn vector_index_details_default() -> prost_types::Any {
@@ -354,12 +386,19 @@ pub(in crate::index) fn recorded_vector_metric(
         .map(DistanceType::from)
 }
 
-pub(in crate::index) fn is_vector_details_type(type_url: &str) -> bool {
+pub(crate) fn is_vector_details_type(type_url: &str) -> bool {
     type_url.rsplit_once('/').is_some_and(|(_, name)| {
         name.eq_ignore_ascii_case("lance.index.pb.VectorIndexDetails")
             // MemWAL flush briefly used this pre-pb package name.
             || name.eq_ignore_ascii_case("lance.index.VectorIndexDetails")
     }) || is_legacy_vector_details_marker(type_url)
+        || is_padded_rabit_details(type_url)
+}
+
+fn is_padded_rabit_details(type_url: &str) -> bool {
+    type_url.rsplit_once('/').is_some_and(|(_, name)| {
+        name.eq_ignore_ascii_case("lance.index.pb.PaddedRabitIndexDetails")
+    })
 }
 
 fn is_legacy_vector_details_marker(type_url: &str) -> bool {
@@ -368,9 +407,22 @@ fn is_legacy_vector_details_marker(type_url: &str) -> bool {
         .is_some_and(|(_, name)| name.eq_ignore_ascii_case("lance.table.VectorIndexDetails"))
 }
 
-pub(in crate::index) fn decode_vector_details(
+pub(crate) fn decode_vector_details(
     details: &prost_types::Any,
 ) -> Result<Option<VectorIndexDetails>> {
+    if is_padded_rabit_details(&details.type_url) {
+        let wrapper = PaddedRabitIndexDetails::decode(details.value.as_slice())
+            .map_err(|e| Error::index(format!("Invalid padded RQ manifest details: {e}")))?;
+        let vector = wrapper
+            .vector
+            .ok_or_else(|| Error::index("Missing padded RQ vector details"))?;
+        if !matches!(vector.compression, Some(Compression::Rq(_))) {
+            return Err(Error::index(
+                "Padded RQ vector details must specify RQ compression",
+            ));
+        }
+        return Ok(Some(vector));
+    }
     if !is_vector_details_type(&details.type_url) {
         return Err(Error::index(format!(
             "Unrecognized vector details type {}",
@@ -401,7 +453,9 @@ pub fn needs_vector_details_inference(
     match &index.index_details {
         Some(d) => {
             is_legacy_vector_details_marker(&d.type_url)
-                || (is_vector_details_type(&d.type_url) && d.value.is_empty())
+                || (d.value.is_empty()
+                    && is_vector_details_type(&d.type_url)
+                    && !is_padded_rabit_details(&d.type_url))
         }
         None => index.fields.first().is_some_and(|&field_id| {
             schema
@@ -570,7 +624,7 @@ pub async fn infer_vector_index_details(
         }
         _ => {
             // v0.2+/v0.3: read lance file schema metadata
-            convert_v3_metadata_to_details(dataset, &file_dir).await
+            convert_v3_metadata_to_details(dataset, index, &file_dir).await
         }
     }
 }
@@ -610,6 +664,7 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
 
 async fn convert_v3_metadata_to_details(
     dataset: &Dataset,
+    index: &IndexMetadata,
     file_dir: &object_store::path::Path,
 ) -> Result<prost_types::Any> {
     use lance_index::INDEX_AUXILIARY_FILE_NAME;
@@ -686,6 +741,7 @@ async fn convert_v3_metadata_to_details(
     // file under STORAGE_METADATA_KEY (a JSON-encoded Vec<String>, one entry
     // per partition; all entries currently share the same metadata so we read
     // the first).
+    let mut padded = false;
     let compression = match compression_kind {
         CompressionKind::Flat => Some(Compression::Flat(FlatCompression {})),
         CompressionKind::Pq | CompressionKind::Sq | CompressionKind::Rq => {
@@ -720,6 +776,14 @@ async fn convert_v3_metadata_to_details(
                 }
                 CompressionKind::Rq => {
                     let rq: RabitQuantizationMetadata = serde_json::from_str(first)?;
+                    if let Some(field) = index
+                        .keyed_field()
+                        .and_then(|id| dataset.schema().field_by_id(id))
+                    {
+                        let dim = super::utils::infer_vector_dim(&field.data_type())?;
+                        padded =
+                            !dim.is_multiple_of(8) && rq.rotated_dim() == dim.next_multiple_of(8);
+                    }
                     let rotation_type = match rq.rotation_type {
                         lance_index::vector::bq::RQRotationType::Fast => {
                             rabit_quantization::RotationType::Fast
@@ -745,7 +809,7 @@ async fn convert_v3_metadata_to_details(
         compression,
         runtime_hints: Default::default(),
     };
-    Ok(prost_types::Any::from_msg(&details).unwrap())
+    Ok(encode_vector_details(details, padded))
 }
 
 enum CompressionKind {

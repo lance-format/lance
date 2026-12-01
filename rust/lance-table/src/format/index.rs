@@ -178,7 +178,8 @@ impl IndexDetailsType {
                 }
                 "lance.table.vectorindexdetails"
                 | "lance.index.vectorindexdetails"
-                | "lance.index.pb.vectorindexdetails" => Vector,
+                | "lance.index.pb.vectorindexdetails"
+                | "lance.index.pb.paddedrabitindexdetails" => Vector,
                 _ => return None,
             },
         )

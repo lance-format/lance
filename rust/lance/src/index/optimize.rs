@@ -128,7 +128,7 @@ use super::segment::{
     segment_has_merge_primitive, segment_has_minhashlsh_details, segment_has_vector_details,
     unsupported_index_version, validate_segment_metadata,
 };
-use super::vector::details::{vector_index_details, vector_params_from_details};
+use super::vector::details::{vector_index_details_for_column, vector_params_from_details};
 use super::vector::ivf::{
     IVFIndex as LegacyIvfIndex, VectorSegmentCompatibility, optimize_vector_indices,
     select_steady_state_rebalance, vector_segment_compatibility,
@@ -1222,10 +1222,12 @@ async fn train_model_segment(
         covering_fields: Vec::new(),
         dataset_version: dataset.manifest.version,
         fragment_bitmap: Some(RoaringBitmap::new()),
-        index_details: Some(Arc::new(vector_index_details(
+        index_details: Some(Arc::new(vector_index_details_for_column(
+            dataset,
+            field_path,
             params,
             built.target_partition_size,
-        ))),
+        )?)),
         index_version: params.index_type().version(),
         created_at: Some(Utc::now()),
         base_id: None,

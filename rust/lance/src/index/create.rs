@@ -18,7 +18,7 @@ use crate::{
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
         memory_progress::{ObservedBuild, index_type_label},
         scalar::{build_bitmap_index_segment, build_scalar_index},
-        vector::details::{vector_index_details, vector_index_details_default},
+        vector::details::{vector_index_details_default, vector_index_details_for_column},
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
             build_empty_vector_index, build_filtered_vector_index, build_vector_index,
@@ -665,7 +665,9 @@ impl<'a> CreateIndexBuilder<'a> {
                     (files, None)
                 };
                 CreatedIndex {
-                    index_details: vector_index_details(vec_params, built_target),
+                    index_details: vector_index_details_for_column(
+                        self.dataset, column, vec_params, built_target,
+                    )?,
                     index_version,
                     files: table_files_to_index(files),
                 }
@@ -1253,6 +1255,7 @@ mod tests {
 
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
+    use crate::index::vector::details::vector_index_details;
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::covering;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
@@ -5695,7 +5698,10 @@ mod tests {
     #[case::ivf_rq(IndexType::IvfRq)]
     #[case::ivf_hnsw_rq(IndexType::IvfHnswRq)]
     #[tokio::test]
-    async fn test_create_index_ivf_rq_preserves_index_version(#[case] index_type: IndexType) {
+    async fn test_create_index_ivf_rq_preserves_index_version(
+        #[case] index_type: IndexType,
+        #[values(16, 17)] dim: u32,
+    ) {
         let tmpdir = TempStrDir::default();
         let dataset_uri = format!("file://{}", tmpdir.as_str());
 
@@ -5703,7 +5709,7 @@ mod tests {
             .col("id", lance_datagen::array::step::<Int32Type>())
             .col(
                 "vector",
-                lance_datagen::array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(16)),
+                lance_datagen::array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(dim)),
             )
             .into_reader_rows(
                 lance_datagen::RowCount::from(128),
@@ -5731,6 +5737,15 @@ mod tests {
         let loaded = dataset.load_indices_by_name(&committed.name).await.unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].index_version, index_type.version());
+        let expected_type = if dim == 16 {
+            "lance.index.pb.VectorIndexDetails"
+        } else {
+            "lance.index.pb.PaddedRabitIndexDetails"
+        };
+        let details = loaded[0].index_details.as_ref().unwrap();
+        assert_eq!(details.type_url.rsplit('/').next(), Some(expected_type));
+        let restored = crate::index::vector::details::vector_params_from_details(details).unwrap();
+        assert_eq!(restored.index_type(), index_type);
     }
 
     #[tokio::test]

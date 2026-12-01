@@ -134,6 +134,39 @@ pub struct RQBuildParams {
     pub rotation: Option<RabitQuantizationMetadata>,
 }
 
+/// Transient SDK model. The index itself obtains its input width from the IVF centroids.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RabitRotationModel {
+    #[serde(flatten)]
+    pub rotation: RabitQuantizationMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_dim: Option<u32>,
+}
+
+impl RabitRotationModel {
+    pub fn new(rotation: RabitQuantizationMetadata, input_dim: u32) -> Self {
+        let input_dim = (input_dim as usize != rotation.rotated_dim()).then_some(input_dim);
+        Self {
+            rotation,
+            input_dim,
+        }
+    }
+
+    /// Return the requested width after checking its relation to the stored rotation.
+    pub fn input_dim(&self) -> Result<usize> {
+        let width = self
+            .input_dim
+            .map_or_else(|| self.rotation.rotated_dim(), |d| d as usize);
+        validate_rq_dimension(width)?;
+        if width.next_multiple_of(8) != self.rotation.rotated_dim() {
+            return Err(Error::invalid_input(
+                "RQ model input width does not match its rotation",
+            ));
+        }
+        Ok(width)
+    }
+}
+
 /// Check that the input and byte-aligned rotation widths fit an Arrow FixedSizeList.
 pub fn validate_rq_dimension(dim: usize) -> Result<()> {
     if dim == 0 || dim.div_ceil(8) > i32::MAX as usize / 8 {

@@ -36,7 +36,7 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
+use lance_index::pb::vector_index_details::Compression;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::inverted::DOC_INDEX_COL;
 use lance_index::vector::warp::DEFAULT_WARP_NPROBE;
@@ -421,14 +421,14 @@ impl Scanner {
                         .index_details
                         .as_ref()
                         .ok_or_else(unsupported_index)?;
-                    let details = raw_details
-                        .to_msg::<VectorIndexDetails>()
+                    let details = crate::index::vector::details::decode_vector_details(raw_details)
                         .map_err(|error| {
                             Error::index(format!(
                                 "invalid vector index details for segment {}: {error}",
                                 segment.uuid
                             ))
-                        })?;
+                        })?
+                        .ok_or_else(unsupported_index)?;
                     match &details.compression {
                         Some(Compression::Rq(_)) if details.hnsw_index_config.is_none() => {}
                         Some(Compression::Sq(sq)) => {

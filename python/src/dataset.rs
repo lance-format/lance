@@ -20,7 +20,7 @@ use datafusion_common::ScalarValue;
 use futures::{StreamExt, TryFutureExt};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::bq::RQBuildParams;
-use lance_index::vector::bq::storage::RabitQuantizationMetadata;
+use lance_index::vector::bq::RabitRotationModel;
 use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
@@ -4949,9 +4949,12 @@ fn prepare_vector_index_params(
 
         if let Some(r) = kwargs.get_item("rabitq_model")? {
             let json: String = r.extract()?;
-            let meta: RabitQuantizationMetadata = serde_json::from_str(&json)
+            let model: RabitRotationModel = serde_json::from_str(&json)
                 .map_err(|e| PyValueError::new_err(format!("Invalid rabitq_model JSON: {e}")))?;
-            rq_params.rotation = Some(meta);
+            model
+                .input_dim()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            rq_params.rotation = Some(model.rotation);
         };
 
         if let Some(version) = kwargs.get_item("index_file_version")? {

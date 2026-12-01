@@ -393,8 +393,11 @@ pub fn build_rq_model(dimension: usize, num_bits: u8, dtype: &str) -> PyResult<S
             return Err(PyValueError::new_err(format!("unsupported dtype: {other}")));
         }
     };
-    serde_json::to_string(&quantizer.metadata(None))
-        .map_err(|e| PyValueError::new_err(format!("failed to serialize RQ model: {e}")))
+    serde_json::to_string(&lance_index::vector::bq::RabitRotationModel::new(
+        quantizer.metadata(None),
+        dimension as u32,
+    ))
+    .map_err(|e| PyValueError::new_err(format!("failed to serialize RQ model: {e}")))
 }
 
 #[allow(clippy::too_many_arguments)]

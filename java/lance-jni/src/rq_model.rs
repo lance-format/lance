@@ -8,9 +8,8 @@ use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jbyte, jbyteArray, jint, jintArray};
 use lance_index::vector::bq::builder::RabitQuantizer;
-use lance_index::vector::bq::storage::RabitQuantizationMetadata;
 use lance_index::vector::bq::{
-    RQBuildParams, RQRotationType, validate_rq_dimension, validate_rq_num_bits,
+    RQBuildParams, RQRotationType, RabitRotationModel, validate_rq_dimension, validate_rq_num_bits,
 };
 use lance_index::vector::quantizer::Quantization;
 
@@ -22,7 +21,7 @@ pub(crate) fn extract_rq_build_params(env: &mut JNIEnv, rq_obj: JObject) -> Resu
     let rotation_type = extract_rq_rotation_type(env, &rq_obj)?;
     let rotation = env.get_optional_from_method(&rq_obj, "getModel", |env, model| {
         let bytes = env.get_vec_u8_from_method(&model, "toBytes")?;
-        parse_rq_model(&bytes)
+        parse_rq_model(&bytes).map(|model| model.rotation)
     })?;
     Ok(RQBuildParams {
         num_bits,
@@ -44,18 +43,19 @@ fn extract_rq_rotation_type(env: &mut JNIEnv, rq_obj: &JObject) -> Result<RQRota
         .map_err(|e| Error::input_error(e.to_string()))
 }
 
-pub(crate) fn parse_rq_model(bytes: &[u8]) -> Result<RabitQuantizationMetadata> {
-    let mut model: RabitQuantizationMetadata = serde_json::from_slice(bytes)
+pub(crate) fn parse_rq_model(bytes: &[u8]) -> Result<RabitRotationModel> {
+    let mut model: RabitRotationModel = serde_json::from_slice(bytes)
         .map_err(|e| Error::input_error(format!("Invalid RQ model: {e}")))?;
-    if model.rotation_type != RQRotationType::Fast {
+    model.input_dim()?;
+    if model.rotation.rotation_type != RQRotationType::Fast {
         return Err(Error::input_error(format!(
             "RQ model rotation type {:?} cannot be restored from serialized bytes; expected Fast",
-            model.rotation_type
+            model.rotation.rotation_type
         )));
     }
-    model.validate_for_build()?;
-    model.packed = false;
-    model.rotate_mat_position = None;
+    model.rotation.validate_for_build()?;
+    model.rotation.packed = false;
+    model.rotation.rotate_mat_position = None;
     Ok(model)
 }
 
@@ -79,7 +79,9 @@ fn inner_build<'local>(
     num_bits: jbyte,
 ) -> Result<JByteArray<'local>> {
     validate_rq_dimension(usize::try_from(dimension).map_err(|_| {
-        Error::input_error(format!("IVF_RQ dimension must be positive, got {dimension}"))
+        Error::input_error(format!(
+            "IVF_RQ dimension must be positive, got {dimension}"
+        ))
     })?)?;
     validate_rq_num_bits(num_bits as u8)?;
     let quantizer = RabitQuantizer::new_with_rotation::<Float32Type>(
@@ -87,7 +89,10 @@ fn inner_build<'local>(
         dimension,
         RQRotationType::Fast,
     );
-    let bytes = serde_json::to_vec(&quantizer.metadata(None))?;
+    let bytes = serde_json::to_vec(&RabitRotationModel::new(
+        quantizer.metadata(None),
+        dimension as u32,
+    ))?;
     Ok(env.byte_array_from_slice(&bytes)?)
 }
 
@@ -114,7 +119,7 @@ fn inner_inspect<'local>(
     env.set_int_array_region(
         &result,
         0,
-        &[model.input_dim() as jint, model.num_bits as jint],
+        &[model.input_dim()? as jint, model.rotation.num_bits as jint],
     )?;
     Ok(result)
 }

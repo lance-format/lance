@@ -328,7 +328,12 @@ impl IndexType {
             | Self::IvfHnswPq
             | Self::IvfHnswFlat
             | Self::IvfRq
-            | Self::IvfHnswRq => url.ends_with("VectorIndexDetails"),
+            | Self::IvfHnswRq => {
+                url.ends_with("VectorIndexDetails")
+                    || url.rsplit_once('/').is_some_and(|(_, name)| {
+                        name.eq_ignore_ascii_case("lance.index.pb.PaddedRabitIndexDetails")
+                    })
+            }
         }
     }
 }
