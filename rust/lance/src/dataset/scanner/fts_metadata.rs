@@ -12,6 +12,7 @@ use futures::{FutureExt, TryStreamExt, future::BoxFuture};
 use lance_arrow::iter_str_array;
 use lance_core::ROW_ID;
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::tokio::spawn_cpu;
 use lance_datafusion::exec::execute_plan_with_context;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::inverted::DocumentGranularity;
@@ -111,6 +112,7 @@ impl Scanner {
             terms.extend(try_collect_query_tokens(&leaf.terms, &mut tokenizer)?);
         }
 
+        let terms = Arc::new(terms);
         let mut scope = self.clone();
         scope.full_text_query = None;
         scope.ordering = None;
@@ -134,7 +136,7 @@ impl Scanner {
     async fn count_lexical_rows(
         &self,
         column: &str,
-        terms: &BTreeSet<String>,
+        terms: &Arc<BTreeSet<String>>,
         mut tokenizer: Box<dyn LanceTokenizer>,
         segments: &[IndexMetadata],
         mode: TrackTotalHits,
@@ -279,7 +281,7 @@ impl Scanner {
     async fn count_flat_terms(
         &self,
         column: &str,
-        terms: &BTreeSet<String>,
+        terms: &Arc<BTreeSet<String>>,
         tokenizer: &mut Box<dyn LanceTokenizer>,
         fragments: &RoaringBitmap,
         budget: u64,
@@ -308,24 +310,176 @@ impl Scanner {
             let texts = batch
                 .column_by_name(column)
                 .ok_or_else(|| Error::internal("missing lexical residual text"))?;
-            for text in iter_str_array(texts.as_ref()).flatten() {
-                if text_bytes >= 64 * 1024 {
+            for (row, text) in iter_str_array(texts.as_ref()).enumerate() {
+                let Some(text) = text else { continue };
+                if text_bytes >= TEXT_WORK_BYTES {
                     tokio::task::yield_now().await;
                     text_bytes = 0;
                 }
                 text_bytes = text_bytes.saturating_add(text.len().max(1));
-                let mut tokens = tokenizer.token_stream_for_doc(text);
-                while let Some(token) = tokens.try_next().map_err(Error::invalid_input)? {
-                    if terms.contains(&token.text) {
-                        count += 1;
-                        break;
-                    }
-                }
+                let matched = if text.len() >= TEXT_WORK_BYTES {
+                    large_document_matches(
+                        texts.slice(row, 1),
+                        terms.clone(),
+                        tokenizer.box_clone(),
+                    )
+                    .await?
+                } else {
+                    matches_terms(tokenizer.as_mut(), text, terms, || false)?
+                };
+                count += u64::from(matched);
                 if count == budget {
                     return Ok(count);
                 }
             }
         }
         Ok(count)
+    }
+}
+
+const TEXT_WORK_BYTES: usize = 64 * 1024;
+
+fn matches_terms(
+    tokenizer: &mut dyn LanceTokenizer,
+    text: &str,
+    terms: &BTreeSet<String>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<bool> {
+    let mut tokens = tokenizer.token_stream_for_doc(text);
+    let mut examined = 0usize;
+    while let Some(token) = tokens.try_next().map_err(Error::invalid_input)? {
+        if terms.contains(&token.text) {
+            return Ok(true);
+        }
+        examined += 1;
+        if examined.is_multiple_of(256) && cancelled() {
+            break;
+        }
+    }
+    Ok(false)
+}
+
+async fn large_document_matches(
+    text: arrow_array::ArrayRef,
+    terms: Arc<BTreeSet<String>>,
+    tokenizer: Box<dyn LanceTokenizer>,
+) -> Result<bool> {
+    // The queued job has no strong references to the input. A running job sees
+    // the last query-side owner disappear when the awaiting stream is dropped.
+    let document = Arc::new((text, terms, tokenizer));
+    let pending = Arc::downgrade(&document);
+    let result = spawn_cpu(move || {
+        let Some(document) = pending.upgrade() else {
+            return Ok(false);
+        };
+        let (text, terms, tokenizer) = document.as_ref();
+        let text = iter_str_array(text.as_ref())
+            .next()
+            .flatten()
+            .expect("one non-null document");
+        matches_terms(tokenizer.box_clone().as_mut(), text, terms, || {
+            Arc::strong_count(&document) == 1
+        })
+    })
+    .await;
+    drop(document);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, StringArray};
+    use lance_core::utils::tempfile::TempStrDir;
+    use lance_datafusion::exec::{get_session_context, get_task_context};
+    use lance_tokenizer::BoxTokenStream;
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Debug, Clone)]
+    struct AbortOnFirstDocument {
+        tokenizer: Box<dyn LanceTokenizer>,
+        abort: Arc<OnceLock<tokio::task::AbortHandle>>,
+        documents: Arc<AtomicUsize>,
+    }
+
+    impl LanceTokenizer for AbortOnFirstDocument {
+        fn token_stream_for_doc<'a>(&'a mut self, text: &'a str) -> BoxTokenStream<'a> {
+            if self.documents.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.abort.get().unwrap().abort();
+            }
+            self.tokenizer.token_stream_for_doc(text)
+        }
+        fn token_stream_for_search<'a>(&'a mut self, query: &'a str) -> BoxTokenStream<'a> {
+            self.tokenizer.token_stream_for_search(query)
+        }
+        fn box_clone(&self) -> Box<dyn LanceTokenizer> {
+            Box::new(self.clone())
+        }
+        fn doc_type(&self) -> DocType {
+            DocType::Text
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn flat_count_cancellation_interrupts_a_ready_text_batch() {
+        let dir = TempStrDir::default();
+        let docs = 256;
+        let array = StringArray::from_iter_values(std::iter::repeat_n("filler ".repeat(256), docs));
+        let batch = RecordBatch::try_from_iter([("text", Arc::new(array) as ArrayRef)]).unwrap();
+        let ds = crate::Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &dir,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut scanner = ds.scan();
+        scanner.batch_size(docs);
+        let opts = scanner.execution_options();
+        let context = get_task_context(&get_session_context(&opts), &opts).unwrap();
+        let fragments = ds.fragments().iter().map(|f| f.id as u32).collect();
+        let documents = Arc::new(AtomicUsize::new(0));
+        let abort = Arc::new(OnceLock::new());
+        let mut tokenizer: Box<dyn LanceTokenizer> = Box::new(AbortOnFirstDocument {
+            tokenizer: default_text_tokenizer(),
+            documents: documents.clone(),
+            abort: abort.clone(),
+        });
+        let count = tokio::spawn(async move {
+            scanner
+                .count_flat_terms(
+                    "text",
+                    &Arc::new(BTreeSet::from(["absent".to_owned()])),
+                    &mut tokenizer,
+                    &fragments,
+                    u64::MAX,
+                    context,
+                )
+                .await
+        });
+        abort.set(count.abort_handle()).unwrap();
+        assert!(count.await.unwrap_err().is_cancelled());
+        assert!((1..docs).contains(&documents.load(Ordering::Relaxed)));
+    }
+    #[test]
+    fn oversized_tokenization_stops_at_a_token_checkpoint() {
+        let mut tokenizer = default_text_tokenizer();
+        let mut checks = 0;
+        let matches = matches_terms(
+            tokenizer.as_mut(),
+            &format!("{}needle", "filler ".repeat(4096)),
+            &BTreeSet::from(["needle".to_owned()]),
+            || {
+                checks += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(checks, 1);
+        assert!(!matches);
     }
 }
