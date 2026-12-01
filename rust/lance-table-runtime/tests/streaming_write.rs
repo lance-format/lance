@@ -273,6 +273,43 @@ async fn publish_overlay_and_extend_deletions(#[case] max_inline_bytes: usize) {
     assert_eq!(values(&taken), &[12, 10]);
 }
 
+#[tokio::test]
+async fn extend_deletions_rejects_offsets_outside_fragment() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let batch = record_batch!(("value", Int32, [0, 1, 2])).unwrap();
+    let table = InsertBuilder::new(uri)
+        .with_params(&WriteParams::default())
+        .execute_stream(batch_stream(batch))
+        .await
+        .unwrap();
+    let fragment = &table.get_fragments()[0];
+
+    // `u32::MAX` is what a negative Java `int` offset becomes in the JNI binding.
+    for offsets in [vec![3], vec![0, 5], vec![u32::MAX]] {
+        let err = fragment
+            .clone()
+            .extend_deletions(offsets.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("out of range"),
+            "{offsets:?}: {err}"
+        );
+    }
+
+    let staged = fragment
+        .clone()
+        .extend_deletions([2])
+        .await
+        .unwrap()
+        .unwrap();
+    let deletion = staged.metadata().deletion_file.as_ref().unwrap();
+    assert_eq!(deletion.num_deleted_rows, Some(1));
+    let whole = fragment.clone().extend_deletions([0, 1, 2]).await.unwrap();
+    assert!(whole.is_none());
+}
+
 #[derive(Debug)]
 struct TestSeed {
     key: &'static str,

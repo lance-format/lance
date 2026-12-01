@@ -1001,6 +1001,9 @@ impl InvertedIndex {
             );
         }
         self.aggregate_corpus_stats().await?;
+        for part in &self.partitions {
+            part.docs.prewarm().await?;
+        }
         let diagnostics = self.prewarm_readiness_diagnostics(with_position).await;
         if !diagnostics.fully_resident() {
             if best_effort {

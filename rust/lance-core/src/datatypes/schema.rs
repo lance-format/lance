@@ -607,7 +607,8 @@ impl Schema {
     fn do_intersection(&self, other: &Self, ignore_types: bool) -> Result<Self> {
         let mut candidates: Vec<Field> = vec![];
         for field in other.fields.iter() {
-            if let Some(candidate_field) = self.field(&field.name) {
+            // Schema fields carry literal root names, not field paths.
+            if let Some(candidate_field) = self.fields.iter().find(|f| f.name == field.name) {
                 candidates.push(candidate_field.do_intersection(field, ignore_types)?);
             }
         }
@@ -701,7 +702,7 @@ impl Schema {
                 )));
             }
 
-            if let Some(self_field) = self.field(&field.name) {
+            if let Some(self_field) = self.fields.iter().find(|f| f.name == field.name) {
                 new_fields.push(self_field.project_by_field(field, on_type_mismatch)?);
             } else if matches!(on_missing, OnMissing::Error) {
                 return Err(Error::schema(format!("Field {} not found", field.name)));
@@ -1530,7 +1531,12 @@ impl Projection {
                 }
                 ROW_CREATED_AT_VERSION => projection.with_row_created_at_version = true,
                 name => {
-                    if projection.base_schema().field(name).is_none() {
+                    if !projection
+                        .base_schema()
+                        .fields
+                        .iter()
+                        .any(|f| f.name == name)
+                    {
                         return Err(Error::invalid_input(format!(
                             "Column '{name}' not found in schema"
                         )));
@@ -1695,7 +1701,32 @@ impl Projection {
 
     /// Creates a new projection that is the intersection of this projection and another
     pub fn intersect(mut self, other: &Self) -> Self {
-        self.field_ids = HashSet::from_iter(self.field_ids.intersection(&other.field_ids).copied());
+        // Nested projections include their ancestors. Two sibling paths share
+        // a struct ID even when they have no projected value in common.
+        fn retain_paths(field: &Field, common: &mut HashSet<i32>) -> bool {
+            if field.is_leaf() || field.logical_type.is_map() || field.is_blob() {
+                return common.contains(&field.id);
+            }
+            let mut has_child = false;
+            for child in &field.children {
+                has_child |= retain_paths(child, common);
+            }
+            if has_child {
+                common.insert(field.id);
+            } else {
+                common.remove(&field.id);
+            }
+            has_child
+        }
+
+        self.field_ids.retain(|id| other.field_ids.contains(id));
+        if !self.field_ids.is_empty() {
+            for field in &self.base.schema().fields {
+                if !field.is_leaf() {
+                    retain_paths(field, &mut self.field_ids);
+                }
+            }
+        }
         self.with_row_id = self.with_row_id && other.with_row_id;
         self.with_row_addr = self.with_row_addr && other.with_row_addr;
         self.with_row_last_updated_at_version =
@@ -2919,9 +2950,80 @@ mod tests {
     }
 
     #[test]
-    fn test_intersection() {
+    fn projection_intersection_retains_only_shared_paths() {
+        let group = ArrowField::new_struct(
+            "group",
+            vec![
+                ArrowField::new("a", DataType::Utf8, true),
+                ArrowField::new("b", DataType::Utf8, true),
+                ArrowField::new("c", DataType::Utf8, true),
+            ],
+            true,
+        );
+        let schema = ArrowSchema::new(vec![ArrowField::new_struct("s", vec![group], true)]);
+        let schema = Arc::new(Schema::try_from(&schema).unwrap());
+        let project = |cols: &[&str]| {
+            Projection::empty(schema.clone())
+                .union_columns(cols, OnMissing::Error)
+                .unwrap()
+        };
+
+        let left = project(&["s.group.a", "s.group.b"]).with_row_id();
+        let disjoint = left.clone().intersect(&project(&["s.group.c"]));
+        assert!(disjoint.is_empty());
+        let right = project(&["s.group.b", "s.group.c"]).with_row_id();
+        let common = left.intersect(&right);
+        assert!(common.with_row_id);
+        assert_eq!(common.field_ids, project(&["s.group.b"]).field_ids);
+    }
+
+    #[rstest]
+    #[case::plain("plain")]
+    #[case::embedded_backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    fn test_project_by_schema_preserves_literal_names(#[case] name: &str) {
+        // Keep a sibling that would match if the literal name "`a`" were unquoted.
         let arrow_schema = ArrowSchema::new(vec![
             ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new(name, DataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        schema.validate_writable().unwrap();
+
+        // These names work through path-based APIs when properly escaped.
+        let path = format_field_path(&[name]);
+        assert_eq!(schema.field(&path).unwrap().name, name);
+        assert_eq!(schema.project(&[path]).unwrap().fields[0].name, name);
+
+        let actual = schema
+            .project_by_schema(&arrow_schema, OnMissing::Error, OnTypeMismatch::Error)
+            .unwrap();
+
+        assert_eq!(ArrowSchema::from(&actual), arrow_schema);
+    }
+
+    #[test]
+    fn test_projection_from_schema_preserves_literal_names() {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int64, false),
+            ArrowField::new("`a`", DataType::Int32, false),
+            ArrowField::new("a`b", DataType::Utf8, false),
+            ArrowField::new("`_rowaddr`", DataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let projection = Projection::from_schema(Arc::new(schema.clone()), &schema).unwrap();
+        assert_eq!(projection.to_arrow_schema(), arrow_schema);
+        assert!(!projection.with_row_addr);
+    }
+
+    #[rstest]
+    #[case::plain("plain")]
+    #[case::backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    fn test_intersection(#[case] name: &str) {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int64, false),
+            ArrowField::new(name, DataType::Int32, false),
             ArrowField::new(
                 "b",
                 DataType::Struct(ArrowFields::from(vec![
@@ -2934,6 +3036,8 @@ mod tests {
             ArrowField::new("c", DataType::Float64, false),
         ]);
         let schema = Schema::try_from(&arrow_schema).unwrap();
+        assert_eq!(schema.intersection(&schema).unwrap(), schema);
+        assert_eq!(schema.intersection_ignore_types(&schema).unwrap(), schema);
 
         let arrow_schema = ArrowSchema::new(vec![
             ArrowField::new(
