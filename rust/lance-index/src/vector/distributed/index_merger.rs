@@ -31,6 +31,7 @@ use crate::vector::bq::transform::{
 use crate::vector::bq::validate_rq_num_bits;
 use crate::vector::flat::index::FlatMetadata;
 use crate::vector::ivf::storage::{IVF_METADATA_KEY, IvfModel as IvfStorageModel};
+use crate::vector::pca::PCA_METADATA_KEY;
 use crate::vector::pq::storage::{PQ_METADATA_KEY, ProductQuantizationMetadata, transpose};
 use crate::vector::quantizer::QuantizerMetadata;
 use crate::vector::sq::storage::{SQ_METADATA_KEY, ScalarQuantizationMetadata};
@@ -1044,12 +1045,22 @@ async fn merge_partial_vector_auxiliary_files_inner(
         let nlist = lengths.len();
 
         let mut current_centroids = ivf_centroids_from_proto(&pb_ivf)?;
-        if current_centroids.is_none() {
-            if !idx_reader_checked {
-                idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+        let is_rq = matches!(
+            detected_index_type,
+            Some(SupportedIvfIndexType::IvfRq | SupportedIvfIndexType::IvfHnswRq)
+        );
+        if !idx_reader_checked && (is_rq || current_centroids.is_none()) {
+            idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+        }
+        if let Some(root) = idx_reader.as_ref() {
+            // Rewriting index.idx would discard its projection matrix and mean.
+            if is_rq && root.schema().metadata.contains_key(PCA_METADATA_KEY) {
+                return Err(Error::not_supported(format!(
+                    "Distributed RQ merge does not support PCA in source shard {idx} ({idx_path})"
+                )));
             }
-            if let Some(idx_reader) = idx_reader.as_ref()
-                && let Some(index_ivf) = try_read_ivf_proto(idx_reader).await?
+            if current_centroids.is_none()
+                && let Some(index_ivf) = try_read_ivf_proto(root).await?
             {
                 current_centroids = ivf_centroids_from_proto(&index_ivf)?;
             }
@@ -1250,14 +1261,8 @@ async fn merge_partial_vector_auxiliary_files_inner(
                             "Distributed RQ merge: source shard {idx} has a different rotation matrix than the first shard; {RQ_SHARED_ROTATION_HINT}"
                         )));
                     }
-                }
-                if rq_meta.is_none() {
-                    rq_meta = Some(rq_meta_parsed.clone());
-                }
-                if v2w_opt.is_none() {
-                    let w =
-                        init_writer_for_rq(object_store, &aux_out, dt, &rq_meta_parsed, fv).await?;
-                    v2w_opt = Some(w);
+                } else {
+                    rq_meta = Some(rq_meta_parsed);
                 }
             }
             SupportedIvfIndexType::IvfPq => {
@@ -1607,6 +1612,12 @@ async fn merge_partial_vector_auxiliary_files_inner(
 
     // Write rows grouped by partition across all shards to ensure contiguous ranges per partition
 
+    // Check every shard's geometry and pre-transform before creating RQ output.
+    if let Some(rq) = &rq_meta {
+        let dt = distance_type.ok_or_else(|| Error::index("Missing RQ distance type"))?;
+        let fv = format_version.unwrap_or(ConcreteFileVersion::V2_0);
+        v2w_opt = Some(init_writer_for_rq(object_store, &aux_out, dt, rq, fv).await?);
+    }
     if v2w_opt.is_none() {
         return Err(Error::index(
             "Failed to initialize unified writer".to_string(),
@@ -1813,6 +1824,7 @@ mod tests {
     use crate::vector::bq::RQRotationType;
     use crate::vector::bq::storage::{RABIT_BLOCKED_EX_CODE_COLUMN, RabitQueryEstimator};
     use crate::vector::bq::transform::{EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN};
+    use crate::vector::pca::{PcaModel, PcaParams, encode_pca_model};
     lance_testing::define_stage_event_progress!(
         RecordingProgress,
         IndexBuildProgress,
@@ -2980,8 +2992,11 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::later_shard_uses_pca(true)]
     #[tokio::test]
-    async fn test_merge_ivf_rq_success() {
+    async fn test_merge_ivf_rq(#[case] pca_on_second_shard: bool) {
         let object_store = ObjectStore::memory();
         let index_dir = Path::from("index/uuid_rq");
 
@@ -3025,16 +3040,45 @@ mod tests {
         .await
         .unwrap();
 
-        merge_partial_vector_auxiliary_files(
+        if pca_on_second_shard {
+            let path = partial1.join(crate::INDEX_FILE_NAME);
+            let mut writer = versions::create_writer(
+                ConcreteFileVersion::V2_1,
+                object_store.create(&path).await.unwrap(),
+                LanceSchema::try_from(&ArrowSchema::new(vec![(*ROW_ID_FIELD).clone()])).unwrap(),
+                V2WriterOptions::default(),
+            )
+            .unwrap();
+            let training = FixedSizeListArray::try_new_from_values(
+                Float32Array::from_iter_values((0..34 * 17).map(|i| ((i * 31 % 97) as f32).sin())),
+                17,
+            )
+            .unwrap();
+            let pca = PcaModel::train(&training, &PcaParams::new(16)).unwrap();
+            let pos = writer
+                .add_global_buffer(Bytes::from(encode_pca_model(&pca).unwrap()))
+                .await
+                .unwrap();
+            writer.add_schema_metadata(PCA_METADATA_KEY, pos.to_string());
+            writer.finish().await.unwrap();
+        }
+
+        let result = merge_partial_vector_auxiliary_files(
             &object_store,
             &[aux0.clone(), aux1.clone()],
             &index_dir,
             crate::progress::noop_progress(),
         )
-        .await
-        .unwrap();
-
+        .await;
         let aux_out = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        if pca_on_second_shard {
+            let err = result.expect_err("a merge must not discard the PCA model");
+            assert!(matches!(err, Error::NotSupported { .. }));
+            assert!(err.to_string().contains("PCA in source shard 1"), "{err}");
+            assert!(!object_store.exists(&aux_out).await.unwrap());
+            return;
+        }
+        result.unwrap();
         assert!(object_store.exists(&aux_out).await.unwrap());
 
         let sched = ScanScheduler::new(
