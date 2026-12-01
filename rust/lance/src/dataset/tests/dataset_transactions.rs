@@ -5286,13 +5286,17 @@ mod composite {
     }
 
     #[rstest::rstest]
-    #[case::create("create")]
-    #[case::composite("composite")]
-    #[case::merge_rewrite("merge")]
-    #[case::single_remap("remap")]
+    #[case::create("create", false)]
+    #[case::composite("composite", false)]
+    #[case::merge_rewrite("merge", false)]
+    #[case::single_remap("remap", false)]
+    #[case::hookless_create("create", true)]
+    #[case::hookless_composite("composite", true)]
+    #[case::hookless_merge("merge", true)]
     #[tokio::test]
     async fn test_raw_physical_rq_publication(
         #[case] operation: &str,
+        #[case] hookless: bool,
         #[values(false, true)] detached: bool,
     ) {
         use lance_table::transaction::RewrittenIndex;
@@ -5408,11 +5412,20 @@ mod composite {
         };
         let transactions = commit_file_names(&dir, "_transactions");
         let manifests = commit_file_names(&dir, "_versions");
-        let result = CommitBuilder::new(Arc::new(dataset))
-            .with_detached(detached)
-            .with_experimental_composite_operations(operation == "composite")
-            .execute(transaction)
-            .await;
+        let result = if hookless {
+            lance_table_runtime::CommitBuilder::new(dir.as_str())
+                .with_detached(detached)
+                .with_experimental_composite_operations(operation == "composite")
+                .execute(transaction)
+                .await
+                .map(|table| Dataset::from_committed_table(table, dataset.session.clone()))
+        } else {
+            CommitBuilder::new(Arc::new(dataset))
+                .with_detached(detached)
+                .with_experimental_composite_operations(operation == "composite")
+                .execute(transaction)
+                .await
+        };
         if operation == "remap" {
             let ds = result.unwrap();
             let indices = load_all_indices(&ds).await.unwrap();
@@ -5424,7 +5437,8 @@ mod composite {
         }
         let error = result.expect_err("a padded RQ file cannot publish as v2 Flat");
         assert!(
-            error.to_string().to_ascii_lowercase().contains("pad"),
+            error.to_string().to_ascii_lowercase().contains("pad")
+                || (hookless && error.to_string().contains("commit index hook")),
             "{error}"
         );
         assert_eq!(commit_file_names(&dir, "_transactions"), transactions);
