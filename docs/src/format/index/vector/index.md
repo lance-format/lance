@@ -75,7 +75,7 @@ and query vectors are projected by the stored model before IVF and quantization.
 An index that uses the pre-transform records index metadata version 4 so readers
 that do not support PCA skip it. Version 4 retains the row-address domain
 introduced by version 3. IVF_RQ indices without PCA keep their existing index
-metadata version and index vectors in their original dimension. The IVF_RQ
+metadata version and perform IVF partitioning in the original dimension. The IVF_RQ
 quantization format itself is unchanged. The source dataset is not rewritten;
 dropping the feature only requires rebuilding the index.
 
@@ -359,6 +359,31 @@ For **RabitQ (RQ)**:
 | `code_dim`            | u32  | Rotated vector dimension for the 1-bit binary code   |
 | `packed`              | bool | Whether codes are packed for optimized computation   |
 | `query_estimator`     | string | Distance estimator layout: `residual_query` or `raw_query`. Missing values are read as `residual_query` for compatibility with released 1-bit IVF_RQ indexes. |
+
+##### Zero-padding before RabitQ rotation
+
+The input width, `input_dim`, is the positive number of coordinates in an IVF
+centroid after any PCA projection. Readers derive it from the stored IVF model.
+If the width is divisible by eight, the manifest uses `VectorIndexDetails`
+and the rotated width `code_dim` equals `input_dim`.
+
+For every other width, the manifest's `index_details` is a protobuf `Any` of
+type `lance.index.pb.PaddedRabitIndexDetails`. Its `vector` field must be
+present and must select RabitQ compression. A reader that does not recognize
+this type skips the segment and scans its uncovered fragments under the [index compatibility rules](../index.md#index-compatibility).
+Padding preserves the segment's existing `index_version` and row-address domain.
+
+For a padded segment, the existing `code_dim` in the RabitQ metadata must equal
+`8 * ceil(input_dim / 8)`. IVF stores centroids and assigns partitions at
+`input_dim`. Immediately before rotation, append `code_dim - input_dim` zeros
+to every residual, centroid, and query vector that enters the rotator. Both Fast and Matrix rotation operate in
+`code_dim` dimensions. All coordinates of the rotated vector contribute to the
+sign codes, extra codes, lookup tables, and distance estimates. For example,
+a 513-dimensional input produces 520 rotated coordinates and 65 sign bytes.
+
+The dataset retains its declared vector width. Flat scans and exact distance
+refinement read the original vectors. Padding applies independently to each
+component vector of a multivector column.
 
 #### Lance File Global Buffer
 

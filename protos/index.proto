@@ -232,6 +232,15 @@ message VectorIndexDetails {
   map<string, string> runtime_hints = 9;
 }
 
+/* Manifest index_details for RabitQ segments that zero-pad input vectors
+ * before rotation. Readers use this distinct type URL to skip unsupported
+ * segments before opening their index files.
+ */
+message PaddedRabitIndexDetails {
+  // Required vector configuration with RabitQuantization compression.
+  VectorIndexDetails vector = 1;
+}
+
 // Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.
 message HnswParameters {
   /* The maximum number of neighbors selected for a new node at each level.
