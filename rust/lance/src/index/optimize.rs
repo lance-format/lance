@@ -1215,6 +1215,8 @@ async fn train_model_segment(
         progress,
     )
     .await?;
+    let (index_details, index_version) =
+        built_vector_index_details(params, built.target_partition_size, built.padded_rq);
     Ok(IndexMetadata {
         uuid,
         name: segment.name.clone(),
@@ -1222,12 +1224,8 @@ async fn train_model_segment(
         covering_fields: Vec::new(),
         dataset_version: dataset.manifest.version,
         fragment_bitmap: Some(RoaringBitmap::new()),
-        index_details: Some(Arc::new(built_vector_index_details(
-            params,
-            built.target_partition_size,
-            built.padded_rq,
-        ))),
-        index_version: params.index_type().version(),
+        index_details: Some(Arc::new(index_details)),
+        index_version,
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(built.files),

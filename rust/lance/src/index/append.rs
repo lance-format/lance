@@ -1673,6 +1673,19 @@ pub async fn index_field_path(
     Ok((field_path, resolved_fts))
 }
 
+/// An appended segment reuses the opened reference model. Preserve its padded
+/// format, while legacy models continue to use the current writer for their subtype.
+fn appended_vector_index_version(
+    reference: &IndexMetadata,
+    index: &dyn lance_index::vector::VectorIndex,
+) -> Result<i32> {
+    if reference.index_version == lance_index::vector::bq::PADDED_RQ_INDEX_VERSION as i32 {
+        Ok(reference.index_version)
+    } else {
+        Ok(index_type_for_segmented_optimize(index)?.version())
+    }
+}
+
 /// Build one new vector segment over `fragments`, encoded against the model
 /// (IVF centroids and quantizer) of `reference`, without touching any existing
 /// segment. The reference is opened by the caller, so it need not be in the
@@ -1717,7 +1730,10 @@ pub async fn append_vector_segment<'a>(
         removed_indices: Vec::new(),
         new_fragment_bitmap: fragments.iter().map(|frag| frag.id as u32).collect(),
         new_dataset_version: dataset.manifest.version,
-        new_index_version: index_type_for_segmented_optimize(reference_index.as_ref())?.version(),
+        new_index_version: appended_vector_index_version(
+            reference_metadata,
+            reference_index.as_ref(),
+        )?,
         new_index_details: reference_metadata
             .index_details
             .as_deref()
@@ -2145,7 +2161,8 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                 let index_version = if let Some(metadata) = removed_indices.first() {
                     metadata.index_version as u32
                 } else {
-                    index_type_for_segmented_optimize(reference_index.as_ref())?.version() as u32
+                    appended_vector_index_version(reference_metadata, reference_index.as_ref())?
+                        as u32
                 };
 
                 Ok((

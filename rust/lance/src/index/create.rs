@@ -601,7 +601,6 @@ impl<'a> CreateIndexBuilder<'a> {
                     .ok_or_else(|| {
                         Error::index("Vector index type must take a VectorIndexParams".to_string())
                     })?;
-                let index_version = vec_params.index_type().version() as u32;
 
                 let effective_fragments =
                     effective_vector_fragments(self.dataset, self.fragments.as_deref());
@@ -664,9 +663,11 @@ impl<'a> CreateIndexBuilder<'a> {
                     .await?;
                     (files, None, false)
                 };
+                let (index_details, index_version) =
+                    built_vector_index_details(vec_params, built_target, padded_rq);
                 CreatedIndex {
-                    index_details: built_vector_index_details(vec_params, built_target, padded_rq),
-                    index_version,
+                    index_details,
+                    index_version: index_version as u32,
                     files: table_files_to_index(files),
                 }
             }
@@ -5736,31 +5737,59 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(committed.index_version, index_type.version());
+        let padded = dim == 17;
+        let expected_version = if padded { 4 } else { index_type.version() };
+        assert_eq!(committed.index_version, expected_version);
 
         let loaded = dataset.load_indices_by_name(&committed.name).await.unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].index_version, index_type.version());
-        let expected_type = if dim == 16 {
-            "lance.index.pb.VectorIndexDetails"
-        } else {
-            "lance.index.pb.PaddedRabitIndexDetails"
-        };
+        assert_eq!(loaded[0].index_version, expected_version);
         let details = loaded[0].index_details.as_ref().unwrap();
-        assert_eq!(details.type_url.rsplit('/').next(), Some(expected_type));
-        let restored = crate::index::vector::details::vector_params_from_details(details).unwrap();
-        assert_eq!(restored.index_type(), index_type);
+        assert_eq!(
+            details.type_url.rsplit('/').next(),
+            Some("lance.index.pb.VectorIndexDetails")
+        );
+        use crate::index::vector::details::{
+            infer_vector_index_details, is_padded_rq_details, needs_vector_details_inference,
+            vector_params_from_details,
+        };
+        assert_eq!(is_padded_rq_details(details), padded);
+        assert_eq!(
+            vector_params_from_details(details).unwrap().index_type(),
+            index_type
+        );
 
-        // The stored centroids may be projected from a source of a different width.
-        // Simulate a legacy manifest that only points to that source.
+        // An older manifest may point at a source whose width differs from the stored centroids.
         let mut segment = committed;
         segment.fields = vec![dataset.schema().field("source").unwrap().id];
         segment.index_details = None;
-        let inferred =
-            crate::index::vector::details::infer_vector_index_details(&dataset, &segment)
+        if padded {
+            assert!(!needs_vector_details_inference(&segment, dataset.schema()));
+            let err = infer_vector_index_details(&dataset, &segment)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("requires explicit format details"));
+            // Mislabeling its version must not upgrade the physical payload to a padded v4.
+            segment.index_version = index_type.version();
+            let err = infer_vector_index_details(&dataset, &segment)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("requires explicit manifest details")
+            );
+        } else {
+            assert!(needs_vector_details_inference(&segment, dataset.schema()));
+            let inferred = infer_vector_index_details(&dataset, &segment)
                 .await
                 .unwrap();
-        assert_eq!(inferred.type_url, details.type_url);
+            assert_eq!(inferred.type_url, details.type_url);
+            assert!(!is_padded_rq_details(&inferred));
+            assert_eq!(
+                vector_params_from_details(&inferred).unwrap().index_type(),
+                index_type
+            );
+        }
     }
 
     #[tokio::test]

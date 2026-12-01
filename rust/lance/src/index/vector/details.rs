@@ -17,7 +17,7 @@ use futures::StreamExt;
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_index::pb::index::Implementation;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
-use lance_index::pb::{PaddedRabitIndexDetails, VectorIndexDetails, VectorMetricType};
+use lance_index::pb::{VectorIndexDetails, VectorMetricType};
 use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, pb};
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::traits::Reader;
@@ -27,7 +27,9 @@ use lance_table::format::IndexMetadata;
 use prost::Message;
 use serde::Serialize;
 
-use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+use lance_index::vector::bq::{
+    PADDED_RQ_INDEX_VERSION, RQBuildParams, RQRotationType, validate_supported_rq_num_bits,
+};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
@@ -80,6 +82,8 @@ enum CompressionDetailsJson {
     Rq {
         num_bits: u32,
         rotation_type: &'static str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        zero_pad: bool,
     },
 }
 
@@ -93,16 +97,22 @@ pub fn vector_index_details(
     params: &VectorIndexParams,
     built_target: Option<usize>,
 ) -> prost_types::Any {
-    encode_vector_details(build_vector_details(params, built_target), false)
+    built_vector_index_details(params, built_target, false).0
 }
 
-/// Manifest identity for a segment built with a trained IVF and RQ model.
+/// Manifest details and version for a segment built with the trained vector model.
 pub fn built_vector_index_details(
     params: &VectorIndexParams,
     built_target: Option<usize>,
     padded_rq: bool,
-) -> prost_types::Any {
-    encode_vector_details(build_vector_details(params, built_target), padded_rq)
+) -> (prost_types::Any, i32) {
+    let details = build_vector_details(params, built_target, padded_rq);
+    let version = if padded_rq {
+        PADDED_RQ_INDEX_VERSION as i32
+    } else {
+        params.index_type().version()
+    };
+    (prost_types::Any::from_msg(&details).unwrap(), version)
 }
 
 /// The RQ rotation consumes the coordinates assigned to IVF after any projection.
@@ -119,6 +129,7 @@ pub(super) fn uses_rq_padding(ivf_dim: usize, rotation_dim: usize) -> Result<boo
 fn build_vector_details(
     params: &VectorIndexParams,
     built_target: Option<usize>,
+    padded_rq: bool,
 ) -> VectorIndexDetails {
     let metric_type = match params.metric_type {
         lance_linalg::distance::DistanceType::L2 => VectorMetricType::L2,
@@ -180,7 +191,9 @@ fn build_vector_details(
                 );
             }
             StageParams::RQ(rq) => {
-                compression = Some(Compression::Rq(rq.into()));
+                let mut rq = pb::vector_index_details::RabitQuantization::from(rq);
+                rq.zero_pad = padded_rq;
+                compression = Some(Compression::Rq(rq));
             }
         }
     }
@@ -198,17 +211,6 @@ fn build_vector_details(
         hnsw_index_config,
         compression,
         runtime_hints,
-    }
-}
-
-fn encode_vector_details(details: VectorIndexDetails, padded: bool) -> prost_types::Any {
-    if padded {
-        prost_types::Any::from_msg(&PaddedRabitIndexDetails {
-            vector: Some(details),
-        })
-        .unwrap()
-    } else {
-        prost_types::Any::from_msg(&details).unwrap()
     }
 }
 
@@ -398,13 +400,23 @@ pub fn is_vector_details_type(type_url: &str) -> bool {
             // MemWAL flush briefly used this pre-pb package name.
             || name.eq_ignore_ascii_case("lance.index.VectorIndexDetails")
     }) || is_legacy_vector_details_marker(type_url)
-        || is_padded_rabit_details(type_url)
 }
 
-fn is_padded_rabit_details(type_url: &str) -> bool {
-    type_url.rsplit_once('/').is_some_and(|(_, name)| {
-        name.eq_ignore_ascii_case("lance.index.pb.PaddedRabitIndexDetails")
-    })
+/// Whether the canonical manifest details identify a supported padding-only RQ segment.
+pub fn is_padded_rq_details(details: &prost_types::Any) -> bool {
+    let Ok(vector) = details.to_msg::<VectorIndexDetails>() else {
+        return false;
+    };
+    let Some(Compression::Rq(rq)) = &vector.compression else {
+        return false;
+    };
+    rq.zero_pad
+        && matches!(
+            recorded_vector_metric(&vector),
+            Some(DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot)
+        )
+        && u8::try_from(rq.num_bits).is_ok_and(|bits| validate_supported_rq_num_bits(bits).is_ok())
+        && rabit_quantization::RotationType::try_from(rq.rotation_type).is_ok()
 }
 
 fn is_legacy_vector_details_marker(type_url: &str) -> bool {
@@ -414,19 +426,6 @@ fn is_legacy_vector_details_marker(type_url: &str) -> bool {
 }
 
 pub fn decode_vector_details(details: &prost_types::Any) -> Result<Option<VectorIndexDetails>> {
-    if is_padded_rabit_details(&details.type_url) {
-        let wrapper = PaddedRabitIndexDetails::decode(details.value.as_slice())
-            .map_err(|e| Error::index(format!("Invalid padded RQ manifest details: {e}")))?;
-        let vector = wrapper
-            .vector
-            .ok_or_else(|| Error::index("Missing padded RQ vector details"))?;
-        if !matches!(vector.compression, Some(Compression::Rq(_))) {
-            return Err(Error::index(
-                "Padded RQ vector details must specify RQ compression",
-            ));
-        }
-        return Ok(Some(vector));
-    }
     if !is_vector_details_type(&details.type_url) {
         return Err(Error::index(format!(
             "Unrecognized vector details type {}",
@@ -454,12 +453,14 @@ pub fn needs_vector_details_inference(
     index: &IndexMetadata,
     schema: &lance_core::datatypes::Schema,
 ) -> bool {
+    // A v4 segment must declare its encoding before it can be selected.
+    if index.index_version >= PADDED_RQ_INDEX_VERSION as i32 {
+        return false;
+    }
     match &index.index_details {
         Some(d) => {
             is_legacy_vector_details_marker(&d.type_url)
-                || (d.value.is_empty()
-                    && is_vector_details_type(&d.type_url)
-                    && !is_padded_rabit_details(&d.type_url))
+                || (d.value.is_empty() && is_vector_details_type(&d.type_url))
         }
         None => index.fields.first().is_some_and(|&field_id| {
             schema
@@ -565,6 +566,7 @@ fn vector_details_json(d: VectorIndexDetails) -> VectorDetailsJson {
             Some(CompressionDetailsJson::Rq {
                 num_bits: rq.num_bits,
                 rotation_type,
+                zero_pad: rq.zero_pad,
             })
         }
     });
@@ -588,6 +590,12 @@ pub async fn infer_vector_index_details(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<prost_types::Any> {
+    if index.index_version >= PADDED_RQ_INDEX_VERSION as i32 {
+        return Err(Error::index(format!(
+            "Vector index version {} requires explicit format details and cannot be inferred",
+            index.index_version
+        )));
+    }
     let uuid = index.uuid.to_string();
     let index_dir = dataset.indice_files_dir(index)?;
     let file_dir = index_dir.clone().join(uuid.as_str());
@@ -731,7 +739,6 @@ async fn convert_v3_metadata_to_details(
     // file under STORAGE_METADATA_KEY (a JSON-encoded Vec<String>, one entry
     // per partition; all entries currently share the same metadata so we read
     // the first).
-    let mut padded = false;
     let compression = match compression_kind {
         CompressionKind::Flat => Some(Compression::Flat(FlatCompression {})),
         CompressionKind::Pq | CompressionKind::Sq | CompressionKind::Rq => {
@@ -781,7 +788,13 @@ async fn convert_v3_metadata_to_details(
                     {
                         rq.parse_buffer(aux_reader.read_global_buffer(position).await?)?;
                     }
-                    padded = uses_rq_padding(ivf_dim, rq.rotated_dim())?;
+                    if main_meta.contains_key(lance_index::vector::pca::PCA_METADATA_KEY)
+                        || uses_rq_padding(ivf_dim, rq.rotated_dim())?
+                    {
+                        return Err(Error::index(
+                            "An RQ projection or padded rotation requires explicit manifest details",
+                        ));
+                    }
                     let rotation_type = match rq.rotation_type {
                         lance_index::vector::bq::RQRotationType::Fast => {
                             rabit_quantization::RotationType::Fast
@@ -808,7 +821,7 @@ async fn convert_v3_metadata_to_details(
         compression,
         runtime_hints: Default::default(),
     };
-    Ok(encode_vector_details(details, padded))
+    Ok(prost_types::Any::from_msg(&details).unwrap())
 }
 
 enum CompressionKind {
@@ -869,8 +882,9 @@ mod tests {
         for (ivf_dim, rotation_dim, padded) in [(512, 512, false), (513, 520, true)] {
             let actual = uses_rq_padding(ivf_dim, rotation_dim).unwrap();
             assert_eq!(actual, padded);
-            let details = built_vector_index_details(&params, None, actual);
-            assert_eq!(is_padded_rabit_details(&details.type_url), padded);
+            let (details, version) = built_vector_index_details(&params, None, actual);
+            assert_eq!(is_padded_rq_details(&details), padded);
+            assert_eq!(version, if padded { 4 } else { 2 });
         }
         let err = uses_rq_padding(513, 512).unwrap_err();
         assert!(matches!(err, Error::Index { .. }));
@@ -878,6 +892,40 @@ mod tests {
             err.to_string()
                 .contains("does not match IVF centroid width")
         );
+    }
+
+    #[test]
+    fn test_padded_rq_requires_supported_canonical_details() {
+        let rq_details = |metric, bits, rotation| {
+            make_details(
+                metric,
+                None,
+                Some(Compression::Rq(RabitQuantization {
+                    num_bits: bits,
+                    rotation_type: rotation,
+                    zero_pad: true,
+                })),
+            )
+        };
+        for metric in [
+            VectorMetricType::L2,
+            VectorMetricType::Cosine,
+            VectorMetricType::Dot,
+        ] {
+            assert!(is_padded_rq_details(&rq_details(metric, 1, 0)));
+        }
+        for invalid in [
+            rq_details(VectorMetricType::Hamming, 1, 0),
+            rq_details(VectorMetricType::L2, 257, 0),
+            rq_details(VectorMetricType::L2, 1, 2),
+            vector_index_details_default(),
+        ] {
+            assert!(!is_padded_rq_details(&invalid));
+        }
+        let mut aliased = rq_details(VectorMetricType::L2, 5, 1);
+        assert!(is_padded_rq_details(&aliased));
+        aliased.type_url = "/lance.index.VectorIndexDetails".into();
+        assert!(!is_padded_rq_details(&aliased));
     }
 
     #[test]
