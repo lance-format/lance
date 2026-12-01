@@ -37,7 +37,11 @@ use lance_index::vector::storage::{
 use lance_index::vector::{
     ApproxMode, PartitionSearchControl, Query, VECTOR_RESULT_SCHEMA, VectorIndex,
 };
+use tokio::sync::OnceCell;
 
+use crate::index::prefilter::lookup::PreparedRowAddrMask;
+
+use super::partition_search::PreparedPartition;
 use super::{
     IVFIndex, PartitionEntry, PreparedPartitionGuard, PreparedPartitionSearch,
     global_heap_to_batch, rotated_partition_centroid_slice,
@@ -216,6 +220,7 @@ pub(super) fn controlled_partition_stream(
 pub struct RabitScanContext {
     index: Arc<RabitIndex>,
     raw_query: Option<Arc<RabitRawQueryContext>>,
+    lookup_mask: Arc<OnceCell<Arc<PreparedRowAddrMask>>>,
     /// Original query, before setting each partition's centroid distance.
     pub query: Query,
     /// Ordered partition identifiers, paired with `centroid_distances`.
@@ -286,6 +291,7 @@ impl RabitScanContext {
         Self {
             index,
             raw_query,
+            lookup_mask: Arc::new(OnceCell::new()),
             query,
             partitions,
             centroid_distances,
@@ -311,12 +317,60 @@ impl RabitScanContext {
         !self.index.use_query_residual && self.raw_query.is_some()
     }
 
+    /// Build the ordinary Fast scorer from its sign plane. Compaction can
+    /// remove physical offsets from eager storage. Keep its native reader
+    /// for those partitions so the filtered path and heap order stay exact.
+    async fn prepare_fast_signs(
+        &self,
+        partition_id: usize,
+        dist_q_c: f32,
+    ) -> Result<Option<PreparedPartitionSearch<FlatIndex, RabitQuantizer>>> {
+        if self.query.approx_mode != ApproxMode::Fast
+            || !self.index.uses_rabit_plane_cache()
+            || !self.storage().supports_candidate_reads()
+            || !self.has_raw_query_bounds()
+        {
+            return Ok(None);
+        }
+        let _prepare_timer = IndexTimer::new(self.metrics.as_ref(), IndexTiming::PartitionPrepare);
+        self.pre_filter.wait_for_ready().await?;
+        let io = self.metrics.io_stats();
+        let (index, sign) = tokio::try_join!(
+            self.index.load_sub_index(partition_id, io.clone()),
+            self.storage()
+                .load_fast_sign_stage(partition_id, self.cache(), io),
+        )?;
+        let Some(sign) = sign else {
+            return Ok(None);
+        };
+        let mut entry = PartitionEntry::new(index, sign);
+        entry.cache_whole_partition = false;
+        let entry = Arc::new(entry);
+        let filter = RabitIndex::prefilter_for_partition(
+            &self.index.index_cache,
+            partition_id,
+            &entry,
+            self.pre_filter.clone(),
+        )
+        .await?;
+        let mut query = self.query.clone();
+        query.dist_q_c = dist_q_c;
+        Ok(Some(self.index.prepared_search(
+            partition_id,
+            Arc::new(query),
+            dist_q_c,
+            filter,
+            self.raw_query.clone(),
+            entry,
+        )))
+    }
+
     /// Prepare whole ex codes with the same address view as candidate gathers.
     ///
     /// With the plane cache layout, current native Full/Accurate storage keeps
     /// encoded rows in file order; FRI only translates the sign view's addresses.
-    /// Partition cache layouts, other encodings and Fast mode retain their
-    /// ordinary partition reader so preparation uses the same entries as prewarm.
+    /// Fast scoring needs only the sign plane when its rows retain eager order.
+    /// Other layouts retain the ordinary partition reader.
     /// Wait for the query filter before preparing either representation.
     ///
     /// ```
@@ -335,6 +389,11 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RabitPreparedPartition> {
+        if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
+            return Ok(RabitPreparedPartition(PreparedRabitPartition::Ordinary(
+                signs,
+            )));
+        }
         if self.index.uses_rabit_plane_cache()
             && self.storage().supports_candidate_reads()
             && self.has_raw_query_bounds()
@@ -374,6 +433,7 @@ impl RabitScanContext {
                 self.metrics.as_ref(),
                 self.raw_query.clone(),
                 false,
+                None,
             )
             .await
             .map(|prepared| RabitPreparedPartition(PreparedRabitPartition::Ordinary(prepared)))
@@ -413,6 +473,9 @@ impl RabitScanContext {
         dist_q_c: f32,
         scope: RabitScanScope,
     ) -> Result<Option<RabitSignPartition>> {
+        if self.query.approx_mode == ApproxMode::Fast {
+            return Ok(None);
+        }
         let loading = Instant::now();
         let io_stats = self.metrics.io_stats();
         let (index, sign) = tokio::try_join!(
@@ -431,6 +494,20 @@ impl RabitScanContext {
             self.pre_filter.clone(),
         )
         .await?;
+        let probe_rows = entry.storage.len();
+        let mask = self
+            .lookup_mask
+            .get_or_try_init(|| async {
+                let mask = self.pre_filter.mask();
+                lance_core::utils::tokio::spawn_cpu(move || {
+                    Ok::<_, Error>(Arc::new(PreparedRowAddrMask::for_probe_rows(
+                        mask, probe_rows,
+                    )))
+                })
+                .await
+            })
+            .await?
+            .clone();
         let context = self.clone();
         let in_flight = self.index.prepared_partitions.track();
         lance_core::utils::tokio::spawn_cpu(move || {
@@ -448,6 +525,11 @@ impl RabitScanContext {
                 context.raw_query.as_deref(),
             )?;
             let mut stage = SignStage::default();
+            let needs_mask = !pre_filter.is_empty()
+                || storage
+                    .row_ids()
+                    .any(|&row_id| row_id == RowAddress::TOMBSTONE_ROW);
+            let accept = needs_mask.then(|| mask.acceptance(storage.row_ids()));
             let gated = context.index.scratch_pool.with_scratch(|scratch| {
                 let calc = storage.dist_calculator_with_scratch(
                     context.query.key.clone(),
@@ -459,11 +541,11 @@ impl RabitScanContext {
                     },
                 );
                 if scope == RabitScanScope::Partition && !pre_filter.is_empty() {
-                    calc.filtered_partition_sign_stage_with_scratch(
+                    calc.filtered_partition_sign_stage_for_mask(
                         &mut stage,
-                        &mut scratch.u16,
-                        &mut scratch.u8,
-                        &mut scratch.u32,
+                        accept
+                            .as_deref()
+                            .expect("a non-empty prefilter prepares acceptance"),
                     )
                 } else {
                     calc.full_sign_stage_with_scratch(
@@ -479,19 +561,6 @@ impl RabitScanContext {
                 scan_stats::counters().stage1_cpu_ns.add_elapsed(computing);
                 return Ok(None);
             }
-            // FRI deletions must be excluded even when there is no query
-            // filter: their slots remain so ex gathers keep file offsets.
-            let needs_mask = !pre_filter.is_empty()
-                || storage
-                    .row_ids()
-                    .any(|&row_id| row_id == RowAddress::TOMBSTONE_ROW);
-            let accept = needs_mask.then(|| {
-                let mask = pre_filter.mask();
-                storage
-                    .row_ids()
-                    .map(|&row_id| row_id != RowAddress::TOMBSTONE_ROW && mask.selected(row_id))
-                    .collect()
-            });
             scan_stats::counters().stage1_cpu_ns.add_elapsed(computing);
             if scope == RabitScanScope::Partition {
                 // The query heap's approximate pruning can skip intermediate
@@ -527,6 +596,16 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RecordBatch> {
+        if let Some(signs) = self.prepare_fast_signs(partition_id, dist_q_c).await? {
+            let metrics = self.metrics.clone();
+            let pool = self.index.scratch_pool.clone();
+            let queued = Instant::now();
+            return lance_core::utils::tokio::spawn_cpu(move || {
+                metrics.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
+                pool.with_scratch(|scratch| Box::new(signs).search(metrics.as_ref(), scratch))
+            })
+            .await;
+        }
         let mut query = self.query.clone();
         query.dist_q_c = dist_q_c;
         self.index

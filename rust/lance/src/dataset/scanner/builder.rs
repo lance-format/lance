@@ -12,9 +12,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::AsArray;
-use arrow_array::{Array, types::Float32Type};
+use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, types::Float32Type};
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use arrow_select::concat::concat;
 use chrono::Utc;
 use datafusion::common::DFSchema;
 use datafusion::logical_expr::{Expr, ScalarUDF, lit};
@@ -33,17 +32,22 @@ use lance_datafusion::projection::ProjectionPlan;
 use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
-use lance_index::vector::{ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query};
+use lance_index::vector::segment_ef::SegmentEfParams;
+use lance_index::vector::{
+    ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query, RqGraphScoring,
+};
 use lance_linalg::distance::MetricType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use crate::dataset::Dataset;
 use crate::dataset::fragment_slice::FragmentSlice;
+use crate::dataset::{Dataset, versions};
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
 use crate::io::exec::knn::QUERY_INDEX_COL;
+use crate::io::exec::utils::{estimated_batching_bytes_per_row, schema_fixes_width};
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
@@ -56,7 +60,7 @@ use super::{
 impl Scanner {
     pub fn new(dataset: Arc<Dataset>) -> Self {
         let projection_plan = ProjectionPlan::full(dataset.clone()).unwrap();
-        let file_reader_options = dataset.file_reader_options.as_deref().cloned();
+        let file_reader_options = dataset.table_state.file_reader_options.as_deref().cloned();
         let mut scanner = Self {
             dataset,
             projection_plan,
@@ -70,7 +74,7 @@ impl Scanner {
             minhash_query: None,
             batch_size: None,
             batch_size_bytes: None,
-            batch_readahead: get_num_compute_intensive_cpus(),
+            batch_readahead: Self::default_batch_readahead(),
             fragment_readahead: None,
             io_buffer_size: None,
             materialization_readahead_bytes: None,
@@ -93,6 +97,7 @@ impl Scanner {
             use_scalar_index: true,
             ignored_scalar_index_names: HashSet::new(),
             include_deleted_rows: false,
+            fragment_id_column: None,
             scan_stats_callback: None,
             strict_batch_size: false,
             file_reader_options,
@@ -229,7 +234,7 @@ impl Scanner {
         get_default_batch_size().unwrap_or_else(|| {
             self.batch_size.unwrap_or_else(|| {
                 std::cmp::max(
-                    self.dataset.object_store.as_ref().block_size() / 4,
+                    self.dataset.table_state.object_store.as_ref().block_size() / 4,
                     BATCH_SIZE_FALLBACK,
                 )
             })
@@ -590,6 +595,9 @@ impl Scanner {
 
     /// Set the target batch size in bytes.
     ///
+    /// Without an explicit batching setting, V2.1+ scans target 16 MiB for
+    /// projections estimated to exceed that size at the default row count.
+    ///
     /// When set, the scanner will produce batches whose total size in bytes
     /// is approximately this value. When a row-based `batch_size` is also set,
     /// both limits apply and the one reached first determines the batch size.
@@ -626,9 +634,8 @@ impl Scanner {
     /// used by the scanner.  If the buffer is full then the scanner will block until
     /// the buffer is processed.
     ///
-    /// Generally this should scale with the number of concurrent I/O threads.  If
-    /// unset, v2 scans choose a default based on the object store and
-    /// `LANCE_DEFAULT_IO_BUFFER_SIZE` can override that default.
+    /// If unset, v2 scans use `LANCE_DEFAULT_IO_BUFFER_SIZE` when specified,
+    /// then the automatic per-scheduler budget based on the cgroup memory limit.
     ///
     /// This value is not a hard cap on the amount of RAM the scanner will use.  Some
     /// space is used for the compute (which can be controlled by the batch size) and
@@ -660,10 +667,15 @@ impl Scanner {
         self
     }
 
+    /// The number of batches decoded concurrently when no override is supplied.
+    pub fn default_batch_readahead() -> usize {
+        get_num_compute_intensive_cpus()
+    }
+
     /// Set the number of batches to decode concurrently.
     ///
     /// This bounds the decode fan-out of the scan: at most this many batch-decode
-    /// tasks run in flight at once. Defaults to `get_num_compute_intensive_cpus()`.
+    /// tasks run in flight at once. Defaults to [`Self::default_batch_readahead`].
     ///
     /// `nbatches` must be greater than zero.
     pub fn batch_readahead(&mut self, nbatches: usize) -> &mut Self {
@@ -810,15 +822,38 @@ impl Scanner {
         matches!(vector_type, DataType::FixedSizeList(_, _))
             && matches!(
                 query_type,
-                DataType::List(_) | DataType::FixedSizeList(_, _)
+                DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
             )
+    }
+
+    fn flatten_list_query<O: OffsetSizeTrait>(
+        query: &GenericListArray<O>,
+        column: &str,
+        dim: usize,
+    ) -> Result<ArrayRef> {
+        let offsets = query.value_offsets();
+        for (index, bounds) in offsets.windows(2).enumerate() {
+            let query_dim = bounds[1] - bounds[0];
+            if query_dim.to_usize() != Some(dim) {
+                return Err(Error::invalid_input(format!(
+                    "query dim({query_dim:?}) doesn't match the column {column} vector dim({dim}) at query index {index}"
+                )));
+            }
+        }
+        let (Some(start), Some(end)) = (offsets[0].to_usize(), offsets[query.len()].to_usize())
+        else {
+            return Err(Error::invalid_input(format!(
+                "query offsets for column {column} do not fit in usize"
+            )));
+        };
+        Ok(query.values().slice(start, end - start))
     }
 
     /// Find up to k nearest neighbors within the vector column.
     ///
     /// The query can be a Float16Array, Float32Array, Float64Array, UInt8Array,
-    /// or a ListArray/FixedSizeListArray of the above types. A suitable vector index
-    /// is used when available; otherwise the search uses flat KNN.
+    /// or a ListArray, LargeListArray, or FixedSizeListArray of the above types.
+    /// A suitable vector index is used when available; otherwise the search uses flat KNN.
     ///
     /// [`Self::with_fragments`] defines the search scope with either SQL filtering
     /// strategy. It and [`Self::with_index_segments`] can be configured before or after
@@ -834,57 +869,30 @@ impl Scanner {
                 "Query vector must have non-zero length".to_string(),
             ));
         }
-        // make sure the field exists
+        if q.null_count() != 0 {
+            return Err(Error::invalid_input(
+                "Query vectors must be non-null".to_string(),
+            ));
+        }
         let (vector_type, element_type) = get_vector_type(self.dataset.schema(), column)?;
         let dim = get_vector_dim(self.dataset.schema(), column)?;
-        let query_type = q.data_type().clone();
-
-        let (q, query_count) = match &query_type {
-            DataType::List(_) | DataType::FixedSizeList(_, _) => {
-                if let Some(list_array) = q.as_list_opt::<i32>() {
-                    for i in 0..list_array.len() {
-                        let vec = list_array.value(i);
-                        if vec.len() != dim {
-                            return Err(Error::invalid_input(format!(
-                                "query dim({}) doesn't match the column {} vector dim({})",
-                                vec.len(),
-                                column,
-                                dim,
-                            )));
-                        }
-                    }
-                    // A list-like query against a multivector column is one multivector query.
-                    // The same list-like query against a fixed-size vector column is a batch
-                    // of single-vector queries.
-                    let query_count = if matches!(vector_type, DataType::List(_)) {
-                        1
-                    } else {
-                        list_array.len()
-                    };
-                    let offsets = list_array.value_offsets();
-                    let start = offsets[0] as usize;
-                    let end = offsets[list_array.len()] as usize;
-                    (list_array.values().slice(start, end - start), query_count)
-                } else {
-                    let fsl = q.as_fixed_size_list();
-                    if fsl.value_length() as usize != dim {
-                        return Err(Error::invalid_input(format!(
-                            "query dim({}) doesn't match the column {} vector dim({})",
-                            fsl.value_length(),
-                            column,
-                            dim,
-                        )));
-                    }
-                    // A list-like query against a multivector column is one multivector query.
-                    // The same list-like query against a fixed-size vector column is a batch
-                    // of single-vector queries.
-                    let query_count = if matches!(vector_type, DataType::List(_)) {
-                        1
-                    } else {
-                        fsl.len()
-                    };
-                    (fsl.values().clone(), query_count)
+        let is_batch_nearest = Self::is_batch_nearest_query(&vector_type, q.data_type());
+        let query_count = if is_batch_nearest { q.len() } else { 1 };
+        let q = match q.data_type() {
+            DataType::List(_) => Self::flatten_list_query(q.as_list::<i32>(), column, dim)?,
+            DataType::LargeList(_) => Self::flatten_list_query(q.as_list::<i64>(), column, dim)?,
+            DataType::FixedSizeList(_, _) => {
+                let fsl = q.as_fixed_size_list();
+                if fsl.value_length() as usize != dim {
+                    return Err(Error::invalid_input(format!(
+                        "query dim({}) doesn't match the column {} vector dim({})",
+                        fsl.value_length(),
+                        column,
+                        dim,
+                    )));
                 }
+                // Fixed-size list slicing also slices the child values.
+                fsl.values().clone()
             }
             _ => {
                 if q.len() != dim {
@@ -895,11 +903,15 @@ impl Scanner {
                         dim,
                     )));
                 }
-                (q.slice(0, q.len()), 1)
+                q.slice(0, q.len())
             }
         };
+        if q.null_count() != 0 {
+            return Err(Error::invalid_input(
+                "Query vector values must be non-null".to_string(),
+            ));
+        }
 
-        let is_batch_nearest = Self::is_batch_nearest_query(&vector_type, &query_type);
         if is_batch_nearest && self.dataset.schema().field(QUERY_INDEX_COL).is_some() {
             return Err(Error::invalid_input(format!(
                 "batch nearest neighbor search cannot be used on datasets with column '{QUERY_INDEX_COL}'"
@@ -939,6 +951,8 @@ impl Scanner {
             query_parallelism: DEFAULT_QUERY_PARALLELISM,
             dist_q_c: 0.0,
             approx_mode: Default::default(),
+            rq_graph_scoring: Default::default(),
+            segment_ef: Default::default(),
         });
         self.quantized_refine_factor = None;
         self.nearest_refine = None;
@@ -1070,8 +1084,10 @@ impl Scanner {
 
     /// Set the beam width used when searching an HNSW graph.
     ///
-    /// Defaults to `1.5 * k * refine_factor`, floored at
-    /// [`lance_index::vector::hnsw::builder::DEFAULT_MIN_EF`].
+    /// Defaults to `1.5 * k * refine_factor` with a partition-size dependent
+    /// floor, up to 256 for million-row graphs.
+    /// IVF_HNSW_SQ quantized refinement includes the quantized factor in the
+    /// candidate budget before applying the floor.
     pub fn ef(&mut self, ef: usize) -> &mut Self {
         if let Some(q) = self.nearest.as_mut() {
             q.ef = Some(ef);
@@ -1079,6 +1095,39 @@ impl Scanner {
             log::warn!("ef is not set because nearest has not been called yet");
         }
         self
+    }
+
+    /// Set how the delta segments of an HNSW index are searched relative to
+    /// [`Self::ef`]; see [`SegmentEfParams`].
+    ///
+    /// The base segment is always searched with the full `ef`. By default every
+    /// segment is ([`lance_index::vector::segment_ef::SegmentEfPolicy::Uniform`]);
+    /// a narrowing policy trades a little recall for fewer distance computations.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use arrow_array::Float32Array;
+    /// # use lance_index::vector::segment_ef::{SegmentEfParams, SegmentEfPolicy};
+    /// # async fn test(dataset: &Dataset) -> Result<()> {
+    /// let query = Float32Array::from(vec![0.0_f32; 8]);
+    /// let mut scanner = dataset.scan();
+    /// scanner
+    ///     .nearest("vector", &query, 10)?
+    ///     .segment_ef(SegmentEfParams {
+    ///         policy: SegmentEfPolicy::Proportional { multiplier: 4.0 },
+    ///         ..Default::default()
+    ///     })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn segment_ef(&mut self, params: SegmentEfParams) -> Result<&mut Self> {
+        params.validate()?;
+        if let Some(q) = self.nearest.as_mut() {
+            q.segment_ef = params;
+        } else {
+            log::warn!("segment_ef is not set because nearest has not been called yet");
+        }
+        Ok(self)
     }
 
     /// Only search indexed data, skipping flat fallback (default: false).
@@ -1178,7 +1227,9 @@ impl Scanner {
         }
         validate_distance_type_for(metric, &DataType::Float32)?;
         let query_element_type = match query.data_type() {
-            DataType::List(field) | DataType::FixedSizeList(field, _) => field.data_type(),
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _) => field.data_type(),
             data_type => data_type,
         };
         if query_element_type != &DataType::Float32 {
@@ -1207,22 +1258,12 @@ impl Scanner {
             )));
         }
 
-        // Respect offsets when a caller passes a slice of a batch query array.
-        let vectors = if let Some(list) = query.as_list_opt::<i32>() {
-            (0..list.len()).map(|i| list.value(i)).collect::<Vec<_>>()
-        } else if let Some(list) = query.as_fixed_size_list_opt() {
-            (0..list.len()).map(|i| list.value(i)).collect::<Vec<_>>()
-        } else {
-            vec![query.slice(0, query.len())]
-        };
-        let key = concat(
-            &vectors
-                .iter()
-                .map(|value| value.as_ref())
-                .collect::<Vec<_>>(),
-        )?;
+        let key = validation
+            .nearest
+            .ok_or_else(|| Error::internal("Validated refinement query is missing".to_string()))?
+            .key;
         let values = key.as_primitive::<Float32Type>();
-        if values.null_count() > 0 || values.values().iter().any(|value| !value.is_finite()) {
+        if values.values().iter().any(|value| !value.is_finite()) {
             return Err(Error::invalid_input(
                 "refine_q must contain only finite, non-null values".to_string(),
             ));
@@ -1247,23 +1288,28 @@ impl Scanner {
         Ok(self)
     }
 
-    /// Re-rank an over-fetched IVF_RQ candidate set with its multi-bit index data.
+    /// Score IVF_RQ or SQ8 candidates using only stored index data.
     ///
-    /// Unlike [`Self::refine`], indexed candidates are re-ranked without reading
-    /// their original vectors. It first discovers `factor * k` candidates with
+    /// IVF_RQ discovers `factor * k` candidates with
     /// one-bit RQ scores and then re-ranks them with the index's most accurate
     /// stored RQ representation. Unindexed fragments and stale overlay rows still
     /// use flat fallback and may read original vectors. If exact refinement is also
     /// configured, the quantized stage emits enough candidates for that exact stage.
-    /// When a distance range is set, the selected partitions use Accurate RQ search
+    /// IVF_SQ uses its native eight-bit scan directly. IVF_HNSW_SQ expands
+    /// the graph candidate pool by `factor` and reuses distances computed
+    /// during graph search at the native eight-bit precision. Explicit `ef` must be at least
+    /// `k * factor * exact_refine_factor`, where the exact factor defaults
+    /// to 1. The default `ef` grows with that budget. The factor must be positive.
+    /// Unsupported quantizers, legacy indices and multivectors are rejected.
+    /// When IVF_RQ has a distance range, selected partitions use Accurate RQ search
     /// directly so the range applies before top-k truncation.
     ///
     /// Completed partition results may be reused for identical queries in the
     /// same snapshot, within the session index-cache budget. This memory-only
     /// cache accepts fully indexed single-vector queries without filters,
     /// fragment subsets, external masks, or stale vector overlays, and requires
-    /// a proven manifest identity. It stores row IDs and quantized distances;
-    /// exact refinement and projections still run independently. Immutable RQ
+    /// a proven manifest identity. It stores row IDs and quantized distances.
+    /// Exact refinement and projections still run independently. Immutable quantized
     /// index data is cached separately and can remain reusable across queries
     /// and snapshots even when completed results cannot be reused.
     ///
@@ -1391,6 +1437,39 @@ impl Scanner {
         self
     }
 
+    /// Configure how an `IVF_HNSW_RQ` graph search scores the nodes it visits.
+    ///
+    /// [`RqGraphScoring::MultiBit`], the default, scores every visited node with
+    /// the full multi-bit RQ codes. [`RqGraphScoring::OneBitRerank`] walks the
+    /// graph with the 1-bit sign codes and rescores only the `ef` finalists,
+    /// trading some recall at a given `ef` for faster queries. Other index types
+    /// ignore this setting.
+    ///
+    /// ```
+    /// # use arrow_array::Float32Array;
+    /// # use lance::{Dataset, Result};
+    /// # use lance_index::vector::RqGraphScoring;
+    /// # async fn test(dataset: &Dataset) -> Result<()> {
+    /// let query = Float32Array::from(vec![0.0f32; 128]);
+    /// let results = dataset
+    ///     .scan()
+    ///     .nearest("vector", &query, 10)?
+    ///     .ef(64)
+    ///     .rq_graph_scoring(RqGraphScoring::OneBitRerank)
+    ///     .try_into_batch()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn rq_graph_scoring(&mut self, rq_graph_scoring: RqGraphScoring) -> &mut Self {
+        if let Some(q) = self.nearest.as_mut() {
+            q.rq_graph_scoring = rq_graph_scoring;
+        } else {
+            log::warn!("rq_graph_scoring is not set because nearest has not been called yet");
+        }
+        self
+    }
+
     /// Configure partition-search concurrency for each vector query.
     ///
     /// The default is 0.
@@ -1423,6 +1502,50 @@ impl Scanner {
         self
     }
 
+    /// Add a source fragment ID column and return its distinct output name.
+    /// The default fragment scope requires unique IDs for unambiguous tags.
+    #[doc(hidden)]
+    pub fn with_fragment_id(&mut self) -> Result<String> {
+        if self.aggregate.is_some() {
+            return Err(Error::not_supported_source(
+                "scan_batches cannot tag aggregate results with source fragments".into(),
+            ));
+        }
+
+        if self.fragments.is_none()
+            && self.dataset.fragment_bitmap().len() < self.dataset.count_fragments() as u64
+        {
+            // Older manifests can reuse an ID, which makes ID-based tags ambiguous.
+            // The cached bitmap lets valid manifests skip the duplicate search.
+            let mut seen = RoaringBitmap::new();
+            if let Some(fragment) = self
+                .dataset
+                .iter_fragments()
+                .find(|fragment| !seen.insert(fragment.id as u32))
+            {
+                return Err(Error::invalid_input(format!(
+                    "scan_batches cannot tag the default fragment scope with duplicate fragment ID {} in dataset version {}",
+                    fragment.id,
+                    self.dataset.version_id(),
+                )));
+            }
+        }
+
+        let projection = &mut self.projection_plan;
+        let mut name = "_lance_fragment_id".to_string();
+        while self.dataset.schema().field(&name).is_some()
+            || projection
+                .requested_output_expr
+                .iter()
+                .any(|column| column.name == name)
+        {
+            name.push('_');
+        }
+        projection.physical_projection.with_row_addr = true;
+        self.fragment_id_column = Some(name.clone());
+        Ok(name)
+    }
+
     /// Instruct the scanner to disable automatic projection of scoring columns
     ///
     /// In the future, this will be the default behavior.  This method is useful for
@@ -1449,25 +1572,65 @@ impl Scanner {
         self
     }
 
+    // Keep narrow scans on their row batching path. For wide projections, the
+    // byte target flows through decoding, split-column reads and late takes.
+    fn automatic_batch_size_bytes(&self) -> Option<u64> {
+        const TARGET_BYTES: u64 = 16 * 1024 * 1024;
+        if self.strict_batch_size
+            || self.batch_size.is_some()
+            || get_default_batch_size().is_some()
+            || !versions::supports_byte_bounded_decode(
+                self.dataset
+                    .manifest()
+                    .data_storage_format
+                    .lance_file_format(),
+            )
+        {
+            return None;
+        }
+        let schema = self.projection_plan.physical_projection.to_arrow_schema();
+        if schema.fields().is_empty() {
+            return None;
+        }
+        // A filtered scan may gather its projected values after reading the
+        // matching keys. Seeded variable widths cannot size those gathers.
+        if !self.filter.is_none()
+            && schema
+                .fields()
+                .iter()
+                .any(|field| !schema_fixes_width(field.data_type()))
+        {
+            return None;
+        }
+        let row_width = estimated_batching_bytes_per_row(&schema, self.dataset.schema());
+        // A materialized blob has no reliable width.
+        let rows = self.get_batch_size() as f64;
+        row_width
+            .is_none_or(|width| width * rows > TARGET_BYTES as f64)
+            .then_some(TARGET_BYTES)
+    }
+
     /// Compute the resolved file reader options, merging the scanner's explicit
     /// `file_reader_options`, the dataset-level defaults, and the `batch_size_bytes`
     /// setting.
     pub(super) fn resolved_file_reader_options(&self) -> Option<FileReaderOptions> {
-        let base = self
-            .file_reader_options
-            .clone()
-            .or_else(|| self.dataset.file_reader_options.as_deref().cloned());
-        match (base, self.batch_size_bytes) {
-            (Some(mut opts), Some(bsb)) => {
-                opts.batch_size_bytes = Some(bsb);
-                Some(opts)
-            }
-            (Some(opts), None) => Some(opts),
-            (None, Some(bsb)) => Some(FileReaderOptions {
-                batch_size_bytes: Some(bsb),
-                ..Default::default()
-            }),
-            (None, None) => None,
+        let base = self.file_reader_options.clone().or_else(|| {
+            self.dataset
+                .table_state
+                .file_reader_options
+                .as_deref()
+                .cloned()
+        });
+        let budget = self
+            .batch_size_bytes
+            .or_else(|| base.as_ref().and_then(|options| options.batch_size_bytes))
+            .or_else(|| self.automatic_batch_size_bytes());
+        if let Some(budget) = budget {
+            let mut options = base.unwrap_or_default();
+            options.batch_size_bytes = Some(budget);
+            Some(options)
+        } else {
+            base
         }
     }
 

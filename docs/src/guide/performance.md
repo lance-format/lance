@@ -93,17 +93,17 @@ debugging query performance.
 
 ### Memory Events
 
-Memory events are emitted while memory observation is on, which works on Linux only; [Observability](observability.md#memory-metrics) describes how `LANCE_MEMORY_OBSERVE` or a call switches it on, and the index builds it observes. Every stage of an observed build emits an event when it starts and another when it completes, and so does the whole build, which `create_index` completes only after its commit. All events of one build carry its `operation_id`, unique within the process, and the `pid` of the process, which together tell apart builds that run at the same time. Ids start from a random value in every process, so a process that restarts with the same pid, as in a container, does not repeat them. A start without a completion marks work that failed, was cancelled, or was still running when the process died, for example because it exceeded its memory limit. For most scalar indices the `load_data` stage completes before the index is sorted or trained, so a build that dies in that work leaves only the start of the build itself open. A field without a value, such as the cgroup fields of a process outside a memory cgroup, is left out. In `pylance`, `LANCE_MEMORY_OBSERVE=1 LANCE_LOG="warn,lance::events::memory=info"` logs these events and no other Lance events. Peaks are lower bounds and cover the whole process, like the memory metrics.
+Memory events are emitted while memory observation is on, which works on Linux only; [Observability](observability.md#memory-metrics) describes how `LANCE_MEMORY_OBSERVE` or a call switches it on, and the index builds, maintenance operations and writes it observes. Every stage of an observed operation emits an event when it starts and another when it completes, and so does the whole operation; an operation that commits, such as `create_index` or compaction, completes only after its commit. All events of one operation carry its `operation_id`, unique within the process, and the `pid` of the process, which together tell apart operations that run at the same time. Ids start from a random value in every process, so a process that restarts with the same pid, as in a container, does not repeat them. A start without a completion marks work that failed, was cancelled, or was still running when the process died, for example because it exceeded its memory limit. For most scalar indices the `load_data` stage completes before the index is sorted or trained, so a build that dies in that work leaves only the start of the build itself open. A MemWAL flush is one operation per attempt, so a retried flush starts again with a new `operation_id`, while a `merge_insert`, update or delete is one operation over all its attempts, so its retry reports the `execute` and `commit` stages again under the same `operation_id`. A field without a value, such as the cgroup fields of a process outside a memory cgroup, is left out. In `pylance`, `LANCE_MEMORY_OBSERVE=1 LANCE_LOG="warn,lance::events::memory=info"` logs these events and no other Lance events. Peaks are lower bounds and cover the whole process, like the memory metrics.
 
 | Event           | Parameter            | Description                                                                                        |
 | --------------- | -------------------- | -------------------------------------------------------------------------------------------------- |
 | `lance::memory` | `event`              | The event type (operation_start, operation_complete, stage_start, stage_complete)                  |
 | `lance::memory` | `pid`                | The id of the process that emitted the event                                                       |
 | `lance::memory` | `operation_id`       | An id unique within the process, shared by every event of one operation                            |
-| `lance::memory` | `operation`          | The observed operation (create_index, merge_index_metadata)                                        |
-| `lance::memory` | `index_type`         | The lowercase type of the index being built (btree, inverted, ivf_pq, ...)                         |
-| `lance::memory` | `stage`              | The stage of the build, on stage events                                                            |
-| `lance::memory` | `peak_bytes`         | The peak resident set size of the process while the stage or build ran, on completion events       |
+| `lance::memory` | `operation`          | The observed operation (create_index, merge_index_metadata, compaction, optimize_indices, mem_wal_flush, write, merge_insert, update, delete) |
+| `lance::memory` | `index_type`         | The lowercase type of the index being built (btree, inverted, ivf_pq, ...), on index builds only   |
+| `lance::memory` | `stage`              | The stage of the operation, on stage events                                                        |
+| `lance::memory` | `peak_bytes`         | The peak resident set size of the process while the stage or operation ran, on completion events   |
 | `lance::memory` | `rss_bytes`          | The resident set size of the process when the event was emitted                                    |
 | `lance::memory` | `cgroup_bytes`       | The memory charged to the cgroup that sets the tightest limit on the process, or to its own cgroup |
 | `lance::memory` | `cgroup_limit_bytes` | The tightest memory limit over the process's cgroup and its ancestors, when one is set             |
@@ -128,8 +128,15 @@ providers. The `LANCE_IO_THREADS` environment variable can be used to override t
 threads. If you increase this variable you may also want to increase the `io_buffer_size`.
 
 The compute thread pool is used for performing computations on data. The number of threads in the
-compute thread pool is determined by the number of cores on the machine. The number of threads in
-the compute thread pool can be overridden by setting the `LANCE_CPU_THREADS` environment variable.
+compute thread pool is determined by the number of cores on the machine: it is the number of logical
+CPUs minus a reservation for I/O and control tasks, with a minimum of 1. The reservation defaults to
+a quarter of the logical CPUs, rounded down and capped at 2, so a 4-CPU machine gets 3 compute threads
+and a machine with 8 or more CPUs gets `num_cpus - 2`. The reservation can be set with the
+`LANCE_IO_CORE_RESERVATION` environment variable (`0` reserves nothing). Machines with 3 or fewer
+CPUs reserve nothing by default; small deployments that want dedicated I/O headroom can set
+`LANCE_IO_CORE_RESERVATION=1`, which holds one core back from the compute pool (a 3-CPU machine then
+gets 2 compute threads). The number of threads in the compute thread pool can be overridden by
+setting the `LANCE_CPU_THREADS` environment variable.
 This is commonly done when running multiple Lance processes on the same machine (e.g when working with
 tools like Ray). Keep in mind that decoding data is a compute intensive operation, even if a workload
 seems I/O bound (like scanning a table) it may still need quite a few compute threads to achieve peak
@@ -299,10 +306,11 @@ typically return a lot of data. However, scanning data can use a lot of memory. 
 operation but we need enough memory to hold the data that we are scanning. The amount of memory needed is
 largely determined by the `io_buffer_size` and the `batch_size` variables.
 
-Each I/O thread should have enough memory to buffer an entire page of data. Pages today are typically between
-8 and 32 MB. This means, as a rule of thumb, you should generally have about 32MB of memory per I/O thread.
-The default `io_buffer_size` is 2GB which is enough to buffer 64 pages of data. If you increase the number
-of I/O threads you should also increase the `io_buffer_size`.
+A scheduler sizes its default read-ahead budget independently of the I/O thread count. On Linux, the default
+is 1/32 of the process's finite cgroup memory limit, between 32 MiB and 2 GiB. When the limit is unavailable,
+the default is 256 MiB. New schedulers reuse the last limit observation for up to one second. An existing
+scheduler keeps the budget it received at construction. Concurrent schedulers each receive a budget. Use `io_buffer_size` or
+`LANCE_DEFAULT_IO_BUFFER_SIZE` to set a scan's read-ahead budget explicitly.
 
 Scans will also decode data (and run any filtering or compute) in parallel on CPU threads. The amount of data
 decoded at any one time is determined by the `batch_size` and the size of your rows. Each CPU thread will
@@ -351,6 +359,11 @@ the scan:
 
 * `fragment_readahead` limits how many fragments may have reads scheduled concurrently. Set it to `1` to match
   the fragment-level I/O pattern, then increase it if the storage connection has spare bandwidth.
+  By default, an indexed scan can read more fragments ahead when their projected columns fit within the
+  byte budget. The estimate uses physical row counts and includes columns needed to recheck the filter.
+  Scans with unknown row counts or variable-width fields use the budget-based fallback. An explicit
+  `fragment_readahead` takes precedence over `LANCE_DEFAULT_FRAGMENT_READAHEAD`; either overrides automatic
+  window selection.
 * `LANCE_IO_THREADS` limits concurrent storage requests for the process. Cloud stores default to 64, which is
   intended for high-bandwidth, in-region access and can be too aggressive across regions or over the public
   internet.
@@ -390,22 +403,52 @@ multiplicatively. During sustained success, the rate increases additively. This 
 
 Local and in-memory stores are **not** throttled.
 
-The AIMD throttle can be tuned via storage options or environment variables. Storage options take precedence
-over environment variables:
+Tune each AIMD controller independently using `lance_aimd_<category>_<setting>` or its
+uppercase environment variable. The categories are `read` (GET and HEAD), `write`,
+`delete`, and `list`. Lance resolves each controller setting in this order.
 
-| Setting            | Storage Option Key              | Env Var                         | Default |
+1. Category storage option, for example `lance_aimd_read_max_rate`.
+2. Category environment variable, for example `LANCE_AIMD_READ_MAX_RATE`.
+3. Generic storage option, for example `lance_aimd_max_rate`.
+4. Generic environment variable, for example `LANCE_AIMD_MAX_RATE`.
+5. Category default.
+
+| Controller setting | Generic storage option          | Generic environment variable    | Default |
 | ------------------ | ------------------------------- | ------------------------------- | ------- |
 | Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000    |
 | Min rate           | `lance_aimd_min_rate`           | `LANCE_AIMD_MIN_RATE`           | 1       |
-| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000   |
+| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (20000 for native S3 reads) |
 | Decrease factor    | `lance_aimd_decrease_factor`    | `LANCE_AIMD_DECREASE_FACTOR`    | 0.5     |
-| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300     |
-| Burst capacity     | `lance_aimd_burst_capacity`     | `LANCE_AIMD_BURST_CAPACITY`     | 100     |
+| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300 (600 for native S3 reads) |
 
-Under sustained success, the default rate grows from 2000 to 10000 requests/s
-in about 27 seconds. Each operation category has its own rate controller.
-The ceiling is a client-side tuning parameter, not a storage-provider limit;
-override it to match the workload and the store's throttling behavior.
+Burst capacity and retry settings are shared across categories. Each takes its
+generic storage option first, then its uppercase environment variable, then its default.
+
+| Shared setting       | Storage option              | Environment variable       | Default |
+| -------------------- | --------------------------- | -------------------------- | ------- |
+| Burst capacity       | `lance_aimd_burst_capacity` | `LANCE_AIMD_BURST_CAPACITY` | 100     |
+| Max retries          | `lance_aimd_max_retries`    | `LANCE_AIMD_MAX_RETRIES`    | 3       |
+| Min backoff (ms)     | `lance_aimd_min_backoff_ms` | `LANCE_AIMD_MIN_BACKOFF_MS` | 100     |
+| Max backoff (ms)     | `lance_aimd_max_backoff_ms` | `LANCE_AIMD_MAX_BACKOFF_MS` | 300     |
+
+Rates are in requests per second. The controller adds the increment after each
+one-second success window. Setting the max rate to `0` removes the client-side
+ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
+and store parameters share each category's budget within a process.
+
+For GET and HEAD on general purpose buckets using the built-in S3 client and
+the default AWS endpoint, the read rate grows by 600 requests/s per successful
+window, up to 20,000 requests/s. S3 Express, custom endpoints, OpenDAL, GCS,
+and Azure use the general defaults of 300 and 10,000 requests/s.
+
+AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix.
+Each process has its own controller for a given bucket and store configuration.
+Several processes reading the same prefix can therefore exceed a single
+controller's ceiling. To use the previous read settings, set
+`lance_aimd_read_additive_increment=300` and `lance_aimd_read_max_rate=11000`
+in the storage options. SDK retries can issue additional HTTP attempts under
+the same READ permit.
+See [the AWS S3 announcement](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/).
 
 ## Fragment Sizing
 
@@ -585,6 +628,19 @@ comparison.
 
 If the dataset has fewer rows than `num_partitions * sample_rate`, the entire dataset is used for training instead.
 
+The sample of a fixed-size-list vector column is drawn as independent random rows. On object storage this costs about
+one request per sampled row once the sample is sparse, which can dominate training time on large tables. Set
+`LANCE_IVF_TRAINING_SAMPLE_BLOCK_ROWS` to read the IVF sample as random contiguous runs of that many rows instead:
+
+```shell
+export LANCE_IVF_TRAINING_SAMPLE_BLOCK_ROWS=64
+```
+
+Each run costs about one request, so the request count drops by roughly the run length. Rows inside a run are neighbors
+in the table, so when neighbors are similar (for example consecutive video frames) a longer run trains slightly worse
+centroids. The value must be a positive integer; unset or `1` keeps independent rows. Quantizer training samples are
+small and always use independent rows.
+
 #### Quantizer Training
 
 After IVF training, a quantizer (e.g. PQ, SQ) is trained to compress vectors. This phase may sample some of the
@@ -597,9 +653,10 @@ The final phase scans the entire vector column, transforms each vector (assignin
 it), and writes the results into per-partition files on disk. This is a streaming operation — data is not accumulated in
 memory.
 
-The input scan uses a 2 GiB I/O readahead buffer by default (configurable via `LANCE_DEFAULT_IO_BUFFER_SIZE`) and reads
-batches of 8,192 rows. Incoming batches are transformed in parallel, with `num_cpus - 2` batches in flight at a time
-(configurable via `LANCE_CPU_THREADS`). Each batch is sorted by partition ID and the slices are written directly to the
+The input scan uses the default I/O readahead budget (configurable via `LANCE_DEFAULT_IO_BUFFER_SIZE`) and reads
+batches of 8,192 rows. Incoming batches are transformed in parallel, with one batch in flight per compute thread (by
+default `num_cpus - min(2, num_cpus / 4)`; see [Threading Model](#threading-model) for the `LANCE_IO_CORE_RESERVATION`
+and `LANCE_CPU_THREADS` overrides). Each batch is sorted by partition ID and the slices are written directly to the
 corresponding partition file. The in-flight memory during this phase is roughly:
 
 ```

@@ -49,7 +49,9 @@ mod index;
 mod tests;
 
 pub use builder::MinHashLshIndexBuilder;
-pub use index::{MinHashLshIndex, merge_minhash_indices};
+pub use index::MinHashLshIndex;
+#[allow(deprecated)]
+pub use index::merge_minhash_indices;
 
 use builder::{RowIdTransform, SignatureSource};
 
@@ -82,6 +84,7 @@ use lance_encoding::constants::{
     COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
 };
 use lance_select::RowAddrMask;
+use lance_table::format::IndexDetailsType;
 use lance_tokenizer::TokenStream;
 use prost::Message;
 use rayon::slice::ParallelSliceMut;
@@ -480,7 +483,7 @@ impl MinHashLshIndexParams {
 
     /// Parse the details stored in the index metadata.
     pub fn from_details_any(details: &prost_types::Any) -> Result<Self> {
-        Self::from_details(&details.to_msg::<pb::MinHashLshIndexDetails>()?)
+        Self::from_details(&decode_minhash_details(details)?)
     }
 
     fn details_hex(&self) -> Result<String> {
@@ -496,6 +499,23 @@ impl MinHashLshIndexParams {
         })?;
         Self::from_details(&details)
     }
+}
+
+/// Whether the supplied type URL declares the registered MinHash LSH details message.
+pub fn is_minhash_details_type(type_url: &str) -> bool {
+    IndexDetailsType::from_url(type_url) == Some(IndexDetailsType::MinHashLsh)
+}
+
+fn decode_minhash_details(details: &prost_types::Any) -> Result<pb::MinHashLshIndexDetails> {
+    if !is_minhash_details_type(&details.type_url) {
+        return Err(Error::invalid_input(format!(
+            "Unrecognized MinHash LSH details type {}",
+            details.type_url
+        )));
+    }
+    Ok(pb::MinHashLshIndexDetails::decode(
+        details.value.as_slice(),
+    )?)
 }
 
 /// Deterministic 64-bit generator (SplitMix64) used to derive the permutation
@@ -850,7 +870,7 @@ impl BasicTrainer for MinHashLshIndexPlugin {
         index_store: &dyn IndexStore,
         request: Box<dyn TrainingRequest>,
         _fragment_ids: Option<Vec<u32>>,
-        _progress: Arc<dyn crate::progress::IndexBuildProgress>,
+        progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         let request = (request as Box<dyn Any>)
             .downcast::<MinHashLshTrainingRequest>()
@@ -860,7 +880,9 @@ impl BasicTrainer for MinHashLshIndexPlugin {
                 )
             })?;
         let builder = MinHashLshIndexBuilder::try_new(request.params.clone())?;
-        let files = builder.train(data, index_store).await?;
+        let files = builder
+            .train_with_progress(data, index_store, progress.as_ref())
+            .await?;
         Ok(CreatedIndex {
             index_details: request.params.details_any()?,
             index_version: MINHASH_LSH_INDEX_VERSION,
@@ -942,7 +964,7 @@ impl ScalarIndexPlugin for MinHashLshIndexPlugin {
     }
 
     fn details_as_json(&self, details: &prost_types::Any) -> Result<serde_json::Value> {
-        let details = details.to_msg::<pb::MinHashLshIndexDetails>()?;
+        let details = decode_minhash_details(details)?;
         let params = MinHashLshIndexParams::from_details(&details)?;
         let mut value = serde_json::to_value(&params)?;
         if let Some(object) = value.as_object_mut() {

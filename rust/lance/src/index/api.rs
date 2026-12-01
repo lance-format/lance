@@ -153,7 +153,9 @@ impl IndexSegment {
     }
 
     /// Return the single column this segment is keyed on, or `None` when it is
-    /// keyed on several -- a genuinely composite index -- or on none at all.
+    /// keyed on several fields or on none at all. This reads the metadata
+    /// declaration; additional plugin dependencies can require further input
+    /// resolution before deciding whether its query inputs are composite.
     ///
     /// Reads the keys as [`IndexMetadata::keyed_field`] does, so a segment
     /// commits under the column its manifest entry is read back keyed on.
@@ -433,6 +435,20 @@ pub trait DatasetIndexExt {
     ) -> Result<Option<IndexMetadata>>;
 
     /// Optimize indices.
+    ///
+    /// [`OptimizeOptions::num_threads`] limits compute-stage parallelism during
+    /// this call, including planning and training. Other operations keep their
+    /// configured parallelism. It is not a process-wide thread or CPU limit,
+    /// and legacy v1 vector writers retain their existing parallelism.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result, index::DatasetIndexExt};
+    /// # use lance_index::optimize::OptimizeOptions;
+    /// # async fn optimize(dataset: &mut Dataset) -> Result<()> {
+    /// dataset.optimize_indices(&OptimizeOptions::append().with_num_threads(2)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     async fn optimize_indices(&mut self, options: &OptimizeOptions) -> Result<()>;
 
     /// Find an index with the given name and return its serialized statistics.
