@@ -3338,8 +3338,10 @@ enum IncomingDetails {
     /// A scalar index's details, which a search does not consult once it has
     /// picked the index by name.
     Scalar,
-    /// A version newer than this build reads, which a newer build merges.
+    /// An opaque version beside a segment whose identifier domain is known.
     Newer,
+    /// Both segments declare the same future format, but their files disagree.
+    SameNewerDeclaration,
 }
 
 #[rstest]
@@ -3387,9 +3389,15 @@ enum IncomingDetails {
     false,
     "Dot"
 )]
-#[case::newer_version(
-    VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
+#[case::unknown_row_domain(
+    VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::L2),
     IncomingDetails::Newer,
+    false,
+    "cannot verify a common row-ID domain"
+)]
+#[case::newer_version_metric(
+    VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
+    IncomingDetails::SameNewerDeclaration,
     false,
     "Dot"
 )]
@@ -3412,12 +3420,17 @@ async fn test_raw_index_commit_rejects_incompatible_vector_segment(
 
     let fragments = dataset.get_fragments();
     assert!(fragments.len() >= 2);
-    let l2_segment = build_ivf_flat_segment(
+    let mut l2_segment = build_ivf_flat_segment(
         &mut dataset,
         DistanceType::L2,
         vec![fragments[0].id() as u32],
     )
     .await;
+    let retained_is_opaque = matches!(incoming_details, IncomingDetails::SameNewerDeclaration);
+    if retained_is_opaque {
+        l2_segment.index_version = i32::MAX;
+    }
+    let retained_details = l2_segment.index_details.clone();
     let mut dataset =
         commit_raw_index_segments(&dataset, vec![("shared", l2_segment)], vec![], false)
             .await
@@ -3443,6 +3456,10 @@ async fn test_raw_index_commit_rejects_incompatible_vector_segment(
                     .unwrap(),
             ));
             incoming.index_version = 0;
+        }
+        IncomingDetails::SameNewerDeclaration => {
+            incoming.index_version = i32::MAX;
+            incoming.index_details = retained_details;
         }
         IncomingDetails::Newer => {
             incoming.index_version = i32::MAX;
@@ -3481,7 +3498,7 @@ async fn test_raw_index_commit_rejects_incompatible_vector_segment(
     assert_eq!(latest.manifest.version, version_before);
     assert_eq!(
         latest.load_indices_by_name("shared").await.unwrap().len(),
-        1
+        usize::from(!retained_is_opaque)
     );
 }
 

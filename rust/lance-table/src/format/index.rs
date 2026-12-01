@@ -430,7 +430,7 @@ impl IndexMetadata {
 
     /// A future vector encoding can share a type URL and version with a
     /// supported encoding while using a different identifier domain.
-    pub(crate) fn row_id_domain_matches(&self, other: &Self) -> bool {
+    pub(crate) fn validate_vector_row_id_domain_with(&self, other: &Self) -> Result<()> {
         fn opaque_vector(index: &IndexMetadata) -> bool {
             index.index_version >= PADDED_RQ_INDEX_VERSION as i32
                 && index.index_details.as_ref().is_some_and(|details| {
@@ -439,11 +439,16 @@ impl IndexMetadata {
                 })
         }
 
-        if opaque_vector(self) || opaque_vector(other) {
-            return self.index_version == other.index_version
-                && self.index_details == other.index_details;
+        if (opaque_vector(self) || opaque_vector(other))
+            && (self.index_version != other.index_version
+                || self.index_details != other.index_details)
+        {
+            return Err(Error::invalid_input(format!(
+                "Index '{}' cannot verify a common row-ID domain for segments {} (version {}) and {} (version {})",
+                self.name, self.uuid, self.index_version, other.uuid, other.index_version,
+            )));
         }
-        self.results_are_row_addrs() == other.results_are_row_addrs()
+        Ok(())
     }
 
     /// Whether a stable-row-ID reader must verify this legacy JSON segment's
@@ -1592,15 +1597,15 @@ mod tests {
             value: vec![0x32, 2, 0x18, 1],
         }));
         assert!(padded.can_follow_stable_row_ids());
-        assert!(aligned.row_id_domain_matches(&padded));
-        let mut pca = aligned.clone();
+        aligned.validate_vector_row_id_domain_with(&padded).unwrap();
+        let mut pca = aligned;
         pca.index_version = 4;
         assert!(!pca.can_follow_stable_row_ids());
-        assert!(!pca.row_id_domain_matches(&padded));
+        assert!(pca.validate_vector_row_id_domain_with(&padded).is_err());
         let mut future = padded.clone();
         future.index_version = 5;
         assert!(!future.can_follow_stable_row_ids());
-        assert!(!future.row_id_domain_matches(&padded));
+        assert!(future.validate_vector_row_id_domain_with(&padded).is_err());
         padded.index_version = 2;
         assert!(padded.has_unversioned_rabit_padding());
     }

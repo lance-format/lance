@@ -1541,7 +1541,8 @@ impl Transaction {
                         continue;
                     }
                     if let Some(first) = first_segments.get(index.name.as_str()) {
-                        if !first.row_id_domain_matches(index) {
+                        first.validate_vector_row_id_domain_with(index)?;
+                        if first.results_are_row_addrs() != index.results_are_row_addrs() {
                             return Err(Error::invalid_input(format!(
                                 "Index '{}' mixes row-ID and row-address segments {} (version {}) \
                                  and {} (version {}); rebuild every segment in one commit",
