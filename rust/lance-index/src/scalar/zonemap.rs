@@ -552,6 +552,18 @@ impl ZoneMapIndex {
     ) -> Result<bool> {
         use std::ops::Bound;
 
+        // Every value of a Null-typed column is NULL. This is inferred from
+        // the type rather than from `null_count`, which writers that read the
+        // physical null count of a `NullArray` stored as 0.
+        if self.data_type == DataType::Null {
+            return Ok(match query {
+                SargableQuery::IsNull() => true,
+                SargableQuery::Equals(target) => target.is_null(),
+                SargableQuery::IsIn(values) => values.iter().any(|v| v.is_null()),
+                _ => false,
+            });
+        }
+
         // For nested types we only track null_count; prune only when certain.
         if self.data_type.is_nested() {
             let all_null = zone.null_count as usize == zone.bound.length;
@@ -1156,7 +1168,16 @@ impl ScalarIndex for ZoneMapIndex {
         let result = if let SargableQuery::IsNull() = query
             && let Some(null_rows) = &self.null_rows
         {
-            SearchResult::exact(null_rows.clone())
+            if self.data_type == DataType::Null {
+                // An older writer stored an empty bitmap for a Null-typed
+                // column. Every row a zone covers is NULL; offsets deleted
+                // before training are in the span too, and the deletion mask
+                // filters them out as it does rows deleted later.
+                let spans = search_zones(&self.zones, metrics, |_| Ok(true))?;
+                SearchResult::exact(spans.row_addrs().selected_rows().clone())
+            } else {
+                SearchResult::exact(null_rows.clone())
+            }
         } else {
             search_zones(&self.zones, metrics, |zone| {
                 self.evaluate_zone_against_query(zone, query)
@@ -1986,7 +2007,7 @@ impl ZoneProcessor for ZoneMapProcessor {
                         array.data_type()
                     )));
                 }
-                *null_count += array.null_count() as u64;
+                *null_count += array.logical_null_count() as u64;
             }
         }
         Ok(())
@@ -2240,6 +2261,10 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
             parser
         };
         Some(Box::new(parser))
+    }
+
+    fn query_domain_recovery_support(&self, _index_details: &prost_types::Any) -> Option<bool> {
+        Some(true)
     }
 
     async fn recover_query_domain(
@@ -2766,12 +2791,9 @@ impl ZoneMapSeedWriter {
     /// contiguous null region instead of one per null row, so all-null and
     /// clustered-null data cost almost nothing to track. `base_offset` is the
     /// fragment-local offset of the chunk's first row.
-    fn record_null_runs(&mut self, chunk: &ArrayRef, base_offset: u32) {
-        let len = chunk.len() as u32;
-        let Some(nulls) = chunk.nulls() else {
-            return;
-        };
-        // The validity buffer marks valid rows; the gaps between its set runs
+    fn record_null_runs(&mut self, nulls: &arrow::buffer::NullBuffer, base_offset: u32) {
+        let len = nulls.len() as u32;
+        // The logical validity marks valid rows; the gaps between its set runs
         // are the null runs.
         let mut cursor = 0u32;
         for (start, end) in nulls.inner().set_slices() {
@@ -2796,6 +2818,10 @@ impl IndexSeedWriter for ZoneMapSeedWriter {
 
     fn observe_batch(&mut self, values: &ArrayRef) -> lance_core::Result<()> {
         let mut offset = 0usize;
+        // Logical nulls: a `NullArray` has no validity buffer at all.
+        let nulls = values
+            .logical_nulls()
+            .filter(|nulls| self.collect_null_positions && nulls.null_count() > 0);
 
         while offset < values.len() {
             let remaining_in_zone = self.rows_per_zone - self.rows_in_current_zone;
@@ -2803,9 +2829,12 @@ impl IndexSeedWriter for ZoneMapSeedWriter {
             let chunk = values.slice(offset, chunk_len);
             self.processor.process_chunk(&chunk)?;
 
-            if self.collect_null_positions && chunk.null_count() > 0 {
-                let base_offset = (self.next_zone_start + self.rows_in_current_zone) as u32;
-                self.record_null_runs(&chunk, base_offset);
+            if let Some(nulls) = &nulls {
+                let chunk_nulls = nulls.slice(offset, chunk_len);
+                if chunk_nulls.null_count() > 0 {
+                    let base_offset = (self.next_zone_start + self.rows_in_current_zone) as u32;
+                    self.record_null_runs(&chunk_nulls, base_offset);
+                }
             }
 
             self.rows_in_current_zone += chunk_len as u64;

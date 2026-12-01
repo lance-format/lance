@@ -117,7 +117,7 @@ if TYPE_CHECKING:
     from . import mem_wal
     from ._dataset.index import Index, IndexInformation
     from .commit import CommitLock
-    from .lance.indices import IndexDescription
+    from .lance.indices import IndexDescription, IndexScanStatistics
     from .progress import FragmentWriteProgress, IndexProgress
     from .types import ReaderLike
 
@@ -185,7 +185,6 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
-        self._uri = uri
         self._storage_options = storage_options
         self._base_store_params = base_store_params
 
@@ -224,6 +223,7 @@ class LanceDataset(pa.dataset.Dataset):
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             base_store_params=base_store_params,
         )
+        self._uri = self._ds.uri
         self._default_scan_options = _snapshot_scan_scope_defaults(default_scan_options)
         self._read_params = read_params
 
@@ -394,7 +394,7 @@ class LanceDataset(pa.dataset.Dataset):
         .. code-block:: python
 
             ds = lance.open("dataset.lance")
-            ds.tags.create("v2-prod-20250203", 10)
+            ds.tags.create("v2-prod-20250203", 10, metadata={"owner": "analytics"})
 
             tags = ds.tags.list()
 
@@ -412,7 +412,7 @@ class LanceDataset(pa.dataset.Dataset):
         .. code-block:: python
 
             ds = lance.open("dataset.lance")
-            ds.create_branch("v2-prod-20250203")
+            ds.create_branch("v2-prod-20250203", metadata={"owner": "analytics"})
 
             branches = ds.branches.list()
 
@@ -424,6 +424,8 @@ class LanceDataset(pa.dataset.Dataset):
         branch: str,
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]] = None,
         storage_options: Optional[Dict[str, str]] = None,
+        *,
+        metadata: Optional[Dict[str, str]] = None,
     ) -> "LanceDataset":
         """Create a new branch from a version or tag.
 
@@ -442,9 +444,13 @@ class LanceDataset(pa.dataset.Dataset):
             a version number in a specified branch. (None, None) means the latest
             version_number on the default branch. ``("main", version)`` is an
             explicit alias for the default branch in this reference context.
+            The reference cannot resolve to a detached version, which is not
+            part of the dataset's history; restore it first.
         storage_options: Optional[Dict[str, str]]
             Storage options for the underlying object store. If not provided,
             the storage options from the current dataset will be used.
+        metadata: dict[str, str], optional
+            Metadata stored with the branch when its name is reserved.
         Returns
         -------
         LanceDataset
@@ -452,7 +458,9 @@ class LanceDataset(pa.dataset.Dataset):
         """
         if storage_options is None:
             storage_options = self._storage_options
-        new_ds = self._ds.create_branch(branch, reference, storage_options)
+        new_ds = self._ds.create_branch(
+            branch, reference, storage_options, metadata=metadata
+        )
         ds = LanceDataset.__new__(LanceDataset)
         ds._ds = new_ds
         ds._uri = new_ds.uri
@@ -513,6 +521,39 @@ class LanceDataset(pa.dataset.Dataset):
         index.
         """
         return self._ds.remap_row_addrs(addrs)
+
+    def index_scan_statistics(
+        self, index_name: str, *, include_segment_stats: bool = False
+    ) -> IndexScanStatistics:
+        """Inspect a named data index at this dataset version.
+
+        The default reads only the pinned manifest. Unknown measurements are
+        returned as ``None``. An empty ``covered_fragment_ids`` bitmap means
+        the segment covers zero fragments. Set ``include_segment_stats=True``
+        to resolve fragment-reuse coverage, verify legacy JSON and legacy
+        vector address coverage, and inspect IVF models. This may read index
+        files, including partitions when verifying legacy vector coverage.
+        For overlapping legacy vector segments that store stable row IDs,
+        coverage remains unknown even in detailed mode. Detailed statistics
+        return one entry count per partition of each eligible vector segment.
+        Each data byte total counts a file once by storage base and path.
+        JSON details report ``target_index_type`` and include
+        ``target_index_version`` when the wrapper recorded a version.
+
+        Raises
+        ------
+        KeyError
+            If the name is absent from the snapshot.
+
+        Examples
+        --------
+        >>> stats = dataset.index_scan_statistics("embedding_idx")  # doctest: +SKIP
+        >>> stats.dataset_version == dataset.version  # doctest: +SKIP
+        True
+        """
+        return self._ds.index_scan_statistics(
+            index_name, include_segment_stats=include_segment_stats
+        )
 
     def index_statistics(self, index_name: str) -> Dict[str, Any]:
         warnings.warn(
@@ -656,8 +697,9 @@ class LanceDataset(pa.dataset.Dataset):
                     "distance_range": (0.0, 1.0),
                 }
 
-            ``q`` may also be a 2-D array-like value, or a list of vectors, for
-            fixed-size vector columns. In that case Lance runs a batch nearest-neighbor
+            ``q`` may also be a 2-D array-like value, a list of vectors, or an Arrow
+            list, large-list, or fixed-size-list array, including chunked arrays.
+            For fixed-size vector columns, Lance runs a batch nearest-neighbor
             query, returns up to ``k`` rows for each query vector, and adds
             an Int32 non-null ``query_index`` as the first output column to identify
             the source query for each result row.
@@ -666,8 +708,9 @@ class LanceDataset(pa.dataset.Dataset):
             used for batch nearest-neighbor search. When ``use_index`` is true and a
             vector index is available, each query vector is searched through the index
             path; otherwise the flat batch path is used.
-            For multivector columns, ``"warp_imputation_rank"`` tunes WARP search;
-            see :meth:`ScannerBuilder.nearest`.
+            For multivector columns, a list-shaped query is one late-interaction
+            query. The ``"warp_imputation_rank"`` option tunes WARP search.
+            See :meth:`ScannerBuilder.nearest`.
 
         batch_size: int, default None
             The maximum number of rows per batch.  In some cases batches can be
@@ -1227,6 +1270,7 @@ class LanceDataset(pa.dataset.Dataset):
         io_buffer_size: Optional[int] = None,
         late_materialization: Optional[bool | List[str]] = None,
         blob_mode: str = _BLOB_PANDAS_MODE_LAZY,
+        batch_size_bytes: Optional[int] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -1241,6 +1285,8 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
+        batch_size_bytes: int, optional
+            Approximate byte target per scan batch.
         blob_mode: str, default "lazy"
             Controls how blob columns are returned.
 
@@ -1257,6 +1303,7 @@ class LanceDataset(pa.dataset.Dataset):
             offset=offset,
             nearest=nearest,
             batch_size=batch_size,
+            batch_size_bytes=batch_size_bytes,
             io_buffer_size=io_buffer_size,
             batch_readahead=batch_readahead,
             fragment_readahead=fragment_readahead,
@@ -1532,9 +1579,10 @@ class LanceDataset(pa.dataset.Dataset):
         """
         if filter is not None:
             raise ValueError("get_fragments() does not support filter yet")
+        snapshot = copy.copy(self)
         return [
-            LanceFragment(self, fragment_id=None, fragment=f)
-            for f in self._ds.get_fragments()
+            LanceFragment(snapshot, None, fragment=fragment, _dataset_is_snapshot=True)
+            for fragment in snapshot._ds.get_fragments()
         ]
 
     def fragment_ids(self) -> Bitmap:
@@ -1558,10 +1606,13 @@ class LanceDataset(pa.dataset.Dataset):
 
     def get_fragment(self, fragment_id: int) -> Optional[LanceFragment]:
         """Get the fragment with fragment id."""
-        raw_fragment = self._ds.get_fragment(fragment_id)
+        snapshot = copy.copy(self)
+        raw_fragment = snapshot._ds.get_fragment(fragment_id)
         if raw_fragment is None:
             return None
-        return LanceFragment(self, fragment_id=None, fragment=raw_fragment)
+        return LanceFragment(
+            snapshot, None, fragment=raw_fragment, _dataset_is_snapshot=True
+        )
 
     def io_stats_snapshot(self) -> IOStats:
         """
@@ -1796,22 +1847,28 @@ class LanceDataset(pa.dataset.Dataset):
             ]
         )
 
-    def _take_rows(
+    def take_row_ids(
         self,
         row_ids: Union[List[int], pa.Array],
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
-        **kargs,
     ) -> pa.Table:
-        """Select rows by row_ids.
+        """Select rows by their row IDs, in the requested order.
 
-        **Unstable API**. Internal use only
+        Get row IDs from the ``_rowid`` column of a scan with
+        ``with_row_id=True``. These are different from the row positions used
+        by :py:meth:`take`. When stable row IDs are enabled, they can also differ
+        from the ``_rowaddr`` column returned by ``with_row_address=True``.
+
+        Use IDs from the same dataset version. IDs from another version may
+        refer to different rows or no longer exist, for example after compaction
+        when stable row IDs are disabled.
 
         Parameters
         ----------
-        row_ids : List Array or array-like
-            row IDs to select in the dataset.
+        row_ids : list of int or pyarrow.Array
+            Row IDs to select. Duplicate IDs produce duplicate rows.
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
@@ -1825,12 +1882,25 @@ class LanceDataset(pa.dataset.Dataset):
             the result is only complete for live ids: use it only for ids known
             to be live, for example ids read from an index built after the
             last deletion.
-        **kwargs : dict, optional
-            See scanner() method for full parameter description.
 
         Returns
         -------
-        table : Table
+        table : pyarrow.Table
+            Selected rows in input order. By default, deleted rows are omitted.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]}),
+        ...     "memory://take_row_ids",
+        ... )
+        >>> row_ids = ds.to_table(
+        ...     columns=[], filter="a > 1", with_row_id=True
+        ... )["_rowid"].to_pylist()
+        >>> ds.take_row_ids(row_ids, columns=["b"]).to_pydict()
+        {'b': ['y', 'z']}
         """
         columns_with_transform = None
         if isinstance(columns, dict):
@@ -1845,6 +1915,19 @@ class LanceDataset(pa.dataset.Dataset):
                     ignore_deletions=ignore_deletions,
                 )
             ]
+        )
+
+    def _take_rows(
+        self,
+        row_ids: Union[List[int], pa.Array],
+        columns: Optional[Union[List[str], Dict[str, str]]] = None,
+        *,
+        ignore_deletions: bool = False,
+        **kargs,
+    ) -> pa.Table:
+        """Compatibility alias for :py:meth:`take_row_ids`."""
+        return self.take_row_ids(
+            row_ids, columns=columns, ignore_deletions=ignore_deletions
         )
 
     def take_blobs(
@@ -2865,6 +2948,7 @@ class LanceDataset(pa.dataset.Dataset):
         ds = copy.copy(self)
         if version != ds.version:
             ds._ds = self._ds.checkout_version(version)
+            ds._uri = ds._ds.uri
         return ds
 
     def restore(self):
@@ -3766,6 +3850,7 @@ class LanceDataset(pa.dataset.Dataset):
         streaming_sample_rate: Optional[int] = None,
         streaming_coreset_rate: Optional[int] = None,
         streaming_refine_passes: Optional[int] = None,
+        kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
         require_commit: bool = True,
@@ -3995,6 +4080,8 @@ class LanceDataset(pa.dataset.Dataset):
                 kwargs["streaming_coreset_rate"] = streaming_coreset_rate
             if streaming_refine_passes is not None:
                 kwargs["streaming_refine_passes"] = streaming_refine_passes
+            if kmeans_algorithm is not None:
+                kwargs["kmeans_algorithm"] = kmeans_algorithm
 
             if (precomputed_partition_dataset is not None) and (ivf_centroids is None):
                 raise ValueError(
@@ -4177,6 +4264,7 @@ class LanceDataset(pa.dataset.Dataset):
         streaming_sample_rate: Optional[int] = None,
         streaming_coreset_rate: Optional[int] = None,
         streaming_refine_passes: Optional[int] = None,
+        kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         **kwargs,
@@ -4296,6 +4384,15 @@ class LanceDataset(pa.dataset.Dataset):
             Number of extra streaming Lloyd refinement passes to run after streaming
             coreset training. Each pass loads at most
             ``num_partitions * streaming_sample_rate`` raw vectors at a time.
+        kmeans_algorithm : str, optional
+            The clustering that trains IVF centroids and PQ codebooks:
+            ``"lloyd"`` (the default) or ``"emeans"``. e-means supports only
+            ``l2`` and ``cosine``; other metrics are rejected, even with
+            ``ivf_centroids``. It ignores ``max_iters``. IVF uses it at each
+            node of hierarchical k-means, when more than 256 partitions are
+            trained from a sample; streaming training and retraining from
+            ``ivf_centroids`` always run Lloyd. PQ uses it for codebooks trained
+            from scratch on at least 16 rows per code.
         kwargs :
             Parameters passed to the index building process.
 
@@ -4420,6 +4517,7 @@ class LanceDataset(pa.dataset.Dataset):
             streaming_sample_rate=streaming_sample_rate,
             streaming_coreset_rate=streaming_coreset_rate,
             streaming_refine_passes=streaming_refine_passes,
+            kmeans_algorithm=kmeans_algorithm,
             skip_transpose=skip_transpose,
             require_commit=True,
             **kwargs,
@@ -4457,6 +4555,7 @@ class LanceDataset(pa.dataset.Dataset):
         streaming_sample_rate: Optional[int] = None,
         streaming_coreset_rate: Optional[int] = None,
         streaming_refine_passes: Optional[int] = None,
+        kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
         **kwargs,
@@ -4567,6 +4666,7 @@ class LanceDataset(pa.dataset.Dataset):
             streaming_sample_rate=streaming_sample_rate,
             streaming_coreset_rate=streaming_coreset_rate,
             streaming_refine_passes=streaming_refine_passes,
+            kmeans_algorithm=kmeans_algorithm,
             skip_transpose=skip_transpose,
             rabitq_model=rabitq_model,
             require_commit=False,
@@ -5069,6 +5169,8 @@ class LanceDataset(pa.dataset.Dataset):
             a version number in a specified branch. (None, None) means the latest
             version_number on the default branch. ``("main", version)`` is an
             explicit alias for the default branch in this reference context.
+            The reference cannot resolve to a detached version, which is not
+            part of the dataset's history; restore it first.
         storage_options : dict, optional
             Object store configuration for the new dataset (e.g., credentials,
             endpoints). This replaces the store the target metadata is written
@@ -5251,6 +5353,8 @@ class LanceDataset(pa.dataset.Dataset):
             An integer specifies a version number in the current branch; a string
             specifies a tag name; a Tuple[Optional[str], Optional[int]] specifies
             a version number in a specified branch.
+            The reference cannot resolve to a detached version, which is not
+            part of the dataset's history; restore it first.
         storage_options : dict, optional
             Object store configuration for the destination dataset. If omitted,
             the source dataset's storage options are used.
@@ -5436,8 +5540,11 @@ class LanceDataset(pa.dataset.Dataset):
         Compare changes between two versions of this dataset.
 
         You must specify either ``compared_against`` (shorthand for comparing the
-        current version against a specific older version) or both ``begin_version``
+        current version against a specific version) or both ``begin_version``
         and ``end_version`` for an explicit range.
+
+        Delta accessors raise ``ValueError`` if ``begin_version`` is greater than
+        ``end_version``.
 
         Reading row changes requires stable row IDs at both nonzero endpoints.
         Enable them when creating the dataset with ``enable_stable_row_ids=True``.
@@ -5447,8 +5554,7 @@ class LanceDataset(pa.dataset.Dataset):
         ----------
         compared_against : int, optional
             The version to compare the current dataset version against.
-            This is a shorthand for setting ``begin_version=compared_against``
-            and ``end_version=self.version``.
+            The smaller version is the start and the larger version is the end.
         begin_version : int, optional
             The start version (exclusive) for the comparison range.
             Must be used together with ``end_version``.

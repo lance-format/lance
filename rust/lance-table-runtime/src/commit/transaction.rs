@@ -38,7 +38,7 @@ use super::publish::{
     write_transaction_file,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
-use super::transactions::{TransactionReadSource, load_and_sort_new_transactions};
+use super::transactions::{TransactionReadSource, load_and_sort_new_transactions_with_location};
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
 /// The build config for one commit attempt against `dataset`'s current manifest.
@@ -436,6 +436,200 @@ impl<'a> CommitTransactionOptions<'a> {
     }
 }
 
+/// The source of the retryable conflict a conditional commit reports when
+/// another writer committed first: the latest version had moved past the
+/// expected one, or the handler reported the target version taken. A write
+/// that failed on its own reports its error as the source instead.
+#[derive(Debug)]
+pub struct ConcurrentVersion(String);
+
+impl ConcurrentVersion {
+    pub fn conflict(version: u64, message: String) -> Error {
+        Error::retryable_commit_conflict_source(version, Box::new(Self(message)))
+    }
+
+    /// Whether `error` is a conditional commit's loss to another writer.
+    pub fn caused(error: &Error) -> bool {
+        matches!(
+            error.find_root(),
+            Error::RetryableCommitConflict { source, .. }
+                if source.downcast_ref::<Self>().is_some()
+        )
+    }
+}
+
+impl std::fmt::Display for ConcurrentVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConcurrentVersion {}
+
+/// The attempts `commit_config` allows a commit that rebases.
+pub fn commit_attempt_budget(commit_config: &CommitConfig) -> u32 {
+    std::cmp::max(commit_config.num_retries, 1)
+}
+
+/// The read-version schema whose field identity every transaction in an
+/// allocating clustering submission's window is judged against; see
+/// `refuse_field_identity_change`. `None` when no such judgement applies.
+fn clustering_identity_fence(
+    read_version_dataset: &Table,
+    build_config: &ManifestBuildConfig,
+) -> Option<lance_core::datatypes::Schema> {
+    (!read_version_dataset.manifest.uses_non_reusable_field_ids()
+        && build_config.allocates_clustering_definitions(&read_version_dataset.manifest))
+    .then(|| read_version_dataset.schema().clone())
+}
+
+/// What [`check_commit_window`] checked a transaction against.
+struct CommitWindow<'a> {
+    /// The latest table the checks covered.
+    dataset: Table,
+    /// The rebase to finish against `dataset`.
+    rebase: TransactionRebase<'a>,
+    other_transactions: Vec<(u64, Arc<Transaction>)>,
+    latest_location: Option<ManifestLocation>,
+}
+
+/// Checks `transaction` against every version committed after `dataset` by
+/// the ordinary conflict rules. Writes nothing.
+#[allow(clippy::too_many_arguments)]
+async fn check_commit_window<'a>(
+    original_dataset: &Table,
+    dataset: &Table,
+    read_version_dataset: &Table,
+    read_version: u64,
+    transaction: Transaction,
+    affected_rows: Option<&'a RowAddrTreeMap>,
+    inserted_row_count: Option<u64>,
+    append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
+    identity_fence: Option<&lance_core::datatypes::Schema>,
+) -> Result<CommitWindow<'a>> {
+    let checked_since = dataset.manifest.version;
+    let source = if append_idempotency_key.is_some() {
+        TransactionReadSource::Storage
+    } else {
+        TransactionReadSource::SessionCache
+    };
+    let (dataset, other_transactions, latest_location) =
+        load_and_sort_new_transactions_with_location(dataset, source).await?;
+
+    ensure_can_write_manifest(&dataset.manifest)?;
+
+    // See if we can retry the commit. Try to account for all
+    // transactions that have been committed since the read_version.
+    // Use small amount of backoff to handle transactions that all
+    // started at exact same time better.
+
+    let mut rebase = TransactionRebase::for_commit_attempt(
+        original_dataset,
+        transaction,
+        affected_rows,
+        (!other_transactions.is_empty()).then_some(read_version_dataset),
+        inserted_row_count,
+    )
+    .await?
+    .with_read_version_dataset(read_version_dataset);
+    rebase.load_current_lineage(&dataset).await?;
+    let seen = other_transactions
+        .iter()
+        .map(|(version, _)| *version)
+        .collect::<HashSet<_>>();
+    let missing = (checked_since + 1..=dataset.manifest.version)
+        .filter(|version| !seen.contains(version))
+        .collect::<Vec<_>>();
+    if let Some(key) = append_idempotency_key {
+        if let Some(version) = key.committed_version(&other_transactions) {
+            original_dataset.view().ensure_branch_exists().await?;
+            return Err(Error::append_already_committed(version));
+        }
+        if !missing.is_empty() {
+            return Err(Error::commit_conflict_source(
+                dataset.manifest.version,
+                format!(
+                    "Cannot check append idempotency because the transaction history is \
+                     missing at versions {missing:?}"
+                )
+                .into(),
+            ));
+        }
+    }
+    rebase.check_missing_versions(
+        &missing,
+        dataset.manifest.version,
+        read_version_dataset.schema(),
+        dataset.schema(),
+    )?;
+    // A retry's window starts after its previous attempt, so it would
+    // miss the moves recorded there; not tracking only costs coverage.
+    if checked_since == read_version && missing.is_empty() {
+        rebase.track_moved_files();
+    }
+    // A cleaned-up version may have replaced a key field; an identity
+    // window with a hole cannot be judged, so it is refused.
+    if identity_fence.is_some() && !missing.is_empty() {
+        return Err(Error::commit_conflict_source(
+            dataset.manifest.version,
+            format!(
+                "versions {missing:?} between this submission's read version and the \
+                 latest were cleaned up, so the field identity of its clustering keys \
+                 cannot be checked; reload the table and rebuild the list"
+            )
+            .into(),
+        ));
+    }
+
+    for (other_version, other_transaction) in other_transactions.iter() {
+        if let Some(read_schema) = identity_fence {
+            conflict_resolver::refuse_field_identity_change(
+                read_schema,
+                other_transaction,
+                *other_version,
+            )?;
+        }
+        rebase.check_txn(other_transaction, *other_version)?;
+    }
+    Ok(CommitWindow {
+        dataset,
+        rebase,
+        other_transactions,
+        latest_location,
+    })
+}
+
+/// Checks `transaction`, read from `dataset`, against every version
+/// committed since by the rules [`commit_transaction`] applies before it
+/// rebases, and returns the latest table those checks covered. Writes
+/// nothing.
+pub async fn check_versions_since_read(
+    dataset: &Table,
+    transaction: &Transaction,
+    build_config: &ManifestBuildConfig,
+) -> Result<Table> {
+    if dataset.manifest.version != transaction.read_version {
+        return Err(Error::internal(format!(
+            "the versions since read version {} must be checked from that version, not {}",
+            transaction.read_version, dataset.manifest.version
+        )));
+    }
+    let identity_fence = clustering_identity_fence(dataset, build_config);
+    let window = check_commit_window(
+        dataset,
+        dataset,
+        dataset,
+        transaction.read_version,
+        transaction.clone(),
+        None,
+        None,
+        None,
+        identity_fence.as_ref(),
+    )
+    .await?;
+    Ok(window.dataset)
+}
+
 /// Attempt to commit a transaction, with retries and conflict resolution.
 pub async fn commit_transaction(
     dataset: &Table,
@@ -482,7 +676,7 @@ async fn commit_transaction_inner(
         build_config,
         commit_config,
         retry_timeout,
-        manifest_naming_scheme,
+        mut manifest_naming_scheme,
         affected_rows,
         inserted_row_count,
         append_idempotency_key,
@@ -490,6 +684,17 @@ async fn commit_transaction_inner(
         tagged_frag_reuse_trim,
         ..
     } = options;
+    // The next attached version follows the one the transaction read. A
+    // detached version has no place in the history to follow, so this is the
+    // caller's mistake rather than an exhausted version space.
+    if is_detached_version(transaction.read_version) {
+        return Err(Error::invalid_input(format!(
+            "cannot commit on top of detached version {}: detached versions are not part of \
+             the dataset's history. Commit the change as detached to build on it, or restore \
+             the detached version to make it the latest version first",
+            transaction.read_version
+        )));
+    }
     if append_idempotency_key.is_some()
         && (expected_latest_version.is_some() || build_config.disable_transaction_file())
     {
@@ -503,6 +708,10 @@ async fn commit_transaction_inner(
     let read_version = transaction.read_version;
     let mut target_version = read_version + 1;
     let original_dataset = dataset.clone();
+    // Read-side locations are authoritative for publication only when both
+    // bindings match; callers may override the write handler or store.
+    let reuse_read_location = std::ptr::eq(commit_handler, dataset.state.commit_handler.as_ref())
+        && std::ptr::eq(object_store, dataset.state.object_store.as_ref());
     let conditional_commit = expected_latest_version.is_some();
     if let Some(expected) = expected_latest_version
         && expected != read_version
@@ -559,7 +768,7 @@ async fn commit_transaction_inner(
     let num_attempts = if conditional_commit {
         1
     } else {
-        std::cmp::max(commit_config.num_retries, 1)
+        commit_attempt_budget(commit_config)
     };
     let mut backoff = SlotBackoff::default();
     // `retry_timeout` bounds the conflict-retry phase, which starts once the
@@ -574,11 +783,10 @@ async fn commit_transaction_inner(
     // `refuse_field_identity_change`. Decided from the version the transaction
     // read, not from the handle it was submitted through, which may already
     // be at a later, activated version.
-    let identity_fence = (!read_version_dataset.manifest.uses_non_reusable_field_ids()
-        && build_config.allocates_clustering_definitions(&read_version_dataset.manifest))
-    .then(|| read_version_dataset.schema().clone());
+    let identity_fence = clustering_identity_fence(&read_version_dataset, build_config);
 
     while backoff.attempt() < num_attempts {
+        let mut latest_location = None;
         // We are pessimistic here and assume there may be other transactions
         // we need to check for. We could be optimistic here and blindly
         // attempt to commit, giving faster performance for sequence writes and
@@ -587,104 +795,39 @@ async fn commit_transaction_inner(
         // for users. So we always check for other transactions.
         if let Some(expected_version) = expected_latest_version {
             ensure_can_write_manifest(&dataset.manifest)?;
-            let (latest_manifest, _) = dataset.latest_manifest().await?;
+            let (latest_manifest, location) = dataset.latest_manifest().await?;
+            latest_location = Some(location);
             if latest_manifest.version != expected_version {
-                return Err(Error::retryable_commit_conflict_source(
+                return Err(ConcurrentVersion::conflict(
                     expected_version,
                     format!(
                         "latest version advanced from the expected {expected_version} to {} \
-                         before the conditional restore could commit",
+                         before the conditional commit could be applied",
                         latest_manifest.version
-                    )
-                    .into(),
+                    ),
                 ));
             }
         } else if !strict_overwrite {
             let checked_since = dataset.manifest.version;
-            let source = if append_idempotency_key.is_some() {
-                TransactionReadSource::Storage
-            } else {
-                TransactionReadSource::SessionCache
-            };
-            let (loaded_dataset, other_transactions) =
-                load_and_sort_new_transactions(&dataset, source).await?;
-            dataset = loaded_dataset;
-
-            ensure_can_write_manifest(&dataset.manifest)?;
-
-            // See if we can retry the commit. Try to account for all
-            // transactions that have been committed since the read_version.
-            // Use small amount of backoff to handle transactions that all
-            // started at exact same time better.
-
-            let mut rebase = TransactionRebase::for_commit_attempt(
+            let CommitWindow {
+                dataset: loaded_dataset,
+                mut rebase,
+                other_transactions,
+                latest_location: location,
+            } = check_commit_window(
                 &original_dataset,
+                &dataset,
+                &read_version_dataset,
+                read_version,
                 transaction,
                 affected_rows,
-                (!other_transactions.is_empty()).then_some(&read_version_dataset),
                 inserted_row_count,
+                append_idempotency_key,
+                identity_fence.as_ref(),
             )
-            .await?
-            .with_read_version_dataset(&read_version_dataset);
-            rebase.load_current_lineage(&dataset).await?;
-            let seen = other_transactions
-                .iter()
-                .map(|(version, _)| *version)
-                .collect::<HashSet<_>>();
-            let missing = (checked_since + 1..=dataset.manifest.version)
-                .filter(|version| !seen.contains(version))
-                .collect::<Vec<_>>();
-            if let Some(key) = append_idempotency_key {
-                if let Some(version) = key.committed_version(&other_transactions) {
-                    original_dataset.view().ensure_branch_exists().await?;
-                    return Err(Error::append_already_committed(version));
-                }
-                if !missing.is_empty() {
-                    return Err(Error::commit_conflict_source(
-                        dataset.manifest.version,
-                        format!(
-                            "Cannot check append idempotency because the transaction history is \
-                             missing at versions {missing:?}"
-                        )
-                        .into(),
-                    ));
-                }
-            }
-            rebase.check_missing_versions(
-                &missing,
-                dataset.manifest.version,
-                read_version_dataset.schema(),
-                dataset.schema(),
-            )?;
-            // A retry's window starts after its previous attempt, so it would
-            // miss the moves recorded there; not tracking only costs coverage.
-            if checked_since == read_version && missing.is_empty() {
-                rebase.track_moved_files();
-            }
-            // A cleaned-up version may have replaced a key field; an identity
-            // window with a hole cannot be judged, so it is refused.
-            if identity_fence.is_some() && !missing.is_empty() {
-                return Err(Error::commit_conflict_source(
-                    dataset.manifest.version,
-                    format!(
-                        "versions {missing:?} between this submission's read version and the \
-                         latest were cleaned up, so the field identity of its clustering keys \
-                         cannot be checked; reload the table and rebuild the list"
-                    )
-                    .into(),
-                ));
-            }
-
-            for (other_version, other_transaction) in other_transactions.iter() {
-                if let Some(read_schema) = &identity_fence {
-                    conflict_resolver::refuse_field_identity_change(
-                        read_schema,
-                        other_transaction,
-                        *other_version,
-                    )?;
-                }
-                rebase.check_txn(other_transaction, *other_version)?;
-            }
+            .await?;
+            dataset = loaded_dataset;
+            latest_location = location;
 
             if row_write && checked_since != read_version && !other_transactions.is_empty() {
                 rebase.recheck_fragment_removals(submitted_transaction);
@@ -701,6 +844,23 @@ async fn commit_transaction_inner(
             tagged_rewrite = assembly;
         } else {
             ensure_can_write_manifest(&dataset.manifest)?;
+        }
+
+        // Migration can rename manifests without advancing the version, leaving
+        // idle writers' cached V1 locations stale. Reuse catch-up's authoritative
+        // location when possible. Strict overwrites skip catch-up and must look
+        // up the latest location, since their historical manifest may be pruned.
+        // Keep an observed V2 scheme across retries: migration is one-way.
+        if manifest_naming_scheme == ManifestNamingScheme::V1 {
+            manifest_naming_scheme = match latest_location.filter(|_| reuse_read_location) {
+                Some(location) => location.naming_scheme,
+                None => {
+                    commit_handler
+                        .resolve_latest_location(&dataset.state.base, object_store)
+                        .await?
+                        .naming_scheme
+                }
+            };
         }
         let attempt_start = Instant::now();
         let retry_start = *retry_start.get_or_insert(attempt_start);
@@ -750,7 +910,7 @@ async fn commit_transaction_inner(
         target_version = dataset.manifest.version + 1;
         if is_detached_version(target_version) {
             return Err(Error::internal(
-                "more than 2^65 versions have been created and so regular version numbers are appearing as 'detached' versions.",
+                "more than 2^63 versions have been created and so regular version numbers are appearing as 'detached' versions.",
             ));
         }
         // Build an up-to-date manifest from the transaction and current
@@ -1074,11 +1234,10 @@ async fn commit_transaction_inner(
         "Failed to commit the transaction after {} retries.",
         commit_config.num_retries
     );
+    // A conditional commit makes one attempt and reaches this point only
+    // after the handler reported the target version taken.
     if conditional_commit {
-        Err(Error::retryable_commit_conflict_source(
-            target_version,
-            message.into(),
-        ))
+        Err(ConcurrentVersion::conflict(target_version, message))
     } else {
         Err(Error::commit_conflict_source(
             target_version,

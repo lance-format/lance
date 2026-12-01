@@ -3,6 +3,7 @@
 
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -25,6 +26,37 @@ from .venv_manager import _lance_namespace_dependency, _pip_install
 )
 def test_lance_namespace_dependency(version: str, expected: str):
     assert _lance_namespace_dependency(version) == expected
+
+
+def test_persistent_venv_rebuilds_a_marker_without_test_dependencies(
+    monkeypatch, tmp_path
+):
+    version = "15.0.0"
+    venv_path = tmp_path / "venv"
+    executor = venv_manager.VenvExecutor(version, venv_path, persistent=True)
+
+    def create_venv(*args, **kwargs):
+        executor.python_path.parent.mkdir(parents=True)
+        executor.python_path.touch()
+
+    create_venv()
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    (venv_path / ".compat_ref").write_text(f"{version}\n{python_version}")
+
+    installs = []
+    monkeypatch.delenv("COMPAT_PREBUILT_REF", raising=False)
+    monkeypatch.setattr(venv_manager.subprocess, "run", create_venv)
+    monkeypatch.setattr(
+        venv_manager,
+        "_pip_install",
+        lambda python, requirements: installs.append(requirements),
+    )
+    executor.create()
+    assert len(installs) == 1
+    assert "numpy" in installs[0]
+
+    venv_manager.VenvExecutor(version, venv_path, persistent=True).create()
+    assert len(installs) == 1
 
 
 @pytest.fixture

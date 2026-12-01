@@ -518,9 +518,22 @@ impl<'a> TableView<'a> {
         branch: &str,
         version: impl Into<refs::Ref>,
     ) -> Result<BranchReservation> {
+        self.reserve_branch_with_metadata(branch, version, HashMap::new())
+            .await
+    }
+
+    /// Atomically reserve a branch name with user metadata in the branch ref.
+    pub async fn reserve_branch_with_metadata(
+        &self,
+        branch: &str,
+        version: impl Into<refs::Ref>,
+        metadata: HashMap<String, String>,
+    ) -> Result<BranchReservation> {
         refs::check_new_branch(branch)?;
 
         let (source_branch, version_number) = self.resolve_reference(version.into()).await?;
+        // Before the reservation is written, so a rejected source leaves no ref behind.
+        refs::ensure_clone_source_attached(version_number)?;
         let branch_location = self.branch_location().find_branch(Some(branch))?;
         let branch_file = refs::branch_contents_path(&self.refs.root()?.path, branch);
         if self.state.object_store.exists(&branch_file).await? {
@@ -541,7 +554,7 @@ impl<'a> TableView<'a> {
         // Claim the name before the clone can write into another creator's branch.
         let contents = self
             .branches()
-            .create(branch, version_number, source_branch.as_deref())
+            .create_with_metadata(branch, version_number, source_branch.as_deref(), metadata)
             .await?;
         Ok(BranchReservation {
             branch: branch.to_string(),

@@ -15,7 +15,7 @@ mod lineage;
 mod overlays;
 mod planning;
 mod repack;
-mod undeferrable_withdrawal;
+pub mod undeferrable_withdrawal;
 mod vector;
 use self::remapping::RemappedIndex;
 use super::*;
@@ -125,6 +125,15 @@ async fn can_use_binary_copy(
 ) -> bool {
     runtime::execution::can_use_binary_copy(&dataset.table_view().to_table(), options, fragments)
         .await
+}
+
+struct SavedCompactionPlan(CompactionPlan);
+
+#[async_trait]
+impl CompactionPlanner for SavedCompactionPlan {
+    async fn plan(&self, _dataset: &Dataset) -> Result<CompactionPlan> {
+        Ok(self.0.clone())
+    }
 }
 
 fn sample_data() -> RecordBatch {

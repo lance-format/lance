@@ -242,6 +242,21 @@ impl FileFragment {
                     (column_index >= 0).then_some((field_id as u32, column_index as u32))
                 }),
         ));
+        // The read map is keyed by field id, so repeated tombstones collapse
+        // there. Byte attribution needs every slot, and only storage_stats
+        // consumes it, so ordinary projected opens skip the vector.
+        let stats_field_slots = if metadata_mode == MetadataMode::Full {
+            Some(Arc::<[(i32, i32)]>::from(
+                data_file
+                    .fields
+                    .iter()
+                    .copied()
+                    .zip(data_file.column_indices.iter().copied())
+                    .collect::<Vec<_>>(),
+            ))
+        } else {
+            None
+        };
         let file_version = data_file.file_version()?;
         // Blob projections always open the reader with the full footer. A 2.2 file reads
         // it first, to see which of its blob columns keep the legacy layout.
@@ -341,6 +356,7 @@ impl FileFragment {
             Arc::new(reader),
             schema_per_file,
             field_id_to_column_idx,
+            stats_field_slots,
             Arc::new(legacy_blobs),
             reader_priority,
             file_scheduler,
@@ -641,13 +657,7 @@ fn data_file_schema_for_projection(
         .map(|field| field.name.as_str())
         .collect();
     data_file.schema_filtered(full_schema, |field| {
-        // `Schema::field` parses a field path; a top-level name without quotes
-        // is one segment, matched exactly against top-level names.
-        if field.name.contains('`') {
-            projection.field(&field.name).is_some()
-        } else {
-            projected_names.contains(field.name.as_str())
-        }
+        projected_names.contains(field.name.as_str())
     })
 }
 
@@ -777,6 +787,7 @@ mod tests {
             ),
             ArrowField::new("c", DataType::Float64, true),
             ArrowField::new("`a`", DataType::Int64, true),
+            ArrowField::new("a`b", DataType::Int32, true),
             ArrowField::new("", DataType::Int64, true),
         ]);
         let full = Schema::try_from(&arrow_schema).unwrap();
@@ -819,7 +830,15 @@ mod tests {
             ),
             data_file(
                 ConcreteFileVersion::V2_1,
-                [ids("b"), ids("list"), ids("`a`"), ids("")].concat(),
+                [
+                    ids("a"),
+                    ids("b"),
+                    ids("list"),
+                    ids("`a`"),
+                    ids("a`b"),
+                    ids(""),
+                ]
+                .concat(),
                 &[],
             ),
             // Part of a struct inside a large list.
@@ -850,7 +869,7 @@ mod tests {
             full.project(&["nested.y", "c"]).unwrap(),
             full.project(&["large_list"]).unwrap(),
             full.project_by_ids(&[large_list_item.children[0].id], false),
-            full.project_by_ids(&[top("`a`").id, top("").id], false),
+            full.project_by_ids(&[top("`a`").id, top("a`b").id, top("").id], false),
             full.clone(),
             Schema::default(),
         ];

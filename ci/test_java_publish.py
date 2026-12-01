@@ -1,5 +1,7 @@
+import os
 import subprocess
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 import yaml
@@ -30,6 +32,78 @@ test "$(wc -l < calls)" -gt {failures}
     )
     assert result.returncode == exit_code
     assert (tmp_path / "calls").read_text().splitlines() == ["--version"] * attempts
+
+
+def test_r2_mirror_can_retry_from_maven_central(tmp_path):
+    workflow = (
+        Path(__file__).resolve().parents[1] / ".github/workflows/java-publish.yml"
+    )
+    jobs = yaml.safe_load(workflow.read_text())["jobs"]
+    publish = jobs["publish"]
+    mirror = jobs["mirror-r2"]
+    manifest = next(step for step in publish["steps"] if step.get("id") == "bundle")
+    deploy = next(
+        step for step in publish["steps"] if " deploy " in step.get("run", "")
+    )
+    download, upload = mirror["steps"]
+    assert publish["steps"].index(deploy) < publish["steps"].index(manifest)
+    assert mirror["needs"] == "publish"
+    assert mirror["if"] == manifest["if"] == " ".join(deploy["if"].split())
+    assert (
+        publish["outputs"]["bundle-checksums"]
+        == "${{ steps.bundle.outputs.checksums }}"
+    )
+    assert (
+        download["env"]["BUNDLE_CHECKSUMS"]
+        == "${{ needs.publish.outputs.bundle-checksums }}"
+    )
+    assert "mirror-r2" in jobs["report-failure"]["needs"]
+
+    # Model Central's repository and the signed bundle Maven accepted.
+    central = tmp_path / "central"
+    package = Path("org/lance/lance-core/15.0.0")
+    (central / package).mkdir(parents=True)
+    bundle = tmp_path / "java/target/central-publishing/central-bundle.zip"
+    bundle.parent.mkdir(parents=True)
+    with ZipFile(bundle, "w") as archive:
+        archive.writestr(f"{package}/", "")
+        for suffix in (".jar", ".jar.asc", ".jar.sha256", "-sources.jar", ".pom"):
+            name = package / f"lance-core-15.0.0{suffix}"
+            (central / name).write_bytes(suffix.encode())
+            archive.write(central / name, name)
+
+    output = tmp_path / "output"
+    env = {**os.environ, "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(tmp_path)}
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", manifest["run"]],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+    )
+    header, *checksums, end = output.read_text().splitlines()
+    assert header == f"checksums<<{end}"
+
+    # A mirror retry starts on a fresh runner with only the previous job's output.
+    runner = tmp_path / "retry"
+    runner.mkdir()
+    env.update(
+        RUNNER_TEMP=str(runner),
+        MAVEN_CENTRAL=central.as_uri(),
+        BUNDLE_CHECKSUMS="\n".join(checksums),
+    )
+    subprocess.run(
+        ["bash", "-e", "-c", download["run"]], cwd=runner, env=env, check=True
+    )
+    for source in (central / package).iterdir():
+        assert (
+            runner / "maven" / package / source.name
+        ).read_bytes() == source.read_bytes()
+    assert 'aws s3 cp "$RUNNER_TEMP/maven/"' in upload["run"]
+
+    # A successful HTTP response can still contain bytes other than the signed file.
+    (central / package / "lance-core-15.0.0.jar").write_bytes(b"wrong content")
+    result = subprocess.run(["bash", "-e", "-c", download["run"]], cwd=runner, env=env)
+    assert result.returncode != 0
 
 
 def test_maven_cache_contract_across_java_workflows():
