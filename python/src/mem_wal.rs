@@ -1348,8 +1348,9 @@ mod tests {
             let closed_state = Arc::new(TokioMutex::new(None));
             let close_error = Arc::new(TokioMutex::new(None));
 
-            // A close dropped while another call holds the writer has not started:
-            // it records nothing and leaves the writer for the next close.
+            // A close dropped while another call holds the writer has not started, so it
+            // records nothing. The close below can only park after taking the writer if
+            // this one left it in place.
             let busy = inner.lock().await;
             let mut close = Box::pin(PyShardWriter::close_and_record(
                 inner.clone(),
@@ -1358,7 +1359,6 @@ mod tests {
             ));
             assert!(futures::poll!(close.as_mut()).is_pending());
             drop(close);
-            assert!(busy.is_some());
             drop(busy);
             assert!(close_error.lock().await.is_none());
 

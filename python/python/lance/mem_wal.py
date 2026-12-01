@@ -315,8 +315,7 @@ class ShardWriter:
             If the flush fails. A ``close()`` that failed or was interrupted is
             reported again by every later ``close()``, unless the interrupt came
             before the close started, for example while it waited for another call
-            on the writer to finish; the writer is then left for the next
-            ``close()``.
+            on the writer to finish; such a call changes nothing.
         """
         self._raw.close()
 
