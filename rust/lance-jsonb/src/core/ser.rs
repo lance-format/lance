@@ -116,7 +116,10 @@ impl Serialize for RawJsonb<'_> {
             OBJECT_CONTAINER_TAG => {
                 let mut serialize_map = serializer.serialize_map(Some(header_len))?;
 
-                let mut keys = VecDeque::with_capacity(header_len);
+                // Two JEntries per entry bound the keys the data can hold; a
+                // malformed header claims far more than the data has room for.
+                let key_capacity = header_len.min(self.len().saturating_sub(index) / 8);
+                let mut keys = VecDeque::with_capacity(key_capacity);
                 let mut payload_start = index + 8 * header_len;
                 for _ in 0..header_len {
                     let jentry = self

@@ -927,3 +927,29 @@ fn test_to_string() {
         assert_eq!(res, expect);
     }
 }
+
+/// A malformed header claims up to 2^29 entries. The decoders must not ask
+/// for room for that many before the first read fails: where memory is
+/// committed up front, that allocation aborts the process instead of letting
+/// the malformed input surface as an error.
+#[test]
+fn test_malformed_header_does_not_size_an_allocation() {
+    // Array and object headers with the largest entry count, and no entries.
+    let array = OwnedJsonb::from(vec![0x9F, 0xFF, 0xFF, 0xFF]);
+    assert!(matches!(
+        from_raw_jsonb::<serde_json::Value>(&array.as_raw()),
+        Err(Error::InvalidEOF)
+    ));
+    assert!(from_raw_jsonb::<Vec<u8>>(&array.as_raw()).is_err());
+
+    let object = OwnedJsonb::from(vec![0x5F, 0xFF, 0xFF, 0xFF]);
+    assert!(serde_json::to_string(&object.as_raw()).is_err());
+    assert!(from_raw_jsonb::<serde_json::Value>(&object.as_raw()).is_err());
+    assert!(object.as_raw().get_by_name("k", false).is_err());
+
+    let largest = crate::largest_allocation();
+    assert!(
+        largest < 1 << 20,
+        "decoding four malformed bytes asked for {largest} bytes at once"
+    );
+}
