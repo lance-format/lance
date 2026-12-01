@@ -240,6 +240,20 @@ impl CacheKey for PayloadKey {
     }
 }
 
+// Kept in the dataset-scoped index cache so evicting or clearing it also forgets
+// the touch. The distinct key type separates it from the encoded column itself.
+struct PayloadTouch<'a>(&'a str);
+
+impl CacheKey for PayloadTouch<'_> {
+    type ValueType = u8;
+    fn key(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self.0)
+    }
+    fn type_name() -> &'static str {
+        "FtsCoveringRemoteTouch"
+    }
+}
+
 #[derive(Debug)]
 struct CoveringMetrics {
     set: ExecutionPlanMetricsSet,
@@ -377,6 +391,41 @@ impl CoveringFill {
         .map_err(|e| Error::internal(format!("covering file loader failed: {e}")))?
     }
 
+    fn reservation_size(encoded_bytes: usize, capacity: usize, max_entry: u64) -> Option<usize> {
+        if encoded_bytes == 0 || u64::try_from(encoded_bytes).ok()? > max_entry {
+            return None;
+        }
+        // The response and owned copy share the session's 1/8 fill budget.
+        let bytes = encoded_bytes.checked_mul(2)?;
+        (bytes <= capacity / 8).then_some(bytes)
+    }
+
+    async fn should_fill(
+        cache: &LanceCache,
+        key: &PayloadKey,
+        size: usize,
+        remote: bool,
+    ) -> Result<bool> {
+        if Self::reservation_size(
+            size,
+            cache.capacity_bytes().unwrap_or_default(),
+            cache.max_entry_bytes().unwrap_or_default(),
+        )
+        .is_none()
+        {
+            return Ok(false);
+        }
+        if !remote {
+            return Ok(true);
+        }
+        // Concurrent callers count as separate touches. The actual fill below has
+        // its own singleflight, and repeats admission against current budgets.
+        let (_, already_touched) = cache
+            .get_or_insert_with_key_hit(PayloadTouch(&key.0), || async { Ok(1) })
+            .await?;
+        Ok(already_touched)
+    }
+
     fn try_reserve(
         in_flight: &Arc<AtomicUsize>,
         pool: &Arc<dyn MemoryPool>,
@@ -385,17 +434,8 @@ impl CoveringFill {
         max_entry_bytes: u64,
         session_peak: &Gauge,
     ) -> Option<Self> {
-        if encoded_bytes == 0 || encoded_bytes as u64 > max_entry_bytes {
-            return None;
-        }
-        // Allow both the I/O response and its independently owned resident copy.
-        // Limit temporary loads across the session to 1/8 of its current cache
-        // budget. This also limits one column to 1/16 of that budget.
-        let bytes = encoded_bytes.checked_mul(2)?;
+        let bytes = Self::reservation_size(encoded_bytes, cache_capacity, max_entry_bytes)?;
         let limit = cache_capacity / 8;
-        if bytes > limit {
-            return None;
-        }
         let reservation = MemoryConsumer::new("FtsCoveringExec").register(pool);
         reservation.try_grow(bytes).ok()?;
         let previous = in_flight
@@ -451,6 +491,7 @@ impl Payload {
         let cache = &self.dataset.index_cache;
         let key = PayloadKey(format!("{uuid}/{partition}/{}", self.id));
         let mut demand = false;
+        let mut remote_demand = false;
         let (reader, borrow) = if let Some(resident) = cache.get_with_key(&key).await {
             (
                 resident.points(),
@@ -466,9 +507,15 @@ impl Payload {
             let Some(physical) = self.physical_name(docs.schema()) else {
                 return Ok(None);
             };
+            let remote = self
+                .dataset
+                .object_store_for_index(segment)
+                .await?
+                .is_cloud();
             let mut resident = None;
             if cache.max_entry_bytes().is_some_and(|n| n > 0)
                 && let Some(buffers) = docs.column_buffers(physical)?
+                && CoveringFill::should_fill(cache, &key, buffers.size(), remote).await?
             {
                 let file = docs.clone();
                 let result = cache
@@ -499,6 +546,7 @@ impl Payload {
                 )
             } else {
                 demand = true;
+                remote_demand = remote;
                 (docs.points(), None)
             }
         };
@@ -508,30 +556,45 @@ impl Payload {
         let Some(column) = reader.column_index(physical)? else {
             return Ok(None);
         };
-        let mut values = Vec::with_capacity(offsets.len());
-        for &row in offsets {
-            let reader = reader.clone();
-            let borrow = borrow.clone();
-            let ty = self.field.data_type().clone();
-            let work = CoveringOutput::new(pool, metrics);
-            // A single point has at most a 16-byte offset pair, two Arrow value
-            // buffers and one validity bitmap, plus the scalar's fixed scaffolding.
-            work.try_grow(1024)?;
-            let (value, _work) = lance_core::utils::tokio::spawn(async move {
-                let _borrow = borrow;
-                let value = reader
-                    .read(column, row, &ty, |bytes| {
-                        // One I/O response, a possible scheduler assembly and a detached
-                        // Arrow copy. The reader rejects codecs without a physical bound.
-                        work.try_grow(bytes.checked_mul(3).ok_or_else(|| {
-                            Error::invalid_input("covering point exceeds addressable memory")
-                        })?)
+        // Preserve the single-point memory requirement for bounded or unknown
+        // task pools. Unbounded remote scans can overlap four independent reads.
+        let parallelism = if remote_demand && matches!(pool.memory_limit(), MemoryLimit::Infinite) {
+            4
+        } else {
+            1
+        };
+        let mut points = stream::iter(offsets.iter().copied())
+            .map(|row| {
+                let reader = reader.clone();
+                let borrow = borrow.clone();
+                let ty = self.field.data_type().clone();
+                let work = CoveringOutput::new(pool, metrics);
+                // A single point has at most a 16-byte offset pair, two Arrow value
+                // buffers and one validity bitmap, plus the scalar's fixed scaffolding.
+                async move {
+                    work.try_grow(1024)?;
+                    lance_core::utils::tokio::spawn(async move {
+                        let _borrow = borrow;
+                        let value = reader
+                            .read(column, row, &ty, |bytes| {
+                                // One I/O response, a possible scheduler assembly and a detached
+                                // Arrow copy. The reader rejects codecs without a physical bound.
+                                work.try_grow(bytes.checked_mul(3).ok_or_else(|| {
+                                    Error::invalid_input(
+                                        "covering point exceeds addressable memory",
+                                    )
+                                })?)
+                            })
+                            .await?;
+                        Ok::<_, Error>((value, work))
                     })
-                    .await?;
-                Ok::<_, Error>((value, work))
+                    .await
+                    .map_err(|e| Error::internal(format!("covering point reader failed: {e}")))?
+                }
             })
-            .await
-            .map_err(|e| Error::internal(format!("covering point reader failed: {e}")))??;
+            .buffered(parallelism);
+        let mut values = Vec::with_capacity(offsets.len());
+        while let Some((value, _work)) = points.try_next().await? {
             let Some(value) = value else {
                 return Ok(None);
             };
@@ -965,6 +1028,55 @@ mod covering_cache_tests {
     }
 
     #[tokio::test]
+    async fn remote_covering_fill_requires_a_reusable_touch() {
+        let session = crate::session::Session::default();
+        session.set_index_cache_capacity(1 << 20).unwrap();
+        let cache = session.index_cache.for_dataset("first");
+        let second = session.index_cache.for_dataset("second");
+        let key = PayloadKey("partition/field".into());
+        assert!(
+            CoveringFill::should_fill(&cache, &key, 32, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !CoveringFill::should_fill(&cache, &key, 1 << 20, true)
+                .await
+                .unwrap()
+        );
+        assert!(!cache.peek_resident_with_key(&PayloadTouch(&key.0)).await);
+        let (left, right) = tokio::join!(
+            CoveringFill::should_fill(&cache, &key, 32, true),
+            CoveringFill::should_fill(&cache, &key, 32, true),
+        );
+        assert_ne!(left.unwrap(), right.unwrap());
+        assert!(
+            CoveringFill::should_fill(&cache, &key, 32, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !CoveringFill::should_fill(&second, &key, 32, true)
+                .await
+                .unwrap()
+        );
+
+        session.set_index_cache_capacity(0).unwrap();
+        assert!(
+            !CoveringFill::should_fill(&cache, &key, 32, true)
+                .await
+                .unwrap()
+        );
+        assert!(!cache.peek_resident_with_key(&PayloadTouch(&key.0)).await);
+        session.set_index_cache_capacity(1 << 20).unwrap();
+        assert!(
+            !CoveringFill::should_fill(&cache, &key, 32, true)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn singleflight_admits_only_the_loader_and_observes_resize() {
         let session = crate::session::Session::default();
         let cache = session.index_cache.for_dataset("fill_test");
@@ -1140,3 +1252,6 @@ mod covering_cache_tests {
         assert!(reserve(16, 256, 32).is_some());
     }
 }
+
+#[cfg(test)]
+mod remote_tests;
