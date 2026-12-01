@@ -65,11 +65,26 @@ Shared scalar infrastructure (`expression`, `eval`, `lance_format`, `registry`,
 `seed`, `tuple`, `zoned`) moves into `lance-index-core` before any index does;
 every index depends on some of it.
 
-Extraction order then follows the dependency graph between indexes. `btree`,
-`bitmap`, `ngram`, `zonemap`, `bloomfilter`, `listelement`, and `fm` depend on no
-sibling index and can go in any order. `labellist` needs `bitmap`. `json` needs
-`bitmap`, `btree`, `ngram`, and `inverted`; `minhashlsh` needs `inverted`. So
-those last two wait for the inverted extraction despite being small.
+Extraction order then follows the dependency graph between indexes. Only
+`btree`, `ngram`, `zonemap`, `bloomfilter`, and `fm` depend on no sibling index.
+`btree` goes first, because three other indexes reach into it.
+
+`bitmap` and `listelement` depend on `btree`, but for different reasons, and the
+difference decides how each is handled. `bitmap` borrows two general-purpose
+helpers, `OrderableScalarValue` and `filter_keeps_nothing`, which are not
+btree-specific and belong in `lance-index-core`; lifting them there is a Phase 1
+prerequisite and leaves `bitmap` independent. `listelement` genuinely composes a
+btree — it trains and loads through `BTreeIndexPlugin` and merges through
+`BTreeIndex::merge_segments` — so it stays downstream of `btree` and the extracted
+`lance-index-listelement` depends on `lance-index-btree`. Plugin crates may
+depend on each other; only `lance` may not depend on any of them.
+
+`labellist` needs `bitmap`, and `btree` in its tests. `json` needs `bitmap`,
+`btree`, `ngram`, and `inverted`; `minhashlsh` needs `inverted`. So those last
+two wait for the inverted extraction despite being small.
+
+Read these edges from the imports, not from the module paths. Several are written
+as `super::{..., btree::{...}}`, which a search for `scalar::btree` does not find.
 
 Vector is split into its shared machinery (quantization, k-means, storage, graph)
 and then the index families built on it.
