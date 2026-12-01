@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use lance_table::transaction::action::{
     Action as TxnAction, CompositeOperation, FieldRef, Ref as ActionRef, TombstoneFieldData,
     UserStep,
@@ -773,7 +774,13 @@ fn committed_manifest(dataset: &Table, committed: &Transaction) -> Arc<Manifest>
                 file.fields = file
                     .fields
                     .iter()
-                    .map(|id| if tombstoned.contains(id) { -2 } else { *id })
+                    .map(|id| {
+                        if tombstoned.contains(id) {
+                            TOMBSTONE_FIELD_ID
+                        } else {
+                            *id
+                        }
+                    })
                     .collect();
             }
         }

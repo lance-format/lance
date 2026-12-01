@@ -104,17 +104,11 @@ impl<'a> TransactionRebase<'a> {
         Ok(())
     }
 
-    /// Whether any check of this transaction against `committed` compares
-    /// footprints, which needs the latest manifest: an action set on either
-    /// side.
-    pub fn checks_by_footprint(&self, committed: &[Arc<Transaction>]) -> bool {
-        let is_action_set = |transaction: &Transaction| {
-            matches!(transaction.operation, Operation::CompositeOperation(_))
-        };
-        is_action_set(&self.transaction)
-            || committed
-                .iter()
-                .any(|transaction| is_action_set(transaction))
+    /// Whether this transaction is checked by its footprint, which needs the
+    /// window's latest manifest: whether it is an action set. A named
+    /// operation over a committed action set fails closed without one.
+    pub fn checks_by_footprint(&self) -> bool {
+        matches!(self.transaction.operation, Operation::CompositeOperation(_))
     }
 
     /// Record that the commits being checked took `since` to `latest`.
@@ -152,7 +146,9 @@ impl<'a> TransactionRebase<'a> {
     /// `other_version`, conflict, where at least one of them is an action set.
     ///
     /// Reached from both directions: for a pending action set checked pair by
-    /// pair, and for a pending named operation over a committed action set.
+    /// pair through [`Self::check_txn`] -- by tests and callers outside the
+    /// commit loop, which checks one window through [`Self::check_txns`] --
+    /// and for a pending named operation over a committed action set.
     /// The window is the whole change the commits being checked made, with
     /// only `other_transaction`'s footprint: what the other
     /// commits in it changed is held against this one too, which fails safe.
@@ -163,6 +159,9 @@ impl<'a> TransactionRebase<'a> {
         other_transaction: &Transaction,
         other_version: u64,
     ) -> Result<()> {
+        if !self.checks_by_footprint() {
+            return Err(self.retryable_conflict_err(other_transaction, other_version));
+        }
         let Some(footprint) = self.committed_footprint(other_transaction) else {
             return Err(self.retryable_conflict_err(other_transaction, other_version));
         };
