@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, future::BoxFuture};
+use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::utils::tokio::spawn;
 use lance_encoding::EncodingsIo;
 use lance_io::scheduler::FileScheduler;
@@ -103,6 +104,13 @@ impl EncodingsIo for LanceEncodingsIo {
     fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             scheduler: self.scheduler.with_block_size(gap),
+            read_chunk_size: self.read_chunk_size,
+        }))
+    }
+
+    fn with_request_planner(&self, planner: Arc<RequestPlanner>) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            scheduler: self.scheduler.with_request_planner(planner),
             read_chunk_size: self.read_chunk_size,
         }))
     }

@@ -79,6 +79,7 @@ fn build_pq_params_from_java(
         num_bits,
         max_iters,
         kmeans_redos,
+        kmeans_algorithm: Default::default(),
         codebook: None,
         sample_rate,
     })

@@ -88,6 +88,15 @@ pub async fn load_all_indices(
     hook: Option<&dyn CommitIndexHook>,
 ) -> Result<Arc<Vec<IndexMetadata>>> {
     let raw = table.load_index_metadata().await?;
+    load_all_indices_from_metadata(table, raw, hook).await
+}
+
+/// Derive the commit listing from raw metadata already loaded for this table snapshot.
+pub async fn load_all_indices_from_metadata(
+    table: &Table,
+    raw: Arc<Vec<IndexMetadata>>,
+    hook: Option<&dyn CommitIndexHook>,
+) -> Result<Arc<Vec<IndexMetadata>>> {
     let metadata_key = table.index_metadata_key();
     let key = DerivedIndexListingKey {
         version: metadata_key.version,

@@ -604,6 +604,9 @@ pub struct RabitQuantizationStorage {
 
     // helper fields
     row_ids: UInt64Array,
+    /// A directly constructed sign view can retain deleted slots. The Fast
+    /// loader clears this after checking its translated partition layout.
+    pub(in crate::vector) sign_rows_may_have_tombstones: bool,
     codes: FixedSizeListArray,
     add_factors: Float32Array,
     scale_factors: Float32Array,
@@ -803,7 +806,7 @@ impl RabitQuantizationStorage {
         calculator.add_factor_scale = query_factors.add_scale;
         calculator.add_factor_offset = query_factors.add_offset;
         calculator.has_row_major_codes = self.has_row_major_codes();
-        if self.ex_codes.is_none() && self.metadata.num_bits > 1 {
+        if self.sign_rows_may_have_tombstones {
             calculator.sign_row_ids = Some(self.row_ids.values());
         }
         calculator.with_raw_query_context(raw_query)
@@ -3308,6 +3311,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
             packed_ex_codes,
             ex_add_factors,
             ex_scale_factors,
+            sign_rows_may_have_tombstones: false,
             walk_signs: None,
             pairs: None,
         };
@@ -3412,6 +3416,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
             ex_add_factors,
             ex_scale_factors,
             row_ids: new_row_ids,
+            sign_rows_may_have_tombstones: false,
             walk_signs: None,
             pairs: None,
         })

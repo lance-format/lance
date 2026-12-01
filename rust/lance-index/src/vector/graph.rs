@@ -626,9 +626,8 @@ const ACORN_BRIDGE_BUDGET_FACTOR: usize = 4;
 /// Only nodes in `bitset` get distances. A filtered-out neighbor contributes
 /// its own neighbors instead, expanded once via `expanded`. Deeper masked
 /// chains are crossed through unscored waypoints under a budget. The frontier
-/// starts from the entry point plus mask-sampled seeds. May return fewer than
-/// `min(ef, passing)` results if the budget runs out, so callers needing a
-/// guarantee must check the count.
+/// starts from the entry point plus mask-sampled seeds. If the mask disconnects
+/// the frontier, an unbounded search continues from unseen passing nodes.
 ///
 /// Also returns the number of distances computed.
 #[allow(clippy::too_many_arguments)]
@@ -653,7 +652,9 @@ pub fn beam_search_acorn(
     // masked nodes seen two hops out, expandable if the frontier starves,
     // deduped against `expanded` at pop rather than at push
     let mut waypoints: VecDeque<u32> = VecDeque::new();
-    let mut bridge_budget = ACORN_BRIDGE_BUDGET_FACTOR * ef;
+    let mut bridge_budget = ef.saturating_mul(ACORN_BRIDGE_BUDGET_FACTOR);
+    let mut remaining_seeds = bitset.iter_ones().map(|id| id as u32);
+    let bounded = params.lower_bound.is_some() || params.upper_bound.is_some();
     let mut comparisons = 0;
 
     // the entry point seeds the traversal even if it fails the mask
@@ -687,6 +688,7 @@ pub fn beam_search_acorn(
             let mut found = false;
             while let Some(waypoint) = waypoints.pop_front() {
                 if bridge_budget == 0 {
+                    waypoints.clear();
                     break;
                 }
                 if expanded.contains(waypoint) {
@@ -705,7 +707,7 @@ pub fn beam_search_acorn(
                             candidates.push(Reverse((dist, neighbor).into()));
                             found = true;
                         }
-                    } else if !expanded.contains(neighbor) {
+                    } else if bridge_budget != 0 && !expanded.contains(neighbor) {
                         waypoints.push_back(neighbor);
                     }
                 }
@@ -714,7 +716,22 @@ pub fn beam_search_acorn(
                 }
             }
             if !found {
-                break;
+                // A bounded search can legitimately be short. For ordinary
+                // top-k, continue in another component while preserving both
+                // the scored nodes and the mask-crossing work already done.
+                if bounded {
+                    break;
+                }
+                let Some(seed) = remaining_seeds.find(|&id| !visited.contains(id)) else {
+                    break;
+                };
+                visited.insert(seed);
+                let dist = dist_calc.distance(seed).into();
+                comparisons += 1;
+                if in_range(seed, dist) {
+                    push_result(&mut results, (dist, seed).into(), ef);
+                }
+                candidates.push(Reverse((dist, seed).into()));
             }
             continue;
         };
@@ -735,7 +752,7 @@ pub fn beam_search_acorn(
                         if visited.insert_if_new(second_hop) {
                             passing.push(second_hop);
                         }
-                    } else if !expanded.contains(second_hop) {
+                    } else if bridge_budget != 0 && !expanded.contains(second_hop) {
                         waypoints.push_back(second_hop);
                     }
                 }
