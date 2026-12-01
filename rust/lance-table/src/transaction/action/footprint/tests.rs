@@ -11,6 +11,7 @@ use crate::format::{
     DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment, Manifest, RowIdMeta,
 };
 use crate::rowids::write_row_ids;
+use crate::transaction::action::test_support::{frag_reuse, refresh};
 use crate::transaction::action::{
     AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
     AddIndexSegmentParts, AddOverlays, AdjustIndexCoverage, AdjustIndexCoverageParts, AlterField,
@@ -431,6 +432,10 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts,
     Conflicts
 )]
+// A compaction landing over a delete would silently drop the deletions; one
+// landing over a rewrite would carry the values it read.
+#[case::a_compaction_and_a_delete(compaction(0), delete_rows(0), Conflicts, Conflicts)]
+#[case::a_compaction_and_a_rewrite(compaction(0), replace_c(0), Conflicts, Conflicts)]
 // Overlays commute with each other and with a re-encode of the data beneath.
 // New base values tombstone every overlay on the column as they land, a newer
 // one included, so they conflict with an overlay in either order.
@@ -1145,6 +1150,18 @@ fn test_a_refresh_and_a_removal() {
     ])]);
     assert_eq!(outcome(&refresh, &remove(0)), Conflicts);
     assert_eq!(by_footprints(&remove(0), &refresh), Lands);
+}
+
+/// A compaction carries the row versions it read, so it cannot land over a
+/// restamp of the rows it moves, and a restamp cannot land on rows moved away.
+/// A restamp needs stable row ids, which [`table`] lacks.
+#[test]
+fn test_a_compaction_and_a_refresh() {
+    let read = frag_reuse::table(2, true);
+    let compaction = set(frag_reuse::compaction(&[0], 0, true, None));
+    let refresh = set(vec![refresh(&[0])]);
+    assert_eq!(outcome_at(&read, &compaction, &refresh), Conflicts);
+    assert_eq!(outcome_at(&read, &refresh, &compaction), Conflicts);
 }
 
 /// Fragment 0's overlay over `a` and `c` outlives a drop of `c`, tombstoned;
