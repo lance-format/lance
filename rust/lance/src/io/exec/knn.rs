@@ -95,7 +95,7 @@ mod batch;
 mod batch_probe;
 mod refine;
 mod unordered;
-pub(crate) use unordered::UnorderedAnnTopK;
+pub use unordered::UnorderedAnnTopK;
 pub mod warp;
 
 pub use batch::{ANNIvfBatchExec, new_knn_batch_exec};

@@ -51,7 +51,7 @@ fn select_page(rows: &mut Vec<Candidate>, k: usize) {
 /// Terminal top-k on narrow ANN candidates. A shared-heap index already emits
 /// at most k rows when it searches a single segment in one pass.
 #[derive(Debug)]
-pub(crate) struct UnorderedAnnTopK {
+pub struct UnorderedAnnTopK {
     input: Arc<dyn ExecutionPlan>,
     k: usize,
     ordering: LexOrdering,
@@ -59,7 +59,7 @@ pub(crate) struct UnorderedAnnTopK {
 }
 
 impl UnorderedAnnTopK {
-    pub(crate) fn from_sort(sort: &SortExec, k: usize) -> Option<Self> {
+    pub fn from_sort(sort: &SortExec, k: usize) -> Option<Self> {
         let keys = sort.expr();
         if k == 0
             || sort.preserve_partitioning()
