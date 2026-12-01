@@ -47,6 +47,89 @@ pub struct EncodedRange {
 ///
 /// Only the `arrow_row` version 1 encoding and the `lexicographic` ordering
 /// pass validation, so a layout always encodes with [`ArrowRowV1`].
+///
+/// ```
+/// use std::collections::HashMap;
+/// use std::ops::Bound;
+/// use std::sync::Arc;
+///
+/// use arrow_array::{ArrayRef, Int64Array, StringArray};
+/// use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+/// use datafusion_common::ScalarValue;
+/// use lance_core::datatypes::Schema;
+/// use lance_index::pbold::b_tree_key_layout::{
+///     ArrowRow, KeyEncoding, KeyField, KeyOrdering, Lexicographic, key_encoding, key_ordering,
+/// };
+/// use lance_index::pbold::{BTreeIndexDetails, BTreeKeyLayout as KeyLayoutProto};
+/// use lance_index::scalar::btree::key::{BTreeKeyLayout, EncodedRange};
+/// use lance_table::feature_flags::FLAG_BTREE_KEY_LAYOUT;
+/// use lance_table::format::{DataStorageFormat, IndexMetadata, Manifest};
+///
+/// # fn main() -> lance_core::Result<()> {
+/// let schema = Schema::try_from(&ArrowSchema::new(vec![
+///     Field::new("tenant", DataType::Int64, true),
+///     Field::new("name", DataType::Utf8, true),
+/// ]))?;
+/// let mut manifest = Manifest::new(
+///     schema,
+///     Arc::new(vec![]),
+///     DataStorageFormat::default(),
+///     HashMap::new(),
+/// );
+/// manifest.writer_feature_flags |= FLAG_BTREE_KEY_LAYOUT;
+/// let details = BTreeIndexDetails {
+///     key_layout: Some(KeyLayoutProto {
+///         encoding: Some(KeyEncoding {
+///             encoding: Some(key_encoding::Encoding::ArrowRow(ArrowRow { version: 1 })),
+///         }),
+///         ordering: Some(KeyOrdering {
+///             ordering: Some(key_ordering::Ordering::Lexicographic(Lexicographic {})),
+///         }),
+///         keys: vec![
+///             KeyField { descending: false, nulls_first: true },
+///             KeyField { descending: true, nulls_first: false },
+///         ],
+///     }),
+/// };
+/// let index = IndexMetadata {
+///     uuid: uuid::Uuid::new_v4(),
+///     fields: vec![0, 1],
+///     covering_fields: vec![],
+///     name: "tenant_name".to_string(),
+///     dataset_version: 1,
+///     fragment_bitmap: None,
+///     index_details: Some(Arc::new(prost_types::Any::from_msg(&details).unwrap())),
+///     index_version: 2,
+///     created_at: None,
+///     base_id: None,
+///     files: None,
+///     clustering_id: None,
+///     metadata: HashMap::new(),
+/// };
+/// let layout = BTreeKeyLayout::try_new(&index, &manifest)?.expect("details set key_layout");
+/// let names: Vec<_> = layout.keys().iter().map(|key| key.name.as_str()).collect();
+/// assert_eq!(names, ["tenant", "name"]);
+/// assert!(layout.keys()[1].options.descending);
+///
+/// let columns: Vec<ArrayRef> = vec![
+///     Arc::new(Int64Array::from(vec![7, 7, 7, 8])),
+///     Arc::new(StringArray::from(vec![Some("b"), Some("c"), None, Some("b")])),
+/// ];
+/// let encoded = layout.codec().encode(&columns)?;
+/// let in_range = |range: &EncodedRange| -> Vec<bool> {
+///     let below_end = |key: &[u8]| range.end.as_ref().is_none_or(|end| key < &end[..]);
+///     let keys = encoded.iter().flatten();
+///     keys.map(|key| key >= &range.start[..] && below_end(key)).collect()
+/// };
+/// let tenant_7 = [ScalarValue::Int64(Some(7))];
+/// let tuples_of_tenant_7 = layout.prefix_range(&tenant_7)?;
+/// assert_eq!(in_range(&tuples_of_tenant_7), [true, true, true, false]);
+/// let a_to_c = (Bound::Included("a".into()), Bound::Excluded("c".into()));
+/// let names_a_to_c = layout.range_after_prefix(&tenant_7, &a_to_c)?.expect("not empty");
+/// assert_eq!(in_range(&names_a_to_c), [true, false, false, false]);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct BTreeKeyLayout {
     codec: ArrowRowV1,
@@ -57,7 +140,7 @@ impl BTreeKeyLayout {
     ///
     /// Returns `None` when the segment's details have no `key_layout`. Its
     /// pages then store raw values, as in index version 1, however many
-    /// entries `fields` has.
+    /// entries `fields` has. See the [`BTreeKeyLayout`] example.
     ///
     /// # Errors
     ///
@@ -69,79 +152,20 @@ impl BTreeKeyLayout {
     /// `key_layout.keys` and `fields` differ in length, the encoding is not
     /// `arrow_row` version 1, the ordering is not `lexicographic`, or a key
     /// type is not admitted. The message names the index and every key.
-    /// [`Error::InvalidInput`] when the details are not BTree details.
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    /// use std::sync::Arc;
-    ///
-    /// use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-    /// use lance_core::datatypes::Schema;
-    /// use lance_index::pbold::b_tree_key_layout::{
-    ///     ArrowRow, KeyEncoding, KeyField, KeyOrdering, Lexicographic, key_encoding, key_ordering,
-    /// };
-    /// use lance_index::pbold::{BTreeIndexDetails, BTreeKeyLayout as KeyLayoutProto};
-    /// use lance_index::scalar::btree::key::BTreeKeyLayout;
-    /// use lance_table::feature_flags::FLAG_BTREE_KEY_LAYOUT;
-    /// use lance_table::format::{DataStorageFormat, IndexMetadata, Manifest};
-    ///
-    /// # fn main() -> lance_core::Result<()> {
-    /// let schema = Schema::try_from(&ArrowSchema::new(vec![
-    ///     Field::new("tenant", DataType::Int64, true),
-    ///     Field::new("name", DataType::Utf8, true),
-    /// ]))?;
-    /// let mut manifest = Manifest::new(
-    ///     schema,
-    ///     Arc::new(vec![]),
-    ///     DataStorageFormat::default(),
-    ///     HashMap::new(),
-    /// );
-    /// manifest.writer_feature_flags |= FLAG_BTREE_KEY_LAYOUT;
-    /// let details = BTreeIndexDetails {
-    ///     key_layout: Some(KeyLayoutProto {
-    ///         encoding: Some(KeyEncoding {
-    ///             encoding: Some(key_encoding::Encoding::ArrowRow(ArrowRow { version: 1 })),
-    ///         }),
-    ///         ordering: Some(KeyOrdering {
-    ///             ordering: Some(key_ordering::Ordering::Lexicographic(Lexicographic {})),
-    ///         }),
-    ///         keys: vec![
-    ///             KeyField { descending: false, nulls_first: true },
-    ///             KeyField { descending: true, nulls_first: false },
-    ///         ],
-    ///     }),
-    /// };
-    /// let index = IndexMetadata {
-    ///     uuid: uuid::Uuid::new_v4(),
-    ///     fields: vec![0, 1],
-    ///     covering_fields: vec![],
-    ///     name: "tenant_name".to_string(),
-    ///     dataset_version: 1,
-    ///     fragment_bitmap: None,
-    ///     index_details: Some(Arc::new(prost_types::Any::from_msg(&details).unwrap())),
-    ///     index_version: 2,
-    ///     created_at: None,
-    ///     base_id: None,
-    ///     files: None,
-    ///     clustering_id: None,
-    ///     metadata: HashMap::new(),
-    /// };
-    /// let layout = BTreeKeyLayout::try_new(&index, &manifest)?.expect("details set key_layout");
-    /// let names: Vec<_> = layout.keys().iter().map(|key| key.name.as_str()).collect();
-    /// assert_eq!(names, ["tenant", "name"]);
-    /// assert!(layout.keys()[1].options.descending);
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// [`Error::CorruptFile`] when the details do not decode as BTree details.
     pub fn try_new(index: &IndexMetadata, manifest: &Manifest) -> Result<Option<Self>> {
         let Some(details) = &index.index_details else {
             return Ok(None);
         };
         let details = details.to_msg::<BTreeIndexDetails>().map_err(|error| {
-            Error::invalid_input(format!(
-                "index '{}' has details of type {}, not BTree details: {error}",
-                index.name, details.type_url
-            ))
+            Error::corrupt_file_named(
+                "BTreeIndexDetails",
+                format!(
+                    "index '{}' has details of type {} that do not decode as BTree details: \
+                     {error}",
+                    index.name, details.type_url
+                ),
+            )
         })?;
         let Some(layout) = details.key_layout else {
             return Ok(None);
@@ -246,7 +270,8 @@ impl BTreeKeyLayout {
 
     /// The encoded keys of the tuples whose first `prefix.len()` keys equal
     /// `prefix`. A typed null in `prefix` matches a null key, and an empty
-    /// prefix matches every tuple.
+    /// prefix matches every tuple. The [`BTreeKeyLayout`] example selects one
+    /// tenant's tuples.
     ///
     /// # Errors
     ///
@@ -260,7 +285,9 @@ impl BTreeKeyLayout {
     /// The encoded keys of the tuples whose first `prefix.len()` keys equal
     /// `prefix` and whose next key is within `range`. As in
     /// [`TupleQuery`](crate::scalar::tuple::TupleQuery), a null key is never
-    /// within a range, so an unbounded range selects the non-null keys.
+    /// within a range, so an unbounded range selects the non-null keys. The
+    /// [`BTreeKeyLayout`] example selects a range of the descending `name` key
+    /// within one tenant.
     ///
     /// Returns `None` when no encoded key can be within the range.
     ///
@@ -626,15 +653,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn try_new_rejects_details_of_another_index_type() {
+    #[rstest]
+    #[case::another_index_type(prost_types::Any::from_msg(&BitmapIndexDetails::default()).unwrap())]
+    #[case::malformed_btree_details(prost_types::Any {
+        value: vec![0xFF],
+        ..prost_types::Any::from_msg(&BTreeIndexDetails::default()).unwrap()
+    })]
+    fn try_new_rejects_details_that_are_not_btree_details(#[case] details: prost_types::Any) {
         let mut index = index(vec![TENANT], None);
-        index.index_details = Some(Arc::new(
-            prost_types::Any::from_msg(&BitmapIndexDetails::default()).unwrap(),
-        ));
+        let type_url = details.type_url.clone();
+        index.index_details = Some(Arc::new(details));
         let error = BTreeKeyLayout::try_new(&index, &manifest()).unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(error.to_string().contains("BitmapIndexDetails"), "{error}");
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+        let message =
+            format!("index 'tenant_name' has details of type {type_url} that do not decode");
+        assert!(error.to_string().contains(&message), "{error}");
     }
 
     fn tenant_name_layout(tenant: SortOptions, name: SortOptions) -> BTreeKeyLayout {
@@ -788,14 +821,19 @@ mod tests {
             "{error}"
         );
 
-        let null_bound = (Bound::Included(ScalarValue::Utf8(None)), Bound::Unbounded);
-        let error = layout
-            .range_after_prefix(&prefix[..1], &null_bound)
-            .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(
-            error.to_string().contains("bound on key 1 'name' is null"),
-            "{error}"
-        );
+        let null = || ScalarValue::Utf8(None);
+        for null_bound in [
+            (Bound::Included(null()), Bound::Unbounded),
+            (Bound::Unbounded, Bound::Excluded(null())),
+        ] {
+            let error = layout
+                .range_after_prefix(&prefix[..1], &null_bound)
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(
+                error.to_string().contains("bound on key 1 'name' is null"),
+                "{null_bound:?}: {error}"
+            );
+        }
     }
 }

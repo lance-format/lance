@@ -143,7 +143,7 @@ fn canonical_blocks_len(
 ///
 /// `[prefix, next_prefix(prefix))` holds exactly the byte strings that start
 /// with `prefix`.
-pub fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut next = prefix.to_vec();
     while let Some(last) = next.pop() {
         if last < u8::MAX {
@@ -165,6 +165,7 @@ pub fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
 ///
 /// use arrow_array::{ArrayRef, Int32Array, StringArray};
 /// use arrow_schema::{DataType, SortOptions};
+/// use datafusion_common::ScalarValue;
 /// use lance_index::scalar::btree::arrow_row::ArrowRowV1;
 /// use lance_index::scalar::btree::key::BTreeKey;
 ///
@@ -186,6 +187,8 @@ pub fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
 /// assert_eq!(encoded.value(0), b"\x01\x7f\xff\xff\xff\xfd\x9e\x9d\xff\xff\xff\xff\xff\xff\xfd");
 /// assert_eq!(encoded.value(1), b"\x00\x00\x00\x00\x00\xff");
 /// let validated = codec.validate(encoded)?;
+/// let tenant_prefix = codec.encode_prefix(&[ScalarValue::Int32(Some(-1))])?;
+/// assert!(validated.encoded().value(0).starts_with(&tenant_prefix));
 /// assert_eq!(codec.decode(&validated)?, columns);
 /// # Ok(())
 /// # }
@@ -208,6 +211,7 @@ pub struct ValidatedKeys {
 
 impl ValidatedKeys {
     /// The encoded tuples, one per row, as [`ArrowRowV1::validate`] took them.
+    /// See the [`ArrowRowV1`] example.
     pub fn encoded(&self) -> &BinaryArray {
         &self.encoded
     }
@@ -362,7 +366,8 @@ impl ArrowRowV1 {
     /// # Errors
     ///
     /// [`Error::InvalidInput`] when a codec with other key types or options
-    /// validated `keys`.
+    /// validated `keys`. Key names may differ, because they do not change the
+    /// bytes.
     pub fn decode(&self, keys: &ValidatedKeys) -> Result<Vec<ArrayRef>> {
         if keys.fields != self.fields {
             return Err(Error::invalid_input(format!(
@@ -403,6 +408,7 @@ mod tests {
         BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array, Int8Array, Int16Array,
         Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
         TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        new_null_array,
     };
     use arrow_ord::sort::{SortColumn, lexsort_to_indices};
     use arrow_schema::{Field, Fields, TimeUnit};
@@ -1022,6 +1028,7 @@ mod tests {
     ) {
         let codec = codec(&[(data_type.clone(), options)]);
         assert_round_trip_and_order(&codec, &[random_column(&data_type, 7, 300)]);
+        assert_round_trip_and_order(&codec, &[new_null_array(&data_type, 3)]);
     }
 
     fn composite_columns(seed: u64) -> Vec<ArrayRef> {
@@ -1260,6 +1267,17 @@ mod tests {
         let validated = codec(&keys).validate(encoded.clone()).unwrap();
         assert_eq!(validated.encoded(), &encoded);
         assert_eq!(codec(&keys).decode(&validated).unwrap(), columns);
+
+        let renamed = codec(&keys)
+            .keys()
+            .iter()
+            .map(|key| BTreeKey {
+                name: format!("renamed_{}", key.name),
+                ..key.clone()
+            })
+            .collect();
+        let renamed = ArrowRowV1::try_new(renamed).unwrap();
+        assert_eq!(renamed.decode(&validated).unwrap(), columns);
     }
 
     #[rstest]
@@ -1288,6 +1306,14 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(
             error.to_string().contains("2 keys, but got 1 columns"),
+            "{error}"
+        );
+
+        let names: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+        let error = codec.encode(&[Arc::clone(&ints), names]).unwrap_err();
+        assert!(matches!(error, Error::Arrow { .. }), "{error}");
+        assert!(
+            error.to_string().contains("same length, expected 1 got 2"),
             "{error}"
         );
 
