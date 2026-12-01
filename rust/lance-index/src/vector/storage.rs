@@ -23,7 +23,7 @@ use crate::vector::bq::transform::ERROR_FACTORS_COLUMN;
 use crate::vector::quantizer::QuantizerStorage;
 use arrow::compute::concat_batches;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt8Array, UInt64Array,
     cast::AsArray,
     types::{UInt8Type, UInt64Type},
 };
@@ -1718,6 +1718,11 @@ impl IvfQuantizationStorage<RabitQuantizer> {
             (width as usize).checked_add(EX_PLANE_FACTOR_BYTES)
         }))?
         .checked_mul(self.partition_size(part_id))
+        // RecordBatch's DeepSizeOf charges each top-level Arc<dyn Array>
+        // for the array object itself as well as its value buffers.
+        .and_then(|buffers| {
+            buffers.checked_add(size_of::<FixedSizeListArray>() + 2 * size_of::<Float32Array>())
+        })
     }
 
     /// Load a Fast sign view only if physical and compacted offsets agree.

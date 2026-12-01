@@ -268,6 +268,23 @@ async fn declined_fast_and_full_share_cold_planes_then_reload_after_drop_and_evi
     assert_eq!(expected_full.num_rows(), full.k);
     assert_eq!(expected_controlled.num_rows(), fast.k);
 
+    // Evicting planes leaves the reader's decoded page metadata warm. Use
+    // a fresh session for the cold Full I/O reference so both sides include
+    // any mini-block initialization reads.
+    let (cold_dataset, cold_index) = open(
+        dir.as_str(),
+        uuid,
+        session().with_rabit_scan_factory(Arc::new(DeclineScan::new(RabitCacheLayout::Planes))),
+    )
+    .await;
+    let cold_store = &cold_dataset.table_state.object_store;
+    cold_store.io_stats_incremental();
+    let cold_full = probes
+        .single_result(&cold_index, &full, Arc::new(NoFilter), None)
+        .await;
+    assert_eq!(result_bits(&cold_full), result_bits(&expected_full));
+    let cold_full_reads = cold_store.io_stats_incremental().requests;
+
     let sign_key = native.storage.plane_key(partition, 0);
     let ex_key = native.storage.plane_key(partition, 1);
     assert!(!native.raw_cache.peek_resident_with_key(&sign_key).await);
@@ -384,8 +401,12 @@ async fn declined_fast_and_full_share_cold_planes_then_reload_after_drop_and_evi
     assert_eq!(result_bits(&reloaded), result_bits(&expected_full));
     let reloaded_reads = store.io_stats_incremental().requests;
     for column in [RABIT_CODE_COLUMN, RABIT_BLOCKED_EX_CODE_COLUMN] {
-        let cold_full = code_reads(native, &reloaded_reads, column);
+        let cold_full = code_reads(native, &cold_full_reads, column);
         assert!(!cold_full.is_empty(), "cold Full must read {column}");
+        assert!(
+            !code_reads(native, &reloaded_reads, column).is_empty(),
+            "Full must reload {column} after eviction"
+        );
         assert_eq!(
             code_reads(native, &raced_reads, column),
             cold_full,

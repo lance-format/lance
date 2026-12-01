@@ -13,7 +13,7 @@ use lance_index::vector::storage::{QueryScratch, QueryScratchPool, RabitRawQuery
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use super::super::super::partition_search::test_observation::SearchTrace;
+use super::super::super::partition_search::test_observation::{ChunkTrace, SearchTrace};
 use super::super::super::partition_search::{
     self, BatchPartition, PartitionSearchRequest, PartitionSearchSource, PreparedPartition,
 };
@@ -662,6 +662,17 @@ async fn native_fast_preserves_batches_and_scheduler_ranges(#[case] parallelism:
 
             let full_chunks = whole.chunks.lock().unwrap();
             let sign_chunks = signs.chunks.lock().unwrap();
+            let scheduled_probes = |chunks: &[ChunkTrace]| {
+                chunks
+                    .iter()
+                    .flat_map(|chunk| &chunk.probes)
+                    .map(|probe| (probe.partition, probe.scheduling_bytes))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                scheduled_probes(&sign_chunks),
+                scheduled_probes(&full_chunks)
+            );
             assert_eq!(full_chunks.len(), sign_chunks.len());
             assert_eq!(
                 sign_chunks
