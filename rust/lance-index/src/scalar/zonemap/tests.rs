@@ -2846,6 +2846,11 @@ async fn test_null_type_index_with_stale_null_counts(
         .await
         .unwrap();
     assert_eq!(result, expected(all_rows.clone()));
+    let candidates = index
+        .candidate_fragment_ids(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(candidates, Some([0, 3].into_iter().collect()));
     for query in [
         SargableQuery::Equals(ScalarValue::Null),
         SargableQuery::IsIn(vec![ScalarValue::Null]),

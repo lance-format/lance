@@ -2505,11 +2505,13 @@ fn maybe_indexed_column<'b>(
             let (parser, data_type) = multi.select(expr, data_type)?;
             Some((col.to_string(), data_type, parser))
         }
+        // A child field can be null even when its parent is valid.
+        Expr::ScalarFunction(udf) if udf.name() == "get_field" => None,
         Expr::ScalarFunction(udf) => {
             if udf.args.is_empty() {
                 return None;
             }
-            // For non-get_field functions, fall back to old behavior
+            // Function-specific parsers, such as JSON parsers, bind to the base column.
             let col = maybe_column(&udf.args[0])?;
             let (data_type, multi) = index_info.get_index(col)?;
             let (parser, data_type) = multi.select(expr, data_type)?;
@@ -3409,7 +3411,10 @@ mod tests {
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
-    use arrow_array::Array;
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StructArray,
+        TimestampMicrosecondArray,
+    };
     use arrow_schema::{Field, Fields, Schema};
     use chrono::Utc;
     use datafusion::physical_plan::SendableRecordBatchStream;
@@ -4303,6 +4308,82 @@ mod tests {
                 assert!(result.is_exact());
                 assert!(result.lower.selected(1));
                 assert!(!result.lower.selected(4));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case::rest_shape(false)]
+    #[case::mixed_nullable_operands(true)]
+    fn evaluates_deep_zoned_comparisons_on_a_two_mib_stack(#[case] mixed_operands: bool) {
+        std::thread::Builder::new()
+            .name(format!("deep-zoned-comparisons-mixed-{mixed_operands}"))
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                const HOUR_MICROS: i64 = 3_600_000_000;
+                const MIDNIGHT_UTC: i64 = 1_705_276_800_000_000;
+                let times = TimestampMicrosecondArray::from(vec![
+                    MIDNIGHT_UTC,
+                    MIDNIGHT_UTC + 8 * HOUR_MICROS,
+                    MIDNIGHT_UTC,
+                    MIDNIGHT_UTC + 8 * HOUR_MICROS,
+                    MIDNIGHT_UTC,
+                ])
+                .with_timezone("America/Los_Angeles");
+                let time_field = Arc::new(Field::new("at", times.data_type().clone(), false));
+                let events = StructArray::from(vec![(time_field, Arc::new(times) as ArrayRef)]);
+                let batch = RecordBatch::try_from_iter([
+                    (
+                        "id",
+                        Arc::new(Int64Array::from(vec![
+                            Some(0),
+                            Some(1),
+                            Some(-1),
+                            None,
+                            Some(-1),
+                        ])) as ArrayRef,
+                    ),
+                    (
+                        "other",
+                        Arc::new(Int64Array::from(vec![
+                            Some(0),
+                            Some(0),
+                            Some(0),
+                            Some(-1),
+                            None,
+                        ])) as ArrayRef,
+                    ),
+                    ("ev", Arc::new(events) as ArrayRef),
+                ])
+                .unwrap();
+                let planner = Planner::new(batch.schema());
+                let mut sql = String::from("ev.at >= timestamp '2024-01-15 00:00:00'");
+                if mixed_operands {
+                    sql.push_str(&" >= (id >= 0)".repeat(252));
+                    sql.push_str(" >= (other >= 0)");
+                } else {
+                    sql.push_str(&" >= (id >= 0)".repeat(253));
+                }
+                let filter = planner.parse_filter(&sql).unwrap();
+                assert!(!exceeds_filter_depth(&filter).unwrap());
+                let filter = planner.optimize_expr(filter).unwrap();
+                let index_info = MockIndexInfoProvider::new(vec![]);
+                let plan = create_filter_plan(filter, &index_info, true).unwrap();
+                let result = planner
+                    .create_physical_expr(plan.refine_expr.as_ref().unwrap())
+                    .unwrap()
+                    .evaluate(&batch)
+                    .unwrap()
+                    .into_array(batch.num_rows())
+                    .unwrap();
+                // Rows 3 and 4 pair a NULL comparison with a false one.
+                // SQL AND would return false for those pairs.
+                let last_row = if mixed_operands { None } else { Some(true) };
+                let expected =
+                    BooleanArray::from(vec![Some(false), Some(true), Some(true), None, last_row]);
+                assert_eq!(result.as_ref(), &expected);
             })
             .unwrap()
             .join()

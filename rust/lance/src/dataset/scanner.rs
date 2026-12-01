@@ -13,7 +13,9 @@
 mod aggregate;
 mod builder;
 pub(crate) mod fts;
+mod fts_metadata;
 mod list_structure;
+mod metadata;
 mod minhash;
 mod plan;
 mod source;
@@ -22,6 +24,10 @@ pub mod test_dataset;
 mod vector;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
+pub use metadata::{
+    HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
+    QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
+};
 pub use source::TakeOperation;
 
 use std::collections::HashSet;

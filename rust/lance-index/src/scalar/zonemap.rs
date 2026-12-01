@@ -61,7 +61,9 @@ use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
 use roaring::RoaringBitmap;
 
-use super::zoned::{ParallelZoneTrainer, ZoneBound, ZoneProcessor, search_zones};
+use super::zoned::{
+    ParallelZoneTrainer, ZoneBound, ZoneProcessor, matching_zone_fragments, search_zones,
+};
 use std::collections::HashSet;
 
 /// `rows` without the positions of `fragments`.
@@ -171,6 +173,16 @@ pub struct ZoneSummary {
     pub max: ScalarValue,
     pub null_count: u32,
     pub nan_count: u32,
+}
+
+/// Physical totals from a segment's persisted ZoneMap summaries.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ZoneMapScanSummary {
+    pub zone_count: u64,
+    pub bounds: Option<(ScalarValue, ScalarValue)>,
+    pub null_count: u64,
+    pub nan_count: u64,
 }
 
 /// Basic stats about zonemap index
@@ -498,14 +510,23 @@ impl ZoneMapIndex {
     pub fn value_range_over<'a>(
         segments: impl IntoIterator<Item = &'a Self>,
     ) -> Option<(ScalarValue, ScalarValue)> {
+        Self::zone_value_range(
+            segments
+                .into_iter()
+                .map(|segment| (&segment.data_type, segment.zones.as_slice())),
+        )
+    }
+
+    fn zone_value_range<'a>(
+        segments: impl Iterator<Item = (&'a DataType, &'a [ZoneMapStatistics])>,
+    ) -> Option<(ScalarValue, ScalarValue)> {
         let mut min: Option<&ScalarValue> = None;
         let mut max: Option<&ScalarValue> = None;
-        for seg in segments.into_iter() {
-            // Nested types have no meaningful ordering
-            if seg.data_type.is_nested() {
+        for (data_type, zones) in segments {
+            if data_type.is_nested() {
                 return None;
             }
-            for zone in seg.zones.iter() {
+            for zone in zones {
                 // Legacy Decimal zones can contain comparable values even though their
                 // extrema were never written, so skipping them would produce a subset.
                 if Self::zone_has_missing_extrema(zone) && Self::zone_has_comparable_values(zone) {
@@ -895,13 +916,54 @@ impl ZoneMapIndex {
         store: &dyn IndexStore,
         version: ZoneMapIndexVersion,
     ) -> Result<RecordBatch> {
+        let (data_type, zones, rows_per_zone) = Self::read_zone_summaries(store, version).await?;
+        zone_statistics_batch(&zones, &data_type, rows_per_zone)
+    }
+
+    async fn read_zone_summaries(
+        store: &dyn IndexStore,
+        version: ZoneMapIndexVersion,
+    ) -> Result<(DataType, Vec<ZoneMapStatistics>, u64)> {
         let index_file = store.open_index_file(ZONEMAP_FILENAME).await?;
         let zone_maps = index_file
             .read_range(0..index_file.num_rows(), None)
             .await?;
         let rows_per_zone = rows_per_zone_from_schema(index_file.schema());
         let (data_type, zones) = parse_zones(&zone_maps, version)?;
-        zone_statistics_batch(&zones, &data_type, rows_per_zone)
+        Ok((data_type, zones, rows_per_zone))
+    }
+
+    /// Aggregate stored zone summaries without reading the null bitmap.
+    pub async fn read_scan_summary(
+        store: &dyn IndexStore,
+        version: ZoneMapIndexVersion,
+        key_type: &DataType,
+    ) -> Result<Option<ZoneMapScanSummary>> {
+        let (data_type, zones, _) = Self::read_zone_summaries(store, version).await?;
+        if &data_type != key_type {
+            return Ok(None);
+        }
+        let bounds = Self::zone_value_range(std::iter::once((&data_type, zones.as_slice())));
+        let mut null_count = 0u64;
+        let mut nan_count = 0u64;
+        for zone in &zones {
+            null_count = null_count
+                .checked_add(u64::from(zone.null_count))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(ZONEMAP_FILENAME, "zone null count overflows u64")
+                })?;
+            nan_count = nan_count
+                .checked_add(u64::from(zone.nan_count))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(ZONEMAP_FILENAME, "zone NaN count overflows u64")
+                })?;
+        }
+        Ok(Some(ZoneMapScanSummary {
+            zone_count: zones.len() as u64,
+            bounds,
+            null_count,
+            nan_count,
+        }))
     }
 
     /// Load the scalar index from storage, decoding the file under the
@@ -1210,6 +1272,32 @@ impl ScalarIndex for ZoneMapIndex {
             SearchResult::AtMost(_) => SearchResult::at_most(selected).with_nulls(nulls),
             SearchResult::AtLeast(_) => SearchResult::at_least(selected).with_nulls(nulls),
         })
+    }
+
+    async fn candidate_fragment_ids(
+        &self,
+        query: &dyn AnyQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<RoaringBitmap>> {
+        let Some(typed_query) = query.as_any().downcast_ref::<SargableQuery>() else {
+            return Ok(None);
+        };
+        // Translating a matching zone through a row remapper can enumerate every
+        // row in the zone. Keep the segment's coverage for the worker to filter.
+        if self.fri.is_some() || self.batch_remapper.is_some() {
+            return Ok(None);
+        }
+        // Older writers could leave the null bitmap empty for a Null column.
+        if self.data_type != DataType::Null
+            && matches!(typed_query, SargableQuery::IsNull())
+            && let Some(null_rows) = &self.null_rows
+        {
+            return Ok(Some(null_rows.iter().map(|(&id, _)| id).collect()));
+        }
+        matching_zone_fragments(&self.zones, metrics, |zone| {
+            self.evaluate_zone_against_query(zone, typed_query)
+        })
+        .map(Some)
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -2242,6 +2330,10 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
 
     fn version(&self) -> u32 {
         ZONEMAP_INDEX_VERSION
+    }
+
+    fn supports_fragment_pruning(&self) -> bool {
+        true
     }
 
     fn new_query_parser(

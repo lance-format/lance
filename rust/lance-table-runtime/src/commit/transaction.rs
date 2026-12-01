@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::DateTime;
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
@@ -205,7 +206,16 @@ async fn record_successful_commit(
         .metadata_cache
         .insert_with_key(&manifest_key, Arc::new(manifest.clone()))
         .await;
-    if !indices.is_empty() {
+    // Leave unreadable timestamps to the manifest reader. The decoder must be
+    // able to narrow the stored u64 and reconstruct the timestamp.
+    if !indices.is_empty()
+        && indices.iter().all(|index| {
+            index.created_at.is_none_or(|created_at| {
+                let millis = created_at.timestamp_millis();
+                millis >= 0 && DateTime::from_timestamp_millis(millis).is_some()
+            })
+        })
+    {
         let key = IndexMetadataKey {
             version: manifest.version,
             store_identity: &dataset.state.object_store.store_prefix,
