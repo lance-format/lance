@@ -900,6 +900,46 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
     .await
 }
 
+/// Check the declarations of the whole group before an output writer can open.
+fn padded_rq_declarations(
+    segments: &[lance_table::format::IndexMetadata],
+) -> Result<Option<Vec<pb::VectorIndexDetails>>> {
+    let Some(first) = segments.first() else {
+        return Ok(None);
+    };
+    if segments
+        .iter()
+        .any(|segment| segment.index_version != first.index_version)
+    {
+        return Err(Error::index(
+            "Cannot merge vector shards with different index versions",
+        ));
+    }
+    let version = first.index_version;
+    if version < crate::vector::bq::PADDED_RQ_INDEX_VERSION as i32 {
+        if segments
+            .iter()
+            .any(lance_table::format::IndexMetadata::has_unversioned_rabit_padding)
+        {
+            return Err(Error::index(
+                "RQ shard zero-padding requires index version 4",
+            ));
+        }
+        return Ok(None);
+    }
+    if version != crate::vector::bq::PADDED_RQ_INDEX_VERSION as i32 {
+        return Err(Error::index(format!(
+            "Unsupported vector shard version {version}"
+        )));
+    }
+    segments.iter().map(|segment| {
+        segment.index_details.as_deref()
+            .and_then(|any| any.to_msg::<pb::VectorIndexDetails>().ok())
+            .filter(|details| matches!(&details.compression, Some(pb::vector_index_details::Compression::Rq(rq)) if rq.zero_pad))
+            .ok_or_else(|| Error::index(format!("Cannot merge v4 vector shard {} without a padded RQ declaration", segment.uuid)))
+    }).collect::<Result<Vec<_>>>().map(Some)
+}
+
 /// Merge auxiliary files and verify any supplied segment declarations against each physical shard.
 pub async fn merge_vector_auxiliary_files(
     object_store: &lance_io::object_store::ObjectStore,
@@ -928,6 +968,8 @@ pub async fn merge_vector_auxiliary_files(
             "No partial auxiliary files were selected for merge".to_string(),
         ));
     }
+
+    let padded_declarations = padded_rq_declarations(segments.unwrap_or_default())?;
 
     // Prepare IVF model and storage metadata aggregation
     let mut distance_type: Option<DistanceType> = None;
@@ -1061,14 +1103,34 @@ pub async fn merge_vector_auxiliary_files(
         if !idx_reader_checked && (is_rq || current_centroids.is_none()) {
             idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
         }
-        let declared = segments.map(|segments| &segments[idx]);
-        let padded_v4 = declared.is_some_and(|segment| {
-            segment.index_version == crate::vector::bq::PADDED_RQ_INDEX_VERSION as i32
-        });
-        if padded_v4 && !is_rq {
-            return Err(Error::index(
-                "Padded RQ manifest names a different physical shard type",
-            ));
+        let padded = padded_declarations.as_ref().map(|decls| &decls[idx]);
+        if let Some(declared) = padded {
+            let root = idx_reader
+                .as_ref()
+                .and_then(|reader| reader.schema().metadata.get(INDEX_METADATA_SCHEMA_KEY))
+                .ok_or_else(|| {
+                    Error::index("Padded RQ shard is missing its physical index metadata")
+                })?;
+            let root: IndexMetaSchema = serde_json::from_str(root)?;
+            let kind = if declared.hnsw_index_config.is_some() {
+                SupportedIvfIndexType::IvfHnswRq
+            } else {
+                SupportedIvfIndexType::IvfRq
+            };
+            let metric = DistanceType::try_from(root.distance_type.as_str())?;
+            if detected_index_type != Some(kind)
+                || root.index_type != kind.as_str()
+                || metric != dt
+                || !matches!(
+                    metric,
+                    DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot
+                )
+                || pb::VectorMetricType::from(metric) as i32 != declared.metric_type
+            {
+                return Err(Error::index(
+                    "Padded RQ declaration differs from the shard index type or metric",
+                ));
+            }
         }
         if let Some(root) = idx_reader.as_ref() {
             // Rewriting index.idx would discard its projection matrix and mean.
@@ -1077,7 +1139,21 @@ pub async fn merge_vector_auxiliary_files(
                     "Distributed RQ merge does not support PCA in source shard {idx} ({idx_path})"
                 )));
             }
-            if current_centroids.is_none()
+            if padded.is_some() {
+                let ivf = try_read_ivf_proto(root)
+                    .await?
+                    .ok_or_else(|| Error::index("Padded RQ shard has no IVF model"))?;
+                let root_centroids = ivf_centroids_from_proto(&ivf)?
+                    .ok_or_else(|| Error::index("Padded RQ shard has no IVF centroids"))?;
+                if let Some(aux_centroids) = current_centroids.as_ref() {
+                    ensure_fixed_size_list_compatible(
+                        "RQ root and auxiliary centroids",
+                        &root_centroids,
+                        aux_centroids,
+                    )?;
+                }
+                current_centroids = Some(root_centroids);
+            } else if current_centroids.is_none()
                 && let Some(index_ivf) = try_read_ivf_proto(root).await?
             {
                 current_centroids = ivf_centroids_from_proto(&index_ivf)?;
@@ -1246,10 +1322,26 @@ pub async fn merge_vector_auxiliary_files(
                         "RQ rotation width {rotated_dim} does not match IVF centroid width {input_dim}"
                     )));
                 }
-                if declared.is_some() && dim.is_none_or(|d| (d != rotated_dim) != padded_v4) {
+                if segments.is_some() && dim.is_none_or(|d| (d != rotated_dim) != padded.is_some())
+                {
                     return Err(Error::index(
                         "RQ shard padding declaration does not match its IVF centroid width",
                     ));
+                }
+                if let Some(declared) = padded {
+                    let params = crate::vector::bq::RQBuildParams::with_rotation_type(
+                        rq_meta_parsed.num_bits,
+                        rq_meta_parsed.rotation_type,
+                    );
+                    let mut physical = pb::vector_index_details::RabitQuantization::from(&params);
+                    physical.zero_pad = true;
+                    if declared.compression
+                        != Some(pb::vector_index_details::Compression::Rq(physical))
+                    {
+                        return Err(Error::index(
+                            "Padded RQ declaration differs from the shard bit width or rotation",
+                        ));
+                    }
                 }
                 if let Some(existing_rq) = rq_meta.as_ref() {
                     let mismatches = rq_shard_mismatches(existing_rq, &rq_meta_parsed);
@@ -3012,6 +3104,116 @@ mod tests {
                 "expected Error::Index for transposed PQ source shard, got {:?}",
                 other
             ),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::missing_marker(
+        false,
+        1,
+        false,
+        DistanceType::L2,
+        false,
+        Some("without a padded RQ declaration")
+    )]
+    #[case::wrong_bits(true, 3, false, DistanceType::L2, false, Some("bit width or rotation"))]
+    #[case::wrong_rotation(true, 1, true, DistanceType::L2, false, Some("bit width or rotation"))]
+    #[case::wrong_metric(true, 1, false, DistanceType::Dot, false, Some("index type or metric"))]
+    #[case::wrong_subindex(true, 1, false, DistanceType::L2, true, Some("index type or metric"))]
+    #[case::valid(true, 1, false, DistanceType::L2, false, None)]
+    #[tokio::test]
+    async fn test_merge_padded_rq_manifest(
+        #[case] zero_pad: bool,
+        #[case] bits: u32,
+        #[case] matrix: bool,
+        #[case] metric: DistanceType,
+        #[case] hnsw: bool,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let store = ObjectStore::memory();
+        let input = Path::from("source");
+        let aux = input.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        let target = Path::from("output");
+        let physical = RabitQuantizationMetadata {
+            rotation_type: RQRotationType::Fast,
+            fast_rotation_signs: Some(vec![0xaa; 5]),
+            code_dim: 40,
+            num_bits: 1,
+            packed: false,
+            rotate_mat: None,
+            rotate_mat_position: None,
+            query_estimator: RabitQueryEstimator::RawQuery,
+        };
+        write_rq_partial_aux(&store, &aux, &physical, &[2], 0, DistanceType::L2)
+            .await
+            .unwrap();
+        let mut root = versions::create_writer(
+            ConcreteFileVersion::V2_1,
+            store
+                .create(&input.join(crate::INDEX_FILE_NAME))
+                .await
+                .unwrap(),
+            LanceSchema::try_from(&ArrowSchema::new(vec![(*ROW_ID_FIELD).clone()])).unwrap(),
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        let centroid =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 33]), 33).unwrap();
+        let mut model = IvfStorageModel::new(centroid, None);
+        model.add_partition(2);
+        write_unified_ivf_and_index_metadata(
+            &mut root,
+            &model,
+            DistanceType::L2,
+            SupportedIvfIndexType::IvfRq,
+        )
+        .await
+        .unwrap();
+        root.finish().await.unwrap();
+
+        let details = pb::VectorIndexDetails {
+            metric_type: pb::VectorMetricType::from(metric) as i32,
+            compression: Some(pb::vector_index_details::Compression::Rq(
+                pb::vector_index_details::RabitQuantization {
+                    zero_pad,
+                    num_bits: bits,
+                    rotation_type: if matrix {
+                        pb::vector_index_details::rabit_quantization::RotationType::Matrix
+                    } else {
+                        pb::vector_index_details::rabit_quantization::RotationType::Fast
+                    } as i32,
+                },
+            )),
+            hnsw_index_config: hnsw.then(Default::default),
+            ..Default::default()
+        };
+        let segment =
+            lance_table::format::IndexMetadata::try_from(lance_table::format::pb::IndexMetadata {
+                uuid: Some((&uuid::Uuid::new_v4()).into()),
+                fields: vec![0],
+                name: "vectors".into(),
+                index_version: Some(4),
+                index_details: Some(prost_types::Any::from_msg(&details).unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        let result = merge_vector_auxiliary_files(
+            &store,
+            &[aux],
+            &target,
+            None,
+            Some(&[segment]),
+            crate::progress::noop_progress(),
+        )
+        .await;
+        let output = target.join(INDEX_AUXILIARY_FILE_NAME);
+        if let Some(expected) = expected_error {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!store.exists(&output).await.unwrap());
+        } else {
+            result.unwrap();
+            assert!(store.exists(&output).await.unwrap());
         }
     }
 
