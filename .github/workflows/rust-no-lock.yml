@@ -16,6 +16,7 @@ on:
       - Cargo.toml
       - rust/**/Cargo.toml
       - .github/workflows/rust-no-lock.yml
+      - ci/install_mold.sh
 
 permissions:
   contents: read
@@ -53,7 +54,8 @@ jobs:
         with:
           shared-key: no-lock
           save-if: ${{ github.event_name == 'schedule' }}
-      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878 # v1
+      - name: Install mold
+        run: bash ci/install_mold.sh
       - name: Install protoc
         uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
         with:
