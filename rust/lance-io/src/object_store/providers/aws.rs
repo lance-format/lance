@@ -24,8 +24,7 @@ use aws_config::web_identity_token::WebIdentityTokenCredentialsProvider;
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use object_store::{
-    ClientOptions, CredentialProvider, Result as ObjectStoreResult, RetryConfig,
-    StaticCredentialProvider,
+    ClientOptions, CredentialProvider, Result as ObjectStoreResult, StaticCredentialProvider,
     aws::{
         AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential as ObjectStoreAwsCredential,
         AwsCredentialProvider, S3CopyIfNotExists,
@@ -167,11 +166,7 @@ impl AwsStoreProvider {
     ) -> Result<(Arc<dyn OSObjectStore>, Arc<AmazonS3>)> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
-        let retry_config = RetryConfig {
-            backoff: Default::default(),
-            max_retries: storage_options.client_max_retries(),
-            retry_timeout: Duration::from_secs(storage_options.client_retry_timeout()),
-        };
+        let retry_config = storage_options.client_retry_config()?;
 
         let region = resolve_s3_region(base_path, &resolved_s3_options).await?;
 

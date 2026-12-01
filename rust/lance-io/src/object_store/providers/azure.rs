@@ -5,17 +5,13 @@ use std::{
     collections::HashMap,
     str::FromStr,
     sync::{Arc, LazyLock},
-    time::Duration,
 };
 
 use object_store::ObjectStore as OSObjectStore;
 use object_store::list::PaginatedListStore;
 use opendal::{Operator, services::Azblob, services::Azdls};
 
-use object_store::{
-    RetryConfig,
-    azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder},
-};
+use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder};
 use url::Url;
 
 use crate::object_store::opendal_store::OpendalStore;
@@ -184,11 +180,7 @@ impl AzureBlobStoreProvider {
     ) -> Result<Arc<MicrosoftAzure>> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
-        let retry_config = RetryConfig {
-            backoff: Default::default(),
-            max_retries: storage_options.client_max_retries(),
-            retry_timeout: Duration::from_secs(storage_options.client_retry_timeout()),
-        };
+        let retry_config = storage_options.client_retry_config()?;
 
         let mut builder = MicrosoftAzureBuilder::new()
             .with_url(base_path.as_ref())
