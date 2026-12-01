@@ -28,7 +28,7 @@ use prost::Message;
 use serde::Serialize;
 
 use lance_index::vector::bq::{
-    PADDED_RQ_INDEX_VERSION, RQBuildParams, RQRotationType, validate_supported_rq_num_bits,
+    PADDED_RQ_INDEX_VERSION, RQBuildParams, RQRotationType, decode_padded_rq_details,
 };
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
@@ -404,19 +404,7 @@ pub fn is_vector_details_type(type_url: &str) -> bool {
 
 /// Whether the canonical manifest details identify a supported padding-only RQ segment.
 pub fn is_padded_rq_details(details: &prost_types::Any) -> bool {
-    let Ok(vector) = details.to_msg::<VectorIndexDetails>() else {
-        return false;
-    };
-    let Some(Compression::Rq(rq)) = &vector.compression else {
-        return false;
-    };
-    rq.zero_pad
-        && matches!(
-            recorded_vector_metric(&vector),
-            Some(DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot)
-        )
-        && u8::try_from(rq.num_bits).is_ok_and(|bits| validate_supported_rq_num_bits(bits).is_ok())
-        && rabit_quantization::RotationType::try_from(rq.rotation_type).is_ok()
+    decode_padded_rq_details(details).is_some()
 }
 
 fn is_legacy_vector_details_marker(type_url: &str) -> bool {

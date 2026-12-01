@@ -195,6 +195,31 @@ pub fn validate_supported_rq_num_bits(num_bits: u8) -> Result<()> {
     validate_rq_num_bits(num_bits)
 }
 
+/// Decode the canonical padding-only RQ declaration supported by this reader.
+pub fn decode_padded_rq_details(
+    details: &prost_types::Any,
+) -> Option<crate::pb::VectorIndexDetails> {
+    use crate::pb::vector_index_details::{Compression, rabit_quantization};
+    use crate::pb::{VectorIndexDetails, VectorMetricType};
+
+    let vector = details.to_msg::<VectorIndexDetails>().ok()?;
+    let Some(Compression::Rq(rq)) = &vector.compression else {
+        return None;
+    };
+    let metric = VectorMetricType::try_from(vector.metric_type).ok()?;
+    if !rq.zero_pad
+        || !matches!(
+            metric,
+            VectorMetricType::L2 | VectorMetricType::Cosine | VectorMetricType::Dot
+        )
+    {
+        return None;
+    }
+    validate_supported_rq_num_bits(u8::try_from(rq.num_bits).ok()?).ok()?;
+    rabit_quantization::RotationType::try_from(rq.rotation_type).ok()?;
+    Some(vector)
+}
+
 pub fn rabit_ex_bits(num_bits: u8) -> Result<u8> {
     validate_rq_num_bits(num_bits)?;
     Ok(num_bits - RABIT_BINARY_NUM_BITS)

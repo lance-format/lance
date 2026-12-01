@@ -932,12 +932,21 @@ fn padded_rq_declarations(
             "Unsupported vector shard version {version}"
         )));
     }
-    segments.iter().map(|segment| {
-        segment.index_details.as_deref()
-            .and_then(|any| any.to_msg::<pb::VectorIndexDetails>().ok())
-            .filter(|details| matches!(&details.compression, Some(pb::vector_index_details::Compression::Rq(rq)) if rq.zero_pad))
-            .ok_or_else(|| Error::index(format!("Cannot merge v4 vector shard {} without a padded RQ declaration", segment.uuid)))
-    }).collect::<Result<Vec<_>>>().map(Some)
+    let mut declarations = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let declaration = segment
+            .index_details
+            .as_deref()
+            .and_then(crate::vector::bq::decode_padded_rq_details)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "Cannot merge v4 vector shard {} without a padded RQ declaration",
+                    segment.uuid
+                ))
+            })?;
+        declarations.push(declaration);
+    }
+    Ok(Some(declarations))
 }
 
 /// Merge auxiliary files and verify any supplied segment declarations against each physical shard.
