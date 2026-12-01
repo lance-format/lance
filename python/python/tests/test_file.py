@@ -258,6 +258,11 @@ def test_take(tmp_path):
     # Can't read out of range
     with pytest.raises(ValueError):
         reader.take_rows([0, 100]).to_table()
+    # Indices beyond u32 must be rejected, not wrapped around to another row.
+    with pytest.raises(ValueError, match="up to 4294967295, got 4294967299"):
+        reader.take_rows([0, 2**32 + 3]).to_table()
+    with pytest.raises(ValueError, match="up to 4294967295, got 4294967373"):
+        reader.take_rows([2**32 + 77]).to_table()
 
     table = reader.take_rows([0, 77, 83]).to_table()
     assert table == pa.table({"a": [0, 77, 83]})
@@ -965,6 +970,26 @@ def test_session_read_range(tmp_path):
     # Reading a missing object raises OSError (consistent with download_file).
     with pytest.raises(OSError):
         session.read_range("data/missing.bin", 0, 4)
+
+
+def test_session_size(tmp_path):
+    """Test that LanceFileSession.size() returns the object size without reading it."""
+    session = LanceFileSession(str(tmp_path))
+
+    payload = bytes(range(256)) * 3
+    local = tmp_path / "src.bin"
+    local.write_bytes(payload)
+    session.upload_file(str(local), "data/file.bin")
+    assert session.size("data/file.bin") == len(payload)
+
+    empty = tmp_path / "empty.bin"
+    empty.write_bytes(b"")
+    session.upload_file(str(empty), "data/nested/empty.bin")
+    assert session.size("data/nested/empty.bin") == 0
+
+    # A missing object raises OSError (consistent with read_range).
+    with pytest.raises(OSError):
+        session.size("data/missing.bin")
 
 
 def test_session_delete_file(tmp_path):

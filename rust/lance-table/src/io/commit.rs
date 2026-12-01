@@ -60,7 +60,9 @@ use {
     self::external_manifest::{ExternalManifestCommitHandler, ExternalManifestStore},
     aws_credential_types::provider::ProvideCredentials,
     aws_credential_types::provider::error::CredentialsError,
-    lance_io::object_store::{StorageOptions, providers::aws::build_aws_credential},
+    lance_io::object_store::{
+        StorageOptions, providers::aws::build_aws_credential_with_storage_options,
+    },
     object_store::aws::AmazonS3ConfigKey,
     object_store::aws::AwsCredentialProvider,
     std::borrow::Cow,
@@ -174,8 +176,7 @@ impl ManifestNamingScheme {
 /// And it should also run until completion before resuming other operations.
 pub async fn migrate_scheme_to_v2(object_store: &ObjectStore, dataset_base: &Path) -> Result<()> {
     object_store
-        .inner
-        .list(Some(&dataset_base.clone().join(VERSIONS_DIR)))
+        .list_objects(Some(&dataset_base.clone().join(VERSIONS_DIR)))
         .try_filter(|res| {
             let res = if let Some(filename) = res.location.filename() {
                 ManifestNamingScheme::detect_scheme(filename) == Some(ManifestNamingScheme::V1)
@@ -188,7 +189,7 @@ pub async fn migrate_scheme_to_v2(object_store: &ObjectStore, dataset_base: &Pat
             let filename = meta.location.filename().unwrap();
             let version = ManifestNamingScheme::V1.parse_version(filename).unwrap();
             let path = ManifestNamingScheme::V2.manifest_path(dataset_base, version);
-            object_store.inner.rename(&meta.location, &path).await?;
+            object_store.rename(&meta.location, &path).await?;
             Ok(())
         })
         .await?;
@@ -278,6 +279,30 @@ pub struct ManifestLocation {
     /// Populated by listings that see `ObjectMeta`; `None` when the location was
     /// resolved by another route, such as probing a known version.
     pub last_modified: Option<DateTime<Utc>>,
+}
+
+impl ManifestLocation {
+    /// Build a location from an external store's registered final or staging path.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+    /// let location = ManifestLocation::from_external_path(3, "table/_versions/3.manifest")?;
+    /// assert_eq!(location.naming_scheme, ManifestNamingScheme::V1);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn from_external_path(version: u64, path: &str) -> Result<Self> {
+        let path = Path::parse(path).map_err(|e| Error::invalid_input(e.to_string()))?;
+        let naming_scheme = external_manifest::detect_naming_scheme_from_path(&path)?;
+        Ok(Self {
+            version,
+            path,
+            naming_scheme,
+            size: None,
+            e_tag: None,
+            identity: None,
+            last_modified: None,
+        })
+    }
 }
 
 impl TryFrom<object_store::ObjectMeta> for ManifestLocation {
@@ -414,7 +439,7 @@ async fn read_version_from_hint(object_store: &ObjectStore, base: &Path) -> Opti
 /// # }
 /// ```
 pub async fn read_version_hint(object_store: &ObjectStore, base: &Path) -> Result<Option<u64>> {
-    let result = match object_store.inner.get(&version_hint_path(base)).await {
+    let result = match object_store.read_object(&version_hint_path(base)).await {
         Ok(result) => result,
         Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -490,16 +515,14 @@ async fn probe_versions_upward(
     // Newer datasets use V2; fall back to V1 if the V2 path is not found.
     let mut scheme = ManifestNamingScheme::V2;
     let meta = match object_store
-        .inner
-        .head(&scheme.manifest_path(base, from_version))
+        .stat(&scheme.manifest_path(base, from_version))
         .await
     {
         Ok(meta) => meta,
         Err(ObjectStoreError::NotFound { .. }) => {
             scheme = ManifestNamingScheme::V1;
             match object_store
-                .inner
-                .head(&scheme.manifest_path(base, from_version))
+                .stat(&scheme.manifest_path(base, from_version))
                 .await
             {
                 Ok(meta) => meta,
@@ -514,11 +537,7 @@ async fn probe_versions_upward(
     let mut version = from_version;
     loop {
         let next = version + 1;
-        match object_store
-            .inner
-            .head(&scheme.manifest_path(base, next))
-            .await
-        {
+        match object_store.stat(&scheme.manifest_path(base, next)).await {
             Ok(meta) => {
                 probed.push((next, meta));
                 version = next;
@@ -594,8 +613,7 @@ async fn list_manifests_since_version_with_hint(
             futures::stream::iter((since_version + 1)..hint_version)
                 .map(|version| async move {
                     object_store
-                        .inner
-                        .head(&scheme.manifest_path(base, version))
+                        .stat(&scheme.manifest_path(base, version))
                         .await
                         .map(|meta| ManifestLocation {
                             version,
@@ -1248,7 +1266,13 @@ async fn build_dynamodb_external_store(
     }
     let client = Client::from_conf(dynamodb_config.build());
 
-    DynamoDBExternalManifestStore::new_external_store(client.into(), table_name, app_name).await
+    // Boxed so the AWS SDK's future is not inlined into every caller's future type.
+    Box::pin(DynamoDBExternalManifestStore::new_external_store(
+        client.into(),
+        table_name,
+        app_name,
+    ))
+    .await
 }
 
 pub async fn commit_handler_from_url(
@@ -1320,13 +1344,14 @@ pub async fn commit_handler_from_url(
 
             let provider_scheme = storage_options_raw.aws_provider_scheme()?;
 
-            let (aws_creds, region) = build_aws_credential(
+            let (aws_creds, region) = build_aws_credential_with_storage_options(
                 options.s3_credentials_refresh_offset,
                 options.aws_credentials.clone(),
                 Some(&storage_options),
                 region,
                 accessor,
                 provider_scheme,
+                &storage_options_raw,
             )
             .await?;
 
@@ -1556,7 +1581,7 @@ where
         let lease = LeaseGuard::new(self.lock(manifest.version).await?);
 
         // Head the location and make sure it's not already committed
-        match object_store.inner.head(&path).await {
+        match object_store.stat(&path).await {
             Ok(_) => {
                 // The path already exists, so it's already committed
                 // Release the lock
@@ -1664,11 +1689,7 @@ impl CommitHandler for RenameCommitHandler {
 
         let res = manifest_writer(object_store, manifest, indices, &tmp_path, transaction).await?;
 
-        match object_store
-            .inner
-            .rename_if_not_exists(&tmp_path, &path)
-            .await
-        {
+        match object_store.rename_if_not_exists(&tmp_path, &path).await {
             Ok(_) => {
                 // Successfully committed
                 write_version_hint(object_store, base_path, manifest.version).await;
@@ -1747,8 +1768,7 @@ impl CommitHandler for ConditionalPutCommitHandler {
         let dummy_data = memory_store.read_one_all(&dummy_path.into()).await?;
         let size = dummy_data.len() as u64;
         let res = object_store
-            .inner
-            .put_opts(
+            .put_payload_opts(
                 &path,
                 dummy_data.into(),
                 PutOptions {
@@ -2027,8 +2047,7 @@ mod tests {
             versions_dir.clone().join("irrelevant"),
         ];
         let actual_files = object_store
-            .inner
-            .list(Some(&versions_dir))
+            .list_objects(Some(&versions_dir))
             .map_ok(|res| res.location)
             .try_collect::<Vec<_>>()
             .await

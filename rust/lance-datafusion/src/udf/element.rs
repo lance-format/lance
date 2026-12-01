@@ -566,6 +566,19 @@ mod tests {
         assert_eq!(eval(lambda, false), eval(call, false));
     }
 
+    #[rstest]
+    #[case::comparison_chain(
+        "array_any_match(detections, d -> (d.confidence > 0.5) >= (d.area > 1000) >= (d.label = 'car'))",
+        "any_element(detections, '(confidence > 0.5) >= (area > 1000) >= (label = ''car'')')"
+    )]
+    #[case::longer_chain_under_not(
+        "array_any_match(detections, d -> NOT ((d.confidence > 0.5) >= (d.area > 1000) >= (d.label = 'car') >= (d.area > 0)))",
+        "any_element(detections, 'NOT ((confidence > 0.5) >= (area > 1000) >= (label = ''car'') >= (area > 0))')"
+    )]
+    fn test_lambda_boolean_comparison_grouping(#[case] lambda: &str, #[case] call: &str) {
+        assert_eq!(eval(lambda, false), eval(call, false));
+    }
+
     /// A deep chain below `NOT` is balanced before the recursive visitors
     /// reach it, and its lambda calls are still rewritten: if they were not,
     /// the filter could not be parsed.

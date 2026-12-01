@@ -826,6 +826,7 @@ mod tests {
                     .unwrap();
                 let segment = dataset.load_indices_by_name(INDEX).await.unwrap().remove(0);
                 dataset
+                    .table_state
                     .object_store
                     .remove_dir_all(dataset.indices_dir().join(segment.uuid.to_string()))
                     .await

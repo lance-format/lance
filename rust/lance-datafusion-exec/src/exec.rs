@@ -495,6 +495,17 @@ impl LanceExecutionOptions {
         })
     }
 
+    /// Headroom for merging one external sort's runs within the execution pool.
+    ///
+    /// ```
+    /// use lance_datafusion_exec::exec::LanceExecutionOptions;
+    /// let options = LanceExecutionOptions { mem_pool_size: Some(9000), ..Default::default() };
+    /// assert_eq!(options.sort_spill_reservation_bytes(), 3000);
+    /// ```
+    pub fn sort_spill_reservation_bytes(&self) -> usize {
+        (self.mem_pool_size() / 3).min(MAX_SORT_SPILL_RESERVATION_BYTES) as usize
+    }
+
     pub fn max_temp_directory_size(&self) -> u64 {
         self.max_temp_directory_size.unwrap_or_else(|| {
             std::env::var("LANCE_MAX_TEMP_DIRECTORY_SIZE")
@@ -540,24 +551,35 @@ impl LanceExecutionOptions {
     }
 }
 
+/// Session-config extension holding the `target_partitions` a session was left
+/// with because [`LanceExecutionOptions::target_partition`] was not set.
+///
+/// The default equals the core count, so the value alone cannot tell an
+/// implicit default from an explicit limit of that size. A config whose
+/// `target_partitions` differs from the held value was changed afterwards.
+#[derive(Debug)]
+pub struct DefaultTargetPartitions(pub usize);
+
 /// Builds the session config for executing plans with `options`.
 ///
 /// This ignores [`LanceExecutionOptions::batch_size`], which applies to one
 /// execution rather than to a session.
 pub fn new_session_config(options: &LanceExecutionOptions) -> SessionConfig {
     let mut session_config = SessionConfig::new();
-    if let Some(target_partition) = options.target_partition {
-        session_config = session_config.with_target_partitions(target_partition);
-    }
+    session_config = match options.target_partition {
+        Some(target_partition) => session_config.with_target_partitions(target_partition),
+        None => {
+            let default = DefaultTargetPartitions(session_config.target_partitions());
+            session_config.with_extension(Arc::new(default))
+        }
+    };
     if options.use_spilling() {
         // Reserve sort/merge headroom for each spillable sort, using up to 40 MiB
         // instead of DataFusion's 10 MiB default. Limit it to one third of the pool
         // to leave room for input batches in small pools. This reservation comes
         // out of the same pool; it does not guarantee that every batch will fit.
-        let sort_spill_reservation_bytes =
-            (options.mem_pool_size() / 3).min(MAX_SORT_SPILL_RESERVATION_BYTES) as usize;
-        session_config =
-            session_config.with_sort_spill_reservation_bytes(sort_spill_reservation_bytes);
+        session_config = session_config
+            .with_sort_spill_reservation_bytes(options.sort_spill_reservation_bytes());
     }
     session_config
 }
@@ -912,6 +934,30 @@ pub fn execute_plan(
     execute_plan_with_context(plan, options, task_context)
 }
 
+/// Merge the output partitions of an optimized plan, preserving its declared ordering.
+///
+/// An ordered scan can still have several partitions after optimization. A plain
+/// coalesce would interleave their rows in scheduling order.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion_physical_plan::ExecutionPlan;
+/// # use lance_datafusion_exec::exec::into_single_partition;
+/// # fn example(plan: Arc<dyn ExecutionPlan>) {
+/// let output = into_single_partition(plan);
+/// assert_eq!(output.properties().partitioning.partition_count(), 1);
+/// # }
+/// ```
+pub fn into_single_partition(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    if plan.properties().partitioning.partition_count() == 1 {
+        plan
+    } else if let Some(ordering) = plan.output_ordering() {
+        Arc::new(SortPreservingMergeExec::new(ordering.clone(), plan))
+    } else {
+        Arc::new(CoalescePartitionsExec::new(plan))
+    }
+}
+
 /// Executes a plan under `task_context`, reporting its metrics through `options`
 /// once the stream finishes. The report has the peak memory reservation of the
 /// execution when [`track_execution_memory`] prepared `task_context`.
@@ -929,23 +975,7 @@ pub fn execute_plan_with_context(
         );
     }
 
-    // Coalesce to a single partition if the optimizer left more than one.
-    // EnforceDistribution may remove RepartitionExec(1) nodes when the parent
-    // declares UnspecifiedDistribution, leaving multi-partition plans here.
-    //
-    // If the plan carries an output ordering (e.g. a top-k `SortExec` whose
-    // result was later repartitioned to parallelize downstream operators),
-    // a plain `CoalescePartitionsExec` would scramble that order because it
-    // merges partitions in scheduling-dependent order. Use an order-preserving
-    // merge in that case instead, mirroring what `EnforceDistribution` itself
-    // does when it needs to merge an ordered, multi-partition plan.
-    let plan: Arc<dyn ExecutionPlan> = if plan.properties().partitioning.partition_count() == 1 {
-        plan
-    } else if let Some(ordering) = plan.output_ordering() {
-        Arc::new(SortPreservingMergeExec::new(ordering.clone(), plan))
-    } else {
-        Arc::new(CoalescePartitionsExec::new(plan))
-    };
+    let plan = into_single_partition(plan);
 
     let memory_pool = Arc::clone(task_context.memory_pool());
     let stream = plan.execute(0, task_context)?;
@@ -1404,6 +1434,19 @@ mod tests {
         ));
         // The batch size applies to one execution, not to the session config.
         assert_ne!(new_session_config(&options).batch_size(), 17);
+        // Only a session whose target_partitions nobody set is marked as default.
+        assert!(
+            new_session_config(&options)
+                .get_extension::<DefaultTargetPartitions>()
+                .is_none()
+        );
+        let default_config = new_session_config(&LanceExecutionOptions::default());
+        assert_eq!(
+            default_config
+                .get_extension::<DefaultTargetPartitions>()
+                .map(|default| default.0),
+            Some(default_config.target_partitions())
+        );
 
         let zero_batch_size = LanceExecutionOptions {
             batch_size: Some(0),

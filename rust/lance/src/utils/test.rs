@@ -21,6 +21,7 @@ use lance_table::io::commit::{
 };
 use rand::prelude::SliceRandom;
 use rand::{Rng, SeedableRng};
+use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::Dataset;
 use crate::dataset::WriteParams;
@@ -461,6 +462,55 @@ pub fn copy_test_data_to_tmp(table_path: &str) -> std::io::Result<TempDir> {
     Ok(test_dir)
 }
 
+/// Runs the calling test again in a child process with `env` applied: `Some`
+/// sets a variable and `None` removes it. Returns `true` in the parent once the
+/// child has passed, and `false` in the child, where the test body runs. Call it
+/// first thing in the test, on the test's own thread.
+///
+/// Tests use this instead of `std::env::set_var`, which is unsound while other
+/// threads may read the environment outside `std::env` (C code calling
+/// `getenv`, for example), as concurrent tests in the same binary can.
+#[must_use = "the test must return when this returns true"]
+#[track_caller]
+pub fn rerun_in_child_process(env: &[(&str, Option<&str>)]) -> bool {
+    const CHILD_MARKER: &str = "LANCE_TEST_CHILD_PROCESS";
+    // libtest names the thread it runs a test on after the test, so the filter
+    // cannot drift from the test that called this.
+    let test_name = std::thread::current()
+        .name()
+        .expect("libtest names test threads")
+        .to_owned();
+    // The marker holds the test name, so one left in the caller's environment
+    // cannot make a test skip its child.
+    if std::env::var_os(CHILD_MARKER).is_some_and(|marker| marker == test_name.as_str()) {
+        return false;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", &test_name, "--nocapture"]);
+    for (name, value) in env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    // Set after `env`, so no entry can remove it and make the child recurse.
+    command.env(CHILD_MARKER, &test_name);
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child run of {test_name} failed with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    // libtest also exits 0 when the filter matches no test.
+    assert!(
+        stdout.contains("test result: ok. 1 passed;"),
+        "child run did not run {test_name}:\n{stdout}"
+    );
+    true
+}
+
 /// Trims whitespace from the start and end of each line in the string.
 fn trim_whitespace(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
@@ -829,6 +879,7 @@ pub enum AmbiguousFailure {
     LandAndErrorWithoutVerification,
     /// Do not apply the commit; report an I/O error.
     FailOutright,
+    LandAfterError,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,6 +887,12 @@ enum AmbiguousFailureTarget {
     Any,
     Rewrite,
     ReserveFragments,
+}
+
+#[derive(Debug)]
+struct DelayedManifestWrite {
+    release: oneshot::Sender<()>,
+    task: JoinHandle<std::result::Result<ManifestLocation, CommitError>>,
 }
 
 /// A commit handler for tests that can make a commit physically land while
@@ -860,6 +917,7 @@ pub struct AmbiguousCommitHandler {
     /// Number of version resolutions requested (a proxy for how often commit
     /// verification ran).
     resolve_calls: AtomicUsize,
+    delayed_write: Mutex<Option<DelayedManifestWrite>>,
 }
 
 impl Default for AmbiguousCommitHandler {
@@ -871,6 +929,7 @@ impl Default for AmbiguousCommitHandler {
             resolve_not_found_remaining: AtomicUsize::new(0),
             not_found_is_definitive: AtomicBool::new(true),
             resolve_calls: AtomicUsize::new(0),
+            delayed_write: Mutex::new(None),
         }
     }
 }
@@ -895,6 +954,12 @@ impl AmbiguousCommitHandler {
         self.resolve_not_found_remaining
             .store(count, Ordering::SeqCst);
         self.not_found_is_definitive.store(false, Ordering::SeqCst);
+    }
+
+    pub async fn land_delayed_write(&self) -> ManifestLocation {
+        let write = self.delayed_write.lock().unwrap().take().unwrap();
+        write.release.send(()).unwrap();
+        write.task.await.unwrap().unwrap()
     }
 
     pub fn resolve_calls(&self) -> usize {
@@ -985,6 +1050,30 @@ impl CommitHandler for AmbiguousCommitHandler {
                 }
                 Err(CommitError::OtherError(lance_core::Error::io(
                     "simulated ambiguous commit failure",
+                )))
+            }
+            Some(AmbiguousFailure::LandAfterError) => {
+                let (release, wait) = oneshot::channel();
+                let mut manifest = manifest.clone();
+                let base_path = base_path.clone();
+                let object_store = object_store.clone();
+                let task = tokio::spawn(async move {
+                    wait.await.unwrap();
+                    ConditionalPutCommitHandler
+                        .commit(
+                            &mut manifest,
+                            indices,
+                            &base_path,
+                            &object_store,
+                            manifest_writer,
+                            naming_scheme,
+                            transaction,
+                        )
+                        .await
+                });
+                *self.delayed_write.lock().unwrap() = Some(DelayedManifestWrite { release, task });
+                Err(CommitError::OtherError(lance_core::Error::io(
+                    "simulated manifest write timeout",
                 )))
             }
             Some(AmbiguousFailure::FailOutright) => Err(CommitError::OtherError(
@@ -1084,11 +1173,7 @@ pub async fn compact_into_two(dataset: &mut Dataset, fragment_ids: &[u64]) -> Ve
         ..Default::default()
     };
     let task = CompactionTask {
-        task: TaskData {
-            fragments,
-            output_clustering_id: None,
-            output_metadata: Default::default(),
-        },
+        task: TaskData::rewrite_fragments(fragments),
         read_version: dataset.manifest.version,
         options: options.clone(),
     };
@@ -1237,8 +1322,8 @@ pub mod geo {
 pub async fn data_file_schema(dataset: &Dataset, path: &str) -> Schema {
     let file_path = dataset.data_dir().join(path);
     let scheduler = lance_io::scheduler::ScanScheduler::new(
-        dataset.object_store.clone(),
-        lance_io::scheduler::SchedulerConfig::max_bandwidth(&dataset.object_store),
+        dataset.table_state.object_store.clone(),
+        lance_io::scheduler::SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
     );
     let file = scheduler
         .open_file(&file_path, &lance_io::utils::CachedFileSize::unknown())

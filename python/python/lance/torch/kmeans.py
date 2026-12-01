@@ -16,7 +16,7 @@ from lance.dependencies import numpy as np
 from lance.log import LOGGER
 from lance.util import MetricType, _normalize_metric_type
 
-from . import preferred_device
+from . import _to_device, preferred_device
 from .data import TensorDataset
 from .distance import dot_distance, l2_distance
 
@@ -92,9 +92,10 @@ class KMeans:
         self, data: Union[pa.FixedSizeListArray, np.ndarray, torch.Tensor]
     ) -> torch.Tensor:
         if isinstance(data, pa.FixedSizeListArray):
-            np_tensor = data.values.to_numpy(zero_copy_only=False).reshape(
-                -1, data.type.list_size
-            )
+            # ``values`` ignores the array offset and length, so slice explicitly.
+            dim = data.type.list_size
+            values = data.values.slice(data.offset * dim, len(data) * dim)
+            np_tensor = values.to_numpy(zero_copy_only=False).reshape(-1, dim)
             data = torch.from_numpy(np_tensor)
         elif _check_for_numpy(data) and isinstance(data, np.ndarray):
             data = torch.from_numpy(data)
@@ -107,8 +108,7 @@ class KMeans:
                 + f"np.ndarray or torch.Tensor, got: {type(data)}"
             )
 
-        data = data.to(self.device)
-        return data
+        return _to_device(data, self.device)
 
     def _random_init(self, data: Union[torch.Tensor, np.ndarray]):
         """Random centroid initialization."""
@@ -118,7 +118,9 @@ class KMeans:
 
         is_numpy = _check_for_numpy(data) and isinstance(data, np.ndarray)
         if is_numpy or (_check_for_torch(data) and isinstance(data, torch.Tensor)):
-            indices = np.random.choice(data.shape[0], self.k)
+            # Use the seed when given; otherwise keep the global NumPy generator.
+            rng = np.random if self.seed is None else np.random.default_rng(self.seed)
+            indices = rng.choice(data.shape[0], self.k)
             if is_numpy:
                 data = torch.from_numpy(data)
             self.centroids = data[indices]
@@ -152,7 +154,7 @@ class KMeans:
             data = TensorDataset(data, batch_size=10240)
 
         assert self.centroids is not None
-        self.centroids = self.centroids.to(self.device)
+        self.centroids = _to_device(self.centroids, self.device)
 
         LOGGER.info(
             "Start kmean training, metric: %s, iters: %s", self.metric, self.max_iters
@@ -238,8 +240,8 @@ class KMeans:
             if column is not None:
                 chunk = chunk[column]
             chunk: torch.Tensor = chunk
+            chunk = _to_device(chunk, self.device)
             dtype = chunk.dtype
-            chunk = chunk.to(self.device)
             ids, dists = self._transform(chunk, y2=self.y2)
 
             # Training is significantly faster w/o these checks
@@ -270,7 +272,7 @@ class KMeans:
             )
             raise StopIteration("kmeans: converged")
 
-        if abs(total_dist - last_dist) / total_dist < self.tolerance:
+        if abs(total_dist - last_dist) / abs(total_dist) < self.tolerance:
             raise StopIteration("kmeans: converged")
 
         # cast to the type we get the data in

@@ -304,13 +304,20 @@ class EncodedImageArray(ImageArray):
     """
 
     def __repr__(self):
-        def pillow_metadata_decoder(images):
+        prefix = f"<lance.arrow.{type(self).__name__} object at 0x{id(self):016x}>"
+        if len(self) == 0:
+            return f"{prefix}\n[]"
+        first_image = self.storage[0].as_py()
+        if first_image is None:
+            suffix = ", .." if len(self) > 1 else ""
+            return f"{prefix}\n[None{suffix}]"
+
+        def pillow_metadata_decoder(image):
             import io
 
             from PIL import Image  # pyright: ignore[reportMissingImports]
 
-            img = Image.open(io.BytesIO(images[0].as_py()))
-            return img
+            return Image.open(io.BytesIO(image))
 
         decoders = (("PIL", pillow_metadata_decoder),)
         decoder = None
@@ -323,12 +330,8 @@ class EncodedImageArray(ImageArray):
             except ImportError:
                 pass
 
-        return "<lance.arrow.%s object at 0x%016x>%s\n%s" % (
-            type(self).__name__,
-            id(self),
-            "\n[" + repr(decoder(self)) + ", ..]" if decoder else None,
-            repr(self.to_pylist()[0][:30]),
-        )
+        metadata = f"\n[{decoder(first_image)!r}, ..]" if decoder else None
+        return f"{prefix}{metadata}\n{first_image[:30]!r}"
 
     def to_tensor(
         self,
@@ -580,9 +583,21 @@ def cast(
                 "Only support casting fixed size list to fixed size list "
                 f"with the same size, got: {arr.type} to {target_type}"
             )
-        values = cast(arr.values, list_type.value_type)
-        return pa.FixedSizeListArray.from_arrays(
-            values=values, list_size=list_type.list_size
+        # ``arr.values`` ignores the array's offset and length, so slice it.
+        list_size = list_type.list_size
+        values = arr.values.slice(arr.offset * list_size, len(arr) * list_size)
+        values = cast(values, list_type.value_type)
+        if arr.null_count == 0:
+            return pa.FixedSizeListArray.from_arrays(values=values, list_size=list_size)
+        # ``from_arrays(mask=...)`` needs PyArrow 15; build from buffers so the
+        # validity bitmap is kept on every supported PyArrow version.
+        validity = arr.is_valid().buffers()[1]
+        return pa.Array.from_buffers(
+            pa.list_(values.type, list_size),
+            len(arr),
+            [validity],
+            null_count=arr.null_count,
+            children=[values],
         )
 
     # Fallback to normal cast.

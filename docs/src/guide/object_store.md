@@ -63,7 +63,7 @@ These options apply to all object stores.
 |------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `allow_http`                 | Allow non-TLS, i.e. non-HTTPS connections. Default, `False`.                                                                                                                                                                                                                                            |
 | `block_size`                 | Gap in bytes below which two reads of one file are merged into a single request. Default, `4096` for local files and `65536` for object stores. Larger values cut the request count of scattered reads (for example a `take` of rows spread across a file) at the cost of reading the bytes in between.                                                                                                     |
-| `download_retry_count`       | Number of times to retry a download. Default, `3`. This limit is applied when the HTTP request succeeds but the response is not fully downloaded, typically due to a violation of `timeout`.                                                                                                            |
+| `download_retry_count`       | Number of times to retry a download. Default, `3`. This limit is applied when the HTTP request succeeds but the response is not fully downloaded, typically due to a violation of `timeout`. Streaming reads share this budget across request and body failures. |
 | `allow_invalid_certificates` | Skip certificate validation on https connections. Default, `False`. Warning: This is insecure and should only be used for testing.                                                                                                                                                                      |
 | `connect_timeout`            | Timeout for only the connect phase of a Client. Default, `5s`.                                                                                                                                                                                                                                          |
 | `timeout`                    | Timeout for the entire request, from connection until the response body has finished. Default, `30s`. This applies to each individual request, so on a large write it must cover one complete multipart part upload; raise it alongside `LANCE_INITIAL_UPLOAD_SIZE`.                                    |
@@ -75,6 +75,12 @@ These options apply to all object stores.
 | `client_retry_timeout`       | Timeout for the object store client to retry the request in seconds. Default, `180`.                                                                                                                                                                                                                    |
 | `scheduler_error_mode`       | Scheduler error handling. `best_effort` preserves the default behavior. `fail_fast` returns the first observed error and cancels the remaining physical reads in the same logical request. Other requests are not cancelled.                                                                            |
 | `object_store_cache_prune_threshold` | Smallest number of cached object stores at which a session's object store cache sweeps out entries for stores that are no longer in use. Default, `64`; `0` disables the sweep. The cache is shared by every dataset opened with the same session, and the last value seen applies to all of them. Mainly relevant when a shared session opens many tables with distinct storage options, such as tables opened through a namespace that vends per-table credentials. |
+
+Streaming downloads resume from the first undelivered byte using the original
+ETag or object version, including when copying a whole object or a byte range.
+Body errors propagate if no identifier can be used with a conditional request
+supported by the provider. Resumed responses with a different object identity,
+size, or byte range are rejected.
 
 An engine can apply `scheduler_error_mode` to every operation in a session by
 adding it to the storage options used for every dataset open. For example, a
@@ -94,6 +100,10 @@ For example, a Lance Spark catalog named `lance` forwards settings below its
 ```bash
 spark-sql --conf "spark.sql.catalog.lance.storage.scheduler_error_mode=fail_fast"
 ```
+
+### Local tag coordination
+
+Local tag writers that use an external lock can set `local_tag_external_coordination` to `"true"` to bypass Lance's tag lock. All writers of the same tag must participate in that coordination. See [Tags and branches](tags_and_branches.md).
 
 ### Local filesystem durability
 
@@ -276,8 +286,9 @@ passed as parameters to the `storage_options` parameter:
     }
     ```
 
-If you are using AWS SSO, you can specify the `AWS_PROFILE` environment variable.
-It cannot be specified in the `storage_options` parameter.
+If you are using AWS SSO, set the `aws_profile` storage option or the
+`AWS_PROFILE` environment variable. An explicit `aws_profile` takes precedence
+over the environment variable.
 
 The following keys can be used as both environment variables or keys in the
 `storage_options` parameter:
@@ -285,15 +296,39 @@ The following keys can be used as both environment variables or keys in the
 | Key                                                                 | Description                                                                                                                                      |
 |---------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
 | `aws_region` / `region`                                             | The AWS region the bucket is in. This can be automatically detected when using AWS S3, but must be specified for S3-compatible stores.           |
+| `aws_profile`                                                       | The AWS shared profile used for credentials. Native S3 also uses its region and endpoint when unset. Defaults to `AWS_PROFILE`.                  |
 | `aws_access_key_id` / `access_key_id`                               | The AWS access key ID to use.                                                                                                                    |
 | `aws_secret_access_key` / `secret_access_key`                       | The AWS secret access key to use.                                                                                                                |
 | `aws_session_token` / `session_token`                               | The AWS session token to use.                                                                                                                    |
 | `aws_endpoint` / `endpoint`                                         | The endpoint to use for S3-compatible stores.                                                                                                    |
+| `aws_conditional_put` / `conditional_put`                           | Set to `etag` (default) to require `If-Match` for tag retargets and metadata replacements, or `disabled` for unconditional updates. The native S3 client also applies this setting to conditional creates. |
 | `aws_virtual_hosted_style_request` / `virtual_hosted_style_request` | Whether to use virtual hosted-style requests, where bucket name is part of the endpoint. Meant to be used with `aws_endpoint`. Default, `False`. |
 | `aws_s3_express` / `s3_express`                                     | Whether to use S3 Express One Zone endpoints. Default, `False`. See more details below.                                                          |
 | `aws_server_side_encryption`                                        | The server-side encryption algorithm to use. Must be one of `"AES256"`, `"aws:kms"`, or `"aws:kms:dsse"`. Default, `None`.                       |
 | `aws_sse_kms_key_id`                                                | The KMS key ID to use for server-side encryption. If set, `aws_server_side_encryption` must be `"aws:kms"` or `"aws:kms:dsse"`.                  |
 | `aws_sse_bucket_key_enabled`                                        | Whether to use bucket keys for server-side encryption.                                                                                           |
+
+For ordinary `s3://` buckets, Lance still discovers the bucket region when neither
+`aws_region` / `region` nor a custom endpoint is set. The profile's region is used
+only when a custom endpoint is configured.
+
+When `aws_endpoint` / `endpoint` is unset, the selected profile's top-level
+`endpoint_url` is used for the S3 store. Service-specific endpoints under
+`[services]` are not read by this path.
+
+`aws_profile` is a static storage option and participates in the object store
+cache identity. With a dynamic `StorageOptionsProvider`, cache identity is the
+provider's `provider_id`; a provider that can return different profiles must
+include that in its ID.
+
+The OpenDAL (`use_opendal`) path accepts `aws_profile` as an alias for OpenDAL's
+`profile`, but still requires an explicit region for S3-compatible endpoints.
+
+`aws_profile` applies to the S3 object store and to the DynamoDB commit handler
+for `s3+ddb://`. The DynamoDB client uses the same explicit profile credentials
+and signing region when `aws_region` / `region` is not set. Its endpoint remains
+`dynamodb_endpoint` / `DYNAMODB_ENDPOINT` and is independent of the S3 profile
+endpoint. The ordinary S3 endpoint/region discovery described above is unchanged.
 
 ### Credential provider selection
 
@@ -477,6 +512,58 @@ The following keys can be used as both environment variables or keys in the
 
 ## Azure Blob Storage Configuration
 
+### Dataset URIs
+
+Lance uses the same Azure URI resolver in Rust, Python, and Java builds with Azure
+support. The table and examples below use the default Azure backend.
+
+| Service | Dataset URI | Account configuration |
+|---------|-------------|-----------------------|
+| Azure Blob Storage | `az://<container>/<path>` | Set `account_name` in storage options or `AZURE_STORAGE_ACCOUNT_NAME` in the environment. |
+| Azure Blob Storage | `az://<container>@<account>.blob.core.windows.net/<path>` | The URI supplies the account. This form also accepts the `dfs.core.windows.net` suffix. |
+| Azure Data Lake Storage Gen2 | `abfss://<filesystem>@<account>.dfs.core.windows.net/<path>` | The URI supplies the account. |
+| Azure Data Lake Storage Gen2 | `abfss://<filesystem>/<path>` | Set `account_name` in storage options or `AZURE_STORAGE_ACCOUNT_NAME` in the environment. |
+| Microsoft Fabric OneLake | `abfss://<workspace>@onelake.dfs.fabric.microsoft.com/<item>.lakehouse/Files/<path>` | The URI supplies the account and selects the Fabric endpoint. |
+
+Use the default Azure backend (`use_opendal=false`) for datasets with a non-empty
+URI path. With `use_opendal=true`, requests for `az://` and `abfss://` can repeat
+the dataset prefix in the object path.
+
+The qualified `az://` form requires a full account hostname. A bare authority
+such as `az://container@account/path` fails Azure URL validation. The default
+registry returns an unsupported-scheme error for `abfs://`, `adl://`, and direct
+`https://` URLs for Azure Blob Storage, ADLS Gen2, and OneLake.
+
+For example, with Azure credentials configured, open an ADLS Gen2 dataset using
+its filesystem name and account hostname.
+
+```python
+import lance
+
+ds = lance.dataset(
+    "abfss://myfilesystem@storageaccount.dfs.core.windows.net/example.lance"
+)
+```
+
+For OneLake, provide a Microsoft Entra token for the Storage audience. If the
+workspace name contains spaces, use
+`abfss://<workspace-guid>@onelake.dfs.fabric.microsoft.com/<item-guid>/Files/<path>`.
+See
+[Connecting to Microsoft OneLake](https://learn.microsoft.com/en-us/fabric/onelake/onelake-access-api).
+
+```python
+import os
+
+import lance
+
+ds = lance.dataset(
+    "abfss://analytics@onelake.dfs.fabric.microsoft.com/events.lakehouse/Files/example.lance",
+    storage_options={"azure_storage_token": os.environ["AZURE_STORAGE_TOKEN"]},
+)
+```
+
+### Credentials and storage options
+
 Azure Blob Storage credentials can be configured by setting the `AZURE_STORAGE_ACCOUNT_NAME`
 and `AZURE_STORAGE_ACCOUNT_KEY` environment variables. Alternatively, you can pass
 the account name and key in the `storage_options` parameter:
@@ -505,7 +592,7 @@ These keys can be used as both environment variables or keys in the `storage_opt
 | `azure_storage_token` / `bearer_token` / `token` | Bearer token. |
 | `azure_storage_use_emulator` / `object_store_use_emulator` / `use_emulator` | Use object store with azurite storage emulator. |
 | `azure_endpoint` / `endpoint` | Override the endpoint used to communicate with blob storage. |
-| `azure_use_fabric_endpoint` / `use_fabric_endpoint` | Use object store with url scheme account.dfs.fabric.microsoft.com. |
+| `azure_use_fabric_endpoint` / `use_fabric_endpoint` | Use the Microsoft Fabric endpoint for native Azure requests. A qualified Fabric URI selects this endpoint automatically. |
 | `azure_msi_endpoint` / `azure_identity_endpoint` / `identity_endpoint` / `msi_endpoint` | Endpoint to request a imds managed identity token. |
 | `azure_object_id` / `object_id` | Object id for use with managed identity authentication. |
 | `azure_msi_resource_id` / `msi_resource_id` | Msi resource id for use with managed identity authentication. |
@@ -637,7 +724,13 @@ parameter; explicit `storage_options` override environment variables:
 ## Hugging Face Configuration
 
 Use `hf://datasets/<owner>/<repo>/<path>` to read a Lance dataset hosted on
-Hugging Face. Pass these options through `storage_options`:
+Hugging Face. Append `@<revision>` to the repository to pin a commit, branch,
+or tag: `hf://datasets/<owner>/<repo>@<revision>/<path>`. An `@` later in the
+path is part of the path, not part of the revision. A revision in the URL
+cannot contain `/`, `@`, or percent escapes; pass such a revision through
+`hf_revision` or `revision` instead. If either option is also supplied, it must
+name the same revision; a conflicting value is rejected. Pass these options
+through `storage_options`:
 
 | Key | Description |
 | --- | --- |
