@@ -1680,8 +1680,8 @@ fn duplicate_token_err(space: &str, token: u32) -> ApplyError {
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA,
-        MANAGED_BLOBS_META_KEY,
+        FLAG_FRAGMENT_REUSE_INDEX, FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS,
+        FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
     };
     use crate::format::DataFile;
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -1710,6 +1710,7 @@ mod tests {
     };
     use crate::transaction::{DataReplacementGroup, Operation, UpdateMap};
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+    use lance_arrow::BLOB_META_KEY;
     use lance_core::Result;
     use lance_core::{ROW_ADDR, ROW_ID, ROW_ID_FIELD_ID};
     use lance_file::version::ConcreteFileVersion;
@@ -3198,6 +3199,20 @@ mod tests {
         },
         "Unsupported"
     )]
+    #[case::committed_file_of_an_unknown_version(
+        || {
+            let mut manifest = backed_manifest();
+            manifest
+                .schema
+                .field_by_id_mut(0)
+                .unwrap()
+                .metadata
+                .insert(BLOB_META_KEY.to_string(), "true".to_string());
+            Arc::make_mut(&mut manifest.fragments)[0].files[0].file_major_version = 99;
+            try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
+        },
+        "Unsupported"
+    )]
     #[case::newer_version_without_the_read_state(
         || {
             let manifest = backed_manifest();
@@ -3221,6 +3236,14 @@ mod tests {
         || {
             let mut manifest = backed_manifest();
             Arc::make_mut(&mut manifest.fragments)[0].row_id_meta = Some(RowIdMeta::Column);
+            try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
+        },
+        "Internal"
+    )]
+    #[case::committed_manifest_with_a_half_set_sticky_flag(
+        || {
+            let mut manifest = backed_manifest();
+            manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
             try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
         },
         "Internal"
