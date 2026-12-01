@@ -1203,8 +1203,8 @@ async fn write_list_metadata_source(
 ) -> crate::Result<(Dataset, RecordBatch)> {
     let list = ListArray::new(
         Arc::new(ArrowField::new("item", DataType::Int32, true)),
-        arrow_buffer::OffsetBuffer::new(arrow_buffer::ScalarBuffer::from(vec![0i32, 2, 3])),
-        Arc::new(Int32Array::from(vec![1, 2, 3])),
+        arrow_buffer::OffsetBuffer::new(arrow_buffer::ScalarBuffer::from(vec![0i32, 2, 4])),
+        Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
         None,
     );
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -1265,7 +1265,93 @@ async fn test_cast_field_metadata_list_child_preserved() -> crate::Result<()> {
     }
     let data = reopened.scan().try_into_batch().await?;
     let list = data["items"].as_any().downcast_ref::<ListArray>().unwrap();
-    assert_eq!(list.values().as_ref(), &Int64Array::from(vec![1, 2, 3]));
+    assert_eq!(list.values().as_ref(), &Int64Array::from(vec![1, 2, 3, 4]));
+    Ok(())
+}
+
+#[rstest]
+#[case::without_metadata(None)]
+#[case::writer_only_metadata(Some(("lance-encoding:general", "on")))]
+#[tokio::test]
+async fn test_cast_field_metadata_list_to_fixed_size_list(
+    #[case] element_metadata: Option<(&str, &str)>,
+) -> crate::Result<()> {
+    let test_dir = TempStrDir::default();
+    let (mut dataset, _) = write_list_metadata_source(&test_dir).await?;
+    if let Some((key, value)) = element_metadata {
+        Arc::make_mut(&mut dataset.manifest).schema.fields[0].children[0]
+            .metadata
+            .insert(key.to_string(), value.to_string());
+    }
+
+    dataset
+        .alter_columns(&[
+            ColumnAlteration::new("items".into()).cast_to(DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Int64, true)),
+                2,
+            )),
+        ])
+        .await?;
+    dataset.validate().await?;
+    let reopened = Dataset::open(&test_dir).await?;
+    for dataset in [&dataset, &reopened] {
+        let list = dataset.schema().field("items").unwrap();
+        assert!(matches!(list.data_type(), DataType::FixedSizeList(_, 2)));
+        assert!(list.children.is_empty());
+    }
+    let data = reopened.scan().try_into_batch().await?;
+    let list = data["items"]
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .unwrap();
+    assert_eq!(list.value_length(), 2);
+    assert_eq!(list.values().as_ref(), &Int64Array::from(vec![1, 2, 3, 4]));
+    Ok(())
+}
+
+#[rstest]
+#[case::ordinary_metadata("comment", "element", "no corresponding target field")]
+#[case::extension_metadata(
+    lance_arrow::ARROW_EXT_NAME_KEY,
+    "vendor.extension",
+    lance_arrow::ARROW_EXT_NAME_KEY
+)]
+#[tokio::test]
+async fn test_cast_field_metadata_unrepresented_list_child_rejected(
+    #[case] key: &str,
+    #[case] value: &str,
+    #[case] expected_message: &str,
+) -> crate::Result<()> {
+    let test_dir = TempStrDir::default();
+    let (mut dataset, batch) = write_list_metadata_source(&test_dir).await?;
+    Arc::make_mut(&mut dataset.manifest).schema.fields[0].children[0]
+        .metadata
+        .insert(key.to_string(), value.to_string());
+    let original_schema = dataset.schema().clone();
+    let original_fragments = dataset.fragments().to_vec();
+    let original_version = dataset.version().version;
+
+    let error = dataset
+        .alter_columns(&[
+            ColumnAlteration::new("items".into()).cast_to(DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Int64, true)),
+                2,
+            )),
+        ])
+        .await
+        .expect_err("unrepresented element metadata must not be dropped");
+    assert!(matches!(error, crate::Error::InvalidInput { .. }));
+    let message = error.to_string();
+    assert!(
+        message.contains(expected_message),
+        "unexpected error: {message}"
+    );
+    assert_eq!(dataset.schema(), &original_schema);
+    assert_eq!(dataset.fragments().as_ref(), &original_fragments);
+    assert_eq!(dataset.version().version, original_version);
+    let reopened = Dataset::open(&test_dir).await?;
+    assert_eq!(reopened.version().version, original_version);
+    assert_eq!(reopened.scan().try_into_batch().await?, batch);
     Ok(())
 }
 

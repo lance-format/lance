@@ -139,18 +139,24 @@ fn cast_field_metadata(
     cast_own_field_metadata(field, path)
 }
 
-fn apply_cast_metadata_to_children(source: &Field, target: &mut Field, path: &str) -> Result<()> {
-    if source.children.len() != target.children.len() {
+fn validate_unpaired_source_cast_metadata(field: &Field, path: &str) -> Result<()> {
+    let metadata = cast_own_field_metadata(field, path)?;
+    if !metadata.is_empty() {
+        let mut keys = metadata.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
         return Err(Error::invalid_input(format!(
-            "Cannot cast column \"{path}\" because source field \"{}\" has {} children \
-             but target field \"{}\" has {}",
-            source.name,
-            source.children.len(),
-            target.name,
-            target.children.len()
+            "Cannot cast column \"{path}\" because source field \"{}\" has metadata keys {:?} \
+             but no corresponding target field",
+            field.name, keys
         )));
     }
+    for child in &field.children {
+        validate_unpaired_source_cast_metadata(child, path)?;
+    }
+    Ok(())
+}
 
+fn apply_cast_metadata_to_children(source: &Field, target: &mut Field, path: &str) -> Result<()> {
     for (source_child, target_child) in source.children.iter().zip(&mut target.children) {
         let mut metadata = cast_own_field_metadata(source_child, path)?;
         for (key, value) in std::mem::take(&mut target_child.metadata) {
@@ -160,6 +166,13 @@ fn apply_cast_metadata_to_children(source: &Field, target: &mut Field, path: &st
         }
         target_child.metadata = metadata;
         apply_cast_metadata_to_children(source_child, target_child, path)?;
+    }
+
+    // Primitive fixed-size lists have no Lance child, so supported list-like
+    // casts can leave source fields unpaired. Only writer-only metadata, which
+    // the cast resets anyway, may disappear with those fields.
+    for source_child in source.children.iter().skip(target.children.len()) {
+        validate_unpaired_source_cast_metadata(source_child, path)?;
     }
     Ok(())
 }
