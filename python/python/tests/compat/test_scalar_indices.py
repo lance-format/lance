@@ -1391,21 +1391,43 @@ class CoveredFtsIndex(UpgradeDowngradeTest):
     def __init__(self, path: Path):
         self.path = path
 
+    def rename_identifier(self):
+        ds = lance.dataset(self.path)
+        ds.prewarm_index("text_idx")
+        initial = ds.to_table(columns=["id"], full_text_query="alpha")
+        assert initial["id"].to_pylist() == ["before"]
+        ds.alter_columns({"path": "id", "name": "business_id"})
+
     def update_identifier(self):
         ds = lance.dataset(self.path)
-        assert ds.to_table(columns=["id"], full_text_query="alpha")[
-            "id"
-        ].to_pylist() == ["before"]
-        ds.update({"id": "'after'"}, where="id = 'before'")
+        ds.update({"business_id": "'after'"}, where="business_id = 'before'")
+
+    def compact(self):
+        ds = lance.dataset(self.path)
+        metrics = ds.optimize.compact_files(target_rows_per_fragment=20, num_threads=1)
+        assert metrics.fragments_removed > 0
 
 
 @pytest.mark.compat
-@pytest.mark.parametrize("covered", [False, True], ids=["ordinary", "covering"])
-def test_fts_covering_with_older_writers(venv_factory, tmp_path, covered):
+@pytest.mark.parametrize(
+    ("covered", "version"),
+    [(False, "13.0.0"), (True, "13.0.0"), (True, "14.0.3"), (True, "15.0.0")],
+)
+def test_fts_covering_with_older_writers(venv_factory, tmp_path, covered, version):
+    run_fts_covering_old_writer_case(venv_factory.get_venv(version), tmp_path, covered)
+
+
+def run_fts_covering_old_writer_case(old, tmp_path, covered=True):
     case = CoveredFtsIndex(tmp_path / "data.lance")
     ds = lance.write_dataset(
-        pa.table({"text": ["alpha", "beta"], "id": ["before", "unmodified"]}),
+        pa.table(
+            {
+                "text": ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"],
+                "id": ["before", "keep-b", "keep-g", None, "repeat", "repeat"],
+            }
+        ),
         case.path,
+        max_rows_per_file=1,
         data_storage_version="2.1",
     )
     ds.create_scalar_index(
@@ -1415,13 +1437,28 @@ def test_fts_covering_with_older_writers(venv_factory, tmp_path, covered):
         format_version=2,
         covering_columns=["id"] if covered else [],
     )
-    old = venv_factory.get_venv("13.0.0")
-    if covered:
+    before_version = ds.version
+    if covered and old.version == "13.0.0":
         with pytest.raises(RuntimeError, match="cannot be read by this version"):
-            old.execute_method(case, "update_identifier")
-        assert lance.dataset(case.path).version == ds.version
-        old = venv_factory.get_venv("15.0.0")
+            old.execute_method(case, "rename_identifier")
+        assert lance.dataset(case.path).version == before_version
+        return
+    old.execute_method(case, "rename_identifier")
+    renamed = lance.dataset(case.path)
+    renamed_result = renamed.to_table(columns=["business_id"], full_text_query="alpha")
+    assert renamed_result["business_id"].to_pylist() == ["before"]
     old.execute_method(case, "update_identifier")
-    latest = lance.dataset(case.path)
-    result = latest.to_table(columns=["id"], full_text_query="alpha")
-    assert result["id"].to_pylist() == ["after"]
+    for compacted in (False, True):
+        if compacted:
+            old.execute_method(case, "compact")
+        latest = lance.dataset(case.path)
+        for term, value in [("alpha", "after"), ("beta", "keep-b"), ("delta", None)]:
+            hits = latest.to_table(
+                columns=["business_id"],
+                full_text_query={"query": term, "columns": ["text"]},
+            )
+            assert hits["business_id"].to_pylist() == [value]
+    original = lance.dataset(case.path, version=before_version)
+    assert original.to_table(columns=["id"], full_text_query="alpha")[
+        "id"
+    ].to_pylist() == ["before"]

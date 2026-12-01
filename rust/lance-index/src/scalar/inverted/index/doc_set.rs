@@ -476,12 +476,27 @@ impl DocSet {
         Ok(batch)
     }
 
+    // Compaction and legacy queries can need the entire scoring DocSet.
+    // Its row IDs, lengths, and element coordinates never require stored payloads.
+    async fn read_scoring_columns(reader: &dyn IndexReader) -> Result<RecordBatch> {
+        let mut columns = vec![ROW_ID, NUM_TOKEN_COL];
+        for rank in 0.. {
+            let Some(field) = reader.schema().field(&doc_index_storage_column(rank)) else {
+                break;
+            };
+            columns.push(field.name.as_str());
+        }
+        reader
+            .read_range(0..reader.num_rows(), Some(&columns))
+            .await
+    }
+
     pub async fn load(
         reader: Arc<dyn IndexReader>,
         is_legacy: bool,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Self> {
-        let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        let batch = Self::read_scoring_columns(reader.as_ref()).await?;
         let row_id_col = batch[ROW_ID].as_primitive::<datatypes::UInt64Type>();
         let num_tokens_col = batch[NUM_TOKEN_COL].as_primitive::<datatypes::UInt32Type>();
         let mut doc_indices = Vec::new();
@@ -509,7 +524,7 @@ impl DocSet {
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
     ) -> Result<Self> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        let batch = Self::read_scoring_columns(reader.as_ref()).await?;
         let (batch, frag_reuse_index) = match remapping {
             Some(remapping) => {
                 let row_id_idx = batch.schema().index_of(ROW_ID)?;

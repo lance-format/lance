@@ -7501,57 +7501,90 @@ def test_fts_covering_untrained_index_optimization(tmp_path):
     ]
 
 
-def test_fts_covering_payload_is_optional_for_scoring(tmp_path):
+def test_fts_covering_declared_field_missing_from_older_partition(tmp_path):
     ds = lance.write_dataset(
-        pa.table(
-            {
-                "text": ["alpha", "beta"],
-                "id": pa.array([None, "beta-id"], pa.large_string()),
-                "tenant": pa.array([b"\x00\xff", None], pa.binary(2)),
-            }
-        ),
+        pa.table({"text": ["apple", "pear"], "id": ["a", "p"]}),
         tmp_path,
+        max_rows_per_file=1,
     )
-    config = IndexConfig("inverted", {"covering_columns": ["id", "tenant"]})
+    f0, f1 = ds.get_fragments()
+    covered = ds.create_index_uncommitted(
+        "text", "FTS", fragment_ids=[f0.fragment_id], covering_columns=["id"]
+    )
+    older = ds.create_index_uncommitted("text", "FTS", fragment_ids=[f1.fragment_id])
+    # The covering contract allows a segment to retain the declaration after an
+    # older maintenance writer has withdrawn the physical carried values.
+    older.covering_fields = list(covered.covering_fields)
+    ds.commit_existing_index_segments("text_idx", "text", [covered, older])
+    ds = lance.dataset(tmp_path, session=lance.Session(index_cache_size_bytes=0))
+    hits = ds.to_table(columns=["id"], full_text_query=MatchQuery("pear", "text"))
+    assert hits["id"].to_pylist() == ["p"]
+
+
+def test_fts_covering_docs_are_in_document_order(tmp_path):
+    rows = pa.table(
+        {
+            "text": ["alpha", "discard", "beta", "gamma", "delta", "epsilon"],
+            "id": pa.array(["z", "x", None, "a", "z", "k"], pa.large_string()),
+            "tenant": pa.array([b"14", None, b"28", b"05", None, b"19"], pa.binary(2)),
+        }
+    )
+    ds = lance.write_dataset(rows, tmp_path, max_rows_per_file=3)
+    ds.delete("text = 'discard'")
+    original = ds.to_table(columns=["id", "tenant"], with_row_id=True)
+    expected = {r["_rowid"]: (r["id"], r["tenant"]) for r in original.to_pylist()}
+    config = IndexConfig("inverted", {"covering_columns": ["tenant", "id"]})
     staged = ds.create_index_uncommitted(
         "text",
         index_type=config,
-        fragment_ids=[f.fragment_id for f in ds.get_fragments()],
+        fragment_ids=[f.fragment_id for f in reversed(ds.get_fragments())],
     )
     ds.commit_existing_index_segments("text_idx", "text", [staged])
-    fields = {field.name(): field.id() for field in ds.lance_schema.fields()}
-    segment = ds.get_transactions(1)[0].operation.new_indices[0]
-    assert segment.covering_fields == [fields["id"], fields["tenant"]]
 
-    # Simulate unavailable payload storage. Acquire a fresh session so an earlier
-    # query or open file handle cannot mask an unintended read during prewarm.
-    files = tmp_path / "_indices" / str(segment.uuid)
-    payloads = {}
-    for item in segment.files:
-        if item.path.startswith("fts_covering"):
-            path = files / item.path
-            schema = LanceFileReader(str(path)).metadata().schema
-            payloads[schema.names[0]] = path
-    assert set(payloads) == {"id", "tenant"}
-    payloads["id"].unlink()
-    ds = lance.dataset(tmp_path, session=lance.Session(index_cache_size_bytes=0))
-    fallback = ds.to_table(columns=["id"], full_text_query=MatchQuery("beta", "text"))
-    assert fallback["id"].to_pylist() == ["beta-id"]
+    fields = {field.name(): field.id() for field in ds.lance_schema.fields()}
+    carried = [fields["tenant"], fields["id"]]
+    segment = ds.get_transactions(1)[0].operation.new_indices[0]
+    assert segment.covering_fields == carried
+    docs_files = [f.path for f in segment.files if f.path.endswith("docs.lance")]
+    assert docs_files
+    assert not any(f.path.startswith("fts_covering_") for f in segment.files)
+    stored = {}
+    for filename in docs_files:
+        path = tmp_path / "_indices" / str(segment.uuid) / filename
+        schema = LanceFileReader(str(path)).metadata().schema
+        assert schema.metadata[b"covering_field_ids"].decode() == ",".join(
+            map(str, carried)
+        )
+        columns = [f"__covering_{field_id}" for field_id in carried]
+        assert schema.names[-2:] == columns
+        batch = (
+            LanceFileReader(str(path), columns=["_rowid", *columns])
+            .read_all()
+            .to_table()
+        )
+        for rid, tenant, doc_id in zip(
+            batch["_rowid"].to_pylist(),
+            batch[columns[0]].to_pylist(),
+            batch[columns[1]].to_pylist(),
+            strict=True,
+        ):
+            assert rid not in stored
+            stored[rid] = (doc_id, tenant)
+    assert stored == expected
+
+    # Physical offsets include a deletion hole and cross a fragment boundary.
+    # Scoring, prewarm and returned values must all work with table data offline.
     (tmp_path / "data").rename(tmp_path / "offline")
-    ds = lance.dataset(tmp_path, session=lance.Session())
-    for term, value in [("alpha", b"\x00\xff"), ("beta", None)]:
-        only_tenant = ds.to_table(
+    ds = lance.dataset(tmp_path, session=lance.Session(index_cache_size_bytes=0))
+    ds.prewarm_index("text_idx")
+    for term, value in [("alpha", b"14"), ("beta", b"28"), ("delta", None)]:
+        result = ds.to_table(
             columns=["tenant"], full_text_query=MatchQuery(term, "text")
         )
-        assert only_tenant["tenant"].to_pylist() == [value]
-    payloads["tenant"].unlink()
-    ds = lance.dataset(tmp_path, session=lance.Session())
-    ds.prewarm_index("text_idx")
+        assert result["tenant"].to_pylist() == [value]
     scan = ds.scanner(columns=["_score"], with_row_id=True, full_text_query="alpha")
     assert "FtsCoveringExec" not in scan.explain_plan()
-    result = scan.to_table()
-    assert result["_rowid"].to_pylist() == [0]
-    assert result["_score"][0].as_py() > 0
+    assert scan.to_table()["_rowid"].to_pylist() == [0]
 
 
 @pytest.mark.parametrize("stable", [False, True], ids=["addresses", "stable"])

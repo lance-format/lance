@@ -260,16 +260,18 @@ def test_set_cache_capacity_rejects_unsupported_backend():
     session.set_metadata_cache_capacity(1024)
 
 
-def test_fts_covering_cache_uses_encoded_fragment_bytes(tmp_path: Path):
-    # The payload contains a single huge value. The hot row has only a short ID.
-    # Filling the cache must never decode the unrelated value.
+def test_fts_covering_cache_projects_encoded_columns(tmp_path: Path):
+    # Incompressible sibling data makes reading or retaining the entire docs file
+    # observable even on this small fixture.
+    import random
+
     count = 128
-    wide = "x" * (2 * 1024 * 1024)
+    wide = random.Random(17).randbytes(4 * 1024 * 1024)
     source = pa.table(
         {
             "text": ["unique"] + ["rest"] * (count - 1),
             "id": list(range(count)),
-            "wide": ["hit", wide] + ["small"] * (count - 2),
+            "wide": [b"hit", wide] + [b"small"] * (count - 2),
         }
     )
     ds = lance.write_dataset(source, tmp_path)
@@ -280,22 +282,27 @@ def test_fts_covering_cache_uses_encoded_fragment_bytes(tmp_path: Path):
 
     def resident():
         cache = session.cache_diagnostics(refresh=True, by_type=True)["index"]
-        return cache["by_type"]["occupancy"]["types"].get("FtsCoveringEncodedFile")
+        return cache["by_type"]["occupancy"]["types"].get("FtsCoveringEncodedColumn")
 
     query = {"query": "unique", "columns": ["text"]}
+    ds.io_stats_incremental()
+    ds.prewarm_index("text_idx")
     ds.to_table(columns=["_score"], full_text_query=query)
     assert resident() is None
-    for name, expected in [("wide", "hit"), ("id", 0)]:
-        assert ds.to_table(columns=[name], full_text_query=query)[name].to_pylist() == [
-            expected
-        ]
+    # A tiny projection may fetch storage metadata along with the scored column.
+    # Both paths must stay well below the size of the unrelated sibling.
+    assert ds.io_stats_incremental().read_bytes < len(wide) // 2
+    assert ds.to_table(columns=["id"], full_text_query=query)["id"].to_pylist() == [0]
+    assert ds.io_stats_incremental().read_bytes < len(wide) // 2
+    entry = resident()
+    assert entry["num_entries"] == 1
+    assert 0 < entry["size_bytes"] < len(wide) // 2
+    assert ds.to_table(columns=["wide"], full_text_query=query)["wide"].to_pylist() == [
+        b"hit"
+    ]
     entry = resident()
     assert entry["num_entries"] == 2
-    # Benchmark cache hits against the actual immutable file lengths. Metadata
-    # and entry overhead are also part of the backend's charge.
-    sidecars = list((tmp_path / "_indices").rglob("fts_covering_*.lance"))
-    assert len(sidecars) == 2
-    assert entry["size_bytes"] >= sum(f.stat().st_size for f in sidecars)
+    assert entry["size_bytes"] >= len(wide)
 
     session.set_index_cache_capacity(0)
     assert resident() is None
@@ -323,16 +330,16 @@ def test_fts_covering_analyze_plan_metrics(tmp_path: Path):
         return dict(re.findall(r"(covering_\w+)=([^,\]]+)", node))
 
     cold = analyze()
-    assert cold["covering_file_fills"] == "1"
-    assert cold["covering_file_fill_bytes"] != "0"
+    assert cold["covering_column_fills"] == "1"
+    assert cold["covering_column_fill_bytes"] != "0"
     assert cold["covering_session_fill_peak_bytes"] != "0"
     assert cold["covering_output_peak_bytes"] != "0"
     assert cold["covering_demand_rows"] == "0"
     assert cold["covering_take_rows"] == "1"
 
     warm = analyze()
-    assert warm["covering_file_fills"] == "0"
-    assert warm["covering_file_fill_bytes"] == "0"
+    assert warm["covering_column_fills"] == "0"
+    assert warm["covering_column_fill_bytes"] == "0"
     assert warm["covering_session_fill_peak_bytes"] == "0"
     assert warm["covering_output_peak_bytes"] != "0"
     assert warm["covering_demand_rows"] == "0"
@@ -340,8 +347,8 @@ def test_fts_covering_analyze_plan_metrics(tmp_path: Path):
 
     session.set_index_cache_capacity(0)
     demand = analyze()
-    assert demand["covering_file_fills"] == "0"
-    assert demand["covering_file_fill_bytes"] == "0"
+    assert demand["covering_column_fills"] == "0"
+    assert demand["covering_column_fill_bytes"] == "0"
     assert demand["covering_session_fill_peak_bytes"] == "0"
     assert demand["covering_output_peak_bytes"] != "0"
     assert demand["covering_demand_rows"] == "1"
