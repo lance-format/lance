@@ -131,6 +131,9 @@ struct BudgetState {
     /// them, oldest first.
     stuck: VecDeque<StuckReader>,
     next_stuck_id: u64,
+    /// Admissions waiting for a release, so a release wakes them only if
+    /// there are any.
+    waiters: usize,
 }
 
 struct StuckReader {
@@ -337,7 +340,10 @@ impl BudgetReader {
     /// Wakes the reader's units waiting in line, after a condition a unit is
     /// held back on (see [`Admission::reserve_when`]) has changed.
     pub fn wake(&self) {
-        self.0.budget.notify.notify_waiters();
+        let waiting = self.0.budget.state.lock().unwrap().waiters > 0;
+        if waiting {
+            self.0.budget.notify.notify_waiters();
+        }
     }
 
     /// Takes the reader's next place in line. A reader's units are admitted in
@@ -352,6 +358,7 @@ impl BudgetReader {
             ticket,
             queued: true,
             stuck: None,
+            waiting_since: None,
         }
     }
 }
@@ -363,6 +370,9 @@ pub struct Admission {
     queued: bool,
     /// Its place among the budget's stuck readers, while it is stuck.
     stuck: Option<u64>,
+    /// When it started waiting; the wait is added to the budget's stats when
+    /// it is admitted or dropped.
+    waiting_since: Option<std::time::Instant>,
 }
 
 impl Admission {
@@ -379,7 +389,6 @@ impl Admission {
     pub async fn reserve_when(mut self, mut size: impl FnMut() -> Option<u64>) -> Reservation {
         let reader = self.reader.0.clone();
         let budget = &reader.budget;
-        let mut waiting_since: Option<std::time::Instant> = None;
         let mut logged_long_wait = false;
         let mut bytes = 0;
         loop {
@@ -424,20 +433,19 @@ impl Admission {
                     let reservation = self
                         .reader
                         .reserve_locked(&mut state, &mut queue, bytes, overdraft);
-                    if let Some(since) = waiting_since {
-                        budget
-                            .waited_nanos
-                            .fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
+                    self.stop_waiting(&mut state);
                     queue.advance_past(self.ticket);
                     self.queued = false;
                     if let Some(id) = self.stuck.take() {
                         state.unstick(id);
                     }
+                    let waiting = state.waiters > 0;
                     drop(queue);
                     drop(state);
                     // The reader's next admission is now first in its line.
-                    budget.notify.notify_waiters();
+                    if waiting {
+                        budget.notify.notify_waiters();
+                    }
                     return reservation;
                 }
                 let stuck = sized.is_some() && queue.held == 0;
@@ -459,8 +467,12 @@ impl Admission {
                     }
                     _ => {}
                 }
+                if self.waiting_since.is_none() {
+                    self.waiting_since = Some(std::time::Instant::now());
+                    state.waiters += 1;
+                }
             }
-            let since = *waiting_since.get_or_insert_with(std::time::Instant::now);
+            let since = self.waiting_since.unwrap_or_else(std::time::Instant::now);
             if logged_long_wait {
                 notified.await;
             } else if tokio::time::timeout(LONG_WAIT.saturating_sub(since.elapsed()), notified)
@@ -489,17 +501,38 @@ impl Admission {
     }
 }
 
+impl Admission {
+    /// Adds the time this admission waited to the budget's stats, once.
+    fn stop_waiting(&mut self, state: &mut BudgetState) {
+        if let Some(since) = self.waiting_since.take() {
+            state.waiters -= 1;
+            self.reader
+                .0
+                .budget
+                .waited_nanos
+                .fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Drop for Admission {
     fn drop(&mut self) {
         if !self.queued {
             return;
         }
-        let reader = &self.reader.0;
+        let reader = self.reader.0.clone();
+        let mut state = reader.budget.state.lock().unwrap();
+        // A cancelled wait still counts as time spent waiting.
+        self.stop_waiting(&mut state);
         if let Some(id) = self.stuck {
-            reader.budget.state.lock().unwrap().unstick(id);
+            state.unstick(id);
         }
         reader.queue.lock().unwrap().advance_past(self.ticket);
-        reader.budget.notify.notify_waiters();
+        let waiting = state.waiters > 0;
+        drop(state);
+        if waiting {
+            reader.budget.notify.notify_waiters();
+        }
     }
 }
 
@@ -546,10 +579,10 @@ impl Reservation {
                 .grown_bytes
                 .fetch_add(bytes - old, Ordering::Relaxed);
         }
-        let shrunk = bytes < old;
+        let wake = bytes < old && state.waiters > 0;
         drop(queue);
         drop(state);
-        if shrunk {
+        if wake {
             reader.budget.notify.notify_waiters();
         }
     }
@@ -583,8 +616,11 @@ impl Drop for Reservation {
                 _ => None,
             };
         }
+        let waiting = state.waiters > 0;
         drop(state);
-        reader.budget.notify.notify_waiters();
+        if waiting {
+            reader.budget.notify.notify_waiters();
+        }
     }
 }
 
@@ -895,6 +931,25 @@ mod tests {
         held.resize(200);
         assert_eq!(budget.reserved_bytes(), 250);
         assert_eq!(budget.stats().grown_bytes, 170);
+    }
+
+    /// A wait that is cancelled still counts toward the time waited.
+    #[tokio::test]
+    async fn test_cancelled_wait_is_counted() {
+        let budget = budget(100);
+        let _held = budget
+            .reader(QueryId::unique())
+            .admission()
+            .reserve(90)
+            .await;
+        let other = budget.reader(QueryId::unique());
+        let _first = other.admission().reserve(1).await;
+        let waiting = assert_waits(other.admission(), 50).await;
+        waiting.abort();
+        assert!(waiting.await.is_err());
+        assert!(budget.stats().waited >= WAIT);
+        // The cancelled admission no longer counts as waiting.
+        assert_eq!(budget.state.lock().unwrap().waiters, 0);
     }
 
     /// Growing never waits, even past the limit, and the growth is released
