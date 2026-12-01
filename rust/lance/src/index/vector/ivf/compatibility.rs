@@ -33,7 +33,7 @@ use crate::{
         frag_reuse::{OpenPurpose, SegmentRemappingPlan},
         vector::{
             open_index_file,
-            utils::{get_vector_type, infer_vector_dim},
+            utils::{get_vector_type, infer_vector_dim, infer_vector_element_type},
         },
     },
 };
@@ -115,6 +115,37 @@ fn check_rq_geometry_at_commit(dataset: &Dataset, segment: &TableIndexMetadata) 
             })
 }
 
+/// Check the declared key before scalar columns can skip physical vector validation.
+fn validate_padded_rq_key(dataset: &Dataset, segment: &TableIndexMetadata) -> Result<()> {
+    let field = segment
+        .keyed_field()
+        .and_then(|id| dataset.schema().field_by_id(id))
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Padded RQ segment {} must be keyed on exactly one existing field, got {:?}",
+                segment.uuid,
+                segment.keyed_fields()
+            ))
+        })?;
+    let data_type = field.data_type();
+    if !infer_vector_element_type(&data_type).is_ok_and(|ty| ty.is_floating()) {
+        return Err(Error::invalid_input(format!(
+            "Padded RQ segment {} requires a floating-point vector field, got '{}' ({data_type})",
+            segment.uuid, field.name
+        )));
+    }
+    if matches!(data_type, arrow_schema::DataType::List(_))
+        && crate::index::vector::details::metric_type_from_index_metadata(segment)
+            != Some(DistanceType::Cosine)
+    {
+        return Err(Error::invalid_input(format!(
+            "Padded RQ multivector field '{}' requires cosine distance",
+            field.name
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses an index addition that would leave the segments of one index name
 /// keyed on different columns, or its vector segments under different query
 /// contracts. The index APIs compare the contracts of opened segments with
@@ -163,6 +194,11 @@ pub async fn validate_committed_vector_segments(
     let operation = operation.name();
     for segment in proposed_indices {
         if let Some(segments) = segments_by_name.get_mut(segment.name.as_str()) {
+            if segment.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32
+                && segment.declares_rabit_padding()
+            {
+                validate_padded_rq_key(dataset, segment)?;
+            }
             segments.push(segment);
         }
     }

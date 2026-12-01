@@ -5274,6 +5274,132 @@ mod composite {
         })
     }
 
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_raw_padded_rq_validates_key_before_publication(
+        #[values(false, true)] composite: bool,
+        #[values(false, true)] detached: bool,
+    ) {
+        use lance_index::pb::vector_index_details::RabitQuantization;
+
+        let dir = TempStrDir::default();
+        let vector = DataType::new_fixed_size_list(DataType::Float32, 9, true);
+        let binary = DataType::new_fixed_size_list(DataType::UInt8, 9, true);
+        let multi = DataType::new_list(vector.clone(), true);
+        let data = RecordBatch::try_from_iter([
+            (
+                "scalar",
+                Arc::new(Int32Array::from(vec![42])) as arrow_array::ArrayRef,
+            ),
+            ("vector", arrow_array::new_null_array(&vector, 1)),
+            ("binary", arrow_array::new_null_array(&binary, 1)),
+            ("multi", arrow_array::new_null_array(&multi, 1)),
+        ])
+        .unwrap();
+        let dataset = InsertBuilder::new(dir.as_str())
+            .execute(vec![data])
+            .await
+            .unwrap();
+        let version = dataset.version_id();
+        let count = |subdir: &str| match std::fs::read_dir(format!("{dir}/{subdir}")) {
+            Ok(files) => files.count(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("Reading {subdir}: {e}"),
+        };
+        let transactions = count("_transactions");
+        let manifests = count("_versions");
+
+        for (keys, metric, mismatch) in [
+            (
+                &["scalar"][..],
+                VectorMetricType::L2,
+                "requires a floating-point vector field",
+            ),
+            (
+                &["binary"][..],
+                VectorMetricType::L2,
+                "requires a floating-point vector field",
+            ),
+            (
+                &["vector", "scalar"][..],
+                VectorMetricType::L2,
+                "exactly one existing field",
+            ),
+            (
+                &["multi"][..],
+                VectorMetricType::Dot,
+                "requires cosine distance",
+            ),
+            // These valid declarations proceed to the physical-file check.
+            (
+                &["multi"][..],
+                VectorMetricType::Cosine,
+                "has no physical vector index",
+            ),
+            (
+                &["vector"][..],
+                VectorMetricType::Dot,
+                "has no physical vector index",
+            ),
+        ] {
+            let details = VectorIndexDetails {
+                metric_type: metric.into(),
+                compression: Some(Compression::Rq(RabitQuantization {
+                    num_bits: 1,
+                    zero_pad: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let segment = IndexMetadata {
+                uuid: Uuid::new_v4(),
+                fields: keys
+                    .iter()
+                    .map(|column| dataset.schema().field_id(column).unwrap())
+                    .collect(),
+                covering_fields: Vec::new(),
+                name: "rq".into(),
+                dataset_version: version,
+                fragment_bitmap: Some([0].into_iter().collect()),
+                index_details: Some(Arc::new(prost_types::Any::from_msg(&details).unwrap())),
+                index_version: 4,
+                created_at: None,
+                base_id: None,
+                files: Some(Vec::new()),
+                clustering_id: None,
+                metadata: Default::default(),
+            };
+            let transaction = if composite {
+                composite_txn(version, vec![add_built_segment(segment)])
+            } else {
+                Transaction::new(
+                    version,
+                    Operation::CreateIndex {
+                        new_indices: vec![segment],
+                        removed_indices: Vec::new(),
+                    },
+                    None,
+                )
+            };
+            let error = CommitBuilder::new(Arc::new(dataset.clone()))
+                .with_experimental_composite_operations(composite)
+                .with_detached(detached)
+                .execute(transaction)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains(mismatch),
+                "{keys:?} {metric:?}: {error}"
+            );
+            assert_eq!(count("_transactions"), transactions);
+            assert_eq!(count("_versions"), manifests);
+        }
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(latest.version_id(), version);
+        assert!(load_all_indices(&latest).await.unwrap().is_empty());
+    }
+
     /// Two segments under one name keyed on different columns would have the
     /// query path union values from the wrong column.
     #[tokio::test]
