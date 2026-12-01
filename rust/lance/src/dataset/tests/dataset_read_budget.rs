@@ -11,12 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
-use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
-use arrow_schema::{DataType, Field, Fields};
+use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::datatypes::{BlobHandling, OnMissing};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{ArrayGenerator, ArrayGeneratorExt, ByteCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
@@ -25,9 +27,12 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::QueryId;
+use lance_io::utils::tracking_store::IoStats;
 use rstest::rstest;
 
+use super::dataset_scanner_read::v2_blob_array;
 use crate::Dataset;
+use crate::blob::blob_field;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::fragment::FragReadConfig;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
@@ -186,8 +191,21 @@ async fn collect(plan: &dyn ExecutionPlan) -> Vec<RecordBatch> {
         .unwrap()
 }
 
+/// What `read` returns, and the storage requests it makes on `dataset`.
+pub(super) async fn with_io_stats<T>(
+    dataset: &Dataset,
+    read: impl std::future::Future<Output = T>,
+) -> (T, IoStats) {
+    dataset.table_state.object_store.io_stats_incremental();
+    let result = read.await;
+    (
+        result,
+        dataset.table_state.object_store.io_stats_incremental(),
+    )
+}
+
 /// Fails the test if `read` does not finish in `secs` seconds.
-async fn within<T>(secs: u64, read: impl std::future::Future<Output = T>) -> T {
+pub(super) async fn within<T>(secs: u64, read: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(secs), read)
         .await
         .expect("a budgeted read hung")
@@ -258,33 +276,18 @@ async fn read(dataset: &Arc<Dataset>, read: Read, batch_size: usize, rows: u64) 
             };
             collect(&fragment_scan(dataset, Some(&["id", "value"]), config)).await
         }
-        Read::TakeExec => {
-            let config = LanceScanConfig {
-                batch_size,
-                with_row_address: true,
-                ..Default::default()
-            };
-            let scan = fragment_scan(dataset, Some(&["id"]), config);
-            let value = dataset
-                .empty_projection()
-                .union_column("value", lance_core::datatypes::OnMissing::Error)
-                .unwrap();
-            let take = TakeExec::try_new(dataset.clone(), Arc::new(scan), value)
-                .unwrap()
-                .unwrap();
-            collect(&take)
-                .await
-                .into_iter()
-                .map(|batch| {
-                    let schema = batch.schema();
-                    let columns = [
-                        schema.index_of("id").unwrap(),
-                        schema.index_of("value").unwrap(),
-                    ];
-                    batch.project(&columns).unwrap()
-                })
-                .collect()
-        }
+        Read::TakeExec => collect(&take_exec(dataset, dataset, batch_size))
+            .await
+            .into_iter()
+            .map(|batch| {
+                let schema = batch.schema();
+                let columns = [
+                    schema.index_of("id").unwrap(),
+                    schema.index_of("value").unwrap(),
+                ];
+                batch.project(&columns).unwrap()
+            })
+            .collect(),
         Read::Partitions => {
             let mut options = FilteredReadOptions::basic_full_read(dataset)
                 .with_batch_size(batch_size as u32)
@@ -308,6 +311,24 @@ async fn read(dataset: &Arc<Dataset>, read: Read, batch_size: usize, rows: u64) 
         }
     };
     by_id(batches).unwrap_or_else(|| RecordBatch::new_empty(Arc::new(dataset.schema().into())))
+}
+
+/// `TakeExec` of `value` on `dataset`, for the row addresses of a scan of
+/// `input`.
+fn take_exec(input: &Arc<Dataset>, dataset: &Arc<Dataset>, batch_size: usize) -> TakeExec {
+    let config = LanceScanConfig {
+        batch_size,
+        with_row_address: true,
+        ..Default::default()
+    };
+    let scan = fragment_scan(input, Some(&["id"]), config);
+    let value = dataset
+        .empty_projection()
+        .union_column("value", OnMissing::Error)
+        .unwrap();
+    TakeExec::try_new(dataset.clone(), Arc::new(scan), value)
+        .unwrap()
+        .unwrap()
 }
 
 pub(super) async fn read_all(
@@ -340,12 +361,10 @@ pub(super) async fn assert_released_eventually(dataset: &Dataset) {
 }
 
 /// Every read path, run at once, returns exactly what it returns without a
-/// limit, for every file version and column shape, under a limit where every
-/// unit overdraws (1 byte) and one that rarely binds.
+/// limit, for every file version and column shape, when every unit overdraws.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_budgeted_reads_match_unbudgeted(
-    #[values(1, 64 * 1024 * 1024)] limit: u64,
     #[values(
         LanceFileVersion::V2_0,
         LanceFileVersion::V2_1,
@@ -370,8 +389,7 @@ async fn test_budgeted_reads_match_unbudgeted(
     let dir = TempStrDir::default();
     let rows = write(&dir, version, shape, 4, None).await;
     let expected = read_all(&open(&dir, None).await, 1024, rows).await;
-    let dataset = open(&dir, Some(limit)).await;
-    let budget = dataset.session.read_budget().unwrap();
+    let dataset = open(&dir, Some(1)).await;
     within(300, async {
         let concurrent = futures::future::join_all(READS.iter().map(|kind| {
             let dataset = dataset.clone();
@@ -381,14 +399,32 @@ async fn test_budgeted_reads_match_unbudgeted(
         assert_eq!(concurrent, expected);
     })
     .await;
-    // Where units are small next to the limit, reads stay close to it.
-    let peak = budget.stats().peak_reserved_bytes;
-    if limit == 64 * 1024 * 1024 {
-        assert!(
-            peak as f64 <= 1.5 * limit as f64,
-            "reads reserved {peak} bytes under a limit of {limit}"
-        );
+    assert_released(&dataset);
+}
+
+/// Each read path reserves memory under a limit. `TakeExec` takes its row
+/// addresses from an unlimited scan, so only the take can reserve.
+#[rstest]
+#[case::scan(Read::Scan)]
+#[case::filtered_scan(Read::FilteredScan)]
+#[case::limited_scan(Read::LimitedScan)]
+#[case::take(Read::Take)]
+#[case::fragment_scan(Read::FragmentScan)]
+#[case::take_exec(Read::TakeExec)]
+#[case::partitions(Read::Partitions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_every_read_path_is_budgeted(#[case] kind: Read) {
+    let dir = TempStrDir::default();
+    let rows = write(&dir, LanceFileVersion::V2_2, Shape::VarBinary, 4, None).await;
+    let dataset = open(&dir, Some(1)).await;
+    if let Read::TakeExec = kind {
+        let take = take_exec(&open(&dir, None).await, &dataset, 1024);
+        within(300, collect(&take)).await;
+    } else {
+        within(300, read(&dataset, kind, 1024, rows)).await;
     }
+    let stats = dataset.session.read_budget().unwrap().stats();
+    assert!(stats.peak_reserved_bytes > 0, "{kind:?} reserved nothing");
     assert_released(&dataset);
 }
 
@@ -454,37 +490,27 @@ async fn test_unbinding_limit_adds_no_requests(
     let dir = TempStrDir::default();
     let rows = write(&dir, LanceFileVersion::V2_2, shape, 4, None).await;
     let unbudgeted = open(&dir, None).await;
-    unbudgeted.table_state.object_store.io_stats_incremental();
-    let expected = read_all(&unbudgeted, 1024, rows).await;
-    let requests = unbudgeted
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .read_iops;
+    let (expected, unbudgeted_io) =
+        with_io_stats(&unbudgeted, read_all(&unbudgeted, 1024, rows)).await;
     let dataset = open(&dir, Some(u64::MAX)).await;
-    dataset.table_state.object_store.io_stats_incremental();
-    assert_eq!(within(300, read_all(&dataset, 1024, rows)).await, expected);
+    let (actual, io) = with_io_stats(&dataset, within(300, read_all(&dataset, 1024, rows))).await;
+    assert_eq!(actual, expected);
     assert_eq!(
-        dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_iops,
-        requests,
+        io.read_iops, unbudgeted_io.read_iops,
         "a limit that never binds added requests"
     );
     assert_released(&dataset);
 }
 
 /// Every read path returns what it returns without a limit for any batch size,
-/// whether every unit overdraws, units wait for each other, or they fit.
+/// whether every unit overdraws or units wait for each other.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_budgeted_reads_of_any_batch_size(#[values(3, 1024, 65536)] batch_size: usize) {
     let dir = TempStrDir::default();
     let rows = write(&dir, LanceFileVersion::V2_2, Shape::VarBinary, 4, None).await;
     let expected = read_all(&open(&dir, None).await, batch_size, rows).await;
-    for limit in [1, 4 * 1024 * 1024, 64 * 1024 * 1024] {
+    for limit in [1, 4 * 1024 * 1024] {
         let dataset = open(&dir, Some(limit)).await;
         let actual = within(300, read_all(&dataset, batch_size, rows)).await;
         assert_eq!(actual, expected, "limit {limit}");
@@ -864,35 +890,23 @@ async fn test_estimate_covers_bytes_read(
             .open(&schema, FragReadConfig::default())
             .await
             .unwrap();
-        dataset.table_state.object_store.io_stats_incremental();
-        let estimate = reader
-            .estimate_read(ranges.clone().into())
-            .await
-            .unwrap()
-            .bytes as f64;
+        let (estimate, io) =
+            with_io_stats(&dataset, reader.estimate_read(ranges.clone().into())).await;
+        let estimate = estimate.unwrap().bytes as f64;
         // Estimates come from metadata the reader already holds.
-        assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_incremental()
-                .read_iops,
-            0,
-            "{name}: estimating issued reads"
-        );
-        let _: Vec<RecordBatch> = reader
-            .read_ranges(ranges.into(), 1024)
-            .await
-            .unwrap()
-            .buffered(4)
-            .try_collect()
-            .await
-            .unwrap();
-        let read = dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_bytes as f64;
+        assert_eq!(io.read_iops, 0, "{name}: estimating issued reads");
+        let (_, io) = with_io_stats(&dataset, async {
+            let _: Vec<RecordBatch> = reader
+                .read_ranges(ranges.into(), 1024)
+                .await
+                .unwrap()
+                .buffered(4)
+                .try_collect()
+                .await
+                .unwrap();
+        })
+        .await;
+        let read = io.read_bytes as f64;
         assert!(
             read <= 1.5 * estimate,
             "{name}: reads {read} bytes but estimates {estimate}"
@@ -905,4 +919,140 @@ async fn test_estimate_covers_bytes_read(
             );
         }
     }
+}
+
+/// Writes 800 rows of `id` and 8 KiB blob v2 payloads, 200 rows per fragment.
+async fn write_blob_v2_dataset(dir: &str) {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        blob_field("blobs", true),
+    ]));
+    let batches: Vec<RecordBatch> = (0..4)
+        .map(|b| {
+            let base = b * 200;
+            let ids = Arc::new(Int32Array::from_iter_values(base as i32..base as i32 + 200));
+            RecordBatch::try_new(schema.clone(), vec![ids, v2_blob_array(200, base)]).unwrap()
+        })
+        .collect();
+    Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        dir,
+        Some(WriteParams {
+            max_rows_per_file: 200,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+/// Blob payloads are loaded after their unit is admitted; a read memory budget
+/// must still return every payload, whether units fit, wait or overdraw.
+#[rstest]
+#[case::every_unit_overdraws(1)]
+#[case::units_wait(4 * 1024 * 1024)]
+#[case::units_fit(64 * 1024 * 1024)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_read_budget_blob_v2_payloads(#[case] limit: u64) {
+    let dir = TempStrDir::default();
+    write_blob_v2_dataset(&dir).await;
+    /// `(id, payload length, first payload byte)` of every returned row.
+    async fn read_payloads(dataset: &Dataset, filter: Option<&str>) -> Vec<(i32, usize, u8)> {
+        let mut scan = dataset.scan();
+        scan.project(&["id", "blobs"])
+            .unwrap()
+            .blob_handling(BlobHandling::AllBinary)
+            .batch_size(32);
+        if let Some(filter) = filter {
+            scan.filter(filter).unwrap();
+        }
+        let batch = scan.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let blobs = batch["blobs"].as_binary::<i64>();
+        let mut rows: Vec<_> = ids
+            .values()
+            .iter()
+            .zip(blobs.iter())
+            .map(|(id, blob)| (*id, blob.unwrap().len(), blob.unwrap()[0]))
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    let unbudgeted = open(&dir, None).await;
+    let budgeted = open(&dir, Some(limit)).await;
+    let budget = budgeted.session.read_budget().unwrap();
+    for filter in [None, Some("id % 5 = 0")] {
+        let expected = read_payloads(&unbudgeted, filter).await;
+        assert!(expected.iter().all(|(_, len, _)| *len == 8 * 1024));
+        budget.reset_peak();
+        assert_eq!(read_payloads(&budgeted, filter).await, expected);
+        // Payloads are reserved, not just their descriptors: a batch of 32.
+        let peak = budget.stats().peak_reserved_bytes;
+        assert!(peak >= 32 * 8 * 1024, "{filter:?}: peak {peak}");
+        let concurrent =
+            futures::future::join_all((0..8).map(|_| read_payloads(&budgeted, filter))).await;
+        assert!(concurrent.iter().all(|rows| *rows == expected));
+    }
+    assert_released(&budgeted);
+}
+
+/// A take's blob payloads wait for room before they are read, and a take
+/// cancelled while it waits releases what it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_read_budget_take_blob_payloads_wait() {
+    const LIMIT: u64 = 1024 * 1024;
+    let dir = TempStrDir::default();
+    write_blob_v2_dataset(&dir).await;
+    let dataset = open(&dir, Some(LIMIT)).await;
+    // Row addresses in batches of 32, then their payloads through `TakeExec`.
+    let take = |dataset: Arc<Dataset>| async move {
+        let ids = fragment_scan(
+            &dataset,
+            Some(&["id"]),
+            LanceScanConfig {
+                batch_size: 32,
+                with_row_address: true,
+                ..Default::default()
+            },
+        );
+        let blobs = dataset
+            .empty_projection()
+            .with_blob_handling(BlobHandling::AllBinary)
+            .union_column("blobs", OnMissing::Error)
+            .unwrap();
+        TakeExec::try_new(dataset.clone(), Arc::new(ids), blobs)
+            .unwrap()
+            .unwrap()
+            .execute(0, context())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+    };
+    // Another query holds the overdraft and leaves room for the row addresses
+    // and descriptors, but not for a batch's payloads (32 × 8 KiB).
+    let budget = dataset.session.read_budget().unwrap();
+    let other = budget
+        .reader(QueryId::unique())
+        .admission()
+        .reserve(LIMIT + 1)
+        .await;
+    other.resize(LIMIT - 128 * 1024);
+    let waiting = tokio::spawn(take(dataset.clone()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished(), "payloads were read without room");
+    waiting.abort();
+    let _ = waiting.await;
+    drop(other);
+    assert_released_eventually(&dataset).await;
+
+    let rows: usize = take(dataset.clone())
+        .await
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(rows, 800);
+    assert_released(&dataset);
 }

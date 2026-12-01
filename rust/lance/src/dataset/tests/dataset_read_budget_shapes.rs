@@ -18,8 +18,9 @@ use lance_file::version::LanceFileVersion;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use rstest::rstest;
 
-use super::dataset_read_budget::{assert_released, open, read_all};
+use super::dataset_read_budget::{assert_released, open, read_all, with_io_stats, within};
 use crate::Dataset;
 use crate::dataset::WriteParams;
 use crate::dataset::fragment::FragReadConfig;
@@ -107,10 +108,6 @@ async fn write_fragments(
     Dataset::write(reader, dir, Some(params)).await.unwrap();
 }
 
-async fn write(dir: &str, version: LanceFileVersion, shape: Uneven, rows: usize) {
-    write_fragments(dir, version, shape, rows, None).await;
-}
-
 /// Reads the `value` column of the dataset's only fragment in `units` equal
 /// row ranges, one at a time, each as a budgeted unit that records its
 /// requests and charges its batches. Returns, per unit, the bytes it read and
@@ -131,21 +128,19 @@ async fn read_budgeted_units(dataset: &Arc<Dataset>, units: u64) -> Vec<(u64, u6
         let estimate = reader.estimate_read(ranges.clone()).await.unwrap();
         let unit_rows = ranges[0].end - ranges[0].start;
         let unit_budget = scan.admission().reserve(unit_rows, estimate).await;
-        dataset.table_state.object_store.io_stats_incremental();
-        let batches: Vec<RecordBatch> = reader
-            .with_io_stats(unit_budget.clone())
-            .read_ranges(ranges, 1024)
-            .await
-            .unwrap()
-            .buffered(1)
-            .try_collect()
-            .await
-            .unwrap();
-        let read_bytes = dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_bytes;
+        let (batches, io) = with_io_stats(dataset, async {
+            reader
+                .with_io_stats(unit_budget.clone())
+                .read_ranges(ranges, 1024)
+                .await
+                .unwrap()
+                .buffered(1)
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .unwrap()
+        })
+        .await;
+        let read_bytes = io.read_bytes;
         let mut outputs = Vec::new();
         let mut decoded = 0;
         for batch in &batches {
@@ -178,52 +173,56 @@ const SHAPES: [(LanceFileVersion, Uneven, usize); 8] = [
 /// A unit whose rows hold more of a page's bytes than their share, such as
 /// the only non-null rows of the page, reads more than estimated. Its
 /// reservation still covers every byte it read and every batch it decoded.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_chunk_reservations_cover_what_they_load() {
-    for (version, shape, rows) in SHAPES {
-        let dir = TempStrDir::default();
-        write(&dir, version, shape, rows).await;
-        let dataset = open(&dir, None).await;
-        for (unit, (read, decoded, reserved)) in read_budgeted_units(&dataset, 16)
-            .await
-            .into_iter()
-            .enumerate()
-        {
-            assert!(
-                reserved >= read + decoded,
-                "{version:?} {shape:?} unit {unit}: reserved {reserved} for {read} bytes read \
-                 and {decoded} decoded"
-            );
-        }
+async fn test_unit_reservations_cover_what_they_load(
+    #[values(
+        SHAPES[0], SHAPES[1], SHAPES[2], SHAPES[3], SHAPES[4], SHAPES[5], SHAPES[6], SHAPES[7]
+    )]
+    shape: (LanceFileVersion, Uneven, usize),
+) {
+    let (version, shape, rows) = shape;
+    let dir = TempStrDir::default();
+    write_fragments(&dir, version, shape, rows, None).await;
+    let dataset = open(&dir, None).await;
+    for (unit, (read, decoded, reserved)) in read_budgeted_units(&dataset, 16)
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            reserved >= read + decoded,
+            "{version:?} {shape:?} unit {unit}: reserved {reserved} for {read} bytes read \
+             and {decoded} decoded"
+        );
     }
 }
 
 /// Reads of every path return what they return without a limit, under limits
 /// where every unit overdraws, units wait for each other, or they fit, and
 /// release everything.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn test_budgeted_reads_of_uneven_shapes() {
-    for (version, shape, rows) in SHAPES {
-        let dir = TempStrDir::default();
-        write(&dir, version, shape, rows).await;
-        let expected = read_all(&open(&dir, None).await, 1024, rows as u64).await;
-        for limit in [1, 4 * 1024 * 1024] {
-            let dataset = open(&dir, Some(limit)).await;
-            let actual = tokio::time::timeout(
-                std::time::Duration::from_secs(300),
-                read_all(&dataset, 1024, rows as u64),
-            )
-            .await
-            .unwrap();
-            assert_eq!(actual, expected, "{version:?} {shape:?} limit {limit}");
-            assert_released(&dataset);
-        }
+async fn test_budgeted_reads_of_uneven_shapes(
+    #[values(
+        SHAPES[0], SHAPES[1], SHAPES[2], SHAPES[3], SHAPES[4], SHAPES[5], SHAPES[6], SHAPES[7]
+    )]
+    shape: (LanceFileVersion, Uneven, usize),
+) {
+    let (version, shape, rows) = shape;
+    let dir = TempStrDir::default();
+    write_fragments(&dir, version, shape, rows, None).await;
+    let expected = read_all(&open(&dir, None).await, 1024, rows as u64).await;
+    for limit in [1, 4 * 1024 * 1024] {
+        let dataset = open(&dir, Some(limit)).await;
+        let actual = within(300, read_all(&dataset, 1024, rows as u64)).await;
+        assert_eq!(actual, expected, "{version:?} {shape:?} limit {limit}");
+        assert_released(&dataset);
     }
 }
 
 /// Concurrent scans of text that decodes to tens of times its size on disk
-/// stay near the limit: a scan measures one batch before it admits more of
-/// it, instead of admitting the limit's worth at an assumed ratio.
+/// stay near the limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_compressible_scans_stay_near_the_limit() {
     const LIMIT: u64 = 16 * 1024 * 1024;
@@ -249,12 +248,7 @@ async fn test_compressible_scans_stay_near_the_limit() {
             rows
         }
     });
-    let rows = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        futures::future::join_all(scans),
-    )
-    .await
-    .unwrap();
+    let rows = within(300, futures::future::join_all(scans)).await;
     assert_eq!(rows, vec![16 * 2048; 4]);
     let peak = budget.stats().peak_reserved_bytes;
     assert!(
