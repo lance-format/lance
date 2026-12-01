@@ -48,22 +48,39 @@ loaded, is file corruption.
 
 ### Optional covering columns
 
-A row-level FTS segment may store fields declared by
-`IndexMetadata.covering_fields` in its partition document files. In each
+A manifest using [independent covering declarations](../index.md#activating-independent-declarations)
+may declare optional carried fields for a row-level FTS segment. The manifest
+sets both covering feature flags in its reader and writer feature words.
+Earlier snapshots keep their own feature requirements.
+
+This layout supports top-level scalar fields of the following Arrow types:
+numeric and temporal primitives, Boolean, Utf8, LargeUtf8, Binary,
+LargeBinary and FixedSizeBinary. A blob descriptor, a nested or other
+unsupported type, or a field on a list-element index has no carried-value
+capability under this specification. A reader obtains those values through
+ordinary snapshot materialization.
+
+In each
 `part_<id>_docs.lance`, the document address and token count remain the first
 two columns. Writers append one column per carried field, using its dataset
 Arrow type. A writer may make the physical field nullable to represent an
 invisible document retained until maintenance. Every visible document must
-preserve its source value, including nulls. Document ordinal `i` in the partition's posting
-lists selects row `i` of every column in that document file. Empty or null
-values occupy their document's ordinary position.
+preserve its source value, including nulls. Document ordinal `i` in the
+partition's postings selects row `i` of every column in that document file.
 
 Use the schema metadata key `covering_field_ids` for the comma-separated
 decimal dataset field IDs in physical column order after the two system
-columns. Physical names must be unique within the file. Writers can use each field's
-name at build time or choose an unambiguous name if it collides with a system
-column. Readers bind by the field ID at the corresponding ordinal. For example,
-a file carrying dataset fields 3 and 7 can have the following suffix:
+columns. Physical field names must be unique. The document address, token
+count and all Lance system column names are reserved, together with `_score`,
+`_doc_index` and **every name beginning with `_doc_index_`**. In a list-element
+index that prefix identifies document coordinates. Readers of a row-level
+covering index project only its address and token count for scoring.
+
+A writer carrying a logical field such as `_doc_index_0` must give it a
+unique physical alias outside the reserved namespace. It records the original
+dataset field ID at the alias's ordinal. A reader checks the roles of the
+system columns and rejects a carried binding that uses a reserved physical
+name. In the following example, the file carries dataset fields 3 and 7.
 
 ```text
 id: utf8
