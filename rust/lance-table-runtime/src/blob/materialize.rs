@@ -20,7 +20,7 @@ use lance_arrow::ARROW_EXT_NAME_KEY;
 use tokio::sync::Notify;
 
 use super::execution::{BlobEntry, ReadBlobsExecution, execute_blob_entries_with_execution};
-use super::locate::{BlobLocator, StoredBlob, blob_version_from_descriptions};
+use super::locate::{BlobLocator, ExternalBlobSizes, StoredBlob, blob_version_from_descriptions};
 use crate::Table;
 use lance_core::datatypes::{BlobVersion, Field as LanceField, Schema};
 use lance_core::{Error, ROW_ADDR, Result};
@@ -440,8 +440,16 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
     admission: BlobMaterializationAdmission,
 ) -> BoxFuture<'a, Result<MaterializedBlobBatch>> {
     async move {
-        let materialized_bytes =
-            estimate_blob_v2_materialized_batch_bytes(dataset, output_schema, &batch).await?;
+        // The estimate resolves the lengths of External blobs written without a
+        // size; carry them into materialization so each object is asked once.
+        let mut external_sizes = ExternalBlobSizes::new();
+        let materialized_bytes = estimate_blob_v2_materialized_batch_bytes(
+            dataset,
+            output_schema,
+            &batch,
+            &mut external_sizes,
+        )
+        .await?;
         let reservation = admission.reserve(materialized_bytes).await;
         let row_addr_idx = batch
             .schema()
@@ -480,9 +488,15 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
                     ))
                 })?
                 .clone();
-            let materialized =
-                materialize_blob_v2_binary_array(dataset, field, input, row_addrs.clone(), context)
-                    .await?;
+            let materialized = materialize_blob_v2_binary_array(
+                dataset,
+                field,
+                input,
+                row_addrs.clone(),
+                context,
+                &mut external_sizes,
+            )
+            .await?;
             columns.push(materialized);
             let output_field = public_blob_v2_binary_output_field(field.clone());
             fields.push(ArrowField::from(&output_field));
@@ -506,6 +520,7 @@ async fn estimate_blob_v2_materialized_batch_bytes(
     dataset: &Table,
     output_schema: &Schema,
     batch: &RecordBatch,
+    external_sizes: &mut ExternalBlobSizes,
 ) -> Result<u64> {
     let mut bytes = u64::try_from(batch.get_array_memory_size()).unwrap_or(u64::MAX);
     let row_addr_idx = batch
@@ -525,8 +540,14 @@ async fn estimate_blob_v2_materialized_batch_bytes(
             ))
         })?;
         bytes = bytes.saturating_add(
-            estimate_blob_v2_materialized_array_bytes(dataset, field, input, row_addrs.as_ref())
-                .await?,
+            estimate_blob_v2_materialized_array_bytes(
+                dataset,
+                field,
+                input,
+                row_addrs.as_ref(),
+                external_sizes,
+            )
+            .await?,
         );
     }
     Ok(bytes)
@@ -537,6 +558,7 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
     field: &'a LanceField,
     array: &'a ArrayRef,
     row_addrs: &'a [u64],
+    external_sizes: &'a mut ExternalBlobSizes,
 ) -> BoxFuture<'a, Result<u64>> {
     async move {
         if is_blob_v2_binary_view(field) {
@@ -558,7 +580,9 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 )));
             }
             let table = dataset;
-            let mut locator = BlobLocator::new(table, field.id as u32);
+            let mut locator = BlobLocator::new(table, field.id as u32)
+                .with_external_sizes(std::mem::take(external_sizes));
+            locator.prefetch_external_sizes(descriptions).await?;
             let mut payload_bytes = 0_u64;
             for (idx, row_addr) in row_addrs.iter().copied().enumerate() {
                 let blob = match StoredBlob::parse(descriptions, idx)? {
@@ -568,6 +592,7 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 let file = locator.locate(&blob, row_addr).await?;
                 payload_bytes = payload_bytes.saturating_add(file.size());
             }
+            *external_sizes = locator.into_external_sizes();
             let offsets_bytes =
                 u64::try_from((descriptions.len() + 1).saturating_mul(std::mem::size_of::<i64>()))
                     .unwrap_or(u64::MAX);
@@ -580,8 +605,14 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 let mut total = 0_u64;
                 for (child, array) in field.children.iter().zip(array.columns()) {
                     total = total.saturating_add(
-                        estimate_blob_v2_materialized_array_bytes(dataset, child, array, row_addrs)
-                            .await?,
+                        estimate_blob_v2_materialized_array_bytes(
+                            dataset,
+                            child,
+                            array,
+                            row_addrs,
+                            external_sizes,
+                        )
+                        .await?,
                     );
                 }
                 Ok(total)
@@ -597,8 +628,14 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 let (values_start, child_row_addrs) =
                     list_child_row_addrs(array.value_offsets(), row_addrs)?;
                 let values = array.values().slice(values_start, child_row_addrs.len());
-                estimate_blob_v2_materialized_array_bytes(dataset, child, &values, &child_row_addrs)
-                    .await
+                estimate_blob_v2_materialized_array_bytes(
+                    dataset,
+                    child,
+                    &values,
+                    &child_row_addrs,
+                    external_sizes,
+                )
+                .await
             }
             ArrowDataType::LargeList(_) => {
                 let array = array.as_list::<i64>();
@@ -611,8 +648,14 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 let (values_start, child_row_addrs) =
                     list_child_row_addrs(array.value_offsets(), row_addrs)?;
                 let values = array.values().slice(values_start, child_row_addrs.len());
-                estimate_blob_v2_materialized_array_bytes(dataset, child, &values, &child_row_addrs)
-                    .await
+                estimate_blob_v2_materialized_array_bytes(
+                    dataset,
+                    child,
+                    &values,
+                    &child_row_addrs,
+                    external_sizes,
+                )
+                .await
             }
             _ => Ok(0),
         }
@@ -652,6 +695,7 @@ fn materialize_blob_v2_binary_array<'a>(
     array: ArrayRef,
     row_addrs: Arc<[u64]>,
     context: &'a Arc<BlobMaterializationContext>,
+    external_sizes: &'a mut ExternalBlobSizes,
 ) -> BoxFuture<'a, Result<ArrayRef>> {
     async move {
         if is_blob_v2_binary_view(field) {
@@ -662,6 +706,7 @@ fn materialize_blob_v2_binary_array<'a>(
                 descriptions,
                 row_addrs.as_ref(),
                 context,
+                external_sizes,
             )
             .await;
         }
@@ -680,6 +725,7 @@ fn materialize_blob_v2_binary_array<'a>(
                             child_array.clone(),
                             row_addrs.clone(),
                             context,
+                            external_sizes,
                         )
                         .await?,
                     );
@@ -697,14 +743,24 @@ fn materialize_blob_v2_binary_array<'a>(
             ArrowDataType::List(_) => {
                 let list_array = array.as_list::<i32>();
                 materialize_blob_v2_list_array::<i32>(
-                    dataset, field, list_array, row_addrs, context,
+                    dataset,
+                    field,
+                    list_array,
+                    row_addrs,
+                    context,
+                    external_sizes,
                 )
                 .await
             }
             ArrowDataType::LargeList(_) => {
                 let list_array = array.as_list::<i64>();
                 materialize_blob_v2_list_array::<i64>(
-                    dataset, field, list_array, row_addrs, context,
+                    dataset,
+                    field,
+                    list_array,
+                    row_addrs,
+                    context,
+                    external_sizes,
                 )
                 .await
             }
@@ -720,6 +776,7 @@ async fn materialize_blob_v2_list_array<O: OffsetSizeTrait>(
     list_array: &GenericListArray<O>,
     row_addrs: Arc<[u64]>,
     context: &Arc<BlobMaterializationContext>,
+    external_sizes: &mut ExternalBlobSizes,
 ) -> Result<ArrayRef> {
     let offsets = list_array.value_offsets();
     let values_start = offsets[0].as_usize();
@@ -765,8 +822,15 @@ async fn materialize_blob_v2_list_array<O: OffsetSizeTrait>(
         ))
     })?;
     let values = list_array.values().slice(values_start, values_len);
-    let values =
-        materialize_blob_v2_binary_array(dataset, child, values, child_row_addrs, context).await?;
+    let values = materialize_blob_v2_binary_array(
+        dataset,
+        child,
+        values,
+        child_row_addrs,
+        context,
+        external_sizes,
+    )
+    .await?;
     let child_field = public_blob_v2_binary_output_field(child.clone());
     let list_array = GenericListArray::<O>::try_new(
         Arc::new(ArrowField::from(&child_field)),
@@ -783,6 +847,7 @@ async fn materialize_blob_v2_descriptors(
     descriptions: &StructArray,
     row_addrs: &[u64],
     context: &Arc<BlobMaterializationContext>,
+    external_sizes: &mut ExternalBlobSizes,
 ) -> Result<ArrayRef> {
     if descriptions.len() != row_addrs.len() {
         return Err(Error::internal(format!(
@@ -801,7 +866,9 @@ async fn materialize_blob_v2_descriptors(
     }
 
     let table = dataset;
-    let mut locator = BlobLocator::new(table, blob_field_id);
+    let mut locator =
+        BlobLocator::new(table, blob_field_id).with_external_sizes(std::mem::take(external_sizes));
+    locator.prefetch_external_sizes(descriptions).await?;
     let mut entries = Vec::with_capacity(descriptions.len());
     let mut payloads = vec![None; descriptions.len()];
     let mut null_blobs = vec![false; descriptions.len()];
@@ -825,6 +892,7 @@ async fn materialize_blob_v2_descriptors(
             requested_range: None,
         });
     }
+    *external_sizes = locator.into_external_sizes();
 
     let blobs = execute_blob_entries_with_execution(
         entries,

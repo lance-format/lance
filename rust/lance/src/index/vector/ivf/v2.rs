@@ -40,6 +40,7 @@ use lance_core::cache::{
     CacheLoadOrigin, KeyBuilder, LanceCache, WeakLanceCache,
 };
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::request_planner::{RequestPlanner, RequestPlannerConfig};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ID, Result};
@@ -105,6 +106,7 @@ mod partition_search;
 #[cfg(test)]
 use partition_search::balanced_query_ranges;
 pub mod rabit_scan;
+mod request_planning;
 
 use partition_search::{
     BatchPartition, NativeRabitScan, PartitionSearchRequest, PartitionSearchSource,
@@ -1540,6 +1542,11 @@ pub(crate) struct IvfOpenContext {
     /// sets one; `LANCE_RQ_RESIDENT_COLUMNS` set to `on` or `off` overrides
     /// it. See [`IVFIndex::resident_columns_at_open`].
     pub(crate) resident_columns: ResidentColumnsSetting,
+    /// How the session plans partition reads
+    /// (`Session::ivf_request_planner`), `None` to read each partition on its
+    /// own; `LANCE_IVF_REQUEST_PLANNER` overrides it. See
+    /// [`request_planning::request_planner_at_open`].
+    pub(crate) request_planner: Option<RequestPlannerConfig>,
     /// The cache pool for immutable index files, without dataset or fragment
     /// reuse translation. Physical file keys scope raw entries and charge
     /// resident stores (see [`ResidentColumns::in_index_cache`]), so snapshots
@@ -1631,6 +1638,10 @@ pub struct IVFIndex<S: IvfSubIndex + 'static, Q: Quantization + 'static> {
     /// Latency class of reads from the index's files, resolved when the
     /// index opens; the storage carries the same class.
     origin_latency: OriginLatencyClass,
+    /// Plans the reads of the partitions a search loads together, resolved
+    /// when the index opens; `None` loads each partition on its own. See
+    /// [`request_planning`].
+    request_planner: Option<Arc<RequestPlanner>>,
     _marker: PhantomData<(S, Q)>,
 }
 
@@ -1793,6 +1804,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         )))
     }
 
+    /// Load (unless `preloaded` holds it) and filter one partition for
+    /// `query`.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_partition(
         &self,
@@ -1803,6 +1816,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
         raw_query_context: Option<Arc<RabitRawQueryContext>>,
         wait_for_prefilter: bool,
+        preloaded: Option<Arc<PartitionEntry<S, Q>>>,
     ) -> Result<PreparedPartitionSearch<S, Q>> {
         let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionPrepare);
         let prefilter_ready = async {
@@ -1813,10 +1827,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 Ok(())
             }
         };
-        let (part_entry, ()) = tokio::try_join!(
-            self.load_query_partition(partition_id, metrics),
-            prefilter_ready
-        )?;
+        let load = async {
+            match preloaded {
+                Some(entry) => Ok(entry),
+                None => self.load_query_partition(partition_id, metrics).await,
+            }
+        };
+        let (part_entry, ()) = tokio::try_join!(load, prefilter_ready)?;
         let pre_filter =
             Self::prefilter_for_partition(&self.index_cache, partition_id, &part_entry, pre_filter)
                 .await?;
@@ -2044,6 +2061,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let io_parallelism = object_store.io_parallelism();
         let origin_latency =
             Self::origin_latency_at_open(&object_store, context.origin_latency_hint)?;
+        let request_planner = request_planning::request_planner_at_open(
+            io_parallelism,
+            context.request_planner.as_ref(),
+        )?;
         let uuid_str = uuid.to_string();
         let aux_path = index_dir
             .clone()
@@ -2226,6 +2247,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             prepared_partitions: Arc::default(),
             rabit_scan,
             origin_latency,
+            request_planner,
             _marker: PhantomData,
         })
     }
@@ -2277,6 +2299,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             prepared_partitions: Arc::default(),
             rabit_scan: None,
             origin_latency,
+            request_planner: None,
             _marker: PhantomData,
         })
     }
@@ -3228,7 +3251,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             let local_metrics = LocalMetricsCollector::default();
             local_metrics.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
             let search_timer = IndexTimer::new(&local_metrics, IndexTiming::Search);
-            let param = (&query).into();
+            let param = part_entry
+                .index
+                .partition_query_params(&query, &query.key, query.dist_q_c);
             let refine_factor = query.refine_factor.unwrap_or(1) as usize;
             let k = query.k * refine_factor;
             let rotated_partition_centroid =
@@ -3388,22 +3413,47 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         metrics: &dyn MetricsCollector,
         candidate_limit: usize,
     ) -> Result<PartitionSearchResult> {
-        let Some(index) = (self as &dyn Any).downcast_ref::<RabitIndex>() else {
-            return Err(Error::not_supported(format!(
-                "candidate-producing search is not supported for IVF_{}_{}",
-                S::name(),
-                Q::quantization_type()
-            )));
-        };
-        index
-            .search_rabit_partition_with_candidates(
-                partition_id,
-                query,
-                pre_filter,
-                metrics,
-                candidate_limit,
-            )
-            .await
+        // Dispatch only the supported concrete types, keeping the scoring
+        // machinery out of every other S × Q instantiation.
+        if let Some(index) = (self as &dyn Any).downcast_ref::<RabitIndex>() {
+            return index
+                .search_quantized_partition_with_candidates(
+                    partition_id,
+                    query,
+                    pre_filter,
+                    metrics,
+                    candidate_limit,
+                )
+                .await;
+        }
+        if let Some(index) =
+            (self as &dyn Any).downcast_ref::<IVFIndex<FlatIndex, ScalarQuantizer>>()
+        {
+            return index
+                .search_quantized_partition_with_candidates(
+                    partition_id,
+                    query,
+                    pre_filter,
+                    metrics,
+                    candidate_limit,
+                )
+                .await;
+        }
+        if let Some(index) = (self as &dyn Any).downcast_ref::<IvfHnswSqIndex>() {
+            return index
+                .search_quantized_partition_with_candidates(
+                    partition_id,
+                    query,
+                    pre_filter,
+                    metrics,
+                    candidate_limit,
+                )
+                .await;
+        }
+        Err(Error::not_supported(format!(
+            "candidate-producing search is not supported for {}",
+            self.index_type()
+        )))
     }
 
     async fn score_partition_candidates(
@@ -3413,16 +3463,42 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         offsets_in_partition: &[u32],
         metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
-        let Some(index) = (self as &dyn Any).downcast_ref::<RabitIndex>() else {
-            return Err(Error::not_supported(format!(
-                "selected-candidate scoring is not supported for IVF_{}_{}",
-                S::name(),
-                Q::quantization_type()
-            )));
-        };
-        index
-            .score_rabit_partition_candidates(partition_id, query, offsets_in_partition, metrics)
-            .await
+        if let Some(index) = (self as &dyn Any).downcast_ref::<RabitIndex>() {
+            return index
+                .score_quantized_partition_candidates(
+                    partition_id,
+                    query,
+                    offsets_in_partition,
+                    metrics,
+                )
+                .await;
+        }
+        if let Some(index) =
+            (self as &dyn Any).downcast_ref::<IVFIndex<FlatIndex, ScalarQuantizer>>()
+        {
+            return index
+                .score_quantized_partition_candidates(
+                    partition_id,
+                    query,
+                    offsets_in_partition,
+                    metrics,
+                )
+                .await;
+        }
+        if let Some(index) = (self as &dyn Any).downcast_ref::<IvfHnswSqIndex>() {
+            return index
+                .score_quantized_partition_candidates(
+                    partition_id,
+                    query,
+                    offsets_in_partition,
+                    metrics,
+                )
+                .await;
+        }
+        Err(Error::not_supported(format!(
+            "selected-candidate scoring is not supported for {}",
+            self.index_type()
+        )))
     }
 
     async fn prepare_partition_search(
@@ -3442,6 +3518,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                 metrics,
                 raw_query_context,
                 true,
+                None,
             )
             .await?,
         ))
@@ -3487,8 +3564,23 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             index: self.clone(),
             strategy,
         });
+        // A search without early stopping scores every partition in its range,
+        // so their loads can share one planned read.
+        let source: Arc<dyn PartitionSearchSource> = if control.is_none()
+            && start_idx <= end_idx
+            && end_idx <= partitions.len()
+            && self.preloads_partitions()
+        {
+            let partition_ids = (start_idx..end_idx).map(|idx| partitions.value(idx) as usize);
+            let entries = self
+                .preload_partitions(partition_ids, metrics.as_ref())
+                .await?;
+            Arc::new(request_planning::PreloadedPartitions::new(self, entries))
+        } else {
+            self
+        };
         partition_search::search_partitions(
-            self,
+            source,
             S::supports_global_topk_heap(),
             native_rabit_scan,
             PartitionSearchRequest {
@@ -3567,17 +3659,24 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             store.schema().clone()
         } else {
             let schema = store.schema();
-            let row_id_idx = schema.index_of(ROW_ID)?;
-            Arc::new(store.schema().project(&[row_id_idx])?)
+            Arc::new(schema.project(&[schema.index_of(ROW_ID)?])?)
+        };
+        let batches = if !with_vector
+            && S::name() == HNSW::name()
+            && Q::quantization_type() == QuantizationType::Rabit
+        {
+            // Export only row IDs. Serializing the vector store would repack
+            // row-major RaBitQ graph signs just to discard them.
+            let row_ids = UInt64Array::from(store.row_ids().copied().collect::<Vec<_>>());
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(row_ids)])?;
+            vec![Ok(batch)]
+        } else {
+            store
+                .to_batches()?
+                .map(|batch| Ok(batch.project_by_schema(&schema)?))
+                .collect()
         };
 
-        let batches = store
-            .to_batches()?
-            .map(|b| {
-                let batch = b.project_by_schema(&schema)?;
-                Ok(batch)
-            })
-            .collect::<Vec<_>>();
         let stream = RecordBatchStreamAdapter::new(schema, stream::iter(batches));
         Ok(Box::pin(stream))
     }
@@ -3655,6 +3754,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         self.storage.partition_size(part_id)
     }
 
+    fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        let lengths = &self.storage.ivf().lengths;
+        let partitions = self.ivf.num_partitions();
+        if lengths.len() != partitions {
+            return Err(Error::index(format!(
+                "IVF model has {partitions} partitions but vector storage has {}",
+                lengths.len()
+            )));
+        }
+        Ok(Some(lengths.iter().copied().map(u64::from).collect()))
+    }
+
     /// the index type of this vector index.
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {
         (S::name().try_into().unwrap(), Q::quantization_type())
@@ -3674,10 +3785,9 @@ pub type IvfPq = IVFIndex<FlatIndex, ProductQuantizer>;
 pub type IvfHnswSqIndex = IVFIndex<HNSW, ScalarQuantizer>;
 pub type IvfHnswPqIndex = IVFIndex<HNSW, ProductQuantizer>;
 
-/// Candidate search exists only for IVF_RQ with a flat sub-index, so it is
-/// compiled for that type alone instead of for every `S × Q` pair.
-impl RabitIndex {
-    async fn search_rabit_partition_with_candidates(
+// Only the concrete RQ and SQ dispatch above instantiates these methods.
+impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
+    async fn search_quantized_partition_with_candidates(
         &self,
         partition_id: usize,
         query: &Query,
@@ -3707,14 +3817,7 @@ impl RabitIndex {
         let use_query_residual = self.use_query_residual;
         let use_residual_scratch = self.use_residual_scratch;
         let (result, local_metrics) = spawn_cpu(move || {
-            let param = (&query).into();
             let local_metrics = LocalMetricsCollector::default();
-            let part = part_entry
-                .as_any()
-                .downcast_ref::<PartitionEntry<FlatIndex, RabitQuantizer>>()
-                .ok_or(Error::internal(
-                    "failed to downcast partition entry".to_string(),
-                ))?;
             let rotated_partition_centroid =
                 rotated_partition_centroid_slice(rq_search_cache.as_deref(), partition_id);
             let residual = Self::query_context_for_scratch(
@@ -3725,12 +3828,15 @@ impl RabitIndex {
                 rotated_partition_centroid,
                 raw_query_context.as_deref(),
             )?;
+            let param = part_entry
+                .index
+                .partition_query_params(&query, &query.key, query.dist_q_c);
             let result = scratch_pool.with_scratch(|scratch| {
-                part.index.search_with_candidates_with_scratch(
+                part_entry.index.search_with_candidates_with_scratch(
                     query.key,
                     candidate_limit,
                     param,
-                    &part.storage,
+                    &part_entry.storage,
                     pre_filter,
                     &local_metrics,
                     partition_id_u32,
@@ -3746,7 +3852,7 @@ impl RabitIndex {
         Ok(result)
     }
 
-    async fn score_rabit_partition_candidates(
+    async fn score_quantized_partition_candidates(
         &self,
         partition_id: usize,
         query: &Query,
@@ -3772,13 +3878,7 @@ impl RabitIndex {
         let use_residual_scratch = self.use_residual_scratch;
         let (batch, local_metrics) = spawn_cpu(move || {
             let local_metrics = LocalMetricsCollector::default();
-            let part = part_entry
-                .as_any()
-                .downcast_ref::<PartitionEntry<FlatIndex, RabitQuantizer>>()
-                .ok_or(Error::internal(
-                    "failed to downcast partition entry".to_string(),
-                ))?;
-            let partition_len = part.storage.len();
+            let partition_len = part_entry.storage.len();
             for &offset in &offsets_in_partition {
                 if offset as usize >= partition_len {
                     return Err(Error::index(format!(
@@ -3798,7 +3898,7 @@ impl RabitIndex {
                 raw_query_context.as_deref(),
             )?;
             let batch = scratch_pool.with_scratch(|scratch| {
-                let dist_calc = part.storage.dist_calculator_with_scratch(
+                let dist_calc = part_entry.storage.dist_calculator_with_scratch(
                     query.key,
                     query.dist_q_c,
                     residual,
@@ -3810,7 +3910,7 @@ impl RabitIndex {
                 let mut row_ids = Vec::with_capacity(offsets_in_partition.len());
                 let mut distances = Vec::with_capacity(offsets_in_partition.len());
                 for &offset in &offsets_in_partition {
-                    row_ids.push(part.storage.row_id(offset));
+                    row_ids.push(part_entry.storage.row_id(offset));
                     distances.push(dist_calc.distance(offset));
                 }
                 Result::Ok(RecordBatch::try_new(
@@ -3868,7 +3968,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PreparedPartitionSearc
             self.partition_centroid.as_ref(),
             self.query.key.clone(),
         )?;
-        let param = S::query_params(self.query.as_ref(), &query_key, self.dist_q_c);
+        let param = self.part_entry.index.partition_query_params(
+            self.query.as_ref(),
+            &query_key,
+            self.dist_q_c,
+        );
         let k = self.query.k * self.query.refine_factor.unwrap_or(1) as usize;
         score(
             &self.part_entry,
@@ -3996,6 +4100,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource 
                     metrics.as_ref(),
                     raw_query_context,
                     wait_for_prefilter,
+                    None,
                 )
                 .await?;
             Ok(Box::new(prepared) as Box<dyn PreparedPartition>)
@@ -4050,6 +4155,10 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     let io_parallelism = object_store.io_parallelism();
     let origin_latency =
         IVFIndex::<S, Q>::origin_latency_at_open(&object_store, context.origin_latency_hint)?;
+    let request_planner = request_planning::request_planner_at_open(
+        io_parallelism,
+        context.request_planner.as_ref(),
+    )?;
 
     let index_path = Path::parse(&state.index_file_path)
         .map_err(|e| Error::io(format!("invalid index path: {e}")))?;
@@ -4162,6 +4271,7 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         origin_latency,
     )?;
     index.rabit_scan = rabit_scan;
+    index.request_planner = request_planner;
     Ok(Arc::new(index))
 }
 

@@ -68,7 +68,7 @@ Lance uses version numbers with prerelease identifiers:
 |--------------|---------------------|-----------------------------|-----------------------------|
 | **Rust**     | crates.io           | Not published (use git tag) | Not published (use git tag) |
 | **Python**   | PyPI                | fury.io                     | fury.io                     |
-| **Java**     | Maven Central       | Maven Central               | Maven Central               |
+| **Java**     | Maven Central and `maven.lance.org` | `maven.lance.org` | `maven.lance.org` |
 | **Protobuf** | Buf Schema Registry | Buf Schema Registry         | Buf Schema Registry         |
 
 ### GitHub Releases and Release Notes
@@ -203,7 +203,9 @@ flowchart LR
 3. Set **dry_run**: `true` (test first)
 4. Review results, then run with **dry_run**: `false`
 
-**Result**: Creates a beta tag (e.g., `v1.4.0-beta.1`) and publishes preview artifacts to fury.io, Maven Central, and Buf Schema Registry.
+A successful run creates a beta tag such as `v1.4.0-beta.1` and publishes the
+Python wheels to fury.io, the Java packages to `https://maven.lance.org`, and
+the Protobuf schemas to Buf Schema Registry.
 
 **Release Notes**: For the first beta (beta.1), release notes include all changes since the release-root tag. For subsequent betas (beta.2+), release notes only include incremental changes since the previous beta.
 
@@ -366,7 +368,7 @@ stable releases.
 2. Trigger **"Create Release Branch"** workflow with **dry_run**: `true`
 3. Review the RC version and changes
 4. Run with **dry_run**: `false` to create release branch and RC
-5. Test RC artifacts (published to fury.io, Maven Central)
+5. Test RC artifacts from fury.io for Python and `https://maven.lance.org` for Java
 6. Vote in the GitHub Discussion thread (created automatically)
 7. **If issues found**: Fix on release branch, run **"Create RC"** workflow to create `rc.2`, `rc.3`, etc.
 8. **If approved**: Complete the [RC validation checks](#validate-an-rc-before-approval), then trigger **"Approve RC"** with **rc_tag** (e.g., `v1.3.0-rc.2`)
@@ -500,7 +502,7 @@ Workflow: Publish Beta
     - Bumped to 1.4.0-beta.1
     - Tagged v1.4.0-beta.1
     - Created GitHub Pre-Release with release notes from release-root/1.4.0-beta.N to v1.4.0-beta.1
-    - Published artifacts to fury.io
+    - Published Python wheels to fury.io and Java packages to maven.lance.org
 
 # 3. More changes, publish again (with breaking changes)
 Workflow: Publish Beta
@@ -513,7 +515,7 @@ Workflow: Publish Beta
     - Created release-root/2.0.0-beta.N → same commit, message "Base: 1.3.0-rc.1"
     - Tagged v2.0.0-beta.1
     - Created GitHub Pre-Release with release notes from release-root/2.0.0-beta.N to v2.0.0-beta.1
-    - Published artifacts to fury.io
+    - Published Python wheels to fury.io and Java packages to maven.lance.org
 
 # 4. More changes, publish again (still has breaking changes)
 Workflow: Publish Beta
@@ -526,7 +528,7 @@ Workflow: Publish Beta
     - Bumped to 2.0.0-beta.2
     - Tagged v2.0.0-beta.2
     - Created GitHub Pre-Release with release notes from release-root/2.0.0-beta.N to v2.0.0-beta.2
-    - Published artifacts to fury.io
+    - Published Python wheels to fury.io and Java packages to maven.lance.org
 ```
 
 ### Standard Major/Minor Release
@@ -572,7 +574,7 @@ Workflow: Publish Beta
     - Bumped from 1.4.0-beta.0 to 1.4.0-beta.1
     - Tagged v1.4.0-beta.1
     - Created GitHub Pre-Release with release notes from release-root/1.4.0-beta.N to v1.4.0-beta.1
-    - Published artifacts to fury.io
+    - Published Python wheels to fury.io and Java packages to maven.lance.org
 
 # 6. More changes, publish second beta (breaking changes introduced!)
 Workflow: Publish Beta
@@ -585,7 +587,7 @@ Workflow: Publish Beta
     - Created release-root/2.0.0-beta.N → same commit, message "Base: 1.3.0-rc.1"
     - Tagged v2.0.0-beta.1
     - Created GitHub Pre-Release with release notes from release-root/2.0.0-beta.N to v2.0.0-beta.1
-    - Published artifacts to fury.io
+    - Published Python wheels to fury.io and Java packages to maven.lance.org
 
 # 7. More changes, publish third beta (still has breaking changes)
 Workflow: Publish Beta

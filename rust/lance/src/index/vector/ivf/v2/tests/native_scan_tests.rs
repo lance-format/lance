@@ -465,6 +465,14 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
     let native = lazy_index(&original);
     let mut planes = Vec::new();
     for partition in 0..4 {
+        assert!(
+            native
+                .storage
+                .load_fast_sign_stage(partition, &native.raw_cache, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
         for plane in 0..2 {
             planes.push(
                 native
@@ -556,6 +564,18 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
                 .load_sign_stage(partition, &native.raw_cache, None)
                 .await
                 .unwrap();
+            let fast = native
+                .storage
+                .load_fast_sign_stage(partition, &native.raw_cache, None)
+                .await
+                .unwrap();
+            let eager_rows = native
+                .load_query_partition(partition, &NoOpMetricsCollector)
+                .await
+                .unwrap()
+                .storage
+                .len();
+            assert_eq!(fast.is_some(), eager_rows == sign.len());
             assert_eq!(sign.len(), planes[partition * 2].0.num_rows());
             assert_eq!(
                 sign.row_ids().next().map(std::ptr::from_ref),
@@ -669,6 +689,72 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
             assert_eq!(sign.row_ids().copied().collect::<Vec<_>>(), expected);
         }
     }
+}
+
+#[tokio::test]
+async fn eager_rq_filtered_scores_follow_stable_ids_after_compaction() {
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = native_fixture_with_stable_ids(dir.as_str(), true).await;
+    assert!(dataset.manifest().uses_stable_row_ids());
+    let predicate = "i % 3 != 1";
+    let allowed = super::row_ids_matching(&dataset, predicate).await;
+    let expected_live =
+        super::row_ids_matching(&dataset, "i % 3 != 1 AND i % 5 != 0 AND i % 11 != 2").await;
+    dataset.delete("i % 5 = 0").await.unwrap();
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(dataset.fragments().len(), 1);
+    dataset.delete("i % 11 = 2").await.unwrap();
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(
+        super::row_ids_matching(&dataset, predicate).await,
+        expected_live
+    );
+    let indices = dataset.load_indices().await.unwrap();
+    let index = dataset
+        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+
+    // Score every indexed row before intersecting with the table scan. This
+    // reference neither builds an offset mask nor uses a heap threshold.
+    let query = lazy_test_query(
+        batch["vector"].as_fixed_size_list().value(2),
+        batch.num_rows(),
+        4,
+    );
+    let universe = search_global(&index, &query, Arc::new(NoFilter))
+        .await
+        .unwrap();
+    let mask = Arc::new(RowAddrMask::AllowList(allowed.into_iter().collect()));
+    let filter = DatasetPreFilter::new_with_filter_future(
+        Arc::new(dataset),
+        &indices,
+        Some(async move { Ok(mask) }.boxed()),
+    );
+    let actual = search_global(&index, &query, Arc::new(filter))
+        .await
+        .unwrap();
+    // A global heap batch has no output ordering. Rank by score and use row
+    // ID to break ties, retaining every score bit for comparison.
+    let ranked = |batch: &RecordBatch| {
+        let (ids, scores) = result_bits(batch);
+        ids.into_iter()
+            .zip(scores)
+            .sorted_unstable_by(|(id_a, a), (id_b, b)| {
+                f32::from_bits(*a)
+                    .total_cmp(&f32::from_bits(*b))
+                    .then(id_a.cmp(id_b))
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = ranked(&universe)
+        .into_iter()
+        .filter(|(id, _)| expected_live.contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), expected_live.len());
+    assert_eq!(ranked(&actual), expected);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -891,6 +977,27 @@ impl super::super::rabit_scan::RabitScan for NativeScanFactory {
         }
     }
 
+    fn search_partition_stream(
+        &self,
+        context: Arc<super::super::rabit_scan::RabitScanContext>,
+    ) -> Result<Option<SendableRecordBatchStream>> {
+        if context.query.approx_mode != ApproxMode::Fast {
+            return Ok(None);
+        }
+        let stream = futures::stream::iter(context.probes.clone()).then(move |rank| {
+            let context = context.clone();
+            async move {
+                let partition = context.partitions.value(rank) as usize;
+                let distance = context.centroid_distances.value(rank);
+                Ok(context.search_partition(partition, distance).await?)
+            }
+        });
+        Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
+            VECTOR_RESULT_SCHEMA.clone(),
+            stream,
+        ))))
+    }
+
     async fn search(
         &self,
         context: Arc<super::super::rabit_scan::RabitScanContext>,
@@ -977,6 +1084,97 @@ impl super::super::rabit_scan::RabitScan for NativeScanFactory {
         }
         Ok(Some(context.finish(heap)?))
     }
+}
+
+#[rstest]
+#[tokio::test]
+async fn fast_plane_search_matches_native_scores(
+    #[values(false, true)] controlled: bool,
+    #[values(false, true)] compact: bool,
+) {
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = native_fixture(dir.as_str()).await;
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    if compact {
+        dataset.delete("i % 11 = 0").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let configured = open_with_session(
+        dir.as_str(),
+        Session::default()
+            .with_rabit_scan_factory(Arc::new(NativeScanFactory::Whole(RabitCacheLayout::Planes))),
+    )
+    .await;
+    let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 5, 4);
+    query.approx_mode = ApproxMode::Fast;
+    query.refine_factor = Some(2);
+    let mut outputs = Vec::new();
+    for ds in [&dataset, &configured] {
+        let index = ds
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let (parts, distances) = index.find_partitions(&query).unwrap();
+        let control = controlled.then(|| {
+            Arc::new(RowBudget {
+                limit: usize::MAX,
+                ..Default::default()
+            }) as Arc<dyn PartitionSearchControl>
+        });
+        let filter = Arc::new(DatasetPreFilter::new(
+            Arc::new(ds.clone()),
+            &ds.load_indices().await.unwrap(),
+            None,
+        ));
+        let batches = index
+            .clone()
+            .search_partitions(
+                query.clone(),
+                Arc::new(parts.clone()),
+                Arc::new(distances),
+                0,
+                parts.len(),
+                filter,
+                control,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        outputs.push(batches.iter().map(result_bits).collect::<Vec<_>>());
+        let native = lazy_index(&index);
+        if !compact && native.uses_rabit_plane_cache() {
+            for &part in parts.values() {
+                if native.storage.partition_size(part as usize) > 0 {
+                    assert!(
+                        native
+                            .raw_cache
+                            .peek_resident_with_key(&native.storage.plane_key(part as usize, 0))
+                            .await
+                    );
+                    assert!(
+                        !native
+                            .raw_cache
+                            .peek_resident_with_key(&native.storage.plane_key(part as usize, 1))
+                            .await
+                    );
+                }
+            }
+        }
+    }
+    assert!(!outputs[0].iter().all(|(ids, _)| ids.is_empty()));
+    assert_eq!(outputs[0], outputs[1]);
 }
 
 #[rstest]

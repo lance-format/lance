@@ -92,10 +92,14 @@ impl ResolvedS3StorageOptions {
         if is_s3_express || use_opendal || self.effective_endpoint().is_some() {
             return defaults;
         }
-        // AWS general-purpose S3 sustains at least 11,000 GET/HEAD requests/s
-        // per partitioned prefix. Preserve the existing startup rate for
-        // independent processes that may be reading the same prefix.
-        defaults.with_read_aimd(AimdConfig::default().with_max_rate(11_000.0))
+        // A bucket may spread reads across several partitioned prefixes. Keep
+        // the initial pressure per process and let healthy windows probe above
+        // the single-prefix request rate. A throttled window halves the rate.
+        defaults.with_read_aimd(
+            AimdConfig::default()
+                .with_additive_increment(600.0)
+                .with_max_rate(20_000.0),
+        )
     }
 
     fn requires_constant_size_upload_parts(&self) -> bool {
@@ -1485,8 +1489,17 @@ mod tests {
     fn test_s3_read_rate_defaults() {
         let native = ResolvedS3StorageOptions::new(HashMap::new(), None, None);
         let defaults = native.throttle_defaults(false, false);
-        assert_eq!(defaults.read.max_rate, 11_000.0);
+        assert_eq!(
+            defaults.read.initial_rate,
+            AimdConfig::default().initial_rate
+        );
+        assert_eq!(defaults.read.additive_increment, 600.0);
+        assert_eq!(defaults.read.max_rate, 20_000.0);
         for category in [defaults.write, defaults.delete, defaults.list] {
+            assert_eq!(
+                category.additive_increment,
+                AimdConfig::default().additive_increment
+            );
             assert_eq!(category.max_rate, AimdConfig::default().max_rate);
         }
         let custom = ResolvedS3StorageOptions::new(
@@ -1502,6 +1515,10 @@ mod tests {
             native.throttle_defaults(false, true),
             custom.throttle_defaults(false, false),
         ] {
+            assert_eq!(
+                config.read.additive_increment,
+                AimdConfig::default().additive_increment
+            );
             assert_eq!(config.read.max_rate, AimdConfig::default().max_rate);
         }
     }
