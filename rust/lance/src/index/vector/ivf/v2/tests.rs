@@ -4543,6 +4543,13 @@ async fn test_rq_padding_declaration_on_staged_and_cached_open() {
             "{error}"
         );
     }
+    let error = crate::index::vector::ivf::merge_segments(&dataset, vec![false_claim.clone()])
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("physical centroid width"),
+        "{error}"
+    );
     false_claim.index_version = aligned.index_version;
     assert!(!crate::index::segment::index_is_usable(&false_claim));
     false_claim.index_version = lance_table::format::PADDED_RQ_INDEX_VERSION as i32 + 1;

@@ -2728,11 +2728,38 @@ async fn write_ivf_hnsw_file(
     Ok(())
 }
 
+/// The physical merge kernels receive index files and copy their models; a v4
+/// manifest also promises a specific physical type, metric and quantizer. Check
+/// each declaration, including a single source that would otherwise pass through.
+async fn validate_padded_rq_shards(
+    dataset: &Dataset,
+    segments: &[TableIndexMetadata],
+) -> Result<()> {
+    for segment in segments
+        .iter()
+        .filter(|s| s.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32)
+    {
+        if !crate::index::segment::index_is_usable(segment) {
+            return Err(Error::index(
+                "Cannot merge an unsupported v4 vector segment",
+            ));
+        }
+        if compatibility::vector_segment_contract(dataset, segment)
+            .await?
+            .is_none()
+        {
+            return Err(Error::index("Padded RQ shard has no physical vector index"));
+        }
+    }
+    Ok(())
+}
+
 /// Merge one caller-defined group of source segments into a single segment.
 pub(crate) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
+    validate_padded_rq_shards(dataset, &segments).await?;
     let mut row_filters = Vec::with_capacity(segments.len());
     let no_deleted_fragments = RoaringBitmap::new();
     for segment in &segments {
@@ -2771,6 +2798,7 @@ pub(crate) async fn merge_remapped_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
+    validate_padded_rq_shards(dataset, &segments).await?;
     merge_segments_inner(
         dataset.table_state.object_store.as_ref(),
         &dataset.indices_dir(),

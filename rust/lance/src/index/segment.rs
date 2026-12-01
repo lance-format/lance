@@ -284,9 +284,6 @@ pub(crate) fn unsupported_index_version(index: &IndexMetadata) -> Option<u32> {
     {
         return None;
     }
-    if index.has_unversioned_rabit_padding() {
-        return Some(IndexType::max_vector_version());
-    }
     let max_supported_version = index
         .index_details
         .as_ref()
@@ -329,6 +326,7 @@ pub(crate) fn index_is_usable(index: &IndexMetadata) -> bool {
     index_type_is_known(index)
         && unsupported_index_version(index).is_none()
         && index_has_supported_field_dependencies(index)
+        && !index.has_unversioned_rabit_padding()
 }
 
 #[cfg(test)]

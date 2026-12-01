@@ -221,6 +221,12 @@ pub async fn validate_committed_vector_segments(
         while let Some((segment, contract)) = contracts.try_next().await? {
             match contract {
                 None => {
+                    if declares_padding(&segment) {
+                        return Err(Error::invalid_input(format!(
+                            "Padded RQ segment {} has no physical vector index",
+                            segment.uuid
+                        )));
+                    }
                     without_index_file.get_or_insert(segment);
                 }
                 Some(contract) => match &reference {

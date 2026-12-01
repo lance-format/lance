@@ -1168,6 +1168,14 @@ impl Dataset {
             .await?
             .ok_or_else(|| Error::index(format!("Index with id {} does not exist", uuid)))?;
 
+        // A UUID cache hit still needs the current snapshot's visibility and
+        // declaration; raw transactions can replace metadata for the same UUID.
+        let vector_key = LegacyVectorIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
+        if let Some(cached) = self.index_cache.get_with_key(&vector_key).await {
+            validate_rq_manifest_layout(self, &index_meta, cached.0.as_ref())?;
+            return Ok(cached.0.clone().as_index());
+        }
+
         // Sometimes we want to open an index and we don't care if it is a scalar or vector index.
         // For example, we might want to get statistics for an index, regardless of type.
         //
@@ -1189,7 +1197,7 @@ impl Dataset {
 
         if is_vector_index {
             let index = self
-                .open_vector_index_from_metadata_with_purpose(column, &index_meta, metrics, purpose)
+                .open_admitted_vector_index(column, &index_meta, None, purpose, metrics)
                 .await?;
             Ok(index.as_index())
         } else {
@@ -1247,7 +1255,7 @@ impl Dataset {
             .load_index_with_purpose(uuid, purpose)
             .await?
             .ok_or_else(|| Error::index(format!("Index with id {} does not exist", uuid)))?;
-        self.open_vector_index_from_metadata_with_purpose(column, &index_meta, metrics, purpose)
+        self.open_admitted_vector_index(column, &index_meta, None, purpose, metrics)
             .await
     }
 
@@ -1274,13 +1282,27 @@ impl Dataset {
         purpose: frag_reuse::OpenPurpose,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn VectorIndex>> {
-        let uuid = &index_meta.uuid;
         if !index_is_usable(index_meta) {
             return Err(Error::index(format!(
-                "Unsupported index segment {uuid} at version {}",
-                index_meta.index_version
+                "Unsupported index segment {} at version {}",
+                index_meta.uuid, index_meta.index_version
             )));
         }
+        self.open_admitted_vector_index(column, index_meta, staged, purpose, metrics)
+            .await
+    }
+
+    // UUID callers already selected this segment from the snapshot's cached
+    // usable listing. Staged callers validate their declaration above.
+    async fn open_admitted_vector_index(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        staged: Option<&frag_reuse::SegmentRemappingPlan>,
+        purpose: frag_reuse::OpenPurpose,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        let uuid = &index_meta.uuid;
         let object_store = self.object_store_for_index(index_meta).await?;
         let index_dir = self.indice_files_dir(index_meta)?;
         let index_file = index_dir
