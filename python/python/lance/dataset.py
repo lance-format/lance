@@ -2819,12 +2819,8 @@ class LanceDataset(pa.dataset.Dataset):
         ...             .when_not_matched_insert_all() \\
         ...             .execute(new_table)
         {'num_inserted_rows': 1, 'num_updated_rows': 2, 'num_deleted_rows': 0}
-        >>> dataset.to_table().sort_by("a").to_pandas()
-           a  b    c
-        0  1  a    x
-        1  2  x    y
-        2  3  y    z
-        3  4  z  NaN
+        >>> dataset.to_table().sort_by("a").to_pydict()
+        {'a': [1, 2, 3, 4], 'b': ['a', 'x', 'y', 'z'], 'c': ['x', 'y', 'z', None]}
         """
         return MergeInsertBuilder(self._ds, on)
 
