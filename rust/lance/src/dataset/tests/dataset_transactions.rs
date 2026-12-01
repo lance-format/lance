@@ -5274,6 +5274,174 @@ mod composite {
         })
     }
 
+    fn commit_file_names(
+        dir: &TempStrDir,
+        subdir: &str,
+    ) -> std::collections::BTreeSet<std::ffi::OsString> {
+        match std::fs::read_dir(format!("{dir}/{subdir}")) {
+            Ok(files) => files.map(|entry| entry.unwrap().file_name()).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => panic!("Reading {subdir}: {e}"),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::create("create")]
+    #[case::composite("composite")]
+    #[case::merge_rewrite("merge")]
+    #[case::single_remap("remap")]
+    #[tokio::test]
+    async fn test_raw_physical_rq_publication(
+        #[case] operation: &str,
+        #[values(false, true)] detached: bool,
+    ) {
+        use lance_table::transaction::RewrittenIndex;
+
+        let dir = TempStrDir::default();
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values((0..64 * 33).map(|i| (i % 101) as f32)),
+            33,
+        )
+        .unwrap();
+        let batch =
+            RecordBatch::try_from_iter([("vector", Arc::new(vectors) as arrow_array::ArrayRef)])
+                .unwrap();
+        let mut dataset = InsertBuilder::new(dir.as_str())
+            .with_params(&WriteParams {
+                max_rows_per_file: 32,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let rq = VectorIndexParams::ivf_rq(1, 1, DistanceType::L2);
+        let flat = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+        let mut source_ids = Vec::new();
+        if operation == "merge" || operation == "remap" {
+            let mut sources = Vec::new();
+            if operation == "merge" {
+                for frag in [0, 1] {
+                    let segment = dataset
+                        .create_index_builder(&["vector"], IndexType::Vector, &flat)
+                        .name("shared".into())
+                        .fragments(vec![frag])
+                        .execute_uncommitted()
+                        .await
+                        .unwrap();
+                    sources.push(segment);
+                }
+            } else {
+                sources.push(
+                    dataset
+                        .create_index_builder(&["vector"], IndexType::Vector, &rq)
+                        .name("shared".into())
+                        .execute_uncommitted()
+                        .await
+                        .unwrap(),
+                );
+            }
+            source_ids.extend(sources.iter().map(|s| s.uuid));
+            let txn = Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: sources,
+                    removed_indices: vec![],
+                },
+                None,
+            );
+            dataset = CommitBuilder::new(Arc::new(dataset))
+                .execute(txn)
+                .await
+                .unwrap();
+        }
+
+        let mut staged = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &rq)
+            .name("replacement".into())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        assert_eq!(staged.index_version, 4);
+        assert!(staged.declares_rabit_padding());
+        let replacement_id = staged.uuid;
+        if operation != "remap" {
+            staged.index_version = 2;
+            staged.index_details = Some(Arc::new(
+                prost_types::Any::from_msg(&VectorIndexDetails {
+                    metric_type: VectorMetricType::L2.into(),
+                    compression: Some(Compression::Flat(FlatCompression {})),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ));
+        }
+        let version = dataset.version_id();
+        let transaction = match operation {
+            "create" => Transaction::new(
+                version,
+                Operation::CreateIndex {
+                    new_indices: vec![staged],
+                    removed_indices: vec![],
+                },
+                None,
+            ),
+            "composite" => composite_txn(version, vec![add_built_segment(staged)]),
+            "merge" | "remap" => Transaction::new(
+                version,
+                Operation::Rewrite {
+                    groups: vec![],
+                    rewritten_indices: source_ids
+                        .iter()
+                        .map(|id| RewrittenIndex {
+                            old_id: *id,
+                            new_id: replacement_id,
+                            new_index_version: staged.index_version as u32,
+                            new_index_details: staged.index_details.as_deref().unwrap().clone(),
+                            new_index_files: staged.files.clone(),
+                        })
+                        .collect(),
+                    frag_reuse_index: None,
+                },
+                None,
+            ),
+            _ => unreachable!(),
+        };
+        let transactions = commit_file_names(&dir, "_transactions");
+        let manifests = commit_file_names(&dir, "_versions");
+        let result = CommitBuilder::new(Arc::new(dataset))
+            .with_detached(detached)
+            .with_experimental_composite_operations(operation == "composite")
+            .execute(transaction)
+            .await;
+        if operation == "remap" {
+            let ds = result.unwrap();
+            let indices = load_all_indices(&ds).await.unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices[0].uuid, replacement_id);
+            assert_eq!(indices[0].index_version, 4);
+            assert!(indices[0].declares_rabit_padding());
+            return;
+        }
+        let error = result.expect_err("a padded RQ file cannot publish as v2 Flat");
+        assert!(
+            error.to_string().to_ascii_lowercase().contains("pad"),
+            "{error}"
+        );
+        assert_eq!(commit_file_names(&dir, "_transactions"), transactions);
+        assert_eq!(commit_file_names(&dir, "_versions"), manifests);
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.version_id(), version);
+        let mut retained: Vec<_> = load_all_indices(&reopened)
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.uuid)
+            .collect();
+        retained.sort_unstable();
+        source_ids.sort_unstable();
+        assert_eq!(retained, source_ids);
+    }
+
     #[rstest::rstest]
     #[tokio::test]
     async fn test_raw_padded_rq_validates_key_before_publication(
@@ -5301,15 +5469,8 @@ mod composite {
             .await
             .unwrap();
         let version = dataset.version_id();
-        let file_names = |subdir: &str| match std::fs::read_dir(format!("{dir}/{subdir}")) {
-            Ok(files) => files
-                .map(|entry| entry.unwrap().file_name())
-                .collect::<std::collections::BTreeSet<_>>(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(e) => panic!("Reading {subdir}: {e}"),
-        };
-        let transactions = file_names("_transactions");
-        let manifests = file_names("_versions");
+        let transactions = commit_file_names(&dir, "_transactions");
+        let manifests = commit_file_names(&dir, "_versions");
 
         for (keys, metric, mismatch) in [
             (
@@ -5394,8 +5555,8 @@ mod composite {
                 error.to_string().contains(mismatch),
                 "{keys:?} {metric:?}: {error}"
             );
-            assert_eq!(file_names("_transactions"), transactions);
-            assert_eq!(file_names("_versions"), manifests);
+            assert_eq!(commit_file_names(&dir, "_transactions"), transactions);
+            assert_eq!(commit_file_names(&dir, "_versions"), manifests);
         }
         let latest = Dataset::open(dir.as_str()).await.unwrap();
         assert_eq!(latest.version_id(), version);
