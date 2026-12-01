@@ -7489,6 +7489,98 @@ def test_fts_covering_empty_declaration(tmp_path, columns):
     assert ds.to_table(columns=["id"], full_text_query="alpha")["id"].to_pylist() == [7]
 
 
+@pytest.mark.parametrize(
+    "business_values",
+    [
+        pa.array(["seven", None, "max", "zero"]),
+        pa.array([7, None, 2**32 - 1, 0], pa.uint32()),
+    ],
+    ids=["utf8", "uint32"],
+)
+def test_fts_covering_element_like_business_field(tmp_path, business_values):
+    name = "_doc_index_0"
+    source = pa.table(
+        {
+            "text": ["agate", "agate agate agate", "agate " + "quartz " * 12, "filler"],
+            name: business_values,
+            "base_only": [0, 1, 2, 3],
+        }
+    )
+    ds = lance.write_dataset(source, tmp_path, max_rows_per_file=2)
+    ds.create_scalar_index("text", "FTS", covering_columns=[name])
+    query = MatchQuery("agate", "text")
+
+    def check(field):
+        cold = lance.dataset(tmp_path, session=lance.Session(index_cache_size_bytes=0))
+        cold.prewarm_index("text_idx")
+        scores = cold.to_table(
+            columns=["_score"], with_row_id=True, full_text_query=query
+        )
+        assert "_doc_index" not in scores.column_names
+        control = cold.scanner(
+            columns=["base_only", field], with_row_id=True, full_text_query=query
+        )
+        assert "FtsCoveringExec" not in control.explain_plan()
+        taken = control.to_table()
+        assert taken["base_only"].to_pylist() == [1, 0, 2]
+        expected = business_values.take([1, 0, 2]).to_pylist()
+        assert taken[field].to_pylist() == expected
+        (tmp_path / "data").rename(tmp_path / "offline")
+        try:
+            offline = lance.dataset(
+                tmp_path, session=lance.Session(index_cache_size_bytes=0)
+            )
+            result = offline.to_table(
+                columns=[field], with_row_id=True, full_text_query=query
+            )
+            assert result[field].to_pylist() == expected
+            assert result.select(["_score", "_rowid"]).equals(
+                scores.select(["_score", "_rowid"])
+            )
+            assert result.select([field, "_score", "_rowid"]).equals(
+                taken.select([field, "_score", "_rowid"])
+            )
+        finally:
+            (tmp_path / "offline").rename(tmp_path / "data")
+
+    check(name)
+    ds.alter_columns({"path": name, "name": "business"})
+    ds.delete("base_only = 3")
+    assert ds.optimize.compact_files(target_rows_per_fragment=32).fragments_removed > 0
+    check("business")
+
+
+def test_fts_covering_preserves_real_element_coordinates(tmp_path):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "tags": [["quartz", "agate"], ["agate", "quartz"]],
+                "_doc_index_0": pa.array([39, 27], pa.uint32()),
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=1,
+    )
+    granularity = DocumentGranularity.LIST_ELEMENT
+    ds.create_scalar_index("tags", "FTS", document_granularity=granularity)
+    query = MatchQuery("agate", "tags", document_granularity=granularity)
+    for compacted in (False, True):
+        if compacted:
+            assert (
+                ds.optimize.compact_files(target_rows_per_fragment=8).fragments_removed
+                > 0
+            )
+        cold = lance.dataset(tmp_path, session=lance.Session())
+        cold.prewarm_index("tags_list_element_idx")
+        table = cold.to_table(columns=["_doc_index_0"], full_text_query=query)
+        assert sorted(
+            zip(table["_doc_index_0"].to_pylist(), table["_doc_index"].to_pylist())
+        ) == [
+            (27, [0]),
+            (39, [1]),
+        ]
+
+
 def test_fts_covering_untrained_index_optimization(tmp_path):
     ds = lance.write_dataset(pa.table({"text": ["alpha"], "id": ["a"]}), tmp_path)
     ds.create_scalar_index("text", "FTS", covering_columns=["id"], train=False)

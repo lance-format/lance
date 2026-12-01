@@ -10,6 +10,7 @@ and written by other versions.
 """
 
 import dataclasses
+import json
 import os
 import shutil
 from pathlib import Path
@@ -1391,12 +1392,15 @@ class CoveredFtsIndex(UpgradeDowngradeTest):
     def __init__(self, path: Path):
         self.path = path
 
+    def plain_scan(self):
+        assert lance.dataset(self.path).to_table(columns=["_doc_index_0"]).num_rows == 6
+
     def rename_identifier(self):
         ds = lance.dataset(self.path)
         ds.prewarm_index("text_idx")
-        initial = ds.to_table(columns=["id"], full_text_query="alpha")
-        assert initial["id"].to_pylist() == ["before"]
-        ds.alter_columns({"path": "id", "name": "business_id"})
+        initial = ds.to_table(columns=["_doc_index_0"], full_text_query="alpha")
+        assert initial["_doc_index_0"].to_pylist() == ["before"]
+        ds.alter_columns({"path": "_doc_index_0", "name": "business_id"})
 
     def update_identifier(self):
         ds = lance.dataset(self.path)
@@ -1419,8 +1423,13 @@ class CoveredFtsIndex(UpgradeDowngradeTest):
         (True, "15.0.0"),
     ],
 )
-def test_fts_covering_with_older_writers(venv_factory, tmp_path, covered, version):
-    run_fts_covering_old_writer_case(venv_factory.get_venv(version), tmp_path, covered)
+def test_fts_covering_with_older_writers(
+    venv_factory, tmp_path, covered, version, record_property
+):
+    evidence = run_fts_covering_old_writer_case(
+        venv_factory.get_venv(version), tmp_path, covered
+    )
+    record_property("fts_manifest_history", json.dumps(evidence))
 
 
 def run_fts_covering_old_writer_case(old, tmp_path, covered=True):
@@ -1429,7 +1438,14 @@ def run_fts_covering_old_writer_case(old, tmp_path, covered=True):
         pa.table(
             {
                 "text": ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"],
-                "id": ["before", "keep-b", "keep-g", None, "repeat", "repeat"],
+                "_doc_index_0": [
+                    "before",
+                    "keep-b",
+                    "keep-g",
+                    None,
+                    "repeat",
+                    "repeat",
+                ],
             }
         ),
         case.path,
@@ -1441,30 +1457,52 @@ def run_fts_covering_old_writer_case(old, tmp_path, covered=True):
         "FTS",
         block_size=128,
         format_version=2,
-        covering_columns=["id"] if covered else [],
+        covering_columns=["_doc_index_0"] if covered else [],
     )
     before_version = ds.version
     if covered and old.version in {"13.0.0", "14.0.3"}:
         with pytest.raises(RuntimeError, match="cannot be read by this version"):
+            old.execute_method(case, "plain_scan")
+        with pytest.raises(RuntimeError, match="cannot be read by this version"):
             old.execute_method(case, "rename_identifier")
         assert lance.dataset(case.path).version == before_version
-        return
+        return {
+            "plain_scan": "refused",
+            "maintenance": "refused",
+            "version": before_version,
+        }
+    old.execute_method(case, "plain_scan")
     old.execute_method(case, "rename_identifier")
     renamed = lance.dataset(case.path)
     renamed_result = renamed.to_table(columns=["business_id"], full_text_query="alpha")
     assert renamed_result["business_id"].to_pylist() == ["before"]
     old.execute_method(case, "update_identifier")
+    history = []
     for compacted in (False, True):
         if compacted:
             old.execute_method(case, "compact")
         latest = lance.dataset(case.path)
+        live = {frag.fragment_id for frag in latest.get_fragments()}
+        coverage = {
+            segment.uuid: sorted(live.intersection(segment.fragment_ids))
+            for index in latest.describe_indices()
+            if index.name == "text_idx"
+            for segment in index.segments
+        }
+        history.append(
+            {"version": latest.version, "live": sorted(live), "coverage": coverage}
+        )
         for term, value in [("alpha", "after"), ("beta", "keep-b"), ("delta", None)]:
             hits = latest.to_table(
                 columns=["business_id"],
                 full_text_query={"query": term, "columns": ["text"]},
             )
             assert hits["business_id"].to_pylist() == [value]
+    if covered:
+        assert any(history[0]["coverage"].values())
+        assert not any(history[1]["coverage"].values())
     original = lance.dataset(case.path, version=before_version)
-    assert original.to_table(columns=["id"], full_text_query="alpha")[
-        "id"
+    assert original.to_table(columns=["_doc_index_0"], full_text_query="alpha")[
+        "_doc_index_0"
     ].to_pylist() == ["before"]
+    return history
