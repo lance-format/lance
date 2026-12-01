@@ -21,7 +21,7 @@ use datafusion_physical_plan::{
     metrics::{Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet},
     stream::RecordBatchStreamAdapter,
 };
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Projection;
 use lance_core::{
     ROW_ID,
