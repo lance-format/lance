@@ -40,7 +40,8 @@ use uuid::Uuid;
 
 use super::vector::ivf::{
     IVFIndex, SteadyStateRebalance, VectorSegmentCompatibility, index_type_for_segmented_optimize,
-    optimize_vector_indices, select_steady_state_rebalance, vector_segment_compatibility,
+    optimize_vector_indices, select_steady_state_rebalance, trailing_shared_model_segments,
+    vector_segment_compatibility,
 };
 use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params};
 use super::{CreateIndexBuilder, loading::DatasetIndexInternalExt};
@@ -1955,6 +1956,12 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             let compatibility =
                 vector_segment_compatibility(&ivf_view, "optimizing logical vector index")?;
             let explicit_append = options.num_indices_to_merge == Some(0);
+            // A rebalancing append weighs the newest segments that share a
+            // model; if their partitions need no adjustment it still appends.
+            let rebalancing_append_window = (explicit_append
+                && options.enable_partition_rebalancing)
+                .then(|| trailing_shared_model_segments(&ivf_view))
+                .filter(|&num_segments| num_segments > 0);
             let default_append_for_heterogeneous_models = options.num_indices_to_merge.is_none()
                 && compatibility == VectorSegmentCompatibility::QueryCompatibleModelsDiffer;
             // A legacy merge cannot drop the postings of rows an update moved
@@ -1966,7 +1973,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     .any(|(_, index)| index.as_any().is::<IVFIndex>());
 
             if !unindexed.is_empty()
-                && (explicit_append
+                && ((explicit_append && rebalancing_append_window.is_none())
                     || default_append_for_heterogeneous_models
                     || default_append_for_legacy_stable_row_ids)
             {
@@ -2086,8 +2093,8 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                 ))
             } else {
                 let mut frag_bitmap = base_unindexed_bitmap.clone();
-                let num_segments_to_merge = options
-                    .num_indices_to_merge
+                let num_segments_to_merge = rebalancing_append_window
+                    .or(options.num_indices_to_merge)
                     .unwrap_or(logical_index.num_segments())
                     .min(logical_index.num_segments());
                 let merge_start = logical_index
@@ -2942,7 +2949,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::append(OptimizeOptions::append().with_partition_rebalancing(), "num_indices_to_merge", "Some(0)")]
     #[case::task_bound(OptimizeOptions::merge(1).with_partition_rebalancing().max_rows_per_task(Some(64)), "max_rows_per_task", "Some(64)")]
     #[case::segment_bound(OptimizeOptions::merge(1).with_partition_rebalancing().max_rows_per_segment(Some(64)), "max_rows_per_segment", "Some(64)")]
     #[tokio::test]

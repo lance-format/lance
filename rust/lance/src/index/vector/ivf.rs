@@ -627,6 +627,25 @@ fn vector_segments_share_merge_model(
         && vector_model_mismatch(&indices).is_none()
 }
 
+/// How many of the newest segments share the newest segment's model: the
+/// segments a rebalancing append sums partition sizes over and merges when a
+/// partition needs adjustment. Zero when the newest segment is in the legacy
+/// format, whose writer keeps the partitions it is given.
+pub(crate) fn trailing_shared_model_segments(logical_index: &LogicalIvfView<'_>) -> usize {
+    let segments = logical_index.segments().collect::<Vec<_>>();
+    let Some(&newest) = segments.last() else {
+        return 0;
+    };
+    if newest.1.as_any().is::<IVFIndex>() {
+        return 0;
+    }
+    segments
+        .iter()
+        .rev()
+        .take_while(|&&segment| vector_segments_share_merge_model(newest, segment))
+        .count()
+}
+
 /// Partition a logical vector index into groups that remain acceptable to the
 /// distributed merger after compaction remaps their row addresses.
 pub(crate) fn compaction_vector_segment_merge_groups(
