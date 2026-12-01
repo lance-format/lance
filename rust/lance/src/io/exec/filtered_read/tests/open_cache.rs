@@ -31,13 +31,13 @@ async fn count_fragment_rows(dataset: Arc<Dataset>, scoped: ScopedFragmentRead) 
     let metrics = Arc::new(FilteredReadGlobalMetrics::new(
         &ExecutionPlanMetricsSet::new(),
     ));
-    FilteredReadStream::read_fragment(
+    FragmentOpener {
         dataset,
-        scoped,
-        metrics,
-        None,
-        BlobMaterializationContext::new(None, None),
-    )
+        global_metrics: metrics,
+        soft_limit: None,
+        materialization_context: BlobMaterializationContext::new(None, None),
+    }
+    .read(scoped)
     .await
     .unwrap()
     .try_buffered(1)

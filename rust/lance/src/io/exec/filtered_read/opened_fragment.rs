@@ -5,32 +5,113 @@
 
 use super::*;
 
+/// What every fragment of one read is opened with.
+#[derive(Clone)]
+pub(super) struct FragmentOpener {
+    pub(super) dataset: Arc<Dataset>,
+    pub(super) global_metrics: Arc<FilteredReadGlobalMetrics>,
+    /// Stop reading each fragment after this many rows.
+    pub(super) soft_limit: Option<u64>,
+    pub(super) materialization_context: Arc<BlobMaterializationContext>,
+}
+
+impl FragmentOpener {
+    #[instrument(name = "open_fragment", level = "debug", skip_all)]
+    pub(super) async fn open(
+        &self,
+        mut fragment_read_task: ScopedFragmentRead,
+    ) -> Result<Arc<OpenedFragmentRead>> {
+        let batch_size_bytes = fragment_read_task
+            .file_reader_options
+            .as_ref()
+            .and_then(|o| o.batch_size_bytes);
+        let schemas = fragment_read_task.schemas.clone();
+        let selected_offsets = fragment_read_task.selected_offsets.take();
+        let drop_row_addr =
+            !fragment_read_task.read_projection.with_row_addr && !schemas.has_blob_v2_binary;
+        let mut frag_read_config = fragment_read_task.frag_read_config();
+        if selected_offsets.is_some() {
+            frag_read_config = frag_read_config.with_row_address(true);
+        }
+        let mut reader = fragment_read_task
+            .fragment
+            .open_with_open_cache(
+                schemas.read_schema.as_ref(),
+                frag_read_config,
+                &schemas.open_cache,
+            )
+            .await?;
+
+        if fragment_read_task.with_deleted_rows {
+            reader.with_make_deletions_null();
+        }
+
+        // The reader expects sorted ranges and it may be possible to get non-sorted ranges if
+        // the row ids are not contiguous
+        fragment_read_task.ranges.sort_by_key(|r| r.start);
+
+        Ok(Arc::new(OpenedFragmentRead {
+            dataset: self.dataset.clone(),
+            reader,
+            range_tracker: Arc::new(Mutex::new(RangeMetricsTracker::new(
+                fragment_read_task.ranges.clone(),
+            ))),
+            ranges: fragment_read_task.ranges,
+            batch_size: fragment_read_task.batch_size,
+            batch_size_bytes,
+            physical_filter: fragment_read_task.physical_filter,
+            schemas,
+            selected_offsets,
+            drop_row_addr,
+            fragment_id: fragment_read_task.fragment.id(),
+            fragment_id_column: fragment_read_task.fragment_id_column,
+            materialization_context: self.materialization_context.clone(),
+            global_metrics: self.global_metrics.clone(),
+            // We are going to count the fragment as scanned on the first batch we
+            // read. This might miss empty fragments, but we assume that wouldn't be
+            // used in the scan anyways.
+            fragment_counted: Arc::new(AtomicBool::new(false)),
+            soft_limit: self.soft_limit,
+            rows_read: Arc::new(AtomicUsize::new(0)),
+        }))
+    }
+
+    /// Reads all of a fragment's planned ranges into a stream of batch tasks.
+    #[instrument(name = "read_fragment", level = "debug", skip_all)]
+    pub(super) async fn read(
+        self,
+        fragment_read_task: ScopedFragmentRead,
+    ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
+        self.open(fragment_read_task).await?.read_all(None).await
+    }
+}
+
 /// A fragment opened for reading. A scan reads its planned ranges either all at
 /// once or, under a read memory budget, a unit at a time.
 pub(super) struct OpenedFragmentRead {
-    pub(super) dataset: Arc<Dataset>,
-    pub(super) reader: FragmentReader,
+    dataset: Arc<Dataset>,
+    reader: FragmentReader,
     /// The planned ranges, sorted.
-    pub(super) ranges: Vec<Range<u64>>,
-    pub(super) batch_size: u32,
-    pub(super) batch_size_bytes: Option<u64>,
-    pub(super) physical_filter: Option<Arc<dyn PhysicalExpr>>,
-    pub(super) schemas: Arc<FragmentReadSchemas>,
+    ranges: Vec<Range<u64>>,
+    batch_size: u32,
+    batch_size_bytes: Option<u64>,
+    physical_filter: Option<Arc<dyn PhysicalExpr>>,
+    schemas: Arc<FragmentReadSchemas>,
     /// Physical offsets selected before coalescing reads across small holes;
     /// other rows in the ranges are dropped from each batch.
-    pub(super) selected_offsets: Option<Arc<RoaringBitmap>>,
+    selected_offsets: Option<Arc<RoaringBitmap>>,
     /// Whether `_rowaddr` was read only to apply `selected_offsets`.
-    pub(super) drop_row_addr: bool,
-    pub(super) fragment_id: usize,
-    pub(super) fragment_id_column: Option<FragmentIdColumn>,
-    pub(super) materialization_context: Arc<BlobMaterializationContext>,
-    pub(super) global_metrics: Arc<FilteredReadGlobalMetrics>,
-    pub(super) fragment_counted: Arc<AtomicBool>,
-    pub(super) range_tracker: Arc<Mutex<RangeMetricsTracker>>,
+    drop_row_addr: bool,
+    fragment_id: usize,
+    fragment_id_column: Option<FragmentIdColumn>,
+    materialization_context: Arc<BlobMaterializationContext>,
+    global_metrics: Arc<FilteredReadGlobalMetrics>,
+    fragment_counted: Arc<AtomicBool>,
+    range_tracker: Arc<Mutex<RangeMetricsTracker>>,
     /// Stop reading the fragment after this many rows.
-    pub(super) soft_limit: Option<u64>,
+    soft_limit: Option<u64>,
     /// Rows read so far, across all units.
-    pub(super) rows_read: Arc<AtomicUsize>,
+    rows_read: Arc<AtomicUsize>,
 }
 
 impl OpenedFragmentRead {
@@ -41,6 +122,22 @@ impl OpenedFragmentRead {
 
     pub(super) async fn plan_units(&self, unit_size: &UnitSize) -> Result<Vec<ReadUnit>> {
         read_budget::plan_units(&self.reader, &self.ranges, self.batch_size, unit_size).await
+    }
+
+    /// The rows and estimate of all of the planned ranges.
+    pub(super) async fn estimate_all(&self) -> Result<(u64, ReadEstimate)> {
+        let estimate = self
+            .reader
+            .estimate_read(self.ranges.clone().into())
+            .await?;
+        Ok((read_budget::range_rows(&self.ranges), estimate))
+    }
+
+    pub(super) async fn read_all(
+        &self,
+        unit_budget: Option<Arc<UnitBudget>>,
+    ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
+        self.read_ranges(self.ranges.clone(), unit_budget).await
     }
 
     pub(super) async fn read_ranges(

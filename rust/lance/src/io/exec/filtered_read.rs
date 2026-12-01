@@ -6,8 +6,7 @@ mod read_schemas;
 mod row_stream;
 
 use budgeted::SharedUnits;
-pub(crate) use budgeted::io_buffer_size;
-use opened_fragment::OpenedFragmentRead;
+use opened_fragment::{FragmentOpener, OpenedFragmentRead};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
@@ -468,6 +467,21 @@ pub enum FilteredReadThreadingMode {
     MultiplePartitions(usize),
 }
 
+/// The I/O buffer of a read: the explicit option, else none under a
+/// session read memory limit, else the env override; `None` means max
+/// bandwidth. The limit's admissions already count the bytes a read has
+/// in flight, so a per-scan buffer would only hold back read-ahead the
+/// limit allows.
+pub(crate) fn io_buffer_size(dataset: &Dataset, options: &FilteredReadOptions) -> Option<u64> {
+    options.io_buffer_size_bytes.or_else(|| {
+        if dataset.session.read_budget().is_some() {
+            Some(0)
+        } else {
+            get_default_io_buffer_size_override()
+        }
+    })
+}
+
 /// The stream of filtered rows that satisfies the FilteredReadExec node
 ///
 /// This represents a scan of a Lance dataset.  Upon creation of the stream we will
@@ -760,41 +774,25 @@ impl FilteredReadStream {
             }
         }
 
-        let limit = scan_range_after_filter.as_ref().map(|r| r.end);
+        let opener = FragmentOpener {
+            dataset,
+            global_metrics: global_metrics.clone(),
+            soft_limit: scan_range_after_filter.as_ref().map(|r| r.end),
+            materialization_context,
+        };
         let (task_stream, budgeted_units) = match scan_budget {
             Some(scan_budget) => Self::budgeted_streams(
-                dataset,
+                opener,
                 scoped_fragments,
-                global_metrics.clone(),
-                limit,
-                materialization_context,
                 fragment_readahead,
                 threading_mode,
                 scan_budget,
             ),
             None => {
-                let global_metrics_clone = global_metrics.clone();
-
                 let fragment_streams = futures::stream::iter(scoped_fragments)
-                    .map({
-                        let scan_range_after_filter = scan_range_after_filter.clone();
-                        move |scoped_fragment| {
-                            let metrics = global_metrics_clone.clone();
-                            let limit = scan_range_after_filter.as_ref().map(|r| r.end);
-                            let dataset = dataset.clone();
-                            let materialization_context = materialization_context.clone();
-                            SpawnedTask::spawn(
-                                Self::read_fragment(
-                                    dataset,
-                                    scoped_fragment,
-                                    metrics,
-                                    limit,
-                                    materialization_context,
-                                )
-                                .in_current_span(),
-                            )
+                    .map(move |scoped_fragment| {
+                        SpawnedTask::spawn(opener.clone().read(scoped_fragment).in_current_span())
                             .map(|thread_result| thread_result.unwrap())
-                        }
                     })
                     .buffered(fragment_readahead);
                 (fragment_streams.try_flatten().boxed(), None)
@@ -1848,90 +1846,6 @@ impl FilteredReadStream {
                 Box::pin(RecordBatchStreamAdapter::new(output_schema, batch_stream))
             }
         }
-    }
-
-    // Reads a single fragment into a stream of batch tasks
-    #[instrument(name = "read_fragment", level = "debug", skip_all)]
-    async fn read_fragment(
-        dataset: Arc<Dataset>,
-        fragment_read_task: ScopedFragmentRead,
-        global_metrics: Arc<FilteredReadGlobalMetrics>,
-        fragment_soft_limit: Option<u64>,
-        materialization_context: Arc<BlobMaterializationContext>,
-    ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
-        let fragment = Self::open_fragment(
-            dataset,
-            fragment_read_task,
-            global_metrics,
-            fragment_soft_limit,
-            materialization_context,
-        )
-        .await?;
-        let ranges = fragment.ranges.clone();
-        fragment.read_ranges(ranges, None).await
-    }
-
-    #[instrument(name = "open_fragment", level = "debug", skip_all)]
-    async fn open_fragment(
-        dataset: Arc<Dataset>,
-        mut fragment_read_task: ScopedFragmentRead,
-        global_metrics: Arc<FilteredReadGlobalMetrics>,
-        fragment_soft_limit: Option<u64>,
-        materialization_context: Arc<BlobMaterializationContext>,
-    ) -> Result<Arc<OpenedFragmentRead>> {
-        let batch_size_bytes = fragment_read_task
-            .file_reader_options
-            .as_ref()
-            .and_then(|o| o.batch_size_bytes);
-        let schemas = fragment_read_task.schemas.clone();
-        let selected_offsets = fragment_read_task.selected_offsets.take();
-        let drop_row_addr =
-            !fragment_read_task.read_projection.with_row_addr && !schemas.has_blob_v2_binary;
-        let mut frag_read_config = fragment_read_task.frag_read_config();
-        if selected_offsets.is_some() {
-            frag_read_config = frag_read_config.with_row_address(true);
-        }
-        let mut reader = fragment_read_task
-            .fragment
-            .open_with_open_cache(
-                schemas.read_schema.as_ref(),
-                frag_read_config,
-                &schemas.open_cache,
-            )
-            .await?;
-
-        if fragment_read_task.with_deleted_rows {
-            reader.with_make_deletions_null();
-        }
-
-        // The reader expects sorted ranges and it may be possible to get non-sorted ranges if
-        // the row ids are not contiguous
-        fragment_read_task.ranges.sort_by_key(|r| r.start);
-
-        Ok(Arc::new(OpenedFragmentRead {
-            dataset,
-            reader,
-            range_tracker: Arc::new(Mutex::new(RangeMetricsTracker::new(
-                fragment_read_task.ranges.clone(),
-            ))),
-            ranges: fragment_read_task.ranges,
-            batch_size: fragment_read_task.batch_size,
-            batch_size_bytes,
-            physical_filter: fragment_read_task.physical_filter,
-            schemas,
-            selected_offsets,
-            drop_row_addr,
-            fragment_id: fragment_read_task.fragment.id(),
-            fragment_id_column: fragment_read_task.fragment_id_column,
-            materialization_context,
-            global_metrics,
-            // We are going to count the fragment as scanned on the first batch we
-            // read. This might miss empty fragments, but we assume that wouldn't be
-            // used in the scan anyways.
-            fragment_counted: Arc::new(AtomicBool::new(false)),
-            soft_limit: fragment_soft_limit,
-            rows_read: Arc::new(AtomicUsize::new(0)),
-        }))
     }
 
     fn wrap_with_filter(

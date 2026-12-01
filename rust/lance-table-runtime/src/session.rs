@@ -147,7 +147,6 @@ impl TableSession {
         self
     }
 
-    /// The policy for external blob descriptors without a registered base.
     /// Bounds the memory that reads of this session's tables hold.
     pub fn with_read_budget(mut self, budget: Arc<ReadMemoryBudget>) -> Self {
         self.read_budget = Some(budget);
@@ -159,6 +158,7 @@ impl TableSession {
         self.read_budget.as_ref()
     }
 
+    /// The policy for external blob descriptors without a registered base.
     pub fn unregistered_external_blob_policy(&self) -> UnregisteredExternalBlobPolicy {
         self.unregistered_external_blob_policy
     }

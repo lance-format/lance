@@ -481,9 +481,11 @@ impl TakeStream {
         }
         let mut output = Vec::with_capacity(taken.len());
         let mut offset = 0;
+        let blob_context = self
+            .materialize_blob_v2_binary
+            .then(|| BlobMaterializationContext::new(None, None));
         for mut new_data in taken {
-            if self.materialize_blob_v2_binary {
-                let context = BlobMaterializationContext::new(None, None);
+            if let Some(context) = &blob_context {
                 // Each part's payloads wait on their own reader, so a part never
                 // waits for the payloads of an earlier one it still holds.
                 let payloads = unit_budget
@@ -494,7 +496,7 @@ impl TakeStream {
                         &self.dataset,
                         self.fields_to_take.as_ref(),
                         new_data,
-                        &context,
+                        context,
                         context.admission(payloads),
                     )
                     .await?

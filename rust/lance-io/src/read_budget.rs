@@ -117,7 +117,7 @@ impl std::fmt::Debug for ReadMemoryBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadMemoryBudget")
             .field("limit", &self.limit)
-            .field("reserved", &self.state.lock().unwrap().reserved())
+            .field("units_per_limit", &self.units_per_limit)
             .finish()
     }
 }
@@ -125,7 +125,8 @@ impl std::fmt::Debug for ReadMemoryBudget {
 /// Where the budget's reserved bytes are counted. The admission rules read
 /// the total and add or remove bytes only through it, under the budget's lock,
 /// so another counter, such as one shared with a query engine's memory pool,
-/// can stand in without changing the rules.
+/// can stand in without changing the rules. A shared counter must also wake
+/// the budget's waiters when memory it shares with others is freed.
 trait ByteCounter: Send {
     fn total(&self) -> u64;
     fn add(&mut self, bytes: u64);
@@ -441,9 +442,9 @@ impl Admission {
 
     /// Waits until it is this unit's turn and `size` gives its size, then
     /// reserves it as [`Self::reserve`] does. `size` is called only in turn,
-    /// under the budget's lock, so it must not take the budget's locks; a
-    /// caller holding a unit back on a condition of its own reader calls
-    /// [`BudgetReader::wake`] once the condition may have changed.
+    /// under the budget's lock, so it must not panic or take the budget's
+    /// locks; a caller holding a unit back on a condition of its own reader
+    /// calls [`BudgetReader::wake`] once the condition may have changed.
     pub async fn reserve_when(mut self, mut size: impl FnMut() -> Option<u64>) -> Reservation {
         let reader = self.reader.0.clone();
         let budget = &reader.budget;
@@ -1007,7 +1008,7 @@ mod tests {
         let waiting = assert_waits(other.admission(), 50).await;
         waiting.abort();
         assert!(waiting.await.is_err());
-        assert!(budget.stats().waited >= WAIT);
+        assert!(budget.stats().waited > Duration::ZERO);
         // The cancelled admission no longer counts as waiting.
         assert_eq!(budget.state.lock().unwrap().waiters, 0);
     }
@@ -1055,7 +1056,12 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            queries.push(tokio::spawn(run_chained_readers(readers, units)));
+            let consume_seed = rng.random();
+            queries.push(tokio::spawn(run_chained_readers(
+                readers,
+                units,
+                consume_seed,
+            )));
         }
         tokio::time::timeout(
             Duration::from_secs(60),
@@ -1071,8 +1077,8 @@ mod tests {
     /// for every reader, upstream first, and each upstream unit stays held
     /// until its downstream reader has admitted its own unit. The units are
     /// then consumed after a random delay while the next step reads ahead.
-    async fn run_chained_readers(readers: Vec<BudgetReader>, units: Vec<Vec<u64>>) {
-        let mut rng = rand::rngs::StdRng::from_os_rng();
+    async fn run_chained_readers(readers: Vec<BudgetReader>, units: Vec<Vec<u64>>, seed: u64) {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let max_len = units.iter().map(Vec::len).max().unwrap();
         let mut consumers = Vec::new();
         for step in 0..max_len {

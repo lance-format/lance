@@ -165,12 +165,17 @@ impl RowStreamRead {
         };
         let batches = if let Some(rows) = fixed_row_limit.filter(|&rows| rows < batch_target_rows) {
             StrictBatchSizeStream::new(input, rows).left_stream()
+        } else if self.scan_budget.is_none() {
+            coalesce_batches(input, batch_target_rows)
+                .left_stream()
+                .right_stream()
         } else {
             let this = self.clone();
             futures::stream::once(async move {
                 coalesce_batches(input, this.budgeted_batch_rows(batch_target_rows).await)
             })
             .flatten()
+            .right_stream()
             .right_stream()
         };
         let batches = if self.source.read_options.unordered_row_stream

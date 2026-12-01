@@ -2849,6 +2849,7 @@ fn leaf_columns(
 fn fixed_width(data_type: &DataType) -> Option<f64> {
     match data_type {
         DataType::Boolean => Some(0.125),
+        DataType::FixedSizeBinary(width) => Some(*width as f64),
         DataType::FixedSizeList(item, size) => {
             fixed_width(item.data_type()).map(|width| width * *size as f64)
         }
@@ -4192,6 +4193,7 @@ mod tests {
             .col("constant", array::fill::<arrow_array::types::Int64Type>(7))
             .col("vector", array::rand_vec::<Float32Type>(8.into()))
             .col("flag", array::cycle::<Int8Type>(vec![0, 1]))
+            .col("digest", array::rand_fsb(16))
             .col("text", array::rand_utf8(16.into(), false))
             .into_reader_rows(RowCount::from(ROWS), BatchCount::from(1));
         write_lance_file(data, &fs, version, FileWriterOptions::default()).await;
@@ -4206,7 +4208,7 @@ mod tests {
                 .estimate_read(std::slice::from_ref(&rows), None)
                 .await
                 .unwrap();
-            let fixed = (rows.end - rows.start) * (8 + 8 * 4 + 1);
+            let fixed = (rows.end - rows.start) * (8 + 8 * 4 + 1 + 16);
             assert_eq!(
                 estimate.decoded_bytes - estimate.unknown_bytes,
                 fixed,

@@ -44,8 +44,13 @@ pub struct ReadUnit {
 
 impl ReadUnit {
     pub fn rows(&self) -> u64 {
-        self.ranges.iter().map(|r| r.end - r.start).sum()
+        range_rows(&self.ranges)
     }
+}
+
+/// The rows, or bytes, that `ranges` cover.
+pub fn range_rows(ranges: &[Range<u64>]) -> u64 {
+    ranges.iter().map(|range| range.end - range.start).sum()
 }
 
 /// Splits sorted `ranges` into consecutive groups of `rows_per_unit` rows (the
@@ -82,7 +87,7 @@ pub async fn plan_units(
     unit_size: &UnitSize,
 ) -> Result<Vec<ReadUnit>> {
     let estimate = reader.estimate_read(ranges.to_vec().into()).await?;
-    let rows: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+    let rows = range_rows(ranges);
     let batch_size = (batch_size as u64).max(1);
     let units = (unit_size.memory(estimate) / unit_size.unit_bytes as f64).ceil();
     let rows_per_unit = rows.div_ceil((units as u64).max(1));
@@ -178,8 +183,8 @@ impl DecodedSize {
 
     /// What to reserve for `estimate`'s decoded data. Until a batch is
     /// decoded, the assumed ratio may raise it only up to `unit_bytes` in
-    /// all, so a unit larger than a unit, such as a take's whole batch, does
-    /// not reserve several times its size.
+    /// all, so a read larger than one unit, such as a take's whole batch,
+    /// does not reserve several times its size.
     fn decoded(&self, estimate: ReadEstimate, unit_bytes: u64) -> u64 {
         if self.learned().is_some() {
             return self.expected(estimate).round() as u64;
@@ -225,7 +230,7 @@ fn known_decoded(estimate: ReadEstimate) -> f64 {
 /// back, and its consumer reads it first.
 #[derive(Debug, Default)]
 struct StartGate {
-    probing: Mutex<bool>,
+    probing: AtomicBool,
 }
 
 /// The unit a [`StartGate`] let through to be measured. Opens the gate for
@@ -239,7 +244,7 @@ struct GateProbe {
 
 impl Drop for GateProbe {
     fn drop(&mut self) {
-        *self.gate.probing.lock().unwrap() = false;
+        self.gate.probing.store(false, Ordering::Release);
         self.reader.wake();
     }
 }
@@ -346,25 +351,24 @@ impl UnitAdmission {
     /// Waits until `rows` loading `estimate` may be read and reserves their
     /// pages and decoded data, which are in memory at once.
     pub async fn reserve(self, rows: u64, estimate: ReadEstimate) -> Arc<UnitBudget> {
-        let probe = Mutex::new(None);
+        let mut probe = None;
         let reservation = {
             let _waiting = self.wait_time.timer();
             let (decoded, gate, reader) = (&self.decoded, &self.gate, &self.reader);
             self.admission
                 .reserve_when(|| {
-                    if estimate.unknown_bytes > 0 && !decoded.measured() {
-                        let mut probe = probe.lock().unwrap();
-                        if probe.is_none() {
-                            let mut probing = gate.probing.lock().unwrap();
-                            if *probing {
-                                return None;
-                            }
-                            *probing = true;
-                            *probe = Some(GateProbe {
-                                gate: gate.clone(),
-                                reader: reader.clone(),
-                            });
+                    if estimate.unknown_bytes > 0 && !decoded.measured() && probe.is_none() {
+                        if gate
+                            .probing
+                            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                            .is_err()
+                        {
+                            return None;
                         }
+                        probe = Some(GateProbe {
+                            gate: gate.clone(),
+                            reader: reader.clone(),
+                        });
                     }
                     // Sized in turn, so a unit admitted once the scan has
                     // measured a batch reserves the measured size.
@@ -372,7 +376,6 @@ impl UnitAdmission {
                 })
                 .await
         };
-        let probe = probe.into_inner().unwrap();
         Arc::new(UnitBudget {
             reservation,
             reader: self.reader,
@@ -492,7 +495,7 @@ impl IoStatsRecorder for UnitBudget {
     /// first batch has measured it. Never waits: the requests are already
     /// submitted.
     fn record_request(&self, ranges: &[Range<u64>]) {
-        let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        let bytes = range_rows(ranges);
         let mut loaded = self.loaded.lock().unwrap();
         loaded.requested += bytes;
         let extra = loaded.requested.saturating_sub(loaded.reserved_pages);

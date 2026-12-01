@@ -26,6 +26,7 @@ use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_OFFSET, Result};
 use lance_io::read_budget::{QueryId, ReadMemoryBudget, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_select::bitmap_to_ranges;
 use lance_table::rowids::compute_row_offset_array;
 
 use crate::rowids::resolve_take_row_ids;
@@ -366,7 +367,12 @@ impl Table {
                 .open_with_io_stats(&schema, config, io_stats)
                 .await?;
             let range = first.row_offset() as u64..last.row_offset() as u64 + 1;
-            let _charge = self.charge_read(&reader, vec![range.clone()]).await?;
+            let _charge = charge_read(
+                self.state.session.read_budget(),
+                &reader,
+                vec![range.clone()],
+            )
+            .await?;
             return reader
                 .read_range_as_batch(range.start as usize..range.end as usize)
                 .await;
@@ -481,19 +487,9 @@ impl Table {
     }
 }
 
-impl Table {
-    /// Charges what reading `ranges` with `reader` loads to the session's read
-    /// memory budget, without waiting: a take's caller may hold a paused scan
-    /// whose memory only it can release.
-    async fn charge_read(
-        &self,
-        reader: &FragmentReader,
-        ranges: Vec<Range<u64>>,
-    ) -> Result<Option<Reservation>> {
-        charge_read(self.state.session.read_budget(), reader, ranges).await
-    }
-}
-
+/// Charges what reading `ranges` with `reader` loads to the session's read
+/// memory budget, without waiting: a take's caller may hold a paused scan
+/// whose memory only it can release.
 async fn charge_read(
     read_budget: Option<&Arc<ReadMemoryBudget>>,
     reader: &FragmentReader,
@@ -510,20 +506,6 @@ async fn charge_read(
     ))
 }
 
-/// The sorted, deduplicated `offsets` as ranges of consecutive rows.
-fn offset_ranges(offsets: &[u32]) -> Vec<Range<u64>> {
-    let mut ranges: Vec<Range<u64>> = Vec::new();
-    for &offset in offsets {
-        let offset = offset as u64;
-        match ranges.last_mut() {
-            Some(range) if range.end == offset => range.end += 1,
-            Some(range) if range.end > offset => {}
-            _ => ranges.push(offset..offset + 1),
-        }
-    }
-    ranges
-}
-
 // Spell out the Send bound for callers buffering reads across fragments.
 #[allow(clippy::manual_async_fn)]
 fn read_fragment(
@@ -538,7 +520,12 @@ fn read_fragment(
         let reader = fragment
             .open_with_io_stats(&schema, config, io_stats)
             .await?;
-        let charge = charge_read(read_budget.as_ref(), &reader, offset_ranges(&offsets)).await?;
+        let charge = charge_read(
+            read_budget.as_ref(),
+            &reader,
+            bitmap_to_ranges(&offsets.iter().copied().collect()),
+        )
+        .await?;
         Ok((reader.take_rows(&offsets).await?, charge))
     }
 }

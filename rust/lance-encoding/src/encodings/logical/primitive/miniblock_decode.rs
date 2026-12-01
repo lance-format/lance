@@ -1571,8 +1571,7 @@ pub struct MiniBlockScheduler {
     pub(super) structural_projection: Option<StructuralProjection>,
     structural_cache: Option<Arc<LanceCache>>,
     // These come from the protobuf
-    pub(super) buffer_offsets_and_sizes: Vec<(u64, u64)>,
-    buffers: MiniBlockBuffers,
+    pub(super) buffers: MiniBlockBuffers,
     priority: u64,
     items_in_page: u64,
     repetition_index_depth: u16,
@@ -1674,7 +1673,6 @@ impl MiniBlockScheduler {
         };
 
         Ok(Self {
-            buffer_offsets_and_sizes: buffer_offsets_and_sizes.to_vec(),
             buffers,
             structural_projection: None,
             structural_cache: None,
