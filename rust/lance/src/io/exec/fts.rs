@@ -193,6 +193,92 @@ mod tests {
         (Arc::new(dataset), committed, fragment_ids)
     }
 
+    #[tokio::test]
+    async fn external_finite_pool_preserves_mixed_fts_page_and_snapshot() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion_physical_plan::collect;
+
+        let rows = record_batch!(
+            (
+                "text",
+                Utf8,
+                ["lance", "lance document index", "lance lance"]
+            ),
+            ("id", Utf8, ["stored-a", "stored-b", "tail"])
+        )
+        .unwrap();
+        let indexed = rows.slice(0, 2);
+        let tail = rows.slice(2, 1);
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(indexed)], rows.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let params = InvertedIndexParams {
+            covering_columns: vec!["id".into()],
+            ..Default::default()
+        };
+        ds.create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        ds.append(RecordBatchIterator::new([Ok(tail)], rows.schema()), None)
+            .await
+            .unwrap();
+        let mut scan = ds.scan();
+        let query = MatchQuery::new("lance".into()).with_column(Some("text".into()));
+        scan.full_text_search(FullTextSearchQuery::new_query(query.into()))
+            .unwrap()
+            .with_row_id()
+            .project(&["id", "_score"])
+            .unwrap()
+            .limit(Some(3), None)
+            .unwrap();
+        let plan = scan.create_plan().await.unwrap();
+        assert!(
+            scan.explain_plan(false)
+                .await
+                .unwrap()
+                .contains("FtsCoveringExec")
+        );
+        let expected = scan.try_into_batch().await.unwrap();
+        assert_eq!(expected.num_rows(), 3);
+        // The caller supplies a different pool after the scan plan is built.
+        // Advancing the table also makes an accidentally unpinned Take visible.
+        ds.delete("id = 'tail'").await.unwrap();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)))
+            .build_arc()
+            .unwrap();
+        let batches = collect(
+            plan.clone(),
+            Arc::new(TaskContext::default().with_runtime(runtime)),
+        )
+        .await
+        .unwrap();
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+        assert_eq!(actual, expected);
+        fn take_rows(plan: &dyn ExecutionPlan) -> usize {
+            let here = if plan.is::<crate::index::fts_covering::FtsCoveringExec>() {
+                metric_value(plan, "covering_take_rows")
+            } else {
+                0
+            };
+            here + plan
+                .children()
+                .iter()
+                .map(|child| take_rows(child.as_ref()))
+                .sum::<usize>()
+        }
+        assert_eq!(
+            take_rows(plan.as_ref()),
+            3,
+            "the mixed ranked batch must use native Take"
+        );
+    }
+
     async fn create_hybrid_indexed_input_fixture(
         term: &str,
         limit: usize,

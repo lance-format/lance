@@ -1074,7 +1074,14 @@ impl Scanner {
             && self.filter.query_filter.is_none()
             && !filter_plan.expr_filter_plan.has_refine()
         {
-            plan = FtsCoveringExec::plan(self.dataset.clone(), plan, projection, query).await?;
+            plan = FtsCoveringExec::plan(
+                self.dataset.clone(),
+                plan,
+                projection,
+                query,
+                |input, field| self.take(input, field),
+            )
+            .await?;
         }
         // Take remaining columns required for projection
         let page = plan;

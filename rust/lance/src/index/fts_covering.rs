@@ -671,6 +671,7 @@ impl FtsCoveringExec {
         ));
         Self {
             input,
+            fallback,
             payload,
             properties,
             metrics: Arc::default(),
@@ -682,6 +683,7 @@ impl FtsCoveringExec {
         input: Arc<dyn ExecutionPlan>,
         projection: &Projection,
         query: &FullTextSearchQuery,
+        take: impl Fn(Arc<dyn ExecutionPlan>, Projection) -> Result<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if dataset.manifest().reader_feature_flags
             & lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS
@@ -767,7 +769,15 @@ impl FtsCoveringExec {
             return Ok(input);
         };
         for payload in payloads {
-            plan = Arc::new(Self::new(plan, Arc::new(payload)));
+            // Preserve the scanner's format-specific Take and reader options. At
+            // execution its child is the already-ranked batch, never a second search.
+            let placeholder = Arc::new(datafusion_physical_plan::empty::EmptyExec::new(
+                plan.schema(),
+            ));
+            let mut field = Projection::empty(dataset.clone());
+            field.field_ids.insert(payload.id);
+            let fallback = take(placeholder, field)?;
+            plan = Arc::new(Self::new(plan, fallback, Arc::new(payload)));
         }
         Ok(plan)
     }
@@ -808,25 +818,81 @@ impl ExecutionPlan for FtsCoveringExec {
         let [child]: [_; 1] = children.try_into().map_err(|_| {
             datafusion::error::DataFusionError::Internal("FTS payload requires one child".into())
         })?;
-        Ok(Arc::new(Self::new(child, self.payload.clone())))
+        Ok(Arc::new(Self::new(
+            child,
+            self.fallback.clone(),
+            self.payload.clone(),
+        )))
     }
     fn execute(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
-        let pool = context.memory_pool().clone();
-        let source = self.input.execute(partition, context)?;
+        let source = self.input.execute(partition, context.clone())?;
         let schema = self.schema();
         let payload = self.payload.clone();
         let metrics = self.metrics.clone();
-        let stream = source.and_then(move |batch| {
-            let payload = payload.clone();
-            let metrics = metrics.clone();
-            let schema = schema.clone();
-            let pool = pool.clone();
-            async move { Ok(payload.apply(batch, schema, &pool, &metrics).await?) }
-        });
+        let fallback = self.fallback.clone();
+        let stream = source
+            .and_then(move |batch| {
+                let payload = payload.clone();
+                let metrics = metrics.clone();
+                let schema = schema.clone();
+                let context = context.clone();
+                let fallback = fallback.clone();
+                async move {
+                    if let Some(result) = payload
+                        .apply(
+                            batch.clone(),
+                            schema.clone(),
+                            context.memory_pool(),
+                            &metrics,
+                        )
+                        .await?
+                    {
+                        return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                            schema,
+                            stream::once(async { Ok(result) }),
+                        )) as SendableRecordBatchStream);
+                    }
+                    // A finite pool may encounter an unbounded variable-width
+                    // value or a residual. Let ordinary ordered Take stream its
+                    // batches; collecting them here would defeat its byte budget.
+                    let batch_schema = batch.schema();
+                    let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                        &[vec![batch]],
+                        batch_schema,
+                        None,
+                    )?;
+                    let plan = fallback.replace_children(
+                        vec![input],
+                        datafusion_physical_plan::ReplaceChildrenOptions::new(
+                            datafusion_physical_plan::ChildrenPropertiesMode::Recompute,
+                        ),
+                    )?;
+                    let order = schema
+                        .fields()
+                        .iter()
+                        .map(|field| plan.schema().index_of(field.name()))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let taken = plan.execute(0, context)?;
+                    let output_schema = schema.clone();
+                    let stream = taken.map(move |batch| {
+                        let batch = batch?;
+                        let columns = order
+                            .iter()
+                            .map(|&index| batch.column(index).clone())
+                            .collect();
+                        let result = RecordBatch::try_new(output_schema.clone(), columns)?;
+                        metrics.take_rows.add(result.num_rows());
+                        Ok(result)
+                    });
+                    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+                        as SendableRecordBatchStream)
+                }
+            })
+            .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             stream,
