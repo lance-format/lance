@@ -54,6 +54,7 @@ pub use scan_statistics::{
     IndexScanIvfStatistics, IndexScanScalarStatistics, IndexScanSegmentStatistics,
     IndexScanStatistics, IndexScanStatisticsOptions, IndexTermStatistics,
 };
+pub use vector::hnsw_statistics::{IndexScanHnswPartitionStatistics, IndexScanHnswStatistics};
 
 /// Register a statically linked scalar index plugin before using any datasets.
 ///

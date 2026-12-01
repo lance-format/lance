@@ -47,6 +47,7 @@ use super::statistics::empty_fragment_bitmap_has_unknown_coverage;
 use super::vector::details::{
     decode_vector_details, decoded_vector_index_type, recorded_vector_metric, vector_details_value,
 };
+use super::vector::hnsw_statistics::{IndexScanHnswStatistics, inspect_hnsw};
 use super::vector::ivf::IVFIndex;
 use super::vector::utils::infer_vector_element_type;
 use crate::{Dataset, Error, Result};
@@ -68,6 +69,7 @@ pub struct IndexScanStatisticsOptions {
     resolve_data_file_sizes: bool,
     include_scalar_stats: bool,
     include_fts_stats: bool,
+    include_hnsw_stats: bool,
 }
 
 impl IndexScanStatisticsOptions {
@@ -99,6 +101,15 @@ impl IndexScanStatisticsOptions {
     /// length metadata for physical corpus statistics.
     pub fn with_fts_stats(mut self, include_fts_stats: bool) -> Self {
         self.include_fts_stats = include_fts_stats;
+        self
+    }
+
+    /// Read graph metadata from the root file of supported IVF-HNSW segments.
+    ///
+    /// This reads file and partition metadata without opening graph partitions
+    /// or resolving query coverage.
+    pub fn with_hnsw_stats(mut self, include_hnsw_stats: bool) -> Self {
+        self.include_hnsw_stats = include_hnsw_stats;
         self
     }
 }
@@ -208,6 +219,8 @@ pub struct IndexScanSegmentStatistics {
     pub fts: Option<IndexScanFtsStatistics>,
     /// Physical IVF layout, when requested and available.
     pub ivf: Option<IndexScanIvfStatistics>,
+    /// Physical HNSW graph summaries, when requested and available.
+    pub hnsw: Option<IndexScanHnswStatistics>,
 }
 
 /// Physical entry counts from a materialized IVF segment.
@@ -234,11 +247,13 @@ impl Dataset {
     /// that store stable row IDs also remains unavailable in detailed mode.
     /// [IndexScanStatisticsOptions::with_segment_stats] permits additional
     /// query-visible metadata and index reads, including partition reads to
-    /// verify legacy vector coverage. Both modes are read-only. Each data
-    /// byte total counts a file once by storage base and path.
+    /// verify legacy vector coverage. Inspection is read-only. Each data byte
+    /// total counts a file once by storage base and path.
     /// [IndexScanStatisticsOptions::with_data_file_size_resolution] permits HEAD
     /// requests for missing sizes. Scalar and FTS inspection read only the
     /// auxiliary files described by their options and preserve coverage semantics.
+    /// [IndexScanStatisticsOptions::with_hnsw_stats] independently permits
+    /// reading the root graph index file's metadata.
     /// JSON details include `target_index_type` and, when recorded,
     /// `target_index_version` for each resolved wrapper.
     ///
@@ -424,8 +439,23 @@ impl Dataset {
             &context,
         )
         .await?;
-        for segment in &mut stats.segments {
+        for (stored, segment) in segments.iter().copied().zip(&mut stats.segments) {
             segment.ivf = layouts.remove(&segment.uuid);
+            if options.include_hnsw_stats
+                && matches!(
+                    segment.index_type.as_deref(),
+                    Some("IVF_HNSW_FLAT" | "IVF_HNSW_PQ" | "IVF_HNSW_SQ" | "IVF_HNSW_RQ")
+                )
+                && index_is_usable(stored)
+                && !is_definition_only_segment(stored)
+            {
+                segment.hnsw = inspect_hnsw(self, stored).await.map_err(|error| {
+                    Error::index(format!(
+                        "{context}, segment {}, {INDEX_FILE_NAME}: {error}",
+                        stored.uuid
+                    ))
+                })?;
+            }
         }
         if options.include_scalar_stats || options.include_fts_stats {
             collect_physical_statistics(self, segments, options, &mut stats, &context).await?;
@@ -696,6 +726,7 @@ async fn collect_manifest_statistics(
             scalar: None,
             fts: None,
             ivf: None,
+            hnsw: None,
         });
     }
 

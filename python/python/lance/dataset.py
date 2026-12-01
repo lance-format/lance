@@ -536,6 +536,7 @@ class LanceDataset(pa.dataset.Dataset):
         resolve_data_file_sizes: bool = False,
         include_scalar_stats: bool = False,
         include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
     ) -> IndexScanStatistics:
         """Inspect a named data index at this dataset version.
 
@@ -558,6 +559,10 @@ class LanceDataset(pa.dataset.Dataset):
         footers, token dictionaries, and posting length metadata for physical
         FTS corpus statistics. These flags preserve the default coverage
         inspection. Stored entries may refer to stale or deleted rows.
+
+        Set ``include_hnsw_stats=True`` to read stored graph summaries from
+        supported IVF-HNSW root files. This does not open graph partitions
+        or enable coverage verification.
         JSON details report ``target_index_type`` and include
         ``target_index_version`` when the wrapper recorded a version.
 
@@ -578,6 +583,7 @@ class LanceDataset(pa.dataset.Dataset):
             resolve_data_file_sizes=resolve_data_file_sizes,
             include_scalar_stats=include_scalar_stats,
             include_fts_stats=include_fts_stats,
+            include_hnsw_stats=include_hnsw_stats,
         )
 
     def index_scan_statistics_many(
@@ -588,6 +594,7 @@ class LanceDataset(pa.dataset.Dataset):
         resolve_data_file_sizes: bool = False,
         include_scalar_stats: bool = False,
         include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
     ) -> list[IndexScanStatistics]:
         """Inspect named indices at this version in input order.
 
@@ -601,6 +608,7 @@ class LanceDataset(pa.dataset.Dataset):
             resolve_data_file_sizes=resolve_data_file_sizes,
             include_scalar_stats=include_scalar_stats,
             include_fts_stats=include_fts_stats,
+            include_hnsw_stats=include_hnsw_stats,
         )
 
     def index_term_statistics(

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -13,9 +14,9 @@ use lance::index::vector::ivf::builder::write_vector_storage;
 use lance::index::vector::pq::build_pq_model_in_fragments;
 use lance::index::{
     DatasetIndexExt, IndexScanCoverage, IndexScanEntryCount, IndexScanEntryUnit,
-    IndexScanFtsStatistics, IndexScanIvfStatistics, IndexScanScalarStatistics,
-    IndexScanSegmentStatistics, IndexScanStatistics, IndexSegment, IndexTermStatistics,
-    IntoIndexSegment,
+    IndexScanFtsStatistics, IndexScanHnswStatistics, IndexScanIvfStatistics,
+    IndexScanScalarStatistics, IndexScanSegmentStatistics, IndexScanStatistics, IndexSegment,
+    IndexTermStatistics, IntoIndexSegment,
 };
 use lance::io::ObjectStore;
 use lance_index::progress::NoopIndexBuildProgress;
@@ -930,6 +931,7 @@ struct PyIndexScanSegmentStatistics {
     index_entry_count: Option<PyIndexScanEntryCount>,
     scalar: Option<PyIndexScanScalarStatistics>,
     fts: Option<PyIndexScanFtsStatistics>,
+    hnsw: Option<PyIndexScanHnswStatistics>,
 }
 
 impl From<IndexScanSegmentStatistics> for PyIndexScanSegmentStatistics {
@@ -951,8 +953,58 @@ impl From<IndexScanSegmentStatistics> for PyIndexScanSegmentStatistics {
             index_entry_count: segment.index_entry_count.map(Into::into),
             scalar: segment.scalar.map(PyIndexScanScalarStatistics),
             fts: segment.fts.map(Into::into),
+            hnsw: segment.hnsw.map(Into::into),
         }
     }
+}
+
+/// Physical HNSW graph summaries keyed by IVF partition ID.
+#[pyclass(
+    name = "IndexScanHnswStatistics",
+    module = "lance.indices",
+    frozen,
+    get_all,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+struct PyIndexScanHnswStatistics {
+    partitions: BTreeMap<u32, PyIndexScanHnswPartitionStatistics>,
+}
+
+impl From<IndexScanHnswStatistics> for PyIndexScanHnswStatistics {
+    fn from(stats: IndexScanHnswStatistics) -> Self {
+        Self {
+            partitions: stats
+                .partitions
+                .into_iter()
+                .map(|(id, graph)| {
+                    (
+                        id,
+                        PyIndexScanHnswPartitionStatistics {
+                            num_nodes: graph.num_nodes,
+                            num_levels: graph.num_levels,
+                            max_level: graph.max_level,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Physical counts from a partition's HNSW graph.
+#[pyclass(
+    name = "IndexScanHnswPartitionStatistics",
+    module = "lance.indices",
+    frozen,
+    get_all,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+struct PyIndexScanHnswPartitionStatistics {
+    num_nodes: u64,
+    num_levels: u64,
+    max_level: Option<u64>,
 }
 
 /// Stored vector entry counts in partition-ID order.
@@ -1161,6 +1213,8 @@ pub fn register_indices(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     indices.add_class::<PyIndexScanScalarStatistics>()?;
     indices.add_class::<PyIndexScanFtsStatistics>()?;
     indices.add_class::<PyIndexTermStatistics>()?;
+    indices.add_class::<PyIndexScanHnswStatistics>()?;
+    indices.add_class::<PyIndexScanHnswPartitionStatistics>()?;
     indices.add_class::<PyIndexSegmentDescription>()?;
     indices.add_wrapped(wrap_pyfunction!(get_ivf_model))?;
     m.add_submodule(&indices)?;

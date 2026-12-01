@@ -4125,3 +4125,197 @@ async fn test_index_term_statistics_unknown_contributor_and_invalid_family() {
     );
     assert!(corpus.segments[1].fts.is_none());
 }
+
+#[tokio::test]
+async fn test_index_scan_statistics_hnsw_metadata_only() {
+    let dir = TempStrDir::default();
+    let mut values = [1.0_f32, 0.0].repeat(32);
+    values.extend([0.0, 1.0]);
+    let vectors = FixedSizeListArray::try_new_from_values(Float32Array::from(values), 2).unwrap();
+    let batch = RecordBatch::try_from_iter([("vector", Arc::new(vectors) as _)]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 16,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0]),
+            2,
+        )
+        .unwrap(),
+    );
+    let params = VectorIndexParams::ivf_hnsw(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(3, centroids).unwrap(),
+        HnswBuildParams::default().num_edges(4).ef_construction(16),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::IvfHnswFlat, None, &params, false)
+        .await
+        .unwrap();
+    let (tracked, requests) = observe_scan_requests(&dataset);
+    let options = IndexScanStatisticsOptions::default();
+    let default = tracked
+        .index_scan_statistics("vector_idx", options)
+        .await
+        .unwrap();
+    assert!(default.segments[0].hnsw.is_none());
+    assert_only_manifest_requests(&tracked, &requests);
+    requests.lock().unwrap().clear();
+
+    let options = options.with_hnsw_stats(true);
+    let stats = tracked
+        .index_scan_statistics("vector_idx", options)
+        .await
+        .unwrap();
+    let segment = &stats.segments[0];
+    assert!(segment.ivf.is_none());
+    assert_eq!(
+        segment.covered_fragment_ids,
+        default.segments[0].covered_fragment_ids
+    );
+    let partitions = &segment.hnsw.as_ref().unwrap().partitions;
+    assert_eq!(partitions.keys().copied().collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(
+        partitions
+            .values()
+            .map(|part| part.num_nodes)
+            .collect::<Vec<_>>(),
+        [32, 1, 0]
+    );
+    assert!(partitions[&0].num_levels > 1);
+    assert_eq!(
+        partitions[&0].max_level,
+        Some(partitions[&0].num_levels - 1)
+    );
+    assert_eq!(partitions[&2].num_levels, 0);
+    assert_eq!(partitions[&2].max_level, None);
+    {
+        let touched = requests.lock().unwrap();
+        assert!(
+            touched
+                .iter()
+                .any(|(_, path)| path.filename() == Some("index.idx"))
+        );
+        assert!(
+            touched.iter().all(|(method, path)| {
+                matches!(method.as_str(), "get_opts" | "get_ranges")
+                    && (path == &tracked.manifest_location().path
+                        || path.filename() == Some("index.idx"))
+            }),
+            "{touched:?}"
+        );
+    }
+    let detailed = tracked
+        .index_scan_statistics("vector_idx", options.with_segment_stats(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        detailed.segments[0]
+            .ivf
+            .as_ref()
+            .unwrap()
+            .partition_entry_counts,
+        [32, 1, 0]
+    );
+    assert_eq!(
+        detailed.segments[0].hnsw.as_ref().unwrap().partitions[&0].num_nodes,
+        32
+    );
+}
+
+#[rstest]
+#[case::v0_18_2("v0.18.2/ivf_hnsw_pq")]
+#[case::v0_24_1("v0.24.1/ivf_hnsw_pq")]
+#[tokio::test]
+async fn test_index_scan_statistics_hnsw_historical_offsets(#[case] fixture: &str) {
+    let temp = copy_test_data_to_tmp(fixture).unwrap();
+    let mut dataset = Dataset::open(&temp.path_str()).await.unwrap();
+    let original = raw_manifest_indices(&dataset).await;
+    assert_eq!(original.len(), 1);
+    let uuid = original[0].uuid;
+    let row = dataset.take(&[0], dataset.schema().clone()).await.unwrap();
+    let centroid = row["vector"].as_fixed_size_list().clone();
+    let schema = row.schema();
+    dataset
+        .append(RecordBatchIterator::new([Ok(row)], schema), None)
+        .await
+        .unwrap();
+
+    let defaults = IndexScanStatisticsOptions::default();
+    for detailed in [false, true] {
+        let options = defaults.with_segment_stats(detailed);
+        let baseline = dataset
+            .index_scan_statistics("vector_idx", options)
+            .await
+            .unwrap();
+        let stats = dataset
+            .index_scan_statistics("vector_idx", options.with_hnsw_stats(true))
+            .await
+            .unwrap();
+        assert_eq!(stats.segments.len(), 1);
+        let segment = &stats.segments[0];
+        let baseline_segment = &baseline.segments[0];
+        assert_eq!(segment.uuid, uuid);
+        assert_eq!(segment.index_type.as_deref(), Some("IVF_HNSW_PQ"));
+        assert!(segment.hnsw.is_none());
+        assert!(baseline.coverage.is_some());
+        assert_eq!(stats.coverage, baseline.coverage);
+        assert_eq!(
+            segment.covered_fragment_ids,
+            baseline_segment.covered_fragment_ids
+        );
+        assert_eq!(
+            segment.index_entry_count,
+            baseline_segment.index_entry_count
+        );
+        assert_eq!(segment.ivf.is_some(), detailed);
+        assert_eq!(
+            segment.ivf.as_ref().map(|ivf| &ivf.partition_entry_counts),
+            baseline_segment
+                .ivf
+                .as_ref()
+                .map(|ivf| &ivf.partition_entry_counts)
+        );
+    }
+
+    let params = VectorIndexParams::ivf_hnsw(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(1, Arc::new(centroid)).unwrap(),
+        HnswBuildParams::default().num_edges(4).ef_construction(16),
+    );
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::IvfHnswFlat,
+            Some("current_idx".to_owned()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    let batch = dataset
+        .index_scan_statistics_many(
+            &["vector_idx".to_owned(), "current_idx".to_owned()],
+            defaults.with_hnsw_stats(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].index_name, "vector_idx");
+    assert_eq!(batch[0].segments[0].uuid, uuid);
+    assert!(batch[0].segments[0].hnsw.is_none());
+    assert_eq!(batch[1].index_name, "current_idx");
+    let partitions = &batch[1].segments[0].hnsw.as_ref().unwrap().partitions;
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(
+        partitions[&0].num_nodes,
+        dataset.count_rows(None).await.unwrap() as u64
+    );
+}
