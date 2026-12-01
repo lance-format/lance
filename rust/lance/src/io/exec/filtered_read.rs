@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
+mod budgeted;
+mod opened_fragment;
 mod read_schemas;
 mod row_stream;
+
+use budgeted::SharedUnits;
+pub(crate) use budgeted::io_buffer_size;
+use opened_fragment::OpenedFragmentRead;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
@@ -101,61 +107,6 @@ use super::utils::{
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
 type MaterializedReadBatchesFut =
     futures::future::BoxFuture<'static, Result<Vec<MaterializedBlobBatch>>>;
-type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);
-type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
-
-/// The units of a budgeted read that its partitions take from.
-struct SharedUnits {
-    units: Arc<UnitQueue>,
-    scan_budget: ScanBudget,
-    /// Units each partition reads ahead: the scan's read-ahead split among
-    /// its partitions.
-    readahead: usize,
-}
-
-/// The units of a budgeted read, shared by its partitions through a bounded
-/// channel, so a partition whose consumer stops polling holds no lock the
-/// others need.
-struct UnitQueue {
-    receiver: async_channel::Receiver<Result<FragmentUnit>>,
-    /// The units and their sender, until the first partition starts the
-    /// producer task; the read is planned outside a runtime.
-    unstarted: std::sync::Mutex<
-        Option<(
-            FragmentUnitStream,
-            async_channel::Sender<Result<FragmentUnit>>,
-        )>,
-    >,
-    producer: std::sync::OnceLock<SpawnedTask<()>>,
-}
-
-impl UnitQueue {
-    fn new(units: FragmentUnitStream, capacity: usize) -> Arc<Self> {
-        let (sender, receiver) = async_channel::bounded(capacity.max(1));
-        Arc::new(Self {
-            receiver,
-            unstarted: std::sync::Mutex::new(Some((units, sender))),
-            producer: Default::default(),
-        })
-    }
-
-    /// The next unit, or `None` once the read has none left. Shaped for
-    /// [`futures::stream::unfold`].
-    async fn pop(self: Arc<Self>) -> Option<(Result<FragmentUnit>, Arc<Self>)> {
-        if let Some((mut units, sender)) = self.unstarted.lock().unwrap().take() {
-            let _ = self.producer.set(SpawnedTask::spawn(async move {
-                while let Some(unit) = units.next().await {
-                    if sender.send(unit).await.is_err() {
-                        return;
-                    }
-                }
-            }));
-        }
-        let unit = self.receiver.recv().await.ok()?;
-        Some((unit, self))
-    }
-}
-
 fn public_blob_v2_binary_projection_schema(projection: &Projection) -> SchemaRef {
     let schema = projection.to_schema();
     let schema = crate::dataset::blob::public_blob_v2_binary_output_schema(&schema);
@@ -517,209 +468,6 @@ pub enum FilteredReadThreadingMode {
     MultiplePartitions(usize),
 }
 
-/// A fragment opened for reading. A scan reads its planned ranges either all at
-/// once or, under a read memory budget, a unit at a time.
-struct OpenedFragmentRead {
-    dataset: Arc<Dataset>,
-    reader: FragmentReader,
-    /// The planned ranges, sorted.
-    ranges: Vec<Range<u64>>,
-    batch_size: u32,
-    batch_size_bytes: Option<u64>,
-    physical_filter: Option<Arc<dyn PhysicalExpr>>,
-    schemas: Arc<FragmentReadSchemas>,
-    /// Physical offsets selected before coalescing reads across small holes;
-    /// other rows in the ranges are dropped from each batch.
-    selected_offsets: Option<Arc<RoaringBitmap>>,
-    /// Whether `_rowaddr` was read only to apply `selected_offsets`.
-    drop_row_addr: bool,
-    fragment_id: usize,
-    fragment_id_column: Option<FragmentIdColumn>,
-    materialization_context: Arc<BlobMaterializationContext>,
-    global_metrics: Arc<FilteredReadGlobalMetrics>,
-    fragment_counted: Arc<AtomicBool>,
-    range_tracker: Arc<Mutex<RangeMetricsTracker>>,
-    /// Stop reading the fragment after this many rows.
-    soft_limit: Option<u64>,
-    /// Rows read so far, across all units.
-    rows_read: Arc<AtomicUsize>,
-}
-
-impl OpenedFragmentRead {
-    fn reached_soft_limit(&self) -> bool {
-        self.soft_limit
-            .is_some_and(|limit| self.rows_read.load(Ordering::Relaxed) >= limit as usize)
-    }
-
-    async fn plan_units(&self, unit_size: &UnitSize) -> Result<Vec<ReadUnit>> {
-        read_budget::plan_units(&self.reader, &self.ranges, self.batch_size, unit_size).await
-    }
-
-    async fn read_ranges(
-        &self,
-        ranges: Vec<Range<u64>>,
-        unit_budget: Option<Arc<UnitBudget>>,
-    ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
-        let dataset = self.dataset.clone();
-        let global_metrics = self.global_metrics.clone();
-        let fragment_counted = self.fragment_counted.clone();
-        let range_tracker = self.range_tracker.clone();
-        let materialize_blob_v2_binary = self.schemas.materialize_blob_v2_binary;
-        let output_read_schema = self.schemas.output_read_schema.clone();
-        let materialization_context = self.materialization_context.clone();
-        let physical_filter = self.physical_filter.clone();
-        let output_schema = self.schemas.output_schema.clone();
-        let batch_size_bytes = self.batch_size_bytes;
-        let selected_offsets = self.selected_offsets.clone();
-        let drop_row_addr = self.drop_row_addr;
-        let fragment_id = self.fragment_id;
-        let fragment_id_column = self.fragment_id_column.clone();
-        let unit_budget_for_output = unit_budget.clone();
-        let payload_reader = unit_budget.as_ref().map(|unit| unit.payload_reader());
-        // A unit records its requests so its reservation covers what it loads.
-        let unit_reader = unit_budget
-            .as_ref()
-            .map(|unit| self.reader.with_io_stats(unit.clone()));
-        let fragment_stream = unit_reader
-            .as_ref()
-            .unwrap_or(&self.reader)
-            .read_ranges(ranges.into(), self.batch_size)
-            .await?
-            .map(move |batch_fut: ReadBatchFut| {
-                let global_metrics = global_metrics.clone();
-                let fragment_counted = fragment_counted.clone();
-                let range_tracker = range_tracker.clone();
-                let decoded_budget = unit_budget.clone();
-                let batch_fut = batch_fut
-                    .inspect_ok(move |batch| {
-                        if let Some(unit_budget) = &decoded_budget {
-                            unit_budget.observe_decoded(batch);
-                        }
-                        let num_rows = batch.num_rows();
-                        global_metrics.rows_scanned.add(num_rows);
-                        if !fragment_counted.swap(true, Ordering::Relaxed) {
-                            global_metrics.fragments_scanned.add(1);
-                        }
-                        // Note: this is an approximation. Batches may come in out-of-order,
-                        // in which case this might be inaccurate.
-                        if let Ok(mut range_tracker) = range_tracker.lock() {
-                            let additional_ranges =
-                                range_tracker.incremental_ranges_scanned(num_rows);
-                            global_metrics.ranges_scanned.add(additional_ranges);
-                        }
-                    })
-                    .boxed();
-                let batch_fut = if let Some(selected) = selected_offsets.clone() {
-                    batch_fut
-                        .and_then(move |batch| async move {
-                            let addresses = batch[ROW_ADDR].as_primitive::<UInt64Type>();
-                            let mask = FilteredReadStream::vector_offset_mask(addresses, &selected);
-                            let filtered =
-                                arrow_select::filter::filter_record_batch(&batch, &mask)?;
-                            if drop_row_addr {
-                                Ok(filtered.drop_column(ROW_ADDR)?)
-                            } else {
-                                Ok(filtered)
-                            }
-                        })
-                        .boxed()
-                } else {
-                    batch_fut
-                };
-                if materialize_blob_v2_binary {
-                    let dataset = dataset.clone();
-                    let output_read_schema = output_read_schema.clone();
-                    let materialization_context = materialization_context.clone();
-                    let admission = materialization_context
-                        .admission(payload_reader.as_ref().map(BudgetReader::admission));
-                    let unit_budget = unit_budget.clone();
-                    batch_fut
-                        .and_then(move |batch| async move {
-                            // The descriptors are charged as output; the
-                            // payloads are admitted before they are read.
-                            let descriptors = unit_budget.map(|unit_budget| {
-                                unit_budget.charge_output(batch.get_array_memory_size() as u64)
-                            });
-                            let materialized =
-                                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                                    &dataset,
-                                    output_read_schema.as_ref(),
-                                    batch,
-                                    &materialization_context,
-                                    admission,
-                                )
-                                .await?;
-                            Ok(match descriptors {
-                                Some(descriptors) => {
-                                    materialized.with_reservation(Arc::new(descriptors))
-                                }
-                                None => materialized,
-                            })
-                        })
-                        .boxed()
-                } else {
-                    batch_fut.map_ok(MaterializedBlobBatch::unreserved).boxed()
-                }
-            })
-            .zip(futures::stream::repeat((
-                physical_filter.clone(),
-                output_schema.clone(),
-            )))
-            .map(|(batch_fut, args)| {
-                FilteredReadStream::wrap_with_filter(batch_fut, args.0, args.1)
-            })
-            .map(move |batch_fut_result| {
-                let batch_fut = batch_fut_result?;
-                let unit_budget = unit_budget_for_output.clone();
-                let fragment_id_column = fragment_id_column.clone();
-                Ok(batch_fut
-                    .and_then(move |mut batch| async move {
-                        if let Some(column) = fragment_id_column {
-                            let tagged = column.add_to_batch(batch.batch(), fragment_id)?;
-                            batch = batch.with_batch(tagged);
-                        }
-                        // Blob batches were charged before materialization.
-                        let batch = match unit_budget.filter(|_| !materialize_blob_v2_binary) {
-                            Some(unit_budget) => {
-                                let bytes = batch.batch().get_array_memory_size() as u64;
-                                batch.with_reservation(Arc::new(unit_budget.charge_output(bytes)))
-                            }
-                            None => batch,
-                        };
-                        if let Some(budget) = batch_size_bytes {
-                            batch.split_by_bytes((budget * 2) as usize)
-                        } else {
-                            Ok(vec![batch])
-                        }
-                    })
-                    .boxed())
-            });
-
-        let result = if let Some(limit) = self.soft_limit {
-            FilteredReadStream::apply_soft_limit(fragment_stream, limit, self.rows_read.clone())
-                .boxed()
-        } else {
-            fragment_stream.boxed()
-        };
-        Ok(result)
-    }
-}
-
-/// The I/O buffer of a read: the explicit option, else none under a
-/// session read memory limit, else the env override; `None` means max
-/// bandwidth. The limit's admissions already count the bytes a read has
-/// in flight, so a per-scan buffer would only hold back read-ahead the
-/// limit allows.
-pub(crate) fn io_buffer_size(dataset: &Dataset, options: &FilteredReadOptions) -> Option<u64> {
-    options.io_buffer_size_bytes.or_else(|| {
-        if dataset.session.read_budget().is_some() {
-            Some(0)
-        } else {
-            get_default_io_buffer_size_override()
-        }
-    })
-}
-
 /// The stream of filtered rows that satisfies the FilteredReadExec node
 ///
 /// This represents a scan of a Lance dataset.  Upon creation of the stream we will
@@ -1013,41 +761,17 @@ impl FilteredReadStream {
         }
 
         let limit = scan_range_after_filter.as_ref().map(|r| r.end);
-        let mut budgeted_units = None;
-        let task_stream = match scan_budget {
-            Some(scan_budget) if scan_budget.is_whole_read() => Self::budgeted_whole_read_stream(
+        let (task_stream, budgeted_units) = match scan_budget {
+            Some(scan_budget) => Self::budgeted_streams(
                 dataset,
                 scoped_fragments,
                 global_metrics.clone(),
                 limit,
                 materialization_context,
                 fragment_readahead,
+                threading_mode,
                 scan_budget,
             ),
-            Some(scan_budget) => {
-                let units = Self::budgeted_chunk_stream(
-                    dataset,
-                    scoped_fragments,
-                    global_metrics.clone(),
-                    limit,
-                    materialization_context,
-                    fragment_readahead,
-                    scan_budget.unit_size(),
-                );
-                match threading_mode {
-                    FilteredReadThreadingMode::OnePartitionMultipleThreads(_) => {
-                        Self::budgeted_task_stream(units, fragment_readahead, scan_budget)
-                    }
-                    FilteredReadThreadingMode::MultiplePartitions(partitions) => {
-                        budgeted_units = Some(SharedUnits {
-                            units: UnitQueue::new(units, fragment_readahead),
-                            scan_budget,
-                            readahead: fragment_readahead.div_ceil(partitions.max(1)),
-                        });
-                        futures::stream::empty().boxed()
-                    }
-                }
-            }
             None => {
                 let global_metrics_clone = global_metrics.clone();
 
@@ -1073,7 +797,7 @@ impl FilteredReadStream {
                         }
                     })
                     .buffered(fragment_readahead);
-                fragment_streams.try_flatten().boxed()
+                (fragment_streams.try_flatten().boxed(), None)
             }
         };
         #[cfg(test)]
@@ -2124,138 +1848,6 @@ impl FilteredReadStream {
                 Box::pin(RecordBatchStreamAdapter::new(output_schema, batch_stream))
             }
         }
-    }
-
-    /// Opens the fragments and splits each one's ranges into units of about
-    /// `unit_size` of memory.
-    #[allow(clippy::too_many_arguments)]
-    fn budgeted_chunk_stream(
-        dataset: Arc<Dataset>,
-        scoped_fragments: Vec<ScopedFragmentRead>,
-        global_metrics: Arc<FilteredReadGlobalMetrics>,
-        fragment_soft_limit: Option<u64>,
-        materialization_context: Arc<BlobMaterializationContext>,
-        readahead: usize,
-        unit_size: UnitSize,
-    ) -> FragmentUnitStream {
-        futures::stream::iter(scoped_fragments)
-            .map(move |scoped_fragment| {
-                let unit_size = unit_size.clone();
-                let open = Self::open_fragment(
-                    dataset.clone(),
-                    scoped_fragment,
-                    global_metrics.clone(),
-                    fragment_soft_limit,
-                    materialization_context.clone(),
-                );
-                SpawnedTask::spawn(
-                    async move {
-                        let fragment = open.await?;
-                        let units = fragment.plan_units(&unit_size).await?;
-                        Ok::<_, Error>(futures::stream::iter(
-                            units
-                                .into_iter()
-                                .map(move |unit| Ok((fragment.clone(), unit))),
-                        ))
-                    }
-                    .in_current_span(),
-                )
-                .map(|thread_result| thread_result.unwrap())
-            })
-            .buffered(readahead)
-            .try_flatten()
-            .boxed()
-    }
-
-    /// Reads a unit once the budget admits it, in its own task so units are
-    /// set up in parallel.
-    fn read_budgeted_unit(
-        admission: UnitAdmission,
-        unit: Result<FragmentUnit>,
-    ) -> impl Future<Output = Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>>> {
-        let read = async move {
-            let (fragment, unit) = unit?;
-            if fragment.reached_soft_limit() {
-                return Ok::<_, Error>(futures::stream::empty().boxed());
-            }
-            let unit_budget = admission.reserve(unit.rows(), unit.estimate).await;
-            fragment.read_ranges(unit.ranges, Some(unit_budget)).await
-        };
-        SpawnedTask::spawn(read.in_current_span()).map(|thread_result| thread_result.unwrap())
-    }
-
-    /// Reads the units with up to `readahead` of them admitted ahead, taking
-    /// admissions in the order the scan consumes the units.
-    fn budgeted_task_stream(
-        units: FragmentUnitStream,
-        readahead: usize,
-        scan_budget: ScanBudget,
-    ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
-        units
-            .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
-            .buffered(readahead)
-            .try_flatten()
-            .boxed()
-    }
-
-    /// One partition's tasks from the shared units, admitted with its own
-    /// reader since partitions are consumed independently.
-    fn partition_task_stream(
-        shared: &SharedUnits,
-    ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
-        let scan_budget = shared.scan_budget.sibling();
-        futures::stream::unfold(shared.units.clone(), UnitQueue::pop)
-            .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
-            .buffered(shared.readahead.max(1))
-            .try_flatten()
-            .boxed()
-    }
-
-    /// Reads the fragments under one reservation for the whole read, taken
-    /// before any of their pages are requested.
-    #[allow(clippy::too_many_arguments)]
-    fn budgeted_whole_read_stream(
-        dataset: Arc<Dataset>,
-        scoped_fragments: Vec<ScopedFragmentRead>,
-        global_metrics: Arc<FilteredReadGlobalMetrics>,
-        fragment_soft_limit: Option<u64>,
-        materialization_context: Arc<BlobMaterializationContext>,
-        readahead: usize,
-        scan_budget: ScanBudget,
-    ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
-        let admission = scan_budget.admission();
-        futures::stream::once(async move {
-            let fragments: Vec<Arc<OpenedFragmentRead>> = futures::stream::iter(scoped_fragments)
-                .map(|scoped_fragment| {
-                    Self::open_fragment(
-                        dataset.clone(),
-                        scoped_fragment,
-                        global_metrics.clone(),
-                        fragment_soft_limit,
-                        materialization_context.clone(),
-                    )
-                })
-                .buffered(readahead)
-                .try_collect()
-                .await?;
-            let (mut rows, mut estimate) = (0, ReadEstimate::default());
-            for fragment in &fragments {
-                rows += fragment.ranges.iter().map(|r| r.end - r.start).sum::<u64>();
-                estimate = estimate
-                    + fragment
-                        .reader
-                        .estimate_read(fragment.ranges.clone().into())
-                        .await?;
-            }
-            let unit_budget = admission.reserve(rows, estimate).await;
-            let reads = futures::future::try_join_all(fragments.iter().map(|fragment| {
-                fragment.read_ranges(fragment.ranges.clone(), Some(unit_budget.clone()))
-            }))
-            .await?;
-            Ok::<_, Error>(futures::stream::iter(reads).flatten())
-        })
-        .try_flatten()
-        .boxed()
     }
 
     // Reads a single fragment into a stream of batch tasks
@@ -3904,9 +3496,6 @@ struct RowStreamRead {
     scan_budget: Option<ScanBudget>,
 }
 
-/// Rows sampled to estimate what a row-stream read loads per row.
-const SAMPLED_ROWS: u64 = 64;
-
 impl RowStreamRead {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -3945,58 +3534,6 @@ impl RowStreamRead {
                 )
             }),
         }
-    }
-
-    /// Under a read memory budget, the rows per batch that keep one batch's
-    /// read to about one unit, estimated from single rows spread over the
-    /// first fragment, as if the stream's rows were scattered. A dense stream
-    /// then gets smaller batches than it needs; that costs batches, not
-    /// memory, since each batch's read is reserved from its own rows. Falls
-    /// back to `batch_rows`, with a debug log, if the estimate fails.
-    async fn budgeted_batch_rows(&self, batch_rows: usize) -> usize {
-        let Some(scan_budget) = &self.scan_budget else {
-            return batch_rows;
-        };
-        if batch_rows == 0 {
-            return batch_rows;
-        }
-        let Some((fragment, physical_rows)) =
-            self.dataset
-                .get_fragments()
-                .into_iter()
-                .find_map(|fragment| {
-                    let rows = fragment.metadata().physical_rows.unwrap_or(0) as u64;
-                    (rows > 0).then_some((fragment, rows))
-                })
-        else {
-            return batch_rows;
-        };
-        let schema = crate::dataset::blob::blob_v2_descriptor_schema(
-            &self.source.read_options.projection.to_bare_schema(),
-        );
-        let reader = match fragment.open(&schema, FragReadConfig::default()).await {
-            Ok(reader) => reader,
-            Err(err) => {
-                log::debug!("Row-stream batch sizing kept {batch_rows} rows: {err}");
-                return batch_rows;
-            }
-        };
-        let step = (physical_rows / SAMPLED_ROWS).max(1);
-        let sample: Vec<Range<u64>> = (0..physical_rows)
-            .step_by(step as usize)
-            .map(|row| row..row + 1)
-            .collect();
-        let rows = sample.len() as u64;
-        let estimate = match reader.estimate_read(sample.into()).await {
-            Ok(estimate) => estimate,
-            Err(err) => {
-                log::debug!("Row-stream batch sizing kept {batch_rows} rows: {err}");
-                return batch_rows;
-            }
-        };
-        let unit_size = scan_budget.unit_size();
-        let memory_per_row = (unit_size.memory(estimate) / rows as f64).max(1.0);
-        (unit_size.unit_bytes as f64 / memory_per_row).clamp(1.0, batch_rows as f64) as usize
     }
 
     async fn load_stable_row_id_fragments(&self) -> Result<&StableRowIdFragments> {
