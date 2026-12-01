@@ -1053,6 +1053,8 @@ impl Dataset {
     ///
     /// The callback reports each input's finalization stages followed by the stages of
     /// the final segment merge, when one is needed. It can also observe individual file copies.
+    /// Merging multiple current covered segments reuses their postings and reads the
+    /// projected covering values from the table when writing consolidated documents.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -1100,12 +1102,21 @@ impl Dataset {
                     progress.clone(),
                 )
                 .await?;
-                finalized.push(IndexMetadata {
+                // The covering population is bound to the UUID that built it.
+                // Verify it under the source UUID before rebinding a byte-for-byte
+                // copy. A stale or missing source proof must still force a rescan.
+                let carry_population = !source.covering_fields.is_empty()
+                    && !crate::index::fts_covering::needs_rescan(self, &source);
+                let mut copied = IndexMetadata {
                     uuid,
                     base_id: None,
                     files: Some(index_files_to_table(files)),
                     ..source
-                });
+                };
+                if carry_population {
+                    crate::index::fts_covering::record_population(&mut copied, self);
+                }
+                finalized.push(copied);
             }
             self.merge_existing_index_segments_with_fts_progress(finalized, progress)
                 .await
@@ -2096,6 +2107,120 @@ mod tests {
             .collect::<Vec<_>>();
         texts.sort_unstable();
         assert_eq!(texts, ["one match", "two match"]);
+    }
+
+    #[rstest::rstest]
+    #[case::promote(vec![vec![0, 1]], false)]
+    #[case::merge(vec![vec![0], vec![1]], false)]
+    #[case::stable_id_deletion(vec![vec![0, 1]], true)]
+    #[tokio::test]
+    async fn staged_fts_copy_preserves_only_current_covering_population(
+        #[case] groups: Vec<Vec<u32>>,
+        #[case] delete_after_build: bool,
+    ) {
+        use lance_core::utils::tempfile::TempDir;
+        use lance_index::IndexType;
+
+        lance_testing::define_stage_event_progress!(
+            RecordingProgress,
+            IndexBuildProgress,
+            Result<()>
+        );
+        let input_count = groups.len();
+        let dir = TempDir::default();
+        let uri = dir.path_str();
+        let batch = arrow_array::record_batch!(
+            ("text", Utf8, ["kiwifruit", "papaya", "banana", "apricot"]),
+            ("id", Int32, [10, 20, 30, 40])
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 2,
+                max_rows_per_group: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = InvertedIndexParams::default()
+            .num_workers(1)
+            .with_covering_columns(vec!["id".into()]);
+        let mut sources = Vec::new();
+        for fragments in groups {
+            sources.push(
+                dataset
+                    .create_index_builder(&["text"], IndexType::Inverted, &params)
+                    .name("text_idx".into())
+                    .fragments(fragments)
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        if delete_after_build {
+            // The fragment still exists, but its stable-ID deletion vector changed.
+            dataset.delete("id = 20").await.unwrap();
+        } else if input_count == 1 {
+            // Promotion only copies files and publishes metadata.
+            std::fs::rename(dir.std_path().join("data"), dir.std_path().join("offline")).unwrap();
+        }
+        let coordinator = Dataset::open(&uri).await.unwrap();
+        let progress = Arc::new(RecordingProgress::default());
+        let merged = coordinator
+            .merge_staged_fts_segments(sources, progress.clone())
+            .await
+            .unwrap();
+        let events = progress.recorded_events();
+        let completed = |expected: &str| {
+            events
+                .iter()
+                .filter(|(kind, stage, _)| kind == "progress" && stage == expected)
+                .map(|(_, _, rows)| *rows)
+                .max()
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            completed("tokenize_docs"),
+            if delete_after_build { 3 } else { 0 }
+        );
+        assert_eq!(completed("merge_fts_partitions") > 0, input_count > 1);
+        let store = LanceIndexStore::from_dataset_for_existing(&coordinator, &merged)
+            .await
+            .unwrap();
+        // Read the physical documents. A query mask could hide a stale copied
+        // row even if the coordinator incorrectly reused its population.
+        let mut ids = Vec::new();
+        for file in merged
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|file| file.path.ends_with("_docs.lance"))
+        {
+            let docs = store.open_index_file(&file.path).await.unwrap();
+            let batch = docs
+                .read_range(0..docs.num_rows(), Some(&["id"]))
+                .await
+                .unwrap();
+            ids.extend_from_slice(
+                batch["id"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values(),
+            );
+        }
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            if delete_after_build {
+                vec![10, 30, 40]
+            } else {
+                vec![10, 20, 30, 40]
+            }
+        );
     }
 
     /// A single staged intermediate covering every fragment is finalized in
