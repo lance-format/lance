@@ -172,6 +172,7 @@ pub(super) async fn build_index_metadata_from_segments(
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         }
         .validate_covering_fields()?;
         if !segment.declares_same_fields(expected) {
@@ -234,6 +235,7 @@ pub(super) async fn build_index_metadata_from_segments(
                 files: None,
                 clustering_id,
                 metadata: metadata.clone(),
+                local_fragment_aliases: Default::default(),
             };
             crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &metadata)
                 .await?;
@@ -258,6 +260,7 @@ pub(super) async fn build_index_metadata_from_segments(
             files: Some(files),
             clustering_id,
             metadata,
+            local_fragment_aliases: Default::default(),
         })
     }))
     .buffered(dataset.table_state.object_store.io_parallelism())
@@ -408,7 +411,10 @@ impl Dataset {
             let mut source_coverage = source_segments
                 .iter()
                 .cloned()
-                .map(IntoIndexSegment::into_index_segment)
+                .map(|mut segment| {
+                    segment.local_fragment_aliases.clear();
+                    segment.into_index_segment()
+                })
                 .collect::<Result<Vec<_>>>()?;
             // Only fragments the remap added are exempt.
             let exempt = remapped_fragments.unwrap_or_default();
@@ -2176,6 +2182,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         }
     }
 

@@ -891,6 +891,7 @@ async fn stable_row_id_compaction_preserves_unsupported_index_coverage(
         files: None,
         clustering_id: None,
         metadata: HashMap::new(),
+        local_fragment_aliases: Default::default(),
     };
     dataset
         .apply_commit(
