@@ -127,14 +127,15 @@ pub struct ObjectStoreRegistryStats {
 /// Serializes the builds of one cached store key.
 type BuildLock = Arc<tokio::sync::Mutex<()>>;
 
-// Retain the allocation so replacing a provider cannot reuse its identity while
-// an old cache entry or in-flight build still holds the key.
+// A weak reference keeps the provider's allocation, so a replacement cannot
+// reuse its address while an old cache entry or in-flight build still holds
+// the key, yet a stale key does not keep the replaced provider alive.
 #[derive(Clone, Debug)]
-struct ProviderIdentity(Arc<dyn ObjectStoreProvider>);
+struct ProviderIdentity(Weak<dyn ObjectStoreProvider>);
 
 impl PartialEq for ProviderIdentity {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Weak::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -142,7 +143,7 @@ impl Eq for ProviderIdentity {}
 
 impl std::hash::Hash for ProviderIdentity {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(&Arc::as_ptr(&self.0).cast::<()>(), state);
+        std::hash::Hash::hash(&self.0.as_ptr().cast::<()>(), state);
     }
 }
 
@@ -178,7 +179,7 @@ impl ObjectStoreCacheKey {
             .take()
             .map(|accessor| accessor.accessor_id());
         Self {
-            provider: ProviderIdentity(provider.clone()),
+            provider: ProviderIdentity(Arc::downgrade(provider)),
             cache_path,
             params,
             accessor_id,
@@ -1124,6 +1125,7 @@ mod tests {
     async fn test_replacing_provider_uses_new_store(#[case] is_building: bool) {
         let registry = Arc::new(ObjectStoreRegistry::empty());
         let original = Arc::new(SlowProvider::default());
+        let observer = Arc::downgrade(&original);
         registry.insert("slowmem", original.clone());
         let url = Url::parse("slowmem:///").unwrap();
         let params = ObjectStoreParams::default();
@@ -1159,6 +1161,12 @@ mod tests {
             b"old"
         );
         assert_eq!(reopened.read_one_all(&path).await.unwrap().as_ref(), b"new");
+
+        // The old provider's cache entry is still present, but it must not keep
+        // that provider alive once callers drop it.
+        drop((original, old_store));
+        assert_eq!(registry.active_stores.read().unwrap().len(), 2);
+        assert!(observer.upgrade().is_none());
     }
 
     #[tokio::test(start_paused = true)]
