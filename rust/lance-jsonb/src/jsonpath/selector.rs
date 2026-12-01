@@ -697,7 +697,7 @@ impl<'a> Selector<'a> {
                     let res = self.eval_compare(op, &lhs, &rhs);
                     Ok(res)
                 }
-                _ => Ok(None),
+                _ => Err(Error::InvalidJsonPath),
             },
             Expr::ExistsFunc(paths) => {
                 let res = self.eval_exists(item, paths)?;
