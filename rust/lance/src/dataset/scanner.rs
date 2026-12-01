@@ -498,7 +498,8 @@ pub struct Scanner {
     /// will be sorted by the next column, and so on.
     ///
     /// If this is Some then the value of `ordered` is ignored.  The scan
-    /// will always be unordered since we are just going to reorder it anyways.
+    /// is unordered since we are just going to reorder it anyways, unless an
+    /// ordered index read serves the ordering by reading rows in key order.
     ordering: Option<Vec<ColumnOrdering>>,
 
     nearest: Option<Query>,

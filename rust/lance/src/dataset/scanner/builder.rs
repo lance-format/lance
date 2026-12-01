@@ -720,8 +720,9 @@ impl Scanner {
     /// If this is false, then batches will be returned as soon as they are
     /// available, potentially increasing throughput slightly
     ///
-    /// If an ordering is defined (using [Self::order_by]) then the scan will
-    /// always scan in parallel and any value set here will be ignored.
+    /// If an ordering is defined (using [Self::order_by]) then any value set
+    /// here will be ignored. The scan reads in parallel and sorts, unless a
+    /// B-tree index serves the ordering (see [Self::ordered_index]).
     pub fn scan_in_order(&mut self, ordered: bool) -> &mut Self {
         self.ordered = ordered;
         self
@@ -1420,7 +1421,8 @@ impl Scanner {
     ///
     /// If Some, then the resulting stream will be sorted according to the given ordering.
     /// This may increase the latency of the first result since all data must be read before
-    /// the first batch can be returned.
+    /// the first batch can be returned, unless a B-tree index serves the ordering (see
+    /// [Self::ordered_index]).
     pub fn order_by(&mut self, ordering: Option<Vec<ColumnOrdering>>) -> Result<&mut Self> {
         if let Some(ordering) = &ordering {
             if ordering.is_empty() {
