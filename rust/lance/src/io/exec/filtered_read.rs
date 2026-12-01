@@ -14,6 +14,7 @@ use std::{
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
+use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::{Schema as ArrowSchema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::runtime::SpawnedTask;
@@ -40,7 +41,7 @@ use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, MetricsSet, Time};
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future};
-use lance_arrow::RecordBatchExt;
+use lance_arrow::{DataTypeExt, RecordBatchExt};
 use lance_core::datatypes::{Field, OnMissing, Schema as LanceSchema, format_field_path_minimal};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::futures::FinallyStreamExt;
@@ -182,6 +183,8 @@ impl EvaluatedIndex {
 /// A fragment along with ranges of row offsets to read
 struct ScopedFragmentRead {
     fragment: Arc<FileFragment>,
+    // Physical offsets selected before coalescing reads across small holes.
+    selected_offsets: Option<Arc<RoaringBitmap>>,
     ranges: Vec<Range<u64>>,
     projection: Arc<Projection>,
     // `projection` plus the columns the filter needs
@@ -1128,6 +1131,8 @@ impl FilteredReadStream {
             }) as u32
         });
         let projection = Arc::new(options.projection.clone());
+        let block_bytes = dataset.table_state.object_store.block_size();
+        let vector_row_bytes = options.vector_row_bytes();
         let mut scoped_fragments = Vec::new();
         let table = Arc::new(dataset.table_view().to_table());
         // Read projection and physical filter for each distinct filter, keyed by
@@ -1160,13 +1165,31 @@ impl FilteredReadStream {
                     }
                 };
 
+                let mut ranges = ranges.clone();
+                // A full predicate with no per-fragment recheck means the
+                // planned offsets already satisfy it. Uncovered fragments
+                // still evaluate the full predicate on their ordinary read.
+                let selected_offsets = if physical_filter.is_none() && ranges.len() > 1 {
+                    vector_row_bytes.and_then(|row_bytes| {
+                        Self::coalesce_vector_ranges(
+                            &mut ranges,
+                            (block_bytes / row_bytes) as u64,
+                            (64 * 1024 / row_bytes) as u64,
+                            fragment.physical_rows,
+                        )
+                    })
+                } else {
+                    None
+                };
+
                 scoped_fragments.push(ScopedFragmentRead {
                     fragment: Arc::new(FileFragment::from_table(
                         dataset.clone(),
                         table.clone(),
                         fragment.clone(),
                     )),
-                    ranges: ranges.clone(),
+                    ranges,
+                    selected_offsets,
                     projection: projection.clone(),
                     read_projection,
                     with_deleted_rows: options.with_deleted_rows,
@@ -1182,6 +1205,85 @@ impl FilteredReadStream {
         }
 
         Ok(scoped_fragments)
+    }
+
+    /// Merge nearby ranges, or stream across the hits when every sequential
+    /// read window in this fragment contains a hit. The selection is exact
+    /// even when the physical read spans gaps or deleted offsets.
+    fn coalesce_vector_ranges(
+        ranges: &mut Vec<Range<u64>>,
+        block_rows: u64,
+        sequential_window_rows: u64,
+        physical_rows: Option<usize>,
+    ) -> Option<Arc<RoaringBitmap>> {
+        if block_rows == 0 {
+            return None;
+        }
+        ranges.retain(|range| !range.is_empty());
+        ranges.sort_unstable_by_key(|range| range.start);
+        // A dispersed selection can put a small read in every 64 KiB of vector
+        // data. At that point streaming between the outer hits avoids a request
+        // per run. Fragments with untouched windows keep their sparse reads.
+        let stream = sequential_window_rows > block_rows
+            && physical_rows.is_some_and(|rows| {
+                ranges
+                    .first()
+                    .is_some_and(|first| first.start < sequential_window_rows)
+                    && ranges.last().is_some_and(|last| {
+                        last.end.div_ceil(sequential_window_rows)
+                            == (rows as u64).div_ceil(sequential_window_rows)
+                    })
+                    && ranges.windows(2).all(|w| {
+                        w[1].start / sequential_window_rows
+                            <= (w[0].end - 1) / sequential_window_rows + 1
+                    })
+            });
+        let close =
+            |end: u64, start: u64| stream || start / block_rows <= (end - 1) / block_rows + 2;
+        if !ranges.windows(2).any(|w| close(w[0].end, w[1].start)) {
+            return None;
+        }
+        let mut selected = RoaringBitmap::new();
+        let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+        for range in ranges.drain(..) {
+            // Inclusive upper bound also admits the last u32 physical offset.
+            selected.insert_range(range.start as u32..=(range.end - 1) as u32);
+            if let Some(last) = merged.last_mut()
+                && close(last.end, range.start)
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        *ranges = merged;
+        Some(Arc::new(selected))
+    }
+
+    /// Enumerate matching offsets directly in a contiguous physical batch.
+    fn vector_offset_mask(
+        addresses: &arrow_array::UInt64Array,
+        selected: &RoaringBitmap,
+    ) -> BooleanArray {
+        let values = addresses.values();
+        if let (Some(&first), Some(&last)) = (values.first(), values.last())
+            && addresses.null_count() == 0
+            && first >> 32 == last >> 32
+            && last.checked_sub(first) == Some((values.len() - 1) as u64)
+            && values.windows(2).all(|w| w[0].checked_add(1) == Some(w[1]))
+        {
+            let mut mask = BooleanBufferBuilder::new(values.len());
+            mask.append_n(values.len(), false);
+            for offset in selected.range(first as u32..=last as u32) {
+                mask.set_bit((offset - first as u32) as usize, true);
+            }
+            return BooleanArray::new(mask.finish(), None);
+        }
+        BooleanArray::from_iter(
+            addresses
+                .iter()
+                .map(|addr| addr.map(|a| selected.contains(a as u32))),
+        )
     }
 
     /// Apply index to a fragment and apply skip/take to matched ranges if possible
@@ -1722,7 +1824,10 @@ impl FilteredReadStream {
             bare_read_schema
         };
         let mut frag_read_config = fragment_read_task.frag_read_config();
-        if has_blob_v2_binary {
+        let selected_offsets = fragment_read_task.selected_offsets.take();
+        let drop_row_addr =
+            !fragment_read_task.read_projection.with_row_addr && !has_blob_v2_binary;
+        if has_blob_v2_binary || selected_offsets.is_some() {
             frag_read_config = frag_read_config.with_row_address(true);
         }
         let mut fragment_reader = fragment_read_task
@@ -1776,6 +1881,23 @@ impl FilteredReadStream {
                         }
                     })
                     .boxed();
+                let batch_fut = if let Some(selected) = selected_offsets.clone() {
+                    batch_fut
+                        .and_then(move |batch| async move {
+                            let addresses = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+                            let mask = Self::vector_offset_mask(addresses, &selected);
+                            let filtered =
+                                arrow_select::filter::filter_record_batch(&batch, &mask)?;
+                            if drop_row_addr {
+                                Ok(filtered.drop_column(ROW_ADDR)?)
+                            } else {
+                                Ok(filtered)
+                            }
+                        })
+                        .boxed()
+                } else {
+                    batch_fut
+                };
                 if materialize_blob_v2_binary {
                     let dataset = dataset.clone();
                     let output_read_schema = output_read_schema.clone();
@@ -2071,6 +2193,27 @@ pub struct FilteredReadOptions {
 }
 
 impl FilteredReadOptions {
+    /// Recognize fragment-scoped vector + row-id reads, including KNN residuals,
+    /// using the same options available on a remote executor.
+    fn vector_row_bytes(&self) -> Option<usize> {
+        if self.fragments.is_none()
+            || self.full_filter.is_none()
+            || self.with_deleted_rows
+            || !self.projection.with_row_id
+        {
+            return None;
+        }
+        let schema = self.projection.to_bare_schema();
+        let [field] = schema.fields.as_slice() else {
+            return None;
+        };
+        let data_type = field.data_type();
+        if !matches!(data_type, arrow_schema::DataType::FixedSizeList(_, _)) {
+            return None;
+        }
+        data_type.byte_width_opt().filter(|width| *width != 0)
+    }
+
     fn fragment_window<'a>(
         &self,
         env_override: Option<usize>,
@@ -6312,6 +6455,71 @@ mod tests {
         if batch.num_rows() > 0 {
             let col = batch.column(0).as_primitive::<UInt32Type>();
             assert_eq!(col.value(0), 7, "Expected a=7 but got a={}", col.value(0));
+        }
+    }
+
+    #[test]
+    fn vector_read_coalesces_nearby_matches_and_preserves_offsets() {
+        let mut sparse = vec![0..1, 32..33, 1024..1026];
+        assert!(FilteredReadStream::coalesce_vector_ranges(&mut sparse, 8, 128, None).is_none());
+        assert_eq!(sparse, [0..1, 32..33, 1024..1026]);
+
+        let last = u64::from(u32::MAX);
+        let mut clustered = vec![65..66, 2..3, 17..19, last..last + 1];
+        let selected =
+            FilteredReadStream::coalesce_vector_ranges(&mut clustered, 8, 128, None).unwrap();
+        assert_eq!(clustered, [2..19, 65..66, last..last + 1]);
+        assert_eq!(
+            selected.iter().collect::<Vec<_>>(),
+            [2, 17, 18, 65, u32::MAX]
+        );
+    }
+
+    #[test]
+    fn dispersed_vector_matches_stream_only_across_occupied_windows() {
+        let distributed: Vec<_> = (10..640).step_by(100).map(|row| row..row + 1).collect();
+        let mut ranges = distributed.clone();
+        let selected =
+            FilteredReadStream::coalesce_vector_ranges(&mut ranges, 8, 128, Some(640)).unwrap();
+        assert_eq!(ranges, [10..611]);
+        assert_eq!(
+            selected.iter().collect::<Vec<_>>(),
+            [10, 110, 210, 310, 410, 510, 610]
+        );
+
+        // The same hits are clustered at the start of a larger fragment.
+        let mut ranges = distributed.clone();
+        assert!(
+            FilteredReadStream::coalesce_vector_ranges(&mut ranges, 8, 128, Some(65_536)).is_none()
+        );
+        assert_eq!(ranges, distributed);
+        let mut sparse = vec![0..1, 200..201, 635..636];
+        assert!(
+            FilteredReadStream::coalesce_vector_ranges(&mut sparse, 8, 128, Some(640)).is_none()
+        );
+    }
+
+    #[test]
+    fn vector_offset_selection_handles_contiguous_gapped_and_nullable_addresses() {
+        let selected = RoaringBitmap::from_iter([11, 13, u32::MAX]);
+        let base = 7_u64 << 32;
+        for offsets in [
+            vec![Some(10), Some(11), Some(12), Some(13)],
+            vec![Some(10), Some(13), Some(u32::MAX)],
+            vec![Some(10), Some(12), Some(11), Some(13)],
+            vec![None, Some(13)],
+            vec![Some(u32::MAX - 1), Some(u32::MAX)],
+            vec![],
+        ] {
+            let addresses = arrow_array::UInt64Array::from_iter(
+                offsets.iter().map(|v| v.map(|row| base + u64::from(row))),
+            );
+            let actual = FilteredReadStream::vector_offset_mask(&addresses, &selected);
+            let expected: Vec<_> = offsets
+                .iter()
+                .map(|v| v.map(|row| selected.contains(row)))
+                .collect();
+            assert_eq!(actual.iter().collect::<Vec<_>>(), expected);
         }
     }
 

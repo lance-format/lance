@@ -608,7 +608,7 @@ def _build_vector_search_query(
         0.1, 0.25 and 0.5 target 80%, 90% and 95% mean partition-routing recall,
         respectively. Intermediate budgets interpolate geometrically between
         these anchors. These empirical targets do not guarantee end-to-end
-        Recall@k. Hamming and larger k retain uncalibrated interpolation.
+        Recall@k. Larger k extrapolates the float-metric probe budgets.
         Later expansion to find enough candidates is unchanged. This is
         independent of approx_mode, ef and refinement, and is not a recall
         guarantee. When supplied, effort ignores nprobes, including an explicit
@@ -1201,7 +1201,7 @@ class ScannerBuilder:
             0.1, 0.25 and 0.5 target 80%, 90% and 95% mean partition-routing recall,
             respectively. Intermediate budgets interpolate geometrically between
             these anchors. These empirical targets do not guarantee end-to-end
-            Recall@k. Hamming and larger k retain uncalibrated interpolation.
+            Recall@k. Larger k extrapolates the float-metric probe budgets.
             Later expansion to find enough candidates is unchanged. This is
             independent of approx_mode, ef and refinement, and is not a recall
             guarantee. When supplied, effort ignores nprobes, including an explicit
