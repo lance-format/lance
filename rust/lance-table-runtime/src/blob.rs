@@ -76,3 +76,37 @@ pub mod execution {
 
 #[doc(hidden)]
 pub mod thresholds;
+
+impl crate::Table {
+    /// Resolve already-scanned Blob V2 descriptors to lazy payload handles.
+    ///
+    /// `field_id` identifies the original Blob V2 leaf. Each `fragment_ids`
+    /// entry identifies the descriptor's original fragment in this table version.
+    /// Selected leaves of a list can repeat their root row's fragment ID. Results
+    /// preserve input order, duplicates, and null versus empty values.
+    ///
+    /// This does not read descriptors or payload bytes. Unknown external lengths
+    /// may require metadata requests. Retain the source snapshot and external
+    /// objects until every consumer finishes; handles do not prevent cleanup.
+    ///
+    /// ```
+    /// # use arrow_array::StructArray;
+    /// # use lance_table_runtime::Table;
+    /// # async fn example(table: &Table, field_id: u32, fragments: &[u32], descriptions: &StructArray)
+    /// #     -> lance_core::Result<()> {
+    /// let files = table.open_blob_files(field_id, fragments, descriptions).await?;
+    /// let payloads = lance_table_runtime::blob::read_blob_files(files.iter().map(Option::as_ref))
+    ///     .execute().await?;
+    /// # let _ = payloads;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_blob_files(
+        &self,
+        field_id: u32,
+        fragment_ids: &[u32],
+        descriptions: &arrow_array::StructArray,
+    ) -> lance_core::Result<Vec<Option<BlobFile>>> {
+        locate::open_blob_files(self, field_id, fragment_ids, descriptions).await
+    }
+}
