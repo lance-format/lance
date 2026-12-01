@@ -60,12 +60,14 @@ values occupy their document's ordinary position.
 
 Use the schema metadata key `covering_field_ids` for the comma-separated
 decimal dataset field IDs in physical column order after the two system
-columns. Use `__covering_<field_id>` as the physical column name. For example,
-a file carrying fields 3 and 7 has the following suffix:
+columns. Physical names must be unique within the file. Writers can use each field's
+name at build time or choose an unambiguous name if it collides with a system
+column. Readers bind by the field ID at the corresponding ordinal. For example,
+a file carrying dataset fields 3 and 7 can have the following suffix:
 
 ```text
-__covering_3: utf8
-__covering_7: uint64
+id: utf8
+tenant: uint64
 schema metadata: covering_field_ids="3,7"
 ```
 
