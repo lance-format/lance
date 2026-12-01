@@ -217,10 +217,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let params = InvertedIndexParams {
-            covering_columns: vec!["id".into()],
-            ..Default::default()
-        };
+        let mut params = InvertedIndexParams::default();
+        params.covering_columns.push("id".into());
         ds.create_index(&["text"], IndexType::Inverted, None, &params, false)
             .await
             .unwrap();
