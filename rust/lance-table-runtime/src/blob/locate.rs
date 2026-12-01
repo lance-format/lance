@@ -259,6 +259,10 @@ pub async fn collect_blob_v2_descriptor_files(
     Ok(files)
 }
 
+/// Object lengths of External blobs that were written without a size, keyed by
+/// `(base_id, uri)`.
+pub type ExternalBlobSizes = HashMap<(u32, String), u64>;
+
 /// The data file that holds a blob field within one fragment.
 #[derive(Clone)]
 struct BlobReadLocation {
@@ -283,9 +287,7 @@ pub struct BlobLocator<'a> {
     stores: HashMap<u32, Arc<ObjectStore>>,
     external_stores: HashMap<u32, Arc<ObjectStore>>,
     sources: HashMap<BlobSourceKey, Arc<BlobSource>>,
-    /// Object lengths of External blobs, keyed by `(base_id, uri)`, for
-    /// descriptors that were written without a size.
-    external_sizes: HashMap<(u32, String), u64>,
+    external_sizes: ExternalBlobSizes,
 }
 
 impl<'a> BlobLocator<'a> {
@@ -300,6 +302,19 @@ impl<'a> BlobLocator<'a> {
             sources: HashMap::new(),
             external_sizes: HashMap::new(),
         }
+    }
+
+    /// Start from External blob lengths that an earlier locator already
+    /// resolved, so they are not requested again.
+    pub fn with_external_sizes(mut self, sizes: ExternalBlobSizes) -> Self {
+        self.external_sizes = sizes;
+        self
+    }
+
+    /// The External blob lengths this locator resolved, for reuse by a later
+    /// locator.
+    pub fn into_external_sizes(self) -> ExternalBlobSizes {
+        self.external_sizes
     }
 
     /// Look up the lengths of all External blobs in `descriptions` that were

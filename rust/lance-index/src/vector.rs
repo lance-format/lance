@@ -204,9 +204,8 @@ pub struct Query {
     /// 0.1 and 0.25 select profiles targeting 80% and 90% mean partition-routing
     /// recall; 0.5 retains Auto's nominal 95% target. These are empirical targets,
     /// not per-query guarantees or end-to-end Recall@k guarantees. Intermediate
-    /// budgets interpolate geometrically between these anchors. Hamming and
-    /// larger k interpolate around their existing Auto budget without calibrated
-    /// targets. Later candidate-count expansion is unchanged.
+    /// budgets interpolate geometrically between these anchors. Larger k extrapolates
+    /// float-metric probe budgets. Hamming uses its legacy heuristic. Later candidate-count expansion is unchanged.
     /// Caller options are resolved by [`ProbeParams`] before execution: an explicit
     /// effort ignores fixed `nprobes`, while explicit minimum/maximum bounds remain.
     /// This does not control quantization accuracy, HNSW ef, or refinement.

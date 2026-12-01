@@ -72,6 +72,7 @@ pub mod delta;
 pub mod expire;
 pub mod files;
 pub mod fragment;
+mod fragment_pruning;
 pub(crate) mod fragment_slice;
 mod hash_joiner;
 pub mod index;
@@ -1530,7 +1531,10 @@ impl Dataset {
         .await
     }
 
-    async fn apply_commit_with_expected_latest_version(
+    /// [`Self::apply_commit`] that lands only on `expected_latest_version`:
+    /// one attempt, no rebase, and a retryable conflict when a newer version
+    /// was committed first.
+    pub(crate) async fn apply_commit_with_expected_latest_version(
         &mut self,
         transaction: Transaction,
         build_config: &ManifestBuildConfig,
@@ -3765,6 +3769,10 @@ impl Dataset {
     ///
     /// For a caller that must not write anything until the whole projection
     /// is known to be valid against this revision.
+    ///
+    /// The one check left to [`Self::drop_columns`] is its refusal to drop a
+    /// primary key column on a table with a MemWAL attached, which needs an
+    /// index read.
     pub fn plan_drop_columns(&self, columns: &[&str]) -> Result<Schema> {
         schema_evolution::plan_drop_columns(self, columns)
     }
@@ -4099,7 +4107,9 @@ impl Dataset {
     ///     .update(12, [("key", "value")])?
     ///     .await?;
     ///
-    /// // Clear field metadata
+    /// // Clear field metadata. This is refused for a packed or blob field,
+    /// // whose replace must restate those keys: see
+    /// // `UpdateFieldMetadataBuilder::replace`.
     /// dataset.update_field_metadata()
     ///     .replace("path.to_field", [] as [UpdateMapEntry; 0])?
     ///     .replace(12, [] as [UpdateMapEntry; 0])?
