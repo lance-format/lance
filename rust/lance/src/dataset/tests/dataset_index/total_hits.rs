@@ -209,4 +209,185 @@ async fn fts_total_hits_rejects_unproven_predicates_before_stream() {
         .await,
         Err(MetadataExecutionError::UnsupportedMetadata(_))
     ));
+    scan.filter("_score > 0").unwrap().prefilter(true);
+    assert!(matches!(
+        scan.try_into_stream_with_metadata(
+            MetadataRequest::new().track_total_hits(TrackTotalHits::Exact)
+        )
+        .await,
+        Err(MetadataExecutionError::UnsupportedMetadata(_))
+    ));
+}
+
+/// Query membership from the producing snapshot's visible text, including the
+/// stable or physical row identity that a ranked result must actually return.
+async fn matching_row_ids(view: &Dataset, term: &str) -> Vec<u64> {
+    let batch = view
+        .scan()
+        .project(&["text"])
+        .unwrap()
+        .with_row_id()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut matches = batch["text"]
+        .as_string::<i32>()
+        .iter()
+        .zip(batch[ROW_ID].as_primitive::<UInt64Type>().values())
+        .filter_map(|(text, id)| {
+            text.is_some_and(|text| text.split_whitespace().any(|word| word == term))
+                .then_some(*id)
+        })
+        .collect::<Vec<_>>();
+    matches.sort_unstable();
+    matches
+}
+
+async fn assert_fts_membership_and_total(view: &Dataset, term: &str) {
+    let expected = matching_row_ids(view, term).await;
+    let query = FullTextSearchQuery::new(term.to_owned())
+        .with_column("text".into())
+        .unwrap();
+    let mut scan = view.scan();
+    scan.full_text_search(query).unwrap().with_row_id();
+    for mode in [
+        TrackTotalHits::Exact,
+        TrackTotalHits::UpTo(NonZeroU64::new(2).unwrap()),
+    ] {
+        let mut result = scan
+            .try_into_stream_with_metadata(MetadataRequest { total_hits: mode })
+            .await
+            .unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = result.try_next().await.unwrap() {
+            rows.extend_from_slice(batch[ROW_ID].as_primitive::<UInt64Type>().values());
+        }
+        rows.sort_unstable();
+        assert_eq!(rows, expected);
+        let total = match mode {
+            TrackTotalHits::UpTo(cap) if cap.get() <= expected.len() as u64 => TotalHits {
+                value: cap.get(),
+                relation: HitRelation::GreaterThanOrEqual,
+            },
+            _ => TotalHits {
+                value: expected.len() as u64,
+                relation: HitRelation::Exact,
+            },
+        };
+        assert_eq!(result.metadata().unwrap().total_hits, Some(total));
+    }
+}
+
+#[tokio::test]
+async fn fts_total_hits_after_compaction_with_deferred_remap() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+
+    let mut view = restricted_match_dataset(
+        &[
+            vec![(0, Some("red")), (1, Some("red"))],
+            vec![(2, Some("red")), (3, Some("blue"))],
+        ],
+        2,
+        false,
+    )
+    .await;
+    let old_rows = matching_row_ids(&view, "red").await;
+    let index = view.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(index.len(), 1);
+    view.delete("id = 0").await.unwrap();
+    let rewrite = compact_files(
+        &mut view,
+        CompactionOptions {
+            target_rows_per_fragment: 128,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rewrite.fragments_removed, 2);
+    assert_eq!(rewrite.fragments_added, 1);
+    assert!(
+        view.load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        view.load_indices_by_name("text_idx").await.unwrap()[0].uuid,
+        index[0].uuid
+    );
+    let current = matching_row_ids(&view, "red").await;
+    assert_eq!(current.len(), 2);
+    assert!(current.iter().all(|row| !old_rows.contains(row)));
+    assert_fts_membership_and_total(&view, "red").await;
+}
+
+#[tokio::test]
+async fn fts_total_hits_stable_id_overlay_committed_after_first_batch() {
+    use crate::dataset::tests::dataset_overlay_index_masking::commit_overlay;
+    use lance_table::format::overlay::OverlayCoverage;
+
+    let before = restricted_match_dataset(
+        &[
+            vec![(0, Some("red")), (1, Some("red")), (2, Some("blue"))],
+            vec![(3, Some("red")), (4, None)],
+        ],
+        2,
+        true,
+    )
+    .await;
+    let original_matches = matching_row_ids(&before, "red").await;
+    assert_eq!(original_matches.len(), 3);
+    let query = FullTextSearchQuery::new("red".into())
+        .with_column("text".into())
+        .unwrap();
+    let mut pinned = before
+        .scan()
+        .full_text_search(query)
+        .unwrap()
+        .with_row_id()
+        .limit(Some(1), None)
+        .unwrap()
+        .try_into_stream_with_metadata(MetadataRequest {
+            total_hits: TrackTotalHits::Exact,
+        })
+        .await
+        .unwrap();
+    let first = pinned.try_next().await.unwrap().unwrap();
+    assert_eq!(first.num_rows(), 1);
+    assert!(original_matches.contains(&first[ROW_ID].as_primitive::<UInt64Type>().value(0)));
+    assert!(matches!(
+        pinned.metadata(),
+        Err(MetadataAccessError::Pending)
+    ));
+
+    // Rows 0 and 1 stop matching. Row 2 now matches with its original stable
+    // ID. Publish this version after the only page, before EOF drives counting.
+    let after = commit_overlay(
+        before.clone(),
+        "total_hits_flip",
+        0,
+        &[1],
+        OverlayCoverage::dense([0, 1, 2].into_iter().collect()),
+        vec![Arc::new(StringArray::from(vec!["blue", "blue", "red"]))],
+    )
+    .await;
+    assert!(after.version().version > before.version().version);
+    let original_nonmatch = matching_row_ids(&before, "blue").await;
+    let updated_matches = matching_row_ids(&after, "red").await;
+    assert_eq!(updated_matches.len(), 2);
+    assert_eq!(original_nonmatch.len(), 1);
+    assert!(updated_matches.contains(&original_nonmatch[0]));
+    assert_fts_membership_and_total(&after, "red").await;
+    assert_fts_membership_and_total(&after, "blue").await;
+    assert_eq!(
+        pinned.finish().await.unwrap().total_hits,
+        Some(TotalHits {
+            value: original_matches.len() as u64,
+            relation: HitRelation::Exact
+        })
+    );
 }

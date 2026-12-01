@@ -17,6 +17,7 @@ use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, Volatility};
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt, future::BoxFuture};
 use lance_datafusion::exec::{execute_plan_with_context, get_session_context, get_task_context};
+use lance_index::scalar::inverted::{DOC_INDEX_COL, SCORE_COL};
 use lance_io::stream::RecordBatchStream;
 
 use super::{DatasetRecordBatchStream, Scanner};
@@ -25,18 +26,22 @@ use crate::{Error, Result};
 
 /// Precision requested for the number of distinct visible matches before paging.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TrackTotalHits {
     /// Omit the total and use the ordinary data stream.
     #[default]
     Off,
     /// Account for every match.
     Exact,
-    /// Stop counting once this many matches have been established.
+    /// Return an exact count below the cap. Once enough distinct rows are
+    /// certified, report the cap with [`HitRelation::GreaterThanOrEqual`].
+    /// The cap may be any positive `u64`, including [`u64::MAX`].
     UpTo(NonZeroU64),
 }
 
 /// How the reported value relates to the full cardinality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HitRelation {
     /// The value equals the full cardinality.
     Exact,
@@ -44,8 +49,26 @@ pub enum HitRelation {
     GreaterThanOrEqual,
 }
 
-/// A count of distinct matching rows.
+impl HitRelation {
+    /// The canonical spelling returned by the language bindings.
+    ///
+    /// ```
+    /// use lance::dataset::scanner::HitRelation;
+    /// assert_eq!(HitRelation::Exact.as_str(), "eq");
+    /// assert_eq!(HitRelation::GreaterThanOrEqual.as_str(), "gte");
+    /// ```
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "eq",
+            Self::GreaterThanOrEqual => "gte",
+        }
+    }
+}
+
+/// A count of distinct matching rows in this execution's dataset snapshot.
+/// Projection, ordering, offset, and limit do not change the match domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TotalHits {
     /// Cardinality or threshold.
     pub value: u64,
@@ -72,6 +95,7 @@ impl TrackTotalHits {
 
 /// Metadata fields to compute for one execution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MetadataRequest {
     /// How to track the total.
     pub total_hits: TrackTotalHits,
@@ -84,6 +108,7 @@ impl MetadataRequest {
     }
 
     /// Request an exact or thresholded match count.
+    #[must_use]
     pub fn track_total_hits(mut self, mode: TrackTotalHits) -> Self {
         self.total_hits = mode;
         self
@@ -92,6 +117,7 @@ impl MetadataRequest {
 
 /// Published on successful end-of-stream, including an empty result page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct QueryMetadata {
     /// Requested match count. Absent when tracking was off.
     pub total_hits: Option<TotalHits>,
@@ -99,6 +125,7 @@ pub struct QueryMetadata {
 
 /// Outcome of submitting a scanner with a metadata request.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MetadataExecutionError {
     /// No certified count exists for this query shape.
     UnsupportedMetadata(String),
@@ -132,6 +159,7 @@ impl From<Error> for MetadataExecutionError {
 
 /// Why final metadata is unavailable.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum MetadataAccessError {
     /// The consumer has not yet observed EOF.
     Pending,
@@ -161,7 +189,7 @@ impl std::error::Error for MetadataAccessError {
 }
 
 /// A nonblocking observer of one result stream's completion.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug)]
 pub struct MetadataHandle(Arc<OnceLock<std::result::Result<QueryMetadata, MetadataAccessError>>>);
 
 impl MetadataHandle {
@@ -187,6 +215,7 @@ enum CountSource {
 }
 
 /// A single streaming execution. Drop or close it to cancel both producers.
+#[must_use = "poll or finish the result to drive the query"]
 pub struct QueryResult {
     data: Option<DatasetRecordBatchStream>,
     schema: SchemaRef,
@@ -200,7 +229,7 @@ impl QueryResult {
             schema: data.schema(),
             data: Some(data),
             counter,
-            completion: MetadataHandle::default(),
+            completion: MetadataHandle(Arc::new(OnceLock::new())),
         }
     }
 
@@ -295,7 +324,17 @@ impl RecordBatchStream for QueryResult {
 
 impl Scanner {
     /// Open one data stream and its final metadata on the scanner's pinned dataset.
-    /// The EOF poll drives any remaining count work. Dropping the stream cancels it.
+    /// Returns batches as the ordinary scan produces them. The EOF poll drives
+    /// any remaining count work. [`QueryResult::metadata`] returns
+    /// [`MetadataAccessError::Pending`] until that poll completes. Use
+    /// [`QueryResult::close`] or drop the stream to cancel even if a caller
+    /// still holds its [`MetadataHandle`].
+    ///
+    /// Explicit counting supports visible scalar scans with deterministic
+    /// predicates and single-column, row-level term and positive OR searches.
+    /// Unsupported plans return [`MetadataExecutionError::UnsupportedMetadata`]
+    /// before yielding a batch. With [`TrackTotalHits::Off`], the scanner opens
+    /// its ordinary data stream and the result reports an absent total.
     ///
     /// ```
     /// # use lance::Dataset;
@@ -347,6 +386,16 @@ impl Scanner {
 
         let mut scanner = self.clone();
         if let Some(expr) = self.get_expr_filter()? {
+            if self.full_text_query.is_some()
+                && expr
+                    .column_refs()
+                    .iter()
+                    .any(|column| matches!(column.name.as_str(), SCORE_COL | DOC_INDEX_COL))
+            {
+                return Err(MetadataExecutionError::UnsupportedMetadata(
+                    "total_hits cannot apply an FTS result column as a row prefilter".into(),
+                ));
+            }
             // Freeze the resolved predicate once for data and count. Bind-time
             // constants (for example a folded timestamp) cannot drift at EOF.
             let unsupported = expr
@@ -562,6 +611,7 @@ mod tests {
             (expected - 1, HitRelation::GreaterThanOrEqual),
             (expected, HitRelation::GreaterThanOrEqual),
             (expected + 1, HitRelation::Exact),
+            (u64::MAX, HitRelation::Exact),
         ] {
             let request = MetadataRequest::new()
                 .track_total_hits(TrackTotalHits::UpTo(NonZeroU64::new(cap).unwrap()));
@@ -610,6 +660,31 @@ mod tests {
                 .value,
             expected + 1
         );
+    }
+
+    // Exercise full-width arithmetic without constructing a dataset with 2^64 rows.
+    #[rstest]
+    #[case::below_max(TrackTotalHits::UpTo(NonZeroU64::MAX), u64::MAX - 1, u64::MAX - 1, HitRelation::Exact)]
+    #[case::at_max(
+        TrackTotalHits::UpTo(NonZeroU64::MAX),
+        u64::MAX,
+        u64::MAX,
+        HitRelation::GreaterThanOrEqual
+    )]
+    #[case::above_cap(
+        TrackTotalHits::UpTo(NonZeroU64::MIN),
+        u64::MAX,
+        1,
+        HitRelation::GreaterThanOrEqual
+    )]
+    #[case::exact_max(TrackTotalHits::Exact, u64::MAX, u64::MAX, HitRelation::Exact)]
+    fn total_hits_at_u64_boundaries(
+        #[case] mode: TrackTotalHits,
+        #[case] cardinality: u64,
+        #[case] value: u64,
+        #[case] relation: HitRelation,
+    ) {
+        assert_eq!(mode.summarize(cardinality), TotalHits { value, relation });
     }
 
     #[tokio::test]
