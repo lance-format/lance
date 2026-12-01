@@ -96,7 +96,7 @@ pub fn vector_index_details(
 }
 
 /// Write padded RQ under a distinct manifest identity so older readers fall back to flat search.
-pub(crate) fn vector_index_details_for_column(
+pub fn vector_index_details_for_column(
     dataset: &Dataset,
     column: &str,
     params: &VectorIndexParams,
@@ -386,7 +386,7 @@ pub(in crate::index) fn recorded_vector_metric(
         .map(DistanceType::from)
 }
 
-pub(crate) fn is_vector_details_type(type_url: &str) -> bool {
+pub fn is_vector_details_type(type_url: &str) -> bool {
     type_url.rsplit_once('/').is_some_and(|(_, name)| {
         name.eq_ignore_ascii_case("lance.index.pb.VectorIndexDetails")
             // MemWAL flush briefly used this pre-pb package name.
@@ -407,9 +407,7 @@ fn is_legacy_vector_details_marker(type_url: &str) -> bool {
         .is_some_and(|(_, name)| name.eq_ignore_ascii_case("lance.table.VectorIndexDetails"))
 }
 
-pub(crate) fn decode_vector_details(
-    details: &prost_types::Any,
-) -> Result<Option<VectorIndexDetails>> {
+pub fn decode_vector_details(details: &prost_types::Any) -> Result<Option<VectorIndexDetails>> {
     if is_padded_rabit_details(&details.type_url) {
         let wrapper = PaddedRabitIndexDetails::decode(details.value.as_slice())
             .map_err(|e| Error::index(format!("Invalid padded RQ manifest details: {e}")))?;
