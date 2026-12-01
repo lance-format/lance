@@ -51,8 +51,10 @@ loaded, is file corruption.
 A row-level FTS segment may store fields declared by
 `IndexMetadata.covering_fields` in its partition document files. In each
 `part_<id>_docs.lance`, the document address and token count remain the first
-two columns. Writers append one column per carried field, preserving its
-Arrow type and nullability. Document ordinal `i` in the partition's posting
+two columns. Writers append one column per carried field, using its dataset
+Arrow type. A writer may make the physical field nullable to represent an
+invisible document retained until maintenance. Every visible document must
+preserve its source value, including nulls. Document ordinal `i` in the partition's posting
 lists selects row `i` of every column in that document file. Empty or null
 values occupy their document's ordinary position.
 
