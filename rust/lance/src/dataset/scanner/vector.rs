@@ -1142,7 +1142,10 @@ impl Scanner {
         // Union: flat paths first (matching original order), then ANN results.
         flat_inputs.push(knn_node);
         let unioned = UnionExec::try_new(flat_inputs)?;
-        if keep_quantized_distances {
+        // Exact refinement has already scored the indexed candidates. Each flat
+        // input was scored by flat_knn with the same query before the union.
+        let exact_inputs = q.refine_factor.is_some() && !self.is_batch_nearest;
+        if keep_quantized_distances || exact_inputs {
             let parallel = unioned.properties().partitioning.partition_count() > 1;
             Self::sorted_top_k(unioned, q.k, parallel)
         } else {
