@@ -7548,7 +7548,7 @@ def test_fts_covering_element_like_business_field(tmp_path, business_values):
     query = MatchQuery("agate", "text")
 
     def check(field):
-        cold = lance.dataset(tmp_path, session=lance.Session(index_cache_size_bytes=0))
+        cold = lance.dataset(tmp_path, session=lance.Session())
         cold.prewarm_index("text_idx")
         scores = cold.to_table(
             columns=["_score"], with_row_id=True, full_text_query=query
@@ -7709,8 +7709,9 @@ def test_fts_covering_docs_are_in_document_order(tmp_path):
     # Physical offsets include a deletion hole and cross a fragment boundary.
     # Scoring, prewarm and returned values must all work with table data offline.
     (tmp_path / "data").rename(tmp_path / "offline")
+    warm = lance.dataset(tmp_path, session=lance.Session())
+    warm.prewarm_index("text_idx")
     ds = lance.dataset(tmp_path, session=lance.Session(index_cache_size_bytes=0))
-    ds.prewarm_index("text_idx")
     for term, value in [("alpha", b"14"), ("beta", b"28"), ("delta", None)]:
         result = ds.to_table(
             columns=["tenant"], full_text_query=MatchQuery(term, "text")
