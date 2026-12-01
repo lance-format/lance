@@ -5290,6 +5290,7 @@ mod composite {
     #[case::composite("composite", false)]
     #[case::merge_rewrite("merge", false)]
     #[case::single_remap("remap", false)]
+    #[case::hookless_aligned("aligned", true)]
     #[case::hookless_create("create", true)]
     #[case::hookless_composite("composite", true)]
     #[case::hookless_merge("merge", true)]
@@ -5302,9 +5303,10 @@ mod composite {
         use lance_table::transaction::RewrittenIndex;
 
         let dir = TempStrDir::default();
+        let dimension = if operation == "aligned" { 32 } else { 33 };
         let vectors = FixedSizeListArray::try_new_from_values(
-            Float32Array::from_iter_values((0..64 * 33).map(|i| (i % 101) as f32)),
-            33,
+            Float32Array::from_iter_values((0..64 * dimension).map(|i| (i % 101) as f32)),
+            dimension,
         )
         .unwrap();
         let batch =
@@ -5365,10 +5367,12 @@ mod composite {
             .execute_uncommitted()
             .await
             .unwrap();
-        assert_eq!(staged.index_version, 4);
-        assert!(staged.declares_rabit_padding());
+        let expected_version = if dimension == 32 { 2 } else { 4 };
+        assert_eq!(staged.index_version, expected_version);
+        assert_eq!(staged.declares_rabit_padding(), dimension == 33);
         let replacement_id = staged.uuid;
-        if operation != "remap" {
+        let valid = matches!(operation, "remap" | "aligned");
+        if !valid {
             staged.index_version = 2;
             staged.index_details = Some(Arc::new(
                 prost_types::Any::from_msg(&VectorIndexDetails {
@@ -5381,7 +5385,7 @@ mod composite {
         }
         let version = dataset.version_id();
         let transaction = match operation {
-            "create" => Transaction::new(
+            "create" | "aligned" => Transaction::new(
                 version,
                 Operation::CreateIndex {
                     new_indices: vec![staged],
@@ -5426,13 +5430,13 @@ mod composite {
                 .execute(transaction)
                 .await
         };
-        if operation == "remap" {
+        if valid {
             let ds = result.unwrap();
             let indices = load_all_indices(&ds).await.unwrap();
             assert_eq!(indices.len(), 1);
             assert_eq!(indices[0].uuid, replacement_id);
-            assert_eq!(indices[0].index_version, 4);
-            assert!(indices[0].declares_rabit_padding());
+            assert_eq!(indices[0].index_version, expected_version);
+            assert_eq!(indices[0].declares_rabit_padding(), dimension == 33);
             return;
         }
         let error = result.expect_err("a padded RQ file cannot publish as v2 Flat");
