@@ -822,13 +822,10 @@ mod tests {
     }
 
     fn mark_blob(field: FieldRef) -> Action {
-        Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field,
-                updates: merge(&[(BLOB_META_KEY, Some("true"))]),
-            }],
-            ..Default::default()
-        })
+        Action::ConfigUpdate(
+            ConfigUpdate::default()
+                .with_field_metadata(field, merge(&[(BLOB_META_KEY, Some("true"))])),
+        )
     }
 
     /// Data files keep the layout they were written with, so the action path
@@ -857,18 +854,21 @@ mod tests {
     /// Re-encode field 0 of `fragment`: tombstone it and bind it to a new file.
     fn reencode_field_zero(fragment: u64) -> [Action; 2] {
         [
-            Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(fragment),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: false,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Committed(fragment),
-                file: one_column_file(&format!("data/reencoded-{fragment}.lance")),
-                field_ids: vec![FieldRef::Committed(0)],
-                data_change: false,
-                base: None,
-            }),
+            Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
+                Ref::Committed(fragment),
+                vec![FieldRef::Committed(0)],
+                false,
+            )),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Committed(fragment),
+                    one_column_file(&format!("data/reencoded-{fragment}.lance")),
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    false,
+                )
+                .unwrap(),
+            ),
         ]
     }
 
@@ -897,13 +897,12 @@ mod tests {
         let mut actions = Vec::new();
         actions.extend(reencode_field_zero(0));
         actions.extend(reencode_field_zero(1));
-        actions.push(Action::ConfigUpdate(ConfigUpdate {
-            field_metadata: vec![FieldMetadataUpdate {
-                field: FieldRef::Committed(0),
-                updates: merge(&[("description", Some("re-encoded"))]),
-            }],
-            ..Default::default()
-        }));
+        actions.push(Action::ConfigUpdate(
+            ConfigUpdate::default().with_field_metadata(
+                FieldRef::Committed(0),
+                merge(&[("description", Some("re-encoded"))]),
+            ),
+        ));
 
         let next = apply(&manifest, actions).unwrap();
 
@@ -926,11 +925,7 @@ mod tests {
         let next = apply(
             &backed_manifest(),
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: added_field("fresh"),
-                }),
+                Action::AddField(AddField::new(0, added_field("fresh"))),
                 mark_blob(FieldRef::Local(0)),
             ],
         )
@@ -966,9 +961,9 @@ mod tests {
         let child = manifest.schema.field("s.a").unwrap().id;
         let error = apply(
             &manifest,
-            vec![Action::DropField(DropField {
-                field: FieldRef::Committed(child),
-            })],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                child,
+            )))],
         )
         .unwrap_err();
         assert!(
@@ -979,11 +974,9 @@ mod tests {
         let (manifest, parent) = packed_struct_manifest(Vec::new());
         let next = apply(
             &manifest,
-            vec![Action::AddField(AddField {
-                local: 0,
-                parent: Some(FieldRef::Committed(parent)),
-                def: added_field("a"),
-            })],
+            vec![Action::AddField(
+                AddField::new(0, added_field("a")).with_parent(FieldRef::Committed(parent)),
+            )],
         )
         .unwrap();
         assert!(next.schema.field("s.a").is_some());
