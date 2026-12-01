@@ -12,7 +12,7 @@ use crate::dataset::scanner::{
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::Schema as ArrowSchema;
 use arrow_schema::SortOptions;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use datafusion::common::NullEquality;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::JoinType;
@@ -97,6 +97,11 @@ pub struct DatasetDeltaBuilder {
     end_version: Option<u64>,
     begin_timestamp: Option<DateTime<Utc>>,
     end_timestamp: Option<DateTime<Utc>>,
+    /// Caller bounds from a microsecond-precision binding, before that binding
+    /// expands the bucket. Chronology uses these. The scan uses
+    /// [`Self::begin_timestamp`] and [`Self::end_timestamp`].
+    caller_begin_timestamp: Option<DateTime<Utc>>,
+    caller_end_timestamp: Option<DateTime<Utc>>,
 }
 
 impl DatasetDeltaBuilder {
@@ -109,12 +114,14 @@ impl DatasetDeltaBuilder {
             end_version: None,
             begin_timestamp: None,
             end_timestamp: None,
+            caller_begin_timestamp: None,
+            caller_end_timestamp: None,
         }
     }
 
     /// Compare the current dataset version against the specified version.
     ///
-    /// The delta will automatically order the versions so that `begin_version` < `end_version`.
+    /// The delta automatically orders the versions so that `begin_version` <= `end_version`.
     /// Cannot be used together with explicit `with_begin_version` and `with_end_version`.
     pub fn compared_against_version(mut self, version: u64) -> Self {
         self.compared_against_version = Some(version);
@@ -141,6 +148,10 @@ impl DatasetDeltaBuilder {
 
     /// Set the beginning timestamp for the delta (exclusive).
     ///
+    /// The boundary is the latest version whose commit time is strictly before
+    /// `timestamp`. Comparison uses the full [`DateTime<Utc>`], including
+    /// sub-microsecond digits stored on the manifest.
+    ///
     /// Must be used together with `with_end_date`.
     /// Cannot be used together with `compared_against_version` or explicit version range.
     pub fn with_begin_date(mut self, timestamp: DateTime<Utc>) -> Self {
@@ -150,10 +161,35 @@ impl DatasetDeltaBuilder {
 
     /// Set the ending timestamp for the delta (inclusive).
     ///
+    /// The boundary is the latest version whose commit time is at or before
+    /// `timestamp`, compared at full [`DateTime<Utc>`] precision.
+    ///
     /// Must be used together with `with_begin_date`.
     /// Cannot be used together with `compared_against_version` or explicit version range.
     pub fn with_end_date(mut self, timestamp: DateTime<Utc>) -> Self {
         self.end_timestamp = Some(timestamp);
+        self
+    }
+
+    /// Record the caller's begin date, before a binding expands it.
+    ///
+    /// Python datetimes are microseconds. The binding stores the expanded
+    /// cutoff with [`Self::with_begin_date`] and the original instant here, so
+    /// [`DatasetDelta`] can reject a reversed window on the caller's values.
+    /// Equal dates stay ordered: expanding them first would make the exclusive
+    /// begin one nanosecond past the inclusive end.
+    #[doc(hidden)]
+    pub fn with_caller_begin_date(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.caller_begin_timestamp = Some(timestamp);
+        self
+    }
+
+    /// Record the caller's end date, before a binding expands it.
+    ///
+    /// Pair with [`Self::with_caller_begin_date`].
+    #[doc(hidden)]
+    pub fn with_caller_end_date(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.caller_end_timestamp = Some(timestamp);
         self
     }
 
@@ -227,11 +263,48 @@ impl DatasetDeltaBuilder {
             base_dataset: self.dataset,
             begin_timestamp: begin_ts,
             end_timestamp: end_ts,
+            caller_begin_timestamp: self.caller_begin_timestamp,
+            caller_end_timestamp: self.caller_end_timestamp,
         })
     }
 }
 
+/// Floor to the microsecond a Python `datetime` can store.
+fn floor_to_microsecond(ts: DateTime<Utc>) -> DateTime<Utc> {
+    let remainder_ns = i64::from(ts.timestamp_subsec_nanos() % 1_000);
+    ts - TimeDelta::nanoseconds(remainder_ns)
+}
+
+/// Exclusive-begin bound for a microsecond-precision caller.
+///
+/// [`DatasetDelta`] compares full nanosecond timestamps and does not call this.
+/// Python `datetime` only has microseconds, and `versions()` / `get_version()`
+/// floor the manifest time to that. One microsecond past the floored value is
+/// strictly after every commit in the bucket, so the resolver's strictly-before
+/// comparison selects the later of those commits and the exclusive start drops
+/// the whole bucket.
+#[doc(hidden)]
+pub fn exclusive_begin_for_microsecond(timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    floor_to_microsecond(timestamp)
+        .checked_add_signed(TimeDelta::microseconds(1))
+        .expect("microsecond bucket stays inside DateTime<Utc>")
+}
+
+/// Inclusive-end bound for a microsecond-precision caller.
+///
+/// [`DatasetDelta`] compares full nanosecond timestamps and does not call this.
+/// One nanosecond before the next microsecond includes every commit in this
+/// one and excludes a commit that lands on the following microsecond.
+#[doc(hidden)]
+pub fn inclusive_end_for_microsecond(timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    exclusive_begin_for_microsecond(timestamp)
+        .checked_sub_signed(TimeDelta::nanoseconds(1))
+        .expect("one nanosecond before the next microsecond stays in range")
+}
+
 /// APIs for exploring changes between two versions of a dataset.
+///
+/// Accessors reject reversed version or date ranges.
 pub struct DatasetDelta {
     /// The base version number for comparison.
     pub(crate) begin_version: u64,
@@ -241,6 +314,8 @@ pub struct DatasetDelta {
     pub(crate) base_dataset: Dataset,
     pub(crate) begin_timestamp: Option<DateTime<Utc>>,
     pub(crate) end_timestamp: Option<DateTime<Utc>>,
+    caller_begin_timestamp: Option<DateTime<Utc>>,
+    caller_end_timestamp: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -254,15 +329,42 @@ impl DatasetDelta {
     /// Resolve the effective version range for this delta.
     ///
     /// If a date window is set (`begin_timestamp` and `end_timestamp` provided), this lazily
-    /// maps timestamps to version ids by scanning dataset versions:
+    /// maps timestamps to version ids by scanning dataset versions. Both comparisons use the
+    /// full timestamp, including sub-microsecond digits. Commit times and a direct
+    /// [`DateTime<Utc>`] bound are not floored here. A binding may record the
+    /// caller's original dates; those are compared for chronology before this
+    /// scan, and the stored cutoffs are not checked again:
     /// - Begin is exclusive: pick the greatest version with `timestamp < begin_timestamp`.
     /// - End is inclusive:  pick the greatest version with `timestamp <= end_timestamp`.
     ///
     /// If no date window is set, returns the explicit `begin_version`/`end_version` stored on
     /// the struct.
     async fn resolve_range(&self) -> Result<(u64, u64)> {
-        if let (Some(begin_ts), Some(end_ts)) = (self.begin_timestamp, self.end_timestamp) {
-            // Load all dataset versions and fold them to a version interval matching the date window
+        // A microsecond binding expands equal caller dates to
+        // (t + 1000ns, t + 999ns). Compare the original pair first so that
+        // window is empty, and so a reversed pair names the caller's dates.
+        if let (Some(begin_ts), Some(end_ts)) =
+            (self.caller_begin_timestamp, self.caller_end_timestamp)
+            && begin_ts > end_ts
+        {
+            return Err(Error::invalid_input(format!(
+                "begin date {begin_ts} is newer than end date {end_ts}"
+            )));
+        }
+        let dates = (self.begin_timestamp, self.end_timestamp);
+        let (begin_version, end_version) = if let (Some(begin_ts), Some(end_ts)) = dates {
+            // Direct `DateTime<Utc>` callers have no pre-expansion pair.
+            // Skip this once caller bounds were accepted: their expanded
+            // cutoffs can be one nanosecond out of order.
+            if self.caller_begin_timestamp.is_none()
+                && self.caller_end_timestamp.is_none()
+                && begin_ts > end_ts
+            {
+                return Err(Error::invalid_input(format!(
+                    "begin date {begin_ts} is newer than end date {end_ts}"
+                )));
+            }
+            // Load all dataset versions and fold them to a version interval matching the date window.
             let versions = self.base_dataset.versions().await?;
             let mut begin_version: u64 = 0;
             let mut end_version: u64 = 0;
@@ -276,8 +378,8 @@ impl DatasetDelta {
                     end_version = v.version;
                 }
             }
-            Ok((begin_version, end_version))
-        } else if let (Some(begin_ts), None) = (self.begin_timestamp, self.end_timestamp) {
+            (begin_version, end_version)
+        } else if let (Some(begin_ts), None) = dates {
             // Open-ended range: use latest version as end
             let versions = self.base_dataset.versions().await?;
             let mut begin_version: u64 = 0;
@@ -287,16 +389,25 @@ impl DatasetDelta {
                 }
             }
             let end_version = self.base_dataset.latest_version_id().await?;
-            Ok((begin_version, end_version))
+            (begin_version, end_version)
         } else {
             // No date window: use the pre-resolved version interval
-            Ok((self.begin_version, self.end_version))
+            (self.begin_version, self.end_version)
+        };
+        if begin_version > end_version {
+            return Err(Error::invalid_input(format!(
+                "begin version {begin_version} is newer than end version {end_version}"
+            )));
         }
+        Ok((begin_version, end_version))
     }
 
     /// Listing the transactions between two versions.
     pub async fn list_transactions(&self) -> Result<Vec<Transaction>> {
         let (begin_version, end_version) = self.resolve_range().await?;
+        if begin_version == end_version {
+            return Ok(Vec::new());
+        }
         stream::iter((begin_version + 1)..=end_version)
             .map(|version| {
                 let base_dataset = self.base_dataset.clone();
@@ -353,13 +464,6 @@ impl DatasetDelta {
     /// ```
     pub async fn get_deleted_row_ids(&self) -> Result<DatasetRecordBatchStream> {
         let (begin_version, end_version) = self.resolve_range().await?;
-        if begin_version > end_version {
-            // A reversed range would report the rows the range added as
-            // deleted.
-            return Err(Error::invalid_input(format!(
-                "begin version {begin_version} is newer than end version {end_version}"
-            )));
-        }
         let schema = Arc::new(ArrowSchema::new(vec![ROW_ID_FIELD.clone()]));
         // Version 0 is the empty snapshot: nothing is live at it, so nothing
         // is deleted relative to it.
@@ -1407,7 +1511,6 @@ mod tests {
     #[case::empty_snapshot(0, 0)]
     #[case::same_version(1, 1)]
     #[case::unchanged_range(2, 3)]
-    #[case::reversed_range(3, 1)]
     #[tokio::test]
     async fn test_delta_pruning_empty(#[case] begin: u64, #[case] end: u64) {
         let mut dataset = create_test_dataset(4, 1, "value", true).await;
@@ -1421,6 +1524,11 @@ mod tests {
             .with_end_version(end)
             .build()
             .unwrap();
+        assert_eq!(
+            delta.list_transactions().await.unwrap().len() as u64,
+            end - begin
+        );
+        assert!(collect_deleted(&delta).await.is_empty());
         for stream in [
             delta.get_inserted_rows().await.unwrap(),
             delta.get_updated_rows().await.unwrap(),
@@ -1514,10 +1622,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_no_transaction() {
-        let ds = create_test_dataset(1_000, 10, "value", false).await;
+        let ds = create_test_dataset(2, 1, "value", false).await;
         let delta = ds.delta().compared_against_version(1).build().unwrap();
-        let result = delta.list_transactions().await;
-        assert_eq!(result.unwrap().len(), 0);
+        assert!(delta.list_transactions().await.unwrap().is_empty());
+
+        let delta = ds
+            .delta()
+            .with_begin_version(u64::MAX)
+            .with_end_version(u64::MAX)
+            .build()
+            .unwrap();
+        assert!(delta.list_transactions().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2290,6 +2405,7 @@ mod tests {
 
         for builder in builders {
             let delta = builder.build().unwrap();
+            assert_eq!(delta.list_transactions().await.unwrap().len(), 2);
             let stream = match change {
                 RowChange::Inserted => delta.get_inserted_rows().await,
                 RowChange::Updated => delta.get_updated_rows().await,
@@ -2816,22 +2932,80 @@ mod tests {
         );
     }
 
-    /// A reversed range would report the rows the range added as deleted.
+    #[rstest]
+    #[case::versions(false, "begin version 2 is newer than end version 1")]
+    #[case::dates(
+        true,
+        "begin date 1970-01-01 00:00:15 UTC is newer than end date 1970-01-01 00:00:14 UTC"
+    )]
     #[tokio::test]
-    async fn test_deleted_row_ids_rejects_a_reversed_range() {
+    async fn test_delta_rejects_reversed_ranges(#[case] by_date: bool, #[case] message: &str) {
         let dir = lance_core::utils::tempfile::TempStrDir::default();
-        write_dataset_temp(&dir, 0, 10, 1, "v1", true, false).await;
-        let ds = write_dataset_temp(&dir, 10, 10, 1, "v2", true, true).await;
-        let delta = ds
+        MockClock::set_system_time(std::time::Duration::from_secs(10));
+        write_dataset_temp(&dir, 0, 2, 1, "v1", true, false).await;
+        MockClock::set_system_time(std::time::Duration::from_secs(20));
+        let ds = write_dataset_temp(&dir, 2, 2, 1, "v2", true, true).await;
+        let builder = if by_date {
+            // Both timestamps map to v1. The date order still matters.
+            ds.delta()
+                .with_begin_date(chrono::DateTime::from_timestamp(15, 0).unwrap())
+                .with_end_date(chrono::DateTime::from_timestamp(14, 0).unwrap())
+        } else {
+            ds.delta().with_begin_version(2).with_end_version(1)
+        };
+        let delta = builder.build().unwrap();
+        for result in [
+            delta.list_transactions().await.map(drop),
+            delta.get_inserted_rows().await.map(drop),
+            delta.get_updated_rows().await.map(drop),
+            delta.get_upserted_rows().await.map(drop),
+            delta.get_deleted_row_ids().await.map(drop),
+        ] {
+            let err = result.expect_err("a reversed range must be rejected");
+            assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    /// Equal Python dates expand to a one-nanosecond reversal. Chronology uses
+    /// the original pair, so the window is empty and `build` does not fail.
+    #[tokio::test]
+    async fn test_equal_caller_dates_are_empty_after_microsecond_expansion() {
+        let dataset = create_test_dataset(1, 1, "v1", true).await;
+        let caller = chrono::DateTime::<chrono::Utc>::from_timestamp(10, 0).unwrap();
+        let expanded_begin = super::exclusive_begin_for_microsecond(caller);
+        let expanded_end = super::inclusive_end_for_microsecond(caller);
+        assert!(expanded_begin > expanded_end);
+
+        let delta = dataset
             .delta()
-            .with_begin_version(2)
-            .with_end_version(1)
+            .with_caller_begin_date(caller)
+            .with_caller_end_date(caller)
+            .with_begin_date(expanded_begin)
+            .with_end_date(expanded_end)
             .build()
             .unwrap();
-        let Err(err) = delta.get_deleted_row_ids().await else {
-            panic!("a reversed range must be rejected")
-        };
-        assert!(err.to_string().contains("newer than end version"), "{err}");
+        assert!(delta.list_transactions().await.unwrap().is_empty());
+        let upserted = collect_stream(delta.get_upserted_rows().await.unwrap()).await;
+        assert_eq!(upserted.num_rows(), 0);
+        assert!(collect_deleted(&delta).await.is_empty());
+
+        let begin = caller + chrono::Duration::microseconds(1);
+        let reversed = dataset
+            .delta()
+            .with_caller_begin_date(begin)
+            .with_caller_end_date(caller)
+            .with_begin_date(super::exclusive_begin_for_microsecond(begin))
+            .with_end_date(expanded_end)
+            .build()
+            .unwrap();
+        let err = reversed.list_transactions().await.unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "begin date {begin} is newer than end date {caller}"
+            )),
+            "{err}"
+        );
     }
 
     /// A window opening before v1 resolves begin to the version-0 sentinel:
@@ -2853,6 +3027,165 @@ mod tests {
         assert!(
             deleted.is_empty(),
             "nothing is deleted relative to the empty snapshot: {deleted:?}"
+        );
+    }
+
+    /// Full-precision bounds follow the manifest timestamp, nanoseconds
+    /// included. An exclusive begin at v2's own timestamp selects v1, and an
+    /// inclusive end at v3's own timestamp keeps the delete. Version 4 stays
+    /// past that end. 187ns and 297ns are remainders a floored comparison
+    /// would have discarded.
+    #[tokio::test]
+    async fn test_full_precision_timestamp_bounds_select_the_version_range() {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        MockClock::set_system_time(std::time::Duration::new(1_700_000_000, 187));
+        let data = lance_datagen::gen_batch()
+            .col("key", array::cycle::<Int32Type>(vec![1, 9]))
+            .col("value", array::fill_utf8("v1".to_string()))
+            .into_reader_rows(RowCount::from(2), BatchCount::from(1));
+        let ds = Dataset::write(
+            data,
+            &dir,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.version().version, 1);
+
+        MockClock::set_system_time(std::time::Duration::new(1_700_000_001, 297));
+        let mut ds = write_dataset_temp(&dir, 2, 1, 1, "v2", true, true).await;
+        assert_eq!(ds.version().version, 2);
+        let live = ds.scan().with_row_id().try_into_batch().await.unwrap();
+        let keys = live["key"].as_primitive::<Int32Type>().values();
+        let row_ids = live[ROW_ID].as_primitive::<UInt64Type>().values();
+        let row_of_9 = keys
+            .iter()
+            .zip(row_ids)
+            .find(|(key, _)| **key == 9)
+            .map(|(_, row_id)| *row_id);
+        // Rows are written as key 1 then key 9, so the deleted key is row id 1.
+        assert_eq!(row_of_9, Some(1));
+
+        MockClock::set_system_time(std::time::Duration::new(1_700_000_002, 50));
+        ds.delete("key = 9").await.unwrap();
+        assert_eq!(ds.version().version, 3);
+
+        // A commit after the inclusive end. Its key must not leak through.
+        MockClock::set_system_time(std::time::Duration::new(1_700_000_003, 10));
+        let ds = write_dataset_temp(&dir, 3, 1, 1, "v4", true, true).await;
+        assert_eq!(ds.version().version, 4);
+
+        let versions = ds.versions().await.unwrap();
+        assert_eq!(versions[0].timestamp.timestamp_subsec_nanos(), 187);
+        assert_eq!(versions[1].timestamp.timestamp_subsec_nanos(), 297);
+        assert_eq!(versions[2].timestamp.timestamp_subsec_nanos(), 50);
+        // v2's own timestamp is strictly after v1, so the exclusive start is v1.
+        let begin = versions[1].timestamp;
+        let end = versions[2].timestamp;
+
+        let delta = ds
+            .delta()
+            .with_begin_date(begin)
+            .with_end_date(end)
+            .build()
+            .unwrap();
+        assert_eq!(delta.list_transactions().await.unwrap().len(), 2);
+        let inserted = collect_stream(delta.get_inserted_rows().await.unwrap()).await;
+        assert_eq!(
+            inserted["key"].as_primitive::<Int32Type>().values(),
+            &[2],
+            "version 1 must not leak, and version 4 must stay past the end"
+        );
+        assert_eq!(
+            collect_deleted(&delta).await,
+            vec![1],
+            "version 1 is the exclusive start, so its deleted row is reported"
+        );
+    }
+
+    /// v1 at 10s+100ns and v2 at 10s+900ns share a microsecond. A full
+    /// `DateTime<Utc>` bound between them splits the commits. The microsecond
+    /// bucket Python passes still groups them.
+    #[tokio::test]
+    async fn test_submicrosecond_midpoint_splits_commits_python_groups() {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        MockClock::set_system_time(std::time::Duration::new(10, 100));
+        let _v1 = write_dataset_temp(&dir, 1, 1, 1, "v1", true, false).await;
+        MockClock::set_system_time(std::time::Duration::new(10, 900));
+        let _v2 = write_dataset_temp(&dir, 2, 1, 1, "v2", true, true).await;
+        MockClock::set_system_time(std::time::Duration::new(11, 0));
+        let ds = write_dataset_temp(&dir, 3, 1, 1, "v3", true, true).await;
+        assert_eq!(ds.version().version, 3);
+
+        let versions = ds.versions().await.unwrap();
+        assert_eq!(versions[0].timestamp.timestamp_subsec_nanos(), 100);
+        assert_eq!(versions[1].timestamp.timestamp_subsec_nanos(), 900);
+        assert_eq!(versions[2].timestamp.timestamp_subsec_nanos(), 0);
+
+        let keys_of = |delta: super::DatasetDelta| async move {
+            let batch = collect_stream(delta.get_inserted_rows().await.unwrap()).await;
+            let mut keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();
+            keys.sort_unstable();
+            keys
+        };
+
+        let before = chrono::DateTime::<chrono::Utc>::from_timestamp(9, 0).unwrap();
+        let midpoint = chrono::DateTime::<chrono::Utc>::from_timestamp(10, 500).unwrap();
+        let v2_at = versions[1].timestamp;
+
+        // Inclusive end at 10s+500ns is after v1 and before v2.
+        let ended = ds
+            .delta()
+            .with_begin_date(before)
+            .with_end_date(midpoint)
+            .build()
+            .unwrap();
+        assert_eq!(
+            keys_of(ended).await,
+            vec![1],
+            "inclusive end at 10s+500ns returns only v1"
+        );
+
+        // Exclusive start at 10s+500ns is after v1, so v2 stays in the window.
+        let started = ds
+            .delta()
+            .with_begin_date(midpoint)
+            .with_end_date(v2_at)
+            .build()
+            .unwrap();
+        assert_eq!(
+            keys_of(started).await,
+            vec![2],
+            "exclusive start at 10s+500ns includes v2"
+        );
+
+        // The datetime Python would pass for this shared microsecond.
+        let shared = chrono::DateTime::<chrono::Utc>::from_timestamp(10, 0).unwrap();
+        let after = chrono::DateTime::<chrono::Utc>::from_timestamp(11, 0).unwrap();
+        let skipped = ds
+            .delta()
+            .with_begin_date(super::exclusive_begin_for_microsecond(shared))
+            .with_end_date(super::inclusive_end_for_microsecond(after))
+            .build()
+            .unwrap();
+        assert_eq!(
+            keys_of(skipped).await,
+            vec![3],
+            "a microsecond begin skips both commits in that microsecond"
+        );
+        let kept = ds
+            .delta()
+            .with_begin_date(super::exclusive_begin_for_microsecond(before))
+            .with_end_date(super::inclusive_end_for_microsecond(shared))
+            .build()
+            .unwrap();
+        assert_eq!(
+            keys_of(kept).await,
+            vec![1, 2],
+            "a microsecond end keeps both commits in that microsecond"
         );
     }
 
@@ -3275,5 +3608,25 @@ mod tests {
         let mut keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();
         keys.sort_unstable();
         assert_eq!(keys, (0..10).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn test_open_ended_date_delta_reads_other_writers_rows() {
+        MockClock::set_system_time(std::time::Duration::from_secs(10));
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let original = write_dataset_temp(&dir, 0, 1, 1, "v1", true, false).await;
+        assert_eq!(original.version().version, 1);
+
+        MockClock::set_system_time(std::time::Duration::from_secs(20));
+        let begin_ts = chrono::DateTime::<chrono::Utc>::from_timestamp(15, 0).unwrap();
+        let writer = write_dataset_temp(&dir, 100, 1, 1, "v2", true, true).await;
+        assert_eq!(writer.version().version, 2);
+        assert_eq!(original.version().version, 1);
+
+        let delta = original.delta().with_begin_date(begin_ts).build().unwrap();
+        assert_eq!(delta.list_transactions().await.unwrap().len(), 1);
+        let batch = collect_stream(delta.get_upserted_rows().await.unwrap()).await;
+        let keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();
+        assert_eq!(keys, vec![100]);
     }
 }

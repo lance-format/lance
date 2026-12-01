@@ -304,6 +304,10 @@ impl VectorIndex for PreTransformIndex {
         self.inner.partition_size(part_id)
     }
 
+    fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        self.inner.ivf_partition_entry_counts()
+    }
+
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {
         self.inner.sub_index_type()
     }
@@ -625,6 +629,7 @@ mod tests {
             query_parallelism: 4,
             dist_q_c: 1.25,
             approx_mode: super::super::ApproxMode::Accurate,
+            segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
         }
     }

@@ -607,6 +607,7 @@ impl Schema {
     fn do_intersection(&self, other: &Self, ignore_types: bool) -> Result<Self> {
         let mut candidates: Vec<Field> = vec![];
         for field in other.fields.iter() {
+            // Schema fields carry literal root names, not field paths.
             if let Some(candidate_field) = self.fields.iter().find(|f| f.name == field.name) {
                 candidates.push(candidate_field.do_intersection(field, ignore_types)?);
             }
@@ -2927,10 +2928,7 @@ mod tests {
     #[case::plain("plain")]
     #[case::embedded_backtick("a`b")]
     #[case::quoted_name("`a`")]
-    fn test_schema_operations_preserve_literal_names(
-        #[case] name: &str,
-        #[values("project", "intersection", "intersection_ignore_types")] operation: &str,
-    ) {
+    fn test_project_by_schema_preserves_literal_names(#[case] name: &str) {
         // Keep a sibling that would match if the literal name "`a`" were unquoted.
         let arrow_schema = ArrowSchema::new(vec![
             ArrowField::new("a", DataType::Int32, false),
@@ -2944,15 +2942,9 @@ mod tests {
         assert_eq!(schema.field(&path).unwrap().name, name);
         assert_eq!(schema.project(&[path]).unwrap().fields[0].name, name);
 
-        let actual = match operation {
-            "project" => {
-                schema.project_by_schema(&arrow_schema, OnMissing::Error, OnTypeMismatch::Error)
-            }
-            "intersection" => schema.intersection(&schema),
-            "intersection_ignore_types" => schema.intersection_ignore_types(&schema),
-            _ => unreachable!(),
-        }
-        .expect("Schema operations must accept literal top-level field names");
+        let actual = schema
+            .project_by_schema(&arrow_schema, OnMissing::Error, OnTypeMismatch::Error)
+            .unwrap();
 
         assert_eq!(ArrowSchema::from(&actual), arrow_schema);
     }
@@ -2971,10 +2963,14 @@ mod tests {
         assert!(!projection.with_row_addr);
     }
 
-    #[test]
-    fn test_intersection() {
+    #[rstest]
+    #[case::plain("plain")]
+    #[case::backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    fn test_intersection(#[case] name: &str) {
         let arrow_schema = ArrowSchema::new(vec![
-            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new("a", DataType::Int64, false),
+            ArrowField::new(name, DataType::Int32, false),
             ArrowField::new(
                 "b",
                 DataType::Struct(ArrowFields::from(vec![
@@ -2987,6 +2983,8 @@ mod tests {
             ArrowField::new("c", DataType::Float64, false),
         ]);
         let schema = Schema::try_from(&arrow_schema).unwrap();
+        assert_eq!(schema.intersection(&schema).unwrap(), schema);
+        assert_eq!(schema.intersection_ignore_types(&schema).unwrap(), schema);
 
         let arrow_schema = ArrowSchema::new(vec![
             ArrowField::new(

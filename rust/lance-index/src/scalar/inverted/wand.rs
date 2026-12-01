@@ -634,10 +634,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 mode.enabled_for(self.lead.len())
                     || (mode == BulkAndMode::Auto
                         && self.lead.len() >= 4
-                        && self.lead.iter().all(|posting| {
-                            matches!(&posting.list, PostingList::Compressed(list)
-                                if list.block_size == MAX_POSTING_BLOCK_SIZE && list.impacts.is_some())
-                        }))
+                        && self.lead.iter().all(|posting| posting.has_impacts()))
             }
         {
             #[cfg(test)]
