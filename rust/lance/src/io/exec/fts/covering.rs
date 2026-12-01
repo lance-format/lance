@@ -47,10 +47,7 @@ pub(super) fn location_schema() -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
-pub fn fts_doc_location(
-    batch: &RecordBatch,
-    row: usize,
-) -> Result<Option<(Uuid, u64, u32)>> {
+pub fn fts_doc_location(batch: &RecordBatch, row: usize) -> Result<Option<(Uuid, u64, u32)>> {
     let locations = batch
         .column_by_name(FTS_DOC_LOCATION)
         .and_then(|values| values.as_any().downcast_ref::<FixedSizeBinaryArray>())
