@@ -672,18 +672,22 @@ impl<'a> Selector<'a> {
                 BinaryOperator::Or => {
                     let lhs = self.eval_filter_expr(item.clone(), left)?;
                     let rhs = self.eval_filter_expr(item.clone(), right)?;
-                    match (lhs, rhs) {
-                        (Some(lhs), Some(rhs)) => Ok(Some(lhs || rhs)),
-                        (_, _) => Ok(None),
-                    }
+                    // SQL three-valued logic, as in `eval_compare`: unknown
+                    // survives only when neither operand decides the result.
+                    Ok(match (lhs, rhs) {
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    })
                 }
                 BinaryOperator::And => {
                     let lhs = self.eval_filter_expr(item.clone(), left)?;
                     let rhs = self.eval_filter_expr(item.clone(), right)?;
-                    match (lhs, rhs) {
-                        (Some(lhs), Some(rhs)) => Ok(Some(lhs && rhs)),
-                        (_, _) => Ok(None),
-                    }
+                    Ok(match (lhs, rhs) {
+                        (Some(false), _) | (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    })
                 }
                 BinaryOperator::Eq
                 | BinaryOperator::NotEq
