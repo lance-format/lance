@@ -21,8 +21,8 @@ use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef,
 };
-use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::{FutureExt, TryStreamExt};
 use lance_arrow::{list::ListArrayExt, r#struct::StructArrayExt};
 use lance_core::datatypes::{
     BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobKind, BlobV2Layout, Field as LanceField,
@@ -222,11 +222,12 @@ async fn descriptor_to_logical_blob_array(
             .await?
     };
     // One planned read for the batch coalesces neighbouring payloads and keeps
-    // requests in flight, instead of a round trip per row.
+    // requests in flight, instead of a round trip per row. Consume it as a
+    // stream so packed and dedicated payloads, which can be large, are copied
+    // into the builder one at a time rather than all held at once.
     let mut payloads = read_blob_files(blob_files.iter().map(Option::as_ref))
-        .execute()
-        .await?
-        .into_iter();
+        .try_into_stream()
+        .await?;
 
     let data_capacity =
         classification
@@ -300,7 +301,8 @@ async fn descriptor_to_logical_blob_array(
             }
             RowClass::DataBlob => {
                 let data = payloads
-                    .next()
+                    .try_next()
+                    .await?
                     .and_then(|payload| payload.data)
                     .ok_or_else(|| {
                         Error::internal(format!(

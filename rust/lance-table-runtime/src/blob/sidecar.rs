@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow_array::{Array, ArrayRef, StructArray};
 use arrow_schema::Field;
+use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -84,9 +85,8 @@ impl SidecarRewrite {
             }
         }
         let mut inline_payloads = read_blob_files(inline_files.iter().map(Some))
-            .execute()
-            .await?
-            .into_iter();
+            .try_into_stream()
+            .await?;
         for (row, row_addr) in rows.iter().copied().enumerate() {
             let Some(blob) = StoredBlob::parse(values, row)? else {
                 builder.push_null()?;
@@ -117,7 +117,8 @@ impl SidecarRewrite {
                 }
                 StoredBlob::Empty | StoredBlob::Inline { .. } => {
                     let payload = inline_payloads
-                        .next()
+                        .try_next()
+                        .await?
                         .and_then(|payload| payload.data)
                         .ok_or_else(|| {
                             Error::internal(format!("inline blob at row {row} has no read payload"))

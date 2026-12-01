@@ -263,9 +263,8 @@ pub async fn preserve_managed_descriptors(
         }
     }
     let mut inline_payloads = read_blob_files(inline_files.iter().map(Some))
-        .execute()
-        .await?
-        .into_iter();
+        .try_into_stream()
+        .await?;
     for (row, row_addr) in row_addrs.iter().copied().enumerate() {
         let Some(blob) = StoredBlob::parse(values, row)? else {
             builder.push_null()?;
@@ -323,7 +322,8 @@ pub async fn preserve_managed_descriptors(
             })?,
             StoredBlob::Empty | StoredBlob::Inline { .. } => {
                 let payload = inline_payloads
-                    .next()
+                    .try_next()
+                    .await?
                     .and_then(|payload| payload.data)
                     .ok_or_else(|| {
                         Error::internal(format!("inline blob at row {row} has no read payload"))
