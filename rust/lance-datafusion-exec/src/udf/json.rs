@@ -10,7 +10,7 @@ use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
 use lance_arrow::json::{json_path_exists, select_json_path, select_json_path_values};
 use lance_jsonb::jsonpath::JsonPath;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Represents the type of a JSONB value
 #[repr(u8)]
@@ -313,13 +313,18 @@ fn json_value_to_bool(value: lance_jsonb::OwnedJsonb) -> Result<Option<bool>> {
 /// # Returns
 /// String representation of the extracted value, or null if path not found
 pub fn json_extract_udf() -> ScalarUDF {
-    create_udf(
-        "json_extract",
-        vec![DataType::LargeBinary, DataType::Utf8],
-        DataType::Utf8,
-        Volatility::Immutable,
-        Arc::new(json_extract_columnar_impl),
-    )
+    // The planner matches this UDF by identity. SimpleScalarUDF equality
+    // includes the implementation pointer, so share it across registrations.
+    static UDF: LazyLock<ScalarUDF> = LazyLock::new(|| {
+        create_udf(
+            "json_extract",
+            vec![DataType::LargeBinary, DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(json_extract_columnar_impl),
+        )
+    });
+    UDF.clone()
 }
 
 /// Create the json_extract_with_type UDF that returns JSONB bytes with type information

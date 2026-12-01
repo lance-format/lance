@@ -433,6 +433,7 @@ impl RabitScanContext {
                 self.metrics.as_ref(),
                 self.raw_query.clone(),
                 false,
+                None,
             )
             .await
             .map(|prepared| RabitPreparedPartition(PreparedRabitPartition::Ordinary(prepared)))

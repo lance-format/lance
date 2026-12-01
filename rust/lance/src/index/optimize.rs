@@ -26,8 +26,7 @@
 //! against the model of a reference segment; merges combine the task results
 //! that carry their `group` with the committed segments they list into one
 //! segment. A task that is the only input of its merge folds those old
-//! segments in itself, in one pass, except LabelList, whose old segments
-//! remain in the merge stage. Separately, a scalar kind that moved to the
+//! segments in itself, in one pass. Separately, a scalar kind that moved to the
 //! row-address domain while a committed segment still stores row ids (an
 //! RTree segment written by a release before the move, say) stays unsplit:
 //! the split plan would rebuild only the segments it absorbs, leaving a
@@ -87,6 +86,7 @@
 
 mod consolidate;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -94,6 +94,7 @@ use arrow_schema::DataType;
 use chrono::Utc;
 use futures::FutureExt;
 use itertools::Itertools;
+use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
@@ -119,6 +120,7 @@ use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
 };
 use super::loading::{DatasetIndexInternalExt, load_all_indices};
+use super::memory_progress::observing_progress;
 use super::scalar;
 use super::segment::{
     index_is_usable, index_type_is_known, retain_committed_inverted_files,
@@ -266,6 +268,9 @@ pub(crate) fn optimizable_indices<'a>(
         if !options.retrain
             && options.num_indices_to_merge.is_none_or(|n| n == 0)
             && index_group_is_scalar(dataset, &deltas)
+            && !deltas
+                .iter()
+                .any(|index| dataset.legacy_json_requires_query_verification(index))
             && index_group_has_no_unindexed(dataset, &deltas)
         {
             continue;
@@ -365,7 +370,6 @@ pub struct OptimizeIndexTask {
     /// The committed segments this task may fold into its output. For an
     /// unsplit index these are all of its segments; for a split one, the
     /// segments its merge absorbs when this task is the merge's only input.
-    /// LabelList keeps its old segments in the merge stage instead.
     #[serde(with = "index_metadata_hex::vec")]
     pub old_segments: Vec<IndexMetadata>,
     /// How many of `old_segments` to fold in, as
@@ -591,16 +595,41 @@ pub async fn plan_optimize_indices(
     dataset: &Dataset,
     options: &OptimizeOptions,
 ) -> Result<OptimizeIndicesPlan> {
+    let scope = OperationScope::start(ObservedOperation::OptimizeIndices, || None)?;
+    let stages = scope.stages();
+    // A split rebuild, and a `consolidate_selected` over segments with
+    // different models, train a model while planning.
+    let options = observing_options(&stages, options);
+    let plan_stage = stages.start("plan");
     let indices = load_all_indices(dataset).await?;
-    Ok(
-        plan_optimize_indices_or_skip(dataset, &indices, options, OptimizeExecution::Distributed)
+    let plan =
+        plan_optimize_indices_or_skip(dataset, &indices, &options, OptimizeExecution::Distributed)
             .await?
             .unwrap_or_else(|| OptimizeIndicesPlan {
                 plan_id: Uuid::new_v4(),
                 read_version: dataset.manifest.version,
                 tasks: Vec::new(),
                 merges: Vec::new(),
-            }),
+            });
+    plan_stage.complete();
+    scope.finish();
+    Ok(plan)
+}
+
+/// `options`, with a progress that also reports the stages of the builders an
+/// optimization runs into the operation of `stages`; `options` itself when
+/// that operation is not observed.
+pub(crate) fn observing_options<'a>(
+    stages: &StageReporter,
+    options: &'a OptimizeOptions,
+) -> Cow<'a, OptimizeOptions> {
+    if !stages.is_observed() {
+        return Cow::Borrowed(options);
+    }
+    Cow::Owned(
+        options
+            .clone()
+            .progress(observing_progress(stages, options.progress.clone())),
     )
 }
 
@@ -1335,15 +1364,12 @@ async fn pack_split_index(
         }
         let (plan_id, read_version) = (plan.plan_id, plan.read_version);
         let group = plan.merges.len() as u32;
-        // LabelList has a pure segment merger, but its append path would
-        // rescan several old segments. Keep those in the merge stage even
-        // when only one task builds new fragments.
-        let (absorbed_by_task, absorbed_by_merge) =
-            if builds.len() == 1 && !segment_has_label_list_details(&reference) {
-                (absorbed, Vec::new())
-            } else {
-                (Vec::new(), absorbed)
-            };
+        // A single task folds the old segments in itself, in one pass.
+        let (absorbed_by_task, absorbed_by_merge) = if builds.len() == 1 {
+            (absorbed, Vec::new())
+        } else {
+            (Vec::new(), absorbed)
+        };
         for fragments in builds {
             plan.tasks.push(OptimizeIndexTask {
                 plan_id,
@@ -1373,7 +1399,15 @@ impl OptimizeIndexTask {
     /// reads the version it was planned from. `None` when there was nothing
     /// to do after all (a steady-state table, say).
     pub async fn execute(&self, dataset: &Dataset) -> Result<Option<IndexSegmentResult>> {
-        self.execute_with_progress(dataset, noop_progress()).await
+        let scope = OperationScope::start(ObservedOperation::OptimizeIndices, || None)?;
+        let stages = scope.stages();
+        let build_stage = stages.start("build_segments");
+        let result = self
+            .execute_with_progress(dataset, observing_progress(&stages, noop_progress()))
+            .await?;
+        build_stage.complete();
+        scope.finish();
+        Ok(result)
     }
 
     /// [`Self::execute`], reporting the build's stages to `progress`.
@@ -1453,8 +1487,19 @@ impl OptimizeIndexMerge {
         dataset: &Dataset,
         task_results: &[IndexSegmentResult],
     ) -> Result<Option<IndexSegmentResult>> {
-        self.execute_with_progress(dataset, task_results, noop_progress())
-            .await
+        let scope = OperationScope::start(ObservedOperation::OptimizeIndices, || None)?;
+        let stages = scope.stages();
+        let merge_stage = stages.start("merge_segments");
+        let result = self
+            .execute_with_progress(
+                dataset,
+                task_results,
+                observing_progress(&stages, noop_progress()),
+            )
+            .await?;
+        merge_stage.complete();
+        scope.finish();
+        Ok(result)
     }
 
     /// [`Self::execute`], reporting the merge's stages to `progress`.
@@ -1531,7 +1576,7 @@ async fn merge_vector_segments(
     let last = inputs.last().expect("at least two inputs");
     // A task result passed twice (a retried task, say) would index its rows
     // twice; the scalar merge refuses overlapping inputs the same way.
-    validate_segment_metadata(&last.name, &inputs)?;
+    let covered_fragments = validate_segment_metadata(&last.name, &inputs)?;
     let field_path = dataset.schema().field_path(field_id)?;
     let mut pairs = Vec::with_capacity(inputs.len());
     for metadata in &inputs {
@@ -1576,12 +1621,9 @@ async fn merge_vector_segments(
             .map(|metadata| metadata.dataset_version)
             .min()
             .unwrap_or(dataset.manifest.version),
-        fragment_bitmap: Some(
-            inputs
-                .iter()
-                .filter_map(|metadata| metadata.fragment_bitmap.clone())
-                .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap),
-        ),
+        // Split plans exclude legacy writers and tagged histories. The writer
+        // drops postings from fragments retired at the plan's read version.
+        fragment_bitmap: Some(covered_fragments & dataset.table_state.fragment_bitmap.as_ref()),
         index_details: last.index_details.clone().or_else(|| {
             Some(Arc::new(
                 super::vector::details::vector_index_details_default(),
@@ -1687,11 +1729,7 @@ pub async fn commit_optimize_indices(
 
     let mut new_indices = Vec::new();
     for (name, mut segments) in by_name {
-        validate_segment_metadata(&name, &segments)?;
-        let incoming = segments
-            .iter()
-            .filter_map(|segment| segment.fragment_bitmap.clone())
-            .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap);
+        let incoming = validate_segment_metadata(&name, &segments)?;
         // A retained segment and a new one must not both answer for a fragment.
         for old in committed_segments
             .iter()
@@ -2146,12 +2184,13 @@ mod tests {
         commit_optimize_indices(&mut dataset, merged, &options)
             .await
             .unwrap();
-        let segments = segments(&dataset, VECTOR_INDEX).await;
+        let dataset = Dataset::open(&test_dir).await.unwrap();
+        let segments = load_all_indices(&dataset).await.unwrap();
         assert_eq!(segments.len(), 1);
         assert!(!old_uuids.contains(&segments[0].uuid));
         assert_eq!(
-            coverage(&segments) & dataset.table_state.fragment_bitmap.as_ref(),
-            *dataset.table_state.fragment_bitmap.as_ref()
+            segments[0].fragment_bitmap.as_ref(),
+            Some(&RoaringBitmap::from_iter([0, 2, 3, 4]))
         );
         // The rows of the retired fragment were filtered out of the merge.
         assert_eq!(indexed_rows(&dataset, &segments).await, 1250);

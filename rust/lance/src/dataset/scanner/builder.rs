@@ -12,9 +12,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::AsArray;
-use arrow_array::{Array, types::Float32Type};
+use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, types::Float32Type};
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use arrow_select::concat::concat;
 use chrono::Utc;
 use datafusion::common::DFSchema;
 use datafusion::logical_expr::{Expr, ScalarUDF, lit};
@@ -33,12 +32,14 @@ use lance_datafusion::projection::ProjectionPlan;
 use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
+use lance_index::vector::segment_ef::SegmentEfParams;
 use lance_index::vector::{
     ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query, RqGraphScoring,
 };
 use lance_linalg::distance::MetricType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::dataset::fragment_slice::FragmentSlice;
@@ -96,6 +97,7 @@ impl Scanner {
             use_scalar_index: true,
             ignored_scalar_index_names: HashSet::new(),
             include_deleted_rows: false,
+            fragment_id_column: None,
             scan_stats_callback: None,
             strict_batch_size: false,
             file_reader_options,
@@ -632,9 +634,8 @@ impl Scanner {
     /// used by the scanner.  If the buffer is full then the scanner will block until
     /// the buffer is processed.
     ///
-    /// Generally this should scale with the number of concurrent I/O threads.  If
-    /// unset, v2 scans choose a default based on the object store and
-    /// `LANCE_DEFAULT_IO_BUFFER_SIZE` can override that default.
+    /// If unset, v2 scans use `LANCE_DEFAULT_IO_BUFFER_SIZE` when specified,
+    /// then the automatic per-scheduler budget based on the cgroup memory limit.
     ///
     /// This value is not a hard cap on the amount of RAM the scanner will use.  Some
     /// space is used for the compute (which can be controlled by the batch size) and
@@ -821,15 +822,38 @@ impl Scanner {
         matches!(vector_type, DataType::FixedSizeList(_, _))
             && matches!(
                 query_type,
-                DataType::List(_) | DataType::FixedSizeList(_, _)
+                DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
             )
+    }
+
+    fn flatten_list_query<O: OffsetSizeTrait>(
+        query: &GenericListArray<O>,
+        column: &str,
+        dim: usize,
+    ) -> Result<ArrayRef> {
+        let offsets = query.value_offsets();
+        for (index, bounds) in offsets.windows(2).enumerate() {
+            let query_dim = bounds[1] - bounds[0];
+            if query_dim.to_usize() != Some(dim) {
+                return Err(Error::invalid_input(format!(
+                    "query dim({query_dim:?}) doesn't match the column {column} vector dim({dim}) at query index {index}"
+                )));
+            }
+        }
+        let (Some(start), Some(end)) = (offsets[0].to_usize(), offsets[query.len()].to_usize())
+        else {
+            return Err(Error::invalid_input(format!(
+                "query offsets for column {column} do not fit in usize"
+            )));
+        };
+        Ok(query.values().slice(start, end - start))
     }
 
     /// Find up to k nearest neighbors within the vector column.
     ///
     /// The query can be a Float16Array, Float32Array, Float64Array, UInt8Array,
-    /// or a ListArray/FixedSizeListArray of the above types. A suitable vector index
-    /// is used when available; otherwise the search uses flat KNN.
+    /// or a ListArray, LargeListArray, or FixedSizeListArray of the above types.
+    /// A suitable vector index is used when available; otherwise the search uses flat KNN.
     ///
     /// [`Self::with_fragments`] defines the search scope with either SQL filtering
     /// strategy. It and [`Self::with_index_segments`] can be configured before or after
@@ -845,57 +869,30 @@ impl Scanner {
                 "Query vector must have non-zero length".to_string(),
             ));
         }
-        // make sure the field exists
+        if q.null_count() != 0 {
+            return Err(Error::invalid_input(
+                "Query vectors must be non-null".to_string(),
+            ));
+        }
         let (vector_type, element_type) = get_vector_type(self.dataset.schema(), column)?;
         let dim = get_vector_dim(self.dataset.schema(), column)?;
-        let query_type = q.data_type().clone();
-
-        let (q, query_count) = match &query_type {
-            DataType::List(_) | DataType::FixedSizeList(_, _) => {
-                if let Some(list_array) = q.as_list_opt::<i32>() {
-                    for i in 0..list_array.len() {
-                        let vec = list_array.value(i);
-                        if vec.len() != dim {
-                            return Err(Error::invalid_input(format!(
-                                "query dim({}) doesn't match the column {} vector dim({})",
-                                vec.len(),
-                                column,
-                                dim,
-                            )));
-                        }
-                    }
-                    // A list-like query against a multivector column is one multivector query.
-                    // The same list-like query against a fixed-size vector column is a batch
-                    // of single-vector queries.
-                    let query_count = if matches!(vector_type, DataType::List(_)) {
-                        1
-                    } else {
-                        list_array.len()
-                    };
-                    let offsets = list_array.value_offsets();
-                    let start = offsets[0] as usize;
-                    let end = offsets[list_array.len()] as usize;
-                    (list_array.values().slice(start, end - start), query_count)
-                } else {
-                    let fsl = q.as_fixed_size_list();
-                    if fsl.value_length() as usize != dim {
-                        return Err(Error::invalid_input(format!(
-                            "query dim({}) doesn't match the column {} vector dim({})",
-                            fsl.value_length(),
-                            column,
-                            dim,
-                        )));
-                    }
-                    // A list-like query against a multivector column is one multivector query.
-                    // The same list-like query against a fixed-size vector column is a batch
-                    // of single-vector queries.
-                    let query_count = if matches!(vector_type, DataType::List(_)) {
-                        1
-                    } else {
-                        fsl.len()
-                    };
-                    (fsl.values().clone(), query_count)
+        let is_batch_nearest = Self::is_batch_nearest_query(&vector_type, q.data_type());
+        let query_count = if is_batch_nearest { q.len() } else { 1 };
+        let q = match q.data_type() {
+            DataType::List(_) => Self::flatten_list_query(q.as_list::<i32>(), column, dim)?,
+            DataType::LargeList(_) => Self::flatten_list_query(q.as_list::<i64>(), column, dim)?,
+            DataType::FixedSizeList(_, _) => {
+                let fsl = q.as_fixed_size_list();
+                if fsl.value_length() as usize != dim {
+                    return Err(Error::invalid_input(format!(
+                        "query dim({}) doesn't match the column {} vector dim({})",
+                        fsl.value_length(),
+                        column,
+                        dim,
+                    )));
                 }
+                // Fixed-size list slicing also slices the child values.
+                fsl.values().clone()
             }
             _ => {
                 if q.len() != dim {
@@ -906,11 +903,15 @@ impl Scanner {
                         dim,
                     )));
                 }
-                (q.slice(0, q.len()), 1)
+                q.slice(0, q.len())
             }
         };
+        if q.null_count() != 0 {
+            return Err(Error::invalid_input(
+                "Query vector values must be non-null".to_string(),
+            ));
+        }
 
-        let is_batch_nearest = Self::is_batch_nearest_query(&vector_type, &query_type);
         if is_batch_nearest && self.dataset.schema().field(QUERY_INDEX_COL).is_some() {
             return Err(Error::invalid_input(format!(
                 "batch nearest neighbor search cannot be used on datasets with column '{QUERY_INDEX_COL}'"
@@ -951,6 +952,7 @@ impl Scanner {
             dist_q_c: 0.0,
             approx_mode: Default::default(),
             rq_graph_scoring: Default::default(),
+            segment_ef: Default::default(),
         });
         self.quantized_refine_factor = None;
         self.nearest_refine = None;
@@ -1084,6 +1086,8 @@ impl Scanner {
     ///
     /// Defaults to `1.5 * k * refine_factor` with a partition-size dependent
     /// floor, up to 256 for million-row graphs.
+    /// IVF_HNSW_SQ quantized refinement includes the quantized factor in the
+    /// candidate budget before applying the floor.
     pub fn ef(&mut self, ef: usize) -> &mut Self {
         if let Some(q) = self.nearest.as_mut() {
             q.ef = Some(ef);
@@ -1091,6 +1095,39 @@ impl Scanner {
             log::warn!("ef is not set because nearest has not been called yet");
         }
         self
+    }
+
+    /// Set how the delta segments of an HNSW index are searched relative to
+    /// [`Self::ef`]; see [`SegmentEfParams`].
+    ///
+    /// The base segment is always searched with the full `ef`. By default every
+    /// segment is ([`lance_index::vector::segment_ef::SegmentEfPolicy::Uniform`]);
+    /// a narrowing policy trades a little recall for fewer distance computations.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use arrow_array::Float32Array;
+    /// # use lance_index::vector::segment_ef::{SegmentEfParams, SegmentEfPolicy};
+    /// # async fn test(dataset: &Dataset) -> Result<()> {
+    /// let query = Float32Array::from(vec![0.0_f32; 8]);
+    /// let mut scanner = dataset.scan();
+    /// scanner
+    ///     .nearest("vector", &query, 10)?
+    ///     .segment_ef(SegmentEfParams {
+    ///         policy: SegmentEfPolicy::Proportional { multiplier: 4.0 },
+    ///         ..Default::default()
+    ///     })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn segment_ef(&mut self, params: SegmentEfParams) -> Result<&mut Self> {
+        params.validate()?;
+        if let Some(q) = self.nearest.as_mut() {
+            q.segment_ef = params;
+        } else {
+            log::warn!("segment_ef is not set because nearest has not been called yet");
+        }
+        Ok(self)
     }
 
     /// Only search indexed data, skipping flat fallback (default: false).
@@ -1190,7 +1227,9 @@ impl Scanner {
         }
         validate_distance_type_for(metric, &DataType::Float32)?;
         let query_element_type = match query.data_type() {
-            DataType::List(field) | DataType::FixedSizeList(field, _) => field.data_type(),
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _) => field.data_type(),
             data_type => data_type,
         };
         if query_element_type != &DataType::Float32 {
@@ -1219,22 +1258,12 @@ impl Scanner {
             )));
         }
 
-        // Respect offsets when a caller passes a slice of a batch query array.
-        let vectors = if let Some(list) = query.as_list_opt::<i32>() {
-            (0..list.len()).map(|i| list.value(i)).collect::<Vec<_>>()
-        } else if let Some(list) = query.as_fixed_size_list_opt() {
-            (0..list.len()).map(|i| list.value(i)).collect::<Vec<_>>()
-        } else {
-            vec![query.slice(0, query.len())]
-        };
-        let key = concat(
-            &vectors
-                .iter()
-                .map(|value| value.as_ref())
-                .collect::<Vec<_>>(),
-        )?;
+        let key = validation
+            .nearest
+            .ok_or_else(|| Error::internal("Validated refinement query is missing".to_string()))?
+            .key;
         let values = key.as_primitive::<Float32Type>();
-        if values.null_count() > 0 || values.values().iter().any(|value| !value.is_finite()) {
+        if values.values().iter().any(|value| !value.is_finite()) {
             return Err(Error::invalid_input(
                 "refine_q must contain only finite, non-null values".to_string(),
             ));
@@ -1259,23 +1288,28 @@ impl Scanner {
         Ok(self)
     }
 
-    /// Re-rank an over-fetched IVF_RQ candidate set with its multi-bit index data.
+    /// Score IVF_RQ or SQ8 candidates using only stored index data.
     ///
-    /// Unlike [`Self::refine`], indexed candidates are re-ranked without reading
-    /// their original vectors. It first discovers `factor * k` candidates with
+    /// IVF_RQ discovers `factor * k` candidates with
     /// one-bit RQ scores and then re-ranks them with the index's most accurate
     /// stored RQ representation. Unindexed fragments and stale overlay rows still
     /// use flat fallback and may read original vectors. If exact refinement is also
     /// configured, the quantized stage emits enough candidates for that exact stage.
-    /// When a distance range is set, the selected partitions use Accurate RQ search
+    /// IVF_SQ uses its native eight-bit scan directly. IVF_HNSW_SQ expands
+    /// the graph candidate pool by `factor` and reuses distances computed
+    /// during graph search at the native eight-bit precision. Explicit `ef` must be at least
+    /// `k * factor * exact_refine_factor`, where the exact factor defaults
+    /// to 1. The default `ef` grows with that budget. The factor must be positive.
+    /// Unsupported quantizers, legacy indices and multivectors are rejected.
+    /// When IVF_RQ has a distance range, selected partitions use Accurate RQ search
     /// directly so the range applies before top-k truncation.
     ///
     /// Completed partition results may be reused for identical queries in the
     /// same snapshot, within the session index-cache budget. This memory-only
     /// cache accepts fully indexed single-vector queries without filters,
     /// fragment subsets, external masks, or stale vector overlays, and requires
-    /// a proven manifest identity. It stores row IDs and quantized distances;
-    /// exact refinement and projections still run independently. Immutable RQ
+    /// a proven manifest identity. It stores row IDs and quantized distances.
+    /// Exact refinement and projections still run independently. Immutable quantized
     /// index data is cached separately and can remain reusable across queries
     /// and snapshots even when completed results cannot be reused.
     ///
@@ -1466,6 +1500,50 @@ impl Scanner {
         self.legacy_with_row_addr = true;
         self.projection_plan.include_row_addr();
         self
+    }
+
+    /// Add a source fragment ID column and return its distinct output name.
+    /// The default fragment scope requires unique IDs for unambiguous tags.
+    #[doc(hidden)]
+    pub fn with_fragment_id(&mut self) -> Result<String> {
+        if self.aggregate.is_some() {
+            return Err(Error::not_supported_source(
+                "scan_batches cannot tag aggregate results with source fragments".into(),
+            ));
+        }
+
+        if self.fragments.is_none()
+            && self.dataset.fragment_bitmap().len() < self.dataset.count_fragments() as u64
+        {
+            // Older manifests can reuse an ID, which makes ID-based tags ambiguous.
+            // The cached bitmap lets valid manifests skip the duplicate search.
+            let mut seen = RoaringBitmap::new();
+            if let Some(fragment) = self
+                .dataset
+                .iter_fragments()
+                .find(|fragment| !seen.insert(fragment.id as u32))
+            {
+                return Err(Error::invalid_input(format!(
+                    "scan_batches cannot tag the default fragment scope with duplicate fragment ID {} in dataset version {}",
+                    fragment.id,
+                    self.dataset.version_id(),
+                )));
+            }
+        }
+
+        let projection = &mut self.projection_plan;
+        let mut name = "_lance_fragment_id".to_string();
+        while self.dataset.schema().field(&name).is_some()
+            || projection
+                .requested_output_expr
+                .iter()
+                .any(|column| column.name == name)
+        {
+            name.push('_');
+        }
+        projection.physical_projection.with_row_addr = true;
+        self.fragment_id_column = Some(name.clone());
+        Ok(name)
     }
 
     /// Instruct the scanner to disable automatic projection of scoring columns

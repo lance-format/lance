@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use datafusion_physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 use futures::StreamExt;
 use lance_core::Result;
+use lance_core::memory::MemorySnapshot;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -28,6 +29,12 @@ pub trait IndexBuildProgress: std::fmt::Debug + Sync + Send {
         None
     }
 
+    /// Whether the observer should attach process memory to progress events.
+    /// Defaults to false so existing implementations do not request extra reads.
+    fn wants_memory_snapshots(&self) -> bool {
+        false
+    }
+
     /// A named stage has started.
     ///
     /// `total` is the number of work units if known, and `unit` describes
@@ -39,6 +46,39 @@ pub trait IndexBuildProgress: std::fmt::Debug + Sync + Send {
 
     /// A named stage has completed.
     async fn stage_complete(&self, stage: &str) -> Result<()>;
+
+    /// A stage started, with fresh memory when observation is enabled on Linux.
+    /// The default forwards to [`Self::stage_start`].
+    async fn stage_start_with_memory(
+        &self,
+        stage: &str,
+        total: Option<u64>,
+        unit: &str,
+        _memory: Option<MemorySnapshot>,
+    ) -> Result<()> {
+        self.stage_start(stage, total, unit).await
+    }
+
+    /// Stage progress with current memory cached for up to 100 ms. The default
+    /// forwards to [`Self::stage_progress`]. No stage peak is attached.
+    async fn stage_progress_with_memory(
+        &self,
+        stage: &str,
+        completed: u64,
+        _memory: Option<MemorySnapshot>,
+    ) -> Result<()> {
+        self.stage_progress(stage, completed).await
+    }
+
+    /// A stage completed, with fresh current memory and its peak RSS. The
+    /// default forwards to [`Self::stage_complete`].
+    async fn stage_complete_with_memory(
+        &self,
+        stage: &str,
+        _memory: Option<MemorySnapshot>,
+    ) -> Result<()> {
+        self.stage_complete(stage).await
+    }
 }
 
 #[derive(Debug, Clone, Default)]
