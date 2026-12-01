@@ -245,6 +245,7 @@ fn ex_code_storage_load(c: &mut Criterion) {
     let ex_bits = NUM_BITS - 1;
     let mut rng = SmallRng::seed_from_u64(7);
     let metadata = RabitQuantizationMetadata {
+        input_dim: None,
         rotate_mat: None,
         rotate_mat_position: None,
         fast_rotation_signs: None,
@@ -663,6 +664,7 @@ fn build_transform(c: &mut Criterion) {
                 let mut signs = vec![0; 4 * dim.div_ceil(8)];
                 rng.fill(signs.as_mut_slice());
                 let metadata = RabitQuantizationMetadata {
+                    input_dim: None,
                     rotate_mat: None,
                     rotate_mat_position: None,
                     fast_rotation_signs: Some(signs),

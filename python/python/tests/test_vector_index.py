@@ -2272,21 +2272,50 @@ def test_create_ivf_rq_multi_bit_searches_l2_and_cosine():
     assert cosine_stats["indices"][0]["sub_index"]["query_estimator"] == "raw_query"
 
 
-def test_create_ivf_rq_requires_dim_divisible_by_8():
-    vectors = np.zeros((1000, 30), dtype=np.float32).tolist()
-    tbl = pa.Table.from_pydict(
-        {"vector": pa.array(vectors, type=pa.list_(pa.float32(), 30))}
-    )
-    ds = lance.write_dataset(tbl, "memory://", mode="overwrite")
+@pytest.mark.parametrize(
+    ("dim", "bits", "metric"),
+    [
+        (513, 1, "dot"),
+        (30, 2, "l2"),
+        (769, 3, "cosine"),
+        (300, 4, "dot"),
+        (1025, 5, "l2"),
+    ],
+)
+def test_ivf_rq_unaligned_dimension(tmp_path, dim, bits, metric):
+    rng = np.random.default_rng(42)
+    vectors = rng.normal(0, 0.1 / np.sqrt(dim), (128, dim)).astype(np.float32)
+    # Only the last coordinate distinguishes the eight closest vectors.
+    vectors[::16, -1] += 1.0
+    query = np.zeros(dim, dtype=np.float32)
+    query[-1] = 1.0
+    table = vec_to_table(vectors).append_column("id", pa.array(range(len(vectors))))
+    ds = lance.write_dataset(table, tmp_path / "rq.lance", max_rows_per_file=32)
+    ds.create_index("vector", "IVF_RQ", metric=metric, num_partitions=2, num_bits=bits)
+    ds = lance.dataset(ds.uri)
+    assert ds.schema.field("vector").type == pa.list_(pa.float32(), dim)
+    nearest = {"column": "vector", "q": query, "k": 8, "metric": metric, "nprobes": 2}
+    truth = set(range(0, len(vectors), 16))
+    result = ds.to_table(columns=["id"], nearest=nearest, fast_search=True)
+    assert len(truth.intersection(result["id"].to_pylist())) / len(truth) >= 0.75
 
-    with pytest.raises(
-        ValueError, match="vector dimension must be divisible by 8 for IVF_RQ"
-    ):
-        ds.create_index(
-            "vector",
-            index_type="IVF_RQ",
-            num_partitions=4,
-            num_bits=1,
+    # Exercise both index and flat branches with a deleted neighbor, a prefilter
+    # and a newly appended exact match. Optimize then searches all rows via RQ.
+    ds.delete("id = 0")
+    tail = vec_to_table(query[None, :]).append_column("id", pa.array([128]))
+    ds = lance.write_dataset(tail, ds.uri, mode="append")
+    options = {"columns": ["id"], "filter": "id % 32 = 0", "prefilter": True}
+    nearest = {**nearest, "k": 4}
+    expected = ds.to_table(nearest={**nearest, "use_index": False}, **options)
+    assert set(expected["id"].to_pylist()) == {32, 64, 96, 128}
+    nearest["refine_factor"] = 2
+    mixed = ds.to_table(nearest=nearest, **options)
+    ds.optimize.optimize_indices()
+    indexed = ds.to_table(nearest=nearest, fast_search=True, **options)
+    for result in [mixed, indexed]:
+        assert result["id"].to_pylist() == expected["id"].to_pylist()
+        np.testing.assert_allclose(
+            result["_distance"].to_numpy(), expected["_distance"].to_numpy(), atol=1e-5
         )
 
 
@@ -2419,7 +2448,8 @@ def test_multivec_falls_back_to_xtr(tmp_path: Path, monkeypatch):
             dataset.to_table(nearest={**nearest, "refine_factor": refine_factor})
 
 
-def test_multivec_search_paths(tmp_path: Path):
+@pytest.mark.parametrize("index_type", ["IVF_FLAT", "IVF_RQ"])
+def test_multivec_search_paths(tmp_path: Path, index_type):
     vector_type = pa.list_(pa.list_(pa.float32(), 2))
     query = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
     uri = tmp_path / "multivec_distance.lance"
@@ -2439,7 +2469,7 @@ def test_multivec_search_paths(tmp_path: Path):
     dataset = lance.write_dataset(indexed_rows, uri)
     dataset = dataset.create_index(
         "vector",
-        index_type="IVF_FLAT",
+        index_type=index_type,
         metric="cosine",
         num_partitions=1,
     )
@@ -2460,6 +2490,8 @@ def test_multivec_search_paths(tmp_path: Path):
 
     nearest = {"column": "vector", "q": query, "k": 4, "metric": "cosine"}
     flat = dataset.to_table(columns=["id"], nearest={**nearest, "use_index": False})
+    if index_type == "IVF_RQ":
+        nearest["refine_factor"] = 2
     mixed = dataset.to_table(columns=["id"], nearest=nearest)
 
     dataset.optimize.optimize_indices()
@@ -4867,14 +4899,14 @@ def test_commit_existing_index_segments_accepts_index_metadata(tmp_path):
     assert 0 < len(results) <= 5
 
 
-def test_distributed_ivf_rq_shared_rotation(tmp_path):
+@pytest.mark.parametrize("dim", [32, 33])
+def test_distributed_ivf_rq_shared_rotation(tmp_path, dim):
     """Two IVF_RQ segments built on separate fragments with one shared RaBitQ rotation
     merge into a single committed, queryable index. The shared ``rabitq_model`` (from
     ``lance.lance.indices.build_rq_model``) is what makes the independently built
     segments mergeable."""
     from lance.lance import indices
 
-    dim = 32
     ds = _make_sample_dataset_base(
         tmp_path, "dist_rq_merge", n_rows=512, dim=dim, max_rows_per_file=256
     )
@@ -4908,9 +4940,13 @@ def test_distributed_ivf_rq_shared_rotation(tmp_path):
     merged = ds.merge_existing_index_segments([first, second])
     ds = ds.commit_existing_index_segments("vector_idx", "vector", [merged])
 
-    q = np.random.rand(dim).astype(np.float32)
-    results = ds.to_table(nearest={"column": "vector", "q": q, "k": 5})
-    assert 0 < len(results) <= 5
+    q = np.random.default_rng(27).normal(size=dim).astype(np.float32)
+    nearest = {"column": "vector", "q": q, "k": 5, "nprobes": 2}
+    expected = ds.to_table(columns=["id"], nearest={**nearest, "use_index": False})
+    results = ds.to_table(
+        columns=["id"], nearest={**nearest, "refine_factor": 128}, fast_search=True
+    )
+    assert results["id"].to_pylist() == expected["id"].to_pylist()
 
 
 def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(tmp_path):

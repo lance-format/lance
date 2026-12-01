@@ -427,6 +427,7 @@ impl<S: IvfSubIndex> PartitionEntry<S, RabitQuantizer> {
             distance_type: distance_type_to_proto(self.storage.distance_type()) as i32,
             num_bits: metadata.num_bits as u32,
             code_dim: metadata.code_dim,
+            input_dim: metadata.input_dim,
             rotation_type: rotation_type_to_proto(metadata.rotation_type) as i32,
             query_estimator: query_estimator_to_proto(metadata.query_estimator) as i32,
             fast_rotation_signs: metadata.fast_rotation_signs.clone(),
@@ -497,6 +498,7 @@ impl<S: IvfSubIndex> CacheCodecImpl for PartitionEntry<S, RabitQuantizer> {
             fast_rotation_signs: header.fast_rotation_signs,
             rotation_type,
             code_dim: header.code_dim,
+            input_dim: header.input_dim,
             num_bits: header.num_bits as u8,
             // The storage batch already has packed codes; skip re-packing.
             packed: true,

@@ -1278,6 +1278,7 @@ mod tests {
             (0..DIM * DIM).map(|i| if i / DIM == i % DIM { 1.0 } else { 0.0 }),
         );
         let metadata = RabitQuantizationMetadata {
+            input_dim: None,
             rotate_mat: Some(
                 FixedSizeListArray::try_new_from_values(identity, DIM as i32).unwrap(),
             ),

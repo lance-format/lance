@@ -1993,11 +1993,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             return QueryScratchCapacity::default();
         }
 
-        let dim = ivf.dimension();
         let max_partition_len = ivf.lengths.iter().copied().max().unwrap_or_default() as usize;
-        let num_bits = match storage.quantizer() {
-            Ok(Quantizer::Rabit(rq)) => rq.metadata_ref().num_bits,
-            _ => 9,
+        let (dim, num_bits) = match storage.quantizer() {
+            Ok(Quantizer::Rabit(rq)) => (rq.code_dim(), rq.metadata_ref().num_bits),
+            _ => (ivf.dimension().next_multiple_of(8), 9),
         };
 
         rabit_query_scratch_capacity(dim, max_partition_len, num_bits)

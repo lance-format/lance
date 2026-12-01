@@ -9,7 +9,9 @@ use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jbyte, jbyteArray, jint, jintArray};
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
-use lance_index::vector::bq::{RQBuildParams, RQRotationType, validate_rq_num_bits};
+use lance_index::vector::bq::{
+    RQBuildParams, RQRotationType, validate_rq_dimension, validate_rq_num_bits,
+};
 use lance_index::vector::quantizer::Quantization;
 
 use crate::error::{Error, Result};
@@ -45,12 +47,6 @@ fn extract_rq_rotation_type(env: &mut JNIEnv, rq_obj: &JObject) -> Result<RQRota
 pub(crate) fn parse_rq_model(bytes: &[u8]) -> Result<RabitQuantizationMetadata> {
     let mut model: RabitQuantizationMetadata = serde_json::from_slice(bytes)
         .map_err(|e| Error::input_error(format!("Invalid RQ model: {e}")))?;
-    let dimension = model.rotated_dim();
-    if dimension == 0 || dimension > i32::MAX as usize || !dimension.is_multiple_of(8) {
-        return Err(Error::input_error(format!(
-            "RQ model dimension must be positive and divisible by 8, got {dimension}"
-        )));
-    }
     if model.rotation_type != RQRotationType::Fast {
         return Err(Error::input_error(format!(
             "RQ model rotation type {:?} cannot be restored from serialized bytes; expected Fast",
@@ -82,11 +78,9 @@ fn inner_build<'local>(
     dimension: jint,
     num_bits: jbyte,
 ) -> Result<JByteArray<'local>> {
-    if dimension <= 0 || dimension % 8 != 0 {
-        return Err(Error::input_error(format!(
-            "IVF_RQ dimension must be positive and divisible by 8, got {dimension}"
-        )));
-    }
+    validate_rq_dimension(usize::try_from(dimension).map_err(|_| {
+        Error::input_error(format!("IVF_RQ dimension must be positive, got {dimension}"))
+    })?)?;
     validate_rq_num_bits(num_bits as u8)?;
     let quantizer = RabitQuantizer::new_with_rotation::<Float32Type>(
         num_bits as u8,
@@ -120,7 +114,7 @@ fn inner_inspect<'local>(
     env.set_int_array_region(
         &result,
         0,
-        &[model.rotated_dim() as jint, model.num_bits as jint],
+        &[model.input_dim() as jint, model.num_bits as jint],
     )?;
     Ok(result)
 }

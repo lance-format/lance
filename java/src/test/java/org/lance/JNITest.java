@@ -172,14 +172,16 @@ public class JNITest {
 
   @Test
   public void testRqModelSerializationAndValidation() {
-    RQModel model = RQModel.build(32, (byte) 3);
-    RQModel restored = RQModel.fromBytes(model.toBytes());
-    assertArrayEquals(model.toBytes(), restored.toBytes());
-    assertEquals(32, restored.getDimension());
-    assertEquals((byte) 3, restored.getNumBits());
-    assertEquals(RQRotationType.FAST, restored.getRotationType());
+    for (int dimension : new int[] {32, 513}) {
+      RQModel model = RQModel.build(dimension, (byte) 3);
+      RQModel restored = RQModel.fromBytes(model.toBytes());
+      assertArrayEquals(model.toBytes(), restored.toBytes());
+      assertEquals(dimension, restored.getDimension());
+      assertEquals((byte) 3, restored.getNumBits());
+      assertEquals(RQRotationType.FAST, restored.getRotationType());
+    }
 
-    assertThrows(IllegalArgumentException.class, () -> RQModel.build(31, (byte) 3));
+    assertThrows(IllegalArgumentException.class, () -> RQModel.build(0, (byte) 3));
     assertThrows(IllegalArgumentException.class, () -> RQModel.build(32, (byte) 0));
     assertThrows(IllegalArgumentException.class, () -> RQModel.fromBytes(new byte[] {1, 2, 3}));
   }

@@ -301,6 +301,9 @@ pub struct RabitPartitionHeader {
     /// Estimator the RabitQ storage uses at query time (residual vs raw query).
     #[prost(enumeration = "RabitQueryEstimator", tag = "6")]
     pub query_estimator: i32,
+    /// Original width when rotation requires zero-padding to code_dim.
+    #[prost(uint32, optional, tag = "7")]
+    pub input_dim: ::core::option::Option<u32>,
 }
 impl ::prost::Name for RabitPartitionHeader {
     const NAME: &'static str = "RabitPartitionHeader";

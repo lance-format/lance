@@ -77,7 +77,7 @@ impl RQTransformer {
         let rotated_centroids = self.rotated_centroids.as_ref().ok_or_else(|| {
             Error::internal("RabitQ raw-query transformer is missing rotated centroids")
         })?;
-        let dim = self.rq.dim();
+        let dim = self.rq.code_dim();
         let num_centroids = rotated_centroids.len() / dim;
         for &part_id in part_ids.values() {
             if part_id as usize >= num_centroids {
@@ -602,6 +602,7 @@ mod tests {
     use crate::vector::bq::builder::RabitQuantizer;
     use crate::vector::bq::ex_dot::blocked_ex_code_bytes;
     use crate::vector::bq::storage::RABIT_BLOCKED_EX_CODE_COLUMN;
+    use crate::vector::quantizer::Quantization;
     use crate::vector::transform::Transformer;
     use crate::vector::{CENTROID_DIST_COLUMN, PART_ID_COLUMN};
 
@@ -614,6 +615,8 @@ mod tests {
     #[case::fast_small(RQRotationType::Fast, 8, 16)]
     #[case::fast_parallel(RQRotationType::Fast, 768, 129)]
     #[case::matrix(RQRotationType::Matrix, 8, 16)]
+    #[case::fast_unaligned(RQRotationType::Fast, 9, 16)]
+    #[case::matrix_unaligned(RQRotationType::Matrix, 15, 16)]
     fn test_fused_quantization_matches_split_pipeline(
         #[case] rotation: RQRotationType,
         #[case] dim: usize,
@@ -683,7 +686,7 @@ mod tests {
             split.ex_code_values.as_deref(),
             split.ex_res_dot_dists.as_deref(),
             bits - 1,
-            dim,
+            rq.code_dim(),
         )
         .unwrap();
         let actual = transformer.transform(&batch).unwrap();

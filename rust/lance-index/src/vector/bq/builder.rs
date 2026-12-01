@@ -27,7 +27,7 @@ use crate::vector::bq::transform::{
 use crate::vector::bq::{
     RABIT_DEFAULT_NUM_BITS, RQBuildParams, RQRotationType, rabit_binary_code_bytes, rabit_ex_bits,
     rotation::{apply_fast_rotation, random_fast_rotation_signs},
-    validate_rq_num_bits,
+    validate_rq_dimension, validate_rq_num_bits,
 };
 use crate::vector::quantizer::{Quantization, Quantizer, QuantizerBuildParams};
 
@@ -561,7 +561,9 @@ impl RabitQuantizer {
         rotation_type: RQRotationType,
     ) -> Self {
         debug_assert!(dim >= 0, "RabitQ dimension should be non-negative");
-        let code_dim = dim as usize;
+        // Pad before rotating, so the sign stream and FastScan LUT always use whole bytes.
+        let code_dim = (dim as usize).next_multiple_of(8);
+        let input_dim = (dim as usize != code_dim).then_some(dim as u32);
         let metadata = match rotation_type {
             RQRotationType::Matrix => {
                 // we don't need to calculate the inverse of P, just take generated Q as P^{-1}
@@ -581,6 +583,7 @@ impl RabitQuantizer {
                     fast_rotation_signs: None,
                     rotation_type,
                     code_dim: code_dim as u32,
+                    input_dim,
                     num_bits,
                     packed: false,
                     query_estimator: RabitQueryEstimator::RawQuery,
@@ -592,6 +595,7 @@ impl RabitQuantizer {
                 fast_rotation_signs: Some(random_fast_rotation_signs(code_dim)),
                 rotation_type,
                 code_dim: code_dim as u32,
+                input_dim,
                 num_bits,
                 packed: false,
                 query_estimator: RabitQueryEstimator::RawQuery,
@@ -631,11 +635,11 @@ impl RabitQuantizer {
             )));
         }
 
-        let rotated_dim = metadata.rotated_dim();
-        if rotated_dim != dim {
+        let input_dim = metadata.input_dim();
+        if input_dim != dim {
             return Err(Error::invalid_input(format!(
                 "rabitq_model dimension={} does not match vector dimension={}",
-                rotated_dim, dim
+                input_dim, dim
             )));
         }
 
@@ -765,8 +769,9 @@ impl RabitQuantizer {
         Ok(row_major)
     }
 
+    /// Width of the input vectors before internal zero-padding.
     pub fn dim(&self) -> usize {
-        self.code_dim()
+        self.metadata.input_dim()
     }
 
     // compute the dot product of v_q * v_r
@@ -786,7 +791,7 @@ impl RabitQuantizer {
             )));
         }
 
-        let sqrt_dim = (dim as f32).sqrt();
+        let sqrt_dim = (self.code_dim() as f32).sqrt();
         let values = residual_vectors
             .values()
             .as_any()
@@ -1033,11 +1038,7 @@ impl Quantization for RabitQuantizer {
         validate_rq_num_bits(params.num_bits)?;
 
         let dim = data.as_fixed_size_list().value_length() as usize;
-        if !dim.is_multiple_of(u8::BITS as usize) {
-            return Err(Error::invalid_input(
-                "vector dimension must be divisible by 8 for IVF_RQ",
-            ));
-        }
+        validate_rq_dimension(dim)?;
         if let Some(q) = Self::from_supplied_rotation(params, dim)? {
             return Ok(q);
         }
@@ -1073,15 +1074,7 @@ impl Quantization for RabitQuantizer {
     }
 
     fn code_dim(&self) -> usize {
-        if self.metadata.code_dim > 0 {
-            self.metadata.code_dim as usize
-        } else {
-            self.metadata
-                .rotate_mat
-                .as_ref()
-                .map(|rotate_mat| rotate_mat.len())
-                .unwrap_or(0)
-        }
+        self.metadata.rotated_dim()
     }
 
     fn column(&self) -> &'static str {
@@ -1127,6 +1120,9 @@ impl Quantization for RabitQuantizer {
         _: lance_linalg::distance::DistanceType,
     ) -> Result<Quantizer> {
         validate_rq_num_bits(metadata.num_bits)?;
+        if metadata.input_dim.is_some() {
+            metadata.validate_dimensions()?;
+        }
         Ok(Quantizer::Rabit(Self {
             metadata: metadata.clone(),
         }))
@@ -1626,18 +1622,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_rabit_quantizer_requires_dim_divisible_by_8() {
-        let vectors = Float32Array::from(vec![0.0f32; 4 * 30]);
-        let fsl = FixedSizeListArray::try_new_from_values(vectors, 30).unwrap();
-        let params = RQBuildParams::new(1);
-
-        let err = RabitQuantizer::build(&fsl, DistanceType::L2, &params).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("vector dimension must be divisible by 8 for IVF_RQ"),
-            "{}",
-            err
+    #[rstest]
+    fn test_rabit_quantizer_matches_explicit_zero_padding(
+        #[values(RQRotationType::Fast, RQRotationType::Matrix)] rotation: RQRotationType,
+        #[values(1, 5, 9)] bits: u8,
+    ) {
+        const DIM: usize = 17;
+        const PADDED: usize = 24;
+        // Distinct, exactly representable single-coordinate inputs keep the dense
+        // rotations bit-identical even if the GEMM kernels use different tiling.
+        let vectors = |width: usize| {
+            let mut values = vec![0.0; 3 * width];
+            values[0] = 2.0;
+            values[width + DIM - 1] = -1.0;
+            values[2 * width + 3] = 0.5;
+            FixedSizeListArray::try_new_from_values(Float32Array::from(values), width as i32)
+                .unwrap()
+        };
+        let input = vectors(DIM);
+        let padded = vectors(PADDED);
+        let q = RabitQuantizer::build(
+            &input,
+            DistanceType::L2,
+            &RQBuildParams::with_rotation_type(bits, rotation),
+        )
+        .unwrap();
+        assert_eq!(q.dim(), DIM);
+        assert_eq!(q.code_dim(), PADDED);
+        let mut model = q.metadata(None);
+        model.input_dim = None;
+        let mut params = RQBuildParams::with_rotation_type(bits, rotation);
+        params.rotation = Some(model);
+        let reference = RabitQuantizer::build(&padded, DistanceType::L2, &params).unwrap();
+        let actual = q.quantize_split(&input).unwrap();
+        let expected = reference.quantize_split(&padded).unwrap();
+        assert_eq!(actual.binary_codes.as_ref(), expected.binary_codes.as_ref());
+        assert_eq!(actual.ex_codes.as_deref(), expected.ex_codes.as_deref());
+        assert_eq!(
+            q.codes_res_dot_dists::<Float32Type>(&input).unwrap(),
+            reference
+                .codes_res_dot_dists::<Float32Type>(&padded)
+                .unwrap()
         );
     }
 

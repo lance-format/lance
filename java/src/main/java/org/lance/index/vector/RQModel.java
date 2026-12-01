@@ -23,9 +23,9 @@ import java.util.Objects;
  * other builders and restore it with {@link #fromBytes(byte[])}. Physical merging also requires the
  * same IVF centroids and compatible index parameters across segments.
  *
- * <p>Only {@link RQRotationType#FAST} models are supported. Dimension must be positive and
- * divisible by 8; numBits must be between 1 and 9 inclusive. Restored models using the
- * residual-query estimator require numBits to be 1.
+ * <p>Only {@link RQRotationType#FAST} models are supported. Pass the dimension of the indexed
+ * column. The model pads the vector internally when needed. numBits must be between 1 and 9
+ * inclusive. Restored models using the residual-query estimator require numBits to be 1.
  *
  * <p>The serialized representation is a transient transfer format between producers and workers
  * using the same Lance SDK version. It is not a persistent compatibility contract; rebuild the

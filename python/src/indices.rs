@@ -378,15 +378,11 @@ fn train_pq_model<'py>(
 #[pyo3(signature = (dimension, num_bits=5, dtype="float32"))]
 pub fn build_rq_model(dimension: usize, num_bits: u8, dtype: &str) -> PyResult<String> {
     use arrow::datatypes::{Float16Type, Float32Type, Float64Type};
-    use lance_index::vector::bq::RQRotationType;
     use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::bq::{RQRotationType, validate_rq_dimension};
     use lance_index::vector::quantizer::Quantization;
 
-    if !dimension.is_multiple_of(u8::BITS as usize) {
-        return Err(PyValueError::new_err(
-            "dimension must be divisible by 8 for IVF_RQ",
-        ));
-    }
+    validate_rq_dimension(dimension).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let dim = dimension as i32;
     let rotation = RQRotationType::Fast;
     let quantizer = match dtype.to_lowercase().as_str() {

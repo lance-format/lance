@@ -196,6 +196,12 @@ fn rq_shard_mismatches(
     candidate: &RabitQuantizationMetadata,
 ) -> Vec<String> {
     let mut mismatches = Vec::new();
+    if reference.input_dim != candidate.input_dim {
+        mismatches.push(format!(
+            "input dimension {} vs {}",
+            reference.input_dim(), candidate.input_dim()
+        ));
+    }
     if reference.code_dim != candidate.code_dim {
         mismatches.push(format!(
             "code_dim {} vs {}",
@@ -2997,6 +3003,7 @@ mod tests {
         let lengths1 = vec![1_u32, 2_u32];
 
         let rq_meta = RabitQuantizationMetadata {
+            input_dim: None,
             rotate_mat: None,
             rotate_mat_position: None,
             fast_rotation_signs: Some(vec![0xAA; 2]),
@@ -3129,6 +3136,7 @@ mod tests {
         let lengths = vec![2_u32, 1_u32];
 
         let rq_meta = RabitQuantizationMetadata {
+            input_dim: None,
             rotate_mat: None,
             rotate_mat_position: None,
             fast_rotation_signs: Some(vec![0xAA; 2]),
@@ -3214,6 +3222,7 @@ mod tests {
         let object_store = ObjectStore::memory();
         let index_dir = Path::from("index/uuid_rq_mismatch");
         let first = RabitQuantizationMetadata {
+            input_dim: None,
             rotate_mat: (rotation_type == RQRotationType::Matrix)
                 .then(|| rq_test_rotation_matrix(0.0)),
             rotate_mat_position: None,
@@ -3284,6 +3293,7 @@ mod tests {
         let lengths1 = vec![1_u32, 2_u32];
 
         let rq_meta = RabitQuantizationMetadata {
+            input_dim: None,
             rotate_mat: None,
             rotate_mat_position: None,
             fast_rotation_signs: Some(vec![0xAA; 2]),

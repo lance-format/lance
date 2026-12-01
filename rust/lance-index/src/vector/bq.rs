@@ -134,6 +134,16 @@ pub struct RQBuildParams {
     pub rotation: Option<RabitQuantizationMetadata>,
 }
 
+/// Check that the input and byte-aligned rotation widths fit an Arrow FixedSizeList.
+pub fn validate_rq_dimension(dim: usize) -> Result<()> {
+    if dim == 0 || dim.div_ceil(8) > i32::MAX as usize / 8 {
+        return Err(Error::invalid_input(format!(
+            "IVF_RQ dimension must be positive and fit an Arrow list after padding, got {dim}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_rq_num_bits(num_bits: u8) -> Result<()> {
     if !(RABIT_MIN_NUM_BITS..=RABIT_MAX_NUM_BITS).contains(&num_bits) {
         return Err(Error::invalid_input(format!(
