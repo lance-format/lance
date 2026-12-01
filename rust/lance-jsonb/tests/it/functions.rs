@@ -927,3 +927,25 @@ fn test_to_string() {
         assert_eq!(res, expect);
     }
 }
+
+/// The three type bits of a JEntry name seven kinds; the eighth code is
+/// malformed input, not an unreachable case.
+#[test]
+fn test_undefined_jentry_type_is_rejected() {
+    // An array of one element whose JEntry has type code 0b111.
+    let array = OwnedJsonb::from(vec![0x80, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00]);
+    let raw = array.as_raw();
+    assert!(matches!(raw.get_by_index(0), Err(Error::InvalidJsonb)));
+    assert!(serde_json::to_string(&raw).is_err());
+
+    // An object of one entry: header, key JEntry, value JEntry, then the key.
+    let object = OwnedJsonb::from(vec![
+        0x40, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00, b'a',
+    ]);
+    let raw = object.as_raw();
+    assert!(matches!(
+        raw.get_by_name("a", false),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(serde_json::to_string(&raw).is_err());
+}
