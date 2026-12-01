@@ -35,6 +35,7 @@ lance-core = { path = "../../rust/lance-core", features = ["metrics"] }
 lance-file = { path = "../../rust/lance-file" }
 lance-select = { path = "../../rust/lance-select" }
 lance-table = { path = "../../rust/lance-table" }
+lance-table-runtime = { path = "../../rust/lance-table-runtime" }
 arrow = { version = "59.2.0", features = ["ffi"] }
 arrow-array = "59.2.0"
 arrow-schema = "59.2.0"
@@ -53,6 +54,7 @@ jni = "0.21.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 bytes = "1.11"
+tokio-util = { version = "0.7.16", features = ["rt"] }
 log = "0.4"
 metrics = "0.24"
 metrics-util = { version = "0.19", default-features = false, features = ["registry"] }

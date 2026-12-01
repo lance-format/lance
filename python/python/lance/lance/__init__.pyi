@@ -604,6 +604,12 @@ class _Dataset:
         ignore_deletions: bool = False,
         missing_row_policy: Literal["ignore", "error"] = "ignore",
     ) -> pa.RecordBatch: ...
+    def open_blob_files(
+        self,
+        field_id: int,
+        fragment_ids: list[int],
+        descriptions: pa.StructArray,
+    ) -> list[Optional[LanceBlobFile]]: ...
     def take_blobs(
         self,
         row_ids: List[int],

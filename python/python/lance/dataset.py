@@ -2267,6 +2267,49 @@ class LanceDataset(pa.dataset.Dataset):
             row_ids, columns=columns, ignore_deletions=ignore_deletions, **kwargs
         )
 
+    def open_blob_files(
+        self,
+        field_id: int,
+        fragment_ids: list[int],
+        descriptions: pa.StructArray,
+    ) -> list[Optional[BlobFile]]:
+        """Resolve already-scanned Blob V2 descriptors to lazy file handles.
+
+        ``field_id`` is the original blob leaf's field ID. ``fragment_ids``
+        contains one original physical fragment ID per descriptor, including
+        selected list elements. Descriptors must belong to this dataset version.
+        A caller transporting descriptors must preserve their source association.
+
+        This skips a second descriptor take and does not fetch payload bytes.
+        Unknown external lengths can require metadata requests. Null descriptors
+        produce ``None``; empty blobs produce valid zero-length handles. Keep
+        source files and external objects available until all consumers finish.
+
+        Examples
+        --------
+        Resolve one scanned batch and read only its first 16 payload bytes:
+
+        .. code-block:: python
+
+            batch = next(dataset.scanner(
+                columns=["images"], with_row_address=True
+            ).to_batches())
+            field_id = dataset.lance_schema.field("images").id()
+            fragments = [addr >> 32 for addr in batch["_rowaddr"].to_pylist()]
+            handles = dataset.open_blob_files(field_id, fragments, batch["images"])
+            try:
+                ranges = [(handle, 0, min(16, handle.size()))
+                          if handle is not None else (None, 0, 0)
+                          for handle in handles]
+                payloads = lance.read_blob_file_ranges(ranges)
+            finally:
+                for handle in handles:
+                    if handle is not None:
+                        handle.close()
+        """
+        files = self._ds.open_blob_files(field_id, fragment_ids, descriptions)
+        return [BlobFile(file) if file is not None else None for file in files]
+
     def take_blobs(
         self,
         blob_column: str,

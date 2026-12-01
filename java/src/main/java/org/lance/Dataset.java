@@ -56,12 +56,15 @@ import org.lance.update.UpdateParams;
 import org.lance.update.UpdateResult;
 import org.lance.util.JsonUtils;
 
+import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -1271,6 +1274,23 @@ public class Dataset implements Closeable {
   }
 
   private native String nativeUri();
+
+  /**
+   * Return the opened branch name, or empty for main. This reports the opened dataset, including
+   * branches selected through a tag, rather than the caller's original selector.
+   *
+   * <pre>{@code
+   * String branch = dataset.getBranch().orElse("main");
+   * }</pre>
+   */
+  public Optional<String> getBranch() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return Optional.ofNullable(nativeGetBranch());
+    }
+  }
+
+  private native String nativeGetBranch();
 
   /**
    * Get the currently checked out version id of the dataset
@@ -2567,6 +2587,180 @@ public class Dataset implements Closeable {
    * @param handle The native handle to the dataset resource.
    */
   private native void releaseNativeDataset(long handle);
+
+  /**
+   * Resolve already-scanned Blob V2 descriptors without reading the descriptor column again.
+   *
+   * <p>The root must contain the five descriptor columns in their existing order: kind, position,
+   * size, blob_id, blob_uri. Each fragment ID identifies the descriptor's original physical
+   * fragment in this dataset version. Repeated IDs allow selected leaves from a List of blobs.
+   * Results preserve input order; SQL null descriptors produce null handles. Unknown external
+   * lengths can require metadata requests, but this call does not fetch payload bytes.
+   *
+   * <pre>{@code
+   * List<BlobFile> files = dataset.openBlobFiles(fieldId, fragmentIds, descriptors);
+   * try (BlobReadStream stream = BlobReads.readFiles(files)) {
+   *   BlobReadResult result = stream.next();
+   * } finally {
+   *   for (BlobFile file : files) {
+   *     if (file != null) file.close();
+   *   }
+   * }
+   * }</pre>
+   *
+   * @param fieldId original Blob V2 leaf field ID
+   * @param fragmentIds unsigned 32-bit fragment IDs, one per descriptor row
+   * @param descriptions already-scanned descriptor rows, retained by the caller
+   * @return one lazy handle or null per descriptor row
+   */
+  public List<BlobFile> openBlobFiles(
+      int fieldId, long[] fragmentIds, VectorSchemaRoot descriptions) throws IOException {
+    Preconditions.checkNotNull(fragmentIds, "fragmentIds");
+    Preconditions.checkNotNull(descriptions, "descriptions");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      try (ArrowArray array = ArrowArray.allocateNew(allocator);
+          ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
+        Data.exportVectorSchemaRoot(allocator, descriptions, null, array, schema);
+        return nativeOpenBlobFiles(
+            fieldId, fragmentIds, array.memoryAddress(), schema.memoryAddress());
+      }
+    }
+  }
+
+  /**
+   * Resolve scanned descriptors while retaining the StructVector's parent null bitmap.
+   *
+   * <p>Uses the same field and fragment rules as {@link #openBlobFiles(int, long[],
+   * VectorSchemaRoot)}. The vector and its children remain owned by the caller.
+   *
+   * <pre>{@code
+   * StructVector descriptors = (StructVector) scannedRoot.getVector("images");
+   * List<BlobFile> handles = dataset.openBlobFiles(fieldId, fragmentIds, descriptors);
+   * }</pre>
+   */
+  public List<BlobFile> openBlobFiles(int fieldId, long[] fragmentIds, StructVector descriptions)
+      throws IOException {
+    Preconditions.checkNotNull(fragmentIds, "fragmentIds");
+    Preconditions.checkNotNull(descriptions, "descriptions");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      try (ArrowArray array = ArrowArray.allocateNew(allocator);
+          ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
+        Data.exportVector(allocator, descriptions, null, array, schema);
+        return nativeOpenBlobFiles(
+            fieldId, fragmentIds, array.memoryAddress(), schema.memoryAddress());
+      }
+    }
+  }
+
+  /** Read whole blobs selected by stable row IDs, preserving duplicates and null/empty values. */
+  public BlobReadStream readBlobs(List<Long> rowIds, String column, BlobReadOptions options)
+      throws IOException {
+    return readBlobsNative(rowIds, column, "row_ids", options);
+  }
+
+  /** Read whole blobs selected by stable row IDs using the source's scheduling defaults. */
+  public BlobReadStream readBlobs(List<Long> rowIds, String column) throws IOException {
+    return readBlobs(rowIds, column, BlobReadOptions.defaults());
+  }
+
+  /** Read whole blobs selected by physical addresses in this dataset version. */
+  public BlobReadStream readBlobsByAddresses(
+      List<Long> rowAddresses, String column, BlobReadOptions options) throws IOException {
+    return readBlobsNative(rowAddresses, column, "row_addresses", options);
+  }
+
+  /** Read physical-address selections using the source's scheduling defaults. */
+  public BlobReadStream readBlobsByAddresses(List<Long> rowAddresses, String column)
+      throws IOException {
+    return readBlobsByAddresses(rowAddresses, column, BlobReadOptions.defaults());
+  }
+
+  /** Read whole blobs selected by row offsets in dataset order. */
+  public BlobReadStream readBlobsByIndices(
+      List<Long> rowIndices, String column, BlobReadOptions options) throws IOException {
+    return readBlobsNative(rowIndices, column, "row_indices", options);
+  }
+
+  /** Read row-offset selections using the source's scheduling defaults. */
+  public BlobReadStream readBlobsByIndices(List<Long> rowIndices, String column)
+      throws IOException {
+    return readBlobsByIndices(rowIndices, column, BlobReadOptions.defaults());
+  }
+
+  /** Read blob-local ranges selected by stable row IDs. Results retain original request indices. */
+  public BlobReadStream readBlobRanges(
+      List<BlobReads.RowRange> requests, String column, BlobReadOptions options)
+      throws IOException {
+    return readBlobRangesNative(requests, column, "row_ids", options);
+  }
+
+  /** Read stable-row-ID ranges using the source's scheduling defaults. */
+  public BlobReadStream readBlobRanges(List<BlobReads.RowRange> requests, String column)
+      throws IOException {
+    return readBlobRanges(requests, column, BlobReadOptions.defaults());
+  }
+
+  /** Read blob-local ranges selected by physical row addresses in this dataset version. */
+  public BlobReadStream readBlobRangesByAddresses(
+      List<BlobReads.RowRange> requests, String column, BlobReadOptions options)
+      throws IOException {
+    return readBlobRangesNative(requests, column, "row_addresses", options);
+  }
+
+  /** Read physical-address ranges using the source's scheduling defaults. */
+  public BlobReadStream readBlobRangesByAddresses(List<BlobReads.RowRange> requests, String column)
+      throws IOException {
+    return readBlobRangesByAddresses(requests, column, BlobReadOptions.defaults());
+  }
+
+  /** Read blob-local ranges selected by row offsets in dataset order. */
+  public BlobReadStream readBlobRangesByIndices(
+      List<BlobReads.RowRange> requests, String column, BlobReadOptions options)
+      throws IOException {
+    return readBlobRangesNative(requests, column, "row_indices", options);
+  }
+
+  /** Read row-offset ranges using the source's scheduling defaults. */
+  public BlobReadStream readBlobRangesByIndices(List<BlobReads.RowRange> requests, String column)
+      throws IOException {
+    return readBlobRangesByIndices(requests, column, BlobReadOptions.defaults());
+  }
+
+  private BlobReadStream readBlobsNative(
+      List<Long> rows, String column, String selection, BlobReadOptions options)
+      throws IOException {
+    Preconditions.checkNotNull(rows, "rows");
+    Preconditions.checkNotNull(column, "column");
+    Preconditions.checkNotNull(options, "options");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReadBlobs(rows, column, selection, options);
+    }
+  }
+
+  private BlobReadStream readBlobRangesNative(
+      List<BlobReads.RowRange> requests, String column, String selection, BlobReadOptions options)
+      throws IOException {
+    Preconditions.checkNotNull(requests, "requests");
+    Preconditions.checkNotNull(column, "column");
+    Preconditions.checkNotNull(options, "options");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReadBlobRanges(requests, column, selection, options);
+    }
+  }
+
+  private native List<BlobFile> nativeOpenBlobFiles(
+      int fieldId, long[] fragmentIds, long array, long schema) throws IOException;
+
+  private native BlobReadStream nativeReadBlobs(
+      List<Long> rows, String column, String selection, BlobReadOptions options) throws IOException;
+
+  private native BlobReadStream nativeReadBlobRanges(
+      List<BlobReads.RowRange> requests, String column, String selection, BlobReadOptions options)
+      throws IOException;
 
   // ===== BlobFile / Blob dataset entry points (JNI) =====
   private native List<BlobFile> nativeTakeBlobs(List<Long> rowIds, String column);
