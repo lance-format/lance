@@ -4039,9 +4039,8 @@ enum MixedIndexCommit {
     AddUnderAnotherName,
 }
 
-/// Loading infers one set of details for every segment of a name and the
-/// next commit saves it, so the details of a mixed index cannot tell its
-/// segments apart. The commit reads each segment's index file.
+/// Older writers could leave details blank or save one segment's inferred
+/// details for the entire index. Raw commits must inspect the physical segments.
 #[rstest]
 #[case::adding_to_a_mixed_index(MixedIndexCommit::Add(1))]
 #[case::adding_the_first_listed_metric(MixedIndexCommit::Add(0))]
@@ -4067,8 +4066,18 @@ async fn test_raw_index_commit_reads_each_segment_of_a_mixed_index(
         mixed.push(segment);
     }
     let last_uuid = mixed[1].uuid;
+    let legacy_details = matches!(commit, MixedIndexCommit::AddAfterACommit);
+    if legacy_details {
+        let representative =
+            crate::index::vector::details::infer_vector_index_details(&dataset, &mixed[1])
+                .await
+                .unwrap();
+        for segment in &mut mixed {
+            segment.index_details = Some(Arc::new(representative.clone()));
+        }
+    }
     crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, mixed).await;
-    if matches!(commit, MixedIndexCommit::AddAfterACommit) {
+    if legacy_details {
         dataset.delete("false").await.unwrap();
         let saved = lance_table::io::manifest::read_manifest_indexes(
             &dataset.table_state.object_store,
@@ -4086,7 +4095,18 @@ async fn test_raw_index_commit_reads_each_segment_of_a_mixed_index(
     }
     let loaded = dataset.load_indices_by_name("shared").await.unwrap();
     assert_eq!(loaded.len(), 2);
-    assert_eq!(loaded[0].index_details, loaded[1].index_details);
+    for segment in &loaded {
+        let expected = if legacy_details || segment.uuid == last_uuid {
+            DistanceType::L2
+        } else {
+            DistanceType::Dot
+        };
+        let params = crate::index::vector::details::vector_params_from_details(
+            segment.index_details.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(params.metric_type, expected);
+    }
 
     let (name, metric, removed) = match commit {
         MixedIndexCommit::Add(position) => ("shared", listed[position], vec![]),
