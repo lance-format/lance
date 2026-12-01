@@ -44,6 +44,7 @@ pub(super) struct ModernSearchRequest<'a> {
     /// Dictionary lookups already done for `tokens` while preparing the
     /// query's statistics, when they were resolved against this segment.
     pub(super) term_ids: Option<SegmentTermIds<'a>>,
+    pub(super) locations: Option<&'a mut Vec<(u64, u32)>>,
 }
 
 /// Per-partition token ids of a prepared query's unique terms, recorded while

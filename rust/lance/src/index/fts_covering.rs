@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Projected FTS payload columns, keyed by immutable source field and physical row offset.
+//! Project optional document columns at partition-local winning document ordinals.
 use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
-use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, UInt64Array};
+use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{Field, Schema};
 use datafusion::{
     common::tree_node::TreeNodeRecursion,
@@ -26,13 +26,12 @@ use lance_core::datatypes::Projection;
 use lance_core::{
     ROW_ID,
     cache::{CacheKey, LanceCache},
-    utils::address::RowAddress,
 };
 use lance_index::scalar::{
-    FullTextSearchQuery, IndexFile, IndexStore,
-    lance_format::{BufferedIndexFile, LanceIndexStore},
+    FullTextSearchQuery,
+    lance_format::{BufferedIndexColumn, LanceIndexStore},
 };
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
@@ -40,12 +39,12 @@ use uuid::Uuid;
 use crate::io::exec::take::batch::array_size;
 use crate::{
     Dataset, Error, Result,
-    dataset::{index::LanceIndexStoreExt, rowids::get_row_id_index},
+    dataset::index::LanceIndexStoreExt,
     index::DatasetIndexExt,
+    io::exec::fts::{fts_doc_location, with_fts_doc_locations},
 };
 
 const COVERING_FIELD_IDS: &str = "covering_field_ids";
-const FILE_PREFIX: &str = "fts_covering_v1_";
 
 pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
     let mut ids = Vec::with_capacity(names.len());
@@ -93,51 +92,6 @@ pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
         ids.push(field.id);
     }
     Ok(ids)
-}
-
-/// The immutable base-file binding for this field. An overlay, ambiguous binding, or
-/// a file without the field leaves this field to ordinary materialization.
-fn file_name(fragment: &Fragment, id: i32) -> Option<String> {
-    if fragment
-        .overlays
-        .iter()
-        .any(|o| o.data_file.fields.contains(&id))
-    {
-        return None;
-    }
-    let mut sources = fragment.files.iter().filter_map(|file| {
-        file.fields
-            .iter()
-            .position(|&field| field == id)
-            .map(|position| (file, position))
-    });
-    let (file, position) = sources.next()?;
-    if sources.next().is_some() {
-        return None;
-    }
-    let column = if file.column_indices.is_empty() {
-        u32::try_from(position).ok()?
-    } else {
-        u32::try_from(*file.column_indices.get(position)?).ok()?
-    };
-    let mut digest = blake3::Hasher::new();
-    match file.base_id {
-        Some(base_id) => {
-            digest.update(&[1]);
-            digest.update(&base_id.to_le_bytes());
-        }
-        None => {
-            digest.update(&[0]);
-        }
-    };
-    digest.update(&(file.path.len() as u64).to_le_bytes());
-    digest.update(file.path.as_bytes());
-    digest.update(&column.to_le_bytes());
-    Some(format!(
-        "{FILE_PREFIX}{id}_{}_{}.lance",
-        fragment.id,
-        digest.finalize().to_hex()
-    ))
 }
 
 pub fn stored_fields(segment: &IndexMetadata) -> Option<&[i32]> {
@@ -244,7 +198,7 @@ pub async fn rebuild_segment(
         uuid,
         &params,
         true,
-        Some(ids.clone()),
+        Some(ids),
         None,
         progress,
     )
@@ -261,99 +215,25 @@ pub async fn rebuild_segment(
         files: None,
         ..reference.clone()
     };
-    let mut files =
+    let files =
         match super::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment).await? {
             Some(finalized) => finalized,
             None => built.files,
         };
-    files.extend(write_fields(dataset, uuid, &reference.covering_fields, Some(&ids)).await?);
     segment.files = Some(lance_index::scalar::index_files_to_table(files));
     record_population(&mut segment, dataset);
     Ok(segment)
 }
 
-pub async fn write_fields(
-    dataset: &Dataset,
-    uuid: Uuid,
-    ids: &[i32],
-    subset: Option<&[u32]>,
-) -> Result<Vec<IndexFile>> {
-    let fields = ids
-        .iter()
-        .map(|&id| {
-            dataset
-                .schema()
-                .field_by_id(id)
-                .ok_or_else(|| Error::invalid_input(format!("missing covering field id {id}")))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let fragments = match subset {
-        Some(ids) => dataset.get_fragments_from_ids(ids)?,
-        None => dataset.get_fragments(),
-    };
-    let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
-    let mut files = Vec::new();
-    for fragment in fragments {
-        // Read all carried fields in a single pass over the fragment. Include deleted slots:
-        // a payload row number must be the original physical offset, even after a delete.
-        let mut writers = Vec::new();
-        let mut field_ids = Vec::new();
-        for &field in &fields {
-            let Some(name) = file_name(fragment.metadata(), field.id) else {
-                continue;
-            };
-            let schema = Arc::new(Schema::new_with_metadata(
-                vec![Field::from(field)],
-                HashMap::from([(COVERING_FIELD_IDS.to_string(), field.id.to_string())]),
-            ));
-            writers.push((schema.clone(), store.new_index_file(&name, schema).await?));
-            field_ids.push(field.id);
-        }
-        if writers.is_empty() {
-            continue;
-        }
-        let projection = dataset.schema().project_by_ids(&field_ids, true);
-        let reader = fragment
-            .open(
-                &projection,
-                crate::dataset::fragment::FragReadConfig::default().with_ignore_deletions(true),
-            )
-            .await?;
-        let mut batches = futures::StreamExt::buffered(reader.read_all(8192).await?, 2);
-        let mut count = 0;
-        while let Some(batch) = batches.try_next().await? {
-            count += batch.num_rows();
-            for (schema, writer) in &mut writers {
-                let array = batch
-                    .column_by_name(schema.field(0).name())
-                    .ok_or_else(|| Error::internal("fragment scan omitted a covering field"))?;
-                writer
-                    .write_record_batch(RecordBatch::try_new(schema.clone(), vec![array.clone()])?)
-                    .await?;
-            }
-        }
-        if count != fragment.physical_rows().await? {
-            return Err(Error::internal(
-                "covering column count differs from physical fragment length",
-            ));
-        }
-        for (schema, mut writer) in writers {
-            let metadata = schema.metadata().clone();
-            files.push(writer.finish_with_metadata(metadata).await?);
-        }
-    }
-    Ok(files)
-}
-
 struct PayloadKey(String);
 
 impl CacheKey for PayloadKey {
-    type ValueType = BufferedIndexFile;
+    type ValueType = BufferedIndexColumn;
     fn key(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.0)
     }
     fn type_name() -> &'static str {
-        "FtsCoveringEncodedFile"
+        "FtsCoveringEncodedColumn"
     }
 }
 
@@ -373,8 +253,8 @@ impl Default for CoveringMetrics {
     fn default() -> Self {
         let set = ExecutionPlanMetricsSet::new();
         Self {
-            fills: MetricBuilder::new(&set).global_counter("covering_file_fills"),
-            fill_bytes: MetricBuilder::new(&set).global_counter("covering_file_fill_bytes"),
+            fills: MetricBuilder::new(&set).global_counter("covering_column_fills"),
+            fill_bytes: MetricBuilder::new(&set).global_counter("covering_column_fill_bytes"),
             demand_rows: MetricBuilder::new(&set).global_counter("covering_demand_rows"),
             take_rows: MetricBuilder::new(&set).global_counter("covering_take_rows"),
             session_fill_peak: MetricBuilder::new(&set)
@@ -419,7 +299,7 @@ impl Drop for CoveringOutput<'_> {
     }
 }
 
-/// Bound speculative encoded-file reads across concurrent scans and fields. A denied
+/// Bound speculative encoded column reads across concurrent scans and fields. A denied
 /// reservation always has a point-read path. Cache eviction accounts for resident values.
 struct CoveringFill {
     in_flight: Arc<AtomicUsize>,
@@ -472,7 +352,7 @@ impl CoveringFill {
         }
         // Allow both the I/O response and its independently owned resident copy.
         // Limit temporary loads across the session to 1/8 of its current cache
-        // budget. This also limits one fragment to 1/16 of that budget.
+        // budget. This also limits one column to 1/16 of that budget.
         let bytes = encoded_bytes.checked_mul(2)?;
         let limit = cache_capacity / 8;
         if bytes > limit {
@@ -520,76 +400,68 @@ struct Payload {
 impl Payload {
     async fn read(
         &self,
-        fragment: u32,
-        offsets: &[u32],
+        uuid: Uuid,
+        partition: u64,
+        offsets: &[u64],
         pool: &Arc<dyn MemoryPool>,
         metrics: &CoveringMetrics,
     ) -> Result<Option<ArrayRef>> {
-        let Some((segment, file)) = self.files.get(&self.dataset, fragment, self.id) else {
+        let Some((segment, file)) = self.files.get(uuid, partition) else {
             return Ok(None);
         };
         let cache = &self.dataset.index_cache;
-        let key = PayloadKey(format!("{}/{}", segment.uuid, file.path));
-        let mut resident = cache.get_with_key(&key).await;
-        if resident.is_none()
-            && let Ok(size) = usize::try_from(file.size_bytes)
-            && size > 0
-            && cache
-                .max_entry_bytes()
-                .is_some_and(|limit| file.size_bytes <= limit)
-        {
-            let result = cache
-                .get_or_insert_with_key(key, || async {
-                    let store =
-                        LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
-                    let name = file.path.clone();
-                    CoveringFill::run(
-                        &self.dataset.session.fts_covering_fill_bytes,
-                        pool,
-                        cache,
-                        size,
-                        metrics,
-                        async move { store.buffer_index_file(&name, size).await },
-                    )
-                    .await
-                })
-                .await;
-            match result {
-                Ok(file) => resident = Some(file),
-                Err(e)
-                    if e.external_source()
-                        .is_some_and(|source| source.is::<FillDeclined>()) => {}
+        let key = PayloadKey(format!("{uuid}/{partition}/{}", self.id));
+        let physical = format!("__covering_{}", self.id);
+        let mut demand = false;
+        let reader = if let Some(resident) = cache.get_with_key(&key).await {
+            resident.reader()
+        } else {
+            let store = LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
+            let docs = match store.open_covering_file(&file.path, file.size_bytes).await {
+                Ok(docs) => Arc::new(docs),
                 Err(e) if e.is_not_found() => return Ok(None),
                 Err(e) => return Err(e),
+            };
+            if !self.can_serve(docs.schema(), &physical) {
+                return Ok(None);
             }
-        }
-        let demand = resident.is_none();
-        let reader = match resident {
-            Some(file) => file.reader(),
-            None => {
-                let store =
-                    LanceIndexStore::from_dataset_for_existing(&self.dataset, segment).await?;
-                match store
-                    .open_covering_index_file(&file.path, file.size_bytes)
-                    .await
-                {
-                    Ok(reader) => reader,
-                    Err(e) if e.is_not_found() => return Ok(None),
+            let mut resident = None;
+            if cache.max_entry_bytes().is_some_and(|n| n > 0)
+                && let Some(buffers) = docs.column_buffers(&physical)?
+            {
+                let file = docs.clone();
+                let result = cache
+                    .get_or_insert_with_key(key, || async {
+                        CoveringFill::run(
+                            &self.dataset.session.fts_covering_fill_bytes,
+                            pool,
+                            cache,
+                            buffers.size(),
+                            metrics,
+                            async move { file.buffer_column(buffers).await },
+                        )
+                        .await
+                    })
+                    .await;
+                match result {
+                    Ok(column) => resident = Some(column),
+                    Err(e)
+                        if e.external_source()
+                            .is_some_and(|source| source.is::<FillDeclined>()) => {}
                     Err(e) => return Err(e),
                 }
             }
+            if let Some(column) = resident {
+                column.reader()
+            } else {
+                demand = true;
+                docs.point_reader().await?
+            }
         };
-        let schema = reader.schema();
-        if offsets
-            .last()
-            .is_some_and(|&max| max as usize >= reader.num_rows())
-            || schema.fields.len() != 1
-            || schema
-                .metadata
-                .get(COVERING_FIELD_IDS)
-                .and_then(|ids| ids.parse::<i32>().ok())
-                != Some(self.id)
-            || schema.fields[0].data_type() != *self.field.data_type()
+        if !self.can_serve(reader.schema(), &physical)
+            || offsets
+                .last()
+                .is_some_and(|&last| last >= reader.num_rows() as u64)
         {
             return Ok(None);
         }
@@ -597,11 +469,39 @@ impl Payload {
             .iter()
             .map(|&v| v as usize..v as usize + 1)
             .collect::<Vec<_>>();
-        let batch = reader.read_ranges(&ranges, None).await?;
+        let batch = reader.read_ranges(&ranges, Some(&[&physical])).await?;
         if demand {
             metrics.demand_rows.add(batch.num_rows());
         }
         Ok(Some(batch.column(0).clone()))
+    }
+
+    fn can_serve(&self, schema: &lance_core::datatypes::Schema, physical: &str) -> bool {
+        let Some(ids) = schema.metadata.get(COVERING_FIELD_IDS) else {
+            return false;
+        };
+        let fields = &schema.fields;
+        if fields.len() < 3
+            || !matches!(fields[0].name.as_str(), "_rowid" | "_rowaddr")
+            || fields[1].name != "_num_tokens"
+        {
+            return false;
+        }
+        let mut ids = ids.split(',');
+        let mut seen = std::collections::HashSet::new();
+        let mut found = false;
+        for field in &fields[2..] {
+            let Some(id) = ids.next().and_then(|id| id.parse::<i32>().ok()) else {
+                return false;
+            };
+            if id < 0 || !seen.insert(id) || field.name != format!("__covering_{id}") {
+                return false;
+            }
+            if id == self.id {
+                found = field.name == physical && field.data_type() == *self.field.data_type();
+            }
+        }
+        found && ids.next().is_none()
     }
 
     async fn apply(
@@ -615,23 +515,20 @@ impl Payload {
             .column_by_name(ROW_ID)
             .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
             .ok_or_else(|| Error::internal("FTS source missing row ids"))?;
-        let stable = get_row_id_index(&self.dataset).await?;
-        let mut groups: HashMap<u32, Vec<(usize, u64, u32)>> = HashMap::new();
+        // The ranker has already applied the pinned snapshot's live-row mask.
+        // Flat residual hits have no document ordinal and take their logical rows.
+        let mut groups = HashMap::<Option<(Uuid, u64)>, Vec<(usize, u64, u64)>>::new();
         for (position, id) in logical.iter().enumerate() {
-            let Some(id) = id else { continue };
-            let address = if let Some(stable) = &stable {
-                let Some(address) = stable.get(id)? else {
-                    continue;
-                };
-                address
-            } else {
-                RowAddress::from(id)
+            let id = id.ok_or_else(|| Error::internal("null row ID in ranked FTS output"))?;
+            let location = fts_doc_location(&batch, position)?;
+            let (group, ordinal) = match location {
+                Some((uuid, part, doc)) => (Some((uuid, part)), u64::from(doc)),
+                None => (None, id),
             };
-            let frag = address.fragment_id();
             groups
-                .entry(frag)
+                .entry(group)
                 .or_default()
-                .push((position, id, address.row_offset()));
+                .push((position, id, ordinal));
         }
         if groups.is_empty() {
             return Ok(RecordBatch::new_empty(schema));
@@ -648,18 +545,7 @@ impl Payload {
         let staging = CoveringOutput::new(pool, metrics);
         let staging = &staging;
         let materialized: Vec<_> =
-            stream::iter(groups.into_iter().map(|(frag, mut rows)| async move {
-                let Some(fragment) = self.dataset.get_fragment(frag as usize) else {
-                    return Ok(None);
-                };
-                if fragment.metadata().deletion_file.is_some()
-                    && let Some(deleted) = fragment.get_deletion_vector().await?
-                {
-                    rows.retain(|row| !deleted.contains(row.2));
-                    if rows.is_empty() {
-                        return Ok(None);
-                    }
-                }
+            stream::iter(groups.into_iter().map(|(location, mut rows)| async move {
                 rows.sort_unstable_by_key(|row| row.2);
                 let mut unique = rows
                     .iter()
@@ -667,7 +553,12 @@ impl Payload {
                     .collect::<Vec<_>>();
                 unique.dedup_by_key(|row| row.1);
                 let offsets = unique.iter().map(|row| row.1).collect::<Vec<_>>();
-                let stored = self.read(frag, &offsets, pool, metrics).await?;
+                let stored = match location {
+                    Some((uuid, partition)) => {
+                        self.read(uuid, partition, &offsets, pool, metrics).await?
+                    }
+                    None => None,
+                };
                 let values = if let Some(values) = stored {
                     values
                 } else {
@@ -686,10 +577,9 @@ impl Payload {
                     ));
                 }
                 let selected = winner_positions(rows, &offsets, &values, staging)?;
-                Ok(Some((selected, values)))
+                Ok::<_, Error>((selected, values))
             }))
             .buffer_unordered(parallelism)
-            .try_filter_map(|item| std::future::ready(Ok(item)))
             .try_collect::<Vec<_>>()
             .await?;
         if materialized.is_empty() {
@@ -703,23 +593,7 @@ impl Payload {
             );
         }
         slots.sort_unstable_by_key(|row| row.0);
-        let mut columns = if slots.len() == batch.num_rows() {
-            // No masked rows. Preserve existing columns, including previously
-            // materialized payloads, without allocating new Arrow buffers.
-            batch.columns().to_vec()
-        } else {
-            let positions =
-                UInt32Array::from(slots.iter().map(|row| row.0 as u32).collect::<Vec<_>>());
-            // Masking may copy the input columns, including earlier covering fields.
-            for column in batch.columns() {
-                staging.try_grow(array_size(column.as_ref())?)?;
-            }
-            batch
-                .columns()
-                .iter()
-                .map(|column| arrow_select::take::take(column.as_ref(), &positions, None))
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        };
+        let mut columns = batch.columns().to_vec();
         let arrays = materialized
             .iter()
             .map(|(_, values)| values.as_ref())
@@ -735,8 +609,8 @@ impl Payload {
 /// Reconstruct every winner in the original input, charging repeated variable-width values
 /// before interleave allocates the final output buffers.
 fn winner_positions(
-    rows: Vec<(usize, u64, u32)>,
-    offsets: &[u32],
+    rows: Vec<(usize, u64, u64)>,
+    offsets: &[u64],
     values: &ArrayRef,
     staging: &CoveringOutput<'_>,
 ) -> Result<Vec<(usize, usize)>> {
@@ -773,25 +647,22 @@ struct PayloadFiles {
 impl PayloadFiles {
     fn get(
         &self,
-        dataset: &Dataset,
-        fragment: u32,
-        field: i32,
+        uuid: Uuid,
+        partition: u64,
     ) -> Option<(&IndexMetadata, &lance_table::format::IndexFile)> {
-        let source = dataset.find_fragment(u64::from(fragment))?;
-        let name = file_name(source, field)?;
-        self.segments.iter().find_map(|&index| {
-            let segment = &self.indices[index];
-            if !segment.fragment_bitmap.as_ref()?.contains(fragment) {
-                return None;
-            }
-            let files = segment.files.as_deref()?;
-            // The writer sorts its inventory. Imported inventories may be unordered.
-            let entry = match files.binary_search_by(|f| f.path.cmp(&name)) {
-                Ok(position) => &files[position],
-                Err(_) => files.iter().find(|f| f.path == name)?,
-            };
-            Some((segment, entry))
-        })
+        let segment = self
+            .segments
+            .iter()
+            .map(|&i| &self.indices[i])
+            .find(|s| s.uuid == uuid)?;
+        let name = format!("part_{partition}_docs.lance");
+        let files = segment.files.as_deref()?;
+        let file = files
+            .binary_search_by(|f| f.path.cmp(&name))
+            .ok()
+            .map(|i| &files[i])
+            .or_else(|| files.iter().find(|f| f.path == name))?;
+        Some((segment, file))
     }
 }
 
@@ -851,7 +722,7 @@ impl FtsCoveringExec {
         };
 
         let indices = dataset.load_indices().await?;
-        let mut plan = input.clone();
+        let mut payloads = Vec::new();
         for field in projection.to_bare_schema().fields {
             if input.schema().column_with_name(&field.name).is_some() {
                 continue;
@@ -871,6 +742,17 @@ impl FtsCoveringExec {
                             .fragment_bitmap
                             .as_ref()
                             .is_some_and(|b| !b.is_empty())
+                        && !dataset.manifest.fragments.iter().any(|f| {
+                            !f.overlays.is_empty()
+                                && segment
+                                    .fragment_bitmap
+                                    .as_ref()
+                                    .is_some_and(|b| b.contains(f.id as u32))
+                                && f.overlays.iter().any(|o| {
+                                    o.committed_version > segment.dataset_version
+                                        && o.data_file.fields.contains(&field.id)
+                                })
+                        })
                         && segment.files.is_some()
                         && segment.index_details.as_ref().is_some_and(|d| {
                             lance_index::scalar::inverted::is_inverted_details_type(&d.type_url)
@@ -891,6 +773,15 @@ impl FtsCoveringExec {
                     segments,
                 },
             };
+            payloads.push(payload);
+        }
+        if payloads.is_empty() {
+            return Ok(input);
+        }
+        let Some(mut plan) = with_fts_doc_locations(input.clone())? else {
+            return Ok(input);
+        };
+        for payload in payloads {
             plan = Arc::new(Self::new(plan, Arc::new(payload)));
         }
         Ok(plan)

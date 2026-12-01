@@ -34,12 +34,14 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use super::corpus::SharedFtsScorer;
+use super::covering::{FTS_DOC_LOCATION, location_schema, search_with_locations};
 use super::matches::{PreparedMatch, scored_documents_batch};
 use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    open_fts_segments, search_prepared_segments, segments_the_prefilter_may_match,
+    matching_segments, open_fts_segments, search_prepared_segments,
+    segments_the_prefilter_may_match,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -89,7 +91,7 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// # Ok(rebuilt)
 /// # }
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MatchQueryExec {
     dataset: Arc<Dataset>,
     query: MatchQuery,
@@ -144,6 +146,20 @@ impl DisplayAs for MatchQueryExec {
 }
 
 impl MatchQueryExec {
+    pub(super) fn with_doc_locations(&self) -> Self {
+        let schema = location_schema();
+        let properties = self
+            .properties
+            .as_ref()
+            .clone()
+            .with_eq_properties(EquivalenceProperties::new(schema.clone()));
+        Self {
+            schema,
+            properties: Arc::new(properties),
+            ..self.clone()
+        }
+    }
+
     /// Merge the fuzzy fields from `query` into `params` so that the stored
     /// params reflect what BM25 stat collection and search will actually use.
     pub(super) fn effective_params(query: &MatchQuery, params: FtsSearchParams) -> FtsSearchParams {
@@ -731,24 +747,46 @@ impl ExecutionPlan for MatchQueryExec {
             };
 
             pre_filter.wait_for_ready().await?;
-            let indices = segments_the_prefilter_may_match(
-                &ds_for_scope,
-                &indices,
-                &segments,
-                pre_filter.as_ref(),
-                address_domain,
-                &metrics,
-            )
-            .await;
-            let mut documents =
-                search_prepared_segments(&indices, prepared, pre_filter, metrics.clone(), None)
-                    .await?;
-            documents.iter_mut().for_each(|document| {
-                document.score.0 *= query.boost;
-            });
-            metrics.baseline_metrics.record_output(documents.len());
-
-            let batch = scored_documents_batch(schema, documents)?;
+            let batch = if schema.column_with_name(FTS_DOC_LOCATION).is_some() {
+                let positions = matching_segments(
+                    &ds_for_scope,
+                    &indices,
+                    &segments,
+                    pre_filter.as_ref(),
+                    address_domain,
+                    &metrics,
+                    |position, _| position,
+                )
+                .await;
+                search_with_locations(
+                    &indices,
+                    &segments,
+                    positions,
+                    prepared,
+                    pre_filter,
+                    metrics.clone(),
+                    query.boost,
+                )
+                .await?
+            } else {
+                let indices = segments_the_prefilter_may_match(
+                    &ds_for_scope,
+                    &indices,
+                    &segments,
+                    pre_filter.as_ref(),
+                    address_domain,
+                    &metrics,
+                )
+                .await;
+                let mut documents =
+                    search_prepared_segments(&indices, prepared, pre_filter, metrics.clone(), None)
+                        .await?;
+                for document in &mut documents {
+                    document.score.0 *= query.boost;
+                }
+                scored_documents_batch(schema, documents)?
+            };
+            metrics.baseline_metrics.record_output(batch.num_rows());
             Ok::<_, DataFusionError>(batch)
         });
 
@@ -842,6 +880,55 @@ mod tests {
             metric_value(&exact_resolved, FTS_SEGMENT_BIND_DURATION_METRIC),
             0
         );
+
+        // Read the physical docs row identified by each winner, including across
+        // independently built segments with overlapping partition-local ordinals.
+        {
+            use crate::dataset::index::LanceIndexStoreExt;
+            use crate::io::exec::fts::fts_doc_location;
+            use arrow_array::{UInt64Array, cast::AsArray, types::UInt64Type};
+            use futures::TryStreamExt;
+            use lance_core::ROW_ID;
+            use lance_index::scalar::{IndexStore, lance_format::LanceIndexStore};
+
+            assert!(
+                all_committed
+                    .schema()
+                    .column_with_name(FTS_DOC_LOCATION)
+                    .is_none()
+            );
+            let plan = exact_resolved.with_doc_locations();
+            let batches: Vec<_> = plan
+                .execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let mut row_ids = Vec::new();
+            for batch in batches {
+                let rows: &UInt64Array = batch[ROW_ID].as_primitive::<UInt64Type>();
+                for (i, row) in rows.values().iter().enumerate() {
+                    let (uuid, part, ordinal) = fts_doc_location(&batch, i).unwrap().unwrap();
+                    let segment = segments.iter().find(|s| s.uuid == uuid).unwrap();
+                    let store = LanceIndexStore::from_dataset_for_existing(&dataset, segment)
+                        .await
+                        .unwrap();
+                    let file = store
+                        .open_index_file(&format!("part_{part}_docs.lance"))
+                        .await
+                        .unwrap();
+                    let ordinal = ordinal as usize;
+                    let backref = file
+                        .read_range(ordinal..ordinal + 1, Some(&[ROW_ID]))
+                        .await
+                        .unwrap();
+                    assert_eq!(backref[ROW_ID].as_primitive::<UInt64Type>().value(0), *row);
+                    row_ids.push(*row);
+                }
+            }
+            row_ids.sort_unstable();
+            assert_eq!(row_ids, expected_row_ids(&fragment_ids));
+        }
 
         let mismatched_granularity = MatchQueryExec::new_with_segments_and_document_granularity(
             dataset.clone(),

@@ -63,6 +63,26 @@ impl CacheKey for IndexFileMetadataKey<'_> {
     }
 }
 
+/// Supplies optional dataset columns in physical document order when an FTS
+/// partition is written. Only a dataset-bound destination has a provider.
+///
+/// ```
+/// # use arrow_array::RecordBatch;
+/// # use lance_core::Result;
+/// # use lance_index::scalar::lance_format::FtsDocumentColumns;
+/// # async fn enrich(columns: &dyn FtsDocumentColumns, docs: RecordBatch) -> Result<RecordBatch> {
+/// let schema = columns.schema(&docs.schema());
+/// columns.append(docs, schema).await
+/// # }
+/// ```
+#[async_trait]
+pub trait FtsDocumentColumns: std::fmt::Debug + Send + Sync {
+    /// Append the stored fields and their field-ID mapping to the document schema.
+    fn schema(&self, documents: &Schema) -> Arc<Schema>;
+    /// Append the values belonging to each document, preserving row count and order.
+    async fn append(&self, documents: RecordBatch, schema: Arc<Schema>) -> Result<RecordBatch>;
+}
+
 /// An index store that serializes scalar indices using the lance format
 ///
 /// Scalar indices are made up of named collections of record batches.  This
@@ -84,6 +104,7 @@ pub struct LanceIndexStore {
     io_priority: u64,
     /// None preserves the normal file-writer default; Some caps its configured column cache.
     write_buffer_size: Option<u64>,
+    fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
 }
 
 impl DeepSizeOf for LanceIndexStore {
@@ -97,26 +118,28 @@ impl DeepSizeOf for LanceIndexStore {
     }
 }
 
-/// Immutable encoded file and validated decoder metadata. Only selected rows are decoded.
-pub struct BufferedIndexFile {
-    reader: Arc<CurrentIndexReader>,
-    encoded_size: usize,
-}
-
-impl BufferedIndexFile {
-    pub fn reader(&self) -> Arc<dyn IndexReader> {
-        self.reader.clone()
-    }
-}
-
-impl DeepSizeOf for BufferedIndexFile {
-    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        self.encoded_size
-            .saturating_add(self.reader.0.metadata().deep_size_of_children(context))
-    }
-}
+mod covering;
+pub use covering::{BufferedIndexColumn, CoveringFile};
 
 impl LanceIndexStore {
+    /// Bind the dataset projection used when an inverted builder writes documents.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_index::scalar::lance_format::{FtsDocumentColumns, LanceIndexStore};
+    /// # fn destination(store: LanceIndexStore, columns: Arc<dyn FtsDocumentColumns>) -> LanceIndexStore {
+    /// store.with_fts_document_columns(columns)
+    /// # }
+    /// ```
+    pub fn with_fts_document_columns(mut self, columns: Arc<dyn FtsDocumentColumns>) -> Self {
+        self.fts_document_columns = Some(columns);
+        self
+    }
+
+    pub(crate) fn fts_document_columns(&self) -> Option<&dyn FtsDocumentColumns> {
+        self.fts_document_columns.as_deref()
+    }
+
     /// Create a new index store at the given directory
     pub fn new(
         object_store: Arc<ObjectStore>,
@@ -151,6 +174,7 @@ impl LanceIndexStore {
             format_version,
             io_priority: 0,
             write_buffer_size: None,
+            fts_document_columns: None,
         }
     }
 
@@ -168,61 +192,15 @@ impl LanceIndexStore {
         self.io_priority
     }
 
-    /// Read exactly the admitted file range into owned memory. The returned reader
-    /// has no object-store or session-cache reference and decodes only requested ranges.
-    pub async fn buffer_index_file(&self, name: &str, size: usize) -> Result<BufferedIndexFile> {
-        if size == 0 {
-            return Err(Error::invalid_input(
-                "a covering file fill requires a known positive size",
-            ));
-        }
-        let path = self.index_file_path(name)?;
-        let (file, metadata) = self.covering_file_metadata(&path, size as u64).await?;
-        let bytes = file.submit_single(0..size as u64, 0).await?;
-        if bytes.len() != size {
-            return Err(Error::corrupt_file(path, "incomplete encoded index file"));
-        }
-        // A storage backend can return a slice retaining a larger allocation.
-        // Own an exact-length buffer before charging it to the resident tier.
-        let bytes = Bytes::from(bytes.to_vec().into_boxed_slice());
-        let reader = CurrentFileReader::try_open_with_file_metadata(
-            Arc::new(lance_encoding::BufferScheduler::new(bytes)),
-            path,
-            None,
-            Arc::default(),
-            metadata,
-            &LanceCache::no_cache(),
-            FileReaderOptions::default(),
-        )
-        .await?;
-        Ok(BufferedIndexFile {
-            reader: Arc::new(CurrentIndexReader(reader)),
-            encoded_size: size,
-        })
-    }
-
-    /// Open a current-format covering file for point reads. A zero inventory size
-    /// means the stored length is unavailable.
-    pub async fn open_covering_index_file(
-        &self,
-        name: &str,
-        size: u64,
-    ) -> Result<Arc<dyn IndexReader>> {
+    /// Prepare a document file for projected point reads or a budgeted column fill.
+    pub async fn open_covering_file(&self, name: &str, size: u64) -> Result<CoveringFile> {
         let path = self.index_file_path(name)?;
         let (file, metadata) = self.covering_file_metadata(&path, size).await?;
-        let options = FileReaderOptions::default();
-        let io = LanceEncodingsIo::new(file).with_read_chunk_size(options.read_chunk_size);
-        let reader = CurrentFileReader::try_open_with_file_metadata(
-            Arc::new(io),
+        Ok(CoveringFile {
             path,
-            None,
-            Arc::default(),
+            file,
             metadata,
-            &self.metadata_cache,
-            options,
-        )
-        .await?;
-        Ok(Arc::new(CurrentIndexReader(reader)))
+        })
     }
 
     async fn covering_file_metadata(
@@ -1148,49 +1126,46 @@ mod tests {
 
         for warm_metadata in [false, true] {
             if warm_metadata {
-                let buffered = store.buffer_index_file(name, size).await?;
+                let file = store.open_covering_file(name, size as u64).await?;
+                let buffers = file.column_buffers("values")?.unwrap();
+                let buffered = file.buffer_column(buffers).await?;
                 assert_eq!(
-                    buffered.reader().read_range(5..8, None).await?,
+                    buffered
+                        .reader()
+                        .read_range(5..8, Some(&["values"]))
+                        .await?,
                     batch.slice(5, 3)
                 );
             }
             let before = store.scheduler.stats();
             for wrong_size in [1, size - 1, size + 1, usize::MAX] {
-                let fill_error = store
-                    .buffer_index_file(name, wrong_size)
+                let error = store
+                    .open_covering_file(name, wrong_size as u64)
                     .await
                     .err()
                     .unwrap();
-                let demand_error = store
-                    .open_covering_index_file(name, wrong_size as u64)
-                    .await
-                    .err()
-                    .unwrap();
-                for error in [fill_error, demand_error] {
-                    assert!(
-                        matches!(error.find_root(), Error::InvalidInput { .. }),
-                        "{error}"
-                    );
-                }
+                assert!(
+                    matches!(error.find_root(), Error::InvalidInput { .. }),
+                    "{error}"
+                );
             }
             assert_eq!(store.scheduler.stats().requests, before.requests);
         }
 
         // A missing size can still serve winners from the actual file on demand.
-        let reader = store.open_covering_index_file(name, 0).await?;
-        assert_eq!(reader.read_range(5..8, None).await?, batch.slice(5, 3));
-        assert!(store.buffer_index_file(name, 0).await.is_err());
+        let reader = store
+            .open_covering_file(name, 0)
+            .await?
+            .point_reader()
+            .await?;
+        assert_eq!(
+            reader.read_range(5..8, Some(&["values"])).await?,
+            batch.slice(5, 3)
+        );
 
-        // Removal after a successful open must be visible even with a cached footer.
         std::fs::remove_file(tempdir.std_path().join(name))?;
-        let fill_error = store.buffer_index_file(name, size).await.err().unwrap();
-        assert!(fill_error.is_not_found(), "{fill_error}");
         for hint in [0, size as u64, u64::MAX] {
-            let error = store
-                .open_covering_index_file(name, hint)
-                .await
-                .err()
-                .unwrap();
+            let error = store.open_covering_file(name, hint).await.err().unwrap();
             assert!(error.is_not_found(), "{error}");
         }
         Ok(())

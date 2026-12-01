@@ -627,6 +627,7 @@ impl InvertedIndex {
             None,
             initial_score_floor,
             None,
+            None,
         )
         .await
     }
@@ -664,9 +665,35 @@ impl InvertedIndex {
         metrics: Arc<dyn MetricsCollector>,
     ) -> Result<Vec<ScoredDoc>> {
         self.bm25_search_prepared_documents_impl(
-            prepared, params, operator, prefilter, metrics, None,
+            prepared, params, operator, prefilter, metrics, None, None,
         )
         .await
+    }
+
+    /// Also return the immutable (partition ID, physical doc ordinal) of each
+    /// ranked modern document. Legacy segments have no physical coordinates.
+    #[doc(hidden)]
+    pub async fn bm25_search_prepared_with_locations(
+        &self,
+        prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<(Vec<ScoredDoc>, Vec<(u64, u32)>)> {
+        let mut locations = Vec::new();
+        let documents = self
+            .bm25_search_prepared_documents_impl(
+                prepared,
+                params,
+                operator,
+                prefilter,
+                metrics,
+                None,
+                Some(&mut locations),
+            )
+            .await?;
+        Ok((documents, locations))
     }
 
     /// Search logical FTS documents with a prepared vocabulary/scorer pair and
@@ -699,6 +726,7 @@ impl InvertedIndex {
             prefilter,
             metrics,
             Some(initial_score_floor),
+            None,
         )
         .await
     }
@@ -712,6 +740,7 @@ impl InvertedIndex {
         prefilter: Arc<dyn PreFilter>,
         metrics: Arc<dyn MetricsCollector>,
         initial_score_floor: Option<f32>,
+        locations: Option<&mut Vec<(u64, u32)>>,
     ) -> Result<Vec<ScoredDoc>> {
         if (operator == Operator::And || params.phrase_slop.is_some())
             && !prepared.has_all_query_positions()
@@ -733,6 +762,7 @@ impl InvertedIndex {
             reusable_scorer,
             initial_score_floor,
             term_ids,
+            locations,
         )
         .await
     }
@@ -752,6 +782,7 @@ impl InvertedIndex {
         prepared_scorer: Option<&Arc<MemBM25Scorer>>,
         initial_score_floor: Option<f32>,
         term_ids: Option<SegmentTermIds<'_>>,
+        locations: Option<&mut Vec<(u64, u32)>>,
     ) -> Result<Vec<ScoredDoc>> {
         // The wand only consults `scorer.doc_weight`, which is metadata-free.
         // Candidate rescoring also consults `query_weight`. The impact scorer
@@ -799,6 +830,7 @@ impl InvertedIndex {
                 limit,
                 initial_score_floor,
                 term_ids,
+                locations,
             })
             .await
         }
@@ -1052,6 +1084,7 @@ impl InvertedIndex {
             limit,
             initial_score_floor,
             term_ids,
+            locations,
         } = request;
         if self.partitions.len() > u32::MAX as usize {
             return Err(Error::index(format!(
@@ -1253,7 +1286,17 @@ impl InvertedIndex {
             }
         }
 
-        Ok(ranked.into_sorted_vec())
+        let ranked = ranked.into_sorted_vec();
+        if let Some(locations) = locations {
+            locations.extend(ranked.iter().map(|Reverse(hit)| {
+                let id = hit.document;
+                (
+                    self.partitions[id.partition_ordinal()].id(),
+                    id.doc_id.get(),
+                )
+            }));
+        }
+        Ok(ranked)
     }
 
     fn resolve_resident_modern_candidates(
