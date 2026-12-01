@@ -1746,26 +1746,16 @@ async fn write_remapped_docs(
             "FTS remap document and posting populations differ",
         ));
     }
-    let source_schema: Schema = reader.schema().into();
-    let declared: BTreeSet<i32> = source_schema
-        .metadata
-        .get("covering_field_ids")
-        .into_iter()
-        .flat_map(|v| v.split(','))
-        .map(|v| {
-            v.parse::<i32>()
-                .map_err(|_| Error::index("invalid FTS covering field ID"))
-        })
-        .collect::<Result<_>>()?;
+    let declared = super::covering_document_fields(reader.schema()).unwrap_or_default();
     let mut out_fields = docs.schema().fields.to_vec();
     let mut present = Vec::new();
     let mut names = Vec::new();
-    for id in fields.iter().filter(|id| declared.contains(*id)) {
-        let name = format!("__covering_{id}");
-        let field = source_schema.field_with_name(&name)?;
-        out_fields.push(Arc::new(field.clone()));
-        present.push(id.to_string());
-        names.push(name);
+    for id in fields {
+        if let Some(&field) = declared.get(id) {
+            out_fields.push(Arc::new(arrow_schema::Field::from(field)));
+            present.push(id.to_string());
+            names.push(field.name.as_str());
+        }
     }
     let mut metadata = docs.schema().metadata.clone();
     if !present.is_empty() {
@@ -1773,7 +1763,6 @@ async fn write_remapped_docs(
     }
     let schema = Arc::new(Schema::new_with_metadata(out_fields, metadata));
     let mut writer = store.new_index_file(path, schema.clone()).await?;
-    let projection: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut output_offset = 0;
     let mut discarded = removed.iter().copied().peekable();
     for start in (0..reader.num_rows()).step_by(8192) {
@@ -1786,9 +1775,9 @@ async fn write_remapped_docs(
             continue;
         }
         let mut columns = docs.slice(output_offset, count).columns().to_vec();
-        if !projection.is_empty() {
-            let values = reader.read_range(start..end, Some(&projection)).await?;
-            for name in &projection {
+        if !names.is_empty() {
+            let values = reader.read_range(start..end, Some(&names)).await?;
+            for name in &names {
                 let value = values
                     .column_by_name(name)
                     .ok_or_else(|| Error::index("FTS remap lost a declared payload field"))?;

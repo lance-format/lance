@@ -1286,7 +1286,6 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
     // (BLOCK_SIZE = 128), split across several fragments so compaction has
     // real work — but no larger.
     const ROWS: i32 = 1200;
-    const DELETED: i32 = 400;
 
     // Every row contains "lance", so the term matches all live rows; `id`
     // tells us exactly which rows survive.
@@ -1331,9 +1330,8 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
         .await
         .unwrap();
 
-    // Delete a prefix, then deferred-compact so the deletions are
-    // materialized into the fragment-reuse index the index is read through.
-    dataset.delete(&format!("id < {DELETED}")).await.unwrap();
+    // Delete interleaved rows in each fragment so postings and payload have gaps.
+    dataset.delete("id % 3 = 0").await.unwrap();
     compact_files(
         &mut dataset,
         CompactionOptions {
@@ -1354,8 +1352,7 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
         "deferred compaction must leave a fragment-reuse index"
     );
 
-    // FTS "lance" → sorted surviving ids. Projecting `id` forces a take, so
-    // a stale row address would error or return a wrong/dead row.
+    // Return all surviving business IDs through the public scanner.
     async fn search_ids(dataset: &Dataset) -> Vec<i32> {
         let mut scanner = dataset.scan();
         scanner
@@ -1385,7 +1382,7 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
         ids
     }
 
-    let mut expected = (DELETED..ROWS).collect::<Vec<_>>();
+    let mut expected = (0..ROWS).filter(|id| id % 3 != 0).collect::<Vec<_>>();
 
     // FRI window: index read through the reuse index.
     let during = search_ids(&dataset).await;
@@ -1439,17 +1436,57 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
             let store = LanceIndexStore::from_dataset_for_existing(&dataset, &after)
                 .await
                 .unwrap();
-            let docs = after
+            let mut stored = Vec::new();
+            for file in after
                 .files
                 .as_ref()
                 .unwrap()
                 .iter()
-                .find(|file| file.path.ends_with("_docs.lance"))
-                .unwrap();
-            let reader = store.open_index_file(&docs.path).await.unwrap();
+                .filter(|file| file.path.ends_with("_docs.lance"))
+            {
+                let reader = store.open_index_file(&file.path).await.unwrap();
+                let schema = reader.schema();
+                let declared = schema.metadata["covering_field_ids"]
+                    .split(',')
+                    .map(|text| text.parse::<i32>().unwrap())
+                    .collect::<Vec<_>>();
+                let position = declared
+                    .iter()
+                    .position(|id| *id == before.covering_fields[0])
+                    .unwrap();
+                let name = &schema.fields[schema.fields.len() - declared.len() + position].name;
+                let batch = reader
+                    .read_range(0..reader.num_rows(), Some(&["_rowid", name.as_str()]))
+                    .await
+                    .unwrap();
+                let row_ids = batch
+                    .column_by_name("_rowid")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow_array::UInt64Array>()
+                    .unwrap();
+                let values = batch.column_by_name(name).unwrap();
+                let truth = dataset
+                    .take_rows(
+                        row_ids.values(),
+                        Arc::new(dataset.schema().project(&["id"]).unwrap()),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(values.as_ref(), truth.column(0).as_ref());
+                stored.extend_from_slice(
+                    values
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values(),
+                );
+            }
+            stored.sort_unstable();
             assert_eq!(
-                reader.schema().metadata.get("covering_field_ids"),
-                Some(&before.covering_fields[0].to_string())
+                stored,
+                expected[1..],
+                "unindexed tail must stay outside remap"
             );
         }
         let tail = dataset.fragments().last().unwrap().id as u32;
