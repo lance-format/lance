@@ -353,6 +353,9 @@ fn train_pq_model<'py>(
 
 /// Mint one RaBitQ rotation and return it as a JSON string.
 ///
+/// Set `dimension` to the width of a vector in the indexed column, including for
+/// multivector columns. The model handles any required rotation padding internally.
+///
 /// Distributed IVF_RQ builds must pin a single rotation across all workers so that
 /// independently built per-fragment segments rotate vectors identically and their
 /// binary codes remain comparable when merged. A driver calls this once and broadcasts

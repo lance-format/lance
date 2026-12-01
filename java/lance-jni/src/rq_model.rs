@@ -16,18 +16,28 @@ use lance_index::vector::quantizer::Quantization;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 
-pub(crate) fn extract_rq_build_params(env: &mut JNIEnv, rq_obj: JObject) -> Result<RQBuildParams> {
+pub(crate) fn extract_rq_build_params(
+    env: &mut JNIEnv,
+    rq_obj: JObject,
+) -> Result<(RQBuildParams, Option<usize>)> {
     let num_bits = env.get_u8_from_method(&rq_obj, "getNumBits")?;
     let rotation_type = extract_rq_rotation_type(env, &rq_obj)?;
-    let rotation = env.get_optional_from_method(&rq_obj, "getModel", |env, model| {
+    let model = env.get_optional_from_method(&rq_obj, "getModel", |env, model| {
         let bytes = env.get_vec_u8_from_method(&model, "toBytes")?;
-        parse_rq_model(&bytes).map(|model| model.rotation)
+        parse_rq_model(&bytes)
     })?;
-    Ok(RQBuildParams {
-        num_bits,
-        rotation_type,
-        rotation,
-    })
+    let model_dim = model
+        .as_ref()
+        .map(RabitRotationModel::input_dim)
+        .transpose()?;
+    Ok((
+        RQBuildParams {
+            num_bits,
+            rotation_type,
+            rotation: model.map(|model| model.rotation),
+        },
+        model_dim,
+    ))
 }
 
 fn extract_rq_rotation_type(env: &mut JNIEnv, rq_obj: &JObject) -> Result<RQRotationType> {

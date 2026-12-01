@@ -11,7 +11,7 @@ use crate::index::{
 };
 use crate::index_progress::JavaIndexBuildProgress;
 use crate::traits::{FromJObjectWithEnv, FromJString, export_vec, import_vec_to_rust};
-use crate::utils::{get_scalar_index_params, get_vector_index_params};
+use crate::utils::{get_scalar_index_params, get_vector_index_params_with_model_dim};
 use crate::{block_on, traits::IntoJava};
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
@@ -19,12 +19,14 @@ use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use lance::dataset::Dataset;
+use lance::index::vector::utils::get_vector_dim;
 use lance::index::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use lance::table::format::IndexMetadata;
 use lance_index::IndexCriteria as RustIndexCriteria;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_index::scalar::FullTextSearchQuery;
+use lance_index::vector::bq::validate_rq_model_input_dim;
 use lance_index::{IndexParams, IndexType};
 use std::collections::HashMap;
 use std::future::IntoFuture;
@@ -217,7 +219,7 @@ fn inner_create_index<'local>(
     let mut skip_commit = fragment_ids.is_some();
 
     // Handle scalar vs vector indices differently and get params before borrowing dataset
-    let params_result: Result<Box<dyn IndexParams>> = match index_type {
+    let params_result: Result<(Box<dyn IndexParams>, Option<usize>)> = match index_type {
         IndexType::Scalar
         | IndexType::BTree
         | IndexType::Bitmap
@@ -236,7 +238,7 @@ fn inner_create_index<'local>(
                 params: params_opt.clone(),
             };
             skip_commit = skip_commit || (index_type == IndexType::BTree && batch_reader.is_some());
-            Ok(Box::new(scalar_params))
+            Ok((Box::new(scalar_params), None))
         }
         IndexType::FragmentReuse | IndexType::MemWal => {
             // System indices - not user-creatable
@@ -255,11 +257,11 @@ fn inner_create_index<'local>(
         | IndexType::IvfHnswFlat
         | IndexType::IvfHnswRq => {
             // For vector indices, use the existing parameter handling
-            get_vector_index_params(env, params_jobj)
+            get_vector_index_params_with_model_dim(env, params_jobj)
         }
     };
 
-    let params = params_result?;
+    let (params, rq_model_dim) = params_result?;
 
     let index_metadata = if progress.is_some() || skip_commit {
         // Progress callbacks may re-enter read-only methods on this Dataset. Clone the Dataset
@@ -278,6 +280,7 @@ fn inner_create_index<'local>(
             &columns_slice,
             index_type,
             params.as_ref(),
+            rq_model_dim,
             replace,
             train,
             name,
@@ -329,6 +332,7 @@ fn inner_create_index<'local>(
             &columns_slice,
             index_type,
             params.as_ref(),
+            rq_model_dim,
             replace,
             train,
             name,
@@ -357,6 +361,7 @@ fn execute_create_index(
     columns: &[&str],
     index_type: IndexType,
     params: &dyn IndexParams,
+    rq_model_dim: Option<usize>,
     replace: bool,
     train: bool,
     name: Option<String>,
@@ -366,6 +371,14 @@ fn execute_create_index(
     progress: Option<Arc<dyn IndexBuildProgress>>,
     skip_commit: bool,
 ) -> Result<IndexMetadata> {
+    if let Some(model_dim) = rq_model_dim {
+        let [column] = columns else {
+            return Err(Error::input_error(
+                "RQ models require one vector column".to_string(),
+            ));
+        };
+        validate_rq_model_input_dim(model_dim, get_vector_dim(dataset.schema(), column)?)?;
+    }
     let mut index_builder = dataset
         .create_index_builder(columns, index_type, params)
         .replace(replace)

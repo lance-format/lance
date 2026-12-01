@@ -54,12 +54,16 @@ public class TestVectorDataset implements AutoCloseable {
   }
 
   public Dataset create() throws IOException {
+    return create(32);
+  }
+
+  public Dataset create(int dimension) throws IOException {
     this.allocator = new RootAllocator();
-    this.schema = createSchema();
+    this.schema = createSchema(dimension);
     return createDataset();
   }
 
-  private Schema createSchema() {
+  private Schema createSchema(int dimension) {
     Map<String, String> metadata = new HashMap<>();
     metadata.put("dataset", "vector");
 
@@ -69,7 +73,7 @@ public class TestVectorDataset implements AutoCloseable {
             new Field("s", FieldType.nullable(new ArrowType.Utf8()), null),
             new Field(
                 vectorColumnName,
-                FieldType.nullable(new ArrowType.FixedSizeList(32)),
+                FieldType.nullable(new ArrowType.FixedSizeList(dimension)),
                 Collections.singletonList(
                     new Field(
                         "item",
@@ -101,6 +105,7 @@ public class TestVectorDataset implements AutoCloseable {
       IntVector iVector = (IntVector) root.getVector("i");
       VarCharVector sVector = (VarCharVector) root.getVector("s");
       FixedSizeListVector vecVector = (FixedSizeListVector) root.getVector(vectorColumnName);
+      int dimension = vecVector.getListSize();
       Float4Vector vecItemsVector = (Float4Vector) vecVector.getDataVector();
 
       for (int i = 0; i < 80; i++) {
@@ -108,8 +113,8 @@ public class TestVectorDataset implements AutoCloseable {
         iVector.setSafe(i, value);
         sVector.setSafe(i, new Text("s-" + value));
 
-        for (int j = 0; j < 32; j++) {
-          vecItemsVector.setSafe(i * 32 + j, (float) (i * 32 + j));
+        for (int j = 0; j < dimension; j++) {
+          vecItemsVector.setSafe(i * dimension + j, (float) (i * dimension + j));
         }
         // Mark the fixed-size list value as non-null
         vecVector.setNotNull(i);
@@ -128,6 +133,7 @@ public class TestVectorDataset implements AutoCloseable {
       IntVector iVector = (IntVector) root.getVector("i");
       VarCharVector sVector = (VarCharVector) root.getVector("s");
       FixedSizeListVector vecVector = (FixedSizeListVector) root.getVector(vectorColumnName);
+      int dimension = vecVector.getListSize();
       Float4Vector vecItemsVector = (Float4Vector) vecVector.getDataVector();
 
       for (int i = 0; i < 10; i++) {
@@ -135,8 +141,8 @@ public class TestVectorDataset implements AutoCloseable {
         iVector.setSafe(i, value);
         sVector.setSafe(i, new Text("s-" + value));
 
-        for (int j = 0; j < 32; j++) {
-          vecItemsVector.setSafe(i * 32 + j, (float) i);
+        for (int j = 0; j < dimension; j++) {
+          vecItemsVector.setSafe(i * dimension + j, (float) i);
         }
         // Mark the fixed-size list value as non-null
         vecVector.setNotNull(i);

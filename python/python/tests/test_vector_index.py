@@ -2196,6 +2196,81 @@ def test_build_rq_model_default_num_bits():
     assert model["num_bits"] == 5
 
 
+@pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.parametrize("multivector", [False, True])
+def test_ivf_rq_shared_model_input_dimension(tmp_path, distributed, multivector):
+    from lance.lance import indices
+
+    vectors = np.random.default_rng(42).standard_normal((32, 513), dtype=np.float32)
+    model = indices.build_rq_model(dimension=513, num_bits=1)
+    for dim in [513, 514]:
+        data = np.pad(vectors, ((0, 0), (0, dim - 513)))
+        values = pa.FixedSizeListArray.from_arrays(data.ravel(), dim)
+        if multivector:
+            values = pa.ListArray.from_arrays(np.arange(len(values) + 1), values)
+        ds = lance.write_dataset(pa.table({"v": values}), tmp_path / str(dim))
+        options = dict(
+            num_partitions=1,
+            num_bits=1,
+            metric="cosine",
+            ivf_centroids=data[:1],
+            rabitq_model=model,
+        )
+        if distributed:
+            build = ds.create_index_uncommitted
+            options["fragment_ids"] = [ds.get_fragments()[0].fragment_id]
+        else:
+            build = ds.create_index
+
+        if dim == 513:
+            assert build("v", "IVF_RQ", **options) is not None
+        else:
+            with pytest.raises(
+                ValueError, match="dimension=513 .*vector dimension=514"
+            ):
+                build("v", "IVF_RQ", **options)
+            assert not ds.describe_indices()
+
+
+def test_ivf_rq_shared_model_manual_padding(tmp_path):
+    from lance.lance import indices
+
+    vectors = np.random.default_rng(22).standard_normal((64, 513), dtype=np.float32)
+    native = json.loads(indices.build_rq_model(513, num_bits=5))
+    padded = json.loads(indices.build_rq_model(520, num_bits=5))
+    assert (
+        "input_dim" not in padded
+    )  # Legacy aligned models only carry the rotation width.
+    padded["fast_rotation_signs"] = native["fast_rotation_signs"]
+    results = []
+    for dim, model in [(513, native), (520, padded)]:
+        data = np.pad(vectors, ((0, 0), (0, dim - 513)))
+        ds = lance.write_dataset(
+            vec_to_table(data).append_column("id", pa.array(range(len(data)))),
+            tmp_path / str(dim),
+        )
+        options = dict(num_partitions=1, num_bits=5, ivf_centroids=data[:1])
+        if dim == 513:
+            with pytest.raises(
+                ValueError, match="dimension=520 .*vector dimension=513"
+            ):
+                ds.create_index(
+                    "vector", "IVF_RQ", rabitq_model=json.dumps(padded), **options
+                )
+        ds.create_index("vector", "IVF_RQ", rabitq_model=json.dumps(model), **options)
+        results.append(
+            ds.to_table(
+                columns=["id", "_distance"],
+                nearest={"column": "vector", "q": data[3], "k": 10},
+                fast_search=True,
+            )
+        )
+    assert results[0]["id"].equals(results[1]["id"])
+    np.testing.assert_allclose(
+        results[0]["_distance"], results[1]["_distance"], atol=1e-5
+    )
+
+
 def test_create_ivf_rq_skip_transpose():
     ds = lance.write_dataset(create_table(), "memory://")
     ds = ds.create_index(

@@ -171,6 +171,16 @@ impl RabitRotationModel {
     }
 }
 
+/// Check the logical width of a shared SDK rotation against the indexed vector column.
+pub fn validate_rq_model_input_dim(model_dim: usize, vector_dim: usize) -> Result<()> {
+    if model_dim != vector_dim {
+        return Err(Error::invalid_input(format!(
+            "rabitq_model dimension={model_dim} does not match vector dimension={vector_dim}"
+        )));
+    }
+    Ok(())
+}
+
 /// Check that the input and byte-aligned rotation widths fit an Arrow FixedSizeList.
 pub fn validate_rq_dimension(dim: usize) -> Result<()> {
     if dim == 0 || dim.div_ceil(8) > i32::MAX as usize / 8 {
