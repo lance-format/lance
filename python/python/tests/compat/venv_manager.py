@@ -47,6 +47,9 @@ def _venv_lock(lock_path: Path):
 _PIP_INSTALL_ATTEMPTS = 3
 _PIP_RETRY_BACKOFF_SECONDS = 2.0
 
+# The runner imports the test modules inside each compatibility venv.
+_COMPAT_TEST_DEPENDENCIES = ("numpy", "pytest")
+
 
 def _pip_install(python: Union[str, Path], args: list[str]) -> None:
     """Run ``pip install`` with output captured, retrying transient failures.
@@ -77,16 +80,17 @@ NAMESPACE_0_6_DEPENDENCY = "lance-namespace<0.7"
 NAMESPACE_0_7_DEPENDENCY = "lance-namespace>=0.7.2,<0.8"
 NAMESPACE_0_8_DEPENDENCY = "lance-namespace>=0.8.0,<0.9"
 NAMESPACE_0_11_DEPENDENCY = "lance-namespace>=0.11.1,<0.12"
+NAMESPACE_0_13_DEPENDENCY = "lance-namespace>=0.13.0,<0.14"
 
 
 def _lance_namespace_dependency(pylance_version: str) -> str:
-    # 12.0.0b5 is the last release published while pylance still pinned
-    # lance-namespace <0.9; releases cut after that carry the 0.11 range.
-    if Version(pylance_version) > Version("12.0.0b5"):
+    if Version(pylance_version) >= Version("14.0.0"):
+        return NAMESPACE_0_13_DEPENDENCY
+    if Version(pylance_version) >= Version("12.0.0"):
         return NAMESPACE_0_11_DEPENDENCY
-    if Version(pylance_version) >= Version("7.2.0b5"):
+    if Version(pylance_version) >= Version("7.2.0"):
         return NAMESPACE_0_8_DEPENDENCY
-    if Version(pylance_version) >= Version("6.0.0b0"):
+    if Version(pylance_version) >= Version("6.0.0"):
         return NAMESPACE_0_7_DEPENDENCY
     return NAMESPACE_0_6_DEPENDENCY
 
@@ -184,7 +188,6 @@ class VenvExecutor:
         self._created = False
         self._subprocess: Optional[subprocess.Popen] = None
         self._stderr_path: Optional[Path] = None
-        self._stderr_file = None
 
     @property
     def python_path(self) -> Path:
@@ -196,29 +199,20 @@ class VenvExecutor:
     def _marker_path(self) -> Path:
         return self.venv_path / ".compat_ref"
 
-    @staticmethod
-    def _python_version_tag() -> str:
-        return f"{sys.version_info.major}.{sys.version_info.minor}"
+    @property
+    def _marker_contents(self) -> str:
+        python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        dependencies = " ".join(_COMPAT_TEST_DEPENDENCIES)
+        return f"{self.version}\n{python_version}\n{dependencies}"
 
     def _validate_venv(self) -> bool:
-        """A cached venv is reusable if it exists, its recorded ref matches, and it was
-        built with the same Python major.minor as the current interpreter.
-
-        The marker file format is two lines: `<lance_ref>\\n<python_major.minor>`.
-        Old single-line markers (no Python version) are treated as stale so the venv
-        is rebuilt — this handles cached venvs from a different Python installation."""
+        """Check that the cached ref, Python version, and test dependencies match."""
         if not self.python_path.exists():
             return False
         try:
-            lines = self._marker_path.read_text().strip().splitlines()
+            return self._marker_path.read_text().strip() == self._marker_contents
         except OSError:
             return False
-        if not lines or lines[0] != self.version:
-            return False
-        # Require a Python version line; single-line markers are stale.
-        if len(lines) < 2 or lines[1] != self._python_version_tag():
-            return False
-        return True
 
     def create(self):
         """Create the virtual environment and install the specified Lance version."""
@@ -250,13 +244,11 @@ class VenvExecutor:
                     self._install_release_wheel()
                 else:
                     self._build_from_source()
-                self._marker_path.write_text(
-                    f"{self.version}\n{self._python_version_tag()}"
-                )
+                self._marker_path.write_text(self._marker_contents)
         self._created = True
 
     def _install_wheel(self, wheel: str):
-        _pip_install(self.python_path, [wheel, "pytest"])
+        _pip_install(self.python_path, [wheel, *_COMPAT_TEST_DEPENDENCIES])
 
     def _install_release_wheel(self):
         _pip_install(
@@ -273,7 +265,7 @@ class VenvExecutor:
                 # removed in lance-namespace 0.7.0. Pin to <0.7 so old wheels
                 # resolve a compatible transitive dep.
                 _lance_namespace_dependency(self.version),
-                "pytest",
+                *_COMPAT_TEST_DEPENDENCIES,
             ],
         )
 
@@ -297,7 +289,7 @@ class VenvExecutor:
                 check=True,
                 capture_output=True,
             )
-        _pip_install(py, ["maturin", "pytest", "pyarrow"])
+        _pip_install(py, ["maturin", "pyarrow"])
         wheels = src / "target" / "compat-wheels"
         subprocess.run(
             [
@@ -317,7 +309,7 @@ class VenvExecutor:
             capture_output=True,
         )
         wheel = next(wheels.glob("pylance-*.whl"))
-        _pip_install(py, [str(wheel)])
+        self._install_wheel(str(wheel))
 
     def _ensure_subprocess(self):
         """Ensure the persistent subprocess is running."""
@@ -339,14 +331,31 @@ class VenvExecutor:
         # Capture stderr to a file so a Rust panic (which crashes the runner) can be
         # surfaced in the error instead of an opaque "broken pipe".
         self._stderr_path = self.venv_path / ".runner_stderr.log"
-        self._stderr_file = open(self._stderr_path, "w")
-        self._subprocess = subprocess.Popen(
-            [str(self.python_path), "-u", str(runner_script)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self._stderr_file,
-            env=env,
-        )
+        # The child inherits its own copy of the handle, and the log is read
+        # back by path, so the parent closes its handle as soon as `Popen`
+        # returns or raises.
+        with open(self._stderr_path, "w") as stderr_file:
+            self._subprocess = subprocess.Popen(
+                [str(self.python_path), "-u", str(runner_script)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                env=env,
+            )
+
+    def _recent_stderr(self, max_lines: int = 200) -> str:
+        """Return the tail of the runner's captured stderr, if any.
+
+        A method running in the venv cannot use plain `print()` -- stdout is
+        the binary RPC channel back to this process -- but `print(...,
+        file=sys.stderr)` is safe, and this is what surfaces it.
+        """
+        try:
+            text = self._stderr_path.read_text()
+        except (OSError, AttributeError):
+            return ""
+        lines = [line for line in text.splitlines() if line.strip()]
+        return "\n".join(lines[-max_lines:])
 
     def _last_panic(self) -> str:
         """Pull the panic message from the runner's captured stderr, if any."""
@@ -430,6 +439,14 @@ class VenvExecutor:
 
         # Ensure subprocess is running
         self._ensure_subprocess()
+        # Marks the pickled snapshot sent below as executing inside the old
+        # venv, so a test's _running_in_old_venv read there is reliable
+        # regardless of what lance.__version__ happens to report (see the
+        # flag's docstring on UpgradeDowngradeTest). Reset right after on our
+        # own `obj` reference so a later bare call on the same object (the
+        # current build's own check_read/check_write in the upgrade/downgrade
+        # round trip) does not inherit it.
+        obj._running_in_old_venv = True
         try:
             # Send request: (obj, method_name, env_overrides)
             self._send_message((obj, method_name, env_overrides or {}))
@@ -446,6 +463,9 @@ class VenvExecutor:
                     f"{response['exception_type']}: {response['exception_msg']}\n"
                     f"\nTraceback from venv:\n{response['traceback']}"
                 )
+                stderr_tail = self._recent_stderr()
+                if stderr_tail:
+                    error_msg += f"\n\nRecent stderr from venv:\n{stderr_tail}"
                 raise RuntimeError(error_msg)
 
         except (BrokenPipeError, EOFError, struct.error) as e:
@@ -461,6 +481,9 @@ class VenvExecutor:
             detail = panic or f"subprocess communication failed: {e}"
             raise RuntimeError(f"Lance {self.version} (exit={returncode}): {detail}")
 
+        finally:
+            obj._running_in_old_venv = False
+
     def cleanup(self):
         """Remove the virtual environment directory and terminate subprocess."""
         # Terminate the persistent subprocess
@@ -470,8 +493,10 @@ class VenvExecutor:
                 self._subprocess.terminate()
                 self._subprocess.wait(timeout=5)
             except Exception:
-                # Force kill if graceful termination fails
+                # Force kill if graceful termination fails, and reap the runner
+                # so it no longer holds its stderr log when the venv is removed.
                 self._subprocess.kill()
+                self._subprocess.wait()
             finally:
                 self._subprocess = None
 

@@ -7,23 +7,24 @@ use arrow_array::types::Float32Type;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use lance_index::vector::kmeans::{KMeansAlgo, KMeansAlgoFloat};
 use lance_linalg::distance::DistanceType;
+use lance_testing::datagen::generate_random_array_with_seed;
+use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
 fn bench_recompute_centroids(c: &mut Criterion) {
     let mut group = c.benchmark_group("kmeans_recompute_centroids");
 
     let cases = [
-        ("default_ivf_high_dim", 16_384, 1024, 64),
-        ("low_sample_high_dim", 512, 1024, 256),
-        ("default_pq_subvector", 65_536, 64, 256),
-        ("max_sample_low_dim", 128 * 1024, 128, 256),
-        ("large_incremental_ivf", 65_536, 1024, 4096),
+        ("pq_subvector", 65_536, 8, 256),
+        ("large_narrow_ivf", 262_144, 64, 8192),
+        ("large_wide_ivf", 65_536, 1024, 4096),
     ];
 
     for (name, num_vectors, dimension, k) in cases {
-        let data = vec![1.0_f32; num_vectors * dimension];
-        let membership = (0..num_vectors)
+        let data = generate_random_array_with_seed::<Float32Type>(num_vectors * dimension, [9; 32]);
+        let mut membership = (0..num_vectors)
             .map(|row| Some((row % k) as u32))
             .collect::<Vec<_>>();
+        membership.shuffle(&mut SmallRng::seed_from_u64(9));
         let cluster_sizes = vec![num_vectors / k; k];
 
         group.bench_with_input(
@@ -33,7 +34,7 @@ fn bench_recompute_centroids(c: &mut Criterion) {
                 b.iter(|| {
                     let mut cluster_sizes = cluster_sizes.clone();
                     black_box(KMeansAlgoFloat::<Float32Type>::to_kmeans(
-                        black_box(&data),
+                        black_box(data.values()),
                         dimension,
                         k,
                         black_box(&membership),

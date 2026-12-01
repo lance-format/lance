@@ -38,6 +38,33 @@ Introduce the Lance SDK Java Maven dependency(It is recommended to choose the la
 </dependency>
 ```
 
+### Beta and RC releases
+
+Add `https://maven.lance.org` alongside Maven Central to use a Java beta or
+release candidate.
+
+```xml
+<repositories>
+    <repository>
+        <id>lance</id>
+        <url>https://maven.lance.org</url>
+    </repository>
+</repositories>
+```
+
+For Gradle:
+
+```kotlin
+repositories {
+    mavenCentral()
+    maven { url = uri("https://maven.lance.org") }
+}
+```
+
+Pin `org.lance:lance-core` to the full published version, including its
+`-beta.N` or `-rc.N` suffix. The repository is public and serves explicitly
+versioned artifacts. Stable releases are also available from Maven Central.
+
 ### Basic I/O
 
 * create empty dataset
@@ -206,11 +233,39 @@ void dropColumns() {
 
 ## JVM Engine Connectors
 
-JVM engine connectors can be built using the Lance Java SDK. Here are some connectors maintained in lancedb Github organization:
+JVM engine connectors can be built using the Lance Java SDK. Here are some connectors maintained in the lance-format GitHub organization:
 
-* [Spark Lance connector](https://github.com/lancedb/lance-spark)
-* [Flink Lance connector](https://github.com/lancedb/lance-flink)
-* [Trino Lance connector](https://github.com/lancedb/lance-trino)
+* [Spark Lance connector](https://github.com/lance-format/lance-spark)
+* [Flink Lance connector](https://github.com/lance-format/lance-flink)
+* [Trino Lance connector](https://github.com/lance-format/lance-trino)
+
+## Publishing
+
+The `Build and publish Java packages` workflow signs beta and RC artifacts,
+stages them in Maven repository layout, and uploads them directly to R2. For
+stable releases, the workflow publishes to Maven Central, verifies the files
+from Central against the signed bundle's SHA-256 checksums, and mirrors them to
+R2. Releases marked as prereleases on GitHub also use the direct R2 path.
+
+Manual `release` runs use the version in `java/pom.xml` from the selected ref.
+A version tag must agree with that version. Pull requests and manual `dry_run`
+runs package the JAR locally.
+
+The R2 upload uses these GitHub Actions settings:
+
+| Type | Name | Value |
+| --- | --- | --- |
+| Secret | `R2_ACCESS_KEY_ID` | R2 S3 access key ID |
+| Secret | `R2_SECRET_ACCESS_KEY` | R2 S3 secret access key |
+| Variable | `R2_ENDPOINT` | R2 S3 endpoint for the bucket's account |
+| Variable | `R2_BUCKET` | `lance-maven` |
+
+Scope the credentials to Object Read & Write on `lance-maven` and keep its custom
+domain `maven.lance.org` enabled. Keep the existing Central and GPG credentials.
+
+If an R2 upload fails, rerun the `Publish Java packages to R2` job. Stable retries
+fetch the verified files from Maven Central. Prerelease retries reuse the
+staged artifacts while the workflow artifact is available.
 
 ## Contributing
 

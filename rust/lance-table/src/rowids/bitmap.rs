@@ -10,17 +10,13 @@ pub struct Bitmap {
 }
 
 /// Set bits in `data`, counted a word at a time.
-fn count_ones(data: &[u8]) -> usize {
-    let mut words = data.chunks_exact(8);
+pub(super) fn count_ones(data: &[u8]) -> usize {
+    let (words, tail) = data.as_chunks::<8>();
     let full: usize = words
-        .by_ref()
-        .map(|word| u64::from_le_bytes(word.try_into().unwrap()).count_ones() as usize)
-        .sum();
-    let tail: usize = words
-        .remainder()
         .iter()
-        .map(|byte| byte.count_ones() as usize)
+        .map(|word| u64::from_le_bytes(*word).count_ones() as usize)
         .sum();
+    let tail: usize = tail.iter().map(|byte| byte.count_ones() as usize).sum();
     full + tail
 }
 
@@ -37,7 +33,7 @@ impl std::fmt::Debug for Bitmap {
 impl Bitmap {
     pub fn new_empty(len: usize) -> Self {
         let data = vec![0; len.div_ceil(8)];
-        Self { data, len }
+        Self::from_parts(data, len)
     }
 
     pub fn new_full(len: usize) -> Self {
@@ -52,7 +48,20 @@ impl Bitmap {
                 *last_byte &= !(1 << i);
             }
         }
+        Self::from_parts(data, len)
+    }
+
+    pub(crate) fn from_parts(data: Vec<u8>, len: usize) -> Self {
         Self { data, len }
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.data
     }
 
     pub fn set(&mut self, i: usize) {
@@ -61,6 +70,25 @@ impl Bitmap {
 
     pub fn clear(&mut self, i: usize) {
         self.data[i / 8] &= !(1 << (i % 8));
+    }
+
+    /// Clear the bits in `range`, whole bytes at a time where it spans them.
+    pub fn clear_range(&mut self, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let (first, last) = (range.start / 8, (range.end - 1) / 8);
+        // Bits at or above the range start within its first byte, and bits at
+        // or below the range end within its last byte.
+        let head = (0xFFu16 << (range.start % 8)) as u8;
+        let tail = (0xFFu16 >> (7 - (range.end - 1) % 8)) as u8;
+        if first == last {
+            self.data[first] &= !(head & tail);
+            return;
+        }
+        self.data[first] &= !head;
+        self.data[first + 1..last].fill(0);
+        self.data[last] &= !tail;
     }
 
     pub fn get(&self, i: usize) -> bool {
@@ -212,6 +240,18 @@ mod tests {
             }
             assert_eq!(bitmap.count_ones(), len.div_ceil(3), "len {len}");
         }
+    }
+
+    #[test]
+    fn test_count_ones_tracks_direct_data_mutation() {
+        let mut bitmap = Bitmap::new_empty(16);
+        assert_eq!(bitmap.count_ones(), 0);
+
+        bitmap.data[0] = 0b1010_0101;
+        assert_eq!(bitmap.count_ones(), 4);
+
+        bitmap.data[1] = 0xff;
+        assert_eq!(bitmap.count_ones(), 12);
     }
 
     #[test]

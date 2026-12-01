@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
-use lance_core::{Result, datatypes::Schema};
+use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -14,7 +14,11 @@ use prost_types::Any;
 
 use crate::{format::pbfile, versions};
 
+mod field_types;
 pub(crate) mod structural;
+
+pub(crate) use field_types::ExpectedTypes;
+pub use field_types::FieldTypeMismatch;
 
 /// Page buffers in current Lance files are aligned to 64 bytes.
 pub(crate) const PAGE_BUFFER_ALIGNMENT: usize = 64;
@@ -37,8 +41,9 @@ pub struct FileWriteSummary {
 pub struct FileWriterOptions {
     /// How many bytes to use for buffering column data.
     ///
-    /// The budget is divided evenly across columns. The default is 8 MiB per
-    /// column.
+    /// This is an aggregate budget divided evenly across the cache-owning field
+    /// encoders, including encoders nested inside structs, lists, and maps.
+    /// The default is 8 MiB per cache owner.
     pub data_cache_bytes: Option<u64>,
     /// A best-effort maximum encoded page size.
     pub max_page_bytes: Option<u64>,
@@ -47,6 +52,17 @@ pub struct FileWriterOptions {
     /// Do not enable this for arrays arriving through the Arrow C data
     /// interface because a small child array can keep an entire batch alive.
     pub keep_original_array: Option<bool>,
+}
+
+impl FileWriterOptions {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.max_page_bytes == Some(0) {
+            return Err(Error::invalid_input(
+                "max_page_bytes must be greater than 0, got 0",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A type-erased current-format file writer.
@@ -61,15 +77,25 @@ pub enum FileWriter {
     V2_3(Box<versions::v2_3::Writer>),
 }
 
+/// Serialize an execution description using its format's wire grammar.
+pub(crate) fn encode_page_encoding(encoding: &PageEncoding) -> Result<Vec<u8>> {
+    let envelope = match encoding {
+        PageEncoding::Legacy(layout) => Any::from_msg(layout)?,
+        PageEncoding::Structural(layout) => {
+            let layout = lance_encoding::format::pb21::PageLayout::try_from(layout.clone())?;
+            Any::from_msg(&layout)?
+        }
+        PageEncoding::Planar(layout) => Any::from_msg(layout)?,
+    };
+    Ok(envelope.encode_to_vec())
+}
+
 fn column_info_to_metadata(column: &ColumnInfo) -> Result<pbfile::ColumnMetadata> {
     let pages = column
         .page_infos
         .iter()
         .map(|page| {
-            let encoding = match &page.encoding {
-                PageEncoding::Legacy(encoding) => Any::from_msg(encoding)?.encode_to_vec(),
-                PageEncoding::Structural(encoding) => Any::from_msg(encoding)?.encode_to_vec(),
-            };
+            let encoding = encode_page_encoding(&page.encoding)?;
             let (buffer_offsets, buffer_sizes) =
                 page.buffer_offsets_and_sizes.iter().copied().unzip();
             Ok(pbfile::column_metadata::Page {
@@ -163,6 +189,16 @@ impl FileWriter {
         }
     }
 
+    /// Mark the next batch as ending the current file page.
+    pub fn prepare_for_flush(&mut self) {
+        match self {
+            Self::V2_0(writer) => writer.prepare_for_flush(),
+            Self::V2_1(writer) => writer.prepare_for_flush(),
+            Self::V2_2(writer) => writer.prepare_for_flush(),
+            Self::V2_3(writer) => writer.prepare_for_flush(),
+        }
+    }
+
     /// Write one top-level column.
     pub async fn write_column(&mut self, column_index: usize, array: ArrayRef) -> Result<()> {
         match self {
@@ -174,7 +210,7 @@ impl FileWriter {
     }
 
     /// Append a buffer whose page or column metadata is supplied externally.
-    pub(crate) async fn write_external_buffer(&mut self, bytes: &[u8]) -> Result<(u64, u64)> {
+    pub async fn write_external_buffer(&mut self, bytes: &[u8]) -> Result<(u64, u64)> {
         match self {
             Self::V2_0(writer) => writer.write_external_buffer(bytes).await,
             Self::V2_1(writer) => writer.write_external_buffer(bytes).await,
@@ -196,7 +232,7 @@ impl FileWriter {
     }
 
     /// Prepare a writer from encoded columns whose buffers were produced externally.
-    pub(crate) fn initialize_with_external_columns(
+    pub fn initialize_with_external_columns(
         &mut self,
         schema: Schema,
         columns: &[Arc<ColumnInfo>],
@@ -276,4 +312,4 @@ impl FileWriter {
 
 #[cfg(test)]
 #[path = "writer_tests.rs"]
-mod writer_tests;
+pub(crate) mod writer_tests;

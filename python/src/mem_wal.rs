@@ -21,21 +21,33 @@ use lance::dataset::mem_wal::scanner::{
     LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner, SsTable,
     parse_filter_expr as parse_lsm_filter_expr,
 };
-use lance::dataset::mem_wal::write::{MemTableStats, ShardMemory, WriteStatsSnapshot};
-use lance::dataset::mem_wal::{LsmScanner, ShardSnapshot, ShardWriter, evaluate_sharding_spec};
+use lance::dataset::mem_wal::write::{
+    MemTableStats, ShardMemory, WriteBatchBuffer, WriteStatsSnapshot,
+};
+use lance::dataset::mem_wal::{
+    DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, arrow_schema_with_field_ids,
+    evaluate_sharding_spec,
+};
+use lance::dataset::scanner::DatasetRecordBatchStream;
+use lance_arrow::deepcopy::deep_copy_batch;
 use lance_index::mem_wal::{
     CompactedSsTable as LanceCompactedSsTable, ShardingField, ShardingSpec,
 };
-use lance_linalg::distance::DistanceType;
-use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
+use lance_index::scalar::FullTextSearchQuery;
+use pyo3::exceptions::{
+    PyException, PyGeneratorExit, PyIOError, PyRuntimeError, PySystemExit, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
 use crate::dataset::Dataset as PyDataset;
+use crate::reader::LanceReader;
 use crate::rt;
+use crate::scanner::PyFullTextQuery;
 use crate::schema::LanceSchema as PyLanceSchema;
+use crate::utils::parse_distance_type;
 
 /// Evaluate a MemWAL sharding spec against one PyArrow RecordBatch.
 #[pyfunction(name = "_evaluate_sharding_spec", signature = (batch, spec, schema))]
@@ -229,6 +241,8 @@ impl PyShardSnapshot {
 pub struct PyShardWriter {
     inner: Arc<TokioMutex<Option<ShardWriter>>>,
     closed_state: Arc<TokioMutex<Option<ClosedShardWriterState>>>,
+    /// The error of a `close()` that took the writer and did not finish cleanly.
+    close_error: Arc<TokioMutex<Option<String>>>,
     shard_id: Uuid,
     dataset: Arc<LanceDataset>,
 }
@@ -239,12 +253,130 @@ struct ClosedShardWriterState {
     memtable_stats: MemTableStats,
 }
 
-fn collect_record_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
-    let reader = ArrowArrayStreamReader::from_pyarrow_bound(data)
-        .map_err(|e| PyValueError::new_err(format!("Cannot read data as Arrow: {}", e)))?;
-    reader
-        .collect::<Result<_, _>>()
-        .map_err(|e| PyIOError::new_err(format!("Failed to read batches: {}", e)))
+/// Why a `close()` call did not return cleanly.
+enum CloseFailure {
+    /// This call's flush failed.
+    Flush(String),
+    /// An earlier call gave the writer up; this is the error it recorded.
+    Recorded(String),
+}
+
+impl CloseFailure {
+    fn into_py_err(self) -> PyErr {
+        let (Self::Flush(message) | Self::Recorded(message)) = self;
+        PyIOError::new_err(message)
+    }
+}
+
+const DEFAULT_MAX_WRITE_BYTES: usize = 256 * 1024 * 1024;
+
+impl PyShardWriter {
+    fn collect_record_batches(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_bytes: usize,
+    ) -> PyResult<Vec<RecordBatch>> {
+        let inner = self.inner.clone();
+        let mut buffer = rt()
+            .block_on(Some(py), async move {
+                let guard = inner.lock().await;
+                let writer = guard.as_ref().ok_or_else(|| {
+                    lance_core::Error::invalid_input("ShardWriter is already closed")
+                })?;
+                WriteBatchBuffer::new(writer.config(), max_bytes)
+            })?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        // Iterating Python readers directly preserves their exceptions, including
+        // KeyboardInterrupt; exporting through the C stream turns them into strings.
+        let mut reader: Box<dyn Iterator<Item = PyResult<RecordBatch>> + '_> = if data
+            .is_instance(&py.import("pyarrow")?.getattr("RecordBatchReader")?)?
+        {
+            Box::new(
+                data.try_iter()?
+                    .map(|batch| RecordBatch::from_pyarrow_bound(&batch?)),
+            )
+        } else {
+            let reader = ArrowArrayStreamReader::from_pyarrow_bound(data)
+                .map_err(|e| PyValueError::new_err(format!("Cannot read data as Arrow: {}", e)))?;
+            Box::new(reader.map(|batch| {
+                batch.map_err(|e| PyIOError::new_err(format!("Failed to read batches: {}", e)))
+            }))
+        };
+        loop {
+            py.check_signals()?;
+            let Some(batch) = reader.next() else {
+                break;
+            };
+            // FFI buffer lengths cannot reveal opaque owners such as NumPy
+            // allocations. Copy every buffer, including nulls and dictionary
+            // children, so buffered batches cannot retain those foreign owners.
+            let batch = deep_copy_batch(&batch?)
+                .map_err(|e| PyIOError::new_err(format!("Failed to copy batch: {e}")))?;
+            buffer
+                .push(batch)
+                .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        }
+        py.check_signals()?;
+        Ok(buffer.into_batches())
+    }
+
+    fn close_writer(&self, py: Python<'_>) -> PyResult<Result<(), CloseFailure>> {
+        rt().block_on(
+            Some(py),
+            Self::close_and_record(
+                self.inner.clone(),
+                self.closed_state.clone(),
+                self.close_error.clone(),
+            ),
+        )
+    }
+
+    /// The body of `close_writer`, apart from the interrupt handling `block_on` adds, which
+    /// drops this future wherever it is waiting.
+    async fn close_and_record(
+        inner: Arc<TokioMutex<Option<ShardWriter>>>,
+        closed_state: Arc<TokioMutex<Option<ClosedShardWriterState>>>,
+        close_error: Arc<TokioMutex<Option<String>>>,
+    ) -> Result<(), CloseFailure> {
+        let mut guard = inner.lock().await;
+        let mut close_error = close_error.lock().await;
+        let Some(writer) = guard.take() else {
+            // The writer is gone: Ok after a clean close, the stored error otherwise.
+            return close_error
+                .clone()
+                .map_or(Ok(()), |message| Err(CloseFailure::Recorded(message)));
+        };
+        // Recorded before the drain, so a close() cancelled by an interrupt is not
+        // reported as clean by the next call.
+        *close_error = Some(
+            "ShardWriter.close() was interrupted before it finished; \
+             unflushed rows may be lost"
+                .to_string(),
+        );
+        let result: lance::Result<()> = async {
+            let stats_handle = writer.stats_handle();
+            // Snapshot stats before close so the captured state reflects
+            // what was written, not any internal bookkeeping done by close().
+            let stats_snapshot = stats_handle.snapshot();
+            let memtable_stats_before_close = writer.memtable_stats().await?;
+            // Locked before the drain so that nothing awaits between a successful close
+            // and clearing the interrupted marker.
+            let mut closed_guard = closed_state.lock().await;
+            writer.close().await?;
+            let closed_memtable_stats = closed_memtable_stats(memtable_stats_before_close);
+            *closed_guard = Some(ClosedShardWriterState {
+                stats: stats_snapshot,
+                memtable_stats: closed_memtable_stats,
+            });
+            Ok(())
+        }
+        .await;
+        *close_error = result.err().map(|err| err.to_string());
+        close_error
+            .clone()
+            .map_or(Ok(()), |message| Err(CloseFailure::Flush(message)))
+    }
 }
 
 #[pymethods]
@@ -253,8 +385,9 @@ impl PyShardWriter {
     ///
     /// Accepts any PyArrow-compatible data source (RecordBatch, Table,
     /// or an Arrow stream reader).
-    pub fn put(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        let batches = collect_record_batches(data)?;
+    #[pyo3(signature = (data, *, max_bytes=DEFAULT_MAX_WRITE_BYTES))]
+    pub fn put(&self, py: Python<'_>, data: &Bound<'_, PyAny>, max_bytes: usize) -> PyResult<()> {
+        let batches = self.collect_record_batches(py, data, max_bytes)?;
 
         if batches.is_empty() {
             return Ok(());
@@ -278,8 +411,14 @@ impl PyShardWriter {
     /// Accepts any PyArrow-compatible data source carrying the shard's primary
     /// key column(s). Rust core validates that primary keys exist and builds the
     /// tombstone rows.
-    pub fn delete(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<()> {
-        let batches = collect_record_batches(keys)?;
+    #[pyo3(signature = (keys, *, max_bytes=DEFAULT_MAX_WRITE_BYTES))]
+    pub fn delete(
+        &self,
+        py: Python<'_>,
+        keys: &Bound<'_, PyAny>,
+        max_bytes: usize,
+    ) -> PyResult<()> {
+        let batches = self.collect_record_batches(py, keys, max_bytes)?;
 
         if batches.is_empty() {
             return Ok(());
@@ -300,38 +439,18 @@ impl PyShardWriter {
 
     /// Flush pending data and close the writer.
     ///
-    /// After close(), calling put() will raise an error.
-    /// This is called automatically when using the context manager.
+    /// After close(), calling put() will raise an error. A close() that failed, or was
+    /// interrupted after it took the writer, is reported again by every later close(). Leaving
+    /// a `with` block closes the writer too; see `__exit__` for which errors it raises.
     pub fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let inner = self.inner.clone();
-        let closed_state = self.closed_state.clone();
-        rt().block_on(Some(py), async move {
-            let mut guard = inner.lock().await;
-            if let Some(writer) = guard.take() {
-                let stats_handle = writer.stats_handle();
-                // Snapshot stats before close so the captured state reflects
-                // what was written, not any internal bookkeeping done by close().
-                let stats_snapshot = stats_handle.snapshot();
-                let memtable_stats_before_close = writer.memtable_stats().await?;
-                writer.close().await?;
-                let closed_memtable_stats = closed_memtable_stats(memtable_stats_before_close);
-                let mut closed_guard = closed_state.lock().await;
-                *closed_guard = Some(ClosedShardWriterState {
-                    stats: stats_snapshot,
-                    memtable_stats: closed_memtable_stats,
-                });
-                Ok(())
-            } else {
-                Ok(())
-            }
-        })?
-        .map_err(|e: lance::Error| PyIOError::new_err(e.to_string()))
+        self.close_writer(py)?.map_err(CloseFailure::into_py_err)
     }
 
     /// Return a snapshot of current write statistics.
     ///
     /// Returns a dict with keys: put_count, put_time_ms, wal_flush_count,
-    /// wal_flush_bytes, memtable_flush_count, memtable_flush_rows.
+    /// wal_flush_bytes, memtable_flush_count, memtable_flush_rows,
+    /// memtable_flush_failures.
     pub fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let inner = self.inner.clone();
         let closed_state = self.closed_state.clone();
@@ -390,9 +509,11 @@ impl PyShardWriter {
         memtable_stats_to_pydict(py, &stats, bytes.as_ref())
     }
 
-    /// Create an LSM scanner that includes the active MemTable for strong consistency.
+    /// Create an LSM scanner that includes this writer's in-memory MemTables
+    /// for strong consistency.
     ///
-    /// The scanner covers: base table + given SSTables + current active MemTable.
+    /// The scanner covers: base table + given SSTables + the active MemTable
+    /// and every frozen MemTable still awaiting flush.
     #[pyo3(signature = (shard_snapshots=vec![]))]
     pub fn lsm_scanner(
         &self,
@@ -409,18 +530,25 @@ impl PyShardWriter {
         let dataset = self.dataset.clone();
         let shard_id = self.shard_id;
 
-        let (active_ref, writer_snapshot) = rt()
+        let (in_memory_memtables, writer_snapshot, dir_id) = rt()
             .block_on(Some(py), async move {
                 let guard = inner.lock().await;
                 match guard.as_ref() {
                     Some(w) => {
-                        let active_ref = w.active_memtable_ref().await?;
+                        // Capture the active memtable *and* any frozen-awaiting-flush
+                        // memtables so a concurrent flush rollover cannot hide
+                        // acknowledged writes from this read-your-writes scanner.
+                        let in_memory_memtables = w.in_memory_memtable_refs().await?;
                         let writer_snapshot = w
                             .manifest()
                             .await?
                             .map(shard_snapshot_from_manifest)
                             .unwrap_or_else(|| ShardSnapshot::new(shard_id));
-                        Ok((active_ref, writer_snapshot))
+                        Ok((
+                            in_memory_memtables,
+                            writer_snapshot,
+                            w.config().dir_id.clone(),
+                        ))
                     }
                     None => Err(lance_core::Error::invalid_input(
                         "ShardWriter is already closed",
@@ -432,7 +560,8 @@ impl PyShardWriter {
         snapshots.push(writer_snapshot);
 
         let scanner = LsmScanner::new(dataset, snapshots, pk_columns)
-            .with_active_memtable(shard_id, active_ref);
+            .with_mem_wal_dir_id(dir_id)
+            .with_in_memory_memtables(shard_id, in_memory_memtables);
 
         Ok(PyLsmScanner {
             inner: Some(scanner),
@@ -453,11 +582,32 @@ impl PyShardWriter {
         &self,
         py: Python<'_>,
         _exc_type: &Bound<'_, PyAny>,
-        _exc_val: &Bound<'_, PyAny>,
+        exc_val: &Bound<'_, PyAny>,
         _exc_tb: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        self.close(py)?;
-        Ok(false)
+        let Err(failure) = self.close_writer(py)? else {
+            return Ok(false);
+        };
+        // With an exception propagating, raise only this call's own flush failure, and only
+        // over an `Exception`, `SystemExit` or `GeneratorExit`. Over KeyboardInterrupt or a
+        // cancellation, an OSError would let `except Exception` swallow it; not raising over
+        // SystemExit would let `sys.exit(0)` succeed with the rows unflushed. An error not
+        // raised here stays recorded for the next close().
+        let propagating = !exc_val.is_none();
+        let raise = match failure {
+            CloseFailure::Flush(_) => {
+                !propagating
+                    || exc_val.is_instance_of::<PyException>()
+                    || exc_val.is_instance_of::<PySystemExit>()
+                    || exc_val.is_instance_of::<PyGeneratorExit>()
+            }
+            CloseFailure::Recorded(_) => !propagating,
+        };
+        if raise {
+            Err(failure.into_py_err())
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -467,6 +617,7 @@ impl PyShardWriter {
         Self {
             inner: Arc::new(TokioMutex::new(Some(writer))),
             closed_state: Arc::new(TokioMutex::new(None)),
+            close_error: Arc::new(TokioMutex::new(None)),
             shard_id,
             dataset,
         }
@@ -568,8 +719,9 @@ impl PyLsmScanner {
             .map(|s| s.borrow().inner.clone())
             .collect();
         let pk_columns = get_pk_columns(&ds)?;
+        let dir_id = mem_wal_dir_id(&ds)?;
         Ok(Self {
-            inner: Some(LsmScanner::new(ds, snapshots, pk_columns)),
+            inner: Some(LsmScanner::new(ds, snapshots, pk_columns).with_mem_wal_dir_id(dir_id)),
         })
     }
 
@@ -600,6 +752,23 @@ impl PyLsmScanner {
         slf.inner = Some(
             scanner
                 .filter(&expr)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        );
+        Ok(slf)
+    }
+
+    /// Find rows matching a full-text query across all LSM levels.
+    pub fn full_text_search(
+        mut slf: PyRefMut<'_, Self>,
+        query: PyFullTextQuery,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        let scanner = slf
+            .inner
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Scanner has already been consumed"))?;
+        slf.inner = Some(
+            scanner
+                .full_text_search(FullTextSearchQuery::new_query(query.inner))
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
         );
         Ok(slf)
@@ -684,6 +853,25 @@ impl PyLsmScanner {
         PyList::new(py, py_batches)
     }
 
+    /// Execute the scan and return a PyArrow RecordBatchReader that yields
+    /// batches as the scan produces them, instead of collecting them first.
+    pub fn to_reader(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
+        let scanner = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("Scanner has already been consumed"))?;
+        let stream = rt()
+            .block_on(Some(py), scanner.try_into_stream())
+            .map_err(|e| PyIOError::new_err(e.to_string()))?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(PyArrowType(Box::new(LanceReader::from_stream(
+            DatasetRecordBatchStream::new(stream),
+        ))))
+    }
+
     /// Return the row count without loading all data.
     pub fn count_rows(&self, py: Python<'_>) -> PyResult<u64> {
         let scanner = self
@@ -726,8 +914,14 @@ impl PyLsmPointLookupPlanner {
             None => get_pk_columns(&ds)?,
         };
         let base_schema = Arc::new(ArrowSchema::from(ds.schema()));
-        let collector = LsmDataSourceCollector::new(ds.clone(), snapshots);
-        let planner = LsmPointLookupPlanner::new(collector, pk_cols.clone(), base_schema.clone());
+        // A flushed generation stores the names it was written with, so the
+        // planner resolves its columns by id; `base_schema` carries none.
+        let identity_schema = Arc::new(arrow_schema_with_field_ids(ds.schema()));
+        let collector = LsmDataSourceCollector::new(ds.clone(), snapshots)
+            .with_mem_wal_dir_id(mem_wal_dir_id(&ds)?);
+        let planner = LsmPointLookupPlanner::new(collector, pk_cols.clone(), base_schema.clone())
+            .map_err(|e| PyIOError::new_err(e.to_string()))?
+            .with_identity_schema(identity_schema);
         Ok(Self {
             planner,
             dataset_schema: base_schema,
@@ -794,8 +988,23 @@ impl PyLsmVectorSearchPlanner {
             None => get_pk_columns(&ds)?,
         };
         let base_schema = Arc::new(ArrowSchema::from(ds.schema()));
+        // See the point-lookup planner: a rename moves a name and keeps the id.
+        let identity_schema = Arc::new(arrow_schema_with_field_ids(ds.schema()));
 
-        let dist_type = parse_distance_type(distance_type.as_deref().unwrap_or("l2"))?;
+        let distance_type = distance_type.as_deref().unwrap_or("l2");
+        // MemWAL callers historically used `inner_product` for dot. Keep that
+        // alias here instead of broadening the shared DistanceType parser.
+        let normalized_distance_type = if distance_type.eq_ignore_ascii_case("inner_product") {
+            "dot"
+        } else {
+            distance_type
+        };
+        let dist_type = parse_distance_type(normalized_distance_type).map_err(|_| {
+            PyValueError::new_err(format!(
+                "Unknown distance_type '{}'. Valid values: 'l2', 'cosine', 'dot', 'hamming'",
+                distance_type
+            ))
+        })?;
 
         let vector_dim = get_vector_dim(&ds, &vector_column)?;
         let filter = filter
@@ -806,7 +1015,8 @@ impl PyLsmVectorSearchPlanner {
             })
             .transpose()?;
 
-        let collector = LsmDataSourceCollector::new(ds.clone(), snapshots);
+        let collector = LsmDataSourceCollector::new(ds.clone(), snapshots)
+            .with_mem_wal_dir_id(mem_wal_dir_id(&ds)?);
         let mut planner = LsmVectorSearchPlanner::new(
             collector,
             pk_cols,
@@ -814,6 +1024,7 @@ impl PyLsmVectorSearchPlanner {
             vector_column,
             dist_type,
         )
+        .with_identity_schema(identity_schema)
         .with_dataset(ds);
         if let Some(filter) = filter {
             planner = planner.with_filter(Some(filter));
@@ -889,6 +1100,15 @@ impl PyLsmVectorSearchPlanner {
     }
 }
 
+/// The dataset's MemWAL `dir_id`; empty when it has no MemWAL.
+fn mem_wal_dir_id(ds: &Arc<LanceDataset>) -> PyResult<String> {
+    let ds = ds.clone();
+    let details = rt()
+        .block_on(None, async move { ds.mem_wal_index_details().await })?
+        .map_err(|e| PyIOError::new_err(e.to_string()))?;
+    Ok(details.map(|details| details.dir_id).unwrap_or_default())
+}
+
 /// Extract primary key column names from dataset schema.
 pub(crate) fn get_pk_columns(ds: &LanceDataset) -> PyResult<Vec<String>> {
     let pk_fields = ds.schema().unenforced_primary_key();
@@ -899,20 +1119,6 @@ pub(crate) fn get_pk_columns(ds: &LanceDataset) -> PyResult<Vec<String>> {
         ));
     }
     Ok(pk_fields.iter().map(|f| f.name.clone()).collect())
-}
-
-/// Parse distance type string to DistanceType enum.
-fn parse_distance_type(s: &str) -> PyResult<DistanceType> {
-    match s.to_lowercase().as_str() {
-        "l2" | "euclidean" => Ok(DistanceType::L2),
-        "cosine" => Ok(DistanceType::Cosine),
-        "dot" | "inner_product" => Ok(DistanceType::Dot),
-        "hamming" => Ok(DistanceType::Hamming),
-        _ => Err(PyValueError::new_err(format!(
-            "Unknown distance_type '{}'. Valid values: 'l2', 'cosine', 'dot', 'hamming'",
-            s
-        ))),
-    }
 }
 
 /// Get the vector dimension from the dataset schema for a given column.
@@ -940,6 +1146,7 @@ fn write_stats_to_pydict(py: Python<'_>, stats: &WriteStatsSnapshot) -> PyResult
     dict.set_item("wal_flush_time_ms", stats.wal_flush_time.as_millis() as u64)?;
     dict.set_item("memtable_flush_count", stats.memtable_flush_count)?;
     dict.set_item("memtable_flush_rows", stats.memtable_flush_rows)?;
+    dict.set_item("memtable_flush_failures", stats.memtable_flush_failures)?;
     dict.set_item(
         "memtable_flush_time_ms",
         stats.memtable_flush_time.as_millis() as u64,
@@ -1090,5 +1297,80 @@ fn closed_memtable_stats(stats_before_close: MemTableStats) -> MemTableStats {
         pending_wal_row_count: 0,
         pending_wal_estimated_bytes: 0,
         frozen_count: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::Int32Array;
+    use lance::dataset::mem_wal::ShardWriterConfig;
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
+
+    use super::*;
+
+    #[test]
+    fn interrupted_close_is_reported_by_the_next_close() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let primary_key = HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
+                "true".to_string(),
+            )]);
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false).with_metadata(primary_key),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![1]))],
+            )
+            .unwrap();
+            let uri = format!("memory://{}", Uuid::new_v4());
+            let mut dataset = LanceDataset::write(
+                RecordBatchIterator::new([Ok(batch.clone())], schema),
+                &uri,
+                None,
+            )
+            .await
+            .unwrap();
+            dataset
+                .initialize_mem_wal()
+                .unsharded()
+                .execute()
+                .await
+                .unwrap();
+            let writer = dataset
+                .mem_wal_writer(Uuid::new_v4(), ShardWriterConfig::default())
+                .await
+                .unwrap();
+            writer.put(vec![batch]).await.unwrap();
+
+            let inner = Arc::new(TokioMutex::new(Some(writer)));
+            let closed_state = Arc::new(TokioMutex::new(None));
+            let close_error = Arc::new(TokioMutex::new(None));
+            // Holding closed_state parks the close after it has taken the writer.
+            let held = closed_state.lock().await;
+            // Boxed so that dropping it below drops the future, not only a reference to it.
+            let mut close = Box::pin(PyShardWriter::close_and_record(
+                inner.clone(),
+                closed_state.clone(),
+                close_error.clone(),
+            ));
+            // The close holds close_error from the moment it takes the writer.
+            while close_error.try_lock().is_ok() {
+                assert!(futures::poll!(close.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+            // Dropped where it waits, as `block_on` does on an interrupt.
+            drop(close);
+            drop(held);
+
+            let next = PyShardWriter::close_and_record(inner, closed_state.clone(), close_error)
+                .await;
+            assert!(
+                matches!(&next, Err(CloseFailure::Recorded(message)) if message.contains("interrupted")),
+                "the next close must report the interrupted one"
+            );
+            assert!(closed_state.lock().await.is_none());
+        });
     }
 }

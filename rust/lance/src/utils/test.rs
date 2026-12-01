@@ -21,6 +21,7 @@ use lance_table::io::commit::{
 };
 use rand::prelude::SliceRandom;
 use rand::{Rng, SeedableRng};
+use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::Dataset;
 use crate::dataset::WriteParams;
@@ -257,6 +258,8 @@ impl TestDatasetGenerator {
             physical_rows: Some(batch.num_rows()),
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
         }
     }
 }
@@ -459,6 +462,55 @@ pub fn copy_test_data_to_tmp(table_path: &str) -> std::io::Result<TempDir> {
     Ok(test_dir)
 }
 
+/// Runs the calling test again in a child process with `env` applied: `Some`
+/// sets a variable and `None` removes it. Returns `true` in the parent once the
+/// child has passed, and `false` in the child, where the test body runs. Call it
+/// first thing in the test, on the test's own thread.
+///
+/// Tests use this instead of `std::env::set_var`, which is unsound while other
+/// threads may read the environment outside `std::env` (C code calling
+/// `getenv`, for example), as concurrent tests in the same binary can.
+#[must_use = "the test must return when this returns true"]
+#[track_caller]
+pub fn rerun_in_child_process(env: &[(&str, Option<&str>)]) -> bool {
+    const CHILD_MARKER: &str = "LANCE_TEST_CHILD_PROCESS";
+    // libtest names the thread it runs a test on after the test, so the filter
+    // cannot drift from the test that called this.
+    let test_name = std::thread::current()
+        .name()
+        .expect("libtest names test threads")
+        .to_owned();
+    // The marker holds the test name, so one left in the caller's environment
+    // cannot make a test skip its child.
+    if std::env::var_os(CHILD_MARKER).is_some_and(|marker| marker == test_name.as_str()) {
+        return false;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", &test_name, "--nocapture"]);
+    for (name, value) in env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    // Set after `env`, so no entry can remove it and make the child recurse.
+    command.env(CHILD_MARKER, &test_name);
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child run of {test_name} failed with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    // libtest also exits 0 when the filter matches no test.
+    assert!(
+        stdout.contains("test result: ok. 1 passed;"),
+        "child run did not run {test_name}:\n{stdout}"
+    );
+    true
+}
+
 /// Trims whitespace from the start and end of each line in the string.
 fn trim_whitespace(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
@@ -531,6 +583,90 @@ pub async fn assert_plan_node_equals(
 
     // Use the extracted string matching logic
     assert_string_matches(&raw_plan_desc, raw_expected)
+}
+
+/// Fragment reuse versions over fragments no dataset has, to size a stored history
+/// without compacting that much data.
+pub fn padding_reuse_versions(count: u64) -> Vec<lance_index::frag_reuse::FragReuseVersion> {
+    use lance_index::frag_reuse::{FragDigest, FragReuseGroup, FragReuseVersion};
+    let digest = |id: u64| FragDigest {
+        id,
+        physical_rows: 4,
+        num_deleted_rows: 0,
+    };
+    (0..count)
+        .map(|i| {
+            let old_id = 1_000 + i;
+            let mut changed_row_addrs = Vec::new();
+            roaring::RoaringTreemap::from_iter((old_id << 32)..(old_id << 32) + 4)
+                .serialize_into(&mut changed_row_addrs)
+                .unwrap();
+            FragReuseVersion {
+                dataset_version: 1,
+                groups: vec![FragReuseGroup {
+                    changed_row_addrs,
+                    old_frags: vec![digest(old_id)],
+                    new_frags: vec![digest(100_000 + i)],
+                }],
+            }
+        })
+        .collect()
+}
+
+/// Commits `count` padding versions as the dataset's fragment reuse history.
+pub async fn commit_padding_reuse_history(
+    dataset: &mut Dataset,
+    count: usize,
+) -> lance_table::format::IndexMetadata {
+    use crate::index::frag_reuse::build_frag_reuse_index_metadata;
+    let details = lance_index::frag_reuse::FragReuseIndexDetails {
+        versions: padding_reuse_versions(count as u64),
+    };
+    let new_fragments = (0..count as u32).map(|i| 100_000 + i).collect();
+    let entry = build_frag_reuse_index_metadata(dataset, None, details, new_fragments)
+        .await
+        .unwrap();
+    dataset
+        .apply_commit(
+            crate::dataset::transaction::Transaction::new(
+                dataset.manifest.version,
+                Operation::CreateIndex {
+                    new_indices: vec![entry.clone()],
+                    removed_indices: vec![],
+                },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    entry
+}
+
+/// The most padding versions whose details still fit inline.
+pub fn inline_padding_capacity() -> usize {
+    use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
+    use prost::Message;
+    let versions = padding_reuse_versions(5_000);
+    let fits = |count: usize| {
+        InlineContent::from(&lance_index::frag_reuse::FragReuseIndexDetails {
+            versions: versions[..count].to_vec(),
+        })
+        .encoded_len()
+            <= 204_800
+    };
+    let (mut low, mut high) = (0, versions.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    assert!(low < versions.len());
+    low
 }
 
 #[cfg(test)]
@@ -739,8 +875,11 @@ pub enum AmbiguousFailure {
     LandAndConflict,
     /// Apply the commit, then report an I/O error.
     LandAndError,
+    /// Apply the commit, then report an I/O error and make verification unavailable.
+    LandAndErrorWithoutVerification,
     /// Do not apply the commit; report an I/O error.
     FailOutright,
+    LandAfterError,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,6 +887,12 @@ enum AmbiguousFailureTarget {
     Any,
     Rewrite,
     ReserveFragments,
+}
+
+#[derive(Debug)]
+struct DelayedManifestWrite {
+    release: oneshot::Sender<()>,
+    task: JoinHandle<std::result::Result<ManifestLocation, CommitError>>,
 }
 
 /// A commit handler for tests that can make a commit physically land while
@@ -762,6 +907,8 @@ pub struct AmbiguousCommitHandler {
     /// When set, version resolution fails, making commit-outcome verification
     /// impossible.
     pub fail_resolve: AtomicBool,
+    /// Preserve a handler error even when readback proves that the commit landed.
+    pub propagate_error_after_success: AtomicBool,
     /// Number of upcoming resolution calls that should return NotFound.
     resolve_not_found_remaining: AtomicUsize,
     /// Whether a persistent NotFound proves that the requested version is
@@ -770,6 +917,7 @@ pub struct AmbiguousCommitHandler {
     /// Number of version resolutions requested (a proxy for how often commit
     /// verification ran).
     resolve_calls: AtomicUsize,
+    delayed_write: Mutex<Option<DelayedManifestWrite>>,
 }
 
 impl Default for AmbiguousCommitHandler {
@@ -777,9 +925,11 @@ impl Default for AmbiguousCommitHandler {
         Self {
             fail_next_commit: Mutex::new(None),
             fail_resolve: AtomicBool::new(false),
+            propagate_error_after_success: AtomicBool::new(false),
             resolve_not_found_remaining: AtomicUsize::new(0),
             not_found_is_definitive: AtomicBool::new(true),
             resolve_calls: AtomicUsize::new(0),
+            delayed_write: Mutex::new(None),
         }
     }
 }
@@ -806,6 +956,12 @@ impl AmbiguousCommitHandler {
         self.not_found_is_definitive.store(false, Ordering::SeqCst);
     }
 
+    pub async fn land_delayed_write(&self) -> ManifestLocation {
+        let write = self.delayed_write.lock().unwrap().take().unwrap();
+        write.release.send(()).unwrap();
+        write.task.await.unwrap().unwrap()
+    }
+
     pub fn resolve_calls(&self) -> usize {
         self.resolve_calls.load(Ordering::SeqCst)
     }
@@ -818,7 +974,7 @@ impl CommitHandler for AmbiguousCommitHandler {
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
-        false
+        self.propagate_error_after_success.load(Ordering::SeqCst)
     }
 
     async fn commit(
@@ -874,7 +1030,10 @@ impl CommitHandler for AmbiguousCommitHandler {
                     .await?;
                 Err(CommitError::CommitConflict)
             }
-            Some(AmbiguousFailure::LandAndError) => {
+            Some(
+                failure @ (AmbiguousFailure::LandAndError
+                | AmbiguousFailure::LandAndErrorWithoutVerification),
+            ) => {
                 ConditionalPutCommitHandler
                     .commit(
                         manifest,
@@ -886,8 +1045,35 @@ impl CommitHandler for AmbiguousCommitHandler {
                         transaction,
                     )
                     .await?;
+                if failure == AmbiguousFailure::LandAndErrorWithoutVerification {
+                    self.fail_resolve.store(true, Ordering::SeqCst);
+                }
                 Err(CommitError::OtherError(lance_core::Error::io(
                     "simulated ambiguous commit failure",
+                )))
+            }
+            Some(AmbiguousFailure::LandAfterError) => {
+                let (release, wait) = oneshot::channel();
+                let mut manifest = manifest.clone();
+                let base_path = base_path.clone();
+                let object_store = object_store.clone();
+                let task = tokio::spawn(async move {
+                    wait.await.unwrap();
+                    ConditionalPutCommitHandler
+                        .commit(
+                            &mut manifest,
+                            indices,
+                            &base_path,
+                            &object_store,
+                            manifest_writer,
+                            naming_scheme,
+                            transaction,
+                        )
+                        .await
+                });
+                *self.delayed_write.lock().unwrap() = Some(DelayedManifestWrite { release, task });
+                Err(CommitError::OtherError(lance_core::Error::io(
+                    "simulated manifest write timeout",
                 )))
             }
             Some(AmbiguousFailure::FailOutright) => Err(CommitError::OtherError(
@@ -926,4 +1112,231 @@ impl CommitHandler for AmbiguousCommitHandler {
             .resolve_version_location(base_path, version, object_store)
             .await
     }
+}
+
+/// One uncommitted scalar index segment per named fragment.
+pub async fn stage_index_segments(
+    dataset: &mut Dataset,
+    column: &str,
+    index_type: lance_index::IndexType,
+    params: &lance_index::scalar::ScalarIndexParams,
+    name: &str,
+    fragment_ids: Vec<u32>,
+) -> Vec<lance_table::format::IndexMetadata> {
+    use crate::index::DatasetIndexExt;
+
+    let mut staged = Vec::with_capacity(fragment_ids.len());
+    for fragment_id in fragment_ids {
+        staged.push(
+            dataset
+                .create_index_builder(&[column], index_type, params)
+                .name(name.to_string())
+                .fragments(vec![fragment_id])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    staged
+}
+
+/// Rewrites the fragments `fragment_ids` names into two through one
+/// distributed compaction task, deferring the index remap, so that the
+/// fragment reuse history records both outputs as produced from every one of
+/// them. Returns the outputs' ids.
+pub async fn compact_into_two(dataset: &mut Dataset, fragment_ids: &[u64]) -> Vec<u64> {
+    use crate::dataset::index::DatasetIndexRemapperOptions;
+    use crate::dataset::optimize::{
+        CompactionOptions, CompactionTask, TaskData, commit_compaction,
+    };
+
+    let ids_before = dataset
+        .manifest
+        .fragments
+        .iter()
+        .map(|fragment| fragment.id)
+        .collect::<Vec<_>>();
+    let fragments = dataset
+        .manifest
+        .fragments
+        .iter()
+        .filter(|fragment| fragment_ids.contains(&fragment.id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let rows = fragments
+        .iter()
+        .map(|fragment| fragment.physical_rows.unwrap())
+        .sum::<usize>();
+    let options = CompactionOptions {
+        target_rows_per_fragment: rows.div_ceil(2),
+        defer_index_remap: true,
+        ..Default::default()
+    };
+    let task = CompactionTask {
+        task: TaskData::rewrite_fragments(fragments),
+        read_version: dataset.manifest.version,
+        options: options.clone(),
+    };
+    let rewrite = task.execute(dataset).await.unwrap();
+    assert_eq!(rewrite.new_fragments.len(), 2);
+    commit_compaction(
+        dataset,
+        vec![rewrite],
+        Arc::new(DatasetIndexRemapperOptions::default()),
+        &options,
+    )
+    .await
+    .unwrap();
+    dataset
+        .manifest
+        .fragments
+        .iter()
+        .map(|fragment| fragment.id)
+        .filter(|id| !ids_before.contains(id))
+        .collect()
+}
+
+/// Geometry fixtures shared by the RTree tests.
+#[cfg(feature = "geo")]
+pub mod geo {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use geo_types::line_string;
+    use geoarrow_array::GeoArrowArray;
+    use lance_index::IndexType;
+    use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use lance_table::format::IndexMetadata;
+
+    use crate::Dataset;
+    use crate::dataset::WriteParams;
+    use crate::dataset::optimize::CompactionOptions;
+    use crate::index::DatasetIndexExt;
+    use geoarrow_array::builder::LineStringBuilder;
+    use geoarrow_schema::{Dimension, LineStringType};
+
+    pub fn line_string_type() -> LineStringType {
+        LineStringType::new(Dimension::XY, Default::default())
+    }
+
+    /// `rows` diagonal line segments starting at `first`, each one distinct.
+    pub fn line_strings(first: i32, rows: i32) -> ArrayRef {
+        let mut builder = LineStringBuilder::new(line_string_type());
+        for row in 0..rows {
+            let x = (first + row) as f64;
+            builder
+                .push_line_string(Some(&line_string![(x: x, y: x), (x: x + 1.0, y: x + 1.0)]))
+                .unwrap();
+        }
+        builder.finish().to_array_ref()
+    }
+
+    /// `id` and `geometry` batches, one per fragment.
+    pub fn batches(rows_per_fragment: i32, fragments: i32) -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            line_string_type().to_field("geometry", true),
+        ]));
+        let batches = (0..fragments)
+            .map(|fragment| {
+                let first = fragment * rows_per_fragment;
+                let ids = Int32Array::from_iter_values(first..first + rows_per_fragment);
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(ids), line_strings(first, rows_per_fragment)],
+                )
+                .unwrap()
+            })
+            .collect();
+        (schema, batches)
+    }
+
+    /// Geometry fragments with a committed RTree index, so a deferred
+    /// compaction writes a reuse mapping.
+    pub async fn dataset_with_committed_rtree_index(
+        uri: &str,
+        rows_per_fragment: i32,
+        fragments: i32,
+    ) -> (Dataset, ScalarIndexParams) {
+        let (schema, batches) = batches(rows_per_fragment, fragments);
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: rows_per_fragment as usize,
+                enable_stable_row_ids: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), fragments as usize);
+
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::RTree);
+        dataset
+            .create_index(
+                &["geometry"],
+                IndexType::RTree,
+                Some("committed_idx".to_string()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        (dataset, params)
+    }
+
+    /// One uncommitted RTree segment per named fragment over `geometry`.
+    pub async fn stage_rtree_segments(
+        dataset: &mut Dataset,
+        params: &ScalarIndexParams,
+        fragment_ids: Vec<u32>,
+    ) -> Vec<IndexMetadata> {
+        super::stage_index_segments(
+            dataset,
+            "geometry",
+            IndexType::RTree,
+            params,
+            "geometry_idx",
+            fragment_ids,
+        )
+        .await
+    }
+
+    /// A compaction with deferred index remap.
+    pub fn deferred_compaction(
+        rows_per_fragment: i32,
+        fragments_per_group: i32,
+    ) -> CompactionOptions {
+        CompactionOptions {
+            target_rows_per_fragment: (rows_per_fragment * fragments_per_group) as usize,
+            defer_index_remap: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// The schema a data file stores in its footer, as its writer saw it.
+pub async fn data_file_schema(dataset: &Dataset, path: &str) -> Schema {
+    let file_path = dataset.data_dir().join(path);
+    let scheduler = lance_io::scheduler::ScanScheduler::new(
+        dataset.table_state.object_store.clone(),
+        lance_io::scheduler::SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+    );
+    let file = scheduler
+        .open_file(&file_path, &lance_io::utils::CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let reader = lance_file::reader::FileReader::try_open(
+        file,
+        None,
+        Arc::<lance_encoding::decoder::DecoderPlugins>::default(),
+        &lance_core::cache::LanceCache::no_cache(),
+        lance_file::reader::FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    reader.schema().as_ref().clone()
 }
