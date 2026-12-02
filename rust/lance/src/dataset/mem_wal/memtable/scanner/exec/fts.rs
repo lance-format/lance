@@ -3,16 +3,20 @@
 
 //! FtsIndexExec - Full-text search with MVCC visibility.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use arrow_array::builder::{ListBuilder, UInt32Builder};
-use arrow_array::{BooleanArray, Float32Array, RecordBatch, UInt32Array, UInt64Array};
+use arrow_array::{BooleanArray, Float32Array, RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::TaskContext;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::apply_expression_roots;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -22,14 +26,19 @@ use datafusion::physical_plan::{
 };
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExprRef};
 use futures::stream::{self, StreamExt};
+use lance_arrow::interleave_batches;
 use lance_core::{Error, Result};
 use lance_index::scalar::inverted::DOC_INDEX_FIELD;
 
-use super::super::builder::{FtsQuery, FtsQueryType};
-use super::newest_pk_positions;
-use crate::dataset::mem_wal::index::{FtsQueryExpr, SearchOptions};
+use super::super::builder::FtsQuery;
+use super::{newest_pk_positions, scan_record_batch};
+use crate::dataset::mem_wal::index::IndexStore;
+use crate::dataset::mem_wal::index::{
+    FtsEntry, FtsMemQuery, MemMatches, SearchContext, SearchOptions, search_cross_column,
+};
+use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+use crate::dataset::mem_wal::memtable::scanner::exec::take_projected_columns;
 use crate::dataset::mem_wal::scanner::exec::resolve_pk_indices;
-use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
 
 /// Score column name in output.
 pub const SCORE_COLUMN: &str = "_score";
@@ -41,6 +50,10 @@ struct BatchRange {
     end: usize,
     batch_id: usize,
 }
+
+/// One scored hit: row position, the element ordinal for a list-element
+/// document, and the BM25 score.
+type FtsHit = (u64, Option<Vec<u32>>, f32);
 
 type MaterializedFtsRows = (
     Vec<Arc<dyn arrow_array::Array>>,
@@ -54,15 +67,15 @@ pub struct FtsIndexExec {
     batch_store: Arc<BatchStore>,
     indexes: Arc<IndexStore>,
     query: FtsQuery,
-    visible_count: usize,
+    readable_count: usize,
     projection: Option<Vec<usize>>,
     output_schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     /// Pre-computed batch ranges for O(log n) lookup.
     batch_ranges: Vec<BatchRange>,
-    /// Maximum visible row position based on visible_count (None if nothing visible).
-    max_visible_row: Option<u64>,
+    /// Last row position within `readable_count` (None if nothing is readable).
+    max_readable_row: Option<u64>,
     /// Whether to include _rowid column (row position) in output.
     with_row_id: bool,
     /// Whether results identify element documents with `_doc_index`.
@@ -79,9 +92,9 @@ pub struct FtsIndexExec {
 impl Debug for FtsIndexExec {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FtsIndexExec")
-            .field("column", &self.query.column)
-            .field("query_type", &self.query.query_type)
-            .field("visible_count", &self.visible_count)
+            .field("columns", &self.query.columns())
+            .field("expr", &self.query.expr)
+            .field("readable_count", &self.readable_count)
             .field("with_row_id", &self.with_row_id)
             .finish()
     }
@@ -95,7 +108,7 @@ impl FtsIndexExec {
     /// * `batch_store` - Lock-free batch store containing data
     /// * `indexes` - Index registry with FTS indexes
     /// * `query` - FTS query parameters
-    /// * `visible_count` - MVCC visibility sequence number
+    /// * `readable_count` - Exclusive count of batch positions this scan may read
     /// * `projection` - Optional column indices to project
     /// * `base_schema` - Schema before adding score column (and _rowid if with_row_id)
     /// * `with_row_id` - Whether to include _rowid column (row position)
@@ -103,21 +116,17 @@ impl FtsIndexExec {
         batch_store: Arc<BatchStore>,
         indexes: Arc<IndexStore>,
         query: FtsQuery,
-        visible_count: usize,
+        readable_count: usize,
         projection: Option<Vec<usize>>,
         base_schema: SchemaRef,
         with_row_id: bool,
     ) -> Result<Self> {
-        // Verify the index exists for this column
-        let column = &query.column;
-        let Some(_index) =
-            indexes.get_fts_by_column_and_granularity(column, query.document_granularity)
-        else {
+        if !query.is_answered_by(&indexes) {
             return Err(Error::invalid_input(format!(
-                "No FTS index found for column '{}'",
-                column
+                "no full-text index answers this search over {:?}",
+                query.columns()
             )));
-        };
+        }
         let with_doc_index = query.document_granularity.is_list_element();
 
         // Build output schema: base fields + optional _doc_index + _score + optional _rowid
@@ -147,10 +156,10 @@ impl FtsIndexExec {
             Boundedness::Bounded,
         ));
 
-        // Pre-compute batch ranges for O(log n) lookup and max visible row
+        // Pre-compute batch ranges for O(log n) lookup and max readable row
         let mut batch_ranges = Vec::new();
         let mut current_row = 0usize;
-        let mut max_visible_row_exclusive: u64 = 0;
+        let mut max_readable_row_exclusive: u64 = 0;
 
         for (batch_id, stored_batch) in batch_store.iter().enumerate() {
             let batch_start = current_row;
@@ -160,15 +169,15 @@ impl FtsIndexExec {
                 end: batch_end,
                 batch_id,
             });
-            if batch_id < visible_count {
-                max_visible_row_exclusive = batch_end as u64;
+            if batch_id < readable_count {
+                max_readable_row_exclusive = batch_end as u64;
             }
             current_row = batch_end;
         }
 
-        // Convert exclusive end to inclusive last position, or None if nothing visible
-        let max_visible_row = if max_visible_row_exclusive > 0 {
-            Some(max_visible_row_exclusive - 1)
+        // Convert exclusive end to inclusive last position, or None if nothing readable
+        let max_readable_row = if max_readable_row_exclusive > 0 {
+            Some(max_readable_row_exclusive - 1)
         } else {
             None
         };
@@ -177,13 +186,13 @@ impl FtsIndexExec {
             batch_store,
             indexes,
             query,
-            visible_count,
+            readable_count,
             projection,
             output_schema,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             batch_ranges,
-            max_visible_row,
+            max_readable_row,
             with_row_id,
             with_doc_index,
             filter: None,
@@ -215,54 +224,28 @@ impl FtsIndexExec {
     }
 
     /// Query the index and return matching rows with BM25 scores.
-    fn query_index(&self) -> Vec<(u64, Option<Vec<u32>>, f32)> {
-        let Some(index) = self
+    fn query_index(&self) -> Result<Vec<FtsHit>> {
+        let columns = self.query.columns();
+        if columns.len() > 1 {
+            return self.query_across_columns();
+        }
+        let Some((column, question)) = self.query.index_questions().into_iter().next() else {
+            return Err(Error::invalid_input(
+                "full-text search names no column to search".to_string(),
+            ));
+        };
+        let index = self
             .indexes
-            .get_fts_by_column_and_granularity(&self.query.column, self.query.document_granularity)
-        else {
-            return vec![];
-        };
+            .index_answering(column, &question)
+            .ok_or_else(|| declined(column))?;
 
-        // Convert FtsQueryType to FtsQueryExpr
-        let query_expr = match &self.query.query_type {
-            FtsQueryType::Match {
-                query,
-                operator,
-                boost,
-            } => FtsQueryExpr::match_query_with_operator(query, *operator).with_boost(*boost),
-            FtsQueryType::Phrase { query, slop } => FtsQueryExpr::phrase_with_slop(query, *slop),
-            FtsQueryType::Boolean {
-                must,
-                should,
-                must_not,
-            } => {
-                let mut builder = FtsQueryExpr::boolean();
-                for term in must {
-                    builder = builder.must(FtsQueryExpr::match_query(term));
-                }
-                for term in should {
-                    builder = builder.should(FtsQueryExpr::match_query(term));
-                }
-                for term in must_not {
-                    builder = builder.must_not(FtsQueryExpr::match_query(term));
-                }
-                builder.build()
-            }
-            FtsQueryType::Fuzzy {
-                query,
-                fuzziness,
-                prefix_length,
-                max_expansions,
-                boost,
-            } => {
-                FtsQueryExpr::fuzzy_with_options(query, *fuzziness, *prefix_length, *max_expansions)
-                    .with_boost(*boost)
-            }
-        };
+        // The scanner carries the tree the index evaluates, so there is nothing
+        // to translate here.
+        let query_expr = self.query.expr.clone();
 
         let all_rows_visible = self.batch_ranges.last().is_none_or(|last| {
-            self.max_visible_row
-                .map(|max_visible| max_visible + 1 >= last.end as u64)
+            self.max_readable_row
+                .map(|max_readable| max_readable + 1 >= last.end as u64)
                 .unwrap_or(last.end == 0)
         });
         let pk_recency_is_noop = self.pk_columns.is_none()
@@ -278,26 +261,68 @@ impl FtsIndexExec {
                 options = options.with_limit(limit);
             }
         }
-        let entries = index.search_with_options(&query_expr, options);
-
-        // Convert to (row_position, element ordinal, score) tuples.
-        entries
+        let query = FtsMemQuery {
+            expr: query_expr,
+            options,
+            granularity: self.query.document_granularity,
+        };
+        let Some(max_visible) = self.max_readable_row else {
+            return Ok(vec![]);
+        };
+        let Some(MemMatches::Ranked(ranked)) =
+            index.search(&query, &SearchContext::new(max_visible))?
+        else {
+            return Err(declined(column));
+        };
+        Ok(ranked
             .into_iter()
-            .map(|entry| (entry.row_position, entry.doc_index, entry.score))
-            .collect()
+            .map(|hit| (hit.position, hit.element, hit.score))
+            .collect())
+    }
+
+    /// Route each leaf of a cross-column tree to the index holding its column.
+    ///
+    /// No WAND pruning and no query limit: the clauses combine over full result
+    /// sets, the same way a single-index compound query already does. The
+    /// visibility ceiling goes *in* rather than being applied after, so leaves
+    /// read from indexes whose tails have advanced differently still meet over
+    /// one cut.
+    fn query_across_columns(&self) -> Result<Vec<FtsHit>> {
+        let Some(max_visible) = self.max_readable_row else {
+            return Ok(vec![]);
+        };
+        let options = SearchOptions::new().with_include_tail(self.query.include_tail);
+        let ctx = SearchContext::new(max_visible);
+        Ok(search_cross_column(&self.query.expr, |column, leaf| {
+            let query = FtsMemQuery {
+                expr: leaf.clone(),
+                options: options.clone(),
+                granularity: self.query.document_granularity,
+            };
+            let index = self
+                .indexes
+                .index_answering(column, &query)
+                .ok_or_else(|| declined(column))?;
+            match index.search(&query, &ctx)? {
+                Some(MemMatches::Ranked(ranked)) => {
+                    Ok(ranked.into_iter().map(FtsEntry::from).collect())
+                }
+                _ => Err(declined(column)),
+            }
+        })?
+        .into_iter()
+        .map(|entry| (entry.row_position, entry.doc_index, entry.score))
+        .collect())
     }
 
     /// Filter results by MVCC visibility using max_row_position. O(n).
-    fn filter_by_visibility(
-        &self,
-        results: Vec<(u64, Option<Vec<u32>>, f32)>,
-    ) -> Vec<(u64, Option<Vec<u32>>, f32)> {
-        let Some(max_visible) = self.max_visible_row else {
+    fn filter_by_visibility(&self, results: Vec<FtsHit>) -> Vec<FtsHit> {
+        let Some(max_readable) = self.max_readable_row else {
             return vec![];
         };
         results
             .into_iter()
-            .filter(|(pos, _, _)| *pos <= max_visible)
+            .filter(|(pos, _, _)| *pos <= max_readable)
             .collect()
     }
 
@@ -305,69 +330,49 @@ impl FtsIndexExec {
     ///
     /// This method processes results one at a time to preserve the score-sorted order,
     /// then combines them into a single batch.
-    fn materialize_rows_sorted(
-        &self,
-        results: &[(u64, Option<Vec<u32>>, f32)],
-    ) -> DataFusionResult<Vec<RecordBatch>> {
+    fn materialize_rows_sorted(&self, results: &[FtsHit]) -> DataFusionResult<Vec<RecordBatch>> {
         if results.is_empty() {
             return Ok(vec![]);
         }
 
-        // Process each result in order to preserve sorting
-        let mut all_rows: Vec<u32> = Vec::with_capacity(results.len());
-        let mut all_scores: Vec<f32> = Vec::with_capacity(results.len());
-        let mut all_row_positions: Vec<u64> = Vec::with_capacity(results.len());
-        let mut all_doc_indices: Vec<Option<Vec<u32>>> = Vec::with_capacity(results.len());
-        let mut all_columns: Vec<Vec<Arc<dyn arrow_array::Array>>> = Vec::new();
+        let mut row_indices = Vec::with_capacity(results.len());
+        let mut all_scores = Vec::with_capacity(results.len());
+        let mut all_row_positions = Vec::with_capacity(results.len());
+        let mut all_doc_indices = Vec::with_capacity(results.len());
+        let mut batch_indices = HashMap::new();
+        let mut scan_batches = Vec::new();
 
-        // Initialize column vectors based on first batch's schema
-        let first_batch = self.batch_store.get(0);
-        if let Some(stored) = first_batch {
-            for _ in 0..stored.data.num_columns() {
-                all_columns.push(Vec::with_capacity(results.len()));
-            }
-        }
-
+        // Keep a coordinate for every hit, including distinct element documents
+        // at the same row address. Interleave gathers the columns in hit order.
         for (pos, doc_index, score) in results {
-            let pos = *pos;
-            let score = *score;
-            if let Some(batch_range) = self.find_batch(pos as usize)
+            if let Some(batch_range) = self.find_batch(*pos as usize)
                 && let Some(stored) = self.batch_store.get(batch_range.batch_id)
             {
-                let row_in_batch = (pos as usize - batch_range.start) as u32;
-                let indices = UInt32Array::from(vec![row_in_batch]);
-
-                // Take each column value
-                for (col_idx, col) in stored.data.columns().iter().enumerate() {
-                    let taken = arrow_select::take::take(col.as_ref(), &indices, None).unwrap();
-                    if all_columns.len() <= col_idx {
-                        all_columns.push(Vec::new());
+                let batch_index = match batch_indices.entry(batch_range.batch_id) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let batch_index = scan_batches.len();
+                        scan_batches.push(scan_record_batch(&stored.data)?);
+                        *entry.insert(batch_index)
                     }
-                    all_columns[col_idx].push(taken);
-                }
-
-                all_rows.push(row_in_batch);
-                all_scores.push(score);
-                all_row_positions.push(pos);
+                };
+                row_indices.push((batch_index, *pos as usize - batch_range.start));
+                all_scores.push(*score);
+                all_row_positions.push(*pos);
                 all_doc_indices.push(doc_index.clone());
             }
         }
 
-        if all_scores.is_empty() {
+        let Some(first) = scan_batches.first() else {
             return Ok(vec![]);
-        }
-
-        // Concatenate all column arrays
-        let mut final_columns: Vec<Arc<dyn arrow_array::Array>> = Vec::new();
-
-        for col_arrays in &all_columns {
-            if !col_arrays.is_empty() {
-                let refs: Vec<&dyn arrow_array::Array> =
-                    col_arrays.iter().map(|a| a.as_ref()).collect();
-                let concatenated = arrow_select::concat::concat(&refs)?;
-                final_columns.push(concatenated);
-            }
-        }
+        };
+        let final_columns = if first.num_columns() == 0 {
+            Vec::new()
+        } else {
+            interleave_batches(&scan_batches, &row_indices)?
+                .columns()
+                .to_vec()
+        };
 
         // Prefilter: evaluate the predicate against the full-schema hits and drop
         // non-matching rows before applying the query limit and projection (a
@@ -376,10 +381,11 @@ impl FtsIndexExec {
         // this remains an exact prefilter, not a lossy post-filter.
         let (final_columns, all_scores, all_row_positions, all_doc_indices) =
             if let Some(ref predicate) = self.filter {
-                let Some(first) = self.batch_store.get(0) else {
-                    return Ok(vec![]);
-                };
-                let data_batch = RecordBatch::try_new(first.data.schema(), final_columns)?;
+                let data_batch = RecordBatch::try_new_with_options(
+                    first.schema(),
+                    final_columns,
+                    &RecordBatchOptions::new().with_row_count(Some(row_indices.len())),
+                )?;
                 let mask = predicate
                     .evaluate(&data_batch)?
                     .into_array(data_batch.num_rows())?;
@@ -471,14 +477,32 @@ impl FtsIndexExec {
         }
 
         // Add score column
+        let n_hits = all_scores.len();
         final_columns.push(Arc::new(Float32Array::from(all_scores)));
 
         // Apply projection if needed
         let mut projected_columns = if let Some(ref proj_indices) = self.projection {
-            let mut projected: Vec<_> = proj_indices
-                .iter()
-                .map(|&i| final_columns[i].clone())
-                .collect();
+            // Source shape comes from the memtable's own batches; `final_columns`
+            // holds one entry per source column, concatenated across hits.
+            let source_fields = self
+                .batch_store
+                .get(0)
+                .map(|stored| scan_record_batch(&stored.data))
+                .transpose()?
+                .map(|batch| batch.schema().fields().clone());
+            let mut projected: Vec<_> = match source_fields {
+                Some(fields) => take_projected_columns(
+                    &final_columns,
+                    &fields,
+                    proj_indices,
+                    self.output_schema.as_ref(),
+                    n_hits,
+                )?,
+                None => proj_indices
+                    .iter()
+                    .map(|&i| final_columns[i].clone())
+                    .collect(),
+            };
             if self.with_doc_index {
                 projected.push(final_columns[final_columns.len() - 2].clone());
             }
@@ -521,7 +545,7 @@ impl FtsIndexExec {
                 all_doc_indices,
             ));
         }
-        let Some(max_visible_row) = self.max_visible_row else {
+        let Some(max_readable_row) = self.max_readable_row else {
             return Ok((
                 final_columns,
                 all_scores,
@@ -551,12 +575,13 @@ impl FtsIndexExec {
             Some(newest_pk_positions(
                 &self.batch_store,
                 pk_columns,
-                self.visible_count,
-                max_visible_row,
+                self.readable_count,
+                max_readable_row,
             )?)
         };
 
-        let data_batch = RecordBatch::try_new(first.data.schema(), final_columns)?;
+        let data_batch =
+            RecordBatch::try_new(scan_record_batch(&first.data)?.schema(), final_columns)?;
         let pk_indices = resolve_pk_indices(&data_batch, pk_columns)?;
         let keep = (0..data_batch.num_rows())
             .map(|row| {
@@ -568,7 +593,7 @@ impl FtsIndexExec {
                             .map(|&col| ScalarValue::try_from_array(data_batch.column(col), row))
                             .collect::<DataFusionResult<_>>()?;
                         self.indexes
-                            .pk_is_newest(&values, all_row_positions[row], max_visible_row)
+                            .pk_is_newest(&values, all_row_positions[row], max_readable_row)
                     }
                 })
             })
@@ -611,15 +636,19 @@ impl DisplayAs for FtsIndexExec {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
                 write!(
                     f,
-                    "FtsIndexExec: column={}, query_type={:?}, with_row_id={}",
-                    self.query.column, self.query.query_type, self.with_row_id
+                    "FtsIndexExec: columns={:?}, query_type={:?}, with_row_id={}",
+                    self.query.columns(),
+                    self.query.expr,
+                    self.with_row_id
                 )
             }
             DisplayFormatType::TreeRender => {
                 write!(
                     f,
-                    "FtsIndexExec\ncolumn={}\nquery_type={:?}\nwith_row_id={}",
-                    self.query.column, self.query.query_type, self.with_row_id
+                    "FtsIndexExec\ncolumns={:?}\nquery_type={:?}\nwith_row_id={}",
+                    self.query.columns(),
+                    self.query.expr,
+                    self.with_row_id
                 )
             }
         }
@@ -637,6 +666,13 @@ impl ExecutionPlan for FtsIndexExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        apply_expression_roots(&self.filter, f)
     }
 
     fn with_new_children(
@@ -657,7 +693,7 @@ impl ExecutionPlan for FtsIndexExec {
         _context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         // Query the index
-        let results = self.query_index();
+        let results = self.query_index()?;
 
         // Filter by visibility
         let mut visible_results = self.filter_by_visibility(results);
@@ -680,7 +716,7 @@ impl ExecutionPlan for FtsIndexExec {
         Ok(Arc::new(Statistics {
             num_rows: Precision::Absent,
             total_byte_size: Precision::Absent,
-            column_statistics: vec![],
+            column_statistics: Statistics::unknown_column(&self.schema()),
         }))
     }
 
@@ -697,13 +733,22 @@ impl ExecutionPlan for FtsIndexExec {
     }
 }
 
+/// The error for a full-text index that declined, while searching, a query it
+/// accepted while planning.
+fn declined(column: &str) -> Error {
+    Error::internal(format!(
+        "the full-text index on '{column}' accepted a search, then did not answer it"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::array::AsArray;
     use arrow_array::builder::{ListBuilder, StringBuilder};
-    use arrow_array::{Array, Int32Array, StringArray};
+    use arrow_array::{Array, Int32Array, StringArray, record_batch};
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion::physical_expr::expressions::Column;
     use futures::TryStreamExt;
     use lance_index::scalar::InvertedIndexParams;
     use lance_index::scalar::inverted::{DOC_INDEX_COL, DocumentGranularity};
@@ -824,6 +869,84 @@ mod tests {
         assert_eq!(hits, vec![(0, 0), (0, 1), (1, 0)]);
     }
 
+    #[test]
+    fn materialize_ranked_element_hits_across_batches() {
+        let first = record_batch!(
+            ("id", Int32, [1, 2, 3]),
+            ("text", Utf8, ["old", "two elements", "null predicate"]),
+            ("keep", Boolean, [Some(true), Some(true), None])
+        )
+        .unwrap();
+        let second = record_batch!(
+            ("id", Int32, [1, 4, 5]),
+            ("text", Utf8, ["newest", "below limit", "discard"]),
+            ("keep", Boolean, [Some(true), Some(true), Some(false)])
+        )
+        .unwrap();
+        let schema = Arc::new(first.schema().project(&[0, 1]).unwrap());
+        let batch_store = Arc::new(BatchStore::with_capacity(10));
+        batch_store.append(first).unwrap();
+        batch_store.append(second).unwrap();
+
+        let mut indexes = IndexStore::new();
+        indexes
+            .add_fts_with_params(
+                "text_idx".to_string(),
+                1,
+                "text".to_string(),
+                InvertedIndexParams::default()
+                    .document_granularity(DocumentGranularity::ListElement),
+            )
+            .unwrap();
+
+        let mut query = FtsQuery::match_query("text", "query")
+            .with_document_granularity(DocumentGranularity::ListElement);
+        query.limit = Some(3);
+        let exec = FtsIndexExec::new(
+            batch_store,
+            Arc::new(indexes),
+            query,
+            2,
+            Some(vec![0, 1]),
+            schema,
+            false,
+        )
+        .unwrap()
+        .with_filter(Some(Arc::new(Column::new("keep", 2))))
+        .with_pk_columns(Some(vec!["id".to_string()]));
+        let hits = [
+            (5, Some(vec![0]), 10.0),
+            (0, Some(vec![0]), 9.0),
+            (1, Some(vec![1]), 8.0),
+            (2, Some(vec![0]), 7.0),
+            (3, Some(vec![0]), 6.0),
+            (1, Some(vec![0]), 6.0),
+            (4, Some(vec![0]), 4.0),
+        ];
+
+        let batches = exec.materialize_rows_sorted(&hits).unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        let ids = batch["id"].as_primitive::<arrow::datatypes::Int32Type>();
+        let scores = batch[SCORE_COLUMN].as_primitive::<arrow::datatypes::Float32Type>();
+        let coordinates = batch[DOC_INDEX_COL].as_list::<i32>();
+        let docs: Vec<_> = (0..batch.num_rows())
+            .map(|row| {
+                coordinates
+                    .value(row)
+                    .as_primitive::<arrow::datatypes::UInt32Type>()
+                    .value(0)
+            })
+            .collect();
+        assert_eq!(ids.values(), &[2, 1, 2]);
+        assert_eq!(scores.values(), &[8.0, 6.0, 6.0]);
+        assert_eq!(docs, vec![1, 0, 0]);
+        let text = batch["text"].as_string::<i32>();
+        assert_eq!(text.value(0), "two elements");
+        assert_eq!(text.value(1), "newest");
+        assert_eq!(text.value(2), "two elements");
+    }
+
     #[tokio::test]
     async fn test_fts_index_visibility() {
         let schema = create_test_schema();
@@ -845,7 +968,7 @@ mod tests {
 
         let query = FtsQuery::match_query("text", "hello");
 
-        // Query with max_visible=0 should only see first batch
+        // Query with max_readable=0 should only see first batch
         let exec = FtsIndexExec::new(
             batch_store.clone(),
             indexes.clone(),
@@ -864,7 +987,7 @@ mod tests {
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 2); // "hello" in batch1 docs 0 and 2
 
-        // Query with max_visible=1 should see both batches
+        // Query with max_readable=1 should see both batches
         let exec = FtsIndexExec::new(batch_store, indexes, query, 2, None, schema, false).unwrap();
 
         let ctx = Arc::new(TaskContext::default());

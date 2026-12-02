@@ -37,15 +37,22 @@ use datafusion_ffi::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
 use datafusion_ffi::table_provider::FFI_TableProvider;
 #[cfg(feature = "datagen")]
 use datagen::register_datagen;
+use dataset::base_path::DatasetBasePath;
 use dataset::blob::LanceBlobFile;
 use dataset::cleanup::{
     CleanupCandidateFile, CleanupExplanation, CleanupReferencedBranch, CleanupStats,
+    ExpireVersionsPlan, ExpireVersionsStats,
 };
 use dataset::io_stats::IoStats;
+use dataset::merge_insert::MergeInsertBuilder;
 use dataset::optimize::{
     PyCompaction, PyCompactionMetrics, PyCompactionPlan, PyCompactionTask, PyRewriteResult,
 };
-use dataset::{DatasetBasePath, MergeInsertBuilder, PyFullTextQuery, PySearchFilter};
+use dataset::optimize_indices::{
+    PyIndexSegmentResult, PyOptimizeIndexMerge, PyOptimizeIndexTask, PyOptimizeIndices,
+    PyOptimizeIndicesPlan,
+};
+use dataset::write::write_dataset;
 use env_logger::{Builder, Env};
 use file::{
     LanceBufferDescriptor, LanceColumnMetadata, LanceFileMetadata, LanceFileReader,
@@ -56,12 +63,12 @@ use pyo3::exceptions::PyIOError;
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyAnyMethods, PyCapsule};
-use scanner::ScanStatistics;
+use scanner::{PyFullTextQuery, PySearchFilter, ScanStatistics};
 use session::Session;
-use std::ffi::CString;
 use std::ptr::NonNull;
 
 pub(crate) mod arrow;
+pub(crate) mod bitmap;
 pub(crate) mod blob;
 #[cfg(feature = "datagen")]
 pub(crate) mod datagen;
@@ -75,6 +82,7 @@ pub(crate) mod fts;
 pub(crate) mod indices;
 pub(crate) mod mem_wal;
 pub(crate) mod namespace;
+pub(crate) mod object_store;
 pub(crate) mod otel;
 pub(crate) mod reader;
 pub(crate) mod rowids;
@@ -94,15 +102,20 @@ pub use crate::tracing::{TraceGuard, trace_to_chrome};
 use crate::utils::Hnsw;
 use crate::utils::KMeans;
 pub use dataset::Dataset;
-pub use dataset::write_dataset;
-use fragment::{FileFragment, PyDeletionFile, PyRowDatasetVersionMeta, PyRowIdMeta};
+use fragment::{
+    FileFragment, FragmentAddColumnsCleanup, OverlayWriter, PyDeletionFile,
+    PyRowDatasetVersionMeta, PyRowIdMeta,
+};
 pub use indices::register_indices;
 pub use reader::LanceReader;
 use rowids::{PyRowIdSequence, PyRowIdSequenceIterator};
 pub use scanner::Scanner;
+pub use scanner::serialize_row_addrs;
+use transaction::PyInsertedRowsFilter;
 
 use crate::blob::{
-    PyBlobDescriptor, PyBlobDescriptorArrayBuilder, PyDedicatedBlobWriter, PyPackedBlobWriter,
+    PyBlobDescriptor, PyBlobDescriptorArrayBuilder, PyDedicatedBlobWriter, PyManagedBlobWriter,
+    PyPackedBlobWriter,
 };
 use crate::executor::BackgroundExecutor;
 
@@ -151,7 +164,16 @@ pub fn rt() -> &'static BackgroundExecutor {
     if !ATFORK_INSTALLED.fetch_or(true, Ordering::SeqCst) {
         install_atfork();
     }
-    let new_ptr = Box::into_raw(Box::new(create_background_executor()));
+    let new_ptr =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(create_background_executor)) {
+            Ok(executor) => Box::into_raw(Box::new(executor)),
+            Err(payload) => {
+                // Nothing was installed. Clear the flag so a later call retries instead of
+                // spinning forever on `EXECUTOR_INSTALLED` with no executor ever arriving.
+                EXECUTOR_INSTALLED.store(false, Ordering::SeqCst);
+                std::panic::resume_unwind(payload);
+            }
+        };
     BACKGROUND_EXECUTOR.store(new_ptr, Ordering::SeqCst);
     // SAFETY: the executor is leaked and all of its operations take `&self`.
     unsafe { &*new_ptr }
@@ -263,6 +285,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Dataset>()?;
     m.add_class::<DatasetBasePath>()?;
     m.add_class::<FileFragment>()?;
+    m.add_class::<OverlayWriter>()?;
+    m.add_class::<FragmentAddColumnsCleanup>()?;
     m.add_class::<PyDeletionFile>()?;
     m.add_class::<PyRowIdMeta>()?;
     m.add_class::<PyRowIdSequence>()?;
@@ -273,6 +297,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBlobDescriptor>()?;
     m.add_class::<PyBlobDescriptorArrayBuilder>()?;
     m.add_class::<PyPackedBlobWriter>()?;
+    m.add_class::<PyManagedBlobWriter>()?;
     m.add_class::<PyDedicatedBlobWriter>()?;
     m.add_class::<LanceFileReader>()?;
     m.add_class::<LanceFileWriter>()?;
@@ -285,6 +310,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LanceBufferDescriptor>()?;
     m.add_class::<BFloat16>()?;
     m.add_class::<CleanupStats>()?;
+    m.add_class::<ExpireVersionsStats>()?;
+    m.add_class::<ExpireVersionsPlan>()?;
     m.add_class::<CleanupCandidateFile>()?;
     m.add_class::<CleanupReferencedBranch>()?;
     m.add_class::<CleanupExplanation>()?;
@@ -296,12 +323,22 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCompactionPlan>()?;
     m.add_class::<PyRewriteResult>()?;
     m.add_class::<PyCompactionMetrics>()?;
+    m.add_class::<PyOptimizeIndices>()?;
+    m.add_class::<PyOptimizeIndicesPlan>()?;
+    m.add_class::<PyOptimizeIndexTask>()?;
+    m.add_class::<PyOptimizeIndexMerge>()?;
+    m.add_class::<PyIndexSegmentResult>()?;
     m.add_class::<ScanStatistics>()?;
     m.add_class::<Session>()?;
+    m.add_class::<object_store::PyObjectStoreProvider>()?;
+    m.add_class::<object_store::PyObjectStoreRegistry>()?;
     m.add_class::<PyTraceEvent>()?;
     m.add_class::<TraceGuard>()?;
     m.add_class::<fts::FtsToken>()?;
     m.add_class::<schema::LanceSchema>()?;
+    m.add_class::<bitmap::PyBitmap>()?;
+    m.add_class::<bitmap::PyBitmapIter>()?;
+    m.add_class::<PyInsertedRowsFilter>()?;
     m.add_class::<PyFullTextQuery>()?;
     m.add_class::<PySearchFilter>()?;
     m.add_class::<namespace::PyDirectoryNamespace>()?;
@@ -320,6 +357,9 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(mem_wal::py_write_pk_sidecar))?;
     m.add_wrapped(wrap_pyfunction!(bfloat16_array))?;
     m.add_wrapped(wrap_pyfunction!(write_dataset))?;
+    m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_files))?;
+    m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_file_ranges))?;
+    m.add_wrapped(wrap_pyfunction!(serialize_row_addrs))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments_transaction))?;
     m.add_wrapped(wrap_pyfunction!(schema_to_json))?;
@@ -336,6 +376,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(otel::register_lance_metrics_recorder))?;
     m.add_wrapped(wrap_pyfunction!(otel::lance_metrics_catalog))?;
     m.add_wrapped(wrap_pyfunction!(otel::snapshot_lance_metrics))?;
+    m.add_wrapped(wrap_pyfunction!(otel::set_memory_observation))?;
     m.add_wrapped(wrap_pyfunction!(manifest_needs_migration))?;
     m.add_wrapped(wrap_pyfunction!(language_model_home))?;
     m.add_wrapped(wrap_pyfunction!(bytes_read_counter))?;
@@ -480,7 +521,6 @@ impl FFILanceTableProvider {
         py: Python<'py>,
         session: Bound<PyAny>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        let name = CString::new("datafusion_table_provider").unwrap();
         let a_lance_table_provider = Arc::new(LanceTableProvider::new(
             self.dataset.clone(),
             self.with_row_id,
@@ -494,7 +534,7 @@ impl FFILanceTableProvider {
             rt().get_runtime_handle(),
             codec,
         );
-        PyCapsule::new(py, ffi_provider, Some(name.clone()))
+        PyCapsule::new_with_value(py, ffi_provider, c"datafusion_table_provider")
     }
 }
 
@@ -518,11 +558,72 @@ fn ffi_logical_codec_from_pycapsule(obj: Bound<PyAny>) -> PyResult<FFI_LogicalEx
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::exceptions::PyRuntimeError;
+    use pyo3::types::PyDict;
 
     #[test]
     fn background_executor_is_a_shared_singleton() {
         let first: &'static BackgroundExecutor = rt();
         let second: &'static BackgroundExecutor = rt();
         assert!(std::ptr::eq(first, second));
+    }
+
+    /// Finishes `output` through `block_on_pumping` with one queued event that
+    /// only the drain after completion can deliver, to a Python callback that
+    /// always raises. Also returns how many events reached the callback.
+    fn finish_with_late_failing_callback(
+        output: Result<i32, &'static str>,
+    ) -> (PyResult<Result<i32, &'static str>>, usize) {
+        Python::initialize();
+        let callback = Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                c"def on_progress(event):\n    raise RuntimeError('progress callback failed')",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            locals.get_item("on_progress").unwrap().unwrap().unbind()
+        });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // The event is queued in the same poll that completes the future.
+        let future = async move {
+            sender.send("start").unwrap();
+            output
+        };
+
+        let mut delivered = 0;
+        let result = rt().block_on_pumping(None, future, || {
+            while let Ok(event) = receiver.try_recv() {
+                delivered += 1;
+                Python::attach(|py| callback.call1(py, (event,)))?;
+            }
+            Ok(())
+        });
+        (result, delivered)
+    }
+
+    #[test]
+    fn block_on_pumping_late_callback_error_after_success_depends_on_python_version() {
+        let (result, delivered) = finish_with_late_failing_callback(Ok(42));
+
+        assert_eq!(delivered, 1);
+        Python::attach(|py| {
+            if py.version_info() >= (3, 14) {
+                let err = result.unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py));
+                assert_eq!(err.value(py).to_string(), "progress callback failed");
+            } else {
+                assert_eq!(result.unwrap(), Ok(42));
+            }
+        });
+    }
+
+    #[test]
+    fn block_on_pumping_late_callback_error_keeps_operation_error() {
+        let (result, delivered) = finish_with_late_failing_callback(Err("commit failed"));
+
+        assert_eq!(delivered, 1);
+        assert_eq!(result.unwrap(), Err("commit failed"));
     }
 }

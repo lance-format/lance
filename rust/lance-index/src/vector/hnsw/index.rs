@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::scalar::RowAddrTranslator;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use std::{
     any::Any,
@@ -10,8 +11,8 @@ use std::{
 
 use arrow_array::{Float32Array, RecordBatch, UInt32Array};
 use async_trait::async_trait;
-use datafusion::execution::SendableRecordBatchStream;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_execution::SendableRecordBatchStream;
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use lance_arrow::RecordBatchExt;
 use lance_core::ROW_ID;
 use lance_core::deepsize::DeepSizeOf;
@@ -94,6 +95,11 @@ impl<Q: Quantization> HNSWIndex<Q> {
         self.partition_storage.quantizer()
     }
 
+    /// Counts from the auxiliary vector storage, independent of graph levels.
+    pub fn vector_partition_lengths(&self) -> &[u32] {
+        self.partition_storage.partition_lengths()
+    }
+
     pub fn metadata(&self) -> HnswMetadata {
         self.partition_metadata.as_ref().unwrap()[0].clone()
     }
@@ -170,7 +176,7 @@ impl<Q: Quantization + Send + Sync + 'static> VectorIndex for HNSWIndex<Q> {
         hnsw.search(
             query.key.clone(),
             k,
-            query.into(),
+            hnsw.partition_query_params(query, &query.key, query.dist_q_c),
             storage.as_ref(),
             pre_filter,
             metrics,
@@ -307,6 +313,13 @@ impl<Q: Quantization + Send + Sync + 'static> VectorIndex for HNSWIndex<Q> {
     }
 
     async fn remap(&mut self, _mapping: &RowAddrRemap) -> Result<()> {
+        Err(Error::index(
+            "Remapping HNSW in this way not supported".to_string(),
+        ))
+    }
+
+    async fn remap_streaming(&mut self, _translator: &RowAddrTranslator) -> Result<()> {
+        // No mapping to materialize for an index that cannot be remapped.
         Err(Error::index(
             "Remapping HNSW in this way not supported".to_string(),
         ))

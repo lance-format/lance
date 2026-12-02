@@ -25,6 +25,7 @@ use super::flat::index::{FlatBinQuantizer, FlatQuantizer};
 use super::pq::ProductQuantizer;
 use super::{ivf::storage::IvfModel, sq::ScalarQuantizer, storage::VectorStore};
 use crate::frag_reuse::FragReuseIndex;
+use crate::scalar::RowIdRemapper;
 use crate::vector::bq::builder::RabitQuantizer;
 use crate::{INDEX_METADATA_SCHEMA_KEY, IndexMetadata};
 
@@ -57,6 +58,11 @@ pub trait Quantization:
     fn quantization_type() -> QuantizationType;
     fn metadata(&self, _: Option<QuantizationMetadata>) -> Self::Metadata;
     fn from_metadata(metadata: &Self::Metadata, distance_type: DistanceType) -> Result<Quantizer>;
+    /// Whether current-format IVF storage should retain one quantizer and pass
+    /// it to each loaded partition.
+    fn retain_quantizer_for_partition_storage() -> bool {
+        false
+    }
     fn field(&self) -> Field;
     fn extra_fields(&self) -> Vec<Field> {
         vec![]
@@ -102,7 +108,29 @@ impl std::fmt::Display for QuantizationType {
 }
 
 pub trait QuantizerBuildParams: Send + Sync {
+    /// Returns the number of rows to sample when training the quantizer.
     fn sample_size(&self) -> usize;
+
+    /// Returns the number of rows to sample, rejecting parameters whose sample size
+    /// cannot be represented by [`usize`].
+    ///
+    /// Implementations with fallible sample-size calculations should override this
+    /// method. The default preserves the behavior of existing implementations.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lance_index::vector::pq::PQBuildParams;
+    /// use lance_index::vector::quantizer::QuantizerBuildParams;
+    ///
+    /// let params = PQBuildParams::new(16, 8);
+    /// assert_eq!(params.try_sample_size()?, 65_536);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn try_sample_size(&self) -> Result<usize> {
+        Ok(self.sample_size())
+    }
+
     fn use_residual(_: DistanceType) -> bool {
         false
     }
@@ -205,6 +233,11 @@ pub struct QuantizationMetadata {
 pub trait QuantizerMetadata:
     fmt::Debug + Clone + Sized + DeepSizeOf + for<'a> Deserialize<'a> + Serialize
 {
+    /// Whether code bytes are laid out column-major across a whole partition.
+    fn is_transposed(&self) -> bool {
+        false
+    }
+
     // the extra metadata index in global buffer
     fn buffer_index(&self) -> Option<u32> {
         None
@@ -240,6 +273,50 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
         distance_type: DistanceType,
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
     ) -> Result<Self>;
+
+    /// Internal entry point for compact FRI loading without changing the
+    /// existing concrete-type API.
+    #[doc(hidden)]
+    fn try_from_batch_with_remapper(
+        batch: RecordBatch,
+        metadata: &Self::Metadata,
+        distance_type: DistanceType,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    ) -> Result<Self> {
+        if frag_reuse_index.is_some() {
+            return Err(Error::not_supported(
+                "this quantization storage does not support a generic row-id remapper".to_string(),
+            ));
+        }
+        Self::try_from_batch(batch, metadata, distance_type, None)
+    }
+
+    /// Prepare sign bounds without reading native RaBitQ ex columns.
+    /// Other quantizers do not provide this partial-storage capability.
+    fn try_from_sign_plane_for_full(
+        _batch: RecordBatch,
+        _metadata: &Self::Metadata,
+        _distance_type: DistanceType,
+    ) -> Result<Self> {
+        Err(Error::not_supported(
+            "sign-only preparation requires current native RaBitQ storage".to_string(),
+        ))
+    }
+
+    /// Internal entry point for loaders that retain the index-level quantizer.
+    /// Implementations can share query-time state derived from the quantizer
+    /// across all partition storage instances.
+    #[doc(hidden)]
+    fn try_from_batch_with_quantizer(
+        batch: RecordBatch,
+        quantizer: &Quantizer,
+        metadata: &Self::Metadata,
+        distance_type: DistanceType,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    ) -> Result<Self> {
+        let _ = quantizer;
+        Self::try_from_batch_with_remapper(batch, metadata, distance_type, frag_reuse_index)
+    }
 
     fn metadata(&self) -> &Self::Metadata;
 
@@ -369,6 +446,11 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         self.ivf.num_partitions()
     }
 
+    /// Stored vector counts in partition-ID order.
+    pub fn partition_lengths(&self) -> &[u32] {
+        &self.ivf.lengths
+    }
+
     /// Load one partition of vector storage.
     ///
     /// # Parameters
@@ -416,5 +498,14 @@ mod tests {
             "RABIT".parse::<QuantizationType>().unwrap(),
             QuantizationType::Rabit
         );
+    }
+
+    #[test]
+    fn test_only_product_quantizer_is_retained_for_partition_storage() {
+        assert!(ProductQuantizer::retain_quantizer_for_partition_storage());
+        assert!(!ScalarQuantizer::retain_quantizer_for_partition_storage());
+        assert!(!RabitQuantizer::retain_quantizer_for_partition_storage());
+        assert!(!FlatQuantizer::retain_quantizer_for_partition_storage());
+        assert!(!FlatBinQuantizer::retain_quantizer_for_partition_storage());
     }
 }

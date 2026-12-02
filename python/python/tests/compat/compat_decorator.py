@@ -11,19 +11,18 @@ for testing forward and backward compatibility across Lance versions.
 import inspect
 import json
 import os
-import subprocess
+import re
 import sys
 import urllib.request
 from contextlib import contextmanager
-from functools import lru_cache
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 import pytest
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 
-@lru_cache(maxsize=1)
-def pylance_stable_versions() -> List[Version]:
+def _fetch_stable_versions() -> List[Version]:
     """Fetches and returns a sorted list of stable pylance versions from PyPI."""
     try:
         with urllib.request.urlopen(
@@ -31,11 +30,14 @@ def pylance_stable_versions() -> List[Version]:
         ) as response:
             data = json.loads(response.read())
             releases = data["releases"].keys()
-            stable_versions = [
-                Version(v)
-                for v in releases
-                if not any(c in v for c in ["a", "b", "rc"])
-            ]
+            stable_versions = []
+            for release in releases:
+                try:
+                    version = Version(release)
+                except InvalidVersion:
+                    continue
+                if not version.is_prerelease and not version.is_devrelease:
+                    stable_versions.append(version)
             stable_versions.sort()
             return stable_versions
     except Exception as e:
@@ -46,9 +48,21 @@ def pylance_stable_versions() -> List[Version]:
         return []
 
 
+def _source_version() -> Version:
+    """The version of the Lance checkout these tests run from."""
+    cargo_toml = Path(__file__).resolve().parents[3] / "Cargo.toml"
+    match = re.search(r'^version = "(.+)"$', cargo_toml.read_text(), re.MULTILINE)
+    return Version(match.group(1))
+
+
 def recent_major_versions(n: int) -> List[str]:
-    """Returns the n most recent major versions of pylance as strings."""
-    stable_versions = pylance_stable_versions()
+    """Returns the n most recent major versions of pylance as strings.
+
+    Releases newer than this checkout are skipped: an older build is not
+    expected to write data that a newer release created.
+    """
+    source = _source_version()
+    stable_versions = [v for v in pylance_stable_versions() if v <= source]
     major_versions = []
     seen_majors = set()
 
@@ -67,68 +81,41 @@ def recent_major_versions(n: int) -> List[str]:
     return major_versions
 
 
-@lru_cache(maxsize=1)
-def last_beta_release():
-    """Returns the latest beta version available on fury.io.
+_SNAPSHOT: Optional[Dict[str, Any]] = None
 
-    Uses pip to query the fury.io index for pre-release versions of pylance.
-    Results are cached to avoid repeated network calls.
+
+def version_snapshot() -> Dict[str, Any]:
+    """The set of published pylance releases these tests are built from.
+
+    Every process collecting these tests has to agree on this, because it
+    decides the `version` parameters and pytest-xdist aborts a run whose workers
+    collected different tests. Resolving it takes a network query, so it is
+    resolved once per process -- and once per run on the xdist controller, then
+    handed down to the workers by `pytest_configure_node` in the root tests
+    conftest.
     """
-    try:
-        # Use pip index to get versions from fury.io
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "index",
-                "versions",
-                "pylance",
-                "--pre",
-                "--extra-index-url",
-                "https://pypi.fury.io/lance-format/",
-                "--extra-index-url",
-                "https://pypi.fury.io/lancedb/",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-
-        if result.returncode == 0:
-            # Parse output to find available versions
-            # Output format: "pylance (x.y.z)"
-            # Available versions: x.y.z.betaN, x.y.z, ...
-            for line in result.stdout.splitlines():
-                if "Available versions:" in line:
-                    versions_str = line.split("Available versions:")[1].strip()
-                    versions = [v.strip() for v in versions_str.split(",")]
-                    # Return the first beta/pre-release version
-                    for v in versions:
-                        if "beta" in v or "rc" in v or "a" in v or "b" in v:
-                            return v
-                    # If no pre-release found, return the first version
-                    if versions:
-                        return versions[0]
-
-        print(
-            "Warning: Could not fetch latest beta release from fury.io",
-            file=sys.stderr,
-        )
-        return None
-
-    except Exception as e:
-        print(
-            f"Warning: Could not fetch latest beta release from fury.io: {e}",
-            file=sys.stderr,
-        )
-        return None
+    global _SNAPSHOT
+    if _SNAPSHOT is None:
+        _SNAPSHOT = {"stable": [str(v) for v in _fetch_stable_versions()]}
+    return _SNAPSHOT
 
 
-VERSIONS = recent_major_versions(3)
-LAST_BETA_RELEASE = last_beta_release()
-if LAST_BETA_RELEASE is not None:
-    VERSIONS.append(LAST_BETA_RELEASE)
+def use_version_snapshot(snapshot: Dict[str, Any]) -> None:
+    global _SNAPSHOT
+    _SNAPSHOT = snapshot
+
+
+def pylance_stable_versions() -> List[Version]:
+    """Sorted stable pylance versions published to PyPI."""
+    versions = [Version(v) for v in version_snapshot()["stable"]]
+    if any(v.is_prerelease or v.is_devrelease for v in versions):
+        raise ValueError("Compatibility tests accept only stable releases")
+    return versions
+
+
+def compat_versions() -> List[str]:
+    """The stable pylance versions every compat test is parametrized over."""
+    return recent_major_versions(3)
 
 
 class UpgradeDowngradeTest:
@@ -139,6 +126,13 @@ class UpgradeDowngradeTest:
     - check_read(): Verify data can be read correctly
     - check_write(): Verify data can be written/modified
     """
+
+    #: True for the duration of a method body executing inside the pinned
+    #: old venv (see VenvExecutor.execute_method). A subclass that needs to
+    #: tell "the old build is running this" from "the current build is
+    #: running this" must read this flag, not infer the runtime role from a
+    #: version string.
+    _running_in_old_venv: bool = False
 
     def create(self):
         pass
@@ -159,6 +153,15 @@ class UpgradeDowngradeTest:
 
     def skip_downgrade(self, version: str) -> bool:
         """Return True to skip the current-write -> old-read downgrade test."""
+        return False
+
+    def skip_upgrade_downgrade(self, version: str) -> bool:
+        """Return True to skip the old-write -> current -> old-read round trip.
+
+        Use this when the fixture itself cannot be produced by the old
+        build -- e.g. a capability this test exercises was outright rejected
+        by that release, not merely written in an older format.
+        """
         return False
 
     def current_env(self, method_name: str) -> Dict[str, str]:
@@ -210,7 +213,7 @@ def compat_test(min_version: str = "0.16.0"):
     Parameters
     ----------
     versions : list of str, optional
-        List of Lance versions to test against. Defaults to VERSIONS.
+        List of Lance versions to test against. Defaults to `compat_versions()`.
 
     Example
     -------
@@ -233,8 +236,20 @@ def compat_test(min_version: str = "0.16.0"):
             # Write data
             pass
     """
-    version = set([min_version, *VERSIONS])
-    versions = [v for v in version if Version(v) >= Version(min_version)]
+    minimum = Version(min_version)
+    if minimum.is_prerelease or minimum.is_devrelease:
+        raise ValueError(
+            f"Compatibility tests accept only stable releases, got {min_version!r}"
+        )
+
+    # Sorted rather than taken straight off the set: set iteration order for
+    # strings depends on PYTHONHASHSEED, which differs per process, so every
+    # pytest-xdist worker would otherwise collect these parameters in its own
+    # order and xdist rejects the run as an inconsistent collection.
+    versions = sorted(
+        (v for v in {min_version, *compat_versions()} if Version(v) >= minimum),
+        key=Version,
+    )
 
     def decorator(cls):
         # Extract existing parametrize marks from the class
@@ -349,6 +364,10 @@ def test_func({sig_params}):
     from pathlib import Path
     obj = cls(tmp_path / "data.lance", {init_params})
     obj.compat_version = version
+    if obj.skip_upgrade_downgrade(version):
+        pytest.skip(
+            "upgrade/downgrade compatibility is intentionally unsupported for this test"
+        )
     venv = venv_factory.get_venv(version)
     # Old version: create data
     venv.execute_method(obj, "create", obj.compat_env(version, "create"))
