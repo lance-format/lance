@@ -12,6 +12,7 @@ use std::vec;
 
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::dataset::{
     AutoCleanupParams, MergeInsertBuilder, NewColumnTransform, TransactionReadSource,
@@ -1070,6 +1071,17 @@ async fn test_list_tags_keeps_records_with_the_same_decoded_name() {
     assert_eq!(versions, [3, 2, 1]);
     let protected = ProtectedVersions::resolve(&dataset).await.unwrap();
     assert_eq!(protected.tagged, HashSet::from([1, 2, 3]));
+    let policy = CleanupPolicyBuilder::default()
+        .versions(vec![1, 2])
+        .unwrap()
+        .error_if_tagged_old_versions(false)
+        .build();
+    let stats = dataset.cleanup(policy).execute().await.unwrap();
+    assert_eq!(stats.old_versions, 0);
+    for version in [1, 2] {
+        let snapshot = dataset.checkout_version(version).await.unwrap();
+        assert_eq!(snapshot.count_rows(None).await.unwrap(), version as usize);
+    }
 }
 
 #[rstest]
