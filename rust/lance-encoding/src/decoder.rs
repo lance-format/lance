@@ -3832,6 +3832,7 @@ impl DecoderContext {
     }
 }
 
+#[derive(Debug)]
 pub struct DecodedPage {
     pub data: DataBlock,
     pub repdef: RepDefUnraveler,
