@@ -3077,6 +3077,7 @@ mod tests {
             } else {
                 dataset.optimize_indices(&options).await.unwrap();
             }
+            dataset = Dataset::open(dataset.uri()).await.unwrap();
             let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
             assert_eq!(segments.len(), 2, "each append must replace only the tail");
             assert_eq!(
@@ -3395,6 +3396,7 @@ mod tests {
             .optimize_indices(&OptimizeOptions::retrain())
             .await
             .unwrap();
+        dataset = Dataset::open(dataset.uri()).await.unwrap();
         let retrained = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         assert_eq!(retrained.len(), 1);
         let retrained_index = dataset
@@ -4231,6 +4233,7 @@ mod tests {
             .optimize_indices(&OptimizeOptions::merge(2))
             .await
             .unwrap();
+        let dataset = Dataset::open(dataset.uri()).await.unwrap();
         let merged = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert_eq!(
             merged.len(),
@@ -4247,9 +4250,17 @@ mod tests {
             dataset.table_state.fragment_bitmap.as_ref(),
             "the compatible merge must preserve exact fragment coverage"
         );
-        assert!(
-            common_fingerprint(&merged).is_some(),
-            "merge must preserve the final IVF routing identity"
+        let index = dataset
+            .open_vector_index("vector", &merged[0].uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(
+            common_fingerprint(&merged),
+            Some(
+                CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type())
+                    .unwrap()
+            ),
+            "merge must persist the identity of the reopened final IVF model"
         );
     }
 

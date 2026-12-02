@@ -3515,7 +3515,7 @@ mod tests {
         let fingerprint = vec![7; 32];
         let mut other = fingerprint.clone();
         other[0] = 8;
-        let indices = vec![
+        let mut indices = vec![
             metadata(first_uuid, Some(fingerprint.clone())),
             metadata(second_uuid, Some(fingerprint)),
             metadata(third_uuid, Some(other)),
@@ -3530,6 +3530,124 @@ mod tests {
         assert_eq!(groups[1].member_uuids, vec![third_uuid]);
         assert_eq!(groups[2].member_uuids, vec![fourth_uuid]);
         assert_eq!(groups[3].member_uuids, vec![indices[4].uuid]);
+
+        // Equal digests in an unknown field must not form a v1 routing group.
+        for _ in 0..2 {
+            let mut index = metadata(Uuid::new_v4(), None);
+            let any = Arc::make_mut(index.index_details.as_mut().unwrap());
+            prost::encoding::bytes::encode(1000, &vec![7; 32], &mut any.value);
+            indices.push(index);
+        }
+        let groups = routing_groups(&indices);
+        assert_eq!(groups.len(), 6);
+        assert_eq!(groups[4].member_uuids, vec![indices[5].uuid]);
+        assert_eq!(groups[5].member_uuids, vec![indices[6].uuid]);
+    }
+
+    #[rstest]
+    #[case::legacy_details(false)]
+    #[case::unknown_fingerprint_scheme(true)]
+    #[tokio::test]
+    async fn test_coarse_routing_reopened_mixed_segments(#[case] unknown_scheme: bool) {
+        let tempdir = TempStrDir::default();
+        let reader = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(2)),
+            )
+            .into_reader_rows(RowCount::from(16), BatchCount::from(3));
+        let mut dataset = Dataset::write(
+            reader,
+            tempdir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 16,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let centroids = array::cycle_unit_circle(2)
+            .generate_default(RowCount::from(2))
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_flat_params(
+            DistanceType::L2,
+            IvfBuildParams::try_with_centroids(2, Arc::new(centroids.as_fixed_size_list().clone()))
+                .unwrap(),
+        );
+        let mut segments = Vec::with_capacity(3);
+        for fragment in dataset.get_fragments() {
+            segments.push(
+                dataset
+                    .create_index_builder(&["vector"], IndexType::Vector, &params)
+                    .name("vector_idx".to_owned())
+                    .fragments(vec![fragment.id() as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(segments.len(), 3);
+        let expected = CoarseQuantizerFingerprint::from_metadata(&segments[0]).unwrap();
+        if unknown_scheme {
+            let mut details = segments[2]
+                .index_details
+                .as_ref()
+                .unwrap()
+                .to_msg::<VectorIndexDetails>()
+                .unwrap();
+            details.coarse_quantizer_fingerprint = None;
+            let mut any = prost_types::Any::from_msg(&details).unwrap();
+            // An arbitrary unknown field, not an allocation for a future format.
+            prost::encoding::bytes::encode(1000, &expected.to_bytes(), &mut any.value);
+            segments[2].index_details = Some(Arc::new(any));
+        } else {
+            segments[2].index_details = None;
+        }
+        crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, segments).await;
+        let dataset = Dataset::open(tempdir.as_str()).await.unwrap();
+        let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+        assert_eq!(segments.len(), 3);
+        for segment in &segments[..2] {
+            assert_eq!(
+                CoarseQuantizerFingerprint::from_metadata(segment),
+                Some(expected)
+            );
+        }
+        assert!(CoarseQuantizerFingerprint::from_metadata(&segments[2]).is_none());
+        assert_eq!(routing_groups(&segments).len(), 2);
+
+        let query = Float32Array::from(vec![0.4, 0.6]);
+        let stats_holder = StatsHolder::default();
+        let indexed = dataset
+            .scan()
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .minimum_nprobes(2)
+            .maximum_nprobes(2)
+            .project(&Vec::<String>::new())
+            .unwrap()
+            .with_row_id()
+            .scan_stats_callback(stats_holder.get_setter())
+            .try_into_batch()
+            .await
+            .unwrap();
+        let exact = dataset
+            .scan()
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .use_index(false)
+            .project(&Vec::<String>::new())
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        // All-partition IVF_FLAT must retain exact recall across both groups.
+        assert_eq!(indexed.num_rows(), 10);
+        assert_eq!(indexed[ROW_ID], exact[ROW_ID]);
+        let stats = stats_holder.consume();
+        assert_eq!(stats.all_counts[PARTITIONS_RANKED_METRIC], 4);
+        assert_eq!(stats.all_counts[PARTITIONS_SEARCHED_METRIC], 6);
     }
 
     #[rstest]
