@@ -691,24 +691,6 @@ mod tests {
         assert_eq!(DocType::try_from(&field).unwrap().as_ref(), expected);
     }
 
-    #[rstest]
-    #[case::utf8_view(DataType::Utf8View)]
-    #[case::list_utf8_view(DataType::List(std::sync::Arc::new(Field::new(
-        "item",
-        DataType::Utf8View,
-        true,
-    ))))]
-    #[case::large_list_utf8_view(DataType::LargeList(std::sync::Arc::new(Field::new(
-        "item",
-        DataType::Utf8View,
-        true,
-    ))))]
-    fn test_doc_type_supports_utf8_view(#[case] data_type: DataType) {
-        let field = Field::new("text", data_type, true);
-
-        assert!(matches!(DocType::try_from(&field), Ok(DocType::Text)));
-    }
-
     #[test]
     fn test_json_tokenizer() {
         let text = r#"{

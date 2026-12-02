@@ -926,7 +926,7 @@ fn count_column_into(
         }
     };
     match doc_col.data_type() {
-        DataType::Utf8 | DataType::LargeUtf8 => {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             for (row, doc) in iter_str_array(doc_col.as_ref()).enumerate() {
                 if let Some(doc) = doc {
                     record(row, doc);

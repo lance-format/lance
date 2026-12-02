@@ -1870,8 +1870,7 @@ impl IndexWorker {
             }
             data_type => {
                 return Err(Error::index(format!(
-                    "expect String, LargeString, StringView, List(String), or LargeList(String) but got {}",
-                    data_type
+                    "expected Utf8, LargeUtf8, Utf8View, or a List or LargeList of these types, got {data_type}"
                 )));
             }
         }
@@ -1886,13 +1885,10 @@ impl IndexWorker {
     ) -> Result<()> {
         let docs = doc_col.as_list::<Offset>();
         match docs.value_type() {
-            datatypes::DataType::Utf8
-            | datatypes::DataType::LargeUtf8
-            | datatypes::DataType::Utf8View => {}
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
             data_type => {
                 return Err(Error::index(format!(
-                    "expect list item data type String, LargeString, or StringView but got {}",
-                    data_type
+                    "expected list items of type Utf8, LargeUtf8, or Utf8View, got {data_type}"
                 )));
             }
         }
@@ -3467,8 +3463,7 @@ pub fn document_input(
         }
         _ => Err(Error::invalid_input_source(
             format!(
-                "column {} has type {}, is not utf8, large utf8, utf8 view type/list, or large binary",
-                column,
+                "column {column} has type {}, expected Utf8, LargeUtf8, Utf8View, a list of these string types, or JSON",
                 field.data_type()
             )
             .into(),

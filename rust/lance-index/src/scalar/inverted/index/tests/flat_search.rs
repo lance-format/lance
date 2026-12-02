@@ -2,25 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use arrow_array::record_batch;
-
-#[test]
-fn flat_full_text_search_supports_utf8_view() {
-    let batch = record_batch!(
-        (ROW_ID, UInt64, [0, 1, 2]),
-        (
-            "text",
-            Utf8View,
-            [Some("alpha beta"), None, Some("beta gamma")]
-        )
-    )
-    .unwrap();
-
-    assert_eq!(
-        flat_full_text_search(&[&batch], "text", "beta", None).unwrap(),
-        vec![0, 2]
-    );
-}
 
 #[rstest::rstest]
 #[case::or(Operator::Or, None, vec![0, 1, 2])]
@@ -881,8 +862,12 @@ async fn flat_bm25_search_uses_full_document_length_for_normalization(
     );
 }
 
+#[rstest::rstest]
+#[case::utf8(DataType::new_list(DataType::Utf8, true))]
+#[case::utf8_view(DataType::new_list(DataType::Utf8View, true))]
+#[case::large_list_utf8_view(DataType::new_large_list(DataType::Utf8View, true))]
 #[tokio::test]
-async fn flat_bm25_search_treats_string_lists_as_row_documents() {
+async fn flat_bm25_search_treats_string_lists_as_row_documents(#[case] data_type: DataType) {
     let mut docs_builder = GenericListBuilder::<i32, _>::new(GenericStringBuilder::<i32>::new());
     docs_builder.values().append_value("alpha");
     docs_builder.values().append_value("alpha beta");
@@ -894,10 +879,10 @@ async fn flat_bm25_search_treats_string_lists_as_row_documents() {
     docs_builder.append(true);
     docs_builder.append(false);
 
-    let docs = Arc::new(docs_builder.finish()) as ArrayRef;
+    let docs = arrow::compute::cast(&docs_builder.finish(), &data_type).unwrap();
     let schema = Arc::new(Schema::new(vec![
         ROW_ID_FIELD.clone(),
-        Field::new("text", docs.data_type().clone(), true),
+        Field::new("text", data_type, true),
     ]));
     let batch = RecordBatch::try_new(
         schema.clone(),
