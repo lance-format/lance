@@ -874,6 +874,27 @@ message MemWalIndexDetails {
    * the index they build on carries another one, or none.
    */
   string dir_id = 13;
+
+  /* Base fragments a MemWAL compaction wrote, each with the SSTable range its
+   * rows came from. A reader may skip such a fragment only while the MemWAL
+   * proves it still serves that exact range; any fragment without an entry is
+   * read as usual. Entries are dropped once every index covers their fragments
+   * or none of them is live.
+   */
+  repeated MemWalFragmentProvenance fragment_provenance = 14;
+}
+
+// The SSTable range one compaction commit folded into `fragment_ids`.
+message MemWalFragmentProvenance {
+  UUID shard_id = 1;
+  // Oldest generation in the source range, and its SSTable directory name
+  // (`{random_hash}_gen_{generation}`), which pins one MemWAL incarnation.
+  uint64 min_generation = 2;
+  string min_sstable_path = 3;
+  // Newest generation in the source range.
+  uint64 max_generation = 4;
+  // Fragments the commit created, every row of which came from the range.
+  repeated uint32 fragment_ids = 5;
 }
 
 // Sharding spec definition.

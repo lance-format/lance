@@ -446,7 +446,7 @@ impl PartialOrd for PlanFileVersion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
-struct MergeInsertParams {
+pub(crate) struct MergeInsertParams {
     // The column(s) to join on
     on: Vec<String>,
     // If true, then update all columns of the old data to the new data when there is a match
@@ -467,6 +467,9 @@ struct MergeInsertParams {
     compacted_sstables: Vec<CompactedSsTable>,
     // The `dir_id` of the MemWAL `compacted_sstables` belongs to.
     mem_wal_dir_id: Option<String>,
+    // The SSTable range this merge's source rows came from, recorded against the
+    // fragments the commit creates.
+    mem_wal_provenance: Option<lance_table::system_index::mem_wal::MemWalFragmentProvenance>,
     // If true, skip auto cleanup during commits. This should be set to true
     // for high frequency writes to improve performance. This is also useful
     // if the writer does not have delete permissions and the clean up would
@@ -1095,6 +1098,24 @@ impl MergeInsertBudget {
 
 /// The transaction a merge insert write node built during execution, if the
 /// node ran to completion.
+/// Carry the merge's MemWAL source range on its transaction, for the commit to
+/// record against the fragments it creates.
+pub(crate) fn tag_mem_wal_provenance(
+    transaction: &mut Transaction,
+    params: &MergeInsertParams,
+) -> Result<()> {
+    let Some(provenance) = params.mem_wal_provenance.as_ref() else {
+        return Ok(());
+    };
+    let encoded = serde_json::to_string(provenance)
+        .map_err(|e| Error::internal(format!("encode MemWAL fragment provenance: {e}")))?;
+    transaction.transaction_properties = Some(std::sync::Arc::new(std::collections::HashMap::from([(
+        lance_table::system_index::mem_wal::MEM_WAL_PROVENANCE_PROPERTY.to_string(),
+        encoded,
+    )])));
+    Ok(())
+}
+
 fn uncommitted_transaction(plan: &dyn ExecutionPlan) -> Option<Transaction> {
     if let Some(full_exec) = plan.downcast_ref::<exec::FullSchemaMergeInsertExec>() {
         full_exec.transaction()

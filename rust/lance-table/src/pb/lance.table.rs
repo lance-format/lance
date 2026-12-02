@@ -1848,6 +1848,33 @@ pub struct MemWalIndexDetails {
     /// the index they build on carries another one, or none.
     #[prost(string, tag = "13")]
     pub dir_id: ::prost::alloc::string::String,
+    /// Base fragments a MemWAL compaction wrote, each with its source SSTable range.
+    #[prost(message, repeated, tag = "14")]
+    pub fragment_provenance: ::prost::alloc::vec::Vec<MemWalFragmentProvenance>,
+}
+/// The SSTable range one compaction commit folded into `fragment_ids`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MemWalFragmentProvenance {
+    #[prost(message, optional, tag = "1")]
+    pub shard_id: ::core::option::Option<Uuid>,
+    #[prost(uint64, tag = "2")]
+    pub min_generation: u64,
+    #[prost(string, tag = "3")]
+    pub min_sstable_path: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "4")]
+    pub max_generation: u64,
+    #[prost(uint32, repeated, tag = "5")]
+    pub fragment_ids: ::prost::alloc::vec::Vec<u32>,
+}
+impl ::prost::Name for MemWalFragmentProvenance {
+    const NAME: &'static str = "MemWalFragmentProvenance";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.MemWalFragmentProvenance".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.MemWalFragmentProvenance".into()
+    }
 }
 impl ::prost::Name for MemWalIndexDetails {
     const NAME: &'static str = "MemWalIndexDetails";

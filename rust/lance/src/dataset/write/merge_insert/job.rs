@@ -2005,7 +2005,8 @@ impl MergeInsertJob {
             .into_inner()
             .unwrap();
 
-        let transaction = Transaction::new(self.dataset.manifest.version, operation, None);
+        let mut transaction = Transaction::new(self.dataset.manifest.version, operation, None);
+        super::tag_mem_wal_provenance(&mut transaction, &self.params)?;
 
         Ok(UncommittedMergeInsert {
             transaction,

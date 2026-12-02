@@ -445,6 +445,63 @@ impl From<pb::ShardingSpec> for ShardingSpec {
     }
 }
 
+/// The SSTable range one MemWAL compaction commit folded into `fragment_ids`.
+///
+/// Lets a reader skip those base fragments while the MemWAL proves it still
+/// serves the whole range: `min_sstable_path` names the oldest SSTable down to
+/// its random hash, so a restored or cloned table, whose MemWAL never wrote
+/// that directory, cannot vouch for it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct MemWalFragmentProvenance {
+    pub shard_id: Uuid,
+    pub min_generation: u64,
+    pub min_sstable_path: String,
+    pub max_generation: u64,
+    pub fragment_ids: Vec<u32>,
+}
+
+impl DeepSizeOf for MemWalFragmentProvenance {
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        self.min_sstable_path.capacity() + self.fragment_ids.capacity() * 4
+    }
+}
+
+impl From<&MemWalFragmentProvenance> for pb::MemWalFragmentProvenance {
+    fn from(p: &MemWalFragmentProvenance) -> Self {
+        Self {
+            shard_id: Some((&p.shard_id).into()),
+            min_generation: p.min_generation,
+            min_sstable_path: p.min_sstable_path.clone(),
+            max_generation: p.max_generation,
+            fragment_ids: p.fragment_ids.clone(),
+        }
+    }
+}
+
+impl TryFrom<pb::MemWalFragmentProvenance> for MemWalFragmentProvenance {
+    type Error = Error;
+
+    fn try_from(p: pb::MemWalFragmentProvenance) -> lance_core::Result<Self> {
+        let shard_id = p
+            .shard_id
+            .as_ref()
+            .map(Uuid::try_from)
+            .ok_or_else(|| Error::invalid_input("Missing shard_id in MemWalFragmentProvenance"))??;
+        Ok(Self {
+            shard_id,
+            min_generation: p.min_generation,
+            min_sstable_path: p.min_sstable_path,
+            max_generation: p.max_generation,
+            fragment_ids: p.fragment_ids,
+        })
+    }
+}
+
+/// Transaction property a MemWAL compaction's merge-insert sets to its source
+/// SSTable range, JSON-encoded [`MemWalFragmentProvenance`] with no fragment
+/// ids. The commit fills them in with the fragments it creates.
+pub const MEM_WAL_PROVENANCE_PROPERTY: &str = "lance.mem_wal.fragment_provenance";
+
 /// Index details for MemWAL Index, stored in IndexMetadata.index_details.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf)]
 pub struct MemWalIndexDetails {
@@ -467,6 +524,8 @@ pub struct MemWalIndexDetails {
     /// the legacy `_mem_wal/`). Minted once per initialization, so unlike the
     /// index UUID, which every rewrite re-mints, it identifies one incarnation.
     pub dir_id: String,
+    /// See [`MemWalFragmentProvenance`].
+    pub fragment_provenance: Vec<MemWalFragmentProvenance>,
 }
 
 impl From<&MemWalIndexDetails> for pb::MemWalIndexDetails {
@@ -486,6 +545,11 @@ impl From<&MemWalIndexDetails> for pb::MemWalIndexDetails {
             index_catchup: details.index_catchup.iter().map(|icp| icp.into()).collect(),
             writer_config_defaults: details.writer_config_defaults.clone(),
             dir_id: details.dir_id.clone(),
+            fragment_provenance: details
+                .fragment_provenance
+                .iter()
+                .map(|p| p.into())
+                .collect(),
         }
     }
 }
@@ -517,6 +581,11 @@ impl TryFrom<pb::MemWalIndexDetails> for MemWalIndexDetails {
                 .collect::<lance_core::Result<_>>()?,
             writer_config_defaults: details.writer_config_defaults,
             dir_id: details.dir_id,
+            fragment_provenance: details
+                .fragment_provenance
+                .into_iter()
+                .map(MemWalFragmentProvenance::try_from)
+                .collect::<lance_core::Result<_>>()?,
         })
     }
 }
@@ -665,6 +734,47 @@ pub fn update_mem_wal_index_compacted_sstables(
     }
 
     // Replaced in place so the index list keeps its order.
+    indices[pos] = new_mem_wal_index_meta(dataset_version, details)?;
+    Ok(())
+}
+
+/// Record that `provenance` produced its `fragment_ids`, and drop entries no
+/// reader can use any more: none of their fragments is live, or every index
+/// covers all of them, so a reader never needs to skip them.
+///
+/// A no-op when the table has no MemWAL index or `provenance` names no
+/// fragment. Losing an entry only costs a reader the skip, so this never fails
+/// a commit over bookkeeping.
+pub fn record_mem_wal_fragment_provenance(
+    indices: &mut [IndexMetadata],
+    dataset_version: u64,
+    provenance: MemWalFragmentProvenance,
+    live_fragments: &HashSet<u32>,
+) -> Result<()> {
+    let Some(pos) = indices.iter().position(|idx| idx.name == MEM_WAL_INDEX_NAME) else {
+        return Ok(());
+    };
+    let mut details = load_mem_wal_index_details(indices[pos].clone())?;
+
+    // Coverage per index name: the union of its segments' bitmaps.
+    let mut coverage: HashMap<&str, roaring::RoaringBitmap> = HashMap::new();
+    for idx in indices.iter().filter(|idx| !crate::system_index::is_system_index(idx)) {
+        let entry = coverage.entry(idx.name.as_str()).or_default();
+        if let Some(bitmap) = idx.fragment_bitmap.as_ref() {
+            *entry |= bitmap;
+        }
+    }
+    let fully_indexed = |id: u32| !coverage.is_empty() && coverage.values().all(|b| b.contains(id));
+
+    if !provenance.fragment_ids.is_empty() {
+        details.fragment_provenance.push(provenance);
+    }
+    details.fragment_provenance.retain(|p| {
+        p.fragment_ids
+            .iter()
+            .any(|id| live_fragments.contains(id) && !fully_indexed(*id))
+    });
+
     indices[pos] = new_mem_wal_index_meta(dataset_version, details)?;
     Ok(())
 }

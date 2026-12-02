@@ -1297,6 +1297,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let inserted_rows_filter_holder = self.inserted_rows_filter.clone();
         let compacted_sstables = self.params.compacted_sstables.clone();
         let mem_wal_dir_id = self.params.mem_wal_dir_id.clone();
+        let mem_wal_params = self.params.clone();
         let source_skipped_duplicates = self.source_skipped_duplicates.clone();
         let source_blob_columns = self.source_blob_columns.clone();
         let created_blob_payloads = self.created_blob_payloads.clone();
@@ -1434,7 +1435,11 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             };
 
             // Step 5: Create and store the transaction
-            let transaction = Transaction::new(dataset.manifest.version, operation, None);
+            let mut transaction = Transaction::new(dataset.manifest.version, operation, None);
+            crate::dataset::write::merge_insert::tag_mem_wal_provenance(
+                &mut transaction,
+                &mem_wal_params,
+            )?;
 
             // Step 6: Store transaction, merge stats, and affected rows for later retrieval
             {
