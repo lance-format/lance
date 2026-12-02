@@ -2050,6 +2050,14 @@ pub struct ReadEstimate {
     pub unknown_bytes: u64,
 }
 
+impl ReadEstimate {
+    /// The decoded bytes the metadata gives, without the unknown bytes'
+    /// placeholder.
+    pub fn known_decoded_bytes(&self) -> u64 {
+        self.decoded_bytes.saturating_sub(self.unknown_bytes)
+    }
+}
+
 impl std::ops::Add for ReadEstimate {
     type Output = Self;
 
@@ -2091,10 +2099,8 @@ impl DecodeEngine {
         leaf_columns(
             &projection.schema.fields,
             &self.options.decoder_config.list_structure,
-            LeafColumn {
-                structure_only: false,
-                row_width: Some(1.0),
-            },
+            false,
+            Some(1.0),
             &mut leaves,
         );
         // 2.0 files with nested fields do not have one column per leaf, so
@@ -2810,37 +2816,41 @@ struct LeafColumn {
     row_width: Option<f64>,
 }
 
-/// Each leaf column of `fields`, in column order. `parent` carries what the
-/// enclosing fields pass down: a list's read mode, and the values per row of
-/// fixed-size lists (as `row_width`).
+/// Each leaf column of `fields`, in column order. The enclosing fields pass
+/// down whether they are read for list structure only, and how many values
+/// of `fields` each row holds, which fixed-size lists multiply and other
+/// lists leave unknown.
 fn leaf_columns(
     fields: &[lance_core::datatypes::Field],
     list_structure: &BTreeMap<i32, ListReadMode>,
-    parent: LeafColumn,
+    structure_only: bool,
+    values_per_row: Option<f64>,
     columns: &mut Vec<LeafColumn>,
 ) {
     for field in fields {
         let data_type = field.data_type();
-        let structure_only = parent.structure_only || list_structure.contains_key(&field.id);
+        let structure_only = structure_only || list_structure.contains_key(&field.id);
         if field.children.is_empty() || field.is_blob() || field.is_packed_struct() {
             let width = (field.children.is_empty() && !field.is_blob())
                 .then(|| fixed_width(&data_type))
                 .flatten();
             columns.push(LeafColumn {
                 structure_only,
-                row_width: parent.row_width.zip(width).map(|(n, width)| n * width),
+                row_width: values_per_row.zip(width).map(|(n, width)| n * width),
             });
         } else {
             let values_per_row = match data_type {
-                DataType::FixedSizeList(_, size) => parent.row_width.map(|n| n * size as f64),
-                DataType::Struct(_) => parent.row_width,
+                DataType::FixedSizeList(_, size) => values_per_row.map(|n| n * size as f64),
+                DataType::Struct(_) => values_per_row,
                 _ => None,
             };
-            let parent = LeafColumn {
+            leaf_columns(
+                &field.children,
+                list_structure,
                 structure_only,
-                row_width: values_per_row,
-            };
-            leaf_columns(&field.children, list_structure, parent, columns);
+                values_per_row,
+                columns,
+            );
         }
     }
 }

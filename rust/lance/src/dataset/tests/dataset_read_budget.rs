@@ -30,7 +30,7 @@ use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::ObjectStoreParams;
-use lance_io::read_budget::QueryId;
+use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::utils::tracking_store::IoStats;
 use rstest::rstest;
 
@@ -357,6 +357,16 @@ pub(super) fn assert_released(dataset: &Dataset) {
     );
 }
 
+/// Waits until at least `count` admissions wait for memory.
+async fn wait_for_waiters(budget: &ReadMemoryBudget, count: usize) {
+    within(30, async {
+        while budget.waiting_readers() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
 /// Waits for spawned reads of dropped streams to wind down and release.
 pub(super) async fn assert_released_eventually(dataset: &Dataset) {
     let budget = dataset.session.read_budget().unwrap();
@@ -547,9 +557,8 @@ async fn test_cancelled_compaction_stops_waiting() {
     let compaction = tokio::spawn(async move {
         compact_files(&mut compacted, CompactionOptions::default(), None).await
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_waiters(&budget, 1).await;
     assert!(!compaction.is_finished(), "compaction read without room");
-    assert!(budget.waiting_readers() > 0);
     compaction.abort();
     let _ = compaction.await;
     // The overdraft is still held, so a waiting read could only have left
@@ -1155,7 +1164,7 @@ async fn test_read_budget_take_blob_payloads_wait() {
         .await;
     other.resize(LIMIT - 128 * 1024);
     let waiting = tokio::spawn(take(dataset.clone()));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_waiters(budget, 1).await;
     assert!(!waiting.is_finished(), "payloads were read without room");
     waiting.abort();
     let _ = waiting.await;

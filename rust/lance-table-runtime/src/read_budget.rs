@@ -178,7 +178,7 @@ impl DecodedSize {
     /// What `estimate` decodes to: the metadata's figure where it knows, and
     /// the learned or assumed ratio for the rest.
     fn expected(&self, estimate: ReadEstimate) -> f64 {
-        known_decoded(estimate) + estimate.unknown_bytes as f64 * self.per_raw()
+        estimate.known_decoded_bytes() as f64 + estimate.unknown_bytes as f64 * self.per_raw()
     }
 
     /// What to reserve for `estimate`'s decoded data. Until a batch is
@@ -189,7 +189,7 @@ impl DecodedSize {
         if self.learned().is_some() {
             return self.expected(estimate).round() as u64;
         }
-        let known = known_decoded(estimate);
+        let known = estimate.known_decoded_bytes() as f64;
         let unknown = estimate.unknown_bytes as f64;
         let room = unit_bytes as f64 - estimate.bytes as f64 - known;
         (known
@@ -211,13 +211,6 @@ impl DecodedSize {
                 Some(next.to_bits())
             });
     }
-}
-
-/// What the metadata knows `estimate` decodes to.
-fn known_decoded(estimate: ReadEstimate) -> f64 {
-    estimate
-        .decoded_bytes
-        .saturating_sub(estimate.unknown_bytes) as f64
 }
 
 /// Holds back a reader's units of unknown decoded size while one of them is
@@ -490,7 +483,7 @@ impl UnitBudget {
                 self.estimate.unknown_bytes
             };
             if unknown_read > 0 {
-                let unknown = (decoded - known_decoded(self.estimate)).max(0.0);
+                let unknown = (decoded - self.estimate.known_decoded_bytes() as f64).max(0.0);
                 self.decoded.learn(unknown / unknown_read as f64);
             }
         }
@@ -534,6 +527,17 @@ mod tests {
             decoded_bytes: known + unknown,
             unknown_bytes: unknown,
         }
+    }
+
+    /// Waits until at least `count` admissions wait for memory.
+    async fn wait_for_waiters(budget: &ReadMemoryBudget, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while budget.waiting_readers() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("admissions did not start waiting");
     }
 
     fn scan_budget() -> (Arc<ReadMemoryBudget>, ScanBudget) {
@@ -603,7 +607,7 @@ mod tests {
         let third = pending.pop().unwrap();
         let second = pending.pop().unwrap();
         let first = pending.pop().unwrap().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_for_waiters(&budget, 2).await;
         assert!(!second.is_finished() && !third.is_finished());
 
         // Measuring the first lets the rest through at the measured size.
@@ -628,17 +632,17 @@ mod tests {
     /// A unit dropped before it is measured lets the next one through.
     #[tokio::test]
     async fn test_start_gate_opens_when_its_unit_is_dropped() {
-        let (_, scan) = scan_budget();
+        let (budget, scan) = scan_budget();
         let unknown = estimate(1000, 0, 1000);
         let first = scan.admission().reserve(10, unknown).await;
         let second = tokio::spawn(scan.admission().reserve(10, unknown));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_for_waiters(&budget, 1).await;
         assert!(!second.is_finished());
         drop(first);
         let second = second.await.unwrap();
         // Still unmeasured: the next unit waits for this one.
         let third = tokio::spawn(scan.admission().reserve(10, unknown));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_for_waiters(&budget, 1).await;
         assert!(!third.is_finished());
         second.observe_decoded(&small_batch());
         third.await.unwrap();

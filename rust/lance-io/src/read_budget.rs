@@ -738,12 +738,27 @@ mod tests {
         Arc::new(ReadMemoryBudget::new(limit))
     }
 
-    /// Asserts that `reserve` is still waiting after a short while.
+    /// Waits until at least `count` admissions wait for memory.
+    async fn wait_for_waiters(budget: &ReadMemoryBudget, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while budget.waiting_readers() < count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("admissions did not start waiting");
+    }
+
+    /// Asserts that `reserve` waits: it is counted as waiting, and still is a
+    /// while later.
     async fn assert_waits(
         admission: Admission,
         bytes: u64,
     ) -> tokio::task::JoinHandle<Reservation> {
+        let budget = admission.reader.0.budget.clone();
+        let waiting = budget.waiting_readers();
         let handle = tokio::spawn(admission.reserve(bytes));
+        wait_for_waiters(&budget, waiting + 1).await;
         tokio::time::sleep(WAIT).await;
         assert!(!handle.is_finished(), "{bytes} bytes should wait");
         handle
@@ -1006,11 +1021,8 @@ mod tests {
             let admission = budget.reader(QueryId::unique()).admission();
             tokio::spawn(admission.reserve_when(move || Some(size.load(Ordering::Relaxed))))
         };
-        tokio::time::sleep(WAIT).await;
-        assert!(
-            !stuck.is_finished(),
-            "the overdraft is held by another query"
-        );
+        // Stuck at its first size, as the overdraft is held by another query.
+        wait_for_waiters(&budget, 1).await;
         // The stuck unit grows past the room the overdraft holder leaves.
         size.store(200, Ordering::Relaxed);
         upstream.resize(850);
@@ -1043,7 +1055,7 @@ mod tests {
             let admission = budget.reader(QueryId::unique()).admission();
             tokio::spawn(admission.reserve_when(move || Some(size.load(Ordering::Relaxed))))
         };
-        tokio::time::sleep(WAIT).await;
+        wait_for_waiters(&budget, 1).await;
         size.store(1500, Ordering::Relaxed);
         holder.resize(300);
         tokio::time::sleep(WAIT).await;
@@ -1102,7 +1114,7 @@ mod tests {
         let cancelled = reader.admission();
         let next = reader.admission();
         let cancelled = tokio::spawn(cancelled.reserve(50));
-        tokio::time::sleep(WAIT).await;
+        wait_for_waiters(&budget, 1).await;
         cancelled.abort();
         let _ = cancelled.await;
         next.reserve(10)
