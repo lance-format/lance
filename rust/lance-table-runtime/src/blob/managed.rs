@@ -13,6 +13,7 @@ use lance_core::{
 use lance_io::stream::SendableRecordBatchStream;
 
 use super::locate::{BlobLocator, StoredBlob};
+use super::read_blob_files;
 use super::{BlobDescriptor, BlobDescriptorArrayBuilder};
 use crate::Table;
 
@@ -251,6 +252,19 @@ pub async fn preserve_managed_descriptors(
         field.metadata().clone(),
     );
     let mut locator = BlobLocator::new(dataset, field_id);
+    // Inline payloads are copied into the output. Read them in one planned
+    // read, which coalesces neighbours, instead of a round trip per row.
+    let mut inline_files = Vec::new();
+    for (row, row_addr) in row_addrs.iter().copied().enumerate() {
+        if let Some(blob @ (StoredBlob::Empty | StoredBlob::Inline { .. })) =
+            StoredBlob::parse(values, row)?
+        {
+            inline_files.push(locator.locate(&blob, row_addr).await?);
+        }
+    }
+    let mut inline_payloads = read_blob_files(inline_files.iter().map(Some))
+        .try_into_stream()
+        .await?;
     for (row, row_addr) in row_addrs.iter().copied().enumerate() {
         let Some(blob) = StoredBlob::parse(values, row)? else {
             builder.push_null()?;
@@ -307,8 +321,14 @@ pub async fn preserve_managed_descriptors(
                 size,
             })?,
             StoredBlob::Empty | StoredBlob::Inline { .. } => {
-                let file = locator.locate(&blob, row_addr).await?;
-                builder.push_inline(file.read().await?)?;
+                let payload = inline_payloads
+                    .try_next()
+                    .await?
+                    .and_then(|payload| payload.data)
+                    .ok_or_else(|| {
+                        Error::internal(format!("inline blob at row {row} has no read payload"))
+                    })?;
+                builder.push_inline(payload)?;
             }
         }
     }

@@ -23,7 +23,7 @@ use lance_table::{
         storage_contract::check_manifest_storage_version,
     },
     io::commit::external_manifest::ExternalManifestCommitHandler,
-    io::commit::{CommitHandler, ManifestLocation, commit_handler_from_url},
+    io::commit::{CommitHandler, ManifestLocation, commit_handler_from_url_and_store},
 };
 #[cfg(feature = "aws")]
 use object_store::aws::AwsCredentialProvider;
@@ -435,8 +435,8 @@ impl TableBuilder {
         // Resolve the commit handler: an explicitly set one wins; otherwise a
         // namespace-managed table builds a manifest store rooted at the resolved
         // table path (the branch a request targets is derived per call from the
-        // base path the handler is handed); otherwise fall back to the default
-        // for the uri. Resolving here (not in load) keeps this pub method
+        // base path the handler is handed); otherwise use the resolved store's
+        // default. Resolving here (not in load) keeps this pub method
         // consistent for every caller.
         let commit_handler: Arc<dyn CommitHandler> =
             if let Some(commit_handler) = self.commit_handler.take() {
@@ -450,7 +450,12 @@ impl TableBuilder {
                     )),
                 })
             } else {
-                commit_handler_from_url(&self.table_uri, &Some(self.options.clone())).await?
+                commit_handler_from_url_and_store(
+                    &self.table_uri,
+                    &Some(self.options.clone()),
+                    &object_store,
+                )
+                .await?
             };
 
         Ok((object_store, base_path, commit_handler))
@@ -804,6 +809,7 @@ mod tests {
     use std::num::NonZero;
 
     use arrow_array::record_batch;
+    use lance_core::cache::LanceCache;
     use lance_core::datatypes::Schema;
     use lance_file::{version::ConcreteFileVersion, versions::v2_1::Writer};
     use lance_table::format::{DataFile, DataStorageFormat, Fragment, IndexMetadata};
@@ -814,9 +820,13 @@ mod tests {
 
     use crate::caches::{IndexMetadataKey, TransactionKey};
     use crate::paths::DATA_DIR;
+    use crate::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 
     use async_trait::async_trait;
-    use lance_io::object_store::StorageOptionsProvider;
+    use lance_io::object_store::providers::memory::MemoryStoreProvider;
+    use lance_io::object_store::{
+        CommitHandlerType, ObjectStoreProvider, ObjectStoreRegistry, StorageOptionsProvider,
+    };
     use lance_table::io::commit::UnsafeCommitHandler;
 
     use super::*;
@@ -1068,6 +1078,88 @@ mod tests {
                     .contains("does not support external or custom commit handlers")
             );
         }
+    }
+
+    #[derive(Debug)]
+    struct CommitPolicyMemoryProvider(Option<CommitHandlerType>);
+
+    #[async_trait]
+    impl ObjectStoreProvider for CommitPolicyMemoryProvider {
+        async fn new_store(&self, uri: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+            MemoryStoreProvider.new_store(uri, params).await
+        }
+
+        fn commit_handler(&self) -> Option<CommitHandlerType> {
+            self.0
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::custom_scheme("custom", Some(CommitHandlerType::Unsafe), "UnsafeCommitHandler")]
+    #[case::file_replacement(
+        "file-object-store",
+        Some(CommitHandlerType::Unsafe),
+        "UnsafeCommitHandler"
+    )]
+    #[case::cos_replacement("cos", None, "ConditionalPutCommitHandler")]
+    #[tokio::test]
+    async fn test_registered_provider_commit_policy(
+        #[case] scheme: &str,
+        #[case] policy: Option<CommitHandlerType>,
+        #[case] expected_handler: &str,
+    ) {
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert(scheme, Arc::new(CommitPolicyMemoryProvider(policy)));
+        let session = Arc::new(TableSession::with_caches(
+            LanceCache::no_cache(),
+            LanceCache::no_cache(),
+            registry,
+        ));
+        let uri = format!("{scheme}://bucket/table");
+        let mut params = WriteParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        };
+        let batch = record_batch!(("id", Int32, [1])).unwrap();
+        let created = InsertBuilder::new(uri.as_str())
+            .with_params(&params)
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        assert_eq!(format!("{:?}", created.commit_handler()), expected_handler);
+
+        let builder = TableBuilder::from_uri(&uri).with_session(session.clone());
+        let reopened = builder.clone().load().await.unwrap();
+        assert_eq!(format!("{:?}", reopened.commit_handler()), expected_handler);
+        assert_eq!(reopened.version_id(), 1);
+
+        let explicit: Arc<dyn CommitHandler> = Arc::new(UnsafeCommitHandler);
+        let table = builder
+            .clone()
+            .with_commit_handler(explicit.clone())
+            .load()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&table.commit_handler(), &explicit));
+
+        params.mode = WriteMode::Append;
+        let append = InsertBuilder::new(reopened)
+            .with_params(&params)
+            .execute_uncommitted(vec![batch])
+            .await
+            .unwrap();
+        let committed = CommitBuilder::new(uri.as_str())
+            .with_session(session)
+            .execute(append)
+            .await
+            .unwrap();
+        assert_eq!(
+            format!("{:?}", committed.commit_handler()),
+            expected_handler
+        );
+        let latest = builder.load().await.unwrap();
+        assert_eq!(latest.version_id(), 2);
+        assert_eq!(latest.count_fragments(), 2);
     }
 
     /// Mock namespace that records the describe request and vends storage

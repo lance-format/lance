@@ -324,11 +324,17 @@ class DatasetOptimizer:
         enable_partition_rebalancing: optional, bool, default None
             Whether vector index partitions may split and join when
             `num_indices_to_merge` is set. None is the same as False.
-            Rebalancing is restricted to the latest `num_indices_to_merge`
-            segments, which are merged with new data even when no partition
-            needs adjustment. With `num_indices_to_merge` unset, partitions are
-            always rebalanced. Cannot be combined with `num_indices_to_merge=0`,
-            `max_rows_per_task` or `max_rows_per_segment`.
+            With a positive `num_indices_to_merge`, rebalancing is restricted
+            to the latest `num_indices_to_merge` segments, which are merged with
+            new data even when no partition needs adjustment. With
+            `num_indices_to_merge=0`, new data is still appended as a delta
+            segment unless a partition of the newest segments that share a
+            model outgrows (or shrinks well below) the index's
+            `target_partition_size`; only then are those segments merged with
+            the new data and every such partition rebalanced. With
+            `num_indices_to_merge` unset, partitions are always rebalanced.
+            Cannot be combined with `max_rows_per_task` or
+            `max_rows_per_segment`.
         index_names: optional, list[str], default None
             The names of the indices to optimize.
             If None, all indices will be optimized.

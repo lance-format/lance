@@ -11,7 +11,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array};
+use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::Field;
 use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
@@ -807,6 +807,21 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     ///
     /// Return `None` if this handle does not expose an IVF layout.
     fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
+    /// Return exact encoded payload bytes in IVF partition order.
+    ///
+    /// Returns `None` if the layout cannot attribute all payload ranges to
+    /// individual partitions. File-wide metadata is excluded.
+    fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
+    /// Stream stored IVF row IDs in the query handle's row-ID domain.
+    ///
+    /// Returns `None` if the index cannot enumerate its stored membership.
+    async fn ivf_row_ids(&self) -> Result<Option<stream::BoxStream<'static, Result<UInt64Array>>>> {
         Ok(None)
     }
 
