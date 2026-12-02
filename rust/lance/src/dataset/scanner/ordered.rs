@@ -517,11 +517,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::key_only(&["ts"], None, 16, 2, None)]
-    #[case::taken_column(&["ts", "v"], None, 16, 2, None)]
-    #[case::limit_not_a_multiple(&["ts"], None, 15, 2, None)]
-    #[case::index_filter(&["ts"], Some("ts >= 5"), 16, 2, None)]
-    #[case::larger_than_a_page(&["ts", "v"], None, 16, 8, Some(4))]
+    #[case::key_only(&["ts"], None, 16, 2, None, ONE_SEGMENT)]
+    #[case::taken_column(&["ts", "v"], None, 16, 2, None, ONE_SEGMENT)]
+    #[case::limit_not_a_multiple(&["ts"], None, 15, 2, None, ONE_SEGMENT)]
+    #[case::index_filter(&["ts"], Some("ts >= 5"), 16, 2, None, ONE_SEGMENT)]
+    #[case::larger_than_a_page(&["ts", "v"], None, 16, 8, Some(4), ONE_SEGMENT)]
+    #[case::key_only_in_segments(&["ts"], None, 16, 2, None, SEGMENT_PER_FRAGMENT)]
+    #[case::taken_column_in_segments(&["ts", "v"], None, 16, 2, None, SEGMENT_PER_FRAGMENT)]
     #[tokio::test]
     async fn test_ordered_read_honors_batch_size(
         #[case] columns: &[&str],
@@ -529,6 +531,7 @@ mod tests {
         #[case] limit: i32,
         #[case] batch_size: usize,
         #[case] page_rows: Option<u64>,
+        #[case] segment_fragments: &[&[u32]],
     ) {
         let keys = Int32Array::from_iter_values((0..48).map(|row| row * 7 % 48));
         let values =
@@ -556,16 +559,7 @@ mod tests {
             range_id: None,
         };
         let index_params = btree().with_params(&page);
-        dataset
-            .create_index(
-                &["ts"],
-                IndexType::BTree,
-                Some(INDEX.into()),
-                &index_params,
-                false,
-            )
-            .await
-            .unwrap();
+        index_segments(&mut dataset, &index_params, segment_fragments).await;
 
         let mut scanner = dataset.scan();
         scanner
@@ -580,8 +574,14 @@ mod tests {
             scanner.filter(filter).unwrap();
         }
         let plan = scanner.explain_plan(false).await.unwrap();
+        let shown_segments = match segment_fragments.len() {
+            1 => String::new(),
+            count => format!(", segments={count}"),
+        };
         assert!(
-            plan.contains("OrderedIndexScan") && !plan.contains("SortExec"),
+            plan.contains(&format!(
+                "OrderedIndexScan: index={INDEX}{shown_segments}, order="
+            )) && !plan.contains("SortExec"),
             "{plan}"
         );
         let batches = scanner
@@ -811,10 +811,20 @@ mod tests {
 
     async fn segmented_dataset(segment_fragments: &[&[u32]]) -> Dataset {
         let mut dataset = write("memory://", WriteParams::default()).await;
+        index_segments(&mut dataset, &btree(), segment_fragments).await;
+        delete(&mut dataset).await;
+        dataset
+    }
+
+    async fn index_segments(
+        dataset: &mut Dataset,
+        params: &ScalarIndexParams,
+        segment_fragments: &[&[u32]],
+    ) {
         let mut segments = Vec::new();
         for fragment_ids in segment_fragments {
             let segment = dataset
-                .create_index_builder(&["ts"], IndexType::BTree, &btree())
+                .create_index_builder(&["ts"], IndexType::BTree, params)
                 .name(INDEX.into())
                 .fragments(fragment_ids.to_vec())
                 .execute_uncommitted()
@@ -826,8 +836,6 @@ mod tests {
             .commit_existing_index_segments(INDEX, "ts", segments)
             .await
             .unwrap();
-        delete(&mut dataset).await;
-        dataset
     }
 
     async fn recommit_segment(dataset: &mut Dataset, segment: IndexMetadata, fragments: &[u32]) {
