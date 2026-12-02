@@ -295,6 +295,19 @@ public class UpdateConfig implements Operation {
       return this;
     }
 
+    /**
+     * Set the metadata updates of fields, keyed by field id.
+     *
+     * <p>A replacing {@link UpdateMap} removes every key it does not restate, so restate the
+     * annotations needed to decode or interpret the values a field already holds: the packed keys
+     * ({@code packed}, {@code lance-encoding:packed}), the blob key ({@code lance-encoding:blob}),
+     * and extension-type metadata ({@code ARROW:extension:name}, {@code ARROW:extension:metadata}),
+     * with their values unchanged. The commit is refused if it changes, adds or drops a packed or
+     * blob key, or the extension name of a Blob v2 field.
+     *
+     * @param fieldMetadataUpdates Map of field id to its metadata update
+     * @return this builder
+     */
     public Builder fieldMetadataUpdates(Map<Integer, UpdateMap> fieldMetadataUpdates) {
       this.fieldMetadataUpdates = fieldMetadataUpdates;
       return this;

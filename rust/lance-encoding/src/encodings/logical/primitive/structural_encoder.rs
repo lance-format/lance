@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, iter, vec};
 
 use arrow_array::cast::AsArray;
@@ -20,6 +21,7 @@ use lance_core::Result;
 use lance_core::datatypes::Field;
 use lance_core::error::Error;
 use lance_core::utils::bit::pad_bytes;
+use lance_core::utils::parse::parse_env_as_bool;
 use lance_core::utils::tokio::spawn_cpu;
 
 use crate::buffer::LanceBuffer;
@@ -111,6 +113,7 @@ pub(super) enum ComplexNullEncoding {
 pub(super) enum DictionaryEncodingPolicy {
     LegacyU16,
     LegacyU32,
+    BoundedU32,
     Planar,
 }
 
@@ -299,12 +302,83 @@ struct SerializedMiniBlockPage {
     metadata: LanceBuffer,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// A rejected candidate may try the existing dictionary builder using at most 4 MiB
+/// of i32 indices, 512 KiB of distinct value bytes and 16K entries. For aligned
+/// inputs the builder's growing value, offset, hash and slot vectors (including
+/// temporary reallocations and per-1024-index statistics) fit in a further 4 MiB.
+/// Four slots bound total incremental builder workspace in one writer process.
+/// The normal encoder, its input and its encoded output have separate lifetimes.
+static ACTIVE_DICT_PROBES: AtomicUsize = AtomicUsize::new(0);
+const MAX_ACTIVE_DICT_PROBES: usize = 4;
+
+#[derive(Debug)]
+pub(super) struct DictProbePermit(&'static AtomicUsize);
+
+impl DictProbePermit {
+    fn acquire(counter: &'static AtomicUsize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                (active < MAX_ACTIVE_DICT_PROBES).then_some(active + 1)
+            })
+            .ok()?;
+        Some(Self(counter))
+    }
+}
+
+impl Drop for DictProbePermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct DictEncodingBudget {
     pub(super) max_dict_entries: u32,
     pub(super) max_encoded_size: usize,
     /// Upper bound on the dictionary's value bytes; see `DICT_MAX_SIZE_META_KEY`.
     pub(super) max_dict_bytes: usize,
+    probe_permit: Option<DictProbePermit>,
+}
+
+impl DictEncodingBudget {
+    fn bounded_probe(mut self, block: &DataBlock) -> Option<Self> {
+        const MAX_ENTRIES: u32 = 16 * 1024;
+        const MAX_VALUE_BYTES: usize = 512 * 1024;
+        const MAX_ROWS: u64 = 1024 * 1024;
+        if block.num_values() > MAX_ROWS {
+            return None;
+        }
+        self.max_dict_bytes = self.max_dict_bytes.min(MAX_VALUE_BYTES);
+        self.max_dict_entries = self.max_dict_entries.min(MAX_ENTRIES);
+        match block {
+            DataBlock::FixedWidth(data) => {
+                let width = usize::try_from(data.bits_per_value / 8).ok()?;
+                if !data.data.as_ptr().addr().is_multiple_of(width) {
+                    return None;
+                }
+                self.max_dict_entries = self
+                    .max_dict_entries
+                    .min((self.max_dict_bytes / width) as u32);
+            }
+            DataBlock::VariableWidth(data) => {
+                let width = usize::from(data.bits_per_offset / 8);
+                // Typed offsets may allocate a full aligned copy. Also bound the
+                // builder's initial allocation of 32 times the longest value.
+                if !data.offsets.as_ptr().addr().is_multiple_of(width)
+                    || data.expect_single_stat::<UInt64Type>(Stat::MaxLength)
+                        > (MAX_VALUE_BYTES / 32) as u64
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        if self.max_dict_entries == 0 {
+            return None;
+        }
+        self.probe_permit = Some(DictProbePermit::acquire(&ACTIVE_DICT_PROBES)?);
+        Some(self)
+    }
 }
 
 pub(super) enum PrimitivePageStructure {
@@ -1897,6 +1971,7 @@ impl PrimitiveStructuralEncoder {
         field: &Field,
         policy: DictionaryEncodingPolicy,
         num_fallback_values: u64,
+        probe_permit: &mut Option<DictProbePermit>,
     ) -> Result<Option<(DataBlock, DataBlock)>> {
         // pcodec encodes repeated values cheaply and compresses far better than a
         // dictionary of float vectors, so an explicit pcodec request wins.
@@ -1963,12 +2038,14 @@ impl PrimitiveStructuralEncoder {
         }
         Ok(
             Self::should_dictionary_encode(data, field, policy).and_then(|budget| {
-                dict::dictionary_encode(
+                let encoded = dict::dictionary_encode(
                     data,
                     budget.max_dict_entries,
                     budget.max_encoded_size,
                     budget.max_dict_bytes,
-                )
+                )?;
+                *probe_permit = budget.probe_permit;
+                Some(encoded)
             }),
         )
     }
@@ -2074,6 +2151,14 @@ impl PrimitiveStructuralEncoder {
             None => DEFAULT_DICT_MAX_SIZE_BYTES,
         };
 
+        let max_dict_entries = u32::try_from(threshold_cardinality.min(i32::MAX as u64)).ok()?;
+        let budget = DictEncodingBudget {
+            max_dict_entries,
+            max_encoded_size,
+            max_dict_bytes,
+            probe_permit: None,
+        };
+
         // A repeated sample can come from either a small dictionary or a high-cardinality
         // page with short runs. Its unique ratio cannot be extrapolated to the whole page.
         // Planar leaves that decision to bounded dictionary construction.
@@ -2088,17 +2173,15 @@ impl PrimitiveStructuralEncoder {
             if dictionary_policy != DictionaryEncodingPolicy::Planar {
                 let projected_cardinality = (sample_unique_ratio * num_values as f64).ceil() as u64;
                 if projected_cardinality > threshold_cardinality {
-                    return None;
+                    return match dictionary_policy {
+                        DictionaryEncodingPolicy::BoundedU32 => budget.bounded_probe(data_block),
+                        _ => None,
+                    };
                 }
             }
         }
 
-        let max_dict_entries = u32::try_from(threshold_cardinality.min(i32::MAX as u64)).ok()?;
-        Some(DictEncodingBudget {
-            max_dict_entries,
-            max_encoded_size,
-            max_dict_bytes,
-        })
+        Some(budget)
     }
 
     /// Samples whether a page looks near-unique before attempting dictionary encoding.
@@ -2700,8 +2783,16 @@ impl PrimitiveStructuralEncoder {
 
         // Try dictionary encoding first if applicable. If encoding aborts, fall back to the
         // preferred structural encoding.
-        let dict_result =
-            Self::try_dictionary_encode(&data_block, &field, dictionary_policy, num_values)?;
+        // Keep a speculative dictionary's slot until its raw indices and values
+        // have passed through the ordinary page encoder.
+        let mut probe_permit = None;
+        let dict_result = Self::try_dictionary_encode(
+            &data_block,
+            &field,
+            dictionary_policy,
+            num_values,
+            &mut probe_permit,
+        )?;
 
         if let Some((indices_data_block, dictionary_data_block)) = dict_result {
             Self::encode_miniblock(
@@ -3063,7 +3154,11 @@ impl PrimitivePageEncodingBehavior for DenseU32PrimitiveEncoding {
             self.compression.clone(),
             MiniblockChunkSize::U32,
             ComplexNullEncoding::CompressedLevels,
-            DictionaryEncodingPolicy::LegacyU32,
+            if parse_env_as_bool("LANCE_ENCODING_BOUNDED_DICT", true) {
+                DictionaryEncodingPolicy::BoundedU32
+            } else {
+                DictionaryEncodingPolicy::LegacyU32
+            },
         )?
         .into())
     }

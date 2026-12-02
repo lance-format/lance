@@ -355,11 +355,14 @@ unsafe fn split_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_p
     #[cfg(target_arch = "aarch64")]
     {
         match bytes_per_value {
-            4 => return aarch64_neon::split_w4(src, dst, num_values),
-            8 => return aarch64_neon::split_w8(src, dst, num_values),
+            4 => aarch64_neon::split_w4(src, dst, num_values),
+            8 => aarch64_neon::split_w8(src, dst, num_values),
             _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
         }
     }
+    // NEON is mandatory on aarch64 and covers every supported width, so the
+    // scalar fallback is unreachable there and must not be compiled.
+    #[cfg(not(target_arch = "aarch64"))]
     match bytes_per_value {
         4 => split_scalar_range::<4>(src, dst, num_values, 0),
         8 => split_scalar_range::<8>(src, dst, num_values, 0),
@@ -390,11 +393,14 @@ unsafe fn unsplit_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes
     #[cfg(target_arch = "aarch64")]
     {
         match bytes_per_value {
-            4 => return aarch64_neon::unsplit_w4(src, dst, num_values),
-            8 => return aarch64_neon::unsplit_w8(src, dst, num_values),
+            4 => aarch64_neon::unsplit_w4(src, dst, num_values),
+            8 => aarch64_neon::unsplit_w8(src, dst, num_values),
             _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
         }
     }
+    // NEON is mandatory on aarch64 and covers every supported width, so the
+    // scalar fallback is unreachable there and must not be compiled.
+    #[cfg(not(target_arch = "aarch64"))]
     match bytes_per_value {
         4 => unsplit_scalar_range::<4>(src, dst, num_values, 0),
         8 => unsplit_scalar_range::<8>(src, dst, num_values, 0),

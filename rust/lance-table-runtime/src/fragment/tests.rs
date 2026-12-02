@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::types::{Int32Type, UInt64Type};
@@ -9,7 +10,9 @@ use arrow_select::concat::concat_batches;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::Schema;
 use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
-use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, Result};
+use lance_core::{
+    Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, Result,
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -21,6 +24,7 @@ use lance_table::io::deletion::write_deletion_file;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 use lance_table::utils::stream::ReadBatchFutStream;
 use object_store::path::Path;
+use rstest::rstest;
 
 use super::{FragReadConfig, resolve_actual_row_ids};
 use crate::Table;
@@ -84,6 +88,113 @@ async fn combine(stream: ReadBatchFutStream) -> Result<RecordBatch> {
 
 fn ids_in(batch: &RecordBatch) -> Vec<Option<i32>> {
     batch["id"].as_primitive::<Int32Type>().iter().collect()
+}
+
+#[rstest]
+#[case::reversed(vec![Range { start: 5, end: 3 }], false)]
+#[case::reversed_after_valid(vec![0..1, Range { start: 5, end: 3 }], false)]
+#[case::past_fragment_end(vec![5..7], false)]
+#[case::start_past_fragment_end(vec![Range { start: 7, end: 5 }], false)]
+#[case::empty_past_fragment_end(vec![7..7], false)]
+#[case::no_ranges(vec![], true)]
+#[case::empty_inside_fragment(vec![2..2], true)]
+#[case::empty_at_fragment_end(vec![6..6], true)]
+#[case::empty_between_ranges(vec![0..2, 2..2, 4..6], true)]
+#[case::physical_end_with_deletions(vec![4..6], true)]
+#[tokio::test]
+async fn read_ranges_validates_before_counting_rows(
+    #[case] ranges: Vec<Range<u64>>,
+    #[case] valid: bool,
+    #[values(false, true)] system_columns_only: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStore::local();
+    let base = Path::from_filesystem_path(dir.path()).unwrap();
+    let batch = record_batch!(("id", Int32, [0, 1, 2, 3, 4, 5])).unwrap();
+    let file = write_file(&store, &base, "first.lance", &batch, FILE_VERSION).await;
+    let second = batch.slice(0, 2);
+    let second_file = write_file(&store, &base, "second.lance", &second, FILE_VERSION).await;
+    let deletion_file = write_deletion_file(
+        &base,
+        0,
+        1,
+        &[1, 3].into_iter().collect::<DeletionVector>(),
+        &store,
+        0,
+    )
+    .await
+    .unwrap();
+    let mut manifest = Manifest::new(
+        Schema::try_from(batch.schema_ref().as_ref()).unwrap(),
+        Arc::new(vec![
+            Fragment {
+                files: vec![file],
+                physical_rows: Some(6),
+                deletion_file,
+                ..Fragment::new(0)
+            },
+            Fragment {
+                files: vec![second_file],
+                physical_rows: Some(2),
+                ..Fragment::new(1)
+            },
+        ]),
+        DataStorageFormat::new(FILE_VERSION),
+        Default::default(),
+    );
+    publish_manifest(&store, &base, &mut manifest).await;
+    let table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
+    let fragment = table.get_fragment(0).unwrap();
+    let projection = if system_columns_only {
+        Schema::default()
+    } else {
+        table.schema().clone()
+    };
+    let reader = fragment
+        .open(
+            &projection,
+            FragReadConfig::default().with_row_address(true),
+        )
+        .await
+        .unwrap();
+    let result = reader.read_ranges(ranges.clone().into(), 2).await;
+    if !valid {
+        let Err(error) = result else {
+            panic!("invalid ranges {ranges:?} were accepted");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("Invalid read params"), "{error}");
+        assert!(error.to_string().contains("fragment 0"), "{error}");
+        assert!(error.to_string().contains("6 addressable rows"), "{error}");
+        return;
+    }
+    let batches = result
+        .unwrap()
+        .buffered(2)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let expected = ranges
+        .iter()
+        .flat_map(|range| range.clone())
+        .filter(|offset| ![1, 3].contains(offset))
+        .collect::<Vec<_>>();
+    let mut actual = Vec::with_capacity(expected.len());
+    for batch in &batches {
+        assert_eq!(batch.num_columns(), if system_columns_only { 1 } else { 2 });
+        let addresses = batch[ROW_ADDR].as_primitive::<UInt64Type>().values();
+        actual.extend(addresses.iter().copied());
+        if !system_columns_only {
+            assert_eq!(
+                ids_in(batch),
+                addresses
+                    .iter()
+                    .map(|offset| Some(*offset as i32))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]
@@ -312,4 +423,218 @@ async fn storage_statistics_require_full_file_metadata() {
         .unwrap();
     let stats = reader.storage_stats().unwrap();
     assert_eq!(stats.len(), 5);
+}
+
+mod open_cache {
+    use std::sync::Arc;
+
+    use lance_core::datatypes::Schema;
+    use lance_file::version::ConcreteFileVersion;
+    use lance_table::format::DataFile;
+    use rstest::rstest;
+
+    use super::super::FileFragment;
+    use super::super::open_cache::FileOpenState;
+    use crate::fragment::FragmentOpenCache;
+    use crate::test_util::test_commit_table;
+
+    fn uncached_open_state(
+        fragment: &FileFragment,
+        data_file: &DataFile,
+        projection: &Schema,
+    ) -> Arc<FileOpenState> {
+        fragment
+            .file_open_state(data_file, Some(projection), None)
+            .unwrap()
+    }
+
+    fn same_open_state(a: &FileOpenState, b: &FileOpenState) -> bool {
+        a.schema_per_file == b.schema_per_file
+            && a.field_id_to_column_idx == b.field_id_to_column_idx
+            && a.physical == b.physical
+    }
+
+    /// `data_file` with its column indices shifted, which makes another layout.
+    fn layout_variant(data_file: &DataFile, shift: i32) -> DataFile {
+        let mut variant = data_file.clone();
+        variant.column_indices = data_file
+            .column_indices
+            .iter()
+            .map(|column_index| column_index + shift)
+            .collect();
+        variant
+    }
+
+    fn with_version(data_file: &DataFile, version: ConcreteFileVersion) -> DataFile {
+        let mut data_file = data_file.clone();
+        (data_file.file_major_version, data_file.file_minor_version) =
+            version.to_data_file_numbers();
+        data_file
+    }
+
+    /// A table, its first fragment and that fragment's first data file.
+    async fn first_file(num_fragments: usize) -> (Arc<crate::Table>, FileFragment, DataFile) {
+        let table = Arc::new(test_commit_table(num_fragments * 10, num_fragments).await);
+        let fragment = FileFragment::new(table.clone(), table.manifest.fragments[0].clone());
+        let data_file = fragment.metadata().files[0].clone();
+        (table, fragment, data_file)
+    }
+
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[tokio::test]
+    async fn test_open_cache_keeps_one_entry_per_layout(#[case] version: ConcreteFileVersion) {
+        let (table, fragment, data_file) = first_file(3).await;
+        let data_file = with_version(&data_file, version);
+        let projection = Arc::new(table.schema().clone());
+        let cache = Arc::new(FragmentOpenCache::new(
+            table.manifest.clone(),
+            projection.clone(),
+        ));
+        let config = Some(cache.as_ref());
+
+        let first = fragment
+            .file_open_state(&data_file, Some(projection.as_ref()), config)
+            .unwrap();
+        let second = fragment
+            .file_open_state(&data_file, Some(projection.as_ref()), config)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first.physical.is_some());
+        assert!(same_open_state(
+            &first,
+            &uncached_open_state(&fragment, &data_file, &projection)
+        ));
+        assert_eq!(cache.num_entries(), 1);
+
+        // Every fragment's file shares the entry, by pointer or by value.
+        let by_value = layout_variant(&data_file, 0);
+        assert!(!Arc::ptr_eq(
+            &by_value.column_indices,
+            &data_file.column_indices
+        ));
+        for state in table
+            .manifest
+            .fragments
+            .iter()
+            .map(|f| FileFragment::new(table.clone(), f.clone()))
+            .map(|f| {
+                let file = with_version(&f.metadata().files[0], version);
+                f.file_open_state(&file, Some(projection.as_ref()), config)
+                    .unwrap()
+            })
+            .chain([fragment
+                .file_open_state(&by_value, Some(projection.as_ref()), config)
+                .unwrap()])
+        {
+            assert!(Arc::ptr_eq(&first, &state));
+        }
+        assert_eq!(cache.num_entries(), 1);
+
+        // Parallel misses on one layout keep the first insert.
+        let a = uncached_open_state(&fragment, &layout_variant(&data_file, 1), &projection);
+        let b = uncached_open_state(&fragment, &layout_variant(&data_file, 1), &projection);
+        assert!(Arc::ptr_eq(&cache.insert(a.clone()), &a));
+        assert!(Arc::ptr_eq(&cache.insert(b), &a));
+        assert_eq!(cache.num_entries(), 2);
+    }
+
+    /// `(0, 3)` and `(2, 0)` both decode as 2.0 but are distinct layouts.
+    #[tokio::test]
+    async fn test_open_cache_keys_on_file_version_numbers() {
+        let (table, fragment, data_file) = first_file(1).await;
+        let data_file = with_version(&data_file, ConcreteFileVersion::V2_0);
+        let projection = Arc::new(table.schema().clone());
+        let cache = Arc::new(FragmentOpenCache::new(
+            table.manifest.clone(),
+            projection.clone(),
+        ));
+        let config = Some(cache.as_ref());
+
+        let mut other_version = data_file.clone();
+        (
+            other_version.file_major_version,
+            other_version.file_minor_version,
+        ) = match (data_file.file_major_version, data_file.file_minor_version) {
+            (0, 3) => (2, 0),
+            _ => (0, 3),
+        };
+        let first = fragment
+            .file_open_state(&data_file, Some(projection.as_ref()), config)
+            .unwrap();
+        let second = fragment
+            .file_open_state(&other_version, Some(projection.as_ref()), config)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.num_entries(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_open_cache_beyond_capacity_computes_uncached() {
+        let (table, fragment, data_file) = first_file(1).await;
+        let projection = Arc::new(table.schema().clone());
+        let cache = Arc::new(FragmentOpenCache::new(
+            table.manifest.clone(),
+            projection.clone(),
+        ));
+        let config = Some(cache.as_ref());
+
+        let num_layouts = FragmentOpenCache::MAX_ENTRIES as i32 + 4;
+        for shift in 0..num_layouts {
+            let variant = layout_variant(&data_file, shift);
+            let state = fragment
+                .file_open_state(&variant, Some(projection.as_ref()), config)
+                .unwrap();
+            assert!(same_open_state(
+                &state,
+                &uncached_open_state(&fragment, &variant, &projection)
+            ));
+        }
+        assert_eq!(cache.num_entries(), FragmentOpenCache::MAX_ENTRIES);
+
+        let overflow = layout_variant(&data_file, num_layouts - 1);
+        let first = fragment
+            .file_open_state(&overflow, Some(projection.as_ref()), config)
+            .unwrap();
+        let second = fragment
+            .file_open_state(&overflow, Some(projection.as_ref()), config)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(same_open_state(&first, &second));
+        assert_eq!(cache.num_entries(), FragmentOpenCache::MAX_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn test_open_cache_ignores_other_projections_and_manifests() {
+        let (table, fragment, data_file) = first_file(1).await;
+        let projection = Arc::new(table.schema().clone());
+        let cache = Arc::new(FragmentOpenCache::new(
+            table.manifest.clone(),
+            projection.clone(),
+        ));
+        let config = Some(cache.as_ref());
+
+        // An equal projection at another address is not the cache's projection.
+        let equal_projection = Arc::new(table.schema().clone());
+        let narrow_projection = Arc::new(table.schema().project(&["a"]).unwrap());
+        for other in [&equal_projection, &narrow_projection] {
+            let state = fragment
+                .file_open_state(&data_file, Some(other.as_ref()), config)
+                .unwrap();
+            assert!(same_open_state(
+                &state,
+                &uncached_open_state(&fragment, &data_file, other)
+            ));
+        }
+        assert_eq!(cache.num_entries(), 0);
+
+        // An equal table with another manifest.
+        let (_, other_fragment, _) = first_file(1).await;
+        other_fragment
+            .file_open_state(&data_file, Some(projection.as_ref()), config)
+            .unwrap();
+        assert_eq!(cache.num_entries(), 0);
+    }
 }
