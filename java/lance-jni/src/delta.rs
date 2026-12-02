@@ -4,7 +4,7 @@
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
 use crate::ffi::JNIEnvExt;
-use crate::transaction::convert_to_java_transaction;
+use crate::transaction::{CommitMetadata, convert_to_java_transaction};
 use crate::{RT, block_on};
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use jni::JNIEnv;
@@ -134,7 +134,7 @@ fn inner_list_transactions<'local>(
 
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
     for tx in txs.into_iter() {
-        let jtx = convert_to_java_transaction(env, tx)?;
+        let jtx = convert_to_java_transaction(env, tx, CommitMetadata::default())?;
         env.call_method(
             &array_list,
             "add",
