@@ -888,6 +888,7 @@ struct PyIndexScanCoverage {
     uncovered_data_bytes: Option<u64>,
     covered_live_row_ratio: Option<f64>,
     overlay_stale_row_slots: u64,
+    missing_live_rows: Option<u64>,
 }
 
 impl From<IndexScanCoverage> for PyIndexScanCoverage {
@@ -901,6 +902,7 @@ impl From<IndexScanCoverage> for PyIndexScanCoverage {
             uncovered_data_bytes: coverage.uncovered_data_bytes,
             covered_live_row_ratio: coverage.covered_live_row_ratio,
             overlay_stale_row_slots: coverage.overlay_stale_row_slots,
+            missing_live_rows: coverage.missing_live_rows,
         }
     }
 }

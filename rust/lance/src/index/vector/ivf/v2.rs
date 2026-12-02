@@ -3847,6 +3847,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         Ok(Some(index))
     }
 
+    async fn ivf_row_ids(&self) -> Result<Option<stream::BoxStream<'static, Result<UInt64Array>>>> {
+        if self.storage.num_partitions() != self.ivf.num_partitions() {
+            return Err(Error::index(format!(
+                "IVF model has {} partitions but vector storage has {}",
+                self.ivf.num_partitions(),
+                self.storage.num_partitions()
+            )));
+        }
+        self.storage.row_id_batches().await.map(Some)
+    }
+
     /// the index type of this vector index.
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {
         (S::name().try_into().unwrap(), Q::quantization_type())

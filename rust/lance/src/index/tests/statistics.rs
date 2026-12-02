@@ -3,6 +3,8 @@
 
 use super::support::*;
 use super::*;
+use crate::dataset::WriteDestination;
+use crate::dataset::transaction::DataOverlayGroup;
 use crate::index::IndexScanStatistics;
 use crate::index::frag_reuse_reader::tests::{
     fixture, install, persist_fixture, prepare_partition,
@@ -10,6 +12,7 @@ use crate::index::frag_reuse_reader::tests::{
 use crate::index::vector::details::vector_index_details;
 use chrono::DateTime;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_core::{ROW_ADDR, utils::address::RowAddress};
 use lance_file::version::LanceFileVersion;
 use lance_index::INDEX_AUXILIARY_FILE_NAME;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType, VectorIndexDetails, VectorMetricType};
@@ -2207,6 +2210,124 @@ fn assert_only_manifest_requests(dataset: &Dataset, requests: &ScanRequests) {
     for (method, path) in requests.iter() {
         assert!(matches!(method.as_str(), "get_opts" | "get_ranges"));
         assert_eq!(path, &dataset.manifest_location().path);
+    }
+}
+
+#[rstest]
+#[case::addresses(false, DistanceType::L2)]
+#[case::stable_ids(true, DistanceType::L2)]
+#[case::cosine_null_element(false, DistanceType::Cosine)]
+#[tokio::test]
+async fn test_index_scan_statistics_missing_live_rows(
+    #[case] stable_ids: bool,
+    #[case] metric: DistanceType,
+) {
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..20).map(|id| match id {
+            10 if metric == DistanceType::Cosine => Some([Some(1.0), None]),
+            11 => None,
+            13 => Some([Some(f32::NAN), Some(1.0)]),
+            _ => Some([Some(id as f32), Some(1.0)]),
+        }),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from_iter_values(0..20)) as _),
+        ("vector", Arc::new(vectors) as _),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 5,
+            enable_stable_row_ids: stable_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::ivf_flat(1, metric);
+    let mut segments = Vec::new();
+    for (indexed, claimed) in [(vec![0, 1], vec![0, 1, 2]), (vec![1], vec![1, 2])] {
+        let mut segment =
+            CreateIndexBuilder::new(&mut dataset, &["vector"], IndexType::IvfFlat, &params)
+                .name("vector_idx".to_owned())
+                .fragments(indexed)
+                .execute_uncommitted()
+                .await
+                .unwrap();
+        segment.fragment_bitmap = Some(claimed.into_iter().collect());
+        segments.push(segment);
+    }
+    dataset.delete("id = 6 OR id = 12").await.unwrap();
+
+    let defaults = IndexScanStatisticsOptions::default();
+    let options = defaults.with_coverage_gaps(true);
+
+    let vector_field = dataset.schema().field("vector").unwrap().id;
+    let schema = dataset.schema().project_by_ids(&[vector_field], true);
+    let mut writer = dataset
+        .get_fragment(2)
+        .unwrap()
+        .write_overlay(&schema)
+        .await
+        .unwrap();
+    let address = u64::from(RowAddress::new_from_parts(2, 4));
+    let overlay = RecordBatch::try_from_iter_with_nullable([
+        (
+            ROW_ADDR,
+            Arc::new(arrow_array::UInt64Array::from(vec![address])) as _,
+            false,
+        ),
+        ("vector", batch["vector"].slice(14, 1), true),
+    ])
+    .unwrap();
+    writer.write_batch(&overlay).await.unwrap();
+    let group = writer.finish().await.unwrap().unwrap();
+    let read_version = dataset.manifest.version;
+    let mut dataset = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset)),
+        Operation::DataOverlay {
+            groups: vec![DataOverlayGroup {
+                fragment_id: 2,
+                overlays: group.overlays,
+            }],
+        },
+        Some(read_version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap();
+    // Both segments hold fragment 1. Neither holds fragment 2, despite
+    // their registered coverage. Install the overlapping manifest last,
+    // since ordinary writes try to repair overlapping coverage.
+    persist_fixture(&mut dataset, segments).await;
+    let (tracked, requests) = observe_scan_requests(&dataset);
+    let baseline = tracked
+        .index_scan_statistics("vector_idx", defaults)
+        .await
+        .unwrap();
+    assert_only_manifest_requests(&tracked, &requests);
+    assert_eq!(baseline.coverage.unwrap().missing_live_rows, None);
+
+    let results = tracked
+        .index_scan_statistics_many(
+            &["vector_idx".to_owned(), "vector_idx".to_owned()],
+            options.with_segment_stats(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    for stats in results {
+        let coverage = stats.coverage.unwrap();
+        assert_eq!(coverage.missing_live_rows, Some(1));
+        assert_eq!(coverage.overlay_stale_row_slots, 1);
+        assert_eq!(coverage.uncovered_fragment_live_rows, Some(5));
+        assert_eq!(coverage.covered_fragment_live_rows, Some(13));
     }
 }
 

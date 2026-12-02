@@ -599,6 +599,7 @@ fn index_scan_options(
     include_fts_stats: bool,
     include_hnsw_stats: bool,
     include_partition_bytes: bool,
+    include_coverage_gaps: bool,
 ) -> IndexScanStatisticsOptions {
     IndexScanStatisticsOptions::default()
         .with_segment_stats(include_segment_stats)
@@ -607,6 +608,7 @@ fn index_scan_options(
         .with_fts_stats(include_fts_stats)
         .with_hnsw_stats(include_hnsw_stats)
         .with_partition_bytes(include_partition_bytes)
+        .with_coverage_gaps(include_coverage_gaps)
 }
 
 fn scan_statistics_error<T>(result: lance::Result<T>) -> PyResult<T> {
@@ -977,7 +979,7 @@ impl Dataset {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (index_name, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false, include_partition_bytes = false))]
+    #[pyo3(signature = (index_name, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false, include_partition_bytes = false, include_coverage_gaps = false))]
     fn index_scan_statistics(
         &self,
         index_name: &str,
@@ -987,6 +989,7 @@ impl Dataset {
         include_fts_stats: bool,
         include_hnsw_stats: bool,
         include_partition_bytes: bool,
+        include_coverage_gaps: bool,
     ) -> PyResult<PyIndexScanStatistics> {
         let options = index_scan_options(
             include_segment_stats,
@@ -995,6 +998,7 @@ impl Dataset {
             include_fts_stats,
             include_hnsw_stats,
             include_partition_bytes,
+            include_coverage_gaps,
         );
         scan_statistics_error(
             rt().block_on(None, self.ds.index_scan_statistics(index_name, options))?,
@@ -1003,7 +1007,7 @@ impl Dataset {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (index_names, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false, include_partition_bytes = false))]
+    #[pyo3(signature = (index_names, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false, include_partition_bytes = false, include_coverage_gaps = false))]
     fn index_scan_statistics_many(
         &self,
         index_names: Vec<String>,
@@ -1013,6 +1017,7 @@ impl Dataset {
         include_fts_stats: bool,
         include_hnsw_stats: bool,
         include_partition_bytes: bool,
+        include_coverage_gaps: bool,
     ) -> PyResult<Vec<PyIndexScanStatistics>> {
         let options = index_scan_options(
             include_segment_stats,
@@ -1021,6 +1026,7 @@ impl Dataset {
             include_fts_stats,
             include_hnsw_stats,
             include_partition_bytes,
+            include_coverage_gaps,
         );
         scan_statistics_error(rt().block_on(
             None,

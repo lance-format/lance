@@ -1937,6 +1937,69 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         self.reader.num_rows()
     }
 
+    /// Read the row-ID column in bounded batches, applying query-time fragment
+    /// reuse translation. Unmapped rows are represented by null IDs.
+    pub async fn row_id_batches(&self) -> Result<stream::BoxStream<'static, Result<UInt64Array>>> {
+        let mut end = 0u64;
+        for (partition, (&offset, &length)) in
+            self.ivf.offsets.iter().zip(&self.ivf.lengths).enumerate()
+        {
+            if offset as u64 != end
+                || u64::from(length) > self.reader.num_rows().saturating_sub(end)
+            {
+                return Err(Error::index(format!(
+                    "IVF partition {partition} starts at {offset} with {length} rows, expected start {end} within {} storage rows",
+                    self.reader.num_rows()
+                )));
+            }
+            end += u64::from(length);
+        }
+        if end != self.reader.num_rows() {
+            return Err(Error::index(format!(
+                "IVF partitions cover {end} of {} storage rows",
+                self.reader.num_rows()
+            )));
+        }
+        let (projection, _) = self.read_projection(&[ROW_ID])?;
+        let batches = self
+            .reader
+            .read_stream_projected(
+                ReadBatchParams::RangeFull,
+                8192,
+                1,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await?;
+        let batch_remapper = self.batch_remapper.clone();
+        let legacy_remapper = self.frag_reuse_index.clone();
+        Ok(batches
+            .and_then(move |batch| {
+                let batch_remapper = batch_remapper.clone();
+                let legacy_remapper = legacy_remapper.clone();
+                async move {
+                    let ids = batch
+                        .column_by_name(ROW_ID)
+                        .and_then(|ids| ids.as_primitive_opt::<UInt64Type>())
+                        .filter(|ids| ids.null_count() == 0)
+                        .ok_or_else(|| {
+                            Error::index("IVF storage requires non-null uint64 row IDs")
+                        })?;
+                    if let Some(remapper) = batch_remapper {
+                        let ids = remap_row_ids_async(remapper.as_ref(), ids.values()).await?;
+                        Ok(UInt64Array::from_iter(ids))
+                    } else if let Some(remapper) = legacy_remapper {
+                        Ok(UInt64Array::from_iter(
+                            ids.values().iter().map(|&id| remapper.remap_row_id(id)),
+                        ))
+                    } else {
+                        Ok(ids.clone())
+                    }
+                }
+            })
+            .boxed())
+    }
+
     pub fn partition_size(&self, part_id: usize) -> usize {
         self.ivf.partition_size(part_id)
     }
