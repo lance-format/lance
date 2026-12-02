@@ -1093,3 +1093,60 @@ fn test_replaced_batches_own_every_column() {
         assert_eq!(copied.as_ref(), original.as_ref());
     }
 }
+
+/// Bytes held by the view data buffers reachable from `array`.
+fn view_data_bytes(array: &dyn Array) -> usize {
+    fn walk(data: &arrow::array::ArrayData) -> usize {
+        let own = match data.data_type() {
+            DataType::Utf8View | DataType::BinaryView => {
+                data.buffers().iter().skip(1).map(|b| b.len()).sum()
+            }
+            _ => 0,
+        };
+        own + data.child_data().iter().map(walk).sum::<usize>()
+    }
+    walk(&array.to_data())
+}
+
+/// Slicing a view column into one-row puts must copy each row's text once,
+/// not the parent's whole data buffer per slice, at the top level and nested
+/// in a struct or a list.
+#[test]
+fn test_view_slices_copy_only_their_rows() {
+    use arrow_array::{ListArray, StringViewArray};
+    use arrow_buffer::OffsetBuffer;
+    const ROWS: usize = 64;
+    const TEXT: usize = 64 * 1024;
+    let text = Arc::new(StringViewArray::from_iter_values(
+        (0..ROWS).map(|i| format!("{i:08}").repeat(TEXT / 8)),
+    )) as ArrayRef;
+    let field = Arc::new(arrow_schema::Field::new("text", DataType::Utf8View, false));
+    let nested: [(&str, ArrayRef); 3] = [
+        ("top level", text.clone()),
+        (
+            "struct",
+            Arc::new(StructArray::from(vec![(field.clone(), text.clone())])),
+        ),
+        (
+            "list",
+            Arc::new(ListArray::new(
+                field,
+                OffsetBuffer::from_lengths(std::iter::repeat_n(1, ROWS)),
+                text,
+                None,
+            )),
+        ),
+    ];
+    for (name, parent) in nested {
+        let copied: usize = (0..ROWS)
+            .map(|i| view_data_bytes(own_array(parent.slice(i, 1).as_ref()).as_ref()))
+            .sum();
+        assert!(copied <= 2 * ROWS * TEXT, "{name}: copied {copied} bytes");
+        for i in [0, ROWS - 1] {
+            assert_eq!(
+                own_array(parent.slice(i, 1).as_ref()).as_ref(),
+                parent.slice(i, 1).as_ref()
+            );
+        }
+    }
+}

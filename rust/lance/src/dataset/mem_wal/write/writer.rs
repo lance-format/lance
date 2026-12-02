@@ -8,9 +8,13 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, RecordBatch,
+    StructArray,
+};
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use lance_arrow::deepcopy::{deep_copy_array, deep_copy_array_sliced};
+use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
 use lance_core::{Error, Result};
@@ -176,29 +180,83 @@ fn own_prepared_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<Re
     Ok(RecordBatch::try_new(prepared.schema(), columns)?)
 }
 
-/// Copy `array`'s rows into new buffers. `MutableArrayData` reuses the data
-/// buffers of view arrays and dictionary values, so arrays containing them are
-/// copied once more, buffer by buffer.
+/// Copy `array`'s rows into new buffers. `MutableArrayData` keeps view arrays
+/// pointing at their source data buffers, so views (also nested) are then
+/// compacted with `gc`, which copies only the bytes each view references.
+/// Dictionary values arrive in their own IPC messages and stay shared.
 fn own_array(array: &dyn Array) -> ArrayRef {
-    let copied = deep_copy_array_sliced(array);
-    if shares_buffers_when_sliced(array.data_type()) {
-        deep_copy_array(copied.as_ref())
-    } else {
-        copied
+    compact_views(deep_copy_array_sliced(array))
+}
+
+fn compact_views(array: ArrayRef) -> ArrayRef {
+    if !contains_views(array.data_type()) {
+        return array;
+    }
+    match array.data_type() {
+        DataType::Utf8View => Arc::new(array.as_string_view().gc()),
+        DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
+        DataType::Struct(_) => {
+            let array = array.as_struct();
+            let columns = array.columns().iter().cloned().map(compact_views).collect();
+            Arc::new(StructArray::new(
+                array.fields().clone(),
+                columns,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::List(field) => {
+            let array = array.as_list::<i32>();
+            let values = compact_views(array.values().clone());
+            Arc::new(ListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let array = array.as_list::<i64>();
+            let values = compact_views(array.values().clone());
+            Arc::new(LargeListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let array = array.as_fixed_size_list();
+            let values = compact_views(array.values().clone());
+            Arc::new(FixedSizeListArray::new(
+                field.clone(),
+                *size,
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::Map(field, ordered) => {
+            let array = array.as_map();
+            let entries = compact_views(Arc::new(array.entries().clone()));
+            Arc::new(MapArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                entries.as_struct().clone(),
+                array.nulls().cloned(),
+                *ordered,
+            ))
+        }
+        _ => array,
     }
 }
 
-/// Whether `MutableArrayData` can hand back buffers of the source for this type.
-fn shares_buffers_when_sliced(data_type: &DataType) -> bool {
+fn contains_views(data_type: &DataType) -> bool {
     match data_type {
-        DataType::Utf8View | DataType::BinaryView | DataType::Dictionary(..) => true,
+        DataType::Utf8View | DataType::BinaryView => true,
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _) => shares_buffers_when_sliced(field.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|field| shares_buffers_when_sliced(field.data_type())),
+        | DataType::Map(field, _) => contains_views(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| contains_views(field.data_type())),
         _ => false,
     }
 }
