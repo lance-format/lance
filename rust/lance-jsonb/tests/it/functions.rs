@@ -362,8 +362,9 @@ fn test_select_by_index_union_is_one_pass() {
     assert_eq!(texts("$[*]".to_string()).len(), 10_000);
     let single_pass = start.elapsed();
 
-    // The union reads 500 jentries; the star pass reads 10,000 — a 20:1 ratio.
-    // Allow 10:1 slack for CI noise; even under heavy load the guard should hold.
+    // skip_to reads each jentry it passes over but does not construct a JsonbItem
+    // or push to the queue, so ~9,500 pushes are saved vs the star pass. In practice
+    // the union runs in roughly one-third of the star-pass time.
     assert!(
         union_elapsed * 2 < single_pass,
         "union {union_elapsed:?} vs one pass {single_pass:?}"
