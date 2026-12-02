@@ -95,38 +95,33 @@ impl ArrayIndex {
     ///
     /// A `HashSet<usize>` containing the indices to select.
     pub(crate) fn to_indices(&self, length: usize) -> HashSet<usize> {
-        let length = length as i32;
+        // `i64` arithmetic avoids overflow for extreme `i32` indices.
+        let length = length as i64;
 
         let mut indices = HashSet::new();
         match self {
             Self::Index(idx) => {
                 let idx = Self::convert_index(idx, length);
-                if idx >= 0 && idx < length {
+                if (0..length).contains(&idx) {
                     indices.insert(idx as usize);
                 }
             }
             Self::Slice((start, end)) => {
-                let start_idx = Self::convert_index(start, length);
-                let end_idx = Self::convert_index(end, length);
-
-                let start_idx = if start_idx < 0 { 0 } else { start_idx as usize };
-                let end_idx = if end_idx >= length {
-                    (length - 1) as usize
-                } else {
-                    end_idx as usize
-                };
+                // Clamp to the array bounds; an empty range selects nothing.
+                let start_idx = Self::convert_index(start, length).max(0);
+                let end_idx = Self::convert_index(end, length).min(length - 1);
                 for idx in start_idx..=end_idx {
-                    indices.insert(idx);
+                    indices.insert(idx as usize);
                 }
             }
         }
         indices
     }
 
-    fn convert_index(index: &Index, length: i32) -> i32 {
+    fn convert_index(index: &Index, length: i64) -> i64 {
         match index {
-            Index::Index(idx) => *idx,
-            Index::LastIndex(idx) => length + *idx - 1,
+            Index::Index(idx) => i64::from(*idx),
+            Index::LastIndex(idx) => length + i64::from(*idx) - 1,
         }
     }
 }
