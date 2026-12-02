@@ -491,6 +491,14 @@ impl Scanner {
     }
 
     fn validate_options(&self) -> Result<()> {
+        if let Some(index_name) = self.fts_index_name()
+            && self.full_text_query.is_none()
+            && !matches!(self.filter.query_filter, Some(QueryFilter::Fts(_)))
+        {
+            return Err(Error::invalid_input(format!(
+                "FTS index_name '{index_name}' requires a full-text query"
+            )));
+        }
         if let Some(query) = &self.nearest {
             query.validate_search_effort()?;
         }

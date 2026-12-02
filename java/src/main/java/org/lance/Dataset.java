@@ -34,6 +34,7 @@ import org.lance.index.OptimizeOptions;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.ipc.DataStatistics;
 import org.lance.ipc.FtsGlobalStatistics;
+import org.lance.ipc.FtsQueryOptions;
 import org.lance.ipc.FullTextQuery;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
@@ -2141,14 +2142,36 @@ public class Dataset implements Closeable {
    * @return opaque, protobuf-encoded global FTS statistics
    */
   public FtsGlobalStatistics getFtsGlobalStatistics(FullTextQuery query) {
+    return getFtsGlobalStatistics(query, FtsQueryOptions.builder().build());
+  }
+
+  /**
+   * Builds global BM25 statistics using the requested logical FTS index. The index must match the
+   * query's single field and document granularity. Statistics cover all its committed segments,
+   * excluding unindexed data, with the same transport contract as {@link
+   * #getFtsGlobalStatistics(FullTextQuery)}.
+   *
+   * <pre>{@code
+   * FtsQueryOptions options = FtsQueryOptions.builder().indexName("text_raw").build();
+   * FtsGlobalStatistics statistics = dataset.getFtsGlobalStatistics(query, options);
+   * }</pre>
+   *
+   * @param query query whose token statistics should be collected
+   * @param options logical FTS index selection; must not be null
+   * @return opaque, protobuf-encoded global FTS statistics
+   */
+  public FtsGlobalStatistics getFtsGlobalStatistics(FullTextQuery query, FtsQueryOptions options) {
     Preconditions.checkNotNull(query, "query must not be null");
+    Preconditions.checkNotNull(options, "options must not be null");
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      return FtsGlobalStatistics.fromBytes(nativeGetFtsGlobalStatistics(query));
+      return FtsGlobalStatistics.fromBytes(
+          nativeGetFtsGlobalStatistics(query, options.getIndexName()));
     }
   }
 
-  private native byte[] nativeGetFtsGlobalStatistics(FullTextQuery query);
+  private native byte[] nativeGetFtsGlobalStatistics(
+      FullTextQuery query, Optional<String> indexName);
 
   /**
    * Describe indices on this dataset filtered by criteria.

@@ -14,6 +14,7 @@ mod aggregate;
 mod builder;
 pub(crate) mod fts;
 mod fts_metadata;
+mod fts_selection;
 mod list_structure;
 mod metadata;
 mod minhash;
@@ -461,6 +462,9 @@ pub struct Scanner {
 
     /// Optional full text search query
     full_text_query: Option<FullTextSearchQuery>,
+
+    /// Logical FTS binding, cached independently of the segments searched by a plan.
+    fts_index_selection: Option<Arc<fts_selection::FtsIndexSelection>>,
 
     /// MinHash similarity search. The scan source is the index lookup and the
     /// output gains a `_distance` column.

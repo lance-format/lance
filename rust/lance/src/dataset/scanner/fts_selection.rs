@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use std::sync::Arc;
+
+use lance_index::IndexCriteria;
+use lance_index::scalar::inverted::DocumentGranularity;
+use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsQuery, fill_fts_query_column};
+use lance_table::format::IndexMetadata;
+use roaring::RoaringBitmap;
+use tokio::sync::OnceCell;
+
+use super::Scanner;
+use crate::index::DatasetIndexExt;
+use crate::index::scalar::inverted::{
+    ResolvedFtsIndex, fts_index_fragment_bitmap, load_segments, resolve_named_fts_index,
+};
+use crate::{Error, Result};
+
+#[derive(Debug)]
+pub(super) struct FtsIndexSelection {
+    name: String,
+    resolved: OnceCell<ResolvedFtsIndex>,
+}
+
+impl Scanner {
+    /// Select one logical FTS index for this scanner's full-text query.
+    ///
+    /// The name applies to either the primary FTS query or an FTS query filter.
+    /// Missing fields and document granularity are inferred from that index;
+    /// explicit fields and granularity must agree. Queries spanning more than
+    /// one indexed field are not supported with a name. Missing or incompatible
+    /// indices fail during planning, including scans that would return no rows.
+    ///
+    /// Empty coverage remains valid: unindexed rows use the selected analyzer.
+    /// Ordinary FTS retrieval honors [`Self::fast_search`]; FTS reranking over
+    /// vector candidates retains its flat execution semantics. Without a name, the first
+    /// compatible index in snapshot metadata order is used, with no preference
+    /// for freshness or coverage. Replacing the query retains this selection.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance_index::scalar::FullTextSearchQuery;
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scanner = dataset.scan();
+    /// scanner.full_text_search(FullTextSearchQuery::new("hello".into()))?;
+    /// scanner.with_fts_index_name("text_fts")?;
+    /// let results = scanner.try_into_batch().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_fts_index_name(&mut self, index_name: impl Into<String>) -> Result<&mut Self> {
+        let index_name = index_name.into();
+        if index_name.is_empty() {
+            return Err(Error::invalid_input("FTS index_name must not be empty"));
+        }
+        self.fts_index_selection = Some(Arc::new(FtsIndexSelection {
+            name: index_name,
+            resolved: OnceCell::new(),
+        }));
+        Ok(self)
+    }
+
+    pub(super) fn fts_index_name(&self) -> Option<&str> {
+        self.fts_index_selection
+            .as_ref()
+            .map(|selection| selection.name.as_str())
+    }
+
+    pub(super) async fn named_fts_index(&self) -> Result<Option<&ResolvedFtsIndex>> {
+        match &self.fts_index_selection {
+            None => Ok(None),
+            Some(selection) => selection
+                .resolved
+                .get_or_try_init(|| resolve_named_fts_index(&self.dataset, &selection.name))
+                .await
+                .map(Some),
+        }
+    }
+
+    pub(super) async fn fts_index_metadata(
+        &self,
+        column: &str,
+        document_granularity: DocumentGranularity,
+    ) -> Result<Option<IndexMetadata>> {
+        if let Some(index) = self.named_fts_index().await? {
+            index.validate_target(&self.dataset, column, document_granularity)?;
+            return Ok(index.segments.first().cloned());
+        }
+        self.dataset
+            .load_scalar_index(
+                IndexCriteria::default()
+                    .for_column(column)
+                    .supports_fts()
+                    .with_fts_document_granularity(document_granularity),
+            )
+            .await
+    }
+
+    pub(super) async fn fts_segments(
+        &self,
+        column: &str,
+        document_granularity: DocumentGranularity,
+    ) -> Result<Option<Vec<IndexMetadata>>> {
+        if let Some(index) = self.named_fts_index().await? {
+            index.validate_target(&self.dataset, column, document_granularity)?;
+            return Ok(Some(index.segments.to_vec()));
+        }
+        load_segments(&self.dataset, column, document_granularity).await
+    }
+
+    pub(super) async fn fts_fragment_bitmap(
+        &self,
+        column: &str,
+        document_granularity: DocumentGranularity,
+    ) -> Result<Option<RoaringBitmap>> {
+        if self.fts_index_selection.is_none() {
+            return fts_index_fragment_bitmap(&self.dataset, column, document_granularity).await;
+        }
+        let Some(segments) = self.fts_segments(column, document_granularity).await? else {
+            return Ok(None);
+        };
+        Ok(segments
+            .iter()
+            .try_fold(RoaringBitmap::new(), |mut coverage, segment| {
+                coverage |= segment.fragment_bitmap.as_ref()?;
+                Some(coverage)
+            }))
+    }
+
+    pub(super) fn bind_named_fts_query(
+        &self,
+        query: &mut FtsQuery,
+        index: &ResolvedFtsIndex,
+    ) -> Result<()> {
+        *query = fill_fts_query_column(
+            query,
+            std::slice::from_ref(&index.field.canonical_path),
+            false,
+        )?;
+        self.bind_named_fts_leaves(query, index)
+    }
+
+    fn bind_named_fts_leaves(&self, query: &mut FtsQuery, index: &ResolvedFtsIndex) -> Result<()> {
+        match query {
+            FtsQuery::Match(query) => {
+                let column = query
+                    .column
+                    .as_deref()
+                    .ok_or_else(|| Error::invalid_input("FTS query requires a column"))?;
+                let granularity = query
+                    .document_granularity
+                    .unwrap_or(index.field.document_granularity);
+                index.validate_target(&self.dataset, column, granularity)?;
+                query.column = Some(index.field.canonical_path.clone());
+                query.document_granularity = Some(granularity);
+            }
+            FtsQuery::Phrase(query) => {
+                let column = query
+                    .column
+                    .as_deref()
+                    .ok_or_else(|| Error::invalid_input("FTS query requires a column"))?;
+                let granularity = query
+                    .document_granularity
+                    .unwrap_or(index.field.document_granularity);
+                index.validate_target(&self.dataset, column, granularity)?;
+                if !index.details.with_position {
+                    return Err(Error::invalid_input(format!(
+                        "FTS index '{}' has no positions required by the phrase query on column '{column}'",
+                        index.segments[0].name
+                    )));
+                }
+                query.column = Some(index.field.canonical_path.clone());
+                query.document_granularity = Some(granularity);
+            }
+            FtsQuery::Boolean(query) => {
+                for child in query
+                    .must
+                    .iter_mut()
+                    .chain(&mut query.should)
+                    .chain(&mut query.must_not)
+                {
+                    self.bind_named_fts_leaves(child, index)?;
+                }
+            }
+            FtsQuery::Boost(query) => {
+                self.bind_named_fts_leaves(&mut query.positive, index)?;
+                self.bind_named_fts_leaves(&mut query.negative, index)?;
+            }
+            FtsQuery::MultiMatch(query) => {
+                for child in &mut query.match_queries {
+                    let column = child
+                        .column
+                        .as_deref()
+                        .ok_or_else(|| Error::invalid_input("FTS query requires a column"))?;
+                    let granularity = child
+                        .document_granularity
+                        .unwrap_or(index.field.document_granularity);
+                    index.validate_target(&self.dataset, column, granularity)?;
+                    child.column = Some(index.field.canonical_path.clone());
+                    child.document_granularity = Some(granularity);
+                }
+            }
+            FtsQuery::CombinedFields(query) => {
+                if query.column_names().len() != 1 {
+                    return Err(Error::invalid_input(format!(
+                        "FTS index '{}' requires one field, but combined_fields targets {} fields",
+                        index.segments[0].name,
+                        query.column_names().len()
+                    )));
+                }
+                for column in query.column_names() {
+                    index.validate_target(&self.dataset, column, DocumentGranularity::Row)?;
+                }
+                *query = CombinedFieldsQuery::try_new(
+                    query.terms().to_owned(),
+                    vec![index.field.canonical_path.clone()],
+                )?
+                .try_with_boosts(query.weighted_columns().map(|(_, weight)| weight).collect())?
+                .with_operator(query.operator());
+            }
+        }
+        Ok(())
+    }
+}

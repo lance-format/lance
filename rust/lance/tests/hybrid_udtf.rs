@@ -135,6 +135,36 @@ async fn query(ctx: &SessionContext, sql: &str) -> RecordBatch {
     arrow_select::concat::concat_batches(&Arc::new(schema), &batches).unwrap()
 }
 
+#[rstest]
+#[case::simple("hybrid_fts", vec![0, 1, 2])]
+#[case::raw("raw_fts", vec![0, 2])]
+#[tokio::test]
+async fn hybrid_fts_index_name(#[case] index_name: &str, #[case] expected: Vec<i32>) {
+    let mut dataset = dataset(false, true).await;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("raw_fts".into()),
+            &InvertedIndexParams::default()
+                .base_tokenizer("raw".into())
+                .stem(false)
+                .remove_stop_words(false),
+            false,
+        )
+        .await
+        .unwrap();
+    let ctx = context(Arc::new(dataset), 2, 2);
+    let sql = format!(
+        "SELECT id FROM {} ORDER BY id",
+        relation(json!({
+            "index_name": index_name, "vector_candidates": 1, "fts_candidates": 3, "limit": 4,
+        }))
+    );
+    let result = query(&ctx, &sql).await;
+    assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &expected);
+}
+
 async fn collect_indexed(
     ctx: &SessionContext,
     plan: Arc<dyn ExecutionPlan>,

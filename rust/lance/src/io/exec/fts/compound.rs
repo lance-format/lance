@@ -65,7 +65,7 @@ use super::query_tokens::{
 use super::segments::{
     open_fts_segments, search_prepared_segments, segments_the_prefilter_may_match,
 };
-use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
+use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
 /// Maximum number of additional kth-score rows retained before exact replay.
 /// One extra probe slot is reserved for the strict lower-score guard.
@@ -96,6 +96,9 @@ const WAND_TIE_COMPLETION_BUDGET: usize = 128;
 ///         exec.prefilter_source().clone(), uuids,
 ///     )
 /// }.with_external_mask(exec.external_mask().cloned());
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
 /// if let Some(scorer) = exec.base_scorer() {
 ///     rebuilt = rebuilt.with_base_scorer(scorer.clone());
 /// }
@@ -137,6 +140,30 @@ pub struct CompoundQueryExec {
 }
 
 impl CompoundQueryExec {
+    /// Pin the logical FTS index without changing the explicit segment scope.
+    ///
+    /// UUID selections are checked against this name when the stream is polled.
+    /// Pre-resolved metadata must agree with the name but remains caller-trusted.
+    /// See [`Self`] for a reconstruction example.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        let index_name = index_name.into();
+        if self.query.columns().len() != 1 {
+            return Err(DataFusionError::Plan(format!(
+                "FTS index_name '{index_name}' requires exactly one field, got {}",
+                self.query.columns().len()
+            )));
+        }
+        self.segment_selection = self.segment_selection.with_index_name(index_name)?;
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for the existing selection rules.
+    /// Preserve it when reconstructing this node; see [`Self`].
+    pub fn index_name(&self) -> Option<&str> {
+        self.segment_selection.index_name()
+    }
+
     pub fn new_with_segments(
         dataset: Arc<Dataset>,
         query: FtsQuery,
@@ -149,7 +176,7 @@ impl CompoundQueryExec {
             query,
             params,
             prefilter_source,
-            FtsSegmentSelection::ExactResolved(Arc::from(segments)),
+            FtsSegmentSelection::exact_resolved(Arc::from(segments)),
         )
     }
 
@@ -504,6 +531,7 @@ pub struct HybridCompoundQueryExec {
     query: FtsQuery,
     params: FtsSearchParams,
     column: String,
+    index_name: Option<String>,
     segments: Arc<[IndexMetadata]>,
     residual_input: Arc<dyn ExecutionPlan>,
     indexed_input: Option<(Arc<dyn ExecutionPlan>, Arc<MemBM25Scorer>)>,
@@ -512,6 +540,36 @@ pub struct HybridCompoundQueryExec {
 }
 
 impl HybridCompoundQueryExec {
+    /// Assert the logical index used by both indexed and residual execution.
+    ///
+    /// The supplied metadata remains the execution scope and must agree with
+    /// this name. Preserve it when rebuilding the node through [`Self::new`].
+    ///
+    /// ```
+    /// # use lance::io::exec::fts::HybridCompoundQueryExec;
+    /// # fn select(exec: HybridCompoundQueryExec) -> datafusion::error::Result<HybridCompoundQueryExec> {
+    /// exec.with_index_name("text_fts")
+    /// # }
+    /// ```
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        let index_name = index_name.into();
+        validate_index_name(&index_name, Some(&self.segments))?;
+        if self.query.columns().len() != 1 {
+            return Err(DataFusionError::Plan(format!(
+                "FTS index_name '{index_name}' requires exactly one field, got {}",
+                self.query.columns().len()
+            )));
+        }
+        self.index_name = Some(index_name);
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` when only metadata selects it.
+    /// Preserve it with [`Self::segments`] during reconstruction.
+    pub fn index_name(&self) -> Option<&str> {
+        self.index_name.as_deref()
+    }
+
     pub fn new(
         dataset: Arc<Dataset>,
         query: FtsQuery,
@@ -525,6 +583,7 @@ impl HybridCompoundQueryExec {
             query,
             params,
             column,
+            index_name: None,
             segments: Arc::from(segments),
             residual_input,
             indexed_input: None,
@@ -608,6 +667,7 @@ impl HybridCompoundQueryExec {
             self.segments.to_vec(),
             self.residual_input.clone(),
         );
+        result.index_name = self.index_name.clone();
         result.indexed_input = Some((input, committed_scorer));
         Ok(result)
     }
@@ -626,11 +686,14 @@ impl HybridCompoundQueryExec {
     /// # use lance_index::scalar::inverted::MemBM25Scorer;
     /// # fn rebuild(exec: &HybridCompoundQueryExec)
     /// #     -> datafusion::error::Result<HybridCompoundQueryExec> {
-    /// let rebuilt = HybridCompoundQueryExec::new(
+    /// let mut rebuilt = HybridCompoundQueryExec::new(
     ///     exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
     ///     exec.column().to_owned(), exec.segments().to_vec(),
     ///     exec.residual_input().clone(),
     /// );
+    /// if let Some(index_name) = exec.index_name() {
+    ///     rebuilt = rebuilt.with_index_name(index_name)?;
+    /// }
     /// match exec.indexed_input() {
     ///     Some((input, scorer)) => rebuilt.with_indexed_input(
     ///         input.clone(), Arc::new(MemBM25Scorer::new(
@@ -704,7 +767,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
         let residual_input = children.pop().ok_or_else(|| {
             DataFusionError::Internal("hybrid compound FTS lost its residual child".to_string())
         })?;
-        let result = Self::new(
+        let mut result = Self::new(
             self.dataset.clone(),
             self.query.clone(),
             self.params.clone(),
@@ -712,6 +775,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
             self.segments.to_vec(),
             residual_input,
         );
+        result.index_name = self.index_name.clone();
         match (indexed_input, &self.indexed_input) {
             (Some(input), Some((_, scorer))) => {
                 Ok(Arc::new(result.with_indexed_input(input, scorer.clone())?))
@@ -1799,7 +1863,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 let dataset = dataset.clone();
                 let metrics = metrics.clone();
                 async move {
-                    let segments = FtsSegmentSelection::ExactResolved(selection.segments)
+                    let segments = FtsSegmentSelection::exact_resolved(selection.segments)
                         .resolve(
                             &dataset,
                             &selection.column,

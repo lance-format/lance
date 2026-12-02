@@ -71,6 +71,7 @@ impl Scanner {
             materialization_style: MaterializationStyle::Heuristic,
             filter: LanceFilter::default(),
             full_text_query: None,
+            fts_index_selection: None,
             minhash_query: None,
             batch_size: None,
             batch_size_bytes: None,
