@@ -56,7 +56,7 @@ use lance_core::{Error, Result};
 pub mod emeans;
 pub mod profile;
 
-use emeans::assign::NearestCentroid;
+use emeans::assign::{CenteredCentroids, DotCentroids, NearestCentroid, assign_rows_dot};
 use emeans::{EMeansParams, train_emeans};
 use profile::{Phase, Work};
 
@@ -549,9 +549,7 @@ fn gemm_membership_and_dist(
 ) -> (Vec<Option<u32>>, Vec<Option<f32>>) {
     let prepared = f32::prepare_centroids(centroids, dimension);
     let num_rows = data.len() / dimension;
-    let chunk_rows = (MEMBERSHIP_CHUNK_BYTES / (dimension * size_of::<f32>()))
-        .min(num_rows.div_ceil(MEMBERSHIP_MIN_TASKS))
-        .max(MEMBERSHIP_MIN_TASK_ROWS);
+    let chunk_rows = membership_task_rows(num_rows, dimension);
     data[..num_rows * dimension]
         .par_chunks(chunk_rows * dimension)
         .flat_map_iter(|vectors| {
@@ -571,8 +569,49 @@ fn gemm_membership_and_dist(
         .unzip()
 }
 
-/// [`KMeansAlgo::membership_of_rows`] for `f32` vectors under L2: every task
-/// scores its rows against all centroids with the tiled GEMM of e-means
+/// [`gemm_membership_and_dist`] under Dot distance, `1 - x.c`: the centroid of
+/// every `f32` vector of `data` that minimizes that distance plus its entry of
+/// `biases` (none when unbalanced), and the unbiased distance to it.
+fn gemm_dot_membership_and_dist(
+    centroids: &[f32],
+    data: &[f32],
+    dimension: usize,
+    biases: Option<Vec<f32>>,
+) -> (Vec<Option<u32>>, Vec<Option<f32>>) {
+    let prepared = DotCentroids::new(centroids, dimension, biases);
+    let num_rows = data.len() / dimension;
+    let chunk_rows = membership_task_rows(num_rows, dimension);
+    data[..num_rows * dimension]
+        .par_chunks(chunk_rows * dimension)
+        // Lloyd iterations of a hierarchy node trained on this thread take
+        // this path too, so it must stay inline there.
+        .with_min_len(job_min_len(1))
+        .flat_map_iter(|vectors| {
+            let _busy = profile::work(Work::Assign);
+            let rows: Vec<usize> = (0..vectors.len() / dimension).collect();
+            let mut assignments = Vec::with_capacity(rows.len());
+            assign_rows_dot(
+                vectors,
+                dimension,
+                centroids,
+                &prepared,
+                &rows,
+                &mut assignments,
+            );
+            assignments.into_iter().map(Option::unzip)
+        })
+        .unzip()
+}
+
+/// Rows per GEMM membership task over `num_rows` rows.
+fn membership_task_rows(num_rows: usize, dimension: usize) -> usize {
+    (MEMBERSHIP_CHUNK_BYTES / (dimension * size_of::<f32>()))
+        .min(num_rows.div_ceil(MEMBERSHIP_MIN_TASKS))
+        .max(MEMBERSHIP_MIN_TASK_ROWS)
+}
+
+/// [`KMeansAlgo::membership_of_rows`] for `f32` vectors under L2 or Dot: every
+/// task scores its rows against all centroids with the tiled GEMM of e-means
 /// assignment, reading the rows in place. Tasks are sequential inside, so the
 /// parallelism comes from the many chunks of a large node and from sibling
 /// nodes, never from rayon jobs per vector.
@@ -581,24 +620,31 @@ fn gemm_membership_of_rows(
     data: &[f32],
     dimension: usize,
     indices: &[usize],
+    is_dot: bool,
 ) -> Vec<Option<u32>> {
-    let prepared = f32::prepare_centroids(centroids, dimension);
-    let chunk_rows = (MEMBERSHIP_CHUNK_BYTES / (dimension * size_of::<f32>()))
-        .min(indices.len().div_ceil(MEMBERSHIP_MIN_TASKS))
-        .max(MEMBERSHIP_MIN_TASK_ROWS);
+    enum Prepared {
+        L2(CenteredCentroids),
+        Dot(DotCentroids),
+    }
+    let prepared = if is_dot {
+        Prepared::Dot(DotCentroids::new(centroids, dimension, None))
+    } else {
+        Prepared::L2(f32::prepare_centroids(centroids, dimension))
+    };
+    let chunk_rows = membership_task_rows(indices.len(), dimension);
     indices
         .par_chunks(chunk_rows)
         .flat_map_iter(|rows| {
             let _busy = profile::work(Work::Assign);
             let mut assignments = Vec::with_capacity(rows.len());
-            f32::assign_rows(
-                data,
-                dimension,
-                centroids,
-                &prepared,
-                rows,
-                &mut assignments,
-            );
+            match &prepared {
+                Prepared::L2(prepared) => {
+                    f32::assign_rows(data, dimension, centroids, prepared, rows, &mut assignments)
+                }
+                Prepared::Dot(prepared) => {
+                    assign_rows_dot(data, dimension, centroids, prepared, rows, &mut assignments)
+                }
+            }
             assignments
                 .into_iter()
                 .map(|assignment| assignment.map(|(centroid, _)| centroid))
@@ -914,6 +960,23 @@ where
         {
             return gemm_membership_and_dist(centroids, data, dimension);
         }
+        // Dot assignment of `f32` vectors, balanced or not, as in Lloyd
+        // training and the IVF shuffle. PQ-sized tables keep the per-vector
+        // kernel, as under L2, and `f16` keeps the AMX path below.
+        if index.is_none()
+            && distance_type == DistanceType::Dot
+            && let (Some(centroids), Some(data)) =
+                (T::as_f32_slice(centroids), T::as_f32_slice(data))
+            && !fits_l2_prepared(centroids.len(), dimension)
+        {
+            let biases = cluster_sizes.map(|sizes| {
+                sizes
+                    .iter()
+                    .map(|size| balance_factor * *size as f32)
+                    .collect()
+            });
+            return gemm_dot_membership_and_dist(centroids, data, dimension, biases);
+        }
         let cluster_and_dists = match index {
             Some(index) => data
                 .par_chunks(dimension)
@@ -1018,8 +1081,16 @@ where
         distance_type: DistanceType,
     ) -> Vec<Option<u32>> {
         match (T::as_f32_slice(centroids), T::as_f32_slice(data)) {
-            (Some(centroids), Some(data)) if distance_type == DistanceType::L2 => {
-                gemm_membership_of_rows(centroids, data, dimension, indices)
+            (Some(centroids), Some(data))
+                if matches!(distance_type, DistanceType::L2 | DistanceType::Dot) =>
+            {
+                gemm_membership_of_rows(
+                    centroids,
+                    data,
+                    dimension,
+                    indices,
+                    distance_type == DistanceType::Dot,
+                )
             }
             _ => gathered_membership_of_rows::<T::Native, Self>(
                 centroids,
@@ -2840,17 +2911,20 @@ mod tests {
         assert!(err.to_string().contains("empty query"), "{err}");
     }
 
-    /// Unbiased flat L2 assignment against a large centroid table, as the IVF
-    /// shuffle runs it, picks the centroid pairwise L2 picks up to rounding on
-    /// exact ties, reports the same distance, and leaves NaN rows unassigned.
+    /// Unbiased flat L2 and Dot assignment against a large centroid table, as
+    /// the IVF shuffle runs it, picks the centroid the pairwise distance picks
+    /// up to rounding on exact ties, reports the same distance, and leaves NaN
+    /// rows unassigned.
     #[rstest]
     #[case::ivf_partitions(2_000, 366, 128)]
     #[case::high_dimension(300, 40, 1024)]
     #[case::large_low_dimension_table(1_000, 4_096, 16)]
-    fn test_flat_l2_gemm_assignment_matches_pairwise(
+    #[case::odd_dimension(777, 129, 33)]
+    fn test_flat_gemm_assignment_matches_pairwise(
         #[case] num_rows: usize,
         #[case] k: usize,
         #[case] dimension: usize,
+        #[values(DistanceType::L2, DistanceType::Dot)] distance_type: DistanceType,
     ) {
         let mut rng = SmallRng::seed_from_u64(5);
         let mut data: Vec<f32> = (0..num_rows * dimension)
@@ -2865,12 +2939,13 @@ mod tests {
             &centroids,
             &data,
             dimension,
-            DistanceType::L2,
+            distance_type,
             0.0,
             None,
             None,
         );
 
+        let distance = distance_type.try_func::<f32>().unwrap();
         assert_eq!(membership.len(), num_rows);
         assert_eq!((membership[1], distances[1]), (None, None));
         for (row, vector) in data
@@ -2880,12 +2955,12 @@ mod tests {
         {
             let pairwise: Vec<f32> = centroids
                 .chunks_exact(dimension)
-                .map(|centroid| l2::l2(vector, centroid))
+                .map(|centroid| distance(vector, centroid))
                 .collect();
             let expected = argmin(pairwise.iter().copied()).unwrap();
             let best = pairwise[expected as usize];
             let chosen = membership[row].unwrap();
-            let tolerance = 1e-4 * best.max(1.0);
+            let tolerance = 1e-4 * best.abs().max(1.0);
             assert!(
                 (pairwise[chosen as usize] - best).abs() <= tolerance,
                 "row {row}: centroid {chosen} at {} is not tied with {expected} at {best}",
@@ -3001,6 +3076,50 @@ mod tests {
         assert_eq!(first_components.len(), NUM_GROUPS);
     }
 
+    /// Balanced Dot assignment, as Lloyd training runs it with a balance
+    /// factor, picks the centroid that minimizes
+    /// `1 - x.c + balance_factor * size` as the per-vector path does, and
+    /// reports the unbiased distance.
+    #[test]
+    fn test_balanced_dot_gemm_assignment_matches_pairwise() {
+        let (num_rows, k, dimension) = (1_500, 100, 48);
+        let mut rng = SmallRng::seed_from_u64(13);
+        let data: Vec<f32> = (0..num_rows * dimension)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let centroids: Vec<f32> = (0..k * dimension)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let cluster_sizes: Vec<usize> = (0..k).map(|_| rng.random_range(0..40)).collect();
+        let balance_factor = 0.02;
+
+        let (membership, distances) = KMeansAlgoFloat::<Float32Type>::compute_membership_and_dist(
+            &centroids,
+            &data,
+            dimension,
+            DistanceType::Dot,
+            balance_factor,
+            Some(&cluster_sizes),
+            None,
+        );
+
+        let mut pairwise = vec![0.0; k];
+        for (row, vector) in data.chunks_exact(dimension).enumerate() {
+            dot_distance_batch_into(vector, &centroids, dimension, &mut pairwise);
+            let (expected, expected_distance) = argmin_value_float_with_bias(
+                pairwise.iter().copied(),
+                Some(
+                    cluster_sizes
+                        .iter()
+                        .map(|size| balance_factor * *size as f32),
+                ),
+            )
+            .unwrap();
+            assert_eq!(membership[row], Some(expected), "row {row}");
+            assert!((distances[row].unwrap() - expected_distance).abs() <= 1e-5);
+        }
+    }
+
     /// With no centroids, flat L2 assignment of vectors too wide for
     /// `L2Prepared`, as a partition split can request, leaves every row
     /// unassigned instead of panicking in the GEMM path.
@@ -3032,12 +3151,14 @@ mod tests {
     // A deep node: rows within 0.001 of each other at 1000 from the origin,
     // where an uncentered expansion rounds by more than their gaps.
     #[case::far_from_origin(3_000, 16, 128, 1000.0, 0.001)]
+    #[case::odd_dimension(1_001, 17, 47, 0.0, 1.0)]
     fn test_gemm_membership_matches_gathered_path(
         #[case] num_rows: usize,
         #[case] k: usize,
         #[case] dimension: usize,
         #[case] offset: f32,
         #[case] spread: f32,
+        #[values(DistanceType::L2, DistanceType::Dot)] distance_type: DistanceType,
     ) {
         let mut rng = SmallRng::seed_from_u64(11);
         let mut data: Vec<f32> = (0..2 * num_rows * dimension)
@@ -3059,30 +3180,36 @@ mod tests {
             &data,
             dimension,
             &indices,
-            DistanceType::L2,
+            distance_type,
         );
         let gathered = gathered_membership_of_rows::<f32, KMeansAlgoFloat<Float32Type>>(
             &centroids,
             &data,
             dimension,
             &indices,
-            DistanceType::L2,
+            distance_type,
         );
 
         assert_eq!(gemm.len(), indices.len());
         assert_eq!(gemm[num_rows - 1], None);
         assert_eq!(gemm, gathered);
         // The gathered path shares the GEMM for wide vectors, so check against
-        // direct L2 as well.
+        // the direct kernel as well.
+        let mut distances = vec![0.0; k];
         let direct: Vec<Option<u32>> = indices
             .iter()
             .map(|&row| {
                 let vector = &data[row * dimension..(row + 1) * dimension];
-                argmin(
-                    centroids
-                        .chunks_exact(dimension)
-                        .map(|centroid| l2::l2(vector, centroid)),
-                )
+                match distance_type {
+                    DistanceType::Dot => {
+                        compute_partition(&centroids, vector, distance_type, &mut distances)
+                    }
+                    _ => argmin(
+                        centroids
+                            .chunks_exact(dimension)
+                            .map(|centroid| l2::l2(vector, centroid)),
+                    ),
+                }
             })
             .collect();
         assert_eq!(gemm, direct);
