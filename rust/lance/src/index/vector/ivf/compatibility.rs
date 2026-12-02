@@ -119,7 +119,9 @@ pub async fn validate_committed_vector_segments(
         Operation::CompositeOperation(composite) => composite
             .iter_actions()
             .filter_map(|action| match action {
-                Action::AddIndexSegment(segment) => Some((segment.name.as_str(), Vec::new())),
+                Action::AddIndexSegment(segment) => {
+                    Some((segment.parts().name.as_str(), Vec::new()))
+                }
                 _ => None,
             })
             .collect(),
