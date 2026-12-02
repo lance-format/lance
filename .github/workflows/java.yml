@@ -178,15 +178,29 @@ jobs:
           ulimit -c unlimited
           report_native_failure() {
             shopt -s nullglob
-            for core in "$core_dir"/core.*; do
+            cores=("$core_dir"/core.*)
+            for core in "${cores[@]}"; do
               gdb -nx -batch "$JAVA_HOME/bin/java" "$core" \
                 -ex 'set print frame-arguments none' \
                 -ex 'info threads' -ex 'p/x $sp' \
                 -ex 'p/x $_siginfo._sifields._sigfault.si_addr' \
-                -ex 'bt 64' || true
+                -ex 'p $_siginfo.si_code' -ex 'x/i $pc' \
+                -ex 'bt 256' || true
               rm -f -- "$core"
             done
             rmdir "$core_dir"
+            if (( ${#cores[@]} )); then
+              ulimit -c 0
+              for stack in default 2m; do
+                (
+                  if [[ "$stack" != default ]]; then
+                    export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Xss$stack"
+                  fi
+                  mvn -B -o -Dskip.build.jni=true -Dtest=OptimizeIndicesTest surefire:test
+                ) && result=0 || result=$?
+                echo "OptimizeIndicesTest stack=$stack Maven exit=$result"
+              done
+            fi
           }
           trap report_native_failure EXIT
           # spotless is also bound into the build lifecycle, so on Java 25 the
