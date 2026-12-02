@@ -89,8 +89,11 @@ fn bench_ivf_pq_index(c: &mut Criterion) {
                 let params =
                     VectorIndexParams::ivf_pq(ivf_partition, 8, pq, MetricType::Cosine, 50);
 
+                // Each build replaces the previous one, so it must start from
+                // the latest version or its commit conflicts with that build.
+                let mut dataset = dataset.clone();
+                dataset.checkout_latest().await.unwrap();
                 dataset
-                    .clone()
                     .create_index(
                         vec!["vector"].as_slice(),
                         IndexType::Vector,
@@ -110,8 +113,35 @@ fn bench_ivf_pq_index(c: &mut Criterion) {
             b.to_async(&rt).iter(|| async {
                 let params = VectorIndexParams::ivf_pq(ivf_partition, 8, pq, MetricType::L2, 50);
 
+                // Each build replaces the previous one, so it must start from
+                // the latest version or its commit conflicts with that build.
+                let mut dataset = dataset.clone();
+                dataset.checkout_latest().await.unwrap();
                 dataset
-                    .clone()
+                    .create_index(
+                        vec!["vector"].as_slice(),
+                        IndexType::Vector,
+                        None,
+                        &params,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            });
+        },
+    );
+
+    c.bench_function(
+        format!("CreateIVF{},PQ{}(d={},metric=dot)", ivf_partition, pq, DIM).as_str(),
+        |b| {
+            b.to_async(&rt).iter(|| async {
+                let params = VectorIndexParams::ivf_pq(ivf_partition, 8, pq, MetricType::Dot, 50);
+
+                // Each build replaces the previous one, so it must start from
+                // the latest version or its commit conflicts with that build.
+                let mut dataset = dataset.clone();
+                dataset.checkout_latest().await.unwrap();
+                dataset
                     .create_index(
                         vec!["vector"].as_slice(),
                         IndexType::Vector,

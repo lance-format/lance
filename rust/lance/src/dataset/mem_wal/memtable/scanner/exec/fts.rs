@@ -8,7 +8,7 @@ use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use arrow_array::builder::{ListBuilder, UInt32Builder};
-use arrow_array::{BooleanArray, Float32Array, RecordBatch, UInt32Array, UInt64Array};
+use arrow_array::{BooleanArray, Float32Array, RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::common::stats::Precision;
@@ -26,6 +26,7 @@ use datafusion::physical_plan::{
 };
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExprRef};
 use futures::stream::{self, StreamExt};
+use lance_arrow::interleave_batches;
 use lance_core::{Error, Result};
 use lance_index::scalar::inverted::DOC_INDEX_FIELD;
 
@@ -334,66 +335,44 @@ impl FtsIndexExec {
             return Ok(vec![]);
         }
 
-        // Process each result in order to preserve sorting
-        let mut all_rows: Vec<u32> = Vec::with_capacity(results.len());
-        let mut all_scores: Vec<f32> = Vec::with_capacity(results.len());
-        let mut all_row_positions: Vec<u64> = Vec::with_capacity(results.len());
-        let mut all_doc_indices: Vec<Option<Vec<u32>>> = Vec::with_capacity(results.len());
-        let mut all_columns: Vec<Vec<Arc<dyn arrow_array::Array>>> = Vec::new();
-        let mut scan_batches = HashMap::<usize, RecordBatch>::new();
+        let mut row_indices = Vec::with_capacity(results.len());
+        let mut all_scores = Vec::with_capacity(results.len());
+        let mut all_row_positions = Vec::with_capacity(results.len());
+        let mut all_doc_indices = Vec::with_capacity(results.len());
+        let mut batch_indices = HashMap::new();
+        let mut scan_batches = Vec::new();
 
-        // Initialize column vectors based on first batch's schema
-        let first_batch = self.batch_store.get(0);
-        if let Some(stored) = first_batch {
-            for _ in 0..stored.data.num_columns() {
-                all_columns.push(Vec::with_capacity(results.len()));
-            }
-        }
-
+        // Keep a coordinate for every hit, including distinct element documents
+        // at the same row address. Interleave gathers the columns in hit order.
         for (pos, doc_index, score) in results {
-            let pos = *pos;
-            let score = *score;
-            if let Some(batch_range) = self.find_batch(pos as usize)
+            if let Some(batch_range) = self.find_batch(*pos as usize)
                 && let Some(stored) = self.batch_store.get(batch_range.batch_id)
             {
-                let data = match scan_batches.entry(batch_range.batch_id) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(scan_record_batch(&stored.data)?),
-                };
-                let row_in_batch = (pos as usize - batch_range.start) as u32;
-                let indices = UInt32Array::from(vec![row_in_batch]);
-
-                // Take each column value
-                for (col_idx, col) in data.columns().iter().enumerate() {
-                    let taken = arrow_select::take::take(col.as_ref(), &indices, None).unwrap();
-                    if all_columns.len() <= col_idx {
-                        all_columns.push(Vec::new());
+                let batch_index = match batch_indices.entry(batch_range.batch_id) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let batch_index = scan_batches.len();
+                        scan_batches.push(scan_record_batch(&stored.data)?);
+                        *entry.insert(batch_index)
                     }
-                    all_columns[col_idx].push(taken);
-                }
-
-                all_rows.push(row_in_batch);
-                all_scores.push(score);
-                all_row_positions.push(pos);
+                };
+                row_indices.push((batch_index, *pos as usize - batch_range.start));
+                all_scores.push(*score);
+                all_row_positions.push(*pos);
                 all_doc_indices.push(doc_index.clone());
             }
         }
 
-        if all_scores.is_empty() {
+        let Some(first) = scan_batches.first() else {
             return Ok(vec![]);
-        }
-
-        // Concatenate all column arrays
-        let mut final_columns: Vec<Arc<dyn arrow_array::Array>> = Vec::new();
-
-        for col_arrays in &all_columns {
-            if !col_arrays.is_empty() {
-                let refs: Vec<&dyn arrow_array::Array> =
-                    col_arrays.iter().map(|a| a.as_ref()).collect();
-                let concatenated = arrow_select::concat::concat(&refs)?;
-                final_columns.push(concatenated);
-            }
-        }
+        };
+        let final_columns = if first.num_columns() == 0 {
+            Vec::new()
+        } else {
+            interleave_batches(&scan_batches, &row_indices)?
+                .columns()
+                .to_vec()
+        };
 
         // Prefilter: evaluate the predicate against the full-schema hits and drop
         // non-matching rows before applying the query limit and projection (a
@@ -402,11 +381,11 @@ impl FtsIndexExec {
         // this remains an exact prefilter, not a lossy post-filter.
         let (final_columns, all_scores, all_row_positions, all_doc_indices) =
             if let Some(ref predicate) = self.filter {
-                let Some(first) = self.batch_store.get(0) else {
-                    return Ok(vec![]);
-                };
-                let data_batch =
-                    RecordBatch::try_new(scan_record_batch(&first.data)?.schema(), final_columns)?;
+                let data_batch = RecordBatch::try_new_with_options(
+                    first.schema(),
+                    final_columns,
+                    &RecordBatchOptions::new().with_row_count(Some(row_indices.len())),
+                )?;
                 let mask = predicate
                     .evaluate(&data_batch)?
                     .into_array(data_batch.num_rows())?;
@@ -767,8 +746,9 @@ mod tests {
     use super::*;
     use arrow::array::AsArray;
     use arrow_array::builder::{ListBuilder, StringBuilder};
-    use arrow_array::{Array, Int32Array, StringArray};
+    use arrow_array::{Array, Int32Array, StringArray, record_batch};
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion::physical_expr::expressions::Column;
     use futures::TryStreamExt;
     use lance_index::scalar::InvertedIndexParams;
     use lance_index::scalar::inverted::{DOC_INDEX_COL, DocumentGranularity};
@@ -887,6 +867,84 @@ mod tests {
         }
         hits.sort_unstable();
         assert_eq!(hits, vec![(0, 0), (0, 1), (1, 0)]);
+    }
+
+    #[test]
+    fn materialize_ranked_element_hits_across_batches() {
+        let first = record_batch!(
+            ("id", Int32, [1, 2, 3]),
+            ("text", Utf8, ["old", "two elements", "null predicate"]),
+            ("keep", Boolean, [Some(true), Some(true), None])
+        )
+        .unwrap();
+        let second = record_batch!(
+            ("id", Int32, [1, 4, 5]),
+            ("text", Utf8, ["newest", "below limit", "discard"]),
+            ("keep", Boolean, [Some(true), Some(true), Some(false)])
+        )
+        .unwrap();
+        let schema = Arc::new(first.schema().project(&[0, 1]).unwrap());
+        let batch_store = Arc::new(BatchStore::with_capacity(10));
+        batch_store.append(first).unwrap();
+        batch_store.append(second).unwrap();
+
+        let mut indexes = IndexStore::new();
+        indexes
+            .add_fts_with_params(
+                "text_idx".to_string(),
+                1,
+                "text".to_string(),
+                InvertedIndexParams::default()
+                    .document_granularity(DocumentGranularity::ListElement),
+            )
+            .unwrap();
+
+        let mut query = FtsQuery::match_query("text", "query")
+            .with_document_granularity(DocumentGranularity::ListElement);
+        query.limit = Some(3);
+        let exec = FtsIndexExec::new(
+            batch_store,
+            Arc::new(indexes),
+            query,
+            2,
+            Some(vec![0, 1]),
+            schema,
+            false,
+        )
+        .unwrap()
+        .with_filter(Some(Arc::new(Column::new("keep", 2))))
+        .with_pk_columns(Some(vec!["id".to_string()]));
+        let hits = [
+            (5, Some(vec![0]), 10.0),
+            (0, Some(vec![0]), 9.0),
+            (1, Some(vec![1]), 8.0),
+            (2, Some(vec![0]), 7.0),
+            (3, Some(vec![0]), 6.0),
+            (1, Some(vec![0]), 6.0),
+            (4, Some(vec![0]), 4.0),
+        ];
+
+        let batches = exec.materialize_rows_sorted(&hits).unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        let ids = batch["id"].as_primitive::<arrow::datatypes::Int32Type>();
+        let scores = batch[SCORE_COLUMN].as_primitive::<arrow::datatypes::Float32Type>();
+        let coordinates = batch[DOC_INDEX_COL].as_list::<i32>();
+        let docs: Vec<_> = (0..batch.num_rows())
+            .map(|row| {
+                coordinates
+                    .value(row)
+                    .as_primitive::<arrow::datatypes::UInt32Type>()
+                    .value(0)
+            })
+            .collect();
+        assert_eq!(ids.values(), &[2, 1, 2]);
+        assert_eq!(scores.values(), &[8.0, 6.0, 6.0]);
+        assert_eq!(docs, vec![1, 0, 0]);
+        let text = batch["text"].as_string::<i32>();
+        assert_eq!(text.value(0), "two elements");
+        assert_eq!(text.value(1), "newest");
+        assert_eq!(text.value(2), "two elements");
     }
 
     #[tokio::test]
