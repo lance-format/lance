@@ -3901,7 +3901,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_page_metadata_spill_many_columns() {
-        // Many columns forces small per-column buffer limits, exercising mid-write flushing.
         let batches = make_batches(10, 500, 100);
         let baseline = write_and_read_batches(&batches, None).await;
         let (spill_path, spill_store) = spill_config();

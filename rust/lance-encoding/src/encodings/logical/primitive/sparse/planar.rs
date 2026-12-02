@@ -300,6 +300,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
             &ctx.field,
             DictionaryEncodingPolicy::Planar,
             num_fallback_values,
+            &mut None,
         )?
     } else {
         None

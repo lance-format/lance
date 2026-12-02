@@ -10,15 +10,18 @@ use std::{
 use arrow_array::types::Int32Type;
 use arrow_array::{Int32Array, Int64Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use futures::future::join_all;
+use futures::future::{BoxFuture, join_all};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::Error;
 use lance_core::datatypes::{Field, LANCE_UNENFORCED_PRIMARY_KEY, Schema};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+use lance_index::scalar::ScalarIndexParams;
 use lance_index::{IndexType, metrics::NoOpMetricsCollector};
+use lance_io::object_writer::WriteResult;
 use lance_linalg::distance::MetricType;
 use lance_table::format::{IndexMetadata, pb};
+use lance_table::io::commit::write_manifest_file_to_path;
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitLease, CommitLock, ManifestWriter, RenameCommitHandler,
     UnsafeCommitHandler, commit_handler_from_url,
@@ -1082,7 +1085,6 @@ async fn test_roundtrip_transaction_file() {
         &object_store,
         &base_path,
         &pb::Transaction::try_from(&transaction).unwrap(),
-        None,
     )
     .await
     .unwrap();
@@ -2672,4 +2674,281 @@ async fn test_commit_manifests_match_fresh_encoding() {
     assert_committed_manifest_matches(&dataset).await;
 
     assert_eq!(dataset.count_rows(None).await.unwrap(), 24);
+}
+/// Cleanup must re-read the latest manifest and keep a directory it
+/// references, even when the caller claims the directory was minted by
+/// the failed call.
+#[tokio::test]
+async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
+    let tmp = TempStrDir::default();
+    let uri = tmp.as_str();
+    let schema = simple_schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(simple_batch(&schema, vec![1, 2, 3]))], schema),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["x"],
+            IndexType::Scalar,
+            Some("x_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let index = dataset.load_index_by_name("x_idx").await.unwrap().unwrap();
+    let index_dir = dataset.indices_dir().join(index.uuid.to_string());
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .read_dir(index_dir.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![index],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let error = commit_transaction(
+        &dataset,
+        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.commit_handler.as_ref(),
+        &transaction,
+        CommitTransactionOptions::new(
+            &Default::default(),
+            &Default::default(),
+            dataset.table_state.manifest_location.naming_scheme,
+        )
+        .with_expected_latest_version(transaction.read_version + 1)
+        .with_reclaim_on_loss(ReclaimOnLoss::MintedIndexDirs),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the transaction read version")
+    );
+
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .read_dir(index_dir)
+            .await
+            .unwrap()
+            .is_empty(),
+        "an index directory referenced by the latest manifest must survive cleanup"
+    );
+}
+
+#[derive(Debug)]
+struct ConflictOnFailedWrite;
+
+#[async_trait::async_trait]
+impl CommitLock for ConflictOnFailedWrite {
+    type Lease = Self;
+
+    async fn lock(&self, _: u64) -> std::result::Result<Self::Lease, CommitError> {
+        Ok(Self)
+    }
+}
+
+#[async_trait::async_trait]
+impl CommitLease for ConflictOnFailedWrite {
+    async fn release(&self, success: bool) -> std::result::Result<(), CommitError> {
+        assert!(!success);
+        Err(CommitError::CommitConflict)
+    }
+}
+
+fn delayed_manifest_path(path: &Path) -> Path {
+    Path::from(format!("{path}.delayed-test"))
+}
+
+#[derive(Debug)]
+struct LockWithDelayedManifestWrite;
+
+#[async_trait::async_trait]
+impl CommitHandler for LockWithDelayedManifestWrite {
+    fn is_version_not_found_definitive(&self) -> bool {
+        ConflictOnFailedWrite.is_version_not_found_definitive()
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        _: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        fn time_out_manifest_write<'a>(
+            store: &'a ObjectStore,
+            manifest: &'a mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            path: &'a Path,
+            transaction: Option<lance_table::format::Transaction>,
+        ) -> BoxFuture<'a, Result<WriteResult>> {
+            Box::pin(async move {
+                write_manifest_file_to_path(
+                    store,
+                    manifest,
+                    indices,
+                    &delayed_manifest_path(path),
+                    transaction,
+                )
+                .await
+                .unwrap();
+                Err(Error::io("simulated manifest write timeout"))
+            })
+        }
+
+        ConflictOnFailedWrite
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                time_out_manifest_write,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+#[rstest::rstest]
+#[case::foreign(false)]
+#[case::late_lock_write(true)]
+#[tokio::test]
+async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
+    let tmp = TempStrDir::default();
+    let uri = tmp.as_str();
+    let schema = simple_schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(simple_batch(&schema, vec![1, 2, 3]))], schema),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let segment = dataset
+        .create_index_builder(&["x"], IndexType::Scalar, &ScalarIndexParams::default())
+        .name("x_idx".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let index_dir = dataset.indices_dir().join(segment.uuid.to_string());
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .read_dir(index_dir.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let target_version = dataset.manifest.version + 1;
+    let target = dataset
+        .table_state
+        .manifest_location
+        .naming_scheme
+        .manifest_path(&dataset.table_state.base, target_version);
+    let handler: Arc<dyn CommitHandler> = if late_write {
+        Arc::new(LockWithDelayedManifestWrite)
+    } else {
+        let mut foreign_manifest = dataset.manifest.as_ref().clone();
+        foreign_manifest.version = target_version;
+        let foreign_transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::ReserveFragments { num_fragments: 1 },
+            None,
+        );
+        inject_foreign_commit_handler(foreign_manifest, &foreign_transaction)
+    };
+
+    let transaction = Transaction::new(
+        segment.dataset_version,
+        Operation::CreateIndex {
+            new_indices: vec![segment],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    let commit_config = CommitConfig {
+        num_retries: 1,
+        ..Default::default()
+    };
+    let error = commit_transaction(
+        &dataset,
+        dataset.table_state.object_store.as_ref(),
+        handler.as_ref(),
+        &transaction,
+        CommitTransactionOptions::new(
+            &Default::default(),
+            &commit_config,
+            dataset.table_state.manifest_location.naming_scheme,
+        )
+        .with_retry_timeout(DEFAULT_COMMIT_RETRY_TIMEOUT)
+        .with_reclaim_on_loss(ReclaimOnLoss::MintedIndexDirs),
+    )
+    .await
+    .expect_err("a commit that lost the version must fail");
+    assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
+
+    if late_write {
+        assert_eq!(
+            Dataset::open(uri).await.unwrap().version().version,
+            dataset.version().version
+        );
+        assert!(
+            !dataset
+                .table_state
+                .object_store
+                .read_dir(index_dir)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the timed-out manifest write must keep its index directory"
+        );
+        dataset
+            .table_state
+            .object_store
+            .rename_if_not_exists(&delayed_manifest_path(&target), &target)
+            .await
+            .unwrap();
+        let latest = Dataset::open(uri).await.unwrap();
+        assert_eq!(latest.version().version, dataset.version().version + 1);
+        let mut scan = latest.scan();
+        scan.filter("x = 2").unwrap().use_scalar_index(true);
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
+    } else {
+        assert!(
+            dataset
+                .table_state
+                .object_store
+                .read_dir(index_dir)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the index directory of a verified-foreign attempt must be reclaimed"
+        );
+    }
 }

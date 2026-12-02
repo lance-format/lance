@@ -64,6 +64,11 @@ class DatasetOptimizer:
         not be compacted because the fragments it is adjacent to do not need
         compaction.
 
+        The dataset moves to the new version once the compaction commits. If
+        another thread is using the dataset at that moment, it stays at its
+        previous version and a warning is logged; call ``checkout_latest()``
+        after that thread finishes to see the compacted fragments.
+
         Default values for these options can be stored in the dataset manifest
         config using keys prefixed with ``lance.compaction.``. For example,
         setting the config key ``lance.compaction.target_rows_per_fragment`` to
@@ -195,7 +200,9 @@ class DatasetOptimizer:
             ``max_data_files_per_fragment``, as an argument or from the table
             config, and refuses the ``"force_binary_copy"`` mode. A run that
             does both commits the rewrites and the repacks separately; if the
-            repack commit fails, the dataset is left at the rewrite's version.
+            repack commit fails, the rewrites stay committed and the dataset is
+            left at their version, or at its previous version if another thread
+            is using it then.
         data_cache_bytes: int, optional
             Total budget in bytes for buffering column data in each output
             file writer during re-encoding. Divided evenly among cache-owning
@@ -286,6 +293,7 @@ class DatasetOptimizer:
         self,
         *,
         num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: Optional[bool] = None,
         index_names: Optional[list[str]] = None,
         retrain: Optional[bool] = None,
         max_rows_per_task: Optional[int] = None,
@@ -299,16 +307,34 @@ class DatasetOptimizer:
         an expensive unindexed search on the new data.  As the amount of new
         unindexed data grows this can have an impact on search latency.
         This function will add the new data to existing indexes, restoring the
-        performance. By default, this function does not retrain the index, it only
-        assigns the new data to existing partitions. This means an update is much
-        quicker than retraining the entire index but may have less accuracy
-        (especially if the new data exhibits new patterns, concepts, or trends)
+        performance. By default, this function does not retrain the index: it
+        assigns the new data to existing partitions, splitting vector index
+        partitions that grow too large and joining ones that shrink too small.
+        This means an update is much quicker than retraining the entire index but
+        may have less accuracy (especially if the new data exhibits new patterns,
+        concepts, or trends)
 
         Parameters
         ----------
         num_indices_to_merge: optional, int, default None
             The number of indices to merge.
             If set to 0, new delta index will be created.
+            If set, vector index partitions are only split and joined when
+            `enable_partition_rebalancing` is true.
+        enable_partition_rebalancing: optional, bool, default None
+            Whether vector index partitions may split and join when
+            `num_indices_to_merge` is set. None is the same as False.
+            With a positive `num_indices_to_merge`, rebalancing is restricted
+            to the latest `num_indices_to_merge` segments, which are merged with
+            new data even when no partition needs adjustment. With
+            `num_indices_to_merge=0`, new data is still appended as a delta
+            segment unless a partition of the newest segments that share a
+            model outgrows (or shrinks well below) the index's
+            `target_partition_size`; only then are those segments merged with
+            the new data and every such partition rebalanced. With
+            `num_indices_to_merge` unset, partitions are always rebalanced.
+            Cannot be combined with `max_rows_per_task` or
+            `max_rows_per_segment`.
         index_names: optional, list[str], default None
             The names of the indices to optimize.
             If None, all indices will be optimized.
@@ -352,6 +378,7 @@ class DatasetOptimizer:
         """
         self._dataset._ds.optimize_indices(
             num_indices_to_merge=num_indices_to_merge,
+            enable_partition_rebalancing=enable_partition_rebalancing,
             index_names=index_names,
             retrain=retrain,
             max_rows_per_task=max_rows_per_task,

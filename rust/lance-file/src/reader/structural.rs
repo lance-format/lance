@@ -207,19 +207,13 @@ pub fn physical_column_count(field: &Field) -> usize {
     }
 }
 
-fn append_physical_fields(
-    fields: &[Field],
-    field_ids: &mut Vec<i32>,
-    column_indices: &mut Vec<i32>,
-    next_column: &mut i32,
-) {
+fn visit_physical_fields<'a>(fields: &'a [Field], visit: &mut impl FnMut(&'a Field)) {
     for field in fields {
-        if field.children.is_empty() || field.is_blob() || field.is_packed_struct() {
-            field_ids.push(field.id);
-            column_indices.push(*next_column);
-            *next_column += 1;
+        let (_, recurse) = field_column_shape(field);
+        if recurse {
+            visit_physical_fields(&field.children, visit);
         } else {
-            append_physical_fields(&field.children, field_ids, column_indices, next_column);
+            visit(field);
         }
     }
 }
@@ -228,8 +222,84 @@ fn append_physical_fields(
 pub fn data_file_columns(schema: &Schema) -> (Vec<i32>, Vec<i32>) {
     let mut field_ids = Vec::new();
     let mut column_indices = Vec::new();
-    append_physical_fields(&schema.fields, &mut field_ids, &mut column_indices, &mut 0);
+    visit_physical_fields(&schema.fields, &mut |field| {
+        column_indices.push(field_ids.len() as i32);
+        field_ids.push(field.id);
+    });
     (field_ids, column_indices)
+}
+
+impl ReaderProjection {
+    /// A packed Blob descriptor occupies one physical column. Its decoder consumes
+    /// children in physical order, even when only a subset is requested by name.
+    /// Return the requested schema for projection after decoding if expansion was needed.
+    pub(super) fn expand_blob_descriptors(
+        &mut self,
+        file_schema: &Schema,
+    ) -> Result<Option<Arc<arrow_schema::Schema>>> {
+        fn is_partial_descriptor(field: &Field) -> bool {
+            field.is_packed_struct() && field.is_blob() && !field.is_blob_v2()
+        }
+        if !self.schema.fields_pre_order().any(is_partial_descriptor) {
+            return Ok(None);
+        }
+
+        // ReaderProjection selects physical columns by index. A caller can supply
+        // its own output field IDs, so use the footer to resolve the source field.
+        fn expand(
+            fields: &mut [Field],
+            indices: &mut std::slice::Iter<'_, u32>,
+            stored_fields: &[&Field],
+        ) -> Result<()> {
+            for field in fields {
+                let (_, recurse) = field_column_shape(field);
+                if recurse {
+                    expand(&mut field.children, indices, stored_fields)?;
+                    continue;
+                }
+                let index = indices.next().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Missing physical column index for projected field '{}'",
+                        field.name
+                    ))
+                })?;
+                if is_partial_descriptor(field) {
+                    let stored = stored_fields
+                        .get(*index as usize)
+                        .filter(|f| f.is_blob_v2() && f.is_packed_struct())
+                        .ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "Expected a Blob v2 descriptor in physical column {index} for '{}'",
+                                field.name
+                            ))
+                        })?;
+                    for child in &field.children {
+                        if !stored
+                            .child(&child.name)
+                            .is_some_and(|source| source.data_type() == child.data_type())
+                        {
+                            return Err(Error::invalid_input(format!(
+                                "Unknown or incompatible Blob descriptor child '{}' in physical column {index}",
+                                child.name
+                            )));
+                        }
+                    }
+                    field.children.clone_from(&stored.children);
+                }
+            }
+            Ok(())
+        }
+
+        let requested = Arc::new(arrow_schema::Schema::from(self.schema.as_ref()));
+        let mut stored_fields = Vec::new();
+        visit_physical_fields(&file_schema.fields, &mut |field| stored_fields.push(field));
+        expand(
+            &mut Arc::make_mut(&mut self.schema).fields,
+            &mut self.column_indices.iter(),
+            &stored_fields,
+        )?;
+        Ok(Some(requested))
+    }
 }
 
 /// Build the field-id lookup for the v2.1+ leaf layout.
@@ -244,35 +314,17 @@ pub fn field_id_to_column_index(schema: &Schema) -> BTreeMap<u32, u32> {
         .collect()
 }
 
-fn append_field_ids(
-    fields: &[Field],
-    field_id_to_column_index: &BTreeMap<u32, u32>,
-    column_indices: &mut Vec<u32>,
-) {
-    for field in fields {
-        let (contributes, recurse) = field_column_shape(field);
-        if contributes
-            && let Some(column_index) = field_id_to_column_index.get(&(field.id as u32)).copied()
-        {
-            column_indices.push(column_index);
-        }
-        if recurse {
-            append_field_ids(&field.children, field_id_to_column_index, column_indices);
-        }
-    }
-}
-
 /// Build the leaf-column projection selected by a v2.1+ exact reader.
 pub fn projection_from_field_ids(
     schema: &Schema,
     field_id_to_column_index: &BTreeMap<u32, u32>,
 ) -> ReaderProjection {
     let mut column_indices = Vec::new();
-    append_field_ids(
-        &schema.fields,
-        field_id_to_column_index,
-        &mut column_indices,
-    );
+    visit_physical_fields(&schema.fields, &mut |field| {
+        if let Some(&index) = field_id_to_column_index.get(&(field.id as u32)) {
+            column_indices.push(index);
+        }
+    });
     ReaderProjection {
         schema: Arc::new(schema.clone()),
         column_indices,

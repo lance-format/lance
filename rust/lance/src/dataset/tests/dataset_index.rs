@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod composition;
+mod total_hits;
 
 #[path = "dataset_index_json_recovery.rs"]
 mod json_recovery;
@@ -1460,7 +1461,7 @@ async fn create_fragmented_fts_index_with_order(
     create_fragmented_fts_index_with_groups(dataset, column, with_position, fragment_groups).await;
 }
 
-async fn create_fragmented_fts_index_with_groups(
+pub(super) async fn create_fragmented_fts_index_with_groups(
     dataset: &mut Dataset,
     column: &str,
     with_position: bool,
@@ -2279,6 +2280,132 @@ async fn test_multimatch_shared_prefilter(
     assert_scored_rows_close("shared_multimatch_prefilter", &actual, &expected);
 }
 
+#[rstest]
+#[case::boolean(BooleanQuery::new([
+    (Occur::Must, compound_match_query("red", "t", 1.0)),
+    (Occur::MustNot, compound_match_query("blue", "t", 1.0)),
+]).into())]
+#[case::boost(BoostQuery::new(
+    compound_match_query("red", "t", 1.0),
+    compound_match_query("blue", "t", 1.0),
+    None,
+).into())]
+#[case::nested_boolean(BooleanQuery::new([
+    (Occur::Must, BooleanQuery::new([
+        (Occur::Should, compound_match_query("red", "t", 1.0)),
+        (Occur::Should, compound_match_query("green", "t", 1.0)),
+    ]).into()),
+    (Occur::MustNot, BoostQuery::new(
+        compound_match_query("blue", "t", 1.0),
+        compound_match_query("green", "t", 1.0),
+        None,
+    ).into()),
+]).into())]
+#[tokio::test]
+async fn test_compound_fts_leaves_share_prefilter(
+    #[case] query: FtsQuery,
+    // Only the mixed filter plans the prefilter as one `FilteredReadExec`
+    // with an index input, which splits its row IDs when executed twice.
+    #[values("g = 0 AND id < 100", "g = 0", "id < 100")] filter: &str,
+) {
+    let test_uri = TempStrDir::default();
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("t", Utf8, ["red blue", "red", "red green", "blue"]),
+        ("g", Int32, [0, 0, 0, 0])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema.clone()),
+        &test_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["t"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["g"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    // An unindexed fragment keeps the boolean and boost leaves off the
+    // compound scorer, so each leaf consumes the prefilter on its own.
+    let appended = arrow_array::record_batch!(
+        ("id", Int32, [10, 11]),
+        ("t", Utf8, ["red blue", "red"]),
+        ("g", Int32, [0, 0])
+    )
+    .unwrap();
+    dataset
+        .append(RecordBatchIterator::new([Ok(appended)], schema), None)
+        .await
+        .unwrap();
+
+    async fn search(
+        dataset: &Dataset,
+        query: &FtsQuery,
+        filter: &str,
+        prefilter: bool,
+    ) -> Vec<(i32, f32)> {
+        let mut scanner = dataset.scan();
+        scanner
+            .prefilter(prefilter)
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap()
+            .filter(filter)
+            .unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        batch["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                batch[SCORE_COL]
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .sorted_by_key(|(id, _)| *id)
+            .collect()
+    }
+
+    let expected = search(&dataset, &query, filter, false).await;
+    assert!(!expected.is_empty());
+    // The split depended on scheduling, so a single run could pass by chance.
+    for _ in 0..20 {
+        let actual = search(&dataset, &query, filter, true).await;
+        assert_eq!(
+            actual.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        );
+        for ((id, actual), (_, expected)) in actual.iter().zip(&expected) {
+            assert!(
+                (actual - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                "row {id}: score {actual} != {expected}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_multimatch_shared_prefilter_preserves_deletes() {
     let mut dataset = write_cross_column_compound_dataset().await;
@@ -2355,7 +2482,7 @@ async fn test_multimatch_shared_prefilter_when_first_field_is_flat_only() {
         .unwrap();
     let plan = scanner.explain_plan(false).await.unwrap();
     assert!(
-        plan.contains("FlatMatchQuery") && plan.contains("SharedMultiMatchPrefilter"),
+        plan.contains("FlatMatchQuery") && plan.contains("SharedPrefilter"),
         "the later indexed field must retain the declared shared source:\n{plan}"
     );
     scanner.try_into_batch().await.unwrap();
@@ -8310,6 +8437,161 @@ async fn test_label_list_index_on_int32_items() {
     }
 }
 
+#[tokio::test]
+async fn test_nested_index_sibling_projection() {
+    let nested = StructArray::from(vec![
+        (
+            Arc::new(Field::new("x", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![1, 2, 1, 2])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("text", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec!["one", "two", "three", "four"])) as ArrayRef,
+        ),
+    ]);
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("s", Arc::new(nested) as ArrayRef),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["s.x"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.project(&["s.text"])
+        .unwrap()
+        .filter("s.x = 1 AND id > 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery") && plan.contains("projection=[id]"),
+        "{plan}"
+    );
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(result.column(0).as_string::<i32>().value(0), "three");
+}
+
+#[tokio::test]
+async fn test_projected_ngram_recheck_is_materialized_once() {
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..64)) as ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from_iter_values(
+                (0..64).map(|i| format!("needle {i}")),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 32,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::NGram,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.project(&["id", "text"])
+        .unwrap()
+        .filter("contains(text, 'needle') AND id > 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery") && plan.contains("projection=[id, text]"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Take:"), "{plan}");
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 63);
+}
+
+#[tokio::test]
+async fn test_label_list_refine_projection_with_partial_coverage() {
+    let batch = |start: i32| {
+        let labels = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some(vec![Some(7)]),
+            Some(vec![Some(9)]),
+            Some(vec![Some(7)]),
+        ]);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(start..start + 3)) as ArrayRef,
+            ),
+            ("labels", Arc::new(labels) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)], schema)
+    };
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(batch(0), &dir, None).await.unwrap();
+    dataset
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset.append(batch(3), None).await.unwrap();
+
+    let mut scan = dataset.scan();
+    scan.project(&["id"])
+        .unwrap()
+        .filter("array_has(labels, 7) AND id > 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("LabelList") && plan.contains("projection=[id], num_fragments=2"),
+        "{plan}"
+    );
+    let result = scan.try_into_batch().await.unwrap();
+    let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3, 5]);
+}
+
 /// LabelList analogue: after prewarming, an `array_has_any` query against a
 /// `LabelList` index serves results without any further IO. Exercises the
 /// `LabelListIndexState` codec (which embeds the inner bitmap state and the
@@ -8768,6 +9050,88 @@ async fn test_json_btree_index_statistics() {
     assert_eq!(stats["num_unindexed_rows"], 0);
     assert_eq!(stats["indices"][0]["min"], "1000");
     assert_eq!(stats["indices"][0]["max"], "3000");
+}
+
+#[tokio::test]
+async fn test_json_btree_infers_types_across_fragments() {
+    use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
+
+    let batch = json_batch(vec![
+        r#"{"absent": null}"#,
+        "{}",
+        r#"{"number": null}"#,
+        r#"{"number": 8, "absent": null}"#,
+        r#"{"number": 3}"#,
+        r#"{"number": 8}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+
+    for (path, expected_type) in [
+        ("absent", JsonTargetDataType::Utf8),
+        ("number", JsonTargetDataType::Int64),
+    ] {
+        let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+            "target_index_type": "btree",
+            "path": path,
+        }));
+        let name = format!("json_{path}");
+        dataset
+            .create_index(
+                &["json"],
+                IndexType::Scalar,
+                Some(name.clone()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let indices = dataset.load_indices_by_name(&name).await.unwrap();
+        let details: JsonIndexDetails =
+            indices[0].index_details.as_ref().unwrap().to_msg().unwrap();
+        assert_eq!(details.target_data_type, expected_type as i32);
+    }
+
+    for (path, predicate, expected_ids) in [
+        (
+            "absent",
+            "json_get_string(json, 'absent') IS NULL",
+            &[0, 1, 2, 3, 4, 5][..],
+        ),
+        ("number", "json_get_int(json, 'number') = 8", &[3, 5][..]),
+        (
+            "number",
+            "json_get_int(json, 'number') >= 3 AND json_get_int(json, 'number') < 8",
+            &[4][..],
+        ),
+    ] {
+        for indexed in [true, false] {
+            let mut scan = dataset.scan();
+            scan.with_row_id()
+                .filter(predicate)
+                .unwrap()
+                .use_scalar_index(indexed);
+            if indexed {
+                let plan = scan.explain_plan(false).await.unwrap();
+                assert!(plan.contains(&format!("@json_{path}(")), "{plan}");
+            }
+            let rows = scan.try_into_batch().await.unwrap();
+            let mut ids = rows[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected_ids, "{predicate}, indexed={indexed}");
+        }
+    }
 }
 
 /// A JSON-wrapped ngram target always needs a recheck. On legacy (V1) datasets
@@ -9353,78 +9717,134 @@ async fn test_json_zonemap_index_with_stable_row_ids() {
     assert_eq!(indexed.num_rows(), 6);
 }
 
-/// `json_extract` evaluates to serialized JSON text (`"click"`, `9`) while a JSON-path
-/// index stores decoded native values (`click`, `9`). The index must decline these
-/// predicates instead of answering them against a different representation.
-///
-/// The cases run sequentially rather than as separate `rstest` cases because each
-/// index build reserves a fixed slice of the shared DataFusion memory pool, and
-/// several concurrent builds exhaust it.
-///
+/// A JSON index stores decoded keys. Test both the physical plan and the result
+/// of comparing the original serialized text, including rows outside the index.
 /// Regression test for https://github.com/lance-format/lance/issues/8806.
 #[tokio::test]
 async fn test_json_extract_matches_unindexed_results() {
-    let cases = [
-        (
-            vec![
-                r#"{"val": "click"}"#,
-                r#"{"val": "view"}"#,
-                r#"{"val": "click"}"#,
-            ],
-            r#"json_extract(json, 'val') = '"click"'"#,
-        ),
-        (
-            vec![r#"{"val": "a"}"#, r#"{"val": "m"}"#, r#"{"val": "z"}"#],
-            r#"json_extract(json, 'val') > '"m"'"#,
-        ),
-        (
-            vec![r#"{"val": 9}"#, r#"{"val": 10}"#, r#"{"val": 9}"#],
-            "json_extract(json, 'val') = '9'",
-        ),
-        (
-            vec![r#"{"val": 9}"#, r#"{"val": 10}"#, r#"{"val": 100}"#],
-            "json_extract(json, 'val') < '100'",
-        ),
-    ];
+    let batch = json_batch(vec![
+        r#"{"payload":{"commits":[{"sha":"ab"},{"sha":"other"}]},"user":{"age":2},"user.age":9,"b":true,"f":2.0}"#,
+        r#"{"payload":{"commits":[{"sha":"ab!"}]},"user":{"age":10},"user.age":2,"b":false,"f":2}"#,
+        r#"{"payload":{"commits":[{"sha":null}]},"user":{"age":null},"b":null}"#,
+        r#"{"payload":{"commits":[]}}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
 
-    fn sorted_matches(batch: &RecordBatch) -> Vec<String> {
-        let mut rows = batch
-            .column_by_name("json")
-            .unwrap()
-            .as_string::<i32>()
-            .iter()
-            .map(|value| value.unwrap().to_string())
-            .collect::<Vec<_>>();
-        rows.sort();
-        rows
+    for (path, index) in [
+        ("$.payload.commits[0].sha", "sha_idx"),
+        ("$.user.age", "age_idx"),
+        ("$.b", "bool_idx"),
+        ("$.f", "float_idx"),
+    ] {
+        let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+            "target_index_type": "btree",
+            "path": path,
+        }));
+        dataset
+            .create_index(
+                &["json"],
+                IndexType::Scalar,
+                Some(index.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
     }
+    // The unindexed fragment also contains a numeric string on the indexed integer path.
+    let tail = json_batch(vec![
+        r#"{"payload":{"commits":[{"sha":"ab"}]},"user":{"age":"2"},"b":true}"#,
+    ]);
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
+            None,
+        )
+        .await
+        .unwrap();
 
-    for (values, predicate) in cases {
-        let dataset = json_btree_dataset(values, "val").await;
-
-        let indexed = dataset
-            .scan()
-            .filter(predicate)
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        let mut baseline_scan = dataset.scan();
-        baseline_scan.use_scalar_index(false);
-        let baseline = baseline_scan
-            .filter(predicate)
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-
-        // Guard against both scans matching nothing, which would pass vacuously.
-        assert!(baseline.num_rows() > 0, "no rows matched {predicate}");
-        assert_eq!(
-            sorted_matches(&indexed),
-            sorted_matches(&baseline),
-            "index changed results for {predicate}"
-        );
+    let sha = "json_extract(json, '$.payload.commits[0].sha')";
+    let age = "json_extract(json, '$.user.age')";
+    let flag = "json_extract(json, '$.b')";
+    let float = "json_extract(json, '$.f')";
+    for (predicate, index, expected_ids) in [
+        (format!(r#"{sha} = '"ab"'"#), Some("sha_idx"), vec![0, 4]),
+        // Four elements keep this as an IN expression after DataFusion simplification.
+        (
+            format!(r#"{sha} IN ('"ab"', '"ab!"', '"x"', '"y"')"#),
+            Some("sha_idx"),
+            vec![0, 1, 4],
+        ),
+        (format!("{age} = '2'"), Some("age_idx"), vec![0]),
+        // JSON whitespace decodes to the same value but does not match its serialized text.
+        (format!("{age} = ' 2'"), None, vec![]),
+        (format!("{flag} = 'true'"), Some("bool_idx"), vec![0, 4]),
+        // A closing quote sorts after '!', reversing the decoded string order.
+        (format!(r#"{sha} < '"ab"'"#), None, vec![1]),
+        (
+            format!(r#"{sha} BETWEEN '"ab!"' AND '"ab"'"#),
+            None,
+            vec![0, 1, 4],
+        ),
+        (format!("{age} > '10'"), None, vec![0, 2]),
+        // JSON null serializes as 'null'; the missing path yields SQL NULL.
+        (format!("{age} = 'null'"), None, vec![2]),
+        (format!("{age} IS NULL"), None, vec![3]),
+        (format!("NOT ({age} = '2')"), None, vec![1, 2, 4]),
+        (
+            format!("NOT ({age} = '2' OR {flag} = 'true')"),
+            None,
+            vec![1, 2],
+        ),
+        (
+            format!("{age} NOT IN ('2', '10', '20', '30')"),
+            None,
+            vec![2, 4],
+        ),
+        // Wrong JSON type for the index, including a match in the unindexed fragment.
+        (format!(r#"{age} = '"2"'"#), None, vec![4]),
+        (
+            format!(r#"{age} IN ('2', '"2"', '10', '20')"#),
+            None,
+            vec![0, 1, 4],
+        ),
+        // One Float64 key represents both serialized spellings.
+        (format!("{float} = '2.0'"), None, vec![0]),
+        (format!("{float} = '2'"), None, vec![1]),
+        (
+            "json_get_int(json, 'user.age') = 2".to_owned(),
+            None,
+            vec![1],
+        ),
+    ] {
+        for indexed in [false, true] {
+            let mut scan = dataset.scan();
+            scan.with_row_id()
+                .use_scalar_index(indexed)
+                .filter(&predicate)
+                .unwrap();
+            let plan = scan.explain_plan(false).await.unwrap();
+            if let Some(expected) = index.filter(|_| indexed) {
+                assert!(plan.contains(expected), "{predicate}: {plan}");
+            } else {
+                assert!(!plan.contains("ScalarIndexQuery"), "{predicate}: {plan}");
+            }
+            let rows = scan.try_into_batch().await.unwrap();
+            let mut ids = rows[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected_ids, "{predicate}, indexed={indexed}");
+        }
     }
 }
 
