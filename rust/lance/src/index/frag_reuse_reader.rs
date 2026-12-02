@@ -1038,6 +1038,14 @@ pub mod tests {
     // Maintenance and clone reopen the manifest instead of using the query cache.
     // Persist the assembled fixture without requiring the future rewrite writer.
     pub async fn persist_fixture(dataset: &mut Dataset, indices: Vec<IndexMetadata>) {
+        persist_fixture_with_transaction(dataset, indices, None).await;
+    }
+
+    pub async fn persist_fixture_with_transaction(
+        dataset: &mut Dataset,
+        indices: Vec<IndexMetadata>,
+        transaction: Option<lance_table::format::Transaction>,
+    ) {
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.version += 1;
         manifest.update_max_fragment_id();
@@ -1051,7 +1059,7 @@ pub mod tests {
             Some(indices),
             &lance_table::format::ManifestBuildConfig::default(),
             dataset.table_state.manifest_location.naming_scheme,
-            None,
+            transaction,
             false,
         )
         .await

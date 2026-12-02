@@ -18,7 +18,7 @@ use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
 use lance_table::transaction::Transaction;
 
 use crate::Table;
-use crate::caches::ManifestKey;
+use crate::caches::{ManifestKey, TransactionKey};
 
 struct NewTransactionResult<'a> {
     dataset: BoxFuture<'a, Result<(Table, Option<ManifestLocation>)>>,
@@ -238,10 +238,33 @@ async fn read_verified_transaction(
         .map(|transaction| transaction.map(Arc::new))
 }
 
+async fn warm_transaction_cache(
+    dataset: &Table,
+    location: &ManifestLocation,
+    version: u64,
+    transaction: &Arc<Transaction>,
+) {
+    let state = &dataset.state;
+    if state.metadata_cache.capacity_bytes() == Some(0)
+        || (state.session.require_manifest_etag && location.e_tag.is_none())
+    {
+        return;
+    }
+    // The snapshot transaction reader still uses this cache. An existing
+    // in-process commit can carry metadata omitted from its persisted form.
+    let _ = state
+        .metadata_cache
+        .get_or_insert_with_key(TransactionKey { version }, || async {
+            Ok((**transaction).clone())
+        })
+        .await;
+}
+
 async fn finish_transaction(
     dataset: &Table,
     location: &ManifestLocation,
     input: TransactionInput,
+    source: TransactionReadSource,
     is_latest: bool,
 ) -> Result<(u64, Arc<Transaction>, Option<Arc<Manifest>>)> {
     let state = &dataset.state;
@@ -259,6 +282,7 @@ async fn finish_transaction(
                 read_verified_transaction(dataset, location, &manifest, inline, reader.as_ref())
                     .await
             {
+                warm_transaction_cache(dataset, location, location.version, &transaction).await;
                 let manifest = is_latest.then_some(manifest);
                 if let Some(manifest) = &manifest {
                     let key = ManifestKey {
@@ -298,11 +322,11 @@ async fn finish_transaction(
                 "Dataset version {version} does not have a transaction file"
             ))
         })?;
-    Ok((
-        version,
-        Arc::new(transaction),
-        is_latest.then_some(manifest),
-    ))
+    let transaction = Arc::new(transaction);
+    if matches!(source, TransactionReadSource::SessionCache) {
+        warm_transaction_cache(dataset, location, version, &transaction).await;
+    }
+    Ok((version, transaction, is_latest.then_some(manifest)))
 }
 
 fn load_new_transactions(
@@ -355,7 +379,7 @@ fn load_new_transactions(
     let transactions = manifests
         .map_ok(move |(location, input, latest_tx)| async move {
             let (version, transaction, manifest) =
-                finish_transaction(dataset, &location, input, latest_tx.is_some()).await?;
+                finish_transaction(dataset, &location, input, source, latest_tx.is_some()).await?;
             if let (Some(latest_tx), Some(manifest)) = (latest_tx, manifest) {
                 let _ = latest_tx.send((manifest, location));
             }
