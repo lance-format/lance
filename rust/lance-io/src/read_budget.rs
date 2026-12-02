@@ -272,11 +272,18 @@ impl ReadMemoryBudget {
     /// Splits reads into units of about `1 / units_per_limit` of the limit
     /// (default 16, at least 1 MiB each). Fewer units suit rows that are large
     /// next to the limit; more let more readers read ahead at once.
-    pub fn with_units_per_limit(self, units_per_limit: u64) -> Self {
-        Self {
-            units_per_limit: units_per_limit.max(1),
-            ..self
+    ///
+    /// Returns an error if `units_per_limit` is 0.
+    pub fn with_units_per_limit(self, units_per_limit: u64) -> lance_core::Result<Self> {
+        if units_per_limit == 0 {
+            return Err(lance_core::Error::invalid_input(
+                "units_per_limit must be at least 1, got 0",
+            ));
         }
+        Ok(Self {
+            units_per_limit,
+            ..self
+        })
     }
 
     pub fn limit(&self) -> u64 {
@@ -727,9 +734,15 @@ mod tests {
     #[test]
     fn test_unit_bytes() {
         assert_eq!(ReadMemoryBudget::new(64 << 20).unit_bytes(), 4 << 20);
-        let budget = ReadMemoryBudget::new(64 << 20).with_units_per_limit(4);
+        let budget = ReadMemoryBudget::new(64 << 20)
+            .with_units_per_limit(4)
+            .unwrap();
         assert_eq!(budget.unit_bytes(), 16 << 20);
         assert_eq!(ReadMemoryBudget::new(4 << 20).unit_bytes(), 1 << 20);
+        let error = ReadMemoryBudget::new(64 << 20)
+            .with_units_per_limit(0)
+            .unwrap_err();
+        assert!(error.to_string().contains("units_per_limit"), "{error}");
     }
 
     /// The budget reports the most it held and how long reads waited.
