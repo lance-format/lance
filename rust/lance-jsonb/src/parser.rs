@@ -584,9 +584,11 @@ impl<'a> Parser<'a> {
                     // Convert to appropriate number type based on size
                     if negative {
                         // Handle negative values
+                        // `i64::MAX as u128 + 1` is 2^63, which negates to
+                        // `i64::MIN`; negating through i64 overflows on it.
                         if value <= (i64::MAX as u128 + 1) {
-                            let i_val = -(value as i64);
-                            return Ok(JsonAst::Number(Number::Int64(i_val)));
+                            let i_val = -(value as i128);
+                            return Ok(JsonAst::Number(Number::Int64(i_val as i64)));
                         }
                         {
                             return Ok(JsonAst::Number(Number::Float64(-(value as f64))));
