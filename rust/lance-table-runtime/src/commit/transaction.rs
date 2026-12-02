@@ -19,6 +19,7 @@ use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::transaction::action::ApplyError;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
     has_writer_placed_lineage, validate_non_reusable_field_id_transition, validate_operation,
@@ -78,6 +79,66 @@ pub(super) async fn build_config_for_attempt(
         config = config.with_spilled_row_lineage(lineage);
     }
     Ok(config)
+}
+
+/// Decides how the commit reports `error`, the [`ApplyError::Rejected`] raised
+/// when `staged` was applied to the latest version, `latest`.
+///
+/// An action set the latest version rejects after its own read version
+/// accepted it failed because of what committed in between: a fragment or
+/// field it names is gone, a name it adds is now taken, or the schema it
+/// publishes no longer holds. That is a conflict to retry, not invalid input.
+/// A set its read version rejects too was malformed to begin with, and keeps
+/// its error. Any other failure of the replay, preparing or applying it, is
+/// reported as itself: the set was never judged at its read version, so
+/// neither verdict holds.
+#[allow(clippy::too_many_arguments)]
+async fn classify_failed_apply(
+    error: Error,
+    read: &Table,
+    staged: &Transaction,
+    build_config: &ManifestBuildConfig,
+    transaction_file: &str,
+    read_version_state: Option<lance_table::transaction::ReadVersionState<'_>>,
+    latest: u64,
+    index_hook: Option<&dyn CommitIndexHook>,
+) -> Error {
+    let prepared = match prepare_attempt(
+        read,
+        staged,
+        build_config,
+        FragReuseUpdate::None,
+        index_hook,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(prepare_error) => return prepare_error,
+    };
+    let replayed = match staged.build_manifest_prepared_or_apply_error(
+        Some(read.manifest.as_ref()),
+        prepared,
+        transaction_file,
+        build_config,
+        read_version_state,
+    ) {
+        Ok(replayed) => replayed,
+        Err(replay_error) => return replay_error,
+    };
+    match replayed {
+        Ok(_) => {}
+        Err(ApplyError::Rejected(_)) => return error,
+        Err(replay_error) => return replay_error.into(),
+    }
+    Error::retryable_commit_conflict_source(
+        latest,
+        format!(
+            "this action set applies to the version it read, {}, but not to the latest, \
+             {latest}: {error}",
+            read.manifest.version
+        )
+        .into(),
+    )
 }
 
 /// What an action-based transaction's attempt supplies for the fragment reuse
@@ -947,13 +1008,48 @@ async fn commit_transaction_inner(
                     hooks.index,
                 )
                 .await?;
-                let (manifest, mut indices) = attempt_transaction.build_manifest_prepared(
+                let built = attempt_transaction.build_manifest_prepared_or_apply_error(
                     Some(dataset.manifest.as_ref()),
                     prepared,
                     transaction_file,
                     &attempt_build_config,
                     read_version_state,
                 )?;
+                // Only a rejection judges the set against the table, so only a
+                // rejection can be an artifact of what committed since the
+                // read. Unsupported and Internal say this build cannot apply
+                // to the latest version at all, which a retry would meet again.
+                // At the read version itself the replay would be this same
+                // apply, so there is nothing to compare.
+                //
+                // Boxed whole, the failed build's error included, so nothing
+                // it holds sits in the commit future across the await.
+                let built = match built {
+                    Err(ApplyError::Rejected(error))
+                        if dataset.manifest.version != read_version_dataset.manifest.version =>
+                    {
+                        Err(Box::pin(classify_failed_apply(
+                            error,
+                            &read_version_dataset,
+                            // The question is whether the set as written was
+                            // valid where it was written, so the replay takes
+                            // it as submitted, not as rebased for this attempt.
+                            submitted_transaction,
+                            // Derived from the latest version, but an action
+                            // set's config carries nothing version-specific:
+                            // only the timestamp, as no action set loads
+                            // spilled row lineage.
+                            &attempt_build_config,
+                            transaction_file,
+                            read_version_state,
+                            dataset.manifest.version,
+                            hooks.index,
+                        ))
+                        .await)
+                    }
+                    built => built.map_err(Error::from),
+                };
+                let (manifest, mut indices) = built?;
                 finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
                 (manifest, indices)
             }
@@ -1249,7 +1345,13 @@ async fn commit_transaction_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_table::format::pb::fragment_reuse_index_details::Content;
+    use lance_table::format::pb::{ExternalFile, FragmentReuseIndexDetails};
+    use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use lance_table::transaction::RewrittenIndex;
+    use lance_table::transaction::action::{
+        Action, CompositeOperation, FieldRef, Ref, TombstoneFieldData, UserStep,
+    };
     use roaring::RoaringBitmap;
     fn test_index_metadata(uuid: Uuid, base_id: Option<u32>) -> IndexMetadata {
         IndexMetadata {
@@ -1321,5 +1423,121 @@ mod tests {
         assert_eq!(minted_index_uuids(&operation), vec![created]);
 
         assert!(minted_index_uuids(&Operation::Append { fragments: vec![] }).is_empty());
+    }
+
+    /// When the replay at the read version cannot be prepared, the caller gets
+    /// that failure rather than the apply error, which would claim the set was
+    /// invalid when it was never evaluated. Here preparing fails reading the
+    /// read version's external fragment reuse history, whose file is missing.
+    #[tokio::test]
+    async fn test_failed_apply_reports_a_replay_that_cannot_be_prepared() {
+        let read = crate::test_util::test_commit_table(4, 2).await;
+        let staged = Transaction::new_from_version(
+            read.manifest.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "step",
+                vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Committed(0),
+                    vec![FieldRef::Committed(1)],
+                ))],
+            )])),
+        );
+        let build_config = build_config_for_attempt(
+            &read,
+            &staged,
+            &ManifestBuildConfig::default(),
+            CommitHooks::default(),
+        )
+        .await
+        .unwrap();
+        let indices = load_attempt_indices(&read, &staged.operation, None)
+            .await
+            .unwrap();
+        let read_version_state = Some(lance_table::transaction::ReadVersionState {
+            manifest: read.manifest.as_ref(),
+            indices: indices.as_slice(),
+        });
+        let history = IndexMetadata {
+            name: FRAG_REUSE_INDEX_NAME.to_string(),
+            fields: vec![],
+            fragment_bitmap: None,
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "type.googleapis.com/lance.table.FragmentReuseIndexDetails".into(),
+                value: FragmentReuseIndexDetails {
+                    content: Some(Content::External(ExternalFile {
+                        path: "missing.binpb".into(),
+                        offset: 0,
+                        size: 16,
+                    })),
+                }
+                .encode_to_vec(),
+            })),
+            ..test_index_metadata(Uuid::new_v4(), None)
+        };
+        read.index_cache()
+            .insert_with_key(&read.index_metadata_key(), Arc::new(vec![history]))
+            .await;
+
+        let classified = classify_failed_apply(
+            Error::invalid_input("rejected at the latest version"),
+            &read,
+            &staged,
+            &build_config,
+            "transaction_file",
+            read_version_state,
+            read.manifest.version + 1,
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(&classified, Error::NotFound { uri, .. } if uri.ends_with("missing.binpb")),
+            "{classified:?}"
+        );
+    }
+
+    /// Only a rejection at the read version too keeps the latest version's
+    /// rejection. Any other replay failure is reported as itself: here the
+    /// read version cannot carry stable row ids, which is unsupported, not a
+    /// sign the set was malformed.
+    #[tokio::test]
+    async fn test_failed_apply_reports_a_replay_that_fails_without_a_rejection() {
+        let read = crate::test_util::test_commit_table(4, 2).await;
+        let staged = Transaction::new_from_version(
+            read.manifest.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "step",
+                vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Committed(0),
+                    vec![FieldRef::Committed(1)],
+                ))],
+            )])),
+        );
+        let build_config = ManifestBuildConfig::default().with_use_stable_row_ids(true);
+        let indices = load_attempt_indices(&read, &staged.operation, None)
+            .await
+            .unwrap();
+        let read_version_state = Some(lance_table::transaction::ReadVersionState {
+            manifest: read.manifest.as_ref(),
+            indices: indices.as_slice(),
+        });
+
+        let classified = classify_failed_apply(
+            Error::invalid_input("rejected at the latest version"),
+            &read,
+            &staged,
+            &build_config,
+            "transaction_file",
+            read_version_state,
+            read.manifest.version + 1,
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(&classified, Error::NotSupported { .. })
+                && classified.to_string().contains("stable row ids"),
+            "{classified:?}"
+        );
     }
 }
