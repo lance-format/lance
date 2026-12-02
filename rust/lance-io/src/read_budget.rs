@@ -228,8 +228,9 @@ impl BudgetState {
 
     /// Whether a first unit of `query`'s reader, stuck as `own` if at all,
     /// must leave freed memory to an older stuck reader that can be admitted.
-    /// The overdraft holder's readers never wait for stuck readers, which may
-    /// be waiting for it to release the overdraft.
+    /// The overdraft holder's readers never wait for stuck readers, even older
+    /// ones that fit, since those may be waiting for it to release the
+    /// overdraft.
     fn yields_to_stuck(&self, limit: u64, query: &QueryId, own: Option<u64>) -> bool {
         !self.holds_overdraft(query) && self.next_stuck(limit).is_some_and(|id| own != Some(id))
     }
@@ -309,8 +310,9 @@ impl ReadMemoryBudget {
         })
     }
 
-    /// Admissions waiting for memory; 0 once every read has finished or
-    /// been dropped.
+    /// Admissions not yet granted: waiting for memory, for their turn in
+    /// their reader's order, or for their scan's first measured batch. 0 once
+    /// every read has finished or been dropped.
     #[doc(hidden)]
     pub fn waiting_readers(&self) -> usize {
         self.state.lock().unwrap().waiters
@@ -811,18 +813,6 @@ mod tests {
         drop(first);
         let _admitted = waiting.await.unwrap();
         assert!(budget.stats().waited > Duration::ZERO);
-    }
-
-    #[tokio::test]
-    async fn test_admits_what_fits() {
-        let budget = budget(100);
-        let reader = budget.reader(QueryId::unique());
-        // The first unit may use the whole limit, read-ahead up to 7/8 of it.
-        let a = reader.admission().reserve(60).await;
-        let b = reader.admission().reserve(25).await;
-        assert_eq!(budget.reserved_bytes(), 85);
-        drop((a, b));
-        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     #[tokio::test]

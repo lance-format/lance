@@ -1475,16 +1475,22 @@ impl StructuralPageDecoder for MiniBlockDecoder {
 /// loads, so a change to the layout reaches both.
 #[derive(Debug, Clone, Copy)]
 pub struct MiniBlockBuffers {
-    /// One word per chunk, giving its size and rows.
+    /// Offset and size of the chunk metadata: one word per chunk, giving its
+    /// size and rows.
     pub chunk_metadata: (u64, u64),
+    /// Offset and size of the chunks' encoded values.
     pub chunk_data: (u64, u64),
+    /// Offset and size of the dictionary, for dictionary-encoded pages.
     pub dictionary: Option<(u64, u64)>,
+    /// Offset and size of the repetition index, for pages that have one.
     pub repetition_index: Option<(u64, u64)>,
     /// Bytes per chunk metadata word.
     pub metadata_word_bytes: u64,
 }
 
 impl MiniBlockBuffers {
+    /// Assigns a page's buffers to their roles from its layout. Fails if the
+    /// page has fewer buffers than the layout needs.
     pub fn try_new(
         buffer_offsets_and_sizes: &[(u64, u64)],
         layout: &metadata::MiniBlockLayout,

@@ -214,7 +214,7 @@ impl RowStreamRead {
                     DataFusionResult::Ok(
                         // SpawnedTask aborts on drop: cancelling the query
                         // cancels in-flight batches
-                        SpawnedTask::spawn(
+                        SpawnedTask::spawn(capture_compute_concurrency(
                             this.execute_batch(
                                 batch,
                                 batch_index as u32,
@@ -222,7 +222,7 @@ impl RowStreamRead {
                                 decode_parallelism,
                             )
                             .in_current_span(),
-                        )
+                        ))
                         .map(|res| match res {
                             Ok(result) => result,
                             Err(join_error) => Err(DataFusionError::External(Box::new(join_error))),
