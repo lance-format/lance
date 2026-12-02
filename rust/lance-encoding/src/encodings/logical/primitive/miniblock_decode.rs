@@ -1275,6 +1275,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
         let mut need_preamble = false;
         let mut skip_in_chunk = self.offset_in_current_chunk;
         let mut instruction_idx = 0usize;
+        let mut previous_chunk_idx = None;
         let mut total_bytes = 0u64;
 
         while rows_desired > 0 || need_preamble {
@@ -1292,10 +1293,19 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 instruction_idx += 1;
             }
 
+            let chunk_idx = drain_inst.chunk_instructions.chunk_idx;
+            if previous_chunk_idx.replace(chunk_idx) == Some(chunk_idx) {
+                // Non-adjacent selections within a chunk have separate drain
+                // instructions. The decode builder can reserve the whole chunk
+                // again for each instruction, so keep the ordinary batch size.
+                return Err(Error::not_supported(
+                    "Byte planning is unavailable for repeated miniblock chunks",
+                ));
+            }
             let chunk = self
                 .loaded_chunks
                 .iter()
-                .find(|chunk| chunk.chunk_idx == drain_inst.chunk_instructions.chunk_idx)
+                .find(|chunk| chunk.chunk_idx == chunk_idx)
                 .ok_or_else(|| {
                     Error::not_supported(
                         "decoded_bytes: chunk not loaded for miniblock decoder".to_string(),
@@ -1386,11 +1396,16 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                         "decoded_bytes is not implemented for this value decompressor".to_string(),
                     )
                 })?;
-            total_bytes = total_bytes.checked_add(chunk_bytes).ok_or_else(|| {
-                Error::not_supported(
-                    "decoded_bytes: miniblock decoded byte count overflowed u64".to_string(),
-                )
-            })?;
+            // The builder may reserve twice the stored chunk size even if the
+            // selection uses only part of that chunk. The batch planner applies
+            // that factor to this bound.
+            total_bytes = total_bytes
+                .checked_add(chunk_bytes.max(chunk.data.len() as u64))
+                .ok_or_else(|| {
+                    Error::not_supported(
+                        "decoded_bytes: miniblock decoded byte count overflowed u64".to_string(),
+                    )
+                })?;
         }
 
         Ok(total_bytes)
@@ -2823,7 +2838,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn test_miniblock_planned_binary_bytes_match_partial_drain(
+    fn test_miniblock_planned_binary_bytes_bound_partial_drain(
         #[values(32, 64)] bits_per_offset: u8,
         #[values(false, true)] large_header: bool,
     ) {
@@ -2837,6 +2852,7 @@ mod tests {
         let slices = values.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let chunk_data =
             miniblock_chunk(&binary_value_buffer(&slices, bits_per_offset), large_header);
+        let chunk_size = chunk_data.len() as u64;
         let mut decoder = MiniBlockDecoder {
             structural_projection: None,
             rep_decompressor: None,
@@ -2868,7 +2884,7 @@ mod tests {
         let first = decoder.drain(2).unwrap().decode().unwrap();
         let planned = decoder.decoded_bytes(3).unwrap();
         let actual = decoder.drain(3).unwrap().decode().unwrap();
-        assert_eq!(planned, actual.data.data_size());
+        assert_eq!(planned, chunk_size.max(actual.data.data_size()));
         for (decoded, selected) in [(first, &values[..2]), (actual, &values[2..])] {
             let data = decoded.data.as_variable_width_ref().unwrap();
             let offsets = if bits_per_offset == 32 {

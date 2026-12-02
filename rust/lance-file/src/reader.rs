@@ -6032,6 +6032,74 @@ mod tests {
         assert_eq!(batches.len(), 1);
     }
 
+    #[tokio::test]
+    async fn test_byte_sized_read_keeps_small_first_batch_for_sparse_utf8_ranges() {
+        let fs = FsFixture::default();
+        let strings =
+            StringArray::from_iter_values((0..8192).map(|row| format!("{row:04x}-row-{row:04x}")));
+        let field = Field::new("text", DataType::Utf8, false).with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+        )]));
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let input = RecordBatch::try_new(schema.clone(), vec![Arc::new(strings)]).unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(input)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let target = 16 * 1024 * 1024;
+        let reader = FileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions {
+                batch_size_bytes: Some(target),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ranges = (0..8192)
+            .step_by(2)
+            .map(|row| row..row + 1)
+            .collect::<Vec<_>>();
+        let batches = reader
+            .read_stream(
+                ReadBatchParams::Ranges(ranges.into()),
+                8192,
+                4,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let first = &batches[0];
+        let capacity = first.column(0).get_buffer_memory_size();
+        assert_eq!(
+            first.num_rows(),
+            128,
+            "first batch capacity was {capacity} B"
+        );
+        assert!(capacity <= target as usize);
+        let output = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let expected = StringArray::from_iter_values(
+            (0..8192)
+                .step_by(2)
+                .map(|row| format!("{row:04x}-row-{row:04x}")),
+        );
+        assert_eq!(output.column(0).as_string::<i32>(), &expected);
+    }
+
     async fn write_file_with_global_buffer(fs: &FsFixture, buffer: Bytes) {
         let lance_schema =
             lance_core::datatypes::Schema::try_from(&ArrowSchema::new(vec![Field::new(
