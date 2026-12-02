@@ -50,7 +50,8 @@ use lance_core::deepsize::DeepSizeOf;
 use roaring::RoaringBitmap;
 
 use super::zoned::{
-    ParallelZoneTrainer, ZoneBound, ZoneProcessor, rebuild_zones_parallel, search_zones,
+    ParallelZoneTrainer, ZoneBound, ZoneProcessor, matching_zone_fragments, rebuild_zones_parallel,
+    search_zones,
 };
 
 pub const BLOOMFILTER_FILENAME: &str = "bloomfilter.lance";
@@ -637,6 +638,30 @@ impl ScalarIndex for BloomFilterIndex {
         })
     }
 
+    async fn candidate_fragment_ids(
+        &self,
+        query: &dyn AnyQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<RoaringBitmap>> {
+        let Some(typed_query) = query.as_any().downcast_ref::<BloomFilterQuery>() else {
+            return Ok(None);
+        };
+        // Translating a matching zone through a row remapper can enumerate every
+        // row in the zone. Keep the segment's coverage for the worker to filter.
+        if self.frag_reuse_index.is_some() || self.batch_remapper.is_some() {
+            return Ok(None);
+        }
+        if matches!(typed_query, BloomFilterQuery::IsNull())
+            && let Some(null_rows) = &self.null_rows
+        {
+            return Ok(Some(null_rows.iter().map(|(&id, _)| id).collect()));
+        }
+        matching_zone_fragments(&self.zones, metrics, |zone| {
+            self.evaluate_block_against_query(zone, typed_query)
+        })
+        .map(Some)
+    }
+
     fn results_are_row_addresses(&self) -> bool {
         true
     }
@@ -813,6 +838,54 @@ pub async fn read_bloomfilter_file_info(store: &dyn IndexStore) -> Result<BloomF
     Ok(BloomFilterFileInfo {
         params: BloomFilterIndexBuilderParams::from_file_metadata(metadata),
         has_null_rows: metadata.contains_key(NULL_BITMAP_META_KEY),
+    })
+}
+
+/// Physical Bloom filter block count and the build parameters recorded in its footer.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BloomFilterScanSummary {
+    pub num_blocks: u64,
+    pub expected_items_per_block: Option<u64>,
+    pub target_false_positive_probability: Option<f64>,
+}
+
+/// Inspect the Bloom filter footer without loading filter blocks or null membership.
+pub async fn read_bloomfilter_scan_summary(
+    store: &dyn IndexStore,
+) -> Result<BloomFilterScanSummary> {
+    let reader = store.open_index_file(BLOOMFILTER_FILENAME).await?;
+    let metadata = &reader.schema().metadata;
+    let expected_items_per_block = metadata
+        .get(BLOOMFILTER_ITEM_META_KEY)
+        .map(|value| {
+            value.parse::<u64>().map_err(|error| {
+                Error::corrupt_file_named(
+                    BLOOMFILTER_FILENAME,
+                    format!("invalid {BLOOMFILTER_ITEM_META_KEY}: {error}"),
+                )
+            })
+        })
+        .transpose()?;
+    let target_false_positive_probability = metadata
+        .get(BLOOMFILTER_PROBABILITY_META_KEY)
+        .map(|value| {
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|value| (0.0..1.0).contains(value) && *value > 0.0)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        BLOOMFILTER_FILENAME,
+                        format!("invalid {BLOOMFILTER_PROBABILITY_META_KEY}: {value}"),
+                    )
+                })
+        })
+        .transpose()?;
+    Ok(BloomFilterScanSummary {
+        num_blocks: reader.num_rows() as u64,
+        expected_items_per_block,
+        target_false_positive_probability,
     })
 }
 
@@ -1790,6 +1863,10 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
 
     fn name(&self) -> &str {
         "BloomFilter"
+    }
+
+    fn supports_fragment_pruning(&self) -> bool {
+        true
     }
 
     fn query_domain_recovery_support(&self, _index_details: &prost_types::Any) -> Option<bool> {
