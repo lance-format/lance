@@ -3,14 +3,14 @@
 
 //! Add a new, empty fragment.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
 use super::{Coordinate, Footprint, Ref};
 use crate::format::{Fragment, RowIdMeta, pb, pb_actions};
 use crate::rowids::read_row_ids;
 use crate::rowids::version::RowDatasetVersionMeta;
+use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
-use lance_core::{Error, Result};
 
 /// The contents of an [`AddFragment`], before its caller certifies them with
 /// [`AddFragment::new_unchecked`].
@@ -104,7 +104,7 @@ impl AddFragment {
         self.parts
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         if !self.parts.data_change && state.uses_stable_row_ids() {
             self.check_carries_lineage()?;
         }
@@ -130,7 +130,7 @@ impl AddFragment {
     /// A fragment that only moves rows keeps their identity, so it has to
     /// carry every lineage sequence: apply stamps whatever is left out as if
     /// the rows were new, with fresh row ids and this commit's version.
-    fn check_carries_lineage(&self) -> Result<()> {
+    fn check_carries_lineage(&self) -> ApplyResult<()> {
         let missing = [
             (self.parts.row_id_meta.is_none(), "row ids"),
             (
@@ -148,7 +148,7 @@ impl AddFragment {
         if missing.is_empty() {
             return Ok(());
         }
-        Err(Error::invalid_input(format!(
+        Err(ApplyError::rejected(format!(
             "AddFragment {:?} has data_change = false on a dataset with stable row ids but does \
              not carry its {}; a fragment that only moves rows must carry their row id \
              sequence and both row version sequences, inline or as a column, or be marked as \
@@ -309,6 +309,7 @@ mod tests {
     };
     use crate::transaction::action::{Action, AddDataFile, FieldRef, ReserveFragmentIds};
     use crate::transaction::test_support::{make_stable_row_id_manifest, sample_index_metadata};
+    use lance_core::Error;
     use roaring::RoaringBitmap;
     use rstest::rstest;
 
