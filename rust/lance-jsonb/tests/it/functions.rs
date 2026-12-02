@@ -6,6 +6,9 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use ethnum::I256;
 use lance_jsonb::Date;
@@ -73,6 +76,45 @@ fn test_path_exists() {
         let res = Selector::new(raw_jsonb).exists(&json_path);
         assert_eq!(res, Ok(expect));
     }
+}
+
+/// A slice whose end resolves before its start, or that is applied to an empty
+/// array, selects nothing, and an index past either end of the `i32` range is
+/// clamped like any other. Resolving the bounds in `i32` and clamping only the
+/// upper one used to wrap the end index to `usize::MAX` and never return.
+#[test]
+fn test_select_by_path_slice_out_of_range() {
+    let sources = [
+        (r#"{"a":[]}"#, r#"$.a[1 to last]"#, 0),
+        (r#"{"a":[]}"#, r#"$.a[0 to 5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to -1]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last-5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last+2147483647]"#, 3),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[last+2147483647]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[1 to last]"#, 2),
+    ];
+    let expected: Vec<usize> = sources.iter().map(|(_, _, count)| *count).collect();
+    // The selection runs on a helper thread so that a regression fails after
+    // the timeout instead of hanging the test binary.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let counts: Vec<usize> = sources
+            .iter()
+            .map(|(json, path, _)| {
+                let owned_jsonb = json.parse::<OwnedJsonb>().unwrap();
+                let json_path = parse_json_path(path.as_bytes()).unwrap();
+                Selector::new(owned_jsonb.as_raw())
+                    .select_values(&json_path)
+                    .unwrap()
+                    .len()
+            })
+            .collect();
+        tx.send(counts).unwrap();
+    });
+    let counts = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("slice selection did not return");
+    assert_eq!(counts, expected);
 }
 
 #[test]
@@ -948,4 +990,25 @@ fn test_undefined_jentry_type_is_rejected() {
         Err(Error::InvalidJsonb)
     ));
     assert!(serde_json::to_string(&raw).is_err());
+}
+
+/// A persisted value whose payload is cut short still has JEntries that claim
+/// the full length. `RawJsonb::new` takes such bytes, so the decoders have to
+/// fail with an error rather than panic.
+#[test]
+fn test_truncated_payload_is_rejected() {
+    // A scalar header and its JEntry occupy the first eight bytes.
+    for json in [r#""abcdef""#, "1.5"] {
+        let full = json.parse::<OwnedJsonb>().unwrap().to_vec();
+        for cut in 8..full.len() {
+            let raw = RawJsonb::new(&full[..cut]);
+            assert!(
+                matches!(
+                    from_raw_jsonb::<serde_json::Value>(&raw),
+                    Err(Error::InvalidJsonb)
+                ),
+                "{json} cut to {cut} bytes"
+            );
+        }
+    }
 }

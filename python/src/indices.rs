@@ -888,6 +888,7 @@ struct PyIndexScanCoverage {
     uncovered_data_bytes: Option<u64>,
     covered_live_row_ratio: Option<f64>,
     overlay_stale_row_slots: u64,
+    missing_live_rows: Option<u64>,
 }
 
 impl From<IndexScanCoverage> for PyIndexScanCoverage {
@@ -901,6 +902,7 @@ impl From<IndexScanCoverage> for PyIndexScanCoverage {
             uncovered_data_bytes: coverage.uncovered_data_bytes,
             covered_live_row_ratio: coverage.covered_live_row_ratio,
             overlay_stale_row_slots: coverage.overlay_stale_row_slots,
+            missing_live_rows: coverage.missing_live_rows,
         }
     }
 }
@@ -1007,7 +1009,7 @@ struct PyIndexScanHnswPartitionStatistics {
     max_level: Option<u64>,
 }
 
-/// Stored vector entry counts in partition-ID order.
+/// Stored vector entry counts and optional encoded bytes in partition-ID order.
 #[pyclass(
     name = "IndexScanIvfStatistics",
     module = "lance.indices",
@@ -1020,6 +1022,7 @@ struct PyIndexScanIvfStatistics {
     indexed_vector_entries: u64,
     num_partitions: u64,
     partition_entry_counts: Vec<u64>,
+    partition_bytes: Option<Vec<u64>>,
 }
 
 impl From<IndexScanIvfStatistics> for PyIndexScanIvfStatistics {
@@ -1028,6 +1031,7 @@ impl From<IndexScanIvfStatistics> for PyIndexScanIvfStatistics {
             indexed_vector_entries: layout.indexed_vector_entries,
             num_partitions: layout.num_partitions,
             partition_entry_counts: layout.partition_entry_counts,
+            partition_bytes: layout.partition_bytes,
         }
     }
 }

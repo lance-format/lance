@@ -600,6 +600,7 @@ Currently, Lance supports a growing list of expressions.
 * `~`, `~*`, `!~`, `!~*` (regular-expression match, `*` for case-insensitive)
 * `any_element(list_column, 'predicate')` (experimental), see [below](#filtering-on-elements-of-a-list-of-structs)
 * `CAST`
+* `CASE WHEN ... THEN ... [ELSE ...] END` and `CASE value WHEN ... THEN ... [ELSE ...] END`
 
 For example, the following filter string is acceptable:
 

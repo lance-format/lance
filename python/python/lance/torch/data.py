@@ -476,6 +476,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
                     columns=projected_columns,
                     batch_size=self.batch_size,
                     filt=self.filter,
+                    with_row_id=self.with_row_id,
                 )
             else:
                 raw_stream = sampler(
