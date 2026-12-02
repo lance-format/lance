@@ -371,6 +371,27 @@ def test_sharded_batch_sampler_filter_no_match(tmp_path: Path, randomize):
     assert list(sampler(ds, columns=["id"], filter="id > 100")) == []
 
 
+def test_filtered_sharded_iterators_keep_seeded_order(
+    tmp_path: Path, preserve_random_state
+):
+    # The filtered shuffle starts yielding after it buffers 256 batches.
+    dataset = lance.write_dataset(
+        pa.table({"id": range(280)}), tmp_path, max_rows_per_file=140
+    )
+    sampler = ShardedBatchSampler(rank=0, world_size=1, randomize=True, seed=7)
+    sampler.set_epoch(2)
+
+    def ids():
+        batches = sampler(dataset, columns=["id"], filter="id >= 0", batch_size=1)
+        return (batch["id"][0].as_py() for batch in batches)
+
+    caller_state = random.getstate()
+    expected = list(ids())
+    assert sorted(expected) == list(range(280))
+    assert list(zip(ids(), ids(), strict=True)) == [(row, row) for row in expected]
+    assert random.getstate() == caller_state
+
+
 def test_sharded_batch_sampler_filter_keeps_global_rng_without_randomize(
     tmp_path: Path, preserve_random_state
 ):
