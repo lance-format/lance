@@ -1834,8 +1834,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         )))
     }
 
-    /// Load (unless `preloaded` holds it) and filter one partition for
-    /// `query`.
+    /// Overlap the partition read with prefilter readiness, then apply its mask.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_partition(
         &self,
@@ -1846,7 +1845,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
         raw_query_context: Option<Arc<RabitRawQueryContext>>,
         wait_for_prefilter: bool,
-        preloaded: Option<Arc<PartitionEntry<S, Q>>>,
+        load: impl Future<Output = Result<Arc<PartitionEntry<S, Q>>>>,
     ) -> Result<PreparedPartitionSearch<S, Q>> {
         let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionPrepare);
         let prefilter_ready = async {
@@ -1855,12 +1854,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 pre_filter.wait_for_ready().await
             } else {
                 Ok(())
-            }
-        };
-        let load = async {
-            match preloaded {
-                Some(entry) => Ok(entry),
-                None => self.load_query_partition(partition_id, metrics).await,
             }
         };
         let (part_entry, ()) = tokio::try_join!(load, prefilter_ready)?;
@@ -3582,7 +3575,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                 metrics,
                 raw_query_context,
                 true,
-                None,
+                self.load_query_partition(partition_id, metrics),
             )
             .await?,
         ))
@@ -4170,7 +4163,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource 
                     metrics.as_ref(),
                     raw_query_context,
                     wait_for_prefilter,
-                    None,
+                    self.load_query_partition(partition_id, metrics.as_ref()),
                 )
                 .await?;
             Ok(Box::new(prepared) as Box<dyn PreparedPartition>)

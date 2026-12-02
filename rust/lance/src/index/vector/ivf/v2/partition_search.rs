@@ -336,11 +336,11 @@ pub(super) async fn search_partitions(
             // A strategy can decline scheduling and still configure a plane cache.
             // Feed eligible signs into the same CPU scheduler as whole partitions.
             if let Some(context) = fast
-                && let Some(signs) = context
-                    .prepare_fast_signs(partition_id, dist_q_c, shared_heap)
+                && let Some(prepared) = context
+                    .prepare_declined_fast(partition_id, query.clone(), dist_q_c, shared_heap)
                     .await?
             {
-                return Ok(Box::new(signs) as Box<dyn PreparedPartition>);
+                return Ok(Box::new(prepared) as Box<dyn PreparedPartition>);
             }
             source
                 .prepare_scored_partition(
