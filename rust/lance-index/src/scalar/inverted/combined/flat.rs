@@ -20,7 +20,7 @@ use super::super::index::{
     BlendedRows, FTS_SCHEMA, collect_flat_stats_multi, slice_into_batches,
     tokenize_and_blend_multi, tokenize_blend_and_score_multi,
 };
-use super::super::query::{Operator, Tokens};
+use super::super::query::{CombinedFieldsScoring, Operator, Tokens};
 use super::super::scorer::CombinedFieldsBM25Scorer;
 use super::super::tokenizer::document_tokenizer::LanceTokenizer;
 use super::stats::{CombinedCorpusStats, FlatFieldStats, build_combined_bm25_scorer};
@@ -53,11 +53,12 @@ pub async fn flat_combined_fields_search_stream(
     flat_covers_whole_corpus: bool,
     tokens: &Tokens,
     tokenizer: Box<dyn LanceTokenizer>,
-    operator: Operator,
+    scoring: impl Into<CombinedFieldsScoring>,
     target_batch_size: usize,
     elapsed_compute: Option<Time>,
     metrics: Option<&dyn MetricsCollector>,
 ) -> DataFusionResult<(SendableRecordBatchStream, Arc<CombinedFieldsBM25Scorer>)> {
+    let scoring = scoring.into();
     let terms = unique_terms(tokens);
     debug_assert_eq!(doc_col_indices.len(), columns.len());
     debug_assert_eq!(stats_masks.len(), columns.len());
@@ -108,7 +109,7 @@ pub async fn flat_combined_fields_search_stream(
         Arc::new(weights),
         Arc::new(stats_masks.to_vec()),
         emit_mask,
-        operator == Operator::And,
+        scoring.operator == Operator::And,
         elapsed_compute.clone(),
     )
     .await?;
@@ -131,7 +132,12 @@ pub async fn flat_combined_fields_search_stream(
         let terms_for_scoring = terms.clone();
         let scorer_for_scoring = scorer.clone();
         spawn_cpu(move || {
-            flat_combined_score(&terms_for_scoring, blended, scorer_for_scoring.as_ref())
+            flat_combined_score(
+                &terms_for_scoring,
+                blended,
+                scorer_for_scoring.as_ref(),
+                scoring,
+            )
         })
         .await?
     };
@@ -202,7 +208,7 @@ pub fn flat_combined_fields_search_with_scorer_stream(
     emit_mask: Option<Arc<RowAddrMask>>,
     tokens: &Tokens,
     tokenizer: Box<dyn LanceTokenizer>,
-    operator: Operator,
+    scoring: impl Into<CombinedFieldsScoring>,
     scorer: Arc<CombinedFieldsBM25Scorer>,
     target_batch_size: usize,
     elapsed_compute: Option<Time>,
@@ -233,7 +239,7 @@ pub fn flat_combined_fields_search_with_scorer_stream(
         Arc::new(doc_col_indices),
         Arc::new(weights),
         emit_mask,
-        operator == Operator::And,
+        scoring.into(),
         scorer,
         target_batch_size,
         elapsed_compute,
@@ -250,6 +256,7 @@ fn flat_combined_score(
     terms: &[String],
     blended: Vec<BlendedRows>,
     scorer: &CombinedFieldsBM25Scorer,
+    scoring: CombinedFieldsScoring,
 ) -> DataFusionResult<RecordBatch> {
     let num_terms = terms.len();
     let num_rows = blended.iter().map(|chunk| chunk.row_ids.len()).sum();
@@ -267,7 +274,7 @@ fn flat_combined_score(
                 .sum();
             if score > 0.0 {
                 row_ids.append_value(*input_row_id);
-                scores.append_value(score);
+                scores.append_value(scoring.scale_score(score)?);
             }
         }
     }
