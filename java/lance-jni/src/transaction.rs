@@ -31,6 +31,7 @@ use lance_core::datatypes::Field;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::{LanceFileVersion, V2_FORMAT_2_0, V2_FORMAT_2_1, V2_FORMAT_2_2};
 use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
+use lance_select::RowAddrTreeMap;
 use lance_table::format::Manifest;
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
@@ -837,15 +838,36 @@ fn inner_read_transaction<'local>(
     };
 
     let transaction = match transaction {
-        Some(transaction) => convert_to_java_transaction(env, transaction)?,
+        Some(transaction) => {
+            convert_to_java_transaction(env, transaction, CommitMetadata::default())?
+        }
         None => JObject::null(),
     };
     Ok(transaction)
 }
 
+#[derive(Default)]
+pub(crate) struct CommitMetadata {
+    pub(crate) affected_rows: Option<RowAddrTreeMap>,
+    pub(crate) inserted_row_count: Option<u64>,
+}
+
+impl CommitMetadata {
+    pub(crate) fn configure_builder(self, mut builder: CommitBuilder) -> CommitBuilder {
+        if let Some(affected_rows) = self.affected_rows {
+            builder = builder.with_affected_rows(affected_rows);
+        }
+        if let Some(count) = self.inserted_row_count {
+            builder = builder.with_inserted_row_count(count);
+        }
+        builder
+    }
+}
+
 pub(crate) fn convert_to_java_transaction<'local>(
     env: &mut JNIEnv<'local>,
     transaction: Transaction,
+    commit_metadata: CommitMetadata,
 ) -> Result<JObject<'local>> {
     let uuid = env.new_string(transaction.uuid)?;
     let tag = match transaction.tag {
@@ -857,10 +879,29 @@ pub(crate) fn convert_to_java_transaction<'local>(
         _ => JObject::null(),
     };
     let operation = convert_to_java_operation(env, Some(transaction.operation))?;
+    let affected_rows = match commit_metadata.affected_rows {
+        Some(rows) => {
+            let size = rows.serialized_size();
+            if size > i32::MAX as usize {
+                return Err(Error::runtime_error(format!(
+                    "Cannot export {size} bytes of affected rows to a Java byte array"
+                )));
+            }
+            let mut bytes = Vec::with_capacity(size);
+            rows.serialize_into(&mut bytes)?;
+            JObject::from(env.byte_array_from_slice(&bytes)?)
+        }
+        None => JObject::null(),
+    };
+    let inserted_row_count = commit_metadata
+        .inserted_row_count
+        .map(|count| u64_to_jlong("transaction.insertedRowCount", count))
+        .transpose()?
+        .unwrap_or(-1);
 
     let java_transaction = env.new_object(
         "org/lance/Transaction",
-        "(JLjava/lang/String;Lorg/lance/operation/Operation;Ljava/lang/String;Ljava/util/Map;)V",
+        "(JLjava/lang/String;Lorg/lance/operation/Operation;Ljava/lang/String;Ljava/util/Map;[BJ)V",
         &[
             JValue::Long(u64_to_jlong(
                 "transaction.readVersion",
@@ -870,6 +911,8 @@ pub(crate) fn convert_to_java_transaction<'local>(
             JValue::Object(&operation),
             JValue::Object(&tag),
             JValue::Object(&transaction_properties),
+            JValue::Object(&affected_rows),
+            JValue::Long(inserted_row_count),
         ],
     )?;
     Ok(java_transaction)
@@ -1144,13 +1187,19 @@ fn convert_to_java_operation_inner<'local>(
             )?;
             Ok(java_operation)
         }
-        Operation::DataReplacement { replacements } => {
+        Operation::DataReplacement {
+            replacements,
+            data_change,
+        } => {
             let java_replacements = export_vec(env, &replacements)?;
 
             Ok(env.new_object(
                 "org/lance/operation/DataReplacement",
-                "(Ljava/util/List;)V",
-                &[JValue::Object(&java_replacements)],
+                "(Ljava/util/List;Z)V",
+                &[
+                    JValue::Object(&java_replacements),
+                    JValue::Bool(data_change as u8),
+                ],
             )?)
         }
         Operation::DataOverlay { groups } => {
@@ -1242,6 +1291,11 @@ fn convert_to_java_operation_inner<'local>(
         }
         Operation::Unknown { .. } => Err(Error::input_error(
             "Cannot convert an operation written by a newer version of Lance".to_string(),
+        )),
+        // Transaction V2 is experimental for now and has no Java surface yet;
+        // a composite operation has no Java class to map onto.
+        Operation::CompositeOperation(_) => Err(Error::unsupported_error(
+            "CompositeOperation transactions are not exposed to the Java bindings".to_string(),
         )),
     }
 }
@@ -1450,7 +1504,7 @@ fn inner_commit_to_dataset<'local>(
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(&java_dataset, NATIVE_DATASET) }?;
         BlockingDataset::new(dataset_guard.inner.clone())
     };
-    let transaction = convert_to_rust_transaction(
+    let (transaction, commit_metadata) = convert_to_rust_transaction(
         env,
         java_transaction,
         Some(&java_allocator),
@@ -1481,6 +1535,7 @@ fn inner_commit_to_dataset<'local>(
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(&java_dataset, NATIVE_DATASET) }?;
         dataset_guard.commit_transaction(
             transaction,
+            commit_metadata,
             store_params,
             detached,
             enable_v2_manifest_paths,
@@ -1500,7 +1555,7 @@ fn convert_to_rust_transaction(
     java_transaction: JObject,
     allocator: Option<&JObject>,
     dataset: Option<&mut BlockingDataset>,
-) -> Result<Transaction> {
+) -> Result<(Transaction, CommitMetadata)> {
     let read_ver = nonnegative_jlong_to_u64(
         "transaction.readVersion",
         env.call_method(&java_transaction, "readVersion", "()J", &[])?
@@ -1530,11 +1585,28 @@ fn convert_to_rust_transaction(
             to_rust_map(env, &transaction_properties)
         },
     )?;
-    Ok(TransactionBuilder::new(read_ver, op)
+    let affected_rows = env
+        .get_field(&java_transaction, "affectedRows", "[B")?
+        .l()?;
+    let affected_rows = if affected_rows.is_null() {
+        None
+    } else {
+        let bytes = env.convert_byte_array(JByteArray::from(affected_rows))?;
+        Some(RowAddrTreeMap::deserialize_from(bytes.as_slice())?)
+    };
+    let inserted_row_count = env
+        .get_field(&java_transaction, "insertedRowCount", "J")?
+        .j()?;
+    let commit_metadata = CommitMetadata {
+        affected_rows,
+        inserted_row_count: u64::try_from(inserted_row_count).ok(),
+    };
+    let transaction = TransactionBuilder::new(read_ver, op)
         .uuid(uuid)
         .tag(tag)
         .transaction_properties(transaction_properties.map(Arc::new))
-        .build())
+        .build();
+    Ok((transaction, commit_metadata))
 }
 
 struct ConvertedSchema {
@@ -2094,7 +2166,13 @@ fn convert_to_rust_operation(
                 import_vec_from_method(env, java_operation, "replacements", |env, replacement| {
                     replacement.extract_object(env)
                 })?;
-            Operation::DataReplacement { replacements }
+            let data_change = env
+                .call_method(java_operation, "dataChange", "()Z", &[])?
+                .z()?;
+            Operation::DataReplacement {
+                replacements,
+                data_change,
+            }
         }
         "DataOverlay" => {
             let groups = import_vec_from_method(env, java_operation, "getGroups", |env, group| {
@@ -2445,7 +2523,7 @@ fn inner_commit_to_uri<'local>(
     } else {
         Some(allocator_obj)
     };
-    let transaction =
+    let (transaction, commit_metadata) =
         convert_to_rust_transaction(env, java_transaction, allocator_ref.as_ref(), ds.as_mut())?;
 
     // Build CommitBuilder with URI
@@ -2478,6 +2556,7 @@ fn inner_commit_to_uri<'local>(
         builder = builder.with_commit_handler(commit_handler);
     }
 
+    let builder = commit_metadata.configure_builder(builder);
     let dataset = block_on(builder.execute(transaction))?;
     let blocking_ds = BlockingDataset { inner: dataset };
     blocking_ds.into_java(env)

@@ -13,16 +13,17 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Shared};
 use futures::stream;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
-use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
+use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::Fragment;
 use lance_table::format::IndexMetadata;
 use lance_table::rowids::RowIdSequence;
@@ -36,8 +37,148 @@ use crate::Result;
 use crate::dataset::fragment::FileFragment;
 use crate::dataset::rowids::load_row_id_sequence;
 use crate::utils::future::SharedPrerequisite;
+use lookup::PreparedRowAddrMask as LookupMask;
 
 pub use lance_index::prefilter::{FilterLoader, PreFilter};
+
+pub(crate) mod lookup;
+/// Query-owned completion and a lock-free result for synchronous scoring.
+/// Neither the task nor its result retains the DatasetPreFilter owner.
+pub(super) struct MembershipPreparation {
+    result: Arc<OnceLock<Option<Arc<PreparedRowAddrMask>>>>,
+    completion: Option<Shared<BoxFuture<'static, ()>>>,
+}
+
+impl MembershipPreparation {
+    fn start(proof: Option<impl FnOnce() -> Option<PreparedRowAddrMask> + Send + 'static>) -> Self {
+        let result = Arc::new(OnceLock::new());
+        let Some(proof) = proof else {
+            let _ = result.set(None);
+            return Self {
+                result,
+                completion: None,
+            };
+        };
+        let destination = result.clone();
+        let task = tokio::spawn(async move {
+            let prepared = spawn_cpu(move || Ok::<_, crate::Error>(proof())).await?;
+            let _ = destination.set(prepared.map(Arc::new));
+            Ok::<_, crate::Error>(())
+        });
+        let destination = result.clone();
+        let completion = async move {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "optional membership preparation failed"),
+                Err(error) => tracing::warn!(%error, "optional membership preparation task failed"),
+            }
+            // Publish fallback before notifying any waiter, including on panic.
+            if destination.get().is_none() {
+                let _ = destination.set(None);
+            }
+        }
+        .boxed()
+        .shared();
+        Self {
+            result,
+            completion: Some(completion),
+        }
+    }
+
+    async fn wait_ready(&self) {
+        if let Some(completion) = &self.completion {
+            completion.clone().await;
+        }
+    }
+}
+
+/// Prepares the exact interval view of `inner`'s final mask once per query.
+///
+/// When `inner` is the query's dataset filter itself, the preparation lives in
+/// that filter's query-level cell and is shared by every index segment that
+/// searches with it. A mask-equivalent wrapper with a final mask of its own,
+/// such as a segment ownership filter, keeps a cell of its own; the parallel
+/// probes of that segment share the wrapper and so share its preparation.
+struct QueryMembershipPreFilter {
+    inner: Arc<dyn PreFilter>,
+    dataset: Option<Arc<DatasetPreFilter>>,
+    own: tokio::sync::OnceCell<MembershipPreparation>,
+    partition_row_counts: Box<dyn Fn() -> Vec<usize> + Send + Sync>,
+}
+
+impl QueryMembershipPreFilter {
+    fn preparation(&self) -> &tokio::sync::OnceCell<MembershipPreparation> {
+        self.dataset
+            .as_ref()
+            .map_or(&self.own, |dataset| &dataset.query_membership)
+    }
+}
+
+#[async_trait]
+impl PreFilter for QueryMembershipPreFilter {
+    async fn wait_for_ready(&self) -> Result<()> {
+        let preparation = self
+            .preparation()
+            .get_or_try_init(|| async {
+                // The cell belongs to this exact final-mask owner. Probes
+                // share its readiness, even when preparation is declined.
+                self.inner.wait_for_ready().await?;
+                // No await between starting and publishing the shared task: a
+                // cancelled first waiter must not start another CPU proof.
+                let proof = PreparedRowAddrMask::prepare(
+                    self.inner.mask(),
+                    std::iter::once_with(|| (self.partition_row_counts)()).flatten(),
+                );
+                Ok::<_, crate::Error>(MembershipPreparation::start(proof))
+            })
+            .await?;
+        preparation.wait_ready().await;
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    fn selects_nothing(&self) -> bool {
+        self.inner.selects_nothing()
+    }
+
+    fn needs_partition_row_ids(&self) -> bool {
+        self.inner.needs_partition_row_ids()
+    }
+
+    fn is_empty_for(&self, rows: &RowAddrTreeMap) -> bool {
+        self.inner.is_empty_for(rows)
+    }
+
+    fn deletions_only(&self) -> bool {
+        self.inner.deletions_only()
+    }
+
+    fn mask(&self) -> Arc<RowAddrMask> {
+        self.inner.mask()
+    }
+
+    fn prepared_mask(&self) -> Option<Arc<PreparedRowAddrMask>> {
+        self.preparation()
+            .get()
+            .and_then(|preparation| preparation.result.get())
+            .and_then(Clone::clone)
+    }
+
+    fn is_mask_equivalent(&self) -> bool {
+        self.inner.is_mask_equivalent()
+    }
+
+    fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+        self.inner.filter_row_ids(row_ids)
+    }
+
+    fn filter_row_offsets_into(&self, row_ids: &[u64], out: &mut Vec<u32>) {
+        self.inner.filter_row_offsets_into(row_ids, out);
+    }
+}
 
 /// Hash of a fragment set for mask cache keys, so masks restricted to different
 /// fragment sets do not share an entry. `RoaringBitmap` doesn't implement `Hash`,
@@ -68,22 +209,68 @@ pub struct DatasetPreFilter {
     // Row addresses whose index entries are stale due to a newer data overlay committed after
     // the index was built. Computed synchronously at plan time and ANDead into the final mask
     // so the index never returns those rows.
-    pub(super) overlay_block: Option<RowAddrMask>,
+    pub(super) overlay_block: Option<Arc<RowAddrMask>>,
     // When the tasks are finished this is the combined filter
     pub(super) final_mask: Mutex<OnceCell<Arc<RowAddrMask>>>,
+    pub(super) lookup_mask: OnceLock<LookupMask>,
+    // The first guaranteed-work budget, including a rejected None, is query-local.
+    // A later delta retains fallback rather than repeating the proof.
+    pub(super) query_membership: tokio::sync::OnceCell<MembershipPreparation>,
 }
 
 impl DatasetPreFilter {
+    /// Attach lazy, query-local preparation only to this exact final-mask owner.
+    /// Partition loading still precedes the existing async ready boundary.
+    pub(crate) fn with_query_membership(
+        self: &Arc<Self>,
+        candidate: Arc<dyn PreFilter>,
+        partition_row_counts: impl Fn() -> Vec<usize> + Send + Sync + 'static,
+    ) -> Arc<dyn PreFilter> {
+        let base: Arc<dyn PreFilter> = self.clone();
+        if candidate.is_empty()
+            || !candidate.is_mask_equivalent()
+            || !Arc::ptr_eq(&base, &candidate)
+            || self
+                .query_membership
+                .get()
+                .is_some_and(|state| state.result.get().is_some())
+        {
+            return candidate;
+        }
+        Arc::new(QueryMembershipPreFilter {
+            inner: candidate,
+            dataset: Some(self.clone()),
+            own: tokio::sync::OnceCell::new(),
+            partition_row_counts: Box::new(partition_row_counts),
+        })
+    }
+
+    /// Attach the same lazy preparation to a mask-equivalent restriction of
+    /// this query's filter whose final mask differs from it, such as a segment
+    /// ownership filter. The caller must have derived `restricted` from this
+    /// query's filter. The wrapper prepares its own final mask once; the
+    /// parallel probes of that segment share it.
+    pub(crate) fn with_restricted_membership(
+        restricted: Arc<dyn PreFilter>,
+        partition_row_counts: impl Fn() -> Vec<usize> + Send + Sync + 'static,
+    ) -> Arc<dyn PreFilter> {
+        if restricted.is_empty() || !restricted.is_mask_equivalent() {
+            return restricted;
+        }
+        Arc::new(QueryMembershipPreFilter {
+            inner: restricted,
+            dataset: None,
+            own: tokio::sync::OnceCell::new(),
+            partition_row_counts: Box::new(partition_row_counts),
+        })
+    }
+
     pub fn new(
         dataset: Arc<Dataset>,
         indices: &[IndexMetadata],
         filter: Option<Box<dyn FilterLoader>>,
     ) -> Self {
-        let filter = filter.map(|filter| {
-            async move { filter.load().await.map(Arc::new) }
-                .in_current_span()
-                .boxed()
-        });
+        let filter = filter.map(|filter| filter.load().in_current_span().boxed());
         Self::new_with_filter_future(dataset, indices, filter)
     }
 
@@ -116,6 +303,8 @@ impl DatasetPreFilter {
             deleted_fragments: None,
             overlay_block: None,
             final_mask: Mutex::new(OnceCell::new()),
+            lookup_mask: OnceLock::new(),
+            query_membership: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -143,6 +332,8 @@ impl DatasetPreFilter {
             deleted_fragments: None,
             overlay_block: None,
             final_mask: Mutex::new(OnceCell::new()),
+            lookup_mask: OnceLock::new(),
+            query_membership: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -172,7 +363,7 @@ impl DatasetPreFilter {
         .collect::<Vec<_>>()
         .await;
         let mut frag_id_deletion_vectors = stream::iter(frag_id_deletion_vectors)
-            .buffer_unordered(dataset.object_store.io_parallelism());
+            .buffer_unordered(dataset.table_state.object_store.io_parallelism());
 
         let mut deleted_ids = RowAddrTreeMap::new();
         while let Some((id, deletion_vector)) = frag_id_deletion_vectors.try_next().await? {
@@ -210,7 +401,7 @@ impl DatasetPreFilter {
             }
             Ok::<_, crate::Error>((id, live_rows))
         })
-        .buffer_unordered(dataset.object_store.io_parallelism());
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
         let mut allowed = RowAddrTreeMap::new();
         while let Some((id, rows)) = fragment_rows.try_next().await? {
             allowed.insert_bitmap(id, rows);
@@ -219,7 +410,7 @@ impl DatasetPreFilter {
     }
 
     #[instrument(level = "debug", skip_all)]
-    pub(super) async fn do_create_deletion_mask_row_id(
+    pub(crate) async fn do_create_deletion_mask_row_id(
         dataset: Arc<Dataset>,
         restrict_to: Option<RoaringBitmap>,
     ) -> Result<Arc<RowAddrMask>> {
@@ -252,7 +443,7 @@ impl DatasetPreFilter {
                     let (row_ids, deletion_vector) = join!(row_ids, deletion_vector);
                     Ok::<_, crate::Error>((row_ids?, deletion_vector?))
                 })
-                .buffer_unordered(dataset.object_store.as_ref().io_parallelism())
+                .buffer_unordered(dataset.table_state.object_store.as_ref().io_parallelism())
                 .try_collect::<Vec<_>>()
                 .await
         }
@@ -288,19 +479,15 @@ impl DatasetPreFilter {
 
             Ok(RowAddrMask::from_allowed(allow_list))
         };
-        let Some(e_tag) = dataset.manifest_location().e_tag.as_deref() else {
-            return load_mask().await.map(Arc::new);
-        };
+        let (cache, e_tag) = dataset
+            .table_state
+            .row_visibility_cache(dataset.manifest(), &dataset.table_state.metadata_cache);
         let key = crate::session::caches::RowAddrMaskKey {
             version: dataset.manifest().version,
-            e_tag: Some(e_tag),
+            e_tag,
             restrict_hash,
         };
-        dataset
-            .metadata_cache
-            .as_ref()
-            .get_or_insert_with_key(key, load_mask)
-            .await
+        cache.get_or_insert_with_key(key, load_mask).await
     }
 
     /// True when the only rows this prefilter removes are deleted rows and rows
@@ -314,6 +501,8 @@ impl DatasetPreFilter {
             deleted_fragments,
             overlay_block,
             final_mask: _,
+            lookup_mask: _,
+            query_membership: _,
         } = self;
         filtered_ids.is_none() && deleted_fragments.is_none() && overlay_block.is_none()
     }
@@ -329,7 +518,7 @@ impl DatasetPreFilter {
     /// Block specific row addresses from index results because their index entries are stale
     /// due to a data overlay committed after the index was built.
     pub fn with_overlay_block(mut self, block: RowAddrMask) -> Self {
-        self.overlay_block = Some(block);
+        self.overlay_block = Some(Arc::new(block));
         self
     }
 
@@ -410,24 +599,16 @@ impl DatasetPreFilter {
             };
             Some(Self::do_create_deletion_mask_row_id(dataset.clone(), restrict_to).boxed())
         } else {
-            // Deletion files of a version are immutable, so the mask is built once per
-            // (version, fragment set) and shared by every later query of that version,
-            // as the row-id path above does. Without an e-tag a recreated dataset could
-            // reuse another generation's entry, so such masks are not cached.
-            let Some(e_tag) = dataset.manifest_location().e_tag.clone() else {
-                return Some(Self::load_address_mask(
-                    dataset,
-                    fragments,
-                    restrict_to_fragments,
-                    missing_frags,
-                    frags_with_deletion_files,
-                ));
-            };
+            // The deletion files, snapshot identity, and fragment scope are immutable.
             Some(
                 async move {
+                    let (cache, e_tag) = dataset.table_state.row_visibility_cache(
+                        dataset.manifest(),
+                        &dataset.table_state.metadata_cache,
+                    );
                     let key = crate::session::caches::RowAddrMaskKey {
                         version: dataset.manifest().version,
-                        e_tag: Some(e_tag.as_str()),
+                        e_tag,
                         // Bit 0 separates the restricted allow list from the unrestricted
                         // block list over the same fragments. A version either uses stable
                         // row ids or not, so these never meet the row-id path's entries.
@@ -436,9 +617,7 @@ impl DatasetPreFilter {
                         ),
                     };
                     let loader_dataset = dataset.clone();
-                    dataset
-                        .metadata_cache
-                        .as_ref()
+                    cache
                         .get_or_insert_with_key(key, move || async move {
                             let mask = Self::load_address_mask(
                                 loader_dataset,
@@ -469,6 +648,15 @@ impl DatasetPreFilter {
         } else {
             Self::do_create_deletion_mask(dataset, missing_frags, frags_with_deletion_files).boxed()
         }
+    }
+
+    fn prepared_lookup(&self, num_rows_lower_bound: usize) -> Option<&LookupMask> {
+        self.lookup_mask.get().or_else(|| {
+            (num_rows_lower_bound >= 65536).then(|| {
+                self.lookup_mask
+                    .get_or_init(|| LookupMask::for_probe_rows(self.mask(), num_rows_lower_bound))
+            })
+        })
     }
 }
 
@@ -521,30 +709,33 @@ impl PreFilter for DatasetPreFilter {
         }
         let final_mask = self.final_mask.lock().unwrap();
         final_mask.get_or_init(|| {
-            // Deletions only: `RowAddrMask::default()` selects every row, so the
-            // combined mask is the deletion mask itself. Share it instead of copying.
-            if self.only_deletions()
-                && let Some(deleted_ids) = &self.deleted_ids
-            {
-                return deleted_ids.get_ready();
-            }
-            let mut combined = RowAddrMask::default();
-            if let Some(filtered_ids) = &self.filtered_ids {
-                combined = combined & filtered_ids.get_ready().as_ref().clone();
-            }
-            if let Some(deleted_ids) = &self.deleted_ids {
-                combined = combined & (*deleted_ids.get_ready()).clone();
-            }
-            if let Some(deleted) = &self.deleted_fragments {
+            // Every mask is shared (with its cache or with this prefilter), so
+            // they are intersected by reference and only the result is
+            // allocated; a lone mask is handed out as is.
+            let deleted_fragments = self.deleted_fragments.as_ref().map(|deleted| {
                 let mut block_list = RowAddrTreeMap::new();
                 for frag_id in deleted.iter() {
                     block_list.insert_fragment(frag_id);
                 }
-                combined = combined & RowAddrMask::from_block(block_list);
-            }
-            if let Some(overlay_block) = &self.overlay_block {
-                combined = combined & overlay_block.clone();
-            }
+                Arc::new(RowAddrMask::from_block(block_list))
+            });
+            let mut masks = [
+                self.filtered_ids.as_ref().map(|ids| ids.get_ready()),
+                self.deleted_ids.as_ref().map(|ids| ids.get_ready()),
+                deleted_fragments,
+                self.overlay_block.clone(),
+            ]
+            .into_iter()
+            .flatten();
+            let Some(first) = masks.next() else {
+                return Arc::new(RowAddrMask::default());
+            };
+            let Some(second) = masks.next() else {
+                return first;
+            };
+            let combined = masks.fold(first.intersect_ref(&second), |combined, mask| {
+                combined.intersect_with(&mask)
+            });
             Arc::new(combined)
         });
 
@@ -556,6 +747,10 @@ impl PreFilter for DatasetPreFilter {
             && self.filtered_ids.is_none()
             && self.deleted_fragments.is_none()
             && self.overlay_block.is_none()
+    }
+
+    fn deletions_only(&self) -> bool {
+        self.only_deletions()
     }
 
     /// Get the row id mask for this prefilter
@@ -576,6 +771,17 @@ impl PreFilter for DatasetPreFilter {
             .is_some_and(|mask| mask_selects_nothing(mask))
     }
 
+    fn is_mask_equivalent(&self) -> bool {
+        true
+    }
+
+    fn prepared_mask(&self) -> Option<Arc<PreparedRowAddrMask>> {
+        self.query_membership
+            .get()
+            .and_then(|preparation| preparation.result.get())
+            .and_then(Clone::clone)
+    }
+
     /// Check whether a slice of row ids should be included in a query.
     ///
     /// Returns a vector of indices into the input slice that should be included,
@@ -584,16 +790,268 @@ impl PreFilter for DatasetPreFilter {
     /// This method must be called after `wait_for_ready`
     #[instrument(level = "debug", skip_all)]
     fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
-        self.mask().selected_indices(row_ids)
+        match self.prepared_lookup(row_ids.size_hint().0) {
+            Some(mask) => mask.selected_indices(row_ids),
+            None => self.mask().selected_indices(row_ids),
+        }
+    }
+
+    fn filter_row_offsets_into(&self, row_ids: &[u64], out: &mut Vec<u32>) {
+        match self.prepared_lookup(row_ids.len()) {
+            Some(mask) => mask.selected_offsets_into(row_ids, out),
+            None => self.mask().selected_offsets_into(row_ids.iter(), out),
+        }
     }
 }
 
 #[cfg(test)]
 mod test {
+    use lance_core::utils::address::RowAddress;
     use lance_select::RowSetOps;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     /// Only an empty allow list selects nothing; a block list, even of
     /// every row the caller knows about, never proves it.
+    fn query_mask() -> RowAddrMask {
+        RowAddrMask::from_allowed(
+            (0..32)
+                .flat_map(|key| {
+                    (0..32).map(move |offset| u64::from(RowAddress::new_from_parts(key, offset)))
+                })
+                .collect(),
+        )
+    }
+
+    fn query_filter(mask: Option<RowAddrMask>) -> Arc<DatasetPreFilter> {
+        Arc::new(DatasetPreFilter {
+            deleted_ids: None,
+            filtered_ids: mask
+                .map(|mask| SharedPrerequisite::spawn(async move { Ok(Arc::new(mask)) })),
+            deleted_fragments: None,
+            overlay_block: None,
+            final_mask: Mutex::new(OnceCell::new()),
+            lookup_mask: OnceLock::new(),
+            query_membership: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn query_membership_concurrent_waiters_share_one_proof() {
+        let base = query_filter(Some(query_mask()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count_calls = calls.clone();
+        let filter = base.with_query_membership(base.clone(), move || {
+            count_calls.fetch_add(1, Ordering::SeqCst);
+            vec![4096]
+        });
+        futures::future::join_all((0..32).map(|_| filter.wait_for_ready()))
+            .await
+            .into_iter()
+            .for_each(|result| result.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let prepared = filter.prepared_mask().unwrap();
+        assert!(base.query_membership.get().unwrap().completion.is_some());
+        for _ in 0..32 {
+            assert!(Arc::ptr_eq(&prepared, &filter.prepared_mask().unwrap()));
+        }
+        let rows = [0, 1, 31, 32, u64::from(RowAddress::new_from_parts(31, 31))];
+        assert_eq!(
+            prepared.selected_indices(rows.iter()),
+            filter.filter_row_ids(Box::new(rows.iter()))
+        );
+        let owner = Arc::downgrade(&base);
+        drop(filter);
+        drop(base);
+        assert!(
+            owner.upgrade().is_none(),
+            "the query task must not retain its Dataset owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_membership_concurrent_waiters_share_declined_readiness() {
+        struct CountingFilter {
+            ready_calls: AtomicUsize,
+            mask: Arc<RowAddrMask>,
+        }
+
+        #[async_trait]
+        impl PreFilter for CountingFilter {
+            async fn wait_for_ready(&self) -> Result<()> {
+                self.ready_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(())
+            }
+
+            fn is_empty(&self) -> bool {
+                false
+            }
+
+            fn mask(&self) -> Arc<RowAddrMask> {
+                self.mask.clone()
+            }
+
+            fn is_mask_equivalent(&self) -> bool {
+                true
+            }
+
+            fn filter_row_ids<'a>(&self, rows: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+                self.mask.selected_indices(rows)
+            }
+        }
+
+        let inner = Arc::new(CountingFilter {
+            ready_calls: AtomicUsize::new(0),
+            mask: Arc::new(query_mask().also_block([1].into_iter().collect())),
+        });
+        let filter = DatasetPreFilter::with_restricted_membership(inner.clone(), || {
+            panic!("a gap must decline preparation before reading partition counts")
+        });
+        let results = futures::future::join_all((0..32).map(|_| filter.wait_for_ready())).await;
+        for result in results {
+            result.unwrap();
+        }
+        assert_eq!(inner.ready_calls.load(Ordering::SeqCst), 1);
+        assert!(filter.prepared_mask().is_none());
+        let rows = [0, 1, 2];
+        assert_eq!(filter.filter_row_ids(Box::new(rows.iter())), [0, 2]);
+    }
+
+    #[tokio::test]
+    async fn query_membership_cancelled_first_waiter_keeps_shared_task() {
+        let base = query_filter(Some(query_mask()));
+        base.wait_for_ready().await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count_calls = calls.clone();
+        let filter = base.with_query_membership(base.clone(), move || {
+            count_calls.fetch_add(1, Ordering::SeqCst);
+            vec![4096]
+        });
+        {
+            let wait = filter.wait_for_ready();
+            futures::pin_mut!(wait);
+            assert!(futures::poll!(wait.as_mut()).is_pending());
+        }
+        tokio::time::timeout(Duration::from_secs(2), filter.wait_for_ready())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(filter.prepared_mask().is_some());
+    }
+
+    #[tokio::test]
+    async fn query_membership_failed_task_publishes_fallback() {
+        let preparation = MembershipPreparation::start(Some(|| -> Option<PreparedRowAddrMask> {
+            panic!("injected optional proof failure")
+        }));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            futures::future::join_all((0..16).map(|_| preparation.wait_ready())),
+        )
+        .await
+        .unwrap();
+        assert!(preparation.result.get().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn query_membership_low_budget_is_sticky_without_dispatch() {
+        let base = query_filter(Some(query_mask()));
+        let filter = base.with_query_membership(base.clone(), || vec![1]);
+        filter.wait_for_ready().await.unwrap();
+        assert!(filter.prepared_mask().is_none());
+        let state = base.query_membership.get().unwrap();
+        assert!(state.completion.is_none());
+        let result = state.result.clone();
+        let later = base.with_query_membership(base.clone(), || {
+            panic!("a later budget must not be consumed")
+        });
+        later.wait_for_ready().await.unwrap();
+        assert!(Arc::ptr_eq(
+            &result,
+            &base.query_membership.get().unwrap().result
+        ));
+        assert!(later.prepared_mask().is_none());
+    }
+
+    #[rstest]
+    #[case::all(RowAddrMask::all_rows())]
+    #[case::empty(RowAddrMask::allow_nothing())]
+    #[case::block(RowAddrMask::from_block([0].into_iter().collect()))]
+    #[tokio::test]
+    async fn query_membership_unsupported_shape_does_not_consume_counts(#[case] mask: RowAddrMask) {
+        let base = query_filter(Some(mask));
+        let filter = base.with_query_membership(base.clone(), || {
+            panic!("unsupported shapes must reject before metadata")
+        });
+        filter.wait_for_ready().await.unwrap();
+        assert!(filter.prepared_mask().is_none());
+        assert!(base.query_membership.get().unwrap().completion.is_none());
+        assert_eq!(filter.selects_nothing(), base.selects_nothing());
+    }
+
+    #[tokio::test]
+    async fn query_membership_holes_keep_exact_fallback() {
+        let excluded = u64::from(RowAddress::new_from_parts(3, 7));
+        let mask = query_mask().also_block([excluded].into_iter().collect());
+        let base = query_filter(Some(mask));
+        let filter = base.with_query_membership(base.clone(), || vec![4096]);
+        filter.wait_for_ready().await.unwrap();
+        assert!(filter.prepared_mask().is_none());
+        assert!(base.query_membership.get().unwrap().completion.is_some());
+        let rows = [excluded - 1, excluded, excluded + 1];
+        assert_eq!(filter.filter_row_ids(Box::new(rows.iter())), [0, 2]);
+    }
+
+    #[tokio::test]
+    async fn query_membership_no_filter_or_different_owner_retains_arc() {
+        let no_filter = query_filter(None);
+        let original: Arc<dyn PreFilter> = no_filter.clone();
+        let returned =
+            no_filter.with_query_membership(original.clone(), || panic!("no-filter metadata"));
+        assert!(Arc::ptr_eq(&original, &returned));
+        assert!(no_filter.query_membership.get().is_none());
+        let base = query_filter(Some(query_mask()));
+        let other: Arc<dyn PreFilter> = query_filter(Some(query_mask()));
+        let returned =
+            base.with_query_membership(other.clone(), || panic!("different-owner metadata"));
+        assert!(Arc::ptr_eq(&other, &returned));
+        assert!(base.query_membership.get().is_none());
+    }
+
+    struct AdditionalHook;
+
+    #[async_trait]
+    impl PreFilter for AdditionalHook {
+        async fn wait_for_ready(&self) -> Result<()> {
+            Ok(())
+        }
+        fn is_empty(&self) -> bool {
+            false
+        }
+        fn mask(&self) -> Arc<RowAddrMask> {
+            Arc::new(RowAddrMask::all_rows())
+        }
+        fn filter_row_ids<'a>(&self, rows: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+            rows.enumerate()
+                .filter_map(|(position, row)| (row % 2 == 0).then_some(position as u64))
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn query_membership_custom_hook_retains_original_arc() {
+        let base = query_filter(Some(query_mask()));
+        let custom: Arc<dyn PreFilter> = Arc::new(AdditionalHook);
+        let returned = base.with_query_membership(custom.clone(), || panic!("custom metadata"));
+        assert!(Arc::ptr_eq(&custom, &returned));
+        returned.wait_for_ready().await.unwrap();
+        let rows = [2, 3, 4];
+        assert_eq!(returned.filter_row_ids(Box::new(rows.iter())), [0, 2]);
+        assert!(base.query_membership.get().is_none());
+    }
+
     #[test]
     fn selects_nothing_needs_an_empty_allow_list() {
         use super::mask_selects_nothing;
@@ -680,6 +1138,96 @@ mod test {
         deletions_no_missing_frags: Arc<Dataset>,
         deletions_missing_frags: Arc<Dataset>,
         only_missing_frags: Arc<Dataset>,
+    }
+
+    #[rstest]
+    #[case::allow(true)]
+    #[case::block(false)]
+    #[test]
+    fn test_dataset_prepared_mask_reuses_offsets(#[case] allow: bool) {
+        let rows = (0..70000_u64).rev().collect::<Vec<_>>();
+        let selected = rows.iter().copied().filter(|row| row % 3 == 0).collect();
+        let mask = Arc::new(if allow {
+            RowAddrMask::from_allowed(selected)
+        } else {
+            RowAddrMask::from_block(selected)
+        });
+        let filter = DatasetPreFilter {
+            deleted_ids: None,
+            filtered_ids: None,
+            deleted_fragments: None,
+            overlay_block: Some(mask.clone()),
+            final_mask: Mutex::new(OnceCell::from(mask.clone())),
+            lookup_mask: OnceLock::new(),
+            query_membership: tokio::sync::OnceCell::new(),
+        };
+        let mut offsets = vec![u32::MAX];
+        filter.filter_row_offsets_into(&rows[..8], &mut offsets);
+        assert!(filter.lookup_mask.get().is_none());
+        assert_eq!(
+            offsets
+                .iter()
+                .map(|&offset| u64::from(offset))
+                .collect::<Vec<_>>(),
+            mask.selected_indices(rows[..8].iter())
+        );
+        filter.filter_row_offsets_into(&rows, &mut offsets);
+        let prepared = filter.lookup_mask.get().unwrap();
+        assert_eq!(
+            offsets
+                .iter()
+                .map(|&offset| u64::from(offset))
+                .collect::<Vec<_>>(),
+            mask.selected_indices(rows.iter())
+        );
+        assert_eq!(
+            filter.filter_row_ids(Box::new(rows.iter())),
+            mask.selected_indices(rows.iter())
+        );
+        filter.filter_row_offsets_into(&rows[..8], &mut offsets);
+        assert_eq!(
+            offsets
+                .iter()
+                .map(|&offset| u64::from(offset))
+                .collect::<Vec<_>>(),
+            mask.selected_indices(rows[..8].iter())
+        );
+        assert!(std::ptr::eq(prepared, filter.lookup_mask.get().unwrap()));
+        filter.filter_row_offsets_into(&[], &mut offsets);
+        assert!(offsets.is_empty());
+    }
+
+    #[test]
+    fn test_dataset_prepared_mask_skips_large_domain() {
+        let (mask, probes) = lookup::tests::broad_mask_and_probes();
+        let filter = DatasetPreFilter {
+            deleted_ids: None,
+            filtered_ids: None,
+            deleted_fragments: None,
+            overlay_block: Some(mask.clone()),
+            final_mask: Mutex::new(OnceCell::from(mask.clone())),
+            lookup_mask: OnceLock::new(),
+            query_membership: tokio::sync::OnceCell::new(),
+        };
+        let mut offsets = Vec::new();
+        for probe in &probes {
+            filter.filter_row_offsets_into(probe, &mut offsets);
+            assert_eq!(
+                offsets
+                    .iter()
+                    .map(|&row| u64::from(row))
+                    .collect::<Vec<_>>(),
+                mask.selected_indices(probe.iter())
+            );
+            assert_eq!(
+                filter.filter_row_ids(Box::new(probe.iter())),
+                mask.selected_indices(probe.iter())
+            );
+        }
+        assert!(Arc::ptr_eq(
+            filter.lookup_mask.get().unwrap().original_mask().unwrap(),
+            &mask
+        ));
     }
 
     async fn test_datasets(use_stable_row_id: bool) -> TestDatasets {
@@ -950,6 +1498,7 @@ mod test {
     #[tokio::test]
     async fn test_deletion_mask_recreated_at_same_uri(
         #[values(false, true)] use_stable_row_id: bool,
+        #[values(false, true)] has_e_tag: bool,
     ) {
         let temp_dir = lance_core::utils::tempfile::TempStrDir::default();
         let tmp_path = &temp_dir;
@@ -973,6 +1522,9 @@ mod test {
         let mut dataset = write(10).await;
         dataset.delete("x = 9").await.unwrap();
         assert_eq!(dataset.manifest().version, 2);
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let mask = DatasetPreFilter::create_deletion_mask(
             Arc::new(dataset.clone()),
             RoaringBitmap::from_iter(0..1),
@@ -992,6 +1544,9 @@ mod test {
         let mut dataset = write(20).await;
         dataset.delete("x = 19").await.unwrap();
         assert_eq!(dataset.manifest().version, 2);
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let mask = DatasetPreFilter::create_deletion_mask(
             Arc::new(dataset),
             RoaringBitmap::from_iter(0..1),
@@ -1008,12 +1563,12 @@ mod test {
 
     #[rstest]
     #[tokio::test]
-    async fn test_deletion_mask_without_generation_token_is_not_cached(
+    async fn test_deletion_mask_without_e_tag_is_cached(
         #[values(false, true)] use_stable_row_id: bool,
     ) {
         let datasets = test_datasets(use_stable_row_id).await;
         let mut dataset = (*datasets.deletions_no_missing_frags).clone();
-        dataset.manifest_location.e_tag = None;
+        dataset.table_state.manifest_location.e_tag = None;
         let dataset = Arc::new(dataset);
 
         let load_mask = || {
@@ -1028,7 +1583,7 @@ mod test {
         let first = load_mask().await;
         let second = load_mask().await;
 
-        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &second));
         if use_stable_row_id {
             assert_eq!(second.allow_list(), Some(&RowAddrTreeMap::from_iter(0..8)));
         } else {
@@ -1096,7 +1651,8 @@ mod test {
         // A recreated dataset restarts its version history, so an entry from
         // the same version under a different e-tag must not be reused.
         let mut other_generation = (*dataset).clone();
-        other_generation.manifest_location.e_tag = Some("second-generation".to_string());
+        other_generation.table_state.manifest_location.e_tag =
+            Some("second-generation".to_string());
         let other_generation_mask =
             DatasetPreFilter::create_deletion_mask_impl(Arc::new(other_generation), covered, false)
                 .expect("deletion mask")

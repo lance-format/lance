@@ -11,6 +11,7 @@ use arc_swap::ArcSwap;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use lance_core::datatypes::Schema;
+use lance_core::memory::{Component, MemoryObserver, register_component};
 use lance_core::{Error, Result};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStore;
@@ -53,7 +54,6 @@ use crate::dataset::mem_wal::wal::{
     BatchDurableWatcher, TriggerIndexApply, TriggerWalFlush, WalAppender, WalFlushFailure,
     WalFlushResult, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig, WriterCursors,
 };
-use crate::dataset::write::ExternalBlobMode;
 
 /// Result of a write operation.
 #[derive(Debug)]
@@ -146,6 +146,16 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
         // Oldest first, so the front of the queue is what a waiter parks on.
         oldest_flush: state.frozen_flush_watchers.front().cloned(),
     }));
+}
+
+/// The bytes a MemTable-mode writer holds, for the memory gauges.
+fn memtable_retained_bytes(memory: &ArcSwap<ResidentMemTables>) -> u64 {
+    ShardMemory::retained_in(&memory.load()) as u64
+}
+
+/// The bytes a WAL-only writer holds, for the memory gauges.
+fn wal_queue_bytes(state: &WalOnlyState) -> u64 {
+    state.queue_bytes() as u64
 }
 
 /// ShardWriter state shared across tasks.
@@ -386,6 +396,9 @@ impl SharedWriterState {
         let Some(target) = memtable.target() else {
             return Ok((batches, None, false));
         };
+        // Reject capacity overflow before preparing Blob sidecars: a shared
+        // open pack may already contain payloads from accepted writes.
+        memtable.reserve_dictionary_values(&batches)?;
         let logical_schema = Schema::try_from(schema.storage.as_ref())?;
         let data_dir = target
             .generation_path(&self.base_path, &self.config.dir_id, &self.shard_id)
@@ -398,19 +411,15 @@ impl SharedWriterState {
             .unwrap_or_default();
         let source_store_params = self.config.store_params.clone().unwrap_or_default();
         let new_preprocessor = || {
-            BlobPreprocessor::new(
+            BlobPreprocessor::for_mem_wal(
                 self.object_store.as_ref().clone(),
                 data_dir.clone(),
                 target.data_file_key().to_string(),
                 &logical_schema,
-                None,
-                true,
-                ExternalBlobMode::Reference,
                 source_store_registry,
                 source_store_params,
-                None,
+                memtable.blob_id_allocator(),
             )
-            .map(|preprocessor| preprocessor.for_mem_wal(memtable.blob_id_allocator()))
         };
 
         // A non-durable put becomes visible when its in-memory index apply
@@ -896,6 +905,10 @@ impl ShardWriter {
     /// `schema` should carry each field's id under `lance:field_id` in its
     /// field metadata; without them a replayed entry is matched by name, which
     /// a rename loses.
+    ///
+    /// A writer with a memtable is refused with an invalid-input error while
+    /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean, since none of
+    /// its flushes could run.
     #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     pub async fn open(
         object_store: Arc<ObjectStore>,
@@ -925,6 +938,13 @@ impl ShardWriter {
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
     ) -> Result<Self> {
+        // Every memtable flush checks LANCE_MEMORY_OBSERVE, and the flush
+        // handler gives up on an invalid value for good; refuse the writer
+        // before it claims the shard or accepts a single put instead. A
+        // WAL-only writer flushes no memtable.
+        if config.enable_memtable {
+            MemoryObserver::global()?;
+        }
         if !config.enable_memtable && !index_specs.is_empty() {
             return Err(Error::invalid_input(
                 "indexes require enable_memtable = true; \
@@ -1267,6 +1287,7 @@ impl ShardWriter {
         let initial_covered_wal_entry_position = next_wal_position.saturating_sub(1);
 
         let memory = Arc::new(ArcSwap::<ResidentMemTables>::default());
+        register_component(Component::MemWal, &memory, memtable_retained_bytes);
 
         let state = WriterState {
             memtable,
@@ -1408,6 +1429,7 @@ impl ShardWriter {
         // no-interval); a non-durable writer may pass no interval and rely on
         // the size/close triggers alone.
         let state = Arc::new(WalOnlyState::default());
+        register_component(Component::MemWal, &state, wal_queue_bytes);
 
         // Background WAL flush handler — no MemTable state to consult, so
         // pass `None` for the frozen-vs-active detection; the pending queue and
@@ -1450,6 +1472,12 @@ impl ShardWriter {
     /// All batches are inserted atomically with a single lock acquisition.
     /// This is more efficient than calling put() multiple times for Arrow IPC
     /// streams that contain multiple batches.
+    ///
+    /// In memtable mode, each narrow-key dictionary must fit its declared key
+    /// capacity across the active generation's encoded values (including values
+    /// stored under null keys). An overflowing write is rejected atomically.
+    /// Call [`Self::force_freeze_active`] and retry; if the write alone exceeds
+    /// capacity, split it into smaller writes with a freeze between them.
     ///
     /// # Arguments
     ///

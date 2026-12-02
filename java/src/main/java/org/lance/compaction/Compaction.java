@@ -51,7 +51,11 @@ public class Compaction {
           compactionOptions.getMaxSourceRows(),
           compactionOptions.getMaxSourceBytes(),
           compactionOptions.getExcludedFragmentIds(),
-          compactionOptions.getDataStorageVersion());
+          compactionOptions.getDataStorageVersion(),
+          compactionOptions.getSourceBudgetMode(),
+          compactionOptions.getMaxDataFilesPerFragment(),
+          compactionOptions.getScope(),
+          compactionOptions.getDataCacheBytes());
     }
   }
 
@@ -157,5 +161,9 @@ public class Compaction {
       Optional<Long> maxSourceRows,
       Optional<Long> maxSourceBytes,
       List<Long> excludedFragmentIds,
-      Optional<String> dataStorageVersion);
+      Optional<String> dataStorageVersion,
+      Optional<String> sourceBudgetMode,
+      Optional<Long> maxDataFilesPerFragment,
+      Optional<String> scope,
+      Optional<Long> dataCacheBytes);
 }

@@ -57,6 +57,36 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
         None
     }
 
+    /// The number of storage rows a partition's sub-index addresses by
+    /// position, decoded from the partition's serialized sub-index
+    /// `metadata`, or `None` if the sub-index does not address storage rows
+    /// by position.
+    ///
+    /// A row-ID remapping drops deleted rows from the partition storage as it
+    /// loads, shifting every later position, so a positional sub-index must be
+    /// realigned with [`Self::remap_positions`] whenever the loaded storage
+    /// dropped rows. The count may be smaller than the stored rows: the
+    /// sub-index then covers only a prefix of them.
+    fn positional_rows(_metadata: &str) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
+    /// Realign a serialized sub-index with storage that dropped rows as it
+    /// loaded.
+    ///
+    /// `data` is read with every column of [`Self::schema`].
+    /// `new_ids[position]` is the position the stored row at `position` takes
+    /// in the loaded `storage`, or `None` if the storage dropped it; surviving
+    /// rows keep their relative order. Sub-indices without positional
+    /// addressing return `data` unchanged.
+    fn remap_positions(
+        data: RecordBatch,
+        _new_ids: &[Option<u32>],
+        _storage: &impl VectorStore,
+    ) -> Result<RecordBatch> {
+        Ok(data)
+    }
+
     /// Build the sub-index query params for one IVF partition.
     ///
     /// `query_key` is the partition-processed key and `dist_q_c` is the
@@ -67,6 +97,17 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
     /// should override it to avoid that clone.
     fn query_params(query: &Query, query_key: &ArrayRef, dist_q_c: f32) -> Self::QueryParams {
         query_params_from_processed(query, query_key, dist_q_c)
+    }
+
+    /// Resolve search parameters against the loaded partition. Sub-indices with
+    /// partition-independent settings share the ordinary query conversion.
+    fn partition_query_params(
+        &self,
+        query: &Query,
+        query_key: &ArrayRef,
+        dist_q_c: f32,
+    ) -> Self::QueryParams {
+        Self::query_params(query, query_key, dist_q_c)
     }
 
     /// Search the sub index for nearest neighbors.
@@ -102,8 +143,9 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
     }
 
     /// Search the sub-index while preserving each result's partition-local
-    /// storage offset. Implementations that cannot expose stable offsets return
-    /// [`Error::NotSupported`].
+    /// offset in the supplied storage, after any graph realignment. Use the
+    /// same partition view when scoring the offsets. Implementations without
+    /// candidate identities return [`Error::NotSupported`].
     #[allow(clippy::too_many_arguments)]
     fn search_with_candidates_with_scratch(
         &self,
@@ -257,6 +299,8 @@ mod tests {
             query_parallelism: 0,
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
         };
 
         let params: CapturedParams = query_params_from_processed(&query, &processed_key, 9.5);
