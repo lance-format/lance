@@ -281,6 +281,80 @@ async fn test_source_stats_preserve_unmatched_actions() {
     assert_eq!(stats.num_updated_rows, 0);
 }
 
+#[rstest::rstest]
+#[case::replay(true, None)]
+#[case::one_shot(false, None)]
+#[case::retry_deadline(true, Some(Duration::from_millis(20)))]
+#[tokio::test]
+async fn test_source_stats_conflict_retry(
+    #[case] spill_for_retry: bool,
+    #[case] retry_timeout: Option<Duration>,
+) {
+    let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS as u32;
+    let key = Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+        "lance-schema:unenforced-primary-key".to_owned(),
+        "true".to_owned(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![key]));
+    let batch =
+        |keys: UInt32Array| RecordBatch::try_new(schema.clone(), vec![Arc::new(keys)]).unwrap();
+    let original = Arc::new(
+        InsertBuilder::new("memory://")
+            .execute(vec![batch(UInt32Array::from_iter_values(0..rows))])
+            .await
+            .unwrap(),
+    );
+    let mut builder = MergeInsertBuilder::try_new(original.clone(), vec!["id".into()]).unwrap();
+    builder
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .conflict_retries(1)
+        .spill_for_retry(spill_for_retry);
+    if let Some(timeout) = retry_timeout {
+        builder.retry_timeout(timeout);
+    }
+    let job = builder.try_build().unwrap();
+
+    let appended = InsertBuilder::new(original)
+        .with_params(&WriteParams {
+            mode: crate::dataset::WriteMode::Append,
+            ..Default::default()
+        })
+        .execute(vec![batch(UInt32Array::from(vec![rows]))])
+        .await
+        .unwrap();
+    let reads = Arc::new(AtomicU32::new(0));
+    let source_reads = reads.clone();
+    let source = batch(UInt32Array::from(vec![0]));
+    let reader = RecordBatchIterator::new(
+        std::iter::once_with(move || {
+            source_reads.fetch_add(1, Ordering::Relaxed);
+            if retry_timeout.is_some() {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Ok(source)
+        }),
+        schema,
+    );
+    let result = job.execute_reader(reader).await;
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    if spill_for_retry && retry_timeout.is_none() {
+        let (latest, stats) = result.unwrap();
+        assert_eq!(stats.num_attempts, 2);
+        assert_eq!(latest.count_rows(None).await.unwrap(), 1);
+        assert_eq!(latest.count_rows(Some("id = 0".into())).await.unwrap(), 1);
+    } else {
+        let error = result.unwrap_err();
+        let expected = if retry_timeout.is_some() {
+            "failed on retry_timeout"
+        } else {
+            "Attempted 0 retries"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(appended.count_rows(None).await.unwrap(), rows as usize + 1);
+    }
+}
+
 /// The same build-side choice, now driven by a width measured from the target's
 /// string column instead of the decoder's cold seed. The target is small enough
 /// to be collected under the seed, while its decoded values are larger than the
