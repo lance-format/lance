@@ -961,7 +961,7 @@ impl PrimitiveStructuralEncoder {
         Ok(EncodedPage {
             column_idx,
             data: vec![],
-            description: PageEncoding::Structural(description),
+            description: PageEncoding::from(description),
             num_rows,
             row_number,
         })
@@ -1015,7 +1015,7 @@ impl PrimitiveStructuralEncoder {
             return Ok(EncodedPage {
                 column_idx,
                 data: vec![rep_bytes, def_bytes],
-                description: PageEncoding::Structural(description),
+                description: PageEncoding::from(description),
                 num_rows,
                 row_number,
             });
@@ -1051,7 +1051,7 @@ impl PrimitiveStructuralEncoder {
         Ok(EncodedPage {
             column_idx,
             data: vec![rep_bytes, def_bytes],
-            description: PageEncoding::Structural(description),
+            description: PageEncoding::from(description),
             num_rows,
             row_number,
         })
@@ -1447,7 +1447,7 @@ impl PrimitiveStructuralEncoder {
                 num_rows,
                 column_idx,
                 data,
-                description: PageEncoding::Structural(description),
+                description: PageEncoding::from(description),
                 row_number,
             })
         } else {
@@ -1475,7 +1475,7 @@ impl PrimitiveStructuralEncoder {
                 num_rows,
                 column_idx,
                 data,
-                description: PageEncoding::Structural(description),
+                description: PageEncoding::from(description),
                 row_number,
             })
         }
@@ -1946,9 +1946,9 @@ impl PrimitiveStructuralEncoder {
         };
 
         let description = if planar {
-            PageEncoding::Planar(crate::format::planar::from_dense_execution(description)?)
+            PageEncoding::from(crate::format::planar::from_dense_execution(description)?)
         } else {
-            PageEncoding::Structural(description)
+            PageEncoding::from(description)
         };
         Ok(EncodedPage {
             num_rows: num_lists,
