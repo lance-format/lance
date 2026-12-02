@@ -1097,6 +1097,21 @@ def test_migrate_to_non_reusable_field_ids(tmp_path: Path, migrate: bool):
     assert field_ids == {"a": 0, "c": 2 if migrate else 1}
 
 
+@pytest.mark.parametrize("enable", [False, True])
+def test_write_dataset_enable_non_reusable_field_ids(tmp_path: Path, enable: bool):
+    ds = lance.write_dataset(
+        pa.table({"a": [1, 2, 3]}), tmp_path, enable_non_reusable_field_ids=enable
+    )
+    ds.add_columns({"b": "a * 10"})
+    ds.drop_columns(["b"])
+    ds.add_columns({"c": "a * 7"})
+
+    fields = lance.dataset(tmp_path).lance_schema.fields()
+    field_ids = {f.name(): f.id() for f in fields}
+    # Without the option, c takes b's dropped ID.
+    assert field_ids == {"a": 0, "c": 2 if enable else 1}
+
+
 def test_tag(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"

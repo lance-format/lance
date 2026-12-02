@@ -17,6 +17,7 @@ mod fts_metadata;
 mod list_structure;
 mod metadata;
 mod minhash;
+mod ordered;
 mod plan;
 mod source;
 #[cfg(test)]
@@ -28,6 +29,7 @@ pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
 };
+pub use ordered::OrderedIndexMode;
 pub use source::TakeOperation;
 
 use std::collections::HashSet;
@@ -496,7 +498,8 @@ pub struct Scanner {
     /// will be sorted by the next column, and so on.
     ///
     /// If this is Some then the value of `ordered` is ignored.  The scan
-    /// will always be unordered since we are just going to reorder it anyways.
+    /// is unordered since we are just going to reorder it anyways, unless an
+    /// ordered index read serves the ordering by reading rows in key order.
     ordering: Option<Vec<ColumnOrdering>>,
 
     nearest: Option<Query>,
@@ -521,6 +524,8 @@ pub struct Scanner {
 
     /// Scalar indices that must not participate in expression-filter planning.
     ignored_scalar_index_names: HashSet<String>,
+
+    ordered_index: OrderedIndexMode,
 
     /// Whether to use statistics to optimize the scan (default: true)
     ///

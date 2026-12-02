@@ -54,6 +54,26 @@ pub fn fetch_encoding<M: Default + Name + Sized>(encoding: &pbfile::Encoding) ->
     }
 }
 
+/// Validate the leaf grammar shared by the stable structural formats.
+pub fn validate_stable_fsl(mut list: &pb21::FixedSizeList) -> Result<()> {
+    use pb21::compressive_encoding::Compression;
+    loop {
+        match list
+            .values
+            .as_deref()
+            .and_then(|values| values.compression.as_ref())
+        {
+            Some(Compression::FixedSizeList(inner)) => list = inner,
+            Some(Compression::Flat(_) | Compression::Constant(_)) => return Ok(()),
+            _ => {
+                return Err(Error::invalid_input(
+                    "Stable fixed-size list values require a Flat or Constant leaf",
+                ));
+            }
+        }
+    }
+}
+
 /// Decode structural page syntax before an exact reader validates its grammar.
 pub fn decode_page_layout(
     column_index: u32,

@@ -1031,6 +1031,7 @@ def test_create_index_progress_callback_error_before_completion_propagates(tmp_p
     assert_progress_memory(recorder.events)
     assert not ds.has_index
     assert ds.describe_indices() == []
+    assert lance.dataset(ds.uri).describe_indices() == []
 
 
 def test_distributed_ivf_pq_partition_window_env_override(tmp_path, monkeypatch):
@@ -5427,6 +5428,23 @@ def test_index_scan_statistics_candidates_and_snapshot(tmp_path):
     assert cosine.segments[0].ivf.num_partitions == 2
     assert cosine.segments[0].ivf.partition_entry_counts == [4, 2]
     assert cosine.segments[0].ivf.indexed_vector_entries == 6
+    assert cosine.coverage.missing_live_rows is None
+
+    gaps = dataset.index_scan_statistics("vector_l2", include_coverage_gaps=True)
+    assert gaps.coverage.missing_live_rows == 0
+    assert gaps.segments[0].ivf is None
+    batch = dataset.index_scan_statistics_many(
+        ["vector_cosine", "vector_l2", "vector_cosine"],
+        include_segment_stats=True,
+        include_partition_bytes=True,
+        include_coverage_gaps=True,
+    )
+    assert [stats.index_name for stats in batch] == [
+        "vector_cosine",
+        "vector_l2",
+        "vector_cosine",
+    ]
+    assert [stats.coverage.missing_live_rows for stats in batch] == [0, 0, 0]
 
     prior_stats = prior.index_scan_statistics("vector_cosine")
     assert prior_stats.dataset_version == prior.version

@@ -52,6 +52,7 @@ use super::vector::ivf::IVFIndex;
 use super::vector::utils::infer_vector_element_type;
 use crate::{Dataset, Error, Result};
 
+mod coverage_gaps;
 mod physical;
 
 use physical::collect_physical_statistics;
@@ -71,6 +72,7 @@ pub struct IndexScanStatisticsOptions {
     include_scalar_stats: bool,
     include_fts_stats: bool,
     include_hnsw_stats: bool,
+    include_coverage_gaps: bool,
 }
 
 impl IndexScanStatisticsOptions {
@@ -120,6 +122,15 @@ impl IndexScanStatisticsOptions {
     /// or resolving query coverage.
     pub fn with_hnsw_stats(mut self, include_hnsw_stats: bool) -> Self {
         self.include_hnsw_stats = include_hnsw_stats;
+        self
+    }
+
+    /// Count live eligible rows missing from supported IVF indices.
+    ///
+    /// This scans the vector column of covered fragments and the index row-ID
+    /// columns. It can also read deletion and row-ID mapping metadata.
+    pub fn with_coverage_gaps(mut self, include_coverage_gaps: bool) -> Self {
+        self.include_coverage_gaps = include_coverage_gaps;
         self
     }
 }
@@ -188,6 +199,10 @@ pub struct IndexScanCoverage {
     pub covered_live_row_ratio: Option<f64>,
     /// Distinct physical slots requiring overlay replay in covered fragments, including deleted slots.
     pub overlay_stale_row_slots: u64,
+    /// Eligible live rows in covered fragments absent from every covering
+    /// segment. Overlay replay rows are counted separately. Absent unless
+    /// requested and all required row memberships can be verified.
+    pub missing_live_rows: Option<u64>,
 }
 
 /// Statistics for one registered segment of a logical index.
@@ -270,6 +285,8 @@ impl Dataset {
     /// reading the root graph index file's metadata.
     /// Use [IndexScanStatisticsOptions::with_partition_bytes] with segment
     /// statistics to include exact IVF payload sizes where available.
+    /// [IndexScanStatisticsOptions::with_coverage_gaps] scans live vectors and
+    /// stored row IDs for supported IVF indices.
     /// JSON details include `target_index_type` and, when recorded,
     /// `target_index_version` for each resolved wrapper.
     ///
@@ -344,14 +361,15 @@ impl Dataset {
         let has_reuse = registered
             .iter()
             .any(|segment| segment.name == FRAG_REUSE_INDEX_NAME);
-        let listing = if options.include_segment_stats && has_reuse {
-            let hook = crate::io::commit::LanceCommitHook::new(self.session.clone());
-            let indices =
-                load_all_indices_from_metadata(&table, registered.clone(), Some(&hook)).await?;
-            Some(self.derive_index_listing(indices).await?)
-        } else {
-            None
-        };
+        let listing =
+            if (options.include_segment_stats || options.include_coverage_gaps) && has_reuse {
+                let hook = crate::io::commit::LanceCommitHook::new(self.session.clone());
+                let indices =
+                    load_all_indices_from_metadata(&table, registered.clone(), Some(&hook)).await?;
+                Some(self.derive_index_listing(indices).await?)
+            } else {
+                None
+            };
         let query_groups = listing
             .as_ref()
             .map(|listing| group_indices(&listing.indices, names));
@@ -462,7 +480,7 @@ impl Dataset {
             snapshot,
             reuse_coverage,
             &legacy_vector_coverage,
-            options.include_segment_stats,
+            options,
             &context,
         )
         .await?;
@@ -599,7 +617,7 @@ async fn collect_manifest_statistics(
     snapshot: &SnapshotFacts<'_>,
     reuse_coverage: Option<ReuseCoverage<'_>>,
     legacy_vector_coverage: &HashMap<Uuid, Option<RoaringBitmap>>,
-    include_segment_stats: bool,
+    options: IndexScanStatisticsOptions,
     context: &str,
 ) -> Result<IndexScanStatistics> {
     let version = dataset.manifest().version;
@@ -656,7 +674,7 @@ async fn collect_manifest_statistics(
             registered.as_ref().is_some_and(|bitmap| !bitmap.is_empty());
         let needs_type_recovery =
             is_json && json_domain.is_none() && participates_in_domain_agreement;
-        if include_segment_stats
+        if options.include_segment_stats
             && needs_type_recovery
             && let Some(details) = &stored.index_details
         {
@@ -682,7 +700,7 @@ async fn collect_manifest_statistics(
             && stored.legacy_json_coverage_requires_verification()
             && participates_in_domain_agreement
         {
-            if include_segment_stats && reuse_coverage.is_none() {
+            if options.include_segment_stats && reuse_coverage.is_none() {
                 dataset.verified_legacy_json_query_fragments(stored).await
             } else {
                 None
@@ -770,6 +788,27 @@ async fn collect_manifest_statistics(
     {
         let uncovered = current.as_ref() - &covered;
         let covered_live = fragments.sum_live(&covered, context)?;
+        let missing_live_rows = if options.include_coverage_gaps {
+            let contributors =
+                segments
+                    .iter()
+                    .zip(&result_segments)
+                    .filter_map(|(&stored, result)| {
+                        let bitmap = result
+                            .covered_fragment_ids
+                            .as_ref()
+                            .filter(|bitmap| !bitmap.is_empty())?;
+                        let metadata = reuse_coverage.as_ref().map_or(Some(stored), |reuse| {
+                            reuse.segments.get(&stored.uuid).copied()
+                        })?;
+                        Some((metadata, result, bitmap))
+                    });
+            coverage_gaps::count_missing_live_rows(dataset, first, contributors, &covered, &stale)
+                .await
+                .map_err(|error| Error::index(format!("{context}, coverage gaps: {error}")))?
+        } else {
+            None
+        };
         Some(IndexScanCoverage {
             covered_fragment_count: covered.len(),
             covered_fragment_live_rows: covered_live,
@@ -798,6 +837,7 @@ async fn collect_manifest_statistics(
                 "stale row slots",
             )?
             .unwrap_or_default(),
+            missing_live_rows,
         })
     } else {
         None
