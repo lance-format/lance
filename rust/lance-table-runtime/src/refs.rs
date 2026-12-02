@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::ops::Range;
-
 use chrono::{DateTime, Utc};
 use futures::stream::{StreamExt, TryStreamExt};
 use itertools::Itertools;
@@ -1727,14 +1725,7 @@ async fn from_path<T>(path: &Path, object_store: &ObjectStore) -> Result<T>
 where
     T: DeserializeOwned,
 {
-    let tag_reader = object_store.open(path).await?;
-    let tag_bytes = tag_reader
-        .get_range(Range {
-            start: 0,
-            end: tag_reader.size().await?,
-        })
-        .await?;
-    parse_ref_json(path, &tag_bytes)
+    parse_ref_json(path, &object_store.read_one_all(path).await?)
 }
 
 fn parse_ref_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
@@ -2302,7 +2293,7 @@ mod tests {
     #[tokio::test]
     async fn test_branch_synthetic_uuid_is_stable() {
         let legacy_json = r#"{"parentBranch":"main","parentVersion":42,"createAt":1234567890,"manifestSize":1024}"#;
-        let store = ObjectStore::memory();
+        let (store, _) = ObjectStore::from_uri("memory:///").await.unwrap();
         let base_path = Path::from("dataset");
         let first_path = branch_contents_path(&base_path, "legacy_branch");
         store
@@ -2315,9 +2306,11 @@ mod tests {
             .await
             .unwrap();
 
+        store.io_stats_incremental();
         let first = BranchContents::from_path(&first_path, &store, "legacy_branch")
             .await
             .unwrap();
+        assert_eq!(store.io_stats_incremental().read_iops, 1);
         let second = BranchContents::from_path(&first_path, &store, "legacy_branch")
             .await
             .unwrap();
