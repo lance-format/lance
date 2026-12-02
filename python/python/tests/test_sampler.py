@@ -349,6 +349,42 @@ def test_set_epoch_does_not_import_torch():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+def test_sharded_batch_sampler_reads_ranges_on_demand(tmp_path, monkeypatch):
+    ds = lance.write_dataset(
+        pa.table({"id": range(257)}), tmp_path / "data.lance", max_rows_per_file=128
+    )
+    visited = []
+
+    def recording_range(*args):
+        for start in range(*args):
+            visited.append(start)
+            yield start
+
+    monkeypatch.setattr("lance.sampler.range", recording_range, raising=False)
+    sampler = ShardedBatchSampler(rank=1, world_size=2)
+    with sampler(ds, columns=["id"], batch_size=2, batch_readahead=1) as batches:
+        assert next(batches)["id"].to_pylist() == [2, 3]
+        assert 0 < len(visited) < len(range(2, 257, 4))
+
+
+@pytest.mark.parametrize("randomize", [False, True])
+def test_sharded_batch_sampler_unfiltered_order(
+    tmp_path, randomize, preserve_random_state
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(24)}), tmp_path / "data.lance", max_rows_per_file=6
+    )
+    ds.delete("id IN (2, 8)")
+    ids = ds.to_table()["id"].to_pylist()
+    expected = [ids[i : i + 3] for i in range(3, len(ids), 6)]
+    sampler = ShardedBatchSampler(rank=1, world_size=2, randomize=randomize, seed=47)
+    sampler.set_epoch(2)
+    if randomize:
+        random.Random(49).shuffle(expected)
+    with sampler(ds, columns=["id"], batch_size=3) as batches:
+        assert [batch["id"].to_pylist() for batch in batches] == expected
+
+
 @pytest.mark.parametrize("world_size", [3, 4])
 def test_sharded_batch_sampler_filter_small_batches(tmp_path: Path, world_size):
     # One scan batch per fragment, each smaller than the world size, so ranks
