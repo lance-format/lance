@@ -571,3 +571,50 @@ async fn test_modern_index_without_deleted_col_has_empty_bitmap() {
         "index without deleted_fragments column should have empty bitmap"
     );
 }
+
+#[tokio::test]
+async fn fts_total_hits_resident_evidence_and_overlapping_partitions() -> Result<()> {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let (index, _cache) = build_multi_partition_index(&store, 1).await;
+    let terms = BTreeSet::from(["tok_0_0".to_owned(), "tok_0_1".to_owned()]);
+    let part = &index.partitions[0];
+    assert!(!index.certifies_term_rows(&terms, 4, |_, _| Some(1)));
+
+    // Warming by itself does not certify injectivity. Hold the address
+    // buffer during the test to make cache residency deterministic.
+    part.inverted_list.ensure_metadata_loaded().await?;
+    let addresses = part.docs.modern().unwrap().address_projection().await?;
+    addresses.try_ordered_row_addresses().unwrap();
+    assert!(index.certifies_term_rows(&terms, 4, |_, _| Some(1)));
+    assert!(!index.certifies_term_rows(&terms, 5, |_, _| Some(1)));
+    assert!(!index.certifies_term_rows(&terms, 1, |_, _| None));
+
+    // Both tokens describe the same five DocIds. A reused partition repeated
+    // in one segment cannot supply a second set of five visible rows.
+    assert_eq!(
+        index
+            .try_count_term_rows(&terms, &RowAddrMask::default(), 6)
+            .await?,
+        Some(5)
+    );
+    let mut overlapping = index.as_ref().clone();
+    overlapping.partitions.push(part.clone());
+    assert_eq!(
+        overlapping
+            .try_count_term_rows(&terms, &RowAddrMask::default(), 6)
+            .await?,
+        None
+    );
+    assert_eq!(
+        overlapping
+            .try_count_term_rows(&terms, &RowAddrMask::default(), 4)
+            .await?,
+        Some(4)
+    );
+    Ok(())
+}

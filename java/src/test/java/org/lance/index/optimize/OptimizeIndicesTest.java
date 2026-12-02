@@ -204,9 +204,12 @@ public class OptimizeIndicesTest {
     }
   }
 
-  /** The option crosses JNI: Rust rejects it together with an append-only merge count. */
+  /**
+   * The option crosses JNI: an append that may rebalance keeps its delta segment until a partition
+   * outgrows the target recorded at build time (50 rows here, so a split above 200).
+   */
   @Test
-  void testPartitionRebalancingRejectsAppendOnlyMerge(@TempDir Path tempDir) throws Exception {
+  void testAppendWithPartitionRebalancing(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("dataset").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       Dataset.create(allocator, path, SCHEMA, new WriteParams.Builder().build()).close();
@@ -223,10 +226,18 @@ public class OptimizeIndicesTest {
         OptimizeOptions options =
             OptimizeOptions.builder().numIndicesToMerge(0).enablePartitionRebalancing(true).build();
         assertTrue(options.isEnablePartitionRebalancing());
-        IllegalArgumentException error =
-            assertThrows(IllegalArgumentException.class, () -> dataset.optimizeIndices(options));
-        assertTrue(error.getMessage().contains("enable_partition_rebalancing"));
-        dataset.optimizeIndices(OptimizeOptions.builder().numIndicesToMerge(0).build());
+
+        appendFragments(allocator, path, dataset.version(), 100, 1, 50);
+        dataset.checkoutLatest();
+        dataset.optimizeIndices(options);
+        assertEquals(2, dataset.getIndexes().size());
+
+        appendFragments(allocator, path, dataset.version(), 150, 1, 300);
+        dataset.checkoutLatest();
+        dataset.optimizeIndices(options);
+        assertEquals(1, dataset.getIndexes().size());
+        assertEquals(175, nearestId(dataset, vector(175)));
+        assertEquals(400, nearestId(dataset, vector(400)));
       }
     }
   }

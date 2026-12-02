@@ -16,11 +16,18 @@
 //! each other but spread around the mean, so a vector whose two best scores
 //! are within the rounding bound of each other is reassigned with the direct
 //! L2 kernel. Reported distances always come from the direct kernel.
+//!
+//! [`assign_rows_dot`] runs the same tiles under Dot distance, `1 - x.c`, for
+//! Lloyd training and partition assignment with that metric. Products need no
+//! centering there, but a vector whose two best scores are within rounding of
+//! each other is likewise reassigned with the direct Dot kernel.
 
-use lance_linalg::distance::{dot::dot, l2::L2, l2::l2_distance_batch_into};
-use lance_linalg::kernels::argmin_value_float;
+use lance_linalg::distance::{
+    dot::dot, dot_distance_batch_into, l2::L2, l2::l2_distance_batch_into,
+};
+use lance_linalg::kernels::{argmin_value_float, argmin_value_float_with_bias};
 use ndarray::linalg::general_mat_mul;
-use ndarray::{ArrayView2, ArrayViewMut2};
+use ndarray::{ArrayView2, ArrayViewMut2, s};
 use num_traits::Float;
 
 /// `matrixmultiply`, the GEMM behind `ndarray` here, hands a product to its
@@ -31,6 +38,12 @@ const GEMM_TILE_MAX_ELEMENTS: usize = (1 << 15) - 1;
 /// Vectors a tile keeps at least when all centroids share one block: one
 /// 8-row panel of the GEMM micro-kernel.
 const MIN_TILE_ROWS: usize = 8;
+/// Dimensions a tile's product spans at most. Wider vectors are scored in
+/// slices of the dimension whose products accumulate, so a tile still holds
+/// about 256 vectors and centroids under [`GEMM_TILE_MAX_ELEMENTS`]: whole
+/// 768-dimensional vectors would leave tiles of 21 by 21, too small for the
+/// packing of a product to pay off.
+const MAX_TILE_DEPTH: usize = 128;
 
 /// The nearest centroid of a vector and the squared L2 distance to it, or
 /// `None` when every distance is NaN.
@@ -197,22 +210,25 @@ fn ambiguity_margin(dimension: usize, vector_norm: f32, max_centroid_norm: f32) 
     }
 }
 
-/// Vectors and centroids per GEMM tile, sized so that a tile's product stays
-/// under [`GEMM_TILE_MAX_ELEMENTS`].
+/// Vectors, centroids and dimensions per GEMM product, sized so that every
+/// product stays under [`GEMM_TILE_MAX_ELEMENTS`].
 #[derive(Clone, Copy)]
 struct GemmTiles {
     rows: usize,
     centroids: usize,
+    /// Dimensions per product: the whole dimension up to
+    /// [`MAX_TILE_DEPTH`], else an even split of it into slices no wider.
+    depth: usize,
 }
 
 impl GemmTiles {
-    /// `None` when there are no rows or centroids, or the dimension is too
-    /// large for even a one-by-one tile.
+    /// `None` when there are no rows, centroids or dimensions.
     fn new(num_rows: usize, k: usize, dimension: usize) -> Option<Self> {
-        let vectors_per_tile = GEMM_TILE_MAX_ELEMENTS / dimension;
-        if vectors_per_tile < 2 || num_rows == 0 || k == 0 {
+        if num_rows == 0 || k == 0 || dimension == 0 {
             return None;
         }
+        let depth = dimension.div_ceil(dimension.div_ceil(MAX_TILE_DEPTH));
+        let vectors_per_tile = GEMM_TILE_MAX_ELEMENTS / depth;
         // A small table, such as a 16-centroid node of hierarchical training,
         // stays in one block: split, its last block would be a GEMM of a few
         // centroids that costs the packing of a full one.
@@ -222,7 +238,11 @@ impl GemmTiles {
             k.min(vectors_per_tile / 2).max(1)
         };
         let rows = (vectors_per_tile - centroids).min(num_rows);
-        Some(Self { rows, centroids })
+        Some(Self {
+            rows,
+            centroids,
+            depth,
+        })
     }
 }
 
@@ -263,17 +283,7 @@ fn assign_rows_gemm(
             let first_centroid = block_index * tiles.centroids;
             let num_centroids = block.len() / dimension;
             let products = &mut products[..num_vectors * num_centroids];
-            general_mat_mul(
-                1.0,
-                &ArrayView2::from_shape((num_vectors, dimension), vectors)
-                    .expect("the vector tile holds num_vectors rows"),
-                &ArrayView2::from_shape((num_centroids, dimension), block)
-                    .expect("the centroid block holds num_centroids rows")
-                    .t(),
-                0.0,
-                &mut ArrayViewMut2::from_shape((num_vectors, num_centroids), &mut *products)
-                    .expect("the product tile holds num_vectors x num_centroids values"),
-            );
+            tile_products(vectors, block, dimension, tiles.depth, products);
             for (best, row_products) in nearest.iter_mut().zip(products.chunks_exact(num_centroids))
             {
                 for (offset, (&product, &norm)) in row_products
@@ -312,6 +322,197 @@ fn assign_rows_gemm(
                 assignments.push(argmin_value_float(distances.iter().copied()));
             }
         }
+    }
+}
+
+/// Writes into `products`, row-major, the dot product of every vector of
+/// `vectors` with every centroid of `block`, both row-major with `dimension`
+/// values per row, one GEMM per slice of `depth` dimensions.
+fn tile_products(
+    vectors: &[f32],
+    block: &[f32],
+    dimension: usize,
+    depth: usize,
+    products: &mut [f32],
+) {
+    let num_vectors = vectors.len() / dimension;
+    let num_centroids = block.len() / dimension;
+    let vectors = ArrayView2::from_shape((num_vectors, dimension), vectors)
+        .expect("the vector tile holds num_vectors rows");
+    let block = ArrayView2::from_shape((num_centroids, dimension), block)
+        .expect("the centroid block holds num_centroids rows");
+    let mut products = ArrayViewMut2::from_shape((num_vectors, num_centroids), products)
+        .expect("the product tile holds num_vectors x num_centroids values");
+    for start in (0..dimension).step_by(depth) {
+        let end = (start + depth).min(dimension);
+        general_mat_mul(
+            1.0,
+            &vectors.slice(s![.., start..end]),
+            &block.slice(s![.., start..end]).t(),
+            // The first slice overwrites the tile, later ones add.
+            if start == 0 { 0.0 } else { 1.0 },
+            &mut products,
+        );
+    }
+}
+
+/// Centroids as Dot GEMM assignment scores them: the bias each one's distance
+/// is balanced by, and the bounds of the rounding check.
+pub(in crate::vector::kmeans) struct DotCentroids {
+    /// Added to the distance of every centroid before the minimum is taken,
+    /// as [`argmin_value_float_with_bias`] adds it; zero when unbalanced.
+    biases: Vec<f32>,
+    /// The largest norm of a centroid.
+    max_norm: f32,
+    /// The largest magnitude of a bias.
+    max_bias: f32,
+}
+
+impl DotCentroids {
+    /// `biases` holds one value per centroid, or is `None` for plain
+    /// nearest-centroid assignment.
+    pub(in crate::vector::kmeans) fn new(
+        centroids: &[f32],
+        dimension: usize,
+        biases: Option<Vec<f32>>,
+    ) -> Self {
+        let num_centroids = centroids.len() / dimension;
+        let biases = biases.unwrap_or_else(|| vec![0.0; num_centroids]);
+        debug_assert_eq!(biases.len(), num_centroids);
+        let max_norm = centroids
+            .chunks_exact(dimension)
+            .map(|centroid| dot(centroid, centroid))
+            .fold(0.0, f32::max)
+            .sqrt();
+        let max_bias = biases.iter().map(|bias| bias.abs()).fold(0.0, f32::max);
+        Self {
+            biases,
+            max_norm,
+            max_bias,
+        }
+    }
+}
+
+/// Appends to `assignments` the centroid of every row id of `rows` into
+/// `values` that minimizes the Dot distance `1 - x.c` plus its bias, and the
+/// unbiased distance to it: what the per-vector Dot kernel and
+/// [`argmin_value_float_with_bias`] give.
+pub(in crate::vector::kmeans) fn assign_rows_dot(
+    values: &[f32],
+    dimension: usize,
+    centroids: &[f32],
+    prepared: &DotCentroids,
+    rows: &[usize],
+    assignments: &mut Vec<Assignment>,
+) {
+    let Some(tiles) = GemmTiles::new(rows.len(), prepared.biases.len(), dimension) else {
+        let mut distances = vec![0.0f32; prepared.biases.len()];
+        assignments.extend(rows.iter().map(|&row| {
+            assign_dot_directly(values, row, dimension, centroids, prepared, &mut distances)
+        }));
+        return;
+    };
+    let mut vectors = vec![0.0f32; tiles.rows * dimension];
+    let mut products = vec![0.0f32; tiles.rows * tiles.centroids];
+    // Per vector of the tile: the two smallest `bias - x.c` so far and the
+    // centroid of the smallest.
+    let mut nearest: Vec<(f32, f32, Option<u32>)> = Vec::with_capacity(tiles.rows);
+    let mut distances = Vec::new();
+    assignments.reserve(rows.len());
+    for tile_rows in rows.chunks(tiles.rows) {
+        let num_vectors = tile_rows.len();
+        for (vector, &row) in vectors.chunks_exact_mut(dimension).zip(tile_rows) {
+            vector.copy_from_slice(&values[row * dimension..(row + 1) * dimension]);
+        }
+        let vectors = &vectors[..num_vectors * dimension];
+        nearest.clear();
+        nearest.resize(num_vectors, (f32::INFINITY, f32::INFINITY, None));
+
+        for (block_index, block) in centroids.chunks(tiles.centroids * dimension).enumerate() {
+            let first_centroid = block_index * tiles.centroids;
+            let num_centroids = block.len() / dimension;
+            let products = &mut products[..num_vectors * num_centroids];
+            tile_products(vectors, block, dimension, tiles.depth, products);
+            for (best, row_products) in nearest.iter_mut().zip(products.chunks_exact(num_centroids))
+            {
+                for (offset, (&product, &bias)) in row_products
+                    .iter()
+                    .zip(&prepared.biases[first_centroid..first_centroid + num_centroids])
+                    .enumerate()
+                {
+                    let score = bias - product;
+                    // A NaN score never compares less; the rounding check
+                    // below sends such a vector to the direct kernel.
+                    if score < best.0 {
+                        *best = (score, best.0, Some((first_centroid + offset) as u32));
+                    } else if score < best.1 {
+                        best.1 = score;
+                    }
+                }
+            }
+        }
+
+        for ((vector, &row), &(score, runner_up, centroid)) in
+            vectors.chunks_exact(dimension).zip(tile_rows).zip(&nearest)
+        {
+            let margin = dot_ambiguity_margin(dimension, dot(vector, vector).sqrt(), prepared);
+            let confident = centroid.filter(|_| {
+                margin.is_finite() && (prepared.biases.len() == 1 || runner_up - score > margin)
+            });
+            match confident {
+                Some(centroid) => {
+                    let chosen = &centroids[centroid as usize * dimension..][..dimension];
+                    assignments.push(Some((centroid, 1.0 - dot(vector, chosen))));
+                }
+                None => {
+                    distances.resize(prepared.biases.len(), 0.0);
+                    assignments.push(assign_dot_directly(
+                        values,
+                        row,
+                        dimension,
+                        centroids,
+                        prepared,
+                        &mut distances,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// The [`Assignment`] of row `row` of `values` under biased Dot distance, from
+/// the per-vector kernel.
+fn assign_dot_directly(
+    values: &[f32],
+    row: usize,
+    dimension: usize,
+    centroids: &[f32],
+    prepared: &DotCentroids,
+    distances: &mut [f32],
+) -> Assignment {
+    let vector = &values[row * dimension..(row + 1) * dimension];
+    dot_distance_batch_into(vector, centroids, dimension, distances);
+    argmin_value_float_with_bias(
+        distances.iter().copied(),
+        Some(prepared.biases.iter().copied()),
+    )
+}
+
+/// How far apart two GEMM scores `bias - x.c` of one vector must be for
+/// rounding, in the GEMM or in the direct kernel, to be unable to swap them.
+///
+/// A dot product of `dimension` terms is within `dimension * u * |x| |c|` of
+/// its exact value for any summation order, where `u` is the unit roundoff,
+/// and adding the bias, or `1 - x.c` in the direct kernel, rounds by `u` of
+/// the result. The margin covers both scores in both computations with
+/// `f32::EPSILON = 2u` to spare. It is infinite, and no score trusted, once
+/// the bound nears `f32::MAX`.
+fn dot_ambiguity_margin(dimension: usize, vector_norm: f32, prepared: &DotCentroids) -> f32 {
+    let bound = vector_norm * prepared.max_norm + prepared.max_bias + 1.0;
+    if bound < f32::MAX / (8 * (dimension + 4)) as f32 {
+        2.0 * (dimension + 4) as f32 * f32::EPSILON * bound
+    } else {
+        f32::INFINITY
     }
 }
 
@@ -368,6 +569,107 @@ mod tests {
         }
     }
 
+    /// Dot assignment through GEMM tiles picks the centroid the per-vector
+    /// Dot kernel picks, with or without balancing biases, and reports the
+    /// same unbiased distance up to rounding. Odd dimensions and row and
+    /// centroid counts that are not multiples of a tile leave partial tiles
+    /// and blocks, and vectors far from the origin bring near ties that the
+    /// direct kernel resolves.
+    #[rstest]
+    #[case::hierarchy_node(500, 16, 128, 0.0, false)]
+    #[case::many_centroid_blocks(300, 700, 96, 0.0, false)]
+    #[case::partial_tiles_odd_dimension(333, 257, 33, 0.0, false)]
+    #[case::tiny_dimension(100, 8, 3, 0.0, false)]
+    #[case::high_dimension(64, 16, 4096, 0.0, false)]
+    #[case::balanced(400, 300, 65, 0.0, true)]
+    #[case::sliced_odd_dimension(300, 300, 1001, 0.0, false)]
+    #[case::far_from_origin(500, 16, 128, 1000.0, false)]
+    fn test_dot_gemm_assignment_matches_pairwise(
+        #[case] num_rows: usize,
+        #[case] k: usize,
+        #[case] dimension: usize,
+        #[case] offset: f32,
+        #[case] is_balanced: bool,
+    ) {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut values = random_values(&mut rng, num_rows * dimension);
+        let mut centroids = random_values(&mut rng, k * dimension);
+        for value in values.iter_mut().chain(&mut centroids) {
+            *value += offset;
+        }
+        let biases: Vec<f32> = if is_balanced {
+            (0..k).map(|_| rng.random_range(0.0..0.5)).collect()
+        } else {
+            vec![0.0; k]
+        };
+        let mut rows: Vec<usize> = (0..num_rows).collect();
+        rows.shuffle(&mut rng);
+
+        let prepared = DotCentroids::new(&centroids, dimension, Some(biases.clone()));
+        let mut gemm = Vec::new();
+        assign_rows_dot(&values, dimension, &centroids, &prepared, &rows, &mut gemm);
+
+        assert_eq!(gemm.len(), rows.len());
+        let mut distances = vec![0.0f32; k];
+        for (&row, gemm) in rows.iter().zip(&gemm) {
+            let vector = &values[row * dimension..(row + 1) * dimension];
+            dot_distance_batch_into(vector, &centroids, dimension, &mut distances);
+            let (expected, expected_distance) = argmin_value_float_with_bias(
+                distances.iter().copied(),
+                Some(biases.iter().copied()),
+            )
+            .unwrap();
+            let (centroid, distance) = gemm.unwrap();
+            assert_eq!(centroid, expected, "row {row}");
+            let tolerance = 1e-5 * expected_distance.abs().max(1.0);
+            assert!(
+                (distance - expected_distance).abs() <= tolerance,
+                "row {row}: distance {distance} vs {expected_distance}"
+            );
+        }
+    }
+
+    /// Vectors with NaN components and vectors whose products overflow go to
+    /// the direct kernel: the first stay unassigned, the second keep their
+    /// finite best match.
+    #[test]
+    fn test_dot_gemm_assignment_nan_and_overflow() {
+        let dimension = 4;
+        let values = vec![
+            1.0,
+            0.0,
+            0.0,
+            0.0, //
+            f32::NAN,
+            0.0,
+            0.0,
+            0.0, //
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+        ];
+        let centroids = vec![
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 0.0, 0.0, 0.0, //
+            -4e37, 4e37, 0.0, 0.0,
+        ];
+        let prepared = DotCentroids::new(&centroids, dimension, None);
+        let mut assignments = Vec::new();
+        assign_rows_dot(
+            &values,
+            dimension,
+            &centroids,
+            &prepared,
+            &[0, 1, 2],
+            &mut assignments,
+        );
+        assert_eq!(
+            assignments,
+            vec![Some((0, 0.0)), None, Some((2, 1.0 - 4e37))]
+        );
+    }
+
     #[test]
     fn test_gemm_assignment_leaves_nan_vectors_unassigned() {
         let dimension = 4;
@@ -411,17 +713,29 @@ mod tests {
 
     #[test]
     fn test_gemm_tiles_stay_below_matrixmultiply_threading() {
-        for (num_rows, k, dimension) in [(4096, 16, 128), (4096, 65_536, 768), (10, 4, 8)] {
+        for (num_rows, k, dimension) in [
+            (4096, 16, 128),
+            (4096, 65_536, 768),
+            (10, 4, 8),
+            (4096, 1024, 1000),
+            (10, 4, 1 << 15),
+        ] {
             let tiles = GemmTiles::new(num_rows, k, dimension).unwrap();
-            assert!((tiles.rows + tiles.centroids) * dimension <= GEMM_TILE_MAX_ELEMENTS);
+            assert!((tiles.rows + tiles.centroids) * tiles.depth <= GEMM_TILE_MAX_ELEMENTS);
             assert!(tiles.rows >= 1 && tiles.rows <= num_rows);
             assert!(tiles.centroids >= 1 && tiles.centroids <= k);
+            assert!(tiles.depth >= 1 && tiles.depth <= dimension.min(MAX_TILE_DEPTH));
         }
-        assert!(GemmTiles::new(10, 4, 1 << 15).is_none());
         assert!(GemmTiles::new(10, 0, 8).is_none());
-        // A hierarchy node keeps its 16 centroids in one block even at
-        // dimension 1,024, where a tile holds 31 vectors in all.
+        assert!(GemmTiles::new(0, 4, 8).is_none());
+        // Up to `MAX_TILE_DEPTH` a product spans the whole vector.
+        let tiles = GemmTiles::new(4096, 256, 128).unwrap();
+        assert_eq!((tiles.rows, tiles.centroids, tiles.depth), (128, 127, 128));
+        // Wider vectors split evenly, and a hierarchy node keeps its 16
+        // centroids in one block next to 239 vectors.
         let tiles = GemmTiles::new(4096, 16, 1024).unwrap();
-        assert_eq!((tiles.rows, tiles.centroids), (15, 16));
+        assert_eq!((tiles.rows, tiles.centroids, tiles.depth), (239, 16, 128));
+        let tiles = GemmTiles::new(4096, 1024, 1000).unwrap();
+        assert_eq!((tiles.rows, tiles.centroids, tiles.depth), (131, 131, 125));
     }
 }
