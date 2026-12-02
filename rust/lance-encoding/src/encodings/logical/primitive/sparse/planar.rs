@@ -358,7 +358,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 "Chunked value encoder returned unexpected metadata",
             ));
         };
-        let planar = crate::format::planar::from_dense_execution(layout)?;
+        let planar = crate::format::planar::from_dense_execution(*layout)?;
         let Some(pb23::ValuePlane {
             codec: Some(pb23::value_plane::Codec::Chunked(mut values)),
         }) = planar.values
@@ -395,7 +395,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 "Zipped encoder returned unexpected metadata",
             ));
         };
-        let planar = crate::format::planar::from_dense_execution(layout)?;
+        let planar = crate::format::planar::from_dense_execution(*layout)?;
         let Some(pb23::ValuePlane {
             codec: Some(pb23::value_plane::Codec::Zipped(mut values)),
         }) = planar.values
@@ -410,7 +410,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
     let structural = writer::encode_structural_plan(&plan)?;
     buffers.extend(structural.buffers);
     Ok(EncodedPage {
-        description: PageEncoding::Planar(pb23::PlanarLayout {
+        description: PageEncoding::from(pb23::PlanarLayout {
             structure: Some(pb23::StructuralPlane {
                 codec: Some(pb23::structural_plane::Codec::Sparse(
                     pb23::SparseStructure {

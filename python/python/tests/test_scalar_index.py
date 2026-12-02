@@ -502,6 +502,29 @@ def test_merge_index_metadata_inverted_index_progress_callback(tmp_path):
     assert_progress_memory(progress_recorder.events)
 
 
+def test_create_inverted_index_progress_callback_error_on_last_start_aborts_build(
+    tmp_path,
+):
+    # The last stage starts right before the commit, so the build must wait
+    # for the callback instead of racing it to the commit.
+    ds = generate_multi_fragment_dataset(
+        tmp_path, num_fragments=2, rows_per_fragment=75
+    )
+    progress_recorder = ProgressRecorder(fail_on_tag="start:write_metadata")
+
+    with pytest.raises(RuntimeError, match="progress callback failure"):
+        ds.create_scalar_index(
+            column="text",
+            index_type="INVERTED",
+            remove_stop_words=False,
+            progress_callback=progress_recorder,
+        )
+
+    tags = progress_event_tags(progress_recorder.events)
+    assert tags[-1] == "start:write_metadata"
+    assert lance.dataset(ds.uri).describe_indices() == []
+
+
 def test_create_inverted_index_progress_callback_error_after_completion_is_ignored(
     tmp_path,
 ):

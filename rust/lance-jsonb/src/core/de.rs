@@ -118,27 +118,27 @@ impl<'de> Deserializer<'de> {
         Ok((key_jentries, value_jentries))
     }
 
+    // Each payload is fetched through `RawJsonb::slice`: a JEntry length that
+    // runs past the end of the buffer is malformed input, reported as an error
+    // rather than a slicing panic.
     fn read_payload_number(&mut self, length: usize) -> Result<Number> {
-        let start = self.index;
-        let end = self.index + length;
-        let num = Number::decode(&self.raw.data[start..end])?;
-        self.index = end;
+        let payload = self.raw.slice(self.index..self.index + length)?;
+        let num = Number::decode(payload)?;
+        self.index += length;
         Ok(num)
     }
 
     fn read_payload_str(&mut self, length: usize) -> Result<Cow<'_, str>> {
-        let start = self.index;
-        let end = self.index + length;
-        let s = std::str::from_utf8(&self.raw.data[start..end])?;
-        self.index = end;
+        let payload = self.raw.slice(self.index..self.index + length)?;
+        let s = std::str::from_utf8(payload)?;
+        self.index += length;
         Ok(Cow::Borrowed(s))
     }
 
     fn read_payload_extension(&mut self, length: usize) -> Result<ExtensionValue<'_>> {
-        let start = self.index;
-        let end = self.index + length;
-        let val = ExtensionValue::decode(&self.raw.data[start..end])?;
-        self.index = end;
+        let payload = self.raw.slice(self.index..self.index + length)?;
+        let val = ExtensionValue::decode(payload)?;
+        self.index += length;
         Ok(val)
     }
 

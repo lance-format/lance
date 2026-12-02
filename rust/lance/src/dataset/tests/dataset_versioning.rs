@@ -14,6 +14,7 @@ use std::vec;
 
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::dataset::{
     AutoCleanupParams, MergeInsertBuilder, NewColumnTransform, TransactionReadSource,
@@ -46,6 +47,7 @@ use tokio::sync::Barrier;
 use crate::dataset::refs::{
     Ref, Refs, base_branches_contents_path, branch_contents_path, tag_path,
 };
+use crate::dataset::version_retention::ProtectedVersions;
 use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure, copy_test_data_to_tmp};
 use futures::StreamExt as _;
 use futures::TryStreamExt;
@@ -1051,6 +1053,43 @@ async fn test_restore(
     assert!(fragments[0].metadata().deletion_file.is_some());
 }
 
+/// Both historical spellings of the Unicode tag protect a version distinct from "release".
+#[tokio::test]
+async fn test_list_tags_keeps_records_with_the_same_decoded_name() {
+    let dir = copy_test_data_to_tmp("v14.0.3/unicode_tags/tags.lance").unwrap();
+    let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    let listed = dataset.tags().list().await.unwrap();
+    let ordered = dataset.tags().list_tags_ordered(None).await.unwrap();
+
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed["release"].version, 3);
+    assert_eq!(
+        listed["é"].version,
+        dataset.tags().get_version("é").await.unwrap()
+    );
+    let versions: Vec<_> = ordered
+        .iter()
+        .map(|(name, tag)| {
+            assert_eq!(listed[name].version, tag.version);
+            tag.version
+        })
+        .collect();
+    assert_eq!(versions, [3, 2, 1]);
+    let protected = ProtectedVersions::resolve(&dataset).await.unwrap();
+    assert_eq!(protected.tagged, HashSet::from([1, 2, 3]));
+    let policy = CleanupPolicyBuilder::default()
+        .versions(vec![1, 2])
+        .unwrap()
+        .error_if_tagged_old_versions(false)
+        .build();
+    let stats = dataset.cleanup(policy).execute().await.unwrap();
+    assert_eq!(stats.old_versions, 0);
+    for version in [1, 2] {
+        let snapshot = dataset.checkout_version(version).await.unwrap();
+        assert_eq!(snapshot.count_rows(None).await.unwrap(), version as usize);
+    }
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_tag(
@@ -1120,14 +1159,14 @@ async fn test_tag(
     assert_eq!(dataset.tags().list().await.unwrap().len(), 0);
 
     dataset.tags().create("tag1", 1).await.unwrap();
-    dataset.tags().create("tag2", 1).await.unwrap();
+    dataset.tags().create("é", 1).await.unwrap();
     dataset.tags().create("v1.0.0-rc1", 2).await.unwrap();
 
     let default_order = dataset.tags().list_tags_ordered(None).await.unwrap();
     let default_names: Vec<_> = default_order.iter().map(|t| &t.0).collect();
     assert_eq!(
         default_names,
-        ["v1.0.0-rc1", "tag1", "tag2"],
+        ["v1.0.0-rc1", "tag1", "é"],
         "Default ordering mismatch"
     );
 
@@ -1139,7 +1178,7 @@ async fn test_tag(
     let asc_names: Vec<_> = asc_order.iter().map(|t| &t.0).collect();
     assert_eq!(
         asc_names,
-        ["tag1", "tag2", "v1.0.0-rc1"],
+        ["tag1", "é", "v1.0.0-rc1"],
         "Ascending ordering mismatch"
     );
 
@@ -1151,11 +1190,18 @@ async fn test_tag(
     let desc_names: Vec<_> = desc_order.iter().map(|t| &t.0).collect();
     assert_eq!(
         desc_names,
-        ["v1.0.0-rc1", "tag1", "tag2"],
+        ["v1.0.0-rc1", "tag1", "é"],
         "Descending ordering mismatch"
     );
 
-    assert_eq!(dataset.tags().list().await.unwrap().len(), 3);
+    let listed = dataset.tags().list().await.unwrap();
+    assert_eq!(listed.len(), 3);
+    for (name, contents) in listed {
+        assert_eq!(
+            dataset.tags().get_version(&name).await.unwrap(),
+            contents.version
+        );
+    }
 
     let bad_checkout = dataset.checkout_version("tag3").await;
     assert_eq!(
