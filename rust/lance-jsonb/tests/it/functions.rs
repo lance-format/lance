@@ -405,6 +405,41 @@ fn test_select_by_filter_wildcard_compare() {
             r#"$.items[*]?(@.x[*] == 1)"#,
             vec![],
         ),
+        // The connectives follow the same SQL three-valued logic: a true
+        // disjunct selects the item even when the other one is unknown.
+        (
+            r#"{"items":[{"a":1,"b":{"x":1}},{"a":0,"b":2}]}"#,
+            r#"$.items[*]?(@.a == 1 || @.b == 2)"#,
+            vec![r#"{"a":1,"b":{"x":1}}"#, r#"{"a":0,"b":2}"#],
+        ),
+        // The standalone form reports unknown as null, so the same shape is
+        // true under `||` and false under `&&`.
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"true"#],
+        ),
+        (
+            r#"{"a":0,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"false"#],
+        ),
+        (
+            r#"{"a":"x","b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        // unknown || false is still unknown, and true && unknown is too.
+        (
+            r#"{"a":0,"b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"null"#],
+        ),
     ];
 
     for (source, path, expects) in sources {
