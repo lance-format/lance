@@ -39,7 +39,9 @@ use lance_select::{RowAddrMask, RowAddrTreeMap};
 
 use lance_index::scalar::inverted::builder::BLOCK_SIZE;
 use lance_index::scalar::inverted::oracle::{brute_force_bm25f, brute_force_ids};
-use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsQuery, MultiMatchQuery};
+use lance_index::scalar::inverted::query::{
+    BooleanQuery, CombinedFieldsQuery, FtsQuery, MultiMatchQuery, Occur,
+};
 use rstest::rstest;
 
 /// Whitespace-tokenizing index params, so `brute_force_bm25f` can mirror them.
@@ -210,6 +212,58 @@ async fn fts_result_id_scores(
     (0..batch.num_rows())
         .map(|i| (ids.value(i), scores.value(i)))
         .collect()
+}
+
+#[tokio::test]
+async fn boolean_boost_scales_combined_fields_score() {
+    let (uri, _) = indexed_two_column_dataset(&["mysql"], &["innodb"], None).await;
+    let dataset = append_fts_dataset(
+        &uri,
+        combined_fields_batch(vec![1], vec!["innodb"], vec!["mysql"]),
+        None,
+    )
+    .await;
+    let clause = |term, boost: f32| -> FtsQuery {
+        serde_json::from_value(serde_json::json!({"combined_fields": {
+            "query": term, "columns": ["title", "body"], "boost": [2.0, 1.0],
+            "query_boost": boost,
+        }}))
+        .unwrap()
+    };
+    let scores = |pairs: Vec<(i32, f32)>| pairs.into_iter().collect::<HashMap<_, _>>();
+    let topic = scores(fts_result_id_scores(&dataset, clause("mysql", 1.0), None).await);
+    let keywords = scores(fts_result_id_scores(&dataset, clause("innodb", 1.0), None).await);
+    assert_eq!(topic.len(), 2);
+    for boost in [3.0, 0.5, 0.0] {
+        let leaf = clause("mysql", boost);
+        let boosted = scores(fts_result_id_scores(&dataset, leaf.clone(), None).await);
+        let query = BooleanQuery::new([
+            (Occur::Should, leaf),
+            (Occur::Should, clause("innodb", 1.0)),
+        ]);
+        let combined = scores(fts_result_id_scores(&dataset, query.into(), None).await);
+        for id in [0, 1] {
+            assert!(topic[&id] > 0.0 && keywords[&id] > 0.0);
+            assert_eq!(boosted[&id], boost * topic[&id]);
+            assert_eq!(combined[&id], boost * topic[&id] + keywords[&id]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn combined_fields_zero_boost_breaks_top_k_ties_by_row_id() {
+    let (_uri, dataset) =
+        indexed_two_column_dataset(&["mysql filler", "mysql mysql"], &["filler", "mysql"], None)
+            .await;
+    let query =
+        CombinedFieldsQuery::try_new("mysql".into(), vec!["title".into(), "body".into()]).unwrap();
+    let unboosted = fts_result_id_scores(&dataset, query.clone().into(), Some(1)).await;
+    assert_eq!(unboosted[0].0, 1);
+    let zero = query.try_with_boost(0.0).unwrap();
+    assert_eq!(
+        fts_result_id_scores(&dataset, zero.into(), Some(1)).await,
+        [(0, 0.0)]
+    );
 }
 
 /// Assert an explicit zero candidate budget returns no rows and keeps the

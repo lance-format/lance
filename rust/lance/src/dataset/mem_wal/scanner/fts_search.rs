@@ -328,6 +328,7 @@ fn remap_combined_fields(
     }
     let remapped = CombinedFieldsQuery::try_new(combined.terms().to_string(), columns)?
         .try_with_boosts(weights)?
+        .try_with_boost(combined.boost())?
         .with_operator(combined.operator());
     Ok(Some(remapped))
 }
