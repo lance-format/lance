@@ -17,7 +17,7 @@ use std::sync::Arc;
 use lance_core::datatypes::Field;
 use lance_index::pb::ListElementIndexDetails;
 use lance_index::scalar::list_element::ListElementIndex;
-use lance_index::scalar::{CreatedIndex, ScalarIndex};
+use lance_index::scalar::{CreatedIndex, ScalarIndex, TrainingCriteria, TrainingOrdering};
 use lance_table::format::IndexMetadata;
 use prost::Message;
 
@@ -36,14 +36,23 @@ pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: &[IndexMetadata],
     staged: Option<&StagedRemappingPlans>,
+    refresh: &super::merge::MergeRefresh,
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "ListElement", segments)?;
-    let (coverage, filters) = merge.per_segment_filters(dataset, staged, true).await?;
+    let (coverage, filters, new_data) = merge
+        .staged_row_inputs(
+            dataset,
+            refresh,
+            TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+        )
+        .await?;
     let opened = open_dyn_sources(dataset, merge.field_path(), merge.segments(), staged).await?;
     let sources = downcast_sources::<ListElementIndex>(&opened, merge.segments(), "ListElement")?;
     let (uuid, store) = merge.new_store(dataset)?;
-    let created = ListElementIndex::merge_segments(&sources, &store, &filters).await?;
-    Ok(merge.build_metadata(uuid, merge.dataset_version(), coverage, created))
+    let created =
+        ListElementIndex::merge_segments_with_new_data(&sources, new_data, &store, &filters)
+            .await?;
+    Ok(merge.build_metadata(uuid, coverage, created))
 }
 
 fn decode(details: &prost_types::Any) -> Result<ListElementIndexDetails> {

@@ -9,7 +9,9 @@ use lance_index::scalar::label_list::{
     BITMAP_LOOKUP_NAME, LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_NULLS_MIN_VERSION, LabelListIndex,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::{CreatedIndex, IndexStore, OldIndexDataFilter};
+use lance_index::scalar::{
+    CreatedIndex, IndexStore, OldIndexDataFilter, TrainingCriteria, TrainingOrdering,
+};
 use lance_table::format::IndexMetadata;
 
 use super::segment_merge::{SegmentMerge, open_source, open_sources};
@@ -109,12 +111,18 @@ pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
+    refresh: &super::merge::MergeRefresh,
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "LabelList", &segments)?;
     merge.reject_legacy_segments_on_stable(dataset, "LabelList")?;
     let field_id = merge.field_id();
-    let (fragment_bitmap, old_data_filters) =
-        merge.per_segment_filters(dataset, staged, true).await?;
+    let (fragment_bitmap, old_data_filters, new_data) = merge
+        .staged_row_inputs(
+            dataset,
+            refresh,
+            TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+        )
+        .await?;
 
     let mut source_indices = Vec::with_capacity(segments.len());
     for segment in merge.segments() {
@@ -135,17 +143,12 @@ pub(in crate::index) async fn merge_segments(
     let sources = source_indices.iter().map(Arc::as_ref).collect::<Vec<_>>();
     let created_index = LabelListIndex::merge_segments(
         &sources,
-        None,
+        new_data,
         &new_store,
         &old_data_filters,
         &NoopIndexBuildProgress,
     )
     .await?;
 
-    Ok(merge.build_metadata(
-        new_uuid,
-        dataset.manifest.version,
-        fragment_bitmap,
-        created_index,
-    ))
+    Ok(merge.build_metadata(new_uuid, fragment_bitmap, created_index))
 }
