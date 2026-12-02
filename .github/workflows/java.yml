@@ -167,6 +167,23 @@ jobs:
         env:
           LANCE_INTEGRATION_TEST: "1"
         run: |
+          # Temporary diagnostic for the native crash in OptimizeIndicesTest.
+          core_dir=$(mktemp -d "$RUNNER_TEMP/java-core.XXXXXXXX")
+          sudo sysctl -q -w "kernel.core_pattern=$core_dir/core.%p"
+          ulimit -c unlimited
+          report_native_failure() {
+            shopt -s nullglob
+            for core in "$core_dir"/core.*; do
+              gdb -nx -batch "$JAVA_HOME/bin/java" "$core" \
+                -ex 'set print frame-arguments none' \
+                -ex 'info threads' -ex 'p/x $sp' \
+                -ex 'p/x $_siginfo._sifields._sigfault.si_addr' \
+                -ex 'bt 64' || true
+              rm -f -- "$core"
+            done
+            rmdir "$core_dir"
+          }
+          trap report_native_failure EXIT
           # spotless is also bound into the build lifecycle, so on Java 25 the
           # format gate must be skipped here too (-Dspotless.skip=true), not just
           # in the standalone step above.
