@@ -901,6 +901,14 @@ pub struct Manifest {
     ///    derived snapshots, including clone and restore, because data files may
     ///    retain version 1 seeds. Legacy seeds may coexist and must be decoded
     ///    with their original semantics.
+    /// * 1 << 23: the schema contains, or a snapshot this one derives from
+    ///    contained, a "decimal:32" or "decimal:64" field, or a fixed_size_list,
+    ///    possibly nested, of them. Such a field requires data storage version
+    ///    2.3 or later. Both feature words carry the bit, set in every commit
+    ///    whose schema has such a field and kept in derived snapshots, including
+    ///    clone and restore. Readers and writers that do not implement these
+    ///    logical types must refuse the dataset. Reserved until readers and
+    ///    writers implement these logical types.
     #[prost(uint64, tag = "9")]
     pub reader_feature_flags: u64,
     /// Feature flags for writers.
@@ -917,7 +925,9 @@ pub struct Manifest {
     /// * 1 << 16: paired with the reader bit for version 1 zone-level statistics
     ///    seeds. Writers must preserve the seed contract and the required bits
     ///    during data writes, index maintenance, cleanup, clone, and restore.
-    /// * 1 << 23: the complete index section contains a segment identified by
+    /// * 1 << 23: paired with the reader bit for "decimal:32" and "decimal:64"
+    ///    fields.
+    /// * 1 << 25: the complete index section contains a segment identified by
     ///    lance.table.InvertedIndexDetails with index_version >= 3. This is the
     ///    declared IndexMetadata version, not the posting payload version. Every
     ///    manifest publication, including clone and restore, must set the bit
@@ -1227,7 +1237,7 @@ pub struct IndexMetadata {
     /// Index format version for this segment. If unset, use version 0.
     /// For lance.table.InvertedIndexDetails with a declared version >= 3,
     /// writers implementing FLAG_VERSIONED_INVERTED_INDEX must set writer
-    /// feature flag 1 << 23 when publishing a new manifest; historical
+    /// feature flag 1 << 25 when publishing a new manifest; historical
     /// unflagged manifests remain valid on read. This version is
     /// independent of InvertedIndexDetails.posting_format_version.
     #[prost(int32, optional, tag = "7")]
