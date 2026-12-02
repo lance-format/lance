@@ -2152,6 +2152,7 @@ impl DatasetIndexExt for Dataset {
             for task in &plan.tasks {
                 built.extend(
                     task.execute_with_progress(self, options.progress.clone())
+                        .boxed()
                         .await?,
                 );
             }
@@ -2163,6 +2164,7 @@ impl DatasetIndexExt for Dataset {
                 merged.extend(
                     merge
                         .execute_with_progress(self, &built, options.progress.clone())
+                        .boxed()
                         .await?,
                 );
             }

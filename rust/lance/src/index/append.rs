@@ -1805,7 +1805,18 @@ pub fn partition_dormant_vector_segments<'a>(
 
 /// Merge a list of provided unindexed data, with a specific number of previous indices
 /// into a new index, to improve the query performance.
-pub async fn merge_indices_with_unindexed_frags<'a>(
+pub fn merge_indices_with_unindexed_frags<'call, 'index: 'call>(
+    dataset: Arc<Dataset>,
+    old_indices: &'call [&'index IndexMetadata],
+    unindexed: &'call [Fragment],
+    options: &'call OptimizeOptions,
+) -> futures::future::BoxFuture<'call, Result<Option<IndexMergeResults<'index>>>> {
+    // The caller can drive this on a JVM thread. Keep the combined scalar and
+    // vector merge state out of the enclosing optimize task's poll frame.
+    merge_indices_impl(dataset, old_indices, unindexed, options).boxed()
+}
+
+async fn merge_indices_impl<'a>(
     dataset: Arc<Dataset>,
     old_indices: &[&'a IndexMetadata],
     unindexed: &[Fragment],
@@ -1854,12 +1865,12 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             if !dormant_segments.is_empty() && !live_segments.is_empty() && !options.retrain {
                 // Optimize the live segments as usual; the dormant segments
                 // are superseded by whatever that produces.
-                let mut merged = Box::pin(merge_indices_with_unindexed_frags(
+                let mut merged = merge_indices_with_unindexed_frags(
                     dataset.clone(),
                     &live_segments,
                     unindexed,
                     options,
-                ))
+                )
                 .await?;
                 if let Some(results) = merged.as_mut() {
                     results.removed_indices.extend(dormant_segments);
