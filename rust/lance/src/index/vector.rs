@@ -17,6 +17,7 @@ pub(crate) mod details;
 pub mod hamming;
 pub(super) mod hnsw_statistics;
 pub mod ivf;
+mod partition_artifact;
 pub mod pq;
 pub mod utils;
 
@@ -44,6 +45,7 @@ use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use lance_index::vector::ivf::storage::IvfModel;
 use object_store::path::Path;
+pub use partition_artifact::PartitionArtifactBuilder;
 
 use lance_arrow::FixedSizeListArrayExt;
 use lance_index::vector::pq::ProductQuantizer;
@@ -549,6 +551,32 @@ impl VectorIndexParams {
 
     pub(super) fn validate_quantizer_params(&self) -> Result<()> {
         let index_type = self.index_type();
+        if let Some(StageParams::Ivf(ivf)) = self.stages.first()
+            && ivf.precomputed_partition_artifact_uri.is_some()
+        {
+            ivf.validate()?;
+            if index_type != IndexType::IvfPq || !matches!(self.version, IndexFileVersion::V3) {
+                return Err(Error::invalid_input(
+                    "precomputed_partition_artifact_uri requires a V3 IVF_PQ index",
+                ));
+            }
+            let Some(StageParams::PQ(pq)) = self.stages.last() else {
+                return Err(Error::internal("IVF_PQ parameters are missing a PQ stage"));
+            };
+            if pq.codebook.is_none() {
+                return Err(Error::invalid_input(
+                    "precomputed_partition_artifact_uri requires the PQ codebook used to encode it",
+                ));
+            }
+            if !matches!(pq.num_bits, 4 | 8)
+                || (pq.num_bits == 4 && !pq.num_sub_vectors.is_multiple_of(2))
+            {
+                return Err(Error::invalid_input(format!(
+                    "partition artifacts require 8-bit PQ or 4-bit PQ with an even number of sub-vectors, got num_bits={} and num_sub_vectors={}",
+                    pq.num_bits, pq.num_sub_vectors
+                )));
+            }
+        }
         match (index_type, self.stages.last()) {
             (IndexType::IvfPq | IndexType::IvfHnswPq, _) => {
                 reject_hamming_metric(index_type, self.metric_type)
@@ -828,6 +856,13 @@ async fn prepare_vector_segment_build(
     }
 
     params.validate_quantizer_params()?;
+    if ivf_params0.precomputed_partition_artifact_uri.is_some()
+        && (require_precomputed_ivf || fragment_ids.is_some())
+    {
+        return Err(Error::invalid_input(
+            "precomputed_partition_artifact_uri requires a whole-dataset build",
+        ));
+    }
     let index_type = params.index_type();
 
     let num_partitions = match (ivf_params0.num_partitions, ivf_params0.centroids.as_ref()) {
@@ -1388,6 +1423,11 @@ async fn build_vector_index_impl(
     .await?;
     let stages = &params.stages;
 
+    if train_only && ivf_params.precomputed_partition_artifact_uri.is_some() {
+        return Err(Error::invalid_input(
+            "precomputed_partition_artifact_uri cannot be used for a model-only build",
+        ));
+    }
     let explicit_target = ivf_params.target_partition_size;
     let num_partitions = ivf_params.num_partitions.unwrap_or(0);
     let summary = match index_type {
@@ -2011,8 +2051,14 @@ pub(crate) async fn build_empty_vector_index(
     _column: &str,
     _name: &str,
     _uuid: Uuid,
-    _params: &VectorIndexParams,
+    params: &VectorIndexParams,
 ) -> Result<Vec<IndexFile>> {
+    if matches!(params.stages.first(), Some(StageParams::Ivf(ivf)) if ivf.precomputed_partition_artifact_uri.is_some())
+    {
+        return Err(Error::invalid_input(
+            "precomputed_partition_artifact_uri requires building an index with rows",
+        ));
+    }
     Ok(Vec::new())
 }
 
@@ -2484,6 +2530,7 @@ fn derive_ivf_params(ivf_model: &IvfModel) -> IvfBuildParams {
         kmeans_algorithm: Default::default(),
         precomputed_partitions_file: None,
         precomputed_shuffle_buffers: None,
+        precomputed_partition_artifact_uri: None,
         shuffle_partition_batches: 1024 * 10, // Default
         shuffle_partition_concurrency: 2,     // Default
         storage_options: None,
