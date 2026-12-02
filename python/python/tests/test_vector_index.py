@@ -1031,6 +1031,7 @@ def test_create_index_progress_callback_error_before_completion_propagates(tmp_p
     assert_progress_memory(recorder.events)
     assert not ds.has_index
     assert ds.describe_indices() == []
+    assert lance.dataset(ds.uri).describe_indices() == []
 
 
 def test_distributed_ivf_pq_partition_window_env_override(tmp_path, monkeypatch):
