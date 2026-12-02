@@ -247,11 +247,23 @@ impl AddDataFile {
 
     /// The data of every committed field the file backs, in the fragment it is
     /// attached to. A file backing only minted fields writes nothing.
+    ///
+    /// TODO: in a fragment this set mints, a drop landing first could be
+    /// adapted to instead of conflicting, by leaving the field out of the
+    /// file, except for a legacy V1 file: its reader places each field's
+    /// columns by the field's position in the list, so leaving one out would
+    /// shift the rest onto the wrong columns.
+    ///
+    /// New values also supersede the field's overlays in a committed fragment;
+    /// see [`Footprint::supersede_overlays`].
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
+        footprint.write_field_data(
+            self.fragment,
+            self.field_ids.iter().copied(),
+            self.data_change,
+        );
         if self.data_change {
-            footprint.write_field_data(self.fragment, self.field_ids.iter().copied());
-        } else {
-            footprint.move_field_data(self.fragment, self.field_ids.iter().copied());
+            footprint.supersede_overlays(self.fragment, self.field_ids.iter().copied());
         }
     }
 }
