@@ -571,12 +571,15 @@ impl BasicTrainer for InvertedIndexPlugin {
         field: &Field,
     ) -> Result<Box<dyn TrainingRequest>> {
         match field.data_type() {
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::LargeBinary => (),
-            DataType::List(f) if matches!(f.data_type(), DataType::Utf8 | DataType::LargeUtf8) => (),
-            DataType::LargeList(f) if matches!(f.data_type(), DataType::Utf8 | DataType::LargeUtf8) => (),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::LargeBinary => (),
+            DataType::List(field) | DataType::LargeList(field)
+                if matches!(
+                    field.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) => (),
 
             _ => return Err(Error::invalid_input_source(format!(
-                "A inverted index can only be created on a Utf8 or LargeUtf8 field/list or LargeBinary field. Column has type {:?}",
+                "An inverted index can only be created on a Utf8, LargeUtf8, or Utf8View field/list or LargeBinary field. Column has type {:?}",
                 field.data_type()
             )
                 .into()))
@@ -831,7 +834,22 @@ fn decode_inverted_details(details: &prost_types::Any) -> Result<pbold::Inverted
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::NoOpMetricsCollector;
+    use crate::prefilter::NoFilter;
+    use crate::progress::noop_progress;
+    use crate::scalar::inverted::document_tokenizer::DocType;
+    use crate::scalar::inverted::query::Operator;
+    use crate::scalar::lance_format::LanceIndexStore;
     use crate::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    use arrow_array::{
+        ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StringArray, StringViewArray,
+        UInt64Array,
+    };
+    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+    use lance_core::{ROW_ID, utils::tempfile::TempDir};
+    use lance_io::object_store::ObjectStore;
+    use rstest::rstest;
 
     #[test]
     fn test_sync_df_kill_switch_parser() {
@@ -901,6 +919,91 @@ mod tests {
     fn test_plugin_version_tracks_v3_capability_gate() {
         let plugin = InvertedIndexPlugin;
         assert_eq!(plugin.version(), INVERTED_INDEX_VERSION_V3);
+    }
+
+    fn list_documents<Offset: OffsetSizeTrait>(values: ArrayRef) -> ArrayRef {
+        Arc::new(GenericListArray::<Offset>::new(
+            Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([2, 1, 0, 2, 1]),
+            values,
+            Some(NullBuffer::from(vec![true, false, true, true, true])),
+        ))
+    }
+
+    #[rstest]
+    #[case::scalar(std::convert::identity, &[0, 2, 3])]
+    #[case::list(list_documents::<i32>, &[0, 3])]
+    #[case::large_list(list_documents::<i64>, &[0, 3])]
+    #[tokio::test]
+    async fn train_and_search_utf8_view(
+        #[case] documents: fn(ArrayRef) -> ArrayRef,
+        #[case] expected_rows: &[u64],
+    ) {
+        // In the list cases, row 1 is null but its child contains a matching term.
+        let values = vec![
+            Some("alpha"),
+            None,
+            Some("alpha hidden"),
+            Some("a longer alpha document"),
+            None,
+            Some("beta"),
+        ];
+        let plugin = InvertedIndexPlugin;
+        let mut scored_results = Vec::with_capacity(2);
+        for values in [
+            Arc::new(StringArray::from(values.clone())) as ArrayRef,
+            Arc::new(StringViewArray::from(values)) as ArrayRef,
+        ] {
+            let docs = documents(values);
+            let rows = Arc::new(UInt64Array::from_iter_values(0..docs.len() as u64)) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("text", docs), (ROW_ID, rows)]).unwrap();
+            assert_eq!(
+                flat_full_text_search(&[&batch], "text", "alpha", None).unwrap(),
+                expected_rows,
+            );
+
+            let schema = batch.schema();
+            let request = plugin.new_training_request("{}", schema.field(0)).unwrap();
+            let input = RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(batch)]));
+            let cache = Arc::new(LanceCache::no_cache());
+            let directory = TempDir::default();
+            let store = Arc::new(LanceIndexStore::new(
+                ObjectStore::local().into(),
+                directory.obj_path(),
+                cache.clone(),
+            ));
+            plugin
+                .train_index(
+                    Box::pin(input),
+                    store.as_ref(),
+                    request,
+                    None,
+                    noop_progress(),
+                )
+                .await
+                .unwrap();
+            let index = InvertedIndex::load(store, None, &cache).await.unwrap();
+            let tokens = Arc::new(Tokens::new(vec!["alpha".into()], DocType::Text));
+            let (row_ids, scores) = index
+                .bm25_search(
+                    tokens,
+                    Arc::new(FtsSearchParams::default()),
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut scored = row_ids.into_iter().zip(scores).collect::<Vec<_>>();
+            scored.sort_by_key(|(row_id, _)| *row_id);
+            assert_eq!(
+                scored.iter().map(|(row_id, _)| *row_id).collect::<Vec<_>>(),
+                expected_rows,
+            );
+            scored_results.push(scored);
+        }
+        assert_eq!(scored_results[0], scored_results[1]);
     }
 
     #[test]

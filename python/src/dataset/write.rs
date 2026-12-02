@@ -275,6 +275,11 @@ pub fn get_write_params(
         {
             p.enable_stable_row_ids = enable_stable_row_ids;
         }
+        if let Some(enable_non_reusable_field_ids) =
+            get_dict_opt::<bool>(options, "enable_non_reusable_field_ids")?
+        {
+            p.enable_non_reusable_field_ids = enable_non_reusable_field_ids;
+        }
         if let Some(enable_v2_manifest_paths) =
             get_dict_opt::<bool>(options, "enable_v2_manifest_paths")?
         {

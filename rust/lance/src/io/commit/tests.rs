@@ -46,30 +46,113 @@ use crate::index::vector::VectorIndexParams;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
+#[rstest::rstest]
+#[case::merge(false, "not-a-number")]
+#[case::replace(true, "-1")]
 #[tokio::test]
-async fn test_auto_cleanup_failure_preserves_successful_commit() {
+async fn test_invalid_auto_cleanup_interval_does_not_publish(
+    #[case] replace: bool,
+    #[case] value: &str,
+) {
+    let key = "lance.auto_cleanup.interval";
+    let dir = TempStrDir::default();
     let mut dataset = gen_batch()
         .col("id", array::step::<Int32Type>())
-        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(2))
+        .into_dataset(&dir, FragmentCount::from(2), FragmentRowCount::from(2))
         .await
         .unwrap();
     dataset
-        .update_config([("lance.auto_cleanup.interval", "invalid")])
+        .update_config([(key, "100"), ("owner", "analytics")])
         .await
         .unwrap();
+    let version = dataset.version_id();
+    let config = dataset.manifest.config.clone();
 
-    dataset.checkout_latest().await.unwrap();
-    assert_eq!(dataset.version().version, 2);
-    assert_eq!(
-        dataset.manifest.config["lance.auto_cleanup.interval"],
-        "invalid"
+    let update = dataset.update_config([(key, value), ("other", "unpublished")]);
+    let error = if replace {
+        update.replace().await.unwrap_err()
+    } else {
+        update.await.unwrap_err()
+    };
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    let message = error.to_string();
+    assert!(
+        message.contains(key) && message.contains(value),
+        "{message}"
     );
+    assert!(message.contains("unsigned 64-bit integer"), "{message}");
+    assert_eq!(dataset.version_id(), version);
+    assert_eq!(dataset.manifest.config, config);
+
+    let reopened = Dataset::open(&dir).await.unwrap();
+    assert_eq!(reopened.version_id(), version);
+    assert_eq!(reopened.manifest.config, config);
+}
+
+#[rstest::rstest]
+#[case::set_valid(Some("+00010"))]
+#[case::remove(None)]
+#[tokio::test]
+async fn test_inherited_invalid_auto_cleanup_interval_can_be_repaired(
+    #[case] repair: Option<&str>,
+) {
+    let key = "lance.auto_cleanup.interval";
+    let dir = TempStrDir::default();
+    let dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_dataset(&dir, FragmentCount::from(2), FragmentRowCount::from(2))
+        .await
+        .unwrap();
+    // Persist a configuration an older writer could publish.
+    let mut manifest = dataset.manifest().clone();
+    manifest.config.insert(key.into(), "invalid".into());
+    let store = dataset.object_store(None).await.unwrap();
+    write_manifest_file_to_path(
+        &store,
+        &mut manifest,
+        None,
+        &dataset.manifest_location().path,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut dataset = Dataset::open(&dir).await.unwrap();
+    assert_eq!(dataset.manifest.config[key], "invalid");
     assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
+    let error = dataset.update_config([(key, "invalid")]).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert_eq!(dataset.version_id(), 1);
+
+    dataset
+        .update_config([("owner", "analytics")])
+        .await
+        .unwrap();
+    dataset
+        .append(
+            gen_batch()
+                .col("id", array::step::<Int32Type>())
+                .into_reader_rows(RowCount::from(2), BatchCount::from(1)),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut dataset = Dataset::open(&dir).await.unwrap();
+    assert_eq!(dataset.version_id(), 3);
+    assert_eq!(dataset.manifest.config[key], "invalid");
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 6);
     let error = auto_cleanup_hook(&dataset, &dataset.manifest)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Cleanup { .. }));
-    assert!(error.to_string().contains("lance.auto_cleanup.interval"));
+    assert!(error.to_string().contains(key));
+
+    dataset.update_config([(key, repair)]).await.unwrap();
+    let dataset = Dataset::open(&dir).await.unwrap();
+    assert_eq!(dataset.version_id(), 4);
+    assert_eq!(dataset.manifest.config.get(key).map(String::as_str), repair);
+    assert_eq!(dataset.manifest.config["owner"], "analytics");
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 6);
 }
 
 #[rstest::rstest]
@@ -1085,7 +1168,6 @@ async fn test_roundtrip_transaction_file() {
         &object_store,
         &base_path,
         &pb::Transaction::try_from(&transaction).unwrap(),
-        None,
     )
     .await
     .unwrap();
