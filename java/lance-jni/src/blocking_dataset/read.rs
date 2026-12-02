@@ -890,6 +890,45 @@ fn inner_sample(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetClusteringDefinitions<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_get_clustering_definitions(&mut env, java_dataset)
+    )
+}
+
+fn inner_get_clustering_definitions<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+) -> Result<JObject<'local>> {
+    let definitions = {
+        let dataset_guard =
+            unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+        dataset_guard.inner.manifest().clustering.clone()
+    };
+    export_vec(env, &definitions)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetMaxClusteringId(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) -> jlong {
+    ok_or_throw_with_return!(env, inner_get_max_clustering_id(&mut env, java_dataset), -1)
+}
+
+fn inner_get_max_clustering_id(env: &mut JNIEnv, java_dataset: JObject) -> Result<jlong> {
+    let dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    Ok(jlong::from(
+        dataset_guard.inner.manifest().max_clustering_id,
+    ))
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetTableMetadata<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,

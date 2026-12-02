@@ -2754,6 +2754,40 @@ public class Dataset implements Closeable {
 
   private native Map<String, String> nativeGetTableMetadata();
 
+  /**
+   * Get the clustering definitions recorded in the manifest of this version.
+   *
+   * <p>Change them with {@link CommitBuilder#clusteringDefinitions(List)}.
+   *
+   * @return the clustering definitions, in manifest order; empty if the table has none
+   */
+  public List<ClusteringDefinition> getClusteringDefinitions() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetClusteringDefinitions();
+    }
+  }
+
+  private native List<ClusteringDefinition> nativeGetClusteringDefinitions();
+
+  /**
+   * Get the highest clustering definition id ever allocated in this table's lineage.
+   *
+   * <p>A new definition takes an id above this value. Ids are never reused, so the value stays when
+   * definitions are removed.
+   *
+   * @return the highest allocated clustering id, within the unsigned 32-bit range; 0 if the table
+   *     never had a definition
+   */
+  public long getMaxClusteringId() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetMaxClusteringId();
+    }
+  }
+
+  private native long nativeGetMaxClusteringId();
+
   /** Tag operations of the dataset. */
   public class Tags {
 
