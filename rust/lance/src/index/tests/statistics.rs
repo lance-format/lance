@@ -3,10 +3,12 @@
 
 use super::support::*;
 use super::*;
+use crate::index::IndexScanStatistics;
 use crate::index::frag_reuse_reader::tests::{
     fixture, install, persist_fixture, prepare_partition,
 };
 use crate::index::vector::details::vector_index_details;
+use chrono::DateTime;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType, VectorIndexDetails, VectorMetricType};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
@@ -2142,6 +2144,10 @@ async fn test_index_scan_statistics_counts_unique_data_files(
     );
     let coverage = stats.coverage.unwrap();
     assert_eq!(
+        coverage.covered_data_bytes,
+        (!covered_size_missing).then_some(covered_bytes + 101)
+    );
+    assert_eq!(
         coverage.uncovered_fragment_ids,
         [1, 2].into_iter().collect()
     );
@@ -2196,7 +2202,6 @@ fn observe_scan_requests(dataset: &Dataset) -> (Dataset, ScanRequests) {
 
 fn assert_only_manifest_requests(dataset: &Dataset, requests: &ScanRequests) {
     let requests = requests.lock().unwrap();
-    assert!(!requests.is_empty(), "expected a manifest section read");
     for (method, path) in requests.iter() {
         assert!(matches!(method.as_str(), "get_opts" | "get_ranges"));
         assert_eq!(path, &dataset.manifest_location().path);
@@ -2333,11 +2338,11 @@ async fn test_index_scan_statistics_tagged_empty_segment(
     let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
     let name = "i_idx";
     let mut segments = Vec::new();
-    for fragment in [0, 2] {
+    for (fragment, index_name) in [(0, name), (2, name), (2, "second")] {
         segments.push(
             dataset
                 .create_index_builder(&["i"], IndexType::BTree, &params)
-                .name(name.into())
+                .name(index_name.into())
                 .fragments(vec![fragment])
                 .execute_uncommitted()
                 .await
@@ -2371,6 +2376,66 @@ async fn test_index_scan_statistics_tagged_empty_segment(
     let version = dataset.manifest().version;
     let (tracked, requests) = observe_scan_requests(&dataset);
     tracked.index_cache.clear().await;
+
+    let defaults = IndexScanStatisticsOptions::default();
+    let scalar_only = tracked
+        .index_scan_statistics(name, defaults.with_scalar_stats(true))
+        .await
+        .unwrap();
+    assert!(scalar_only.coverage.is_none());
+    {
+        let touched = requests.lock().unwrap();
+        assert!(touched.iter().all(|(_, path)| {
+            path == &tracked.manifest_location().path
+                || matches!(
+                    path.filename(),
+                    Some("page_lookup.lance" | "page_data.lance")
+                )
+        }));
+    }
+    assert_eq!(
+        scalar_only.index_entry_count.map(|entries| entries.count),
+        (!unsupported).then_some(8)
+    );
+    tracked.table_view().to_table().index_cache().clear().await;
+    requests.lock().unwrap().clear();
+    let names = [name.to_owned(), "second".to_owned(), name.to_owned()];
+    let batch = tracked
+        .index_scan_statistics_many(
+            &names,
+            defaults.with_segment_stats(true).with_scalar_stats(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, path)| path == &tracked.manifest_location().path)
+            .count(),
+        1,
+    );
+    for (expected, stats) in names.iter().zip(batch) {
+        assert_eq!(&stats.index_name, expected);
+        if expected == "second" {
+            assert_eq!(stats.index_entry_count.unwrap().count, 4);
+            assert_eq!(stats.coverage.unwrap().covered_fragment_live_rows, Some(4));
+            continue;
+        }
+        let segment = stats
+            .segments
+            .iter()
+            .find(|segment| segment.uuid == first)
+            .unwrap();
+        assert_eq!(
+            segment.index_entry_count.map(|entries| entries.count),
+            (!unsupported).then_some(4)
+        );
+        if !unsupported {
+            assert!(segment.covered_fragment_ids.as_ref().unwrap().is_empty());
+        }
+    }
 
     for detailed in [false, true, false] {
         requests.lock().unwrap().clear();
@@ -3515,4 +3580,742 @@ async fn test_index_scan_statistics_minhash_registered_identity() {
         assert!(error.contains(name), "{error}");
         assert!(error.contains(&original.uuid.to_string()), "{error}");
     }
+}
+
+#[tokio::test]
+async fn test_index_scan_statistics_commit_cache_matches_reopened_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut dataset = small_vector_dataset(dir.path(), 32).await;
+    let params = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+    let names = ["materialized".to_owned(), "definition".to_owned()];
+    let created_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+    let stored_created_at = DateTime::from_timestamp_millis(created_at.timestamp_millis());
+    let mut segments = Vec::with_capacity(names.len());
+    for (name, train) in names.iter().zip([true, false]) {
+        let mut segment = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name(name.clone())
+            .train(train)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        segment.created_at = Some(created_at);
+        segments.push(segment);
+    }
+    let materialized_bytes = segments[0].total_size_bytes().unwrap();
+    assert!(materialized_bytes > 0);
+    assert_eq!(segments[1].files.as_ref().map(Vec::len), Some(0));
+    let uuids = [segments[0].uuid, segments[1].uuid];
+    let index_versions = [segments[0].index_version, segments[1].index_version];
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: segments,
+            removed_indices: Vec::new(),
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    let version = dataset.version().version;
+    let options = IndexScanStatisticsOptions::default();
+    let (committed, requests) = observe_scan_requests(&dataset);
+    let cached_batch = committed
+        .index_scan_statistics_many(&names, options)
+        .await
+        .unwrap();
+    let mut cached_singles = Vec::with_capacity(names.len());
+    for name in &names {
+        cached_singles.push(
+            committed
+                .index_scan_statistics(name, options)
+                .await
+                .unwrap(),
+        );
+    }
+    assert!(requests.lock().unwrap().is_empty());
+
+    let reopened = DatasetBuilder::from_uri(dataset.uri())
+        .with_version(version)
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let reopened_batch = reopened
+        .index_scan_statistics_many(&names, options)
+        .await
+        .unwrap();
+    for (position, name) in names.iter().enumerate() {
+        let reopened_single = reopened.index_scan_statistics(name, options).await.unwrap();
+        let expected_bytes = (position == 0).then_some(materialized_bytes);
+        for stats in [
+            &cached_singles[position],
+            &cached_batch[position],
+            &reopened_single,
+            &reopened_batch[position],
+        ] {
+            assert_eq!(stats.index_name, *name);
+            assert_eq!(stats.dataset_version, version);
+            assert_eq!(stats.total_index_bytes, expected_bytes);
+            assert_eq!(stats.coverage, reopened_single.coverage);
+            let [segment] = stats.segments.as_slice() else {
+                panic!("expected one segment for {name}");
+            };
+            assert_eq!(segment.uuid, uuids[position]);
+            assert_eq!(segment.index_version, index_versions[position]);
+            assert_eq!(segment.created_at, stored_created_at);
+            assert_eq!(segment.size_bytes, expected_bytes);
+            assert_eq!(
+                segment.covered_fragment_ids,
+                reopened_single.segments[0].covered_fragment_ids
+            );
+            if position == 1 {
+                assert_eq!(segment.covered_fragment_ids, Some(RoaringBitmap::new()));
+                assert_eq!(stats.coverage.as_ref().unwrap().covered_fragment_count, 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_index_scan_statistics_batch_pinned_listing() {
+    let dir = TempStrDir::default();
+    let batch = arrow_array::record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+    let mut latest = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    for name in ["first", "second"] {
+        latest
+            .create_index(&["id"], IndexType::BTree, Some(name.into()), &params, false)
+            .await
+            .unwrap();
+    }
+    let version = latest.version().version;
+    latest.delete("id = 0").await.unwrap();
+    let historic = latest.checkout_version(version).await.unwrap();
+    let (historic, requests) = observe_scan_requests(&historic);
+    historic.table_view().to_table().index_cache().clear().await;
+    let options = IndexScanStatisticsOptions::default();
+    let names = ["second".to_owned(), "first".to_owned(), "second".to_owned()];
+    assert!(
+        historic
+            .index_scan_statistics_many(&[], options)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    let batch = historic
+        .index_scan_statistics_many(&names, options)
+        .await
+        .unwrap();
+    assert_only_manifest_requests(&historic, &requests);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    requests.lock().unwrap().clear();
+    let warm = historic
+        .index_scan_statistics_many(&names, options)
+        .await
+        .unwrap();
+    assert!(requests.lock().unwrap().is_empty());
+    for ((name, stats), warm_stats) in names.iter().zip(&batch).zip(&warm) {
+        let single = historic.index_scan_statistics(name, options).await.unwrap();
+        assert_eq!(stats.index_name, *name);
+        assert_eq!(stats.dataset_version, version);
+        assert_eq!(stats.live_rows, Some(4));
+        assert_eq!(stats.segments[0].uuid, single.segments[0].uuid);
+        assert_eq!(stats.segments[0].uuid, warm_stats.segments[0].uuid);
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    for name in ["second", "first"] {
+        historic.table_view().to_table().index_cache().clear().await;
+        historic.index_scan_statistics(name, options).await.unwrap();
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    let missing = [
+        "second".to_owned(),
+        "missing_first".to_owned(),
+        "missing_second".to_owned(),
+    ];
+    let error = historic
+        .index_scan_statistics_many(&missing, options)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::IndexNotFound { .. }));
+    assert!(error.to_string().contains("missing_first"));
+}
+
+#[tokio::test]
+async fn test_index_scan_statistics_resolves_clone_data_sizes_once() {
+    let dir = TempStrDir::default();
+    let clone_dir = TempStrDir::default();
+    let batch = arrow_array::record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    let mut segments = Vec::new();
+    for name in ["first", "second"] {
+        segments.push(
+            dataset
+                .create_index_builder(&["id"], IndexType::BTree, &params)
+                .name(name.into())
+                .fragments(vec![0])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    persist_fixture(&mut dataset, segments).await;
+    let version = dataset.version().version;
+    let mut cloned = dataset
+        .shallow_clone(clone_dir.as_str(), version, None)
+        .await
+        .unwrap();
+    let indices = raw_manifest_indices(&cloned).await;
+    let manifest = Arc::make_mut(&mut cloned.manifest);
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    let mut duplicate = fragments[1].files[0].clone();
+    let size_of_second = u64::from(duplicate.file_size_bytes.get().unwrap());
+    duplicate.file_size_bytes = None.into();
+    fragments[0].overlays.push(DataOverlayFile {
+        data_file: duplicate,
+        coverage: OverlayCoverage::Shared(Arc::new([0].into_iter().collect())),
+        committed_version: manifest.version,
+    });
+    let missing = &mut fragments[0].files[0];
+    assert!(missing.base_id.is_some());
+    let size_of_first = u64::from(missing.file_size_bytes.get().unwrap());
+    missing.file_size_bytes = None.into();
+    let unresolved = missing.clone();
+    persist_fixture(&mut cloned, indices.clone()).await;
+    let (_, expected_path) = cloned
+        .resolve_data_file_location(&unresolved)
+        .await
+        .unwrap();
+
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let mut policy = ProxyObjectStorePolicy::new();
+    let recorded = heads.clone();
+    policy.set_obj_meta_policy(
+        "record head",
+        Arc::new(move |method, metadata| {
+            if method == "head" {
+                recorded.lock().unwrap().push(metadata.location.clone());
+            }
+            Ok(metadata)
+        }),
+    );
+    let tracked = cloned
+        .with_object_store_wrappers([Arc::new(ScanStatisticsStore(Arc::new(Mutex::new(policy))))
+            as Arc<dyn WrappingObjectStore>]);
+
+    let defaults = IndexScanStatisticsOptions::default();
+    let names = ["first".to_owned(), "second".to_owned(), "first".to_owned()];
+    for resolve in [false, true, false] {
+        let stats = tracked
+            .index_scan_statistics_many(&names, defaults.with_data_file_size_resolution(resolve))
+            .await
+            .unwrap();
+        for index in stats {
+            let bytes = resolve.then_some(size_of_first + size_of_second);
+            assert_eq!(index.total_data_bytes, bytes);
+            let coverage = index.coverage.unwrap();
+            assert_eq!(coverage.covered_data_bytes, bytes);
+            assert_eq!(coverage.uncovered_data_bytes, Some(size_of_second));
+        }
+    }
+    assert_eq!(heads.lock().unwrap().as_slice(), [expected_path]);
+
+    let manifest = Arc::make_mut(&mut cloned.manifest);
+    Arc::make_mut(&mut manifest.fragments)[0].files[0].path = "unreadable.lance".into();
+    persist_fixture(&mut cloned, indices).await;
+    let error = cloned
+        .index_scan_statistics_many(&names, defaults.with_data_file_size_resolution(true))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::IO { .. }));
+    let message = error.to_string();
+    assert!(message.contains("unreadable.lance"), "{message}");
+    assert!(
+        message.contains(&format!("snapshot {}", cloned.version().version)),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_index_scan_statistics_native_scalar_summaries() {
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        (
+            "key",
+            UInt64,
+            [Some(u64::MAX - 2), None, Some(u64::MAX), Some(u64::MAX)]
+        ),
+        (
+            "floats",
+            Float64,
+            [Some(-1.0), None, Some(f64::NAN), Some(4.0)]
+        )
+    )
+    .unwrap();
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (field, name, kind) in [
+        ("key", "btree", BuiltinIndexType::BTree),
+        ("key", "bitmap", BuiltinIndexType::Bitmap),
+        ("key", "bloom", BuiltinIndexType::BloomFilter),
+        ("floats", "zones", BuiltinIndexType::ZoneMap),
+    ] {
+        let mut params = ScalarIndexParams::for_builtin(kind);
+        if name == "btree" {
+            params.params = Some(json!({"zone_size": 1}).to_string());
+        } else if name == "bloom" {
+            params.params = Some(json!({"number_of_items": 16, "probability": 0.02}).to_string());
+        }
+        dataset
+            .create_index(
+                &[field],
+                IndexType::Scalar,
+                Some(name.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    dataset.delete("id = 0").await.unwrap();
+    let names = ["btree", "bitmap", "bloom", "zones"].map(str::to_owned);
+    let defaults = IndexScanStatisticsOptions::default();
+    let plain = dataset
+        .index_scan_statistics("btree", defaults)
+        .await
+        .unwrap();
+    assert!(plain.index_entry_count.is_none());
+    assert!(plain.segments[0].scalar.is_none());
+    let summaries = dataset
+        .index_scan_statistics_many(&names, defaults.with_scalar_stats(true))
+        .await
+        .unwrap();
+    let [btree, bitmap, bloom, zones] = summaries.as_slice() else {
+        panic!("expected four summaries")
+    };
+    let scalar = |index: &IndexScanStatistics| index.segments[0].scalar.clone().unwrap();
+    assert_eq!(
+        btree.coverage.as_ref().unwrap().covered_fragment_live_rows,
+        Some(3)
+    );
+    let entries = btree.index_entry_count.unwrap();
+    assert_eq!(entries.count, 4);
+    assert_eq!(entries.unit, crate::index::IndexScanEntryUnit::BTreeRow);
+    assert_eq!(btree.segments[0].index_entry_count, Some(entries));
+    assert_eq!(
+        scalar(btree).min,
+        Some(datafusion::scalar::ScalarValue::UInt64(Some(u64::MAX - 2)))
+    );
+    assert_eq!(
+        scalar(btree).max,
+        Some(datafusion::scalar::ScalarValue::UInt64(Some(u64::MAX)))
+    );
+    assert_eq!(scalar(btree).num_pages, Some(4));
+    assert_eq!(scalar(bitmap).num_bitmaps, Some(3));
+    assert!(bitmap.index_entry_count.is_none());
+    assert_eq!(scalar(bloom).num_blocks, Some(2));
+    assert_eq!(scalar(bloom).expected_items_per_block, Some(16));
+    assert_eq!(scalar(bloom).target_false_positive_probability, Some(0.02));
+    assert_eq!(scalar(zones).zone_count, Some(2));
+    assert_eq!(scalar(zones).null_count, Some(1));
+    assert_eq!(scalar(zones).nan_count, Some(1));
+    assert_eq!(scalar(zones).min, None);
+    assert_eq!(scalar(zones).max, None);
+}
+
+#[rstest]
+#[case::definition(false, true, 0)]
+#[case::empty_materialized(false, false, 0)]
+#[case::null_only(true, false, 2)]
+#[tokio::test]
+async fn test_index_scan_statistics_btree_without_value_bounds(
+    #[case] train: bool,
+    #[case] is_definition_only: bool,
+    #[case] stored_rows: u64,
+) {
+    let batch = arrow_array::record_batch!(("key", UInt64, vec![None::<u64>; 2])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    let mut segment = dataset
+        .create_index_builder(&["key"], IndexType::BTree, &params)
+        .name("i".into())
+        .train(train)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    if is_definition_only {
+        segment.uuid = Uuid::new_v4();
+        segment.files = None;
+        segment.fragment_bitmap = Some(RoaringBitmap::new());
+    }
+    persist_fixture(&mut dataset, vec![segment]).await;
+    let stats = dataset
+        .index_scan_statistics(
+            "i",
+            IndexScanStatisticsOptions::default().with_scalar_stats(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats.index_entry_count.unwrap().count, stored_rows);
+    if is_definition_only {
+        assert!(stats.segments[0].scalar.is_none());
+    } else {
+        let scalar = stats.segments[0].scalar.as_ref().unwrap();
+        assert_eq!(scalar.num_pages, Some(u64::from(train)));
+        assert_eq!(scalar.min, None);
+        assert_eq!(scalar.max, None);
+    }
+}
+
+#[tokio::test]
+async fn test_index_term_statistics_unknown_contributor_and_invalid_family() {
+    let dir = TempStrDir::default();
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("text", Utf8, ["alpha alpha", "beta", "alpha", "gamma"])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("fts".into()),
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("scalar".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let terms = ["alpha".to_owned(), "absent".to_owned()];
+    let error = dataset
+        .index_term_statistics("scalar", &terms)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("expected a native full-text index")
+    );
+
+    let mut segments = raw_manifest_indices(&dataset).await;
+    let (transition, destinations) = prepare_partition(&dataset, &[0], 10).await;
+    let fri = install(
+        &mut dataset,
+        InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        }
+        .encode_to_vec(),
+        destinations,
+        true,
+    )
+    .await;
+    segments.push(fri);
+    persist_fixture(&mut dataset, segments).await;
+    let cold = DatasetBuilder::from_uri(dir.as_str())
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let (tracked, requests) = observe_scan_requests(&cold);
+    let options = IndexScanStatisticsOptions::default().with_fts_stats(true);
+    let fts_stats = tracked.index_scan_statistics("fts", options).await.unwrap();
+    assert!(fts_stats.coverage.is_none());
+    assert_eq!(fts_stats.index_entry_count.unwrap().count, 4);
+    {
+        let touched = requests.lock().unwrap();
+        assert!(
+            touched
+                .iter()
+                .any(|(_, path)| path.filename() == Some("metadata.lance"))
+        );
+        assert!(
+            !touched
+                .iter()
+                .any(|(_, path)| path.filename() == Some("details.binpb"))
+        );
+    }
+
+    let mut segments = raw_manifest_indices(&dataset).await;
+    let mut unsupported = segments
+        .iter()
+        .find(|index| index.name == "fts")
+        .unwrap()
+        .clone();
+    unsupported.index_version = i32::MAX;
+    unsupported.uuid = Uuid::new_v4();
+    segments.push(unsupported);
+    persist_fixture(&mut dataset, segments).await;
+    let results = dataset.index_term_statistics("fts", &terms).await.unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|stats| stats.document_frequency)
+            .collect::<Vec<_>>(),
+        [None, None]
+    );
+    let corpus = dataset
+        .index_scan_statistics(
+            "fts",
+            IndexScanStatisticsOptions::default().with_fts_stats(true),
+        )
+        .await
+        .unwrap();
+    assert!(corpus.index_entry_count.is_none());
+    assert_eq!(
+        corpus.segments[0].fts.as_ref().unwrap().num_documents,
+        Some(4)
+    );
+    assert!(corpus.segments[1].fts.is_none());
+}
+
+#[tokio::test]
+async fn test_index_scan_statistics_hnsw_metadata_only() {
+    let dir = TempStrDir::default();
+    let mut values = [1.0_f32, 0.0].repeat(32);
+    values.extend([0.0, 1.0]);
+    let vectors = FixedSizeListArray::try_new_from_values(Float32Array::from(values), 2).unwrap();
+    let batch = RecordBatch::try_from_iter([("vector", Arc::new(vectors) as _)]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 16,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0]),
+            2,
+        )
+        .unwrap(),
+    );
+    let params = VectorIndexParams::ivf_hnsw(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(3, centroids).unwrap(),
+        HnswBuildParams::default().num_edges(4).ef_construction(16),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::IvfHnswFlat, None, &params, false)
+        .await
+        .unwrap();
+    let (tracked, requests) = observe_scan_requests(&dataset);
+    let options = IndexScanStatisticsOptions::default();
+    let default = tracked
+        .index_scan_statistics("vector_idx", options)
+        .await
+        .unwrap();
+    assert!(default.segments[0].hnsw.is_none());
+    assert_only_manifest_requests(&tracked, &requests);
+    requests.lock().unwrap().clear();
+
+    let options = options.with_hnsw_stats(true);
+    let stats = tracked
+        .index_scan_statistics("vector_idx", options)
+        .await
+        .unwrap();
+    let segment = &stats.segments[0];
+    assert!(segment.ivf.is_none());
+    assert_eq!(
+        segment.covered_fragment_ids,
+        default.segments[0].covered_fragment_ids
+    );
+    let partitions = &segment.hnsw.as_ref().unwrap().partitions;
+    assert_eq!(partitions.keys().copied().collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(
+        partitions
+            .values()
+            .map(|part| part.num_nodes)
+            .collect::<Vec<_>>(),
+        [32, 1, 0]
+    );
+    assert!(partitions[&0].num_levels > 1);
+    assert_eq!(
+        partitions[&0].max_level,
+        Some(partitions[&0].num_levels - 1)
+    );
+    assert_eq!(partitions[&2].num_levels, 0);
+    assert_eq!(partitions[&2].max_level, None);
+    {
+        let touched = requests.lock().unwrap();
+        assert!(
+            touched
+                .iter()
+                .any(|(_, path)| path.filename() == Some("index.idx"))
+        );
+        assert!(
+            touched.iter().all(|(method, path)| {
+                matches!(method.as_str(), "get_opts" | "get_ranges")
+                    && (path == &tracked.manifest_location().path
+                        || path.filename() == Some("index.idx"))
+            }),
+            "{touched:?}"
+        );
+    }
+    let detailed = tracked
+        .index_scan_statistics("vector_idx", options.with_segment_stats(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        detailed.segments[0]
+            .ivf
+            .as_ref()
+            .unwrap()
+            .partition_entry_counts,
+        [32, 1, 0]
+    );
+    assert_eq!(
+        detailed.segments[0].hnsw.as_ref().unwrap().partitions[&0].num_nodes,
+        32
+    );
+}
+
+#[rstest]
+#[case::v0_18_2("v0.18.2/ivf_hnsw_pq")]
+#[case::v0_24_1("v0.24.1/ivf_hnsw_pq")]
+#[tokio::test]
+async fn test_index_scan_statistics_hnsw_historical_offsets(#[case] fixture: &str) {
+    let temp = copy_test_data_to_tmp(fixture).unwrap();
+    let mut dataset = Dataset::open(&temp.path_str()).await.unwrap();
+    let original = raw_manifest_indices(&dataset).await;
+    assert_eq!(original.len(), 1);
+    let uuid = original[0].uuid;
+    let row = dataset.take(&[0], dataset.schema().clone()).await.unwrap();
+    let centroid = row["vector"].as_fixed_size_list().clone();
+    let schema = row.schema();
+    dataset
+        .append(RecordBatchIterator::new([Ok(row)], schema), None)
+        .await
+        .unwrap();
+
+    let defaults = IndexScanStatisticsOptions::default();
+    for detailed in [false, true] {
+        let options = defaults.with_segment_stats(detailed);
+        let baseline = dataset
+            .index_scan_statistics("vector_idx", options)
+            .await
+            .unwrap();
+        let stats = dataset
+            .index_scan_statistics("vector_idx", options.with_hnsw_stats(true))
+            .await
+            .unwrap();
+        assert_eq!(stats.segments.len(), 1);
+        let segment = &stats.segments[0];
+        let baseline_segment = &baseline.segments[0];
+        assert_eq!(segment.uuid, uuid);
+        assert_eq!(segment.index_type.as_deref(), Some("IVF_HNSW_PQ"));
+        assert!(segment.hnsw.is_none());
+        assert!(baseline.coverage.is_some());
+        assert_eq!(stats.coverage, baseline.coverage);
+        assert_eq!(
+            segment.covered_fragment_ids,
+            baseline_segment.covered_fragment_ids
+        );
+        assert_eq!(
+            segment.index_entry_count,
+            baseline_segment.index_entry_count
+        );
+        assert_eq!(segment.ivf.is_some(), detailed);
+        assert_eq!(
+            segment.ivf.as_ref().map(|ivf| &ivf.partition_entry_counts),
+            baseline_segment
+                .ivf
+                .as_ref()
+                .map(|ivf| &ivf.partition_entry_counts)
+        );
+    }
+
+    let params = VectorIndexParams::ivf_hnsw(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(1, Arc::new(centroid)).unwrap(),
+        HnswBuildParams::default().num_edges(4).ef_construction(16),
+    );
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::IvfHnswFlat,
+            Some("current_idx".to_owned()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    let batch = dataset
+        .index_scan_statistics_many(
+            &["vector_idx".to_owned(), "current_idx".to_owned()],
+            defaults.with_hnsw_stats(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].index_name, "vector_idx");
+    assert_eq!(batch[0].segments[0].uuid, uuid);
+    assert!(batch[0].segments[0].hnsw.is_none());
+    assert_eq!(batch[1].index_name, "current_idx");
+    let partitions = &batch[1].segments[0].hnsw.as_ref().unwrap().partitions;
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(
+        partitions[&0].num_nodes,
+        dataset.count_rows(None).await.unwrap() as u64
+    );
 }

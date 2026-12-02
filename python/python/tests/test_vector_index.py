@@ -3282,10 +3282,21 @@ def test_optimize_indices(indexed_dataset):
 
 
 @pytest.mark.parametrize(
-    "enable_partition_rebalancing, expect_split", [(None, False), (True, True)]
+    "num_indices_to_merge, enable_partition_rebalancing, expect_split, num_indices",
+    [
+        (1, None, False, 1),
+        (1, True, True, 1),
+        # An append keeps its delta segment unless a partition needs a split.
+        (0, None, False, 2),
+        (0, True, True, 1),
+    ],
 )
 def test_optimize_indices_partition_rebalancing_with_merge_count(
-    tmp_path, enable_partition_rebalancing, expect_split
+    tmp_path,
+    num_indices_to_merge,
+    enable_partition_rebalancing,
+    expect_split,
+    num_indices,
 ):
     rng = np.random.default_rng(42)
     dataset = lance.write_dataset(
@@ -3302,20 +3313,13 @@ def test_optimize_indices_partition_rebalancing_with_merge_count(
     )
 
     dataset.optimize.optimize_indices(
-        num_indices_to_merge=1,
+        num_indices_to_merge=num_indices_to_merge,
         enable_partition_rebalancing=enable_partition_rebalancing,
     )
     stats = dataset.stats.index_stats("vector_idx")
-    assert stats["num_indices"] == 1
+    assert stats["num_indices"] == num_indices
     num_partitions = stats["indices"][0]["num_partitions"]
     assert (num_partitions > 2) == expect_split, num_partitions
-
-
-def test_optimize_indices_partition_rebalancing_rejects_append(indexed_dataset):
-    with pytest.raises(OSError, match="enable_partition_rebalancing"):
-        indexed_dataset.optimize.optimize_indices(
-            num_indices_to_merge=0, enable_partition_rebalancing=True
-        )
 
 
 @pytest.mark.parametrize("enable_stable_row_ids", [False, True])
@@ -5436,3 +5440,43 @@ def test_index_scan_statistics_candidates_and_snapshot(tmp_path):
         setattr(l2, "live_rows", 100)
     with pytest.raises(KeyError, match="missing_index"):
         dataset.index_scan_statistics("missing_index")
+
+
+def test_index_scan_statistics_hnsw_partitions(tmp_path):
+    centroids = np.array([[1, 0], [0, 1], [-1, 0]], dtype=np.float32)
+    vectors = np.repeat(centroids, [32, 1, 0], axis=0)
+    ds = lance.write_dataset(vec_to_table(data=vectors), tmp_path, max_rows_per_file=16)
+    ds.create_index(
+        "vector",
+        "IVF_HNSW_FLAT",
+        num_partitions=3,
+        ivf_centroids=centroids,
+        m=4,
+        ef_construction=16,
+    )
+    assert ds.index_scan_statistics("vector_idx").segments[0].hnsw is None
+
+    segment = ds.index_scan_statistics("vector_idx", include_hnsw_stats=True).segments[
+        0
+    ]
+    assert segment.ivf is None
+    graphs = segment.hnsw.partitions
+    assert list(graphs) == [0, 1, 2]
+    assert [graph.num_nodes for graph in graphs.values()] == [32, 1, 0]
+    assert graphs[0].num_levels > 1
+    assert graphs[0].max_level == graphs[0].num_levels - 1
+    assert graphs[2].num_levels == 0
+    assert graphs[2].max_level is None
+
+    batch = ds.index_scan_statistics_many(
+        ["vector_idx", "vector_idx"], include_hnsw_stats=True
+    )
+    assert len(batch) == 2
+    for stats in batch:
+        assert [
+            graph.num_nodes for graph in stats.segments[0].hnsw.partitions.values()
+        ] == [
+            32,
+            1,
+            0,
+        ]

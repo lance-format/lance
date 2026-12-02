@@ -67,9 +67,12 @@ impl TryFrom<&Field> for DocType {
             return Ok(Self::Json);
         }
         match field.data_type() {
-            DataType::Utf8 | DataType::LargeUtf8 => Ok(Self::Text),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(Self::Text),
             DataType::List(field) | DataType::LargeList(field)
-                if matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) =>
+                if matches!(
+                    field.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
             {
                 Ok(Self::Text)
             }
