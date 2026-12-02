@@ -17,6 +17,7 @@ use crate::encodings::logical::primitive::miniblock::{
     MAX_MINIBLOCK_BYTES, MAX_MINIBLOCK_VALUES, MiniBlockChunk, MiniBlockCompressed,
     MiniBlockCompressionContext, MiniBlockCompressor,
 };
+use crate::encodings::physical::fixed_size_list::FixedSizeListShape;
 use crate::format::EncodingUtils;
 use crate::format::metadata::compressive_encoding::Compression;
 use crate::format::metadata::{self, CompressiveEncoding};
@@ -142,8 +143,8 @@ struct MiniblockFslLayer {
 /// The tricky part of FSL data is that we want to include inner validity buffers (we don't want these
 /// to be part of the rep-def because that usually ends up being more expensive).
 ///
-/// The resulting mini-block will, instead of having a single buffer, have X + 1 buffers where X is
-/// the number of FSL layers that contain validity.
+/// Each mini-block stores one validity buffer per FSL layer with child
+/// validity, followed by a values buffer for a fixed-width leaf.
 ///
 /// In the simple case where there is no validity inside the FSL layers, all we are doing here is flattening
 /// the FSL layers into a single buffer.
@@ -155,8 +156,10 @@ struct MiniblockFslLayer {
 /// and we need to bit slice them which requires copies or offsets.  Paying the price at write time to make
 /// the copies is better than paying the price at read time to do the bit slicing.
 impl ValueEncoder {
-    fn make_fsl_encoding(layers: &[MiniblockFslLayer], bits_per_value: u64) -> CompressiveEncoding {
-        let mut encoding = EncodingUtils::flat(bits_per_value, None);
+    fn make_fsl_encoding(
+        layers: &[MiniblockFslLayer],
+        mut encoding: CompressiveEncoding,
+    ) -> CompressiveEncoding {
         for layer in layers.iter().rev() {
             let has_validity = layer.validity.is_some();
             let dimension = layer.dimension;
@@ -166,7 +169,7 @@ impl ValueEncoder {
     }
 
     fn extract_fsl_chunk(
-        data: &FixedWidthDataBlock,
+        bits_per_item: Option<u64>,
         layers: &[MiniblockFslLayer],
         row_offset: usize,
         num_rows: usize,
@@ -175,7 +178,8 @@ impl ValueEncoder {
         let mut row_offset = row_offset;
         let mut num_values = num_rows;
         let mut buffer_counter = 0;
-        let mut buffer_sizes = Vec::with_capacity(validity_buffers.len() + 1);
+        let mut buffer_sizes =
+            Vec::with_capacity(validity_buffers.len() + usize::from(bits_per_item.is_some()));
         for layer in layers {
             row_offset *= layer.dimension as usize;
             num_values *= layer.dimension as usize;
@@ -189,11 +193,12 @@ impl ValueEncoder {
             }
         }
 
-        let bits_in_chunk = data.bits_per_value * num_values as u64;
-        let bytes_in_chunk = bits_in_chunk.div_ceil(8);
-        let bytes_in_chunk = u32::try_from(bytes_in_chunk).unwrap();
-        debug_assert!(bytes_in_chunk > 0);
-        buffer_sizes.push(bytes_in_chunk);
+        if let Some(bits_per_item) = bits_per_item {
+            let bytes_in_chunk = (bits_per_item * num_values as u64).div_ceil(8);
+            let bytes_in_chunk = u32::try_from(bytes_in_chunk).unwrap();
+            debug_assert!(bytes_in_chunk > 0);
+            buffer_sizes.push(bytes_in_chunk);
+        }
 
         buffer_sizes
     }
@@ -259,17 +264,19 @@ impl ValueEncoder {
     }
 
     fn chunk_fsl(
-        data: FixedWidthDataBlock,
+        data: Option<FixedWidthDataBlock>,
         layers: Vec<MiniblockFslLayer>,
         num_rows: u64,
         context: MiniBlockCompressionContext,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let bits_per_item = data.as_ref().map(|data| data.bits_per_value);
         let num_validity_buffers = layers
             .iter()
             .filter(|layer| layer.validity.is_some())
             .count();
+        let leaf_width = bits_per_item.unwrap_or_default();
         let (est_bytes_per_word, vals_per_word) = Self::fsl_word_size(
-            data.bits_per_value,
+            leaf_width,
             layers
                 .iter()
                 .map(|layer| (layer.dimension, layer.validity.is_some())),
@@ -282,12 +289,13 @@ impl ValueEncoder {
                     validity_bytes = validity_bytes.saturating_add(rows.div_ceil(8));
                 }
             }
-            validity_bytes.saturating_add(rows.saturating_mul(data.bits_per_value).div_ceil(8))
+            validity_bytes.saturating_add(rows.saturating_mul(leaf_width).div_ceil(8))
         };
+        let num_value_buffers = num_validity_buffers as u64 + u64::from(bits_per_item.is_some());
         let rows_per_chunk = match context.fixed_width_values_per_chunk(
             num_rows,
             vals_per_word,
-            num_validity_buffers as u64 + 1,
+            num_value_buffers,
             chunk_bytes,
         )? {
             Some(rows) => rows,
@@ -318,7 +326,7 @@ impl ValueEncoder {
         let mut row_offset = 0;
         while row_offset + rows_per_chunk <= num_rows {
             let buffer_sizes = Self::extract_fsl_chunk(
-                &data,
+                bits_per_item,
                 &layers,
                 row_offset as usize,
                 rows_per_chunk as usize,
@@ -333,7 +341,7 @@ impl ValueEncoder {
         let rows_in_chunk = num_rows - row_offset;
         if rows_in_chunk > 0 {
             let buffer_sizes = Self::extract_fsl_chunk(
-                &data,
+                bits_per_item,
                 &layers,
                 row_offset as usize,
                 rows_in_chunk as usize,
@@ -345,12 +353,15 @@ impl ValueEncoder {
             });
         }
 
-        let encoding = Self::make_fsl_encoding(&layers, data.bits_per_value);
-        // Finally, add the data buffer
+        let leaf = match bits_per_item {
+            Some(bits) => EncodingUtils::flat(bits, None),
+            None => EncodingUtils::constant(None),
+        };
+        let encoding = Self::make_fsl_encoding(&layers, leaf);
         let buffers = validity_buffers
             .into_iter()
             .map(LanceBuffer::from)
-            .chain(std::iter::once(data.data))
+            .chain(data.map(|data| data.data))
             .collect::<Vec<_>>();
 
         Ok((
@@ -364,11 +375,11 @@ impl ValueEncoder {
     }
 
     fn miniblock_fsl(
-        data: DataBlock,
+        fsl: FixedSizeListBlock,
         context: MiniBlockCompressionContext,
+        allow_null_leaf: bool,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
-        let num_rows = data.num_values();
-        let fsl = data.as_fixed_size_list().unwrap();
+        let num_rows = fsl.num_values();
         let mut layers = Vec::new();
         let mut child = *fsl.child;
         let mut cur_layer = MiniblockFslLayer {
@@ -391,9 +402,24 @@ impl ValueEncoder {
                 }
                 DataBlock::FixedWidth(inner) => {
                     layers.push(cur_layer);
-                    return Self::chunk_fsl(inner, layers, num_rows, context);
+                    return Self::chunk_fsl(Some(inner), layers, num_rows, context);
                 }
-                _ => unreachable!("Unexpected data block type in value encoder's miniblock_fsl"),
+                DataBlock::AllNull(_) if allow_null_leaf => {
+                    layers.push(cur_layer);
+                    return Self::chunk_fsl(None, layers, num_rows, context);
+                }
+                DataBlock::AllNull(_) => {
+                    return Err(Error::not_supported_source(
+                        "All-null fixed-size list children require full-zip in stable Lance files"
+                            .into(),
+                    ));
+                }
+                _ => {
+                    return Err(Error::invalid_input(format!(
+                        "Cannot encode {} as a fixed-size list mini-block leaf",
+                        child.name()
+                    )));
+                }
             }
         }
     }
@@ -581,7 +607,7 @@ impl MiniBlockCompressor for ValueEncoder {
                 let encoding = EncodingUtils::flat(fixed_width.bits_per_value, None);
                 Ok((Self::chunk_data(fixed_width, context)?, encoding))
             }
-            DataBlock::FixedSizeList(_) => Self::miniblock_fsl(chunk, context),
+            DataBlock::FixedSizeList(fsl) => Self::miniblock_fsl(fsl, context, false),
             _ => Err(Error::invalid_input_source(
                 format!(
                     "Cannot compress a data block of type {} with ValueEncoder",
@@ -593,10 +619,24 @@ impl MiniBlockCompressor for ValueEncoder {
     }
 }
 
+/// Raw fixed-size list values in unstable Lance 2.3 use a payload-free
+/// Constant leaf when all children are null.
 #[derive(Debug)]
-struct ValueFslDesc {
-    dimension: u64,
-    has_validity: bool,
+pub(crate) struct PlanarFixedSizeListEncoder;
+
+impl MiniBlockCompressor for PlanarFixedSizeListEncoder {
+    fn compress(
+        &self,
+        context: MiniBlockCompressionContext,
+        data: DataBlock,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let DataBlock::FixedSizeList(fsl) = data else {
+            return Err(Error::invalid_input(
+                "Expected fixed-size list values in the Planar mini-block encoder",
+            ));
+        };
+        ValueEncoder::miniblock_fsl(fsl, context, true)
+    }
 }
 
 /// A decompressor for fixed-width data that has
@@ -610,7 +650,7 @@ pub struct ValueDecompressor {
     /// This number is a little trickier to compute because we also have to include bytes
     /// of any inner validity
     bits_per_value: u64,
-    layers: Vec<ValueFslDesc>,
+    shape: FixedSizeListShape,
 }
 
 impl ValueDecompressor {
@@ -618,79 +658,44 @@ impl ValueDecompressor {
         Self {
             bits_per_item: description.bits_per_value,
             bits_per_value: description.bits_per_value,
-            layers: Vec::default(),
+            shape: FixedSizeListShape::default(),
         }
     }
 
-    pub fn from_fsl(mut description: &metadata::FixedSizeList) -> Result<Self> {
-        let mut layers = Vec::new();
-        let mut cum_dim = 1_u64;
-        let mut bytes_per_value = 0_u64;
-        loop {
-            if description.items_per_value == 0 {
-                return Err(Error::invalid_input("FSL dimension must be positive"));
+    pub fn from_fsl(description: &metadata::FixedSizeList) -> Result<Self> {
+        let (shape, leaf) = FixedSizeListShape::parse(description)?;
+        Self::from_fsl_shape(shape, leaf)
+    }
+
+    pub(super) fn from_fsl_shape(shape: FixedSizeListShape, leaf: &Compression) -> Result<Self> {
+        let validity_bytes = shape.row_validity_bytes()?;
+        let bits_per_item = match leaf {
+            Compression::Flat(flat) => {
+                if flat.bits_per_value == 0 || flat.data.is_some() {
+                    return Err(Error::invalid_input(
+                        "FSL requires positive plain Flat leaf width",
+                    ));
+                }
+                flat.bits_per_value
             }
-            layers.push(ValueFslDesc {
-                has_validity: description.has_validity,
-                dimension: description.items_per_value,
-            });
-            cum_dim = cum_dim
-                .checked_mul(description.items_per_value)
-                .ok_or_else(|| Error::invalid_input("FSL dimension product overflows"))?;
-            if description.has_validity {
-                bytes_per_value = bytes_per_value
-                    .checked_add(cum_dim.div_ceil(8))
-                    .ok_or_else(|| Error::invalid_input("FSL validity size overflows"))?;
+            // Only validity bytes are stored per row. A zero item width tells
+            // the full-zip decoder to restore an AllNull child block.
+            Compression::Constant(_) => 0,
+            _ => {
+                return Err(Error::invalid_input(format!(
+                    "Unexpected inner encoding type in FSL descriptor: {leaf:?}"
+                )));
             }
-            let encoding = description
-                .values
-                .as_ref()
-                .ok_or_else(|| Error::invalid_input("FSL encoding missing inner values field"))?
-                .compression
-                .as_ref()
-                .ok_or_else(|| {
-                    Error::invalid_input("FSL encoding missing inner compression field")
-                })?;
-            match encoding {
-                Compression::FixedSizeList(inner) => {
-                    description = inner;
-                }
-                Compression::Flat(flat) => {
-                    if flat.bits_per_value == 0 || flat.data.is_some() {
-                        return Err(Error::invalid_input(
-                            "FSL requires positive plain Flat leaf width",
-                        ));
-                    }
-                    let bits_per_value = flat
-                        .bits_per_value
-                        .checked_mul(cum_dim)
-                        .and_then(|bits| bytes_per_value.checked_mul(8)?.checked_add(bits))
-                        .ok_or_else(|| Error::invalid_input("FSL value bit width overflows"))?;
-                    return Ok(Self {
-                        bits_per_item: flat.bits_per_value,
-                        bits_per_value,
-                        layers,
-                    });
-                }
-                // All inner values are null: only validity bytes are stored per row.
-                // bits_per_item=0 signals unzip_decompress to emit AllNull for the values.
-                Compression::Constant(_) => {
-                    return Ok(Self {
-                        bits_per_item: 0,
-                        bits_per_value: bytes_per_value.checked_mul(8).ok_or_else(|| {
-                            Error::invalid_input("FSL validity bit width overflows")
-                        })?,
-                        layers,
-                    });
-                }
-                _ => {
-                    return Err(Error::invalid_input(format!(
-                        "Unexpected inner encoding type in FSL descriptor: {:?}",
-                        encoding
-                    )));
-                }
-            }
-        }
+        };
+        let bits_per_value = bits_per_item
+            .checked_mul(shape.dimension())
+            .and_then(|bits| validity_bytes.checked_mul(8)?.checked_add(bits))
+            .ok_or_else(|| Error::invalid_input("FSL value bit width overflows"))?;
+        Ok(Self {
+            bits_per_item,
+            bits_per_value,
+            shape,
+        })
     }
 
     fn buffer_to_block(&self, data: LanceBuffer, num_values: u64) -> DataBlock {
@@ -706,7 +711,7 @@ impl ValueDecompressor {
 impl BlockDecompressor for ValueDecompressor {
     fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let data = require_block_payload(data, "Flat block")?;
-        if !self.layers.is_empty() {
+        if !self.shape.layers.is_empty() {
             let expected = num_values
                 .checked_mul(self.bits_per_value)
                 .and_then(|bits| usize::try_from(bits.div_ceil(8)).ok())
@@ -737,6 +742,7 @@ impl BlockDecompressor for ValueDecompressor {
 impl MiniBlockDecompressor for ValueDecompressor {
     fn num_buffers(&self) -> usize {
         1 + self
+            .shape
             .layers
             .iter()
             .filter(|layer| layer.has_validity)
@@ -753,7 +759,7 @@ impl MiniBlockDecompressor for ValueDecompressor {
         }
         let mut child_values = num_values;
         let mut buffers = data.iter();
-        for layer in &self.layers {
+        for layer in &self.shape.layers {
             child_values = child_values
                 .checked_mul(layer.dimension)
                 .ok_or_else(|| Error::invalid_input("FSL child value count overflows"))?;
@@ -782,7 +788,7 @@ impl MiniBlockDecompressor for ValueDecompressor {
         let items = self.buffer_to_block(data_buf, num_items);
         let mut lists = items;
 
-        for layer in self.layers.iter().rev() {
+        for layer in self.shape.layers.iter().rev() {
             if layer.has_validity {
                 let validity_buf = buffer_iter.next().unwrap();
                 lists = DataBlock::Nullable(NullableDataBlock {
@@ -807,7 +813,9 @@ impl MiniBlockDecompressor for ValueDecompressor {
         num_values: u64,
         range: std::ops::Range<u64>,
     ) -> Result<DataBlock> {
-        if self.layers.is_empty() && self.bits_per_item > 0 && self.bits_per_item.is_multiple_of(8)
+        if self.shape.layers.is_empty()
+            && self.bits_per_item > 0
+            && self.bits_per_item.is_multiple_of(8)
         {
             if range.start > range.end || range.end > num_values {
                 return Err(Error::corrupt_file_named(
@@ -866,7 +874,7 @@ impl MiniBlockDecompressor for ValueDecompressor {
     }
 }
 
-fn validate_fixed_buffer(data: &LanceBuffer, num_values: u64, bits: u64) -> Result<()> {
+pub(super) fn validate_fixed_buffer(data: &LanceBuffer, num_values: u64, bits: u64) -> Result<()> {
     let expected = num_values
         .checked_mul(bits)
         .map(|bits| bits.div_ceil(8))
@@ -889,13 +897,13 @@ struct FslDecompressorValidityBuilder {
 // Helper methods for per-value decompression
 impl ValueDecompressor {
     fn has_validity(&self) -> bool {
-        self.layers.iter().any(|layer| layer.has_validity)
+        self.shape.layers.iter().any(|layer| layer.has_validity)
     }
 
     // If there is no validity then decompression is zero-copy, we just need to restore any FSL layers
     fn simple_decompress(&self, data: FixedWidthDataBlock, num_rows: u64) -> DataBlock {
         let mut cum_dim = 1;
-        for layer in &self.layers {
+        for layer in &self.shape.layers {
             cum_dim *= layer.dimension;
         }
         debug_assert_eq!(self.bits_per_item, data.bits_per_value / cum_dim);
@@ -905,7 +913,7 @@ impl ValueDecompressor {
             data: data.data,
             block_info: BlockInfo::new(),
         });
-        for layer in self.layers.iter().rev() {
+        for layer in self.shape.layers.iter().rev() {
             block = DataBlock::FixedSizeList(FixedSizeListBlock {
                 child: Box::new(block),
                 dimension: layer.dimension,
@@ -920,11 +928,11 @@ impl ValueDecompressor {
         // No support for full-zip on per-value encodings
         assert_eq!(self.bits_per_item % 8, 0);
         let bytes_per_item = self.bits_per_item / 8;
-        let mut buffer_builders = Vec::with_capacity(self.layers.len());
+        let mut buffer_builders = Vec::with_capacity(self.shape.layers.len());
         let mut cum_dim = 1;
         let mut total_size_bytes = 0;
         // First, go through the layers, setup our builders, allocate space
-        for layer in &self.layers {
+        for layer in &self.shape.layers {
             cum_dim *= layer.dimension as usize;
             if layer.has_validity {
                 let validity_size_bits = cum_dim;
@@ -984,7 +992,7 @@ impl ValueDecompressor {
             .into_iter()
             .rev()
             .map(|mut b| LanceBuffer::from(b.buffer.finish().into_inner()));
-        for layer in self.layers.iter().rev() {
+        for layer in self.shape.layers.iter().rev() {
             if layer.has_validity {
                 let nullable = NullableDataBlock {
                     data: Box::new(block),

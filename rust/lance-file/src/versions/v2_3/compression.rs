@@ -12,9 +12,9 @@ use lance_encoding::{
         BlockCompressor, CompressionStrategy, field_metadata_params, finalize_miniblock_compressor,
         try_alp_miniblock, try_bitpacking_miniblock, try_byte_stream_split_miniblock,
         try_child_rle_miniblock, try_fixed_packed_struct_miniblock, try_fixed_size_list_block,
-        try_fixed_u8_rle_miniblock, try_general_block, try_pcodec_miniblock, try_raw_block,
-        try_raw_fixed_size_list_miniblock, try_raw_fixed_width_miniblock, try_raw_per_value,
-        try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
+        try_fixed_u8_rle_miniblock, try_general_block, try_pcodec_miniblock,
+        try_planar_fixed_size_list_miniblock, try_raw_block, try_raw_fixed_width_miniblock,
+        try_raw_per_value, try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
         try_variable_width_miniblock_with_generic_offsets, try_variable_width_per_value,
         try_wide_bitpacking_block, try_wide_bitpacking_miniblock_with_target,
         with_integer_bitpacking_miniblock,
@@ -109,7 +109,7 @@ impl CompressionStrategy for Strategy {
                 compressor
             } else if let Some(compressor) = try_fixed_packed_struct_miniblock(data)? {
                 compressor
-            } else if let Some(compressor) = try_raw_fixed_size_list_miniblock(data) {
+            } else if let Some(compressor) = try_planar_fixed_size_list_miniblock(data) {
                 compressor
             } else {
                 return Err(Error::not_supported_source(

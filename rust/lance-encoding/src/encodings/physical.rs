@@ -17,6 +17,7 @@ pub mod constant;
 pub(crate) mod cost;
 pub mod delta;
 pub mod dictionary;
+pub(crate) mod fixed_size_list;
 pub mod fsst;
 pub mod general;
 #[cfg(feature = "bitpacking")]

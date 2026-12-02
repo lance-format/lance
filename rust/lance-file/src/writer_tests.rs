@@ -678,6 +678,52 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn test_stable_miniblock_rejects_all_null_fixed_size_list_children(
+        #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)]
+        version: ConcreteFileVersion,
+    ) {
+        let values = Arc::new(UInt64Array::new_null(6));
+        let lists = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::UInt64, true)),
+            3,
+            values,
+            None,
+        );
+        let field = ArrowField::new("lists", lists.data_type().clone(), false).with_metadata(
+            HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.into(),
+                STRUCTURAL_ENCODING_MINIBLOCK.into(),
+            )]),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(lists)]).unwrap();
+        let fs = FsFixture::default();
+        let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let mut writer = create_writer(
+            object_writer,
+            lance_schema,
+            version,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        let error = match writer.write_batch(&batch).await {
+            Ok(()) => writer.finish().await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, lance_core::Error::NotSupported { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("All-null fixed-size list children require full-zip")
+        );
+    }
+
+    #[rstest]
     #[case::malformed_metadata(ConcreteFileVersion::V2_2, "32KiB", 4u32)]
     #[case::negative_metadata(ConcreteFileVersion::V2_3, "-1", 2u32)]
     #[case::oversized_v2_1_metadata(ConcreteFileVersion::V2_1, "32768", 4u32)]

@@ -5,22 +5,24 @@
 
 use std::collections::HashMap;
 
+use super::fullzip_decode::has_padded_fixed_control_words;
 use super::structural_encoder::{
     ComplexNullEncoding, ConstantPrimitiveEncoding, DensePageEncoding, DictionaryEncodingPolicy,
     MiniblockChunkSize, PrimitiveEncodeAttempt, PrimitiveEncodeContext, PrimitivePageData,
     PrimitivePageEncodingBehavior, PrimitivePageStructure, PrimitivePlanContext,
 };
 use super::*;
-use crate::compression::CompressionStrategy;
+use crate::compression::{CompressionStrategy, PlanarDecompressionStrategy};
 use crate::constants::{
     COMPRESSION_META_KEY, PCODEC_COMPRESSION, STRUCTURAL_ENCODING_FULLZIP,
     STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
 };
 use crate::decoder::{PageEncoding, PageInfo};
+use crate::encodings::physical::fixed_size_list::validate_fixed_size_list_type;
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::integer_bitpacking::validate_leaf_type;
 use crate::format::planar::from_dense_execution;
-use crate::repdef::NormalizedStructuralPlan;
+use crate::repdef::{ControlWordParser, NormalizedStructuralPlan};
 use arrow_array::{Array, ArrayRef, cast::AsArray};
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::Field;
@@ -334,7 +336,7 @@ pub(super) fn validate_page(
     page: &PageInfo,
     layout: &crate::format::pb23::PlanarLayout,
     field: &Field,
-    decompressors: &dyn DecompressionStrategy,
+    decompressors: &PlanarDecompressionStrategy<'_>,
 ) -> Result<()> {
     use crate::format::pb23::{structural_plane::Codec as Structure, value_plane::Codec as Values};
     let structure = layout
@@ -359,8 +361,10 @@ pub(super) fn validate_page(
                 .compression
                 .as_ref()
                 .ok_or_else(|| Error::invalid_input("Planar chunked compression is missing"))?;
+            let data_type = field.data_type();
+            validate_fixed_size_list_type(compression, &data_type)?;
             #[cfg(feature = "bitpacking")]
-            validate_leaf_type(compression, &field.data_type())?;
+            validate_leaf_type(compression, &data_type)?;
             let decoder =
                 decompressors.create_miniblock_decompressor(compression, decompressors)?;
             if v.num_buffers != decoder.num_buffers() as u64 {
@@ -388,9 +392,11 @@ pub(super) fn validate_page(
                 )
         }
         Values::Zipped(v) => {
-            if v.compression.is_none() {
-                return Err(Error::invalid_input("Planar zipped compression is missing"));
-            }
+            let compression = v
+                .compression
+                .as_ref()
+                .ok_or_else(|| Error::invalid_input("Planar zipped compression is missing"))?;
+            validate_fixed_size_list_type(compression, &field.data_type())?;
             if v.levels
                 .as_ref()
                 .is_some_and(|l| l.bits_repetition > 16 || l.bits_definition > 16)
@@ -398,8 +404,45 @@ pub(super) fn validate_page(
                 return Err(Error::invalid_input("Planar control levels exceed 16 bits"));
             }
             match v.addressing {
-                Some(crate::format::pb23::zipped_values::Addressing::BitsPerValue(bits))
-                    if bits > 0 && bits.is_multiple_of(8) => {}
+                Some(crate::format::pb23::zipped_values::Addressing::BitsPerValue(bits)) => {
+                    decompressors.validate_fixed_zip_width(compression, u64::from(bits))?;
+                    if dense
+                        && let Some(levels) = &v.levels
+                        && let Some(&(_, size)) = page.buffer_offsets_and_sizes.first()
+                    {
+                        let parser = ControlWordParser::new(
+                            levels.bits_repetition as u8,
+                            levels.bits_definition as u8,
+                        );
+                        let expected = v
+                            .num_items
+                            .checked_mul(parser.bytes_per_word() as u64)
+                            .and_then(|controls| {
+                                v.num_visible_items
+                                    .checked_mul(u64::from(bits / 8))?
+                                    .checked_add(controls)
+                            })
+                            .ok_or_else(|| {
+                                Error::invalid_input("Planar fixed zipped byte count overflows")
+                            })?;
+                        if size != expected
+                            && !(levels.bits_repetition == 0
+                                && has_padded_fixed_control_words(
+                                    parser,
+                                    u64::from(bits),
+                                    page.num_rows,
+                                    size,
+                                ))
+                        {
+                            return Err(Error::corrupt_file_named(
+                                "full_zip_layout",
+                                format!(
+                                    "Planar fixed zipped value buffer has {size} bytes, expected {expected}"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 Some(crate::format::pb23::zipped_values::Addressing::BitsPerOffset(bits))
                     if [32, 64].contains(&bits) => {}
                 _ => return Err(Error::invalid_input("Planar zipped addressing is invalid")),
