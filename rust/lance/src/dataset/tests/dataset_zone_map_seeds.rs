@@ -4064,15 +4064,15 @@ async fn assert_boundary_predicates(
     }
 }
 
-/// Configured seeds at production zone sizes serve a ZoneMap index over one
-/// appended fragment whose length no zone size divides. Seed records are
-/// `seed_rows_per_zone` rows from the fragment start with a short final
-/// record; with seed records no larger than index zones, a record is reused
-/// when it lies inside one index zone and scanned when it straddles an index
-/// zone boundary.
+/// Configured seeds serve a ZoneMap index over one appended fragment whose
+/// length no zone size divides, written in batches no zone size aligns with.
+/// Seed records are `seed_rows_per_zone` rows from the fragment start with a
+/// short final record; with seed records no larger than index zones, a record
+/// is reused when it lies inside one index zone and scanned when it straddles
+/// an index zone boundary.
 #[rstest::rstest]
-#[case::small_seed_crosses_index_boundary(8192, 1_000_000, 1_050_000, 100_003)]
-#[case::equal_sizes_short_final_zone(1_000_000, 1_000_000, 1_050_000, 100_003)]
+#[case::small_seed_crosses_index_boundary(8, 1_004, 1_050, 101)]
+#[case::equal_sizes_short_final_zone(1_000, 1_000, 1_050, 101)]
 #[case::equal_small_sizes(8192, 8192, 20_000, 4_099)]
 #[tokio::test]
 async fn test_config_seed_boundary_real_sizes(
@@ -4199,6 +4199,89 @@ async fn test_config_seed_boundary_real_sizes(
         &context,
     )
     .await;
+}
+
+/// Pins the type-based `use_seeds` default: an Int64 ZoneMap index created
+/// without `use_seeds` reads no configured seeds, one with `use_seeds=true`
+/// reuses them. A change to that default shows up here.
+#[tokio::test]
+async fn test_config_seed_reuse_needs_use_seeds_for_narrow_types() {
+    use crate::index::scalar::zonemap::{SEED_REUSE_REPORTS, SeedReuseReport};
+
+    const SEED_ROWS_PER_ZONE: u64 = 8;
+    const INDEX_ROWS_PER_ZONE: u64 = 32;
+    const APPENDED_ROWS: i64 = 64;
+
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(
+            [Ok(boundary_rows(0..BOUNDARY_CREATE_ROWS))],
+            boundary_schema(),
+        ),
+        dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    enable_zone_write_seeds(&mut dataset, SEED_ROWS_PER_ZONE).await;
+    append_boundary_fragment(
+        &mut dataset,
+        BOUNDARY_CREATE_ROWS..BOUNDARY_CREATE_ROWS + APPENDED_ROWS,
+        APPENDED_ROWS,
+    )
+    .await;
+    let fragments = dataset.fragments().clone();
+    assert_eq!(fragments.len(), 2);
+    let appended = fragments[1].id;
+    assert_eq!(
+        seed_locator_rows_per_zone(&dataset, &fragments[1], "val").await,
+        Some(SEED_ROWS_PER_ZONE)
+    );
+
+    async fn build(dataset: &mut Dataset, params: serde_json::Value) -> SeedReuseReport {
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&params);
+        let reports = SEED_REUSE_REPORTS
+            .scope(std::sync::Mutex::new(Vec::new()), async {
+                dataset
+                    .create_index(&["val"], IndexType::ZoneMap, None, &params, true)
+                    .await
+                    .unwrap();
+                SEED_REUSE_REPORTS.with(|reports| reports.lock().unwrap().clone())
+            })
+            .await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        reports.into_iter().next().unwrap()
+    }
+
+    let default = build(
+        &mut dataset,
+        serde_json::json!({ "rows_per_zone": INDEX_ROWS_PER_ZONE }),
+    )
+    .await;
+    assert_eq!(default.reused_records, 0, "{default:?}");
+    assert!(default.reused_fragments.is_empty(), "{default:?}");
+    assert_eq!(default.total_seed_bytes, 0, "{default:?}");
+    assert_eq!(
+        default.scanned_rows,
+        (BOUNDARY_CREATE_ROWS + APPENDED_ROWS) as u64,
+        "{default:?}"
+    );
+
+    let seeded = build(
+        &mut dataset,
+        serde_json::json!({ "rows_per_zone": INDEX_ROWS_PER_ZONE, "use_seeds": true }),
+    )
+    .await;
+    assert_eq!(seeded.reused_fragments, vec![appended], "{seeded:?}");
+    assert_eq!(
+        seeded.reused_records,
+        (APPENDED_ROWS as u64 / SEED_ROWS_PER_ZONE) as usize,
+        "{seeded:?}"
+    );
+    assert_eq!(
+        seeded.scanned_rows, BOUNDARY_CREATE_ROWS as u64,
+        "{seeded:?}"
+    );
 }
 
 /// One stored or expected zone of the ZoneMap index on `col`; `min` and `max`

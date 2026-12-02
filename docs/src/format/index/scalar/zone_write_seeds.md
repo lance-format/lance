@@ -17,6 +17,11 @@ requests. Other columns are seeded only when the table sets
 controlled by `lance.zone_write_seeds.rows_per_zone` and
 `lance.zone_write_seeds.store_null_bitmap`. These keys only choose which
 columns are seeded; the seed version follows `lance.zone_write_seeds.version`.
+An index build reads these seeds only when the index uses seeds. An index created
+without an explicit `use_seeds` takes the default for the column's type: `false`
+for fixed-width types of 8 bytes or less, so reusing the configured seeds for those
+columns requires creating the index with `use_seeds=true`, and `true` for
+variable-length and wider types.
 See [Table Config](../../table/table_config.md) for types, defaults, and
 supported column types.
 

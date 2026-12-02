@@ -12,14 +12,16 @@
 //!   ZoneMap index covers, so a ZoneMap index created later can be built
 //!   from seeds instead of scanning. Nested, vector, dictionary,
 //!   extension and blob columns are never seeded by the config. Absent
-//!   or `"false"` disables this.
+//!   or `"false"` disables this. An index build reads these seeds only when
+//!   the index uses seeds; without an explicit `use_seeds`, that defaults to
+//!   `false` for fixed-width types of 8 bytes or less and `true` otherwise.
 //! - `lance.zone_write_seeds.rows_per_zone`: rows per seed zone for those
 //!   columns, an integer in `1..=u32::MAX`. Absent, it is
 //!   [`ROWS_PER_ZONE_DEFAULT`](lance_table::format::index_seed::ROWS_PER_ZONE_DEFAULT).
 //! - `lance.zone_write_seeds.store_null_bitmap`: whether those seeds record
 //!   null positions, so they can serve a ZoneMap index with
 //!   `store_null_bitmap = true` (the index default). Absent or `"true"`,
-//!   they do; `"false"` records none, and the seeds then only serve indexes
+//!   they do; `"false"` records none, and the seeds then only serve indices
 //!   that store no null bitmap.
 //!
 //! Setting any of these keys to an invalid value is rejected by the commit
@@ -127,24 +129,24 @@ impl WriteSeedHook for LanceWriteSeedHook {
         }
         Ok(zone_maps
             .into_iter()
-            .filter_map(|(field_id, indexes)| {
-                seeded_rows_per_zone(indexes).map(|rows_per_zone| (field_id, rows_per_zone))
+            .filter_map(|(field_id, indices)| {
+                seeded_rows_per_zone(indices).map(|rows_per_zone| (field_id, rows_per_zone))
             })
             .collect())
     }
 }
 
-/// The seed zone size of one column, given each of its ZoneMap indexes as
+/// The seed zone size of one column, given each of its ZoneMap indices as
 /// `(use_seeds, rows_per_zone)`.
 ///
-/// Only seeded indexes decide a column's seed zone size: an unseeded index
+/// Only seeded indices decide a column's seed zone size: an unseeded index
 /// never reads seeds, so its zone size must not shape them. Several seeded
-/// indexes share one seed of the finest size, which serves every coarser
+/// indices share one seed of the finest size, which serves every coarser
 /// index through whole-record reuse, as the write path chooses it. An index
 /// without `rows_per_zone` contributes nothing. `None` means no seeded index
 /// decides the size, so the configured size applies.
-fn seeded_rows_per_zone(indexes: impl IntoIterator<Item = (bool, Option<u64>)>) -> Option<u64> {
-    indexes
+fn seeded_rows_per_zone(indices: impl IntoIterator<Item = (bool, Option<u64>)>) -> Option<u64> {
+    indices
         .into_iter()
         .filter(|(use_seeds, _)| *use_seeds)
         .filter_map(|(_, rows_per_zone)| rows_per_zone)
@@ -444,16 +446,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::no_indexes(vec![], None)]
+    #[case::no_indices(vec![], None)]
     #[case::only_unseeded(vec![(false, Some(8))], None)]
     #[case::two_seeded(vec![(true, Some(8)), (true, Some(16))], Some(8))]
     #[case::seeded_and_unseeded_finer(vec![(true, Some(16)), (false, Some(8))], Some(16))]
     #[case::seeded_without_size(vec![(true, None)], None)]
     fn test_seeded_rows_per_zone(
-        #[case] indexes: Vec<(bool, Option<u64>)>,
+        #[case] indices: Vec<(bool, Option<u64>)>,
         #[case] expected: Option<u64>,
     ) {
-        assert_eq!(seeded_rows_per_zone(indexes), expected);
+        assert_eq!(seeded_rows_per_zone(indices), expected);
     }
 
     #[test]
