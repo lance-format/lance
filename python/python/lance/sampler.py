@@ -120,13 +120,18 @@ def _efficient_sample(
 def _filtered_efficient_sample(
     dataset: lance.LanceDataset,
     n: int,
-    columns: List[str],
+    columns: Union[List[str], Dict[str, str]],
     batch_size: int,
     target_takes: int,
     filter: str,
+    with_row_id: bool,
 ) -> Generator[pa.RecordBatch, None, None]:
     if n == 0:
         return
+    if isinstance(columns, dict):
+        raise NotImplementedError(
+            f"Partial filtered sampling requires column names, got {columns!r}"
+        )
 
     total_records = len(dataset)
     shard_size = math.ceil(n / target_takes)
@@ -146,6 +151,7 @@ def _filtered_efficient_sample(
             offset=start,
             limit=(end - start),
             batch_size=shard_size,
+            **({"with_row_id": True} if with_row_id else {}),
         )
         if len(columns) == 1 and filter.lower() == f"{columns[0]} is not null".lower():
             table = pc.drop_null(table)
@@ -179,10 +185,12 @@ def _filtered_efficient_sample(
 def maybe_sample(
     dataset: Union[str, Path, lance.LanceDataset],
     n: int,
-    columns: Union[list[str], str],
+    columns: Union[list[str], dict[str, str], str],
     batch_size: int = 10240,
     max_takes: int = 2048,
     filt: Optional[str] = None,
+    *,
+    with_row_id: bool = False,
 ) -> Generator[pa.RecordBatch, None, None]:
     """Sample n records from the dataset.
 
@@ -206,6 +214,10 @@ def maybe_sample(
         The filter to apply to the dataset, by default None.  If a filter is provided,
         then we will first load all row ids in memory and then batch through the ids
         in random order until enough matches have been found.
+    with_row_id : bool, optional
+        Include the dataset row ID. For example,
+        ``maybe_sample(dataset, 10, "value", with_row_id=True)`` yields
+        batches with ``value`` and ``_rowid`` columns.
 
     Returns
     -------
@@ -231,13 +243,24 @@ def maybe_sample(
     if n >= len(dataset):
         # Dont have enough data in the dataset. Just do a full scan
         yield from dataset.to_batches(
-            columns=columns, batch_size=batch_size, filter=filt
+            columns=columns,
+            batch_size=batch_size,
+            filter=filt,
+            **({"with_row_id": True} if with_row_id else {}),
         )
-    elif filt is not None:
+        return
+    if filt is not None:
         yield from _filtered_efficient_sample(
-            dataset, n, columns, batch_size, max_takes, filt
+            dataset, n, columns, batch_size, max_takes, filt, with_row_id
         )
-    elif n > max_takes:
+        return
+
+    if with_row_id and "_rowid" not in columns:
+        if isinstance(columns, dict):
+            columns = {**columns, "_rowid": "_rowid"}
+        else:
+            columns = [*columns, "_rowid"]
+    if n > max_takes:
         yield from _efficient_sample(dataset, n, columns, batch_size, max_takes)
     else:
         # Floyd's algorithm samples without allocating a population-sized permutation.
