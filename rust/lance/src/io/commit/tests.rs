@@ -1085,7 +1085,6 @@ async fn test_roundtrip_transaction_file() {
         &object_store,
         &base_path,
         &pb::Transaction::try_from(&transaction).unwrap(),
-        None,
     )
     .await
     .unwrap();

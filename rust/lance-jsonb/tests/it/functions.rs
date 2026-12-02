@@ -79,23 +79,28 @@ fn test_path_exists() {
 }
 
 /// A slice whose end resolves before its start, or that is applied to an empty
-/// array, selects nothing. Both bounds are clamped; clamping only the upper
-/// bound used to wrap the end index to `usize::MAX` and never return.
+/// array, selects nothing, and an index past either end of the `i32` range is
+/// clamped like any other. Resolving the bounds in `i32` and clamping only the
+/// upper one used to wrap the end index to `usize::MAX` and never return.
 #[test]
 fn test_select_by_path_slice_out_of_range() {
     let sources = [
-        (r#"{"a":[]}"#, r#"$.a[1 to last]"#),
-        (r#"{"a":[]}"#, r#"$.a[0 to 5]"#),
-        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to -1]"#),
-        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last-5]"#),
+        (r#"{"a":[]}"#, r#"$.a[1 to last]"#, 0),
+        (r#"{"a":[]}"#, r#"$.a[0 to 5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to -1]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last-5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last+2147483647]"#, 3),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[last+2147483647]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[1 to last]"#, 2),
     ];
+    let expected: Vec<usize> = sources.iter().map(|(_, _, count)| *count).collect();
     // The selection runs on a helper thread so that a regression fails after
     // the timeout instead of hanging the test binary.
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let counts: Vec<usize> = sources
             .iter()
-            .map(|(json, path)| {
+            .map(|(json, path, _)| {
                 let owned_jsonb = json.parse::<OwnedJsonb>().unwrap();
                 let json_path = parse_json_path(path.as_bytes()).unwrap();
                 Selector::new(owned_jsonb.as_raw())
@@ -109,7 +114,7 @@ fn test_select_by_path_slice_out_of_range() {
     let counts = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("slice selection did not return");
-    assert_eq!(counts, vec![0; sources.len()]);
+    assert_eq!(counts, expected);
 }
 
 #[test]

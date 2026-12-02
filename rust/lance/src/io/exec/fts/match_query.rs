@@ -95,6 +95,7 @@ pub struct MatchQueryExec {
     query: MatchQuery,
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
+    unordered_results: bool,
     prefilter_source: PreFilterSource,
     /// When set, `execute()` skips `build_global_bm25_scorer` and threads this
     /// scorer down to `InvertedIndex::bm25_search`.
@@ -128,6 +129,9 @@ impl DisplayAs for MatchQueryExec {
                     self.query.column.as_deref().unwrap_or_default(),
                     self.query.terms
                 )?;
+                if self.unordered_results {
+                    write!(f, ", output_order=heap")?;
+                }
                 fmt_tokenized_query(&self.tokenized_query, ", ", f)
             }
             DisplayFormatType::TreeRender => {
@@ -137,6 +141,9 @@ impl DisplayAs for MatchQueryExec {
                     self.query.column.as_deref().unwrap_or_default(),
                     self.query.terms
                 )?;
+                if self.unordered_results {
+                    write!(f, "\noutput_order=heap")?;
+                }
                 fmt_tokenized_query(&self.tokenized_query, "\n", f)
             }
         }
@@ -190,6 +197,7 @@ impl MatchQueryExec {
             dataset,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
+            unordered_results: false,
             params,
             prefilter_source,
             base_scorer: None,
@@ -255,6 +263,7 @@ impl MatchQueryExec {
             dataset,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
+            unordered_results: false,
             params,
             prefilter_source,
             base_scorer: None,
@@ -323,6 +332,7 @@ impl MatchQueryExec {
             dataset,
             query,
             tokenized_query: Arc::new(OnceLock::new()),
+            unordered_results: false,
             params,
             prefilter_source,
             base_scorer: None,
@@ -402,6 +412,7 @@ impl MatchQueryExec {
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
+            unordered_results: self.unordered_results,
             params: self.params.clone(),
             prefilter_source: self.prefilter_source.clone(),
             base_scorer: self.base_scorer.clone(),
@@ -491,12 +502,21 @@ impl MatchQueryExec {
     /// A shared scorer is kept by identity, so the result still binds to the
     /// enclosing corpus node and its flat producer.
     pub fn with_limit(&self, limit: usize) -> Self {
+        self.with_result_options(Some(limit), self.unordered_results)
+    }
+
+    pub(crate) fn with_unordered_results(&self) -> Self {
+        self.with_result_options(self.params.limit, true)
+    }
+
+    fn with_result_options(&self, limit: Option<usize>, unordered_results: bool) -> Self {
         let mut params = self.params.clone();
-        params.limit = Some(limit);
+        params.limit = limit;
         Self {
             dataset: self.dataset.clone(),
             query: self.query.clone(),
             tokenized_query: self.tokenized_query.clone(),
+            unordered_results,
             params,
             prefilter_source: self.prefilter_source.clone(),
             base_scorer: self.base_scorer.clone(),
@@ -553,6 +573,7 @@ impl ExecutionPlan for MatchQueryExec {
                     dataset: self.dataset.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
+                    unordered_results: self.unordered_results,
                     params: self.params.clone(),
                     prefilter_source: PreFilterSource::None,
                     base_scorer: self.base_scorer.clone(),
@@ -575,6 +596,7 @@ impl ExecutionPlan for MatchQueryExec {
                     dataset: self.dataset.clone(),
                     query: self.query.clone(),
                     tokenized_query: self.tokenized_query.clone(),
+                    unordered_results: self.unordered_results,
                     params: self.params.clone(),
                     prefilter_source,
                     base_scorer: self.base_scorer.clone(),
@@ -604,6 +626,7 @@ impl ExecutionPlan for MatchQueryExec {
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        let unordered_results = self.unordered_results;
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
@@ -740,9 +763,15 @@ impl ExecutionPlan for MatchQueryExec {
                 &metrics,
             )
             .await;
-            let mut documents =
-                search_prepared_segments(&indices, prepared, pre_filter, metrics.clone(), None)
-                    .await?;
+            let mut documents = search_prepared_segments(
+                &indices,
+                prepared,
+                pre_filter,
+                metrics.clone(),
+                None,
+                unordered_results,
+            )
+            .await?;
             documents.iter_mut().for_each(|document| {
                 document.score.0 *= query.boost;
             });

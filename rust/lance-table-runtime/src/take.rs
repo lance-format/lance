@@ -240,7 +240,19 @@ impl Table {
         }
         let row_addrs = match selection {
             TakeSelection::Indices(indices) => {
-                Cow::Owned(row_offsets_to_row_addresses(&self.get_fragments(), indices).await?)
+                let row_addrs =
+                    row_offsets_to_row_addresses(&self.get_fragments(), indices).await?;
+                if let Some(position) = row_addrs
+                    .iter()
+                    .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
+                {
+                    return Err(Error::invalid_input(format!(
+                        "take index {} is out of bounds for a table with {} rows",
+                        indices[position],
+                        self.count_rows().await?
+                    )));
+                }
+                Cow::Owned(row_addrs)
             }
             TakeSelection::RowIds(row_ids) => self.resolve_row_ids(row_ids, options).await?,
             TakeSelection::RowAddresses(row_addrs) => Cow::Borrowed(row_addrs),
