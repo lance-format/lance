@@ -277,7 +277,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource
                     metrics.as_ref(),
                     raw_query_context,
                     wait_for_prefilter,
-                    Some(entry),
+                    std::future::ready(Ok(entry)),
                 )
                 .await?;
             Ok(Box::new(prepared) as Box<dyn PreparedPartition>)

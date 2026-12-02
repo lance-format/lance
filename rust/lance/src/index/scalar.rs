@@ -273,6 +273,16 @@ pub(crate) async fn scan_training_data(
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
 }
 
+/// Rows in any order satisfy a trainer that accepts unordered input; the id
+/// columns must match exactly because they are part of the stream's schema.
+fn preprocessed_criteria_satisfy(declared: &TrainingCriteria, required: &TrainingCriteria) -> bool {
+    let ordering_ok =
+        required.ordering == TrainingOrdering::None || declared.ordering == required.ordering;
+    ordering_ok
+        && declared.needs_row_ids == required.needs_row_ids
+        && declared.needs_row_addrs == required.needs_row_addrs
+}
+
 pub(crate) async fn load_training_data(
     dataset: &Dataset,
     column: &str,
@@ -605,7 +615,7 @@ pub(super) async fn build_scalar_index(
     let training_data = match (preprocessed_data, resolved_fts_field.as_ref()) {
         (Some((preprocessed_data, declared)), _) => {
             let required = training_request.criteria();
-            if declared != *required {
+            if !preprocessed_criteria_satisfy(&declared, required) {
                 return Err(Error::invalid_input(format!(
                     "preprocessed data for index type '{}' is {declared:?}, but it trains from \
                      {required:?}",
@@ -1536,6 +1546,38 @@ mod tests {
         let result =
             index_matches_criteria(&ngram_index, &criteria, &[&field], true, &schema).unwrap();
         assert!(!result);
+
+        // A JSON index answers equality on the value at a path, not on the
+        // document, so it must not be chosen as an exact-equality join key
+        // even when its target index is exact.
+        let mut json_index = make_index_metadata("json_index", 1, Some(IndexType::BTree));
+        json_index.index_details = Some(Arc::new(
+            prost_types::Any::from_msg(&lance_index::pb::JsonIndexDetails {
+                path: "p".to_string(),
+                target_details: Some(
+                    prost_types::Any::from_msg(&BTreeIndexDetails::default()).unwrap(),
+                ),
+                target_data_type: 0,
+                target_index_version: Some(0),
+            })
+            .unwrap(),
+        ));
+        let json_field = Field::new_arrow("myjson", DataType::Utf8, true).unwrap();
+        let json_schema = lance_core::datatypes::Schema {
+            fields: vec![json_field.clone()],
+            metadata: Default::default(),
+        };
+        let result =
+            index_matches_criteria(&json_index, &criteria, &[&json_field], false, &json_schema)
+                .unwrap();
+        assert!(!result);
+
+        // Without the exact-equality requirement the same index still matches.
+        criteria.must_support_exact_equality = false;
+        let result =
+            index_matches_criteria(&json_index, &criteria, &[&json_field], false, &json_schema)
+                .unwrap();
+        assert!(result);
 
         // test multiple indices
         let mut criteria = IndexCriteria {

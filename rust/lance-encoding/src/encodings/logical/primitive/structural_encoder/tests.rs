@@ -1568,7 +1568,7 @@ fn variable_offset_test_array(lengths: &[usize], num_rows: usize) -> ArrayRef {
 
 fn miniblock_layout(page: &crate::encoder::EncodedPage) -> metadata::MiniBlockLayout {
     let layout = match &page.description {
-        PageEncoding::Structural(layout) => layout.clone(),
+        PageEncoding::Structural(layout) => layout.as_ref().clone(),
         PageEncoding::Planar(layout) => layout.dense_execution_layout().unwrap(),
         _ => panic!("expected structural page encoding"),
     };

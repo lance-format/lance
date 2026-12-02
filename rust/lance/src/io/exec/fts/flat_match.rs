@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
-use arrow::array::{AsArray, BooleanBuilder};
-use arrow_array::{Array, BooleanArray, OffsetSizeTrait};
-use arrow_schema::{DataType, SchemaRef};
+use arrow::array::BooleanBuilder;
+use arrow_array::{Array, BooleanArray};
+use arrow_schema::SchemaRef;
 use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -23,6 +23,7 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning
 use datafusion_physical_plan::metrics::BaselineMetrics;
 use futures::stream::{self};
 use futures::{FutureExt, StreamExt, TryStreamExt};
+use lance_arrow::iter_str_array;
 use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
@@ -63,8 +64,8 @@ use super::selection::FtsIndexMetrics;
 /// pinned dataset schema by [`FlatMatchFilterExec::try_new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FtsFilterDocumentBinding {
-    /// A Utf8 or LargeUtf8 input column, possibly aliased from the logical query
-    /// field. Its name is literal and is not parsed as a source field path.
+    /// A Utf8, LargeUtf8, or Utf8View input column, possibly aliased from the
+    /// logical query field. Its name is literal and is not parsed as a source field path.
     Column(String),
     /// A source field path in the dataset schema. The input contains its complete
     /// root column; each row is retained if any derived document matches.
@@ -205,9 +206,9 @@ impl FlatMatchFilterExec {
                 let field = input_schema.field_with_name(&column).map_err(|_| {
                     Error::invalid_input(format!("FTS filter input is missing column '{column}'"))
                 })?;
-                if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+                if !field.data_type().is_string() {
                     return Err(Error::invalid_input(format!(
-                        "FTS filter column '{column}' must be Utf8 or LargeUtf8, got {}",
+                        "FTS filter column '{column}' must be Utf8, LargeUtf8, or Utf8View, got {}",
                         field.data_type()
                     )));
                 }
@@ -385,23 +386,18 @@ impl FlatMatchFilterExec {
         self.preset_segments.as_deref()
     }
 
-    fn find_matches<O: OffsetSizeTrait>(
+    fn find_matches(
         text_col: &dyn Array,
         tokenizer: &mut Box<dyn LanceTokenizer>,
         query_tokens: &Tokens,
         operator: Operator,
     ) -> BooleanArray {
-        let text_col = text_col.as_string::<O>();
         let mut predicate = BooleanBuilder::with_capacity(text_col.len());
-        for idx in 0..text_col.len() {
+        for doc in iter_str_array(text_col) {
             predicate.append_value(
-                !text_col.is_null(idx)
-                    && document_matches_query(
-                        text_col.value(idx),
-                        tokenizer,
-                        query_tokens,
-                        operator,
-                    ),
+                doc.is_some_and(|doc| {
+                    document_matches_query(doc, tokenizer, query_tokens, operator)
+                }),
             );
         }
         predicate.finish()
@@ -501,30 +497,18 @@ impl FlatMatchFilterExec {
                 let text_column = batch.column_by_name(&column).ok_or_else(|| {
                     DataFusionError::Execution(format!("Column {} not found in batch", column,))
                 })?;
-                let predicate = match text_column.data_type() {
-                    DataType::Utf8 => {
-                        Self::find_matches::<i32>(
-                            text_column,
-                            &mut tokenizer,
-                            &query_tokens,
-                            query_operator,
-                        )
-                    }
-                    DataType::LargeUtf8 => {
-                        Self::find_matches::<i64>(
-                            text_column,
-                            &mut tokenizer,
-                            &query_tokens,
-                            query_operator,
-                        )
-                    }
-                    _ => {
-                        return Err(DataFusionError::Execution(format!(
-                            "FTS document column {} is not a string; nested List inputs must be expanded before filtering",
-                            column,
-                        )));
-                    }
-                };
+                if !text_column.data_type().is_string() {
+                    return Err(DataFusionError::Execution(format!(
+                        "FTS document column {} is not a string; nested List inputs must be expanded before filtering",
+                        column,
+                    )));
+                }
+                let predicate = Self::find_matches(
+                    text_column.as_ref(),
+                    &mut tokenizer,
+                    &query_tokens,
+                    query_operator,
+                );
                 Ok(arrow::compute::filter_record_batch(&batch, &predicate)?)
             }
         });
@@ -1300,6 +1284,9 @@ mod tests {
     use crate::io::exec::fts::tests::StatsHolder;
     use crate::io::exec::utils::IndexMetrics;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+    use arrow_array::LargeStringArray;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use lance_datafusion::utils::PARTITIONS_SEARCHED_METRIC;
     use lance_index::metrics::NoOpMetricsCollector;
@@ -1345,15 +1332,13 @@ mod tests {
 
     #[test]
     fn test_flat_match_filter_find_matches_large_utf8() {
-        use arrow_array::LargeStringArray;
-
         let mut tokenizer = default_text_tokenizer();
         let query_tokens = try_collect_query_tokens("hello", &mut tokenizer).unwrap();
 
         let text_col =
             LargeStringArray::from(vec!["hello world", "no match here", "say hello there"]);
 
-        let result = FlatMatchFilterExec::find_matches::<i64>(
+        let result = FlatMatchFilterExec::find_matches(
             &text_col,
             &mut tokenizer,
             &query_tokens,

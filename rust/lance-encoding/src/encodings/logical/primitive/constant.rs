@@ -70,7 +70,7 @@ pub(crate) fn encode_constant_page(
     Ok(EncodedPage {
         column_idx,
         data,
-        description: PageEncoding::Structural(description),
+        description: PageEncoding::from(description),
         num_rows,
         row_number,
     })
