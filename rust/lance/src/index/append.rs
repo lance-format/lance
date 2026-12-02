@@ -11,7 +11,7 @@ use lance_core::{Error, Result};
 use lance_file::reader::FileReaderOptions;
 use lance_file::versions::data_file_columns;
 use lance_index::scalar::inverted::is_inverted_details_type;
-use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexBuilderParams};
+use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexTrainingRequest};
 use lance_index::{
     INDEX_FILE_NAME, IndexType,
     frag_reuse::CompactFragReuseIndex,
@@ -19,8 +19,7 @@ use lance_index::{
     optimize::OptimizeOptions,
     progress::{IndexBuildProgress, NoopIndexBuildProgress},
     scalar::{
-        BuiltinIndexType, CreatedIndex, OldIndexDataFilter, ScalarIndex, ScalarIndexParams,
-        index_files_to_table,
+        CreatedIndex, OldIndexDataFilter, ScalarIndex, index_files_to_table,
         inverted::{InvertedIndex, METADATA_FILE},
         json,
         lance_format::LanceIndexStore,
@@ -50,7 +49,7 @@ use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
-use crate::index::scalar::zonemap::ZoneMapOptimizeSources;
+use crate::index::scalar::zonemap::{self, ZoneMapOptimizeSources};
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
     load_fts_training_data, load_training_data, scan_training_data,
@@ -820,21 +819,17 @@ async fn rebuild_scalar_segment(
     fragment_ids: Vec<u32>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<CreatedIndex> {
-    let params = reference_index.derive_index_params()?;
     let update_criteria = reference_index.update_criteria();
     // A zone map rebuild goes through the metadata-aware builder with the
     // same fragment ids: it scans exactly those fragments (less what their
     // seeds cover) and knows each fragment's physical row count, so its
     // zones are cut at the configured boundaries even past deleted tails.
     if let Some(zone_map) = reference_index.as_any().downcast_ref::<ZoneMapIndex>() {
-        let zone_map_params = serde_json::from_str::<ZoneMapIndexBuilderParams>(
-            params.params.as_deref().unwrap_or("{}"),
-        )?;
         let index_store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
-        return crate::index::scalar::zonemap::build_segment_with_seeds(
+        return zonemap::build_segment_with_seeds(
             dataset,
             field_path,
-            zone_map_params,
+            zone_map.builder_params(),
             zone_map.value_type(),
             Some(fragment_ids),
             &update_criteria.data_criteria,
@@ -843,6 +838,7 @@ async fn rebuild_scalar_segment(
         )
         .await;
     }
+    let params = reference_index.derive_index_params()?;
     let training_data = load_training_data(
         dataset,
         field_path,
@@ -1733,32 +1729,27 @@ pub(super) async fn append_zonemap_segment(
     fragments: &[Fragment],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMergeResults<'static>> {
-    let (rows_per_zone, store_null_bitmap) =
-        super::scalar::zonemap::stored_merge_parameters(dataset, reference).await?;
-    let details = fetch_index_details(dataset, field_path, reference).await?;
-    let use_seeds = IndexDetails(details.clone())
-        .get_plugin()?
-        .might_use_seeds(&details);
-    let params =
-        ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&serde_json::json!({
-            "rows_per_zone": rows_per_zone,
-            "store_null_bitmap": store_null_bitmap,
-            "use_seeds": use_seeds,
-        }));
+    let field = dataset
+        .schema()
+        .field(field_path)
+        .ok_or_else(|| Error::index(format!("column '{field_path}' does not exist")))?;
+    let params = zonemap::load_build_parameters(dataset, field_path, reference).await?;
+    let request = ZoneMapIndexTrainingRequest::new(params);
     let new_fragment_bitmap: RoaringBitmap = fragments
         .iter()
         .map(|fragment| fragment.id as u32)
         .collect();
     let new_uuid = Uuid::new_v4();
-    let created = super::scalar::build_scalar_index(
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &new_uuid)?;
+    let created = zonemap::build_segment_with_seeds(
         dataset,
         field_path,
-        new_uuid,
-        &params,
-        true,
+        request.params,
+        &zonemap::training_value_type(field),
         Some(new_fragment_bitmap.iter().collect()),
-        None,
-        progress,
+        &request.criteria,
+        &store,
+        progress.as_ref(),
     )
     .await?;
     Ok(IndexMergeResults {

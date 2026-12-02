@@ -420,7 +420,7 @@ impl ZoneMapIndex {
     }
 
     /// The builder parameters that reproduce this index's configuration.
-    fn builder_params(&self) -> ZoneMapIndexBuilderParams {
+    pub fn builder_params(&self) -> ZoneMapIndexBuilderParams {
         ZoneMapIndexBuilderParams {
             rows_per_zone: self.rows_per_zone,
             use_seeds: Some(self.use_seeds),
@@ -1586,114 +1586,6 @@ fn remap_zone(
     Ok(zones)
 }
 
-fn merge_zonemap_builder(
-    sources: &[(&ZoneMapIndex, &RoaringBitmap)],
-    refreshed_fragments: &RoaringBitmap,
-) -> Result<ZoneMapIndexBuilder> {
-    let &(first, _) = sources.first().ok_or_else(|| {
-        Error::invalid_input("merge_zonemap_indices requires at least one source index")
-    })?;
-    let rows_per_zone = first.rows_per_zone;
-    let store_null_bitmap = first.store_null_bitmap;
-    let data_type = first.data_type.clone();
-    // The output keeps the sources' version; this entry has no source data
-    // to upgrade a version 0 segment with, so mixed inputs are refused
-    // before anything is written.
-    let version = first.version;
-    if let Some((other, _)) = sources.iter().find(|(source, _)| source.version != version) {
-        return Err(Error::not_supported_source(
-            format!(
-                "cannot merge ZoneMap segments of different file versions ({} and {}); \
-                 rebuild them from their data (optimize_indices) instead",
-                version as u32, other.version as u32
-            )
-            .into(),
-        ));
-    }
-
-    let mut zones = Vec::new();
-    let mut merged_null_rows = RowAddrTreeMap::new();
-    let mut any_missing_bitmap = false;
-    for &(source, fragment_filter) in sources {
-        if source.batch_remapper.is_some() {
-            return Err(Error::not_supported(
-                "this index maintenance operation does not support asynchronous row-ID remapping",
-            ));
-        }
-        if source.rows_per_zone != rows_per_zone {
-            return Err(Error::invalid_input(format!(
-                "cannot merge ZoneMap segments with different rows_per_zone values: {} and {}",
-                rows_per_zone, source.rows_per_zone
-            )));
-        }
-        if source.data_type != data_type {
-            return Err(Error::invalid_input(format!(
-                "cannot merge ZoneMap segments with different value types: {:?} and {:?}",
-                data_type, source.data_type
-            )));
-        }
-        if source.store_null_bitmap != store_null_bitmap {
-            return Err(Error::invalid_input(format!(
-                "cannot merge ZoneMap segments with different null bitmap settings: {} and {}",
-                store_null_bitmap, source.store_null_bitmap
-            )));
-        }
-        let retained;
-        let fragment_filter = if fragment_filter.is_disjoint(refreshed_fragments) {
-            fragment_filter
-        } else {
-            retained = fragment_filter - refreshed_fragments;
-            &retained
-        };
-        let keeps_zone = |zone: &ZoneMapStatistics| {
-            u32::try_from(zone.bound.fragment_id)
-                .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
-        };
-        let remapped_null_rows = source.null_rows.as_ref().map(|null_rows| {
-            source.fri.as_deref().map_or_else(
-                || null_rows.clone(),
-                |remapper| remapper.remap_row_addrs_tree_map(null_rows),
-            )
-        });
-        if let Some(remapper) = source.fri.as_deref() {
-            for zone in &source.zones {
-                let remapped_zones = remap_zone(
-                    zone,
-                    remapper,
-                    remapped_null_rows.as_ref(),
-                    source.data_type.is_nested(),
-                    Some(fragment_filter),
-                )?;
-                // Only the runs that are kept are held to the version 1 contract.
-                for remapped in remapped_zones.into_iter().filter(keeps_zone) {
-                    if version == ZoneMapIndexVersion::V1 {
-                        reject_inexact_remapped_zone(
-                            zone,
-                            &remapped,
-                            remapped_null_rows.is_some(),
-                        )?;
-                    }
-                    zones.push(remapped);
-                }
-            }
-        } else {
-            zones.extend(source.zones.iter().filter(|zone| keeps_zone(zone)).cloned());
-        }
-        match remapped_null_rows {
-            Some(mut filtered) => {
-                filtered.retain_fragments(fragment_filter.iter());
-                merged_null_rows |= &filtered;
-            }
-            None => any_missing_bitmap = true,
-        }
-    }
-    let mut builder =
-        ZoneMapIndexBuilder::try_new(first.builder_params(), data_type)?.with_version(version);
-    builder.maps = zones;
-    builder.set_null_rows((!any_missing_bitmap).then_some(merged_null_rows));
-    Ok(builder)
-}
-
 /// Merge caller-selected ZoneMap segments into one self-contained segment.
 pub async fn merge_zonemap_indices(
     source_indices: &[&ZoneMapIndex],
@@ -1704,33 +1596,9 @@ pub async fn merge_zonemap_indices(
         .iter()
         .map(|&source| (source, fragment_filter))
         .collect();
-    merge_zonemap_indices_with_filters(&sources, dest_store).await
-}
-
-/// Merge ZoneMap segments, retaining only the live fragments each source covers.
-///
-/// A source's filter is in destination fragment space when the source uses a
-/// fragment reuse remapper.
-///
-/// ```no_run
-/// # use lance_index::scalar::{CreatedIndex, IndexStore, zonemap::{ZoneMapIndex, merge_zonemap_indices_with_filters}};
-/// # use roaring::RoaringBitmap;
-/// # async fn example(sources: &[(&ZoneMapIndex, &RoaringBitmap)], store: &dyn IndexStore) -> lance_core::Result<CreatedIndex> {
-/// merge_zonemap_indices_with_filters(sources, store).await
-/// # }
-/// ```
-pub async fn merge_zonemap_indices_with_filters(
-    sources: &[(&ZoneMapIndex, &RoaringBitmap)],
-    dest_store: &dyn IndexStore,
-) -> Result<CreatedIndex> {
-    let builder = merge_zonemap_builder(sources, &RoaringBitmap::new())?;
-    finish_zonemap_segment(
-        builder,
-        ReusedZones::default(),
-        ScannedZones::default(),
-        dest_store,
-    )
-    .await
+    ZoneMapIndexBuilder::from_segments(&sources, &RoaringBitmap::new())?
+        .write_segment(ReusedZones::default(), ScannedZones::default(), dest_store)
+        .await
 }
 
 /// `remap_zone` copies a zone's counts into each destination run, which is
@@ -1837,6 +1705,12 @@ impl ZoneMapIndexBuilderParams {
         self.store_null_bitmap
     }
 
+    /// Explicitly choose whether new data files save write seeds for this index.
+    pub fn with_use_seeds(mut self, use_seeds: bool) -> Self {
+        self.use_seeds = Some(use_seeds);
+        self
+    }
+
     /// Whether new data files should carry write seeds for this index, with
     /// `None` resolved from the column type (see `default_use_seeds`).
     pub fn use_seeds_for(&self, data_type: &DataType) -> bool {
@@ -1911,6 +1785,210 @@ impl ZoneMapIndexBuilder {
         } else {
             None
         };
+    }
+
+    /// Prepare a merge of segments with matching versions and build settings.
+    ///
+    /// Each source contributes zones from its filter, excluding the fragments
+    /// being refreshed. A remapped source's filter names destination fragments.
+    ///
+    /// ```
+    /// # use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexBuilder};
+    /// # use roaring::RoaringBitmap;
+    /// # fn example(sources: &[(&ZoneMapIndex, &RoaringBitmap)]) -> lance_core::Result<()> {
+    /// let builder = ZoneMapIndexBuilder::from_segments(sources, &RoaringBitmap::new())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn from_segments(
+        sources: &[(&ZoneMapIndex, &RoaringBitmap)],
+        refreshed_fragments: &RoaringBitmap,
+    ) -> Result<Self> {
+        let &(first, _) = sources.first().ok_or_else(|| {
+            Error::invalid_input("ZoneMap merge requires at least one source index")
+        })?;
+        let rows_per_zone = first.rows_per_zone;
+        let store_null_bitmap = first.store_null_bitmap;
+        // The output keeps the sources' version; this entry has no source data
+        // to upgrade a version 0 segment with, so mixed inputs are refused
+        // before anything is written.
+        let version = first.version;
+        if let Some((other, _)) = sources.iter().find(|(source, _)| source.version != version) {
+            return Err(Error::not_supported_source(
+                format!(
+                    "cannot merge ZoneMap segments of different file versions ({} and {}); \
+                     rebuild them from their data (optimize_indices) instead",
+                    version as u32, other.version as u32
+                )
+                .into(),
+            ));
+        }
+
+        let mut builder =
+            Self::try_new(first.builder_params(), first.data_type.clone())?.with_version(version);
+        builder.set_null_rows(Some(RowAddrTreeMap::new()));
+        for &(source, fragment_filter) in sources {
+            if source.batch_remapper.is_some() {
+                return Err(Error::not_supported(
+                    "this index maintenance operation does not support asynchronous row-ID remapping",
+                ));
+            }
+            if source.rows_per_zone != rows_per_zone {
+                return Err(Error::invalid_input(format!(
+                    "cannot merge ZoneMap segments with different rows_per_zone values: {} and {}",
+                    rows_per_zone, source.rows_per_zone
+                )));
+            }
+            if source.data_type != first.data_type {
+                return Err(Error::invalid_input(format!(
+                    "cannot merge ZoneMap segments with different value types: {:?} and {:?}",
+                    first.data_type, source.data_type
+                )));
+            }
+            if source.store_null_bitmap != store_null_bitmap {
+                return Err(Error::invalid_input(format!(
+                    "cannot merge ZoneMap segments with different null bitmap settings: {} and {}",
+                    store_null_bitmap, source.store_null_bitmap
+                )));
+            }
+            let retained;
+            let fragment_filter = if fragment_filter.is_disjoint(refreshed_fragments) {
+                fragment_filter
+            } else {
+                retained = fragment_filter - refreshed_fragments;
+                &retained
+            };
+            if fragment_filter.is_empty() {
+                continue;
+            }
+            let remapped_null_rows = source.null_rows.as_ref().map(|null_rows| {
+                source.fri.as_deref().map_or_else(
+                    || null_rows.clone(),
+                    |remapper| remapper.remap_row_addrs_tree_map(null_rows),
+                )
+            });
+            let previous_zone_count = builder.maps.len();
+            if let Some(remapper) = source.fri.as_deref() {
+                for zone in &source.zones {
+                    let remapped_zones = remap_zone(
+                        zone,
+                        remapper,
+                        remapped_null_rows.as_ref(),
+                        source.data_type.is_nested(),
+                        Some(fragment_filter),
+                    )?;
+                    // Only the runs that are kept are held to the version 1 contract.
+                    for remapped in remapped_zones {
+                        if version == ZoneMapIndexVersion::V1 {
+                            reject_inexact_remapped_zone(
+                                zone,
+                                &remapped,
+                                remapped_null_rows.is_some(),
+                            )?;
+                        }
+                        builder.maps.push(remapped);
+                    }
+                }
+            } else {
+                let retained = source.zones.iter().filter(|zone| {
+                    u32::try_from(zone.bound.fragment_id)
+                        .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
+                });
+                builder.maps.extend(retained.cloned());
+            }
+            // A source whose zones were all dropped contributes no NULLs.
+            if builder.maps.len() == previous_zone_count {
+                continue;
+            }
+            if let Some(merged) = &mut builder.null_rows {
+                if let Some(mut filtered) = remapped_null_rows {
+                    filtered.retain_fragments(fragment_filter.iter());
+                    *merged |= &filtered;
+                } else {
+                    builder.null_rows = None;
+                }
+            }
+        }
+        Ok(builder)
+    }
+
+    /// Whether the builder has complete null positions for its existing
+    /// zones and is configured to write them. Collect null positions for any
+    /// new zones when this returns true.
+    pub fn keeps_null_positions(&self) -> bool {
+        self.null_rows.is_some()
+    }
+
+    /// Write the retained zones and any new seed or scan statistics.
+    /// New statistics require the current ZoneMap format and, when the builder
+    /// keeps a null bitmap, complete null positions.
+    ///
+    /// ```
+    /// # use lance_index::scalar::{CreatedIndex, IndexStore};
+    /// # use lance_index::scalar::zonemap::{ReusedZones, ScannedZones, ZoneMapIndexBuilder};
+    /// # async fn example(builder: ZoneMapIndexBuilder, store: &dyn IndexStore) -> lance_core::Result<CreatedIndex> {
+    /// builder.write_segment(ReusedZones::default(), ScannedZones::default(), store).await
+    /// # }
+    /// ```
+    pub async fn write_segment(
+        mut self,
+        reused: ReusedZones,
+        scanned: ScannedZones,
+        dest_store: &dyn IndexStore,
+    ) -> Result<CreatedIndex> {
+        if self.version != ZoneMapIndexVersion::V1
+            && (!reused.zones.is_empty() || !scanned.zones.is_empty())
+        {
+            return Err(Error::not_supported_source(
+                format!(
+                    "cannot update a version {} ZoneMap segment in place; rebuild it from its \
+                     data (optimize_indices) instead",
+                    self.version as u32
+                )
+                .into(),
+            ));
+        }
+        if self.keeps_null_positions() && !reused.with_null_positions && !reused.zones.is_empty() {
+            return Err(Error::internal(
+                "zone map seeds were reused without null positions for an index that keeps them",
+            ));
+        }
+        if let Some(rows) = self.null_rows.as_mut() {
+            if scanned.missing_null_positions {
+                return Err(Error::invalid_input(
+                    "zone map rows were scanned without null positions for an index that keeps them",
+                ));
+            }
+            *rows |= &reused.null_rows;
+            *rows |= &scanned.null_rows;
+        }
+        let mut targets = reused.zones;
+        for piece in scanned.zones {
+            let key = (
+                piece.bound.fragment_id,
+                piece.bound.start / self.options.rows_per_zone,
+            );
+            match targets.get_mut(&key) {
+                Some(zone) => fold_zone_stats(zone, &piece)?,
+                None => {
+                    targets.insert(key, piece);
+                }
+            }
+        }
+        self.maps.extend(targets.into_values());
+        self.maps
+            .sort_by_key(|zone| (zone.bound.fragment_id, zone.bound.start));
+
+        let rows_per_zone = self.options.rows_per_zone;
+        let use_seeds = self.options.use_seeds_for(&self.items_type);
+        let has_null_bitmap = self.null_rows.is_some();
+        let index_version = self.version as u32;
+        let files = self.write_index(dest_store).await?;
+        Ok(CreatedIndex {
+            index_details: make_zone_map_index_details(rows_per_zone, use_seeds, has_null_bitmap),
+            index_version,
+            files,
+        })
     }
 
     fn zonemap_stats_as_batch(&self) -> Result<RecordBatch> {
@@ -3670,97 +3748,7 @@ pub async fn write_zonemap_segment(
     let mut builder = ZoneMapIndexBuilder::try_new(params, data_type.clone())?;
     builder.maps = zones;
     builder.set_null_rows(null_rows);
-    finish_zonemap_segment(builder, reused, scanned, dest_store).await
-}
-
-/// Merge existing v1 segments and new zone statistics into one output segment.
-/// Each source retains only the fragments in its own coverage filter.
-/// Statistics for `refreshed_fragments` are replaced by `reused` and `scanned`.
-/// Sources must have matching versions and zone parameters; v0 upgrades still
-/// require a rebuild from the data. An output with a null bitmap needs
-/// complete null locations from the seeds and scanned rows.
-///
-/// ```
-/// # use lance_index::scalar::{CreatedIndex, IndexStore};
-/// # use lance_index::scalar::zonemap::{ZoneMapIndex, ReusedZones, ScannedZones, merge_zonemap_segments};
-/// # use roaring::RoaringBitmap;
-/// # async fn example(sources: &[(&ZoneMapIndex, &RoaringBitmap)], store: &dyn IndexStore) -> lance_core::Result<CreatedIndex> {
-/// merge_zonemap_segments(sources, ReusedZones::default(), ScannedZones::default(), &[], store).await
-/// # }
-/// ```
-pub async fn merge_zonemap_segments(
-    sources: &[(&ZoneMapIndex, &RoaringBitmap)],
-    reused: ReusedZones,
-    scanned: ScannedZones,
-    refreshed_fragments: &[u64],
-    dest_store: &dyn IndexStore,
-) -> Result<CreatedIndex> {
-    let refreshed = refreshed_fragments
-        .iter()
-        .filter_map(|&fragment| u32::try_from(fragment).ok())
-        .collect::<RoaringBitmap>();
-    let builder = merge_zonemap_builder(sources, &refreshed)?;
-    if builder.version != ZoneMapIndexVersion::V1 {
-        return Err(Error::not_supported_source(
-            format!(
-                "cannot update a version {} ZoneMap segment in place; rebuild it from its \
-                 data (optimize_indices) instead",
-                builder.version as u32
-            )
-            .into(),
-        ));
-    }
-    finish_zonemap_segment(builder, reused, scanned, dest_store).await
-}
-
-async fn finish_zonemap_segment(
-    mut builder: ZoneMapIndexBuilder,
-    reused: ReusedZones,
-    scanned: ScannedZones,
-    dest_store: &dyn IndexStore,
-) -> Result<CreatedIndex> {
-    if builder.null_rows.is_some() && !reused.with_null_positions && !reused.zones.is_empty() {
-        return Err(Error::internal(
-            "zone map seeds were reused without null positions for an index that keeps them",
-        ));
-    }
-    if let Some(rows) = builder.null_rows.as_mut() {
-        if scanned.missing_null_positions {
-            return Err(Error::invalid_input(
-                "zone map rows were scanned without null positions for an index that keeps them",
-            ));
-        }
-        *rows |= &reused.null_rows;
-        *rows |= &scanned.null_rows;
-    }
-    let mut targets = reused.zones;
-    for piece in scanned.zones {
-        let key = (
-            piece.bound.fragment_id,
-            piece.bound.start / builder.options.rows_per_zone,
-        );
-        match targets.get_mut(&key) {
-            Some(zone) => fold_zone_stats(zone, &piece)?,
-            None => {
-                targets.insert(key, piece);
-            }
-        }
-    }
-    builder.maps.extend(targets.into_values());
-    builder
-        .maps
-        .sort_by_key(|zone| (zone.bound.fragment_id, zone.bound.start));
-
-    let rows_per_zone = builder.options.rows_per_zone;
-    let use_seeds = builder.options.use_seeds_for(&builder.items_type);
-    let has_null_bitmap = builder.null_rows.is_some();
-    let index_version = builder.version as u32;
-    let files = builder.write_index(dest_store).await?;
-    Ok(CreatedIndex {
-        index_details: make_zone_map_index_details(rows_per_zone, use_seeds, has_null_bitmap),
-        index_version,
-        files,
-    })
+    builder.write_segment(reused, scanned, dest_store).await
 }
 
 #[cfg(test)]

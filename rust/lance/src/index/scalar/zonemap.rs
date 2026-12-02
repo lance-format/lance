@@ -13,9 +13,8 @@ use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::zonemap::{
-    HarvestedZoneSeed, ReusedZones, ScannedZones, SeedOutcome, ZoneMapIndex,
-    ZoneMapIndexBuilderParams, ZoneMapIndexVersion, ZoneMapSegmentBase,
-    merge_zonemap_indices_with_filters, merge_zonemap_segments, train_zonemap_scan,
+    HarvestedZoneSeed, ReusedZones, ScannedZones, SeedOutcome, ZoneMapIndex, ZoneMapIndexBuilder,
+    ZoneMapIndexBuilderParams, ZoneMapIndexVersion, ZoneMapSegmentBase, train_zonemap_scan,
     write_zonemap_segment,
 };
 use lance_index::scalar::{CreatedIndex, IndexStore, TrainingCriteria};
@@ -25,7 +24,9 @@ use roaring::RoaringBitmap;
 
 use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
 use crate::index::append::{SeedHarvester, fragment_reuse_affects_segments};
-use crate::index::scalar::{TrainingRows, TrainingScanOptions, scan_training_data};
+use crate::index::scalar::{
+    IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, scan_training_data,
+};
 use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
 
 /// Whether the format, build settings or a pending legacy remap require
@@ -55,16 +56,17 @@ pub(in crate::index) async fn requires_rebuild_from_metadata(
     {
         return Ok(true);
     }
-    let mut parameters = None;
-    for segment in segments {
-        let current = stored_merge_parameters(dataset, segment).await?;
-        if parameters
-            .as_ref()
-            .is_some_and(|reference| reference != &current)
-        {
+    let [reference, rest @ ..] = segments else {
+        return Ok(false);
+    };
+    if rest.is_empty() {
+        return Ok(false);
+    }
+    let expected = stored_merge_parameters(dataset, reference).await?;
+    for segment in rest {
+        if stored_merge_parameters(dataset, segment).await? != expected {
             return Ok(true);
         }
-        parameters = Some(current);
     }
     Ok(false)
 }
@@ -87,7 +89,9 @@ pub(in crate::index) async fn merge_segments(
     let sources: Vec<_> = source_indices.into_iter().zip(&source_coverages).collect();
 
     let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let created_index = merge_zonemap_indices_with_filters(&sources, &new_store).await?;
+    let created_index = ZoneMapIndexBuilder::from_segments(&sources, &RoaringBitmap::new())?
+        .write_segment(ReusedZones::default(), ScannedZones::default(), &new_store)
+        .await?;
 
     Ok(merge.build_metadata(
         new_uuid,
@@ -597,11 +601,33 @@ pub(in crate::index) async fn open_and_merge_segments(
     } else {
         None
     };
+    let refreshed: Vec<u64> = unindexed.iter().map(|fragment| fragment.id).collect();
+    let builder = match sources {
+        ZoneMapOptimizeSources::Merge(segments) => {
+            if first.version() != ZoneMapIndexVersion::CURRENT {
+                return Err(Error::not_supported(
+                    "cannot append data to a legacy ZoneMap segment; rebuild it first",
+                ));
+            }
+            let coverages = effective_coverage(dataset, segments)?;
+            let sources: Vec<_> = indices.into_iter().zip(&coverages).collect();
+            let refreshed = refreshed
+                .iter()
+                .filter_map(|&fragment| u32::try_from(fragment).ok())
+                .collect();
+            Some(ZoneMapIndexBuilder::from_segments(&sources, &refreshed)?)
+        }
+        ZoneMapOptimizeSources::CarryTagged(_) => None,
+    };
+    let keep_positions = builder.as_ref().map_or_else(
+        || first.has_null_bitmap(),
+        ZoneMapIndexBuilder::keeps_null_positions,
+    );
     let (reused, scanned) = collect_segment_zones(
         dataset,
         column,
         first.rows_per_zone(),
-        indices.iter().all(|source| source.has_null_bitmap()),
+        keep_positions,
         data_type,
         unindexed,
         harvester,
@@ -609,24 +635,18 @@ pub(in crate::index) async fn open_and_merge_segments(
         &NoopIndexBuildProgress,
     )
     .await?;
-    let refreshed: Vec<u64> = unindexed.iter().map(|fragment| fragment.id).collect();
-    match sources {
-        ZoneMapOptimizeSources::Merge(segments) => {
-            let coverages = effective_coverage(dataset, segments)?;
-            let sources: Vec<_> = indices.into_iter().zip(&coverages).collect();
-            merge_zonemap_segments(&sources, reused, scanned, &refreshed, store).await
-        }
-        ZoneMapOptimizeSources::CarryTagged(_) => {
-            write_zonemap_segment(
-                ZoneMapSegmentBase::Update(first),
-                data_type,
-                reused,
-                scanned,
-                &refreshed,
-                store,
-            )
-            .await
-        }
+    if let Some(builder) = builder {
+        builder.write_segment(reused, scanned, store).await
+    } else {
+        write_zonemap_segment(
+            ZoneMapSegmentBase::Update(first),
+            data_type,
+            reused,
+            scanned,
+            &refreshed,
+            store,
+        )
+        .await
     }
 }
 
@@ -637,6 +657,29 @@ pub(in crate::index) async fn stored_merge_parameters(
 ) -> Result<(u64, bool)> {
     let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
     ZoneMapIndex::load_merge_parameters(&store).await
+}
+
+/// Restore the reference settings without opening the stored zones.
+pub(in crate::index) async fn load_build_parameters(
+    dataset: &Dataset,
+    column: &str,
+    reference: &IndexMetadata,
+) -> Result<ZoneMapIndexBuilderParams> {
+    let (rows_per_zone, store_null_bitmap) = stored_merge_parameters(dataset, reference).await?;
+    let details = fetch_index_details(dataset, column, reference).await?;
+    let use_seeds = IndexDetails(details.clone())
+        .get_plugin()?
+        .might_use_seeds(&details);
+    Ok(ZoneMapIndexBuilderParams::new(rows_per_zone)
+        .with_null_bitmap(store_null_bitmap)
+        .with_use_seeds(use_seeds))
+}
+
+/// The zone values match the scan output, including descriptors for blob columns.
+pub(in crate::index) fn training_value_type(field: &lance_core::datatypes::Field) -> DataType {
+    lance_core::datatypes::BlobHandling::default()
+        .unload_if_needed(field.clone())
+        .data_type()
 }
 
 /// The persisted null-position policy of a ZoneMap segment, read from its

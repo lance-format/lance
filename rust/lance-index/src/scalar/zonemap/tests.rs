@@ -50,7 +50,7 @@ use crate::scalar::{
     lance_format::LanceIndexStore,
     zonemap::{
         HarvestedZoneSeed, ReusedZones, SEED_NULL_BITMAP_META_KEY, SEED_VERSION_META_KEY,
-        SeedOutcome, ZONEMAP_FILENAME, ZONEMAP_SIZE_META_KEY, ZoneMapIndex,
+        SeedOutcome, ZONEMAP_FILENAME, ZONEMAP_SIZE_META_KEY, ZoneMapIndex, ZoneMapIndexBuilder,
         ZoneMapIndexBuilderParams, ZoneMapProcessor, ZoneMapSeedVersion, ZoneMapSeedWriter,
         ZoneMapSegmentBase, build_zonemap_segment, merge_seeds_for_binary_copy,
         merge_zonemap_indices, parse_seed_for_binary_copy, place_records, remap_zone,
@@ -6998,18 +6998,23 @@ async fn test_build_segment_update_folds_seeds_and_scan_into_target_zones(#[case
     let dest = TempObjDir::default();
     let dest_store = local_store(&dest);
     let created = if is_merge {
-        let scanned =
-            super::train_zonemap_scan(&DataType::Int32, 4, true, physical_rows.clone(), scanned)
-                .await
-                .unwrap();
-        super::merge_zonemap_segments(
+        let builder = ZoneMapIndexBuilder::from_segments(
             &[(existing.as_ref(), &RoaringBitmap::from_iter([0, 1]))],
-            reused,
+            &RoaringBitmap::from_iter([1, 2]),
+        )
+        .unwrap();
+        let scanned = super::train_zonemap_scan(
+            &DataType::Int32,
+            4,
+            builder.keeps_null_positions(),
+            physical_rows,
             scanned,
-            &[1, 2],
-            dest_store.as_ref(),
         )
         .await
+        .unwrap();
+        builder
+            .write_segment(reused, scanned, dest_store.as_ref())
+            .await
     } else {
         build_zonemap_segment(
             ZoneMapSegmentBase::Update(&existing),
@@ -7092,6 +7097,66 @@ async fn test_build_segment_update_folds_seeds_and_scan_into_target_zones(#[case
 }
 
 #[tokio::test]
+async fn test_merge_restores_exact_null_positions_after_refreshing_source_without_bitmap() {
+    let mut a = train_and_load::<Int32Type>(vec![vec![Some(-1), None]]).await;
+    // This format supports exact NULLs, but their positions are absent in A.
+    Arc::get_mut(&mut a).unwrap().null_rows = None;
+    assert!(a.store_null_bitmap());
+    let b = train_and_load::<Int32Type>(vec![vec![], vec![None, Some(3)]]).await;
+
+    let batch = record_batch!(
+        (VALUE_COLUMN_NAME, Int32, [None, Some(2)]),
+        (ROW_ADDR, UInt64, [0u64, 1])
+    )
+    .unwrap();
+    let scan = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        stream::iter([Ok(batch)]),
+    ));
+    let dest = TempObjDir::default();
+    let store = local_store(&dest);
+    let builder = ZoneMapIndexBuilder::from_segments(
+        &[
+            (&a, &RoaringBitmap::from_iter([0])),
+            (&b, &RoaringBitmap::from_iter([1])),
+        ],
+        &RoaringBitmap::from_iter([0]),
+    )
+    .unwrap();
+    let scanned = super::train_zonemap_scan(
+        &DataType::Int32,
+        2,
+        builder.keeps_null_positions(),
+        HashMap::from([(0, 2)]),
+        scan,
+    )
+    .await
+    .unwrap();
+    builder
+        .write_segment(ReusedZones::default(), scanned, store.as_ref())
+        .await
+        .unwrap();
+
+    let merged = ZoneMapIndex::load(
+        store,
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V1,
+    )
+    .await
+    .unwrap();
+    let result = merged
+        .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        SearchResult::exact(RowAddrTreeMap::from_iter([0u64, 1 << 32]))
+    );
+}
+
+#[tokio::test]
 async fn test_merge_rejects_scanned_zones_without_null_positions() {
     let dir = TempObjDir::default();
     let store = local_store(&dir);
@@ -7137,16 +7202,16 @@ async fn test_merge_rejects_scanned_zones_without_null_positions() {
     }
 
     let dest = TempObjDir::default();
-    let error = super::merge_zonemap_segments(
+    let builder = ZoneMapIndexBuilder::from_segments(
         &[(existing.as_ref(), &RoaringBitmap::from_iter([0]))],
-        ReusedZones::new(true),
-        scanned,
-        &[1, 2],
-        local_store(&dest).as_ref(),
+        &RoaringBitmap::from_iter([1, 2]),
     )
-    .await
-    .err()
-    .expect("scanning without null positions must be rejected");
+    .unwrap();
+    let error = builder
+        .write_segment(ReusedZones::new(true), scanned, local_store(&dest).as_ref())
+        .await
+        .err()
+        .expect("scanning without null positions must be rejected");
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(
         error.to_string().contains("scanned without null positions"),
