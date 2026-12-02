@@ -217,7 +217,7 @@ fn stream_copy_error(
     }))
 }
 
-pub use providers::{ObjectStoreProvider, ObjectStoreRegistry};
+pub use providers::{CommitHandlerType, ObjectStoreProvider, ObjectStoreRegistry};
 pub use read_dir::ReadDirOptions;
 pub use storage_options::{
     BASE_SCOPED_OPTION_PREFIX, BaseScopedStorageOptionsProvider, EXPIRES_AT_MILLIS_KEY,
@@ -343,6 +343,8 @@ pub struct ObjectStore {
     // A capability belongs to the selected physical backend. Public callers
     // can replace `inner` on a clone, in which case the capability no longer applies.
     mutation_backend: Option<(MutationBackend, std::sync::Weak<dyn OSObjectStore>)>,
+    // Bind the provider's commit policy to the selected inner store as well.
+    commit_handler_type: Option<(CommitHandlerType, std::sync::Weak<dyn OSObjectStore>)>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     // Whether local writes sync file data and directory entries before returning.
@@ -406,6 +408,7 @@ impl std::fmt::Debug for ObjectStore {
             .field("io_tracker", &self.io_tracker)
             .field("store_prefix", &self.store_prefix)
             .field("paginated_lister", &self.paginated_lister.is_some())
+            .field("commit_handler_type", &self.commit_handler_type())
             .finish()
     }
 }
@@ -1173,6 +1176,7 @@ impl ObjectStore {
                 external_blob_inner,
                 _external_blob_origin: None,
                 mutation_backend: None,
+                commit_handler_type: None,
                 local_dir_operations: None,
                 local_fsync: false,
                 scheme: path.scheme().to_string(),
@@ -1255,6 +1259,28 @@ impl ObjectStore {
             .now_or_never()
             .unwrap()
             .unwrap()
+    }
+
+    /// Return the commit policy bound to this store, if one was selected at
+    /// construction. A directly supplied or replaced backend may have no policy.
+    ///
+    /// ```
+    /// # use lance_core::Result;
+    /// # use lance_io::object_store::{CommitHandlerType, ObjectStore};
+    /// # async fn example() -> Result<()> {
+    /// let (store, _) = ObjectStore::from_uri("memory://").await?;
+    /// assert_eq!(store.commit_handler_type(), Some(CommitHandlerType::ConditionalPut));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn commit_handler_type(&self) -> Option<CommitHandlerType> {
+        self.commit_handler_type
+            .as_ref()
+            .and_then(|(kind, original)| {
+                original
+                    .ptr_eq(&Arc::downgrade(&self.inner))
+                    .then_some(*kind)
+            })
     }
 
     /// Returns true if the object store pointed to a local file system.
@@ -1584,6 +1610,7 @@ impl ObjectStore {
     /// [`WrappingObjectStore::wrap_paginated`] clears the lister so that
     /// [`Self::read_dir_page`] falls back through the (already-wrapped) `inner`.
     pub fn apply_wrapper(&mut self, wrapper: &dyn WrappingObjectStore) {
+        let commit_handler_type = self.commit_handler_type();
         let external = self
             .external_blob_inner
             .as_ref()
@@ -1593,6 +1620,8 @@ impl ObjectStore {
         let (inner, external) =
             wrapper.wrap_with_external_blobs(&self.store_prefix, self.inner.clone(), external);
         self.inner = inner;
+        self.commit_handler_type =
+            commit_handler_type.map(|kind| (kind, Arc::downgrade(&self.inner)));
         self.external_blob_inner = Some(ExternalBlobStore::new(external));
         self.paginated_lister = self
             .paginated_lister
@@ -3402,6 +3431,7 @@ impl ObjectStore {
             external_blob_inner,
             _external_blob_origin: None,
             mutation_backend: None,
+            commit_handler_type: None,
             local_dir_operations: None,
             local_fsync: false,
             scheme: scheme.into(),

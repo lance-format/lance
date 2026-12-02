@@ -6,8 +6,9 @@ use std::{collections::HashMap, sync::Arc};
 #[cfg(any(windows, test))]
 use crate::object_store::LocalDirOperations;
 use crate::object_store::{
-    DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_LOCAL_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, MutationBackend,
-    ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions,
+    CommitHandlerType, DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_LOCAL_IO_PARALLELISM,
+    DEFAULT_MAX_IOP_SIZE, MutationBackend, ObjectStore, ObjectStoreParams, ObjectStoreProvider,
+    StorageOptions,
 };
 use lance_core::Error;
 use lance_core::error::Result;
@@ -155,6 +156,8 @@ impl ObjectStoreProvider for FileStoreProvider {
                 },
                 Arc::downgrade(&inner),
             )),
+            commit_handler_type: cfg!(windows)
+                .then(|| (CommitHandlerType::Rename, Arc::downgrade(&inner))),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -323,6 +326,7 @@ mod tests {
             io_tracker: Default::default(),
             store_prefix: "file$rooted-test".to_owned(),
             paginated_lister: None,
+            commit_handler_type: None,
         }
     }
 

@@ -50,9 +50,39 @@ pub mod tencent;
 #[cfg(feature = "tos")]
 pub mod tos;
 
+/// Store policy for publishing new manifest versions.
+///
+/// See [`ObjectStoreProvider::commit_handler`] to select a policy at registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitHandlerType {
+    /// Create the manifest atomically only if the version does not exist.
+    #[default]
+    ConditionalPut,
+    /// Publish the staged manifest with an atomic rename only if the version
+    /// does not exist. Used by the Windows filesystem provider.
+    Rename,
+    /// Refuse uncoordinated writes to Tencent COS, where conditional creation
+    /// depends on the bucket's versioning history.
+    TencentCos,
+    /// Overwrite the manifest without a concurrency check. The deployment must
+    /// enforce a single writer across all clients to avoid losing updates.
+    Unsafe,
+}
+
 #[async_trait::async_trait]
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
+
+    /// Override the default commit policy for stores built by this provider.
+    ///
+    /// `None` keeps the policy of the constructed store, or uses
+    /// [`CommitHandlerType::ConditionalPut`] when it has none. An explicit
+    /// caller-supplied commit handler or external coordinator takes precedence.
+    /// Providers may return `Some(CommitHandlerType::Unsafe)` for a backend
+    /// without atomic publication when all writes are externally serialized.
+    fn commit_handler(&self) -> Option<CommitHandlerType> {
+        None
+    }
 
     /// Extract the path relative to the base of the store.
     ///
@@ -361,6 +391,11 @@ impl ObjectStoreRegistry {
         // here covers built-in and out-of-tree providers uniformly.
         store.scheduler_error_mode = scheduler_error_mode;
 
+        let commit_handler_type = provider
+            .commit_handler()
+            .or_else(|| store.commit_handler_type())
+            .unwrap_or_default();
+
         store.inner = store.inner.traced();
 
         // Label metrics by the store's unique prefix (e.g. `s3$bucket`,
@@ -377,6 +412,7 @@ impl ObjectStoreRegistry {
             external.inner = store.io_tracker.wrap("", external.inner.clone());
         }
         store.inner = store.io_tracker.wrap("", store.inner);
+        store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
         if let Some(kind) = mutation_backend
             && !store.has_wrapper()
         {
@@ -1315,5 +1351,91 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &second));
         let stats = registry.stats();
         assert_eq!((stats.hits, stats.misses, stats.active_stores), (0, 0, 0));
+    }
+
+    /// A provider that builds a working in-memory store yet declares it can
+    /// only offer unsafe commits, used to prove the declared capability is
+    /// stamped onto the store the registry builds even for a known scheme.
+    #[derive(Debug)]
+    struct UnsafeMemoryProvider;
+
+    #[async_trait::async_trait]
+    impl ObjectStoreProvider for UnsafeMemoryProvider {
+        async fn new_store(
+            &self,
+            base_path: Url,
+            params: &ObjectStoreParams,
+        ) -> Result<ObjectStore> {
+            MemoryStoreProvider.new_store(base_path, params).await
+        }
+
+        fn commit_handler(&self) -> Option<CommitHandlerType> {
+            Some(CommitHandlerType::Unsafe)
+        }
+
+        fn calculate_object_store_prefix(
+            &self,
+            url: &Url,
+            storage_options: Option<&HashMap<String, String>>,
+        ) -> Result<String> {
+            MemoryStoreProvider.calculate_object_store_prefix(url, storage_options)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_provider_commit_handler_travels_with_store() {
+        let url = Url::parse("memory://").unwrap();
+        let params = ObjectStoreParams::default();
+        let registry = ObjectStoreRegistry::default();
+        registry.insert("memory", Arc::new(UnsafeMemoryProvider));
+
+        let original = registry.get_store(url.clone(), &params).await.unwrap();
+        let cached = registry.get_store(url.clone(), &params).await.unwrap();
+        assert!(Arc::ptr_eq(&original, &cached));
+        assert_eq!(
+            cached.commit_handler_type(),
+            Some(CommitHandlerType::Unsafe)
+        );
+
+        registry.insert("memory", Arc::new(MemoryStoreProvider));
+        // An uncached build selects the new provider. The cached handle's
+        // policy must still belong to the original store.
+        let replacement = registry.new_store(url, &params).await.unwrap();
+        assert_eq!(
+            replacement.commit_handler_type(),
+            Some(CommitHandlerType::ConditionalPut)
+        );
+        assert_eq!(
+            cached.commit_handler_type(),
+            Some(CommitHandlerType::Unsafe)
+        );
+
+        let mut rebound = cached.as_ref().clone();
+        rebound.inner = replacement.inner.clone();
+        assert_eq!(rebound.commit_handler_type(), None);
+    }
+
+    #[cfg(feature = "tencent")]
+    #[tokio::test]
+    async fn test_tencent_provider_commit_policy_follows_backend_under_alias() {
+        let registry = ObjectStoreRegistry::default();
+        registry.insert("tencent-test", Arc::new(tencent::TencentStoreProvider));
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                crate::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([
+                    (
+                        "cos_endpoint".to_string(),
+                        "https://cos.ap-shanghai.myqcloud.com".to_string(),
+                    ),
+                ])),
+            )),
+            ..Default::default()
+        };
+        let url = Url::parse("tencent-test://example-bucket/manifest").unwrap();
+        let store = registry.new_store(url, &params).await.unwrap();
+        assert_eq!(
+            store.commit_handler_type(),
+            Some(CommitHandlerType::TencentCos)
+        );
     }
 }

@@ -27,6 +27,8 @@ use lance_index::vector::storage::{
 use lance_index::vector::{PartitionSearchControl, VECTOR_RESULT_SCHEMA};
 use lance_table::transaction::{Operation, RewriteGroup, Transaction};
 
+mod native_fast_tests;
+
 fn lazy_index(index: &Arc<dyn VectorIndex>) -> &IVFIndex<FlatIndex, RabitQuantizer> {
     index
         .as_any()

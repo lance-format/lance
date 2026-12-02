@@ -1031,6 +1031,7 @@ def test_create_index_progress_callback_error_before_completion_propagates(tmp_p
     assert_progress_memory(recorder.events)
     assert not ds.has_index
     assert ds.describe_indices() == []
+    assert lance.dataset(ds.uri).describe_indices() == []
 
 
 def test_distributed_ivf_pq_partition_window_env_override(tmp_path, monkeypatch):
@@ -5427,6 +5428,23 @@ def test_index_scan_statistics_candidates_and_snapshot(tmp_path):
     assert cosine.segments[0].ivf.num_partitions == 2
     assert cosine.segments[0].ivf.partition_entry_counts == [4, 2]
     assert cosine.segments[0].ivf.indexed_vector_entries == 6
+    assert cosine.coverage.missing_live_rows is None
+
+    gaps = dataset.index_scan_statistics("vector_l2", include_coverage_gaps=True)
+    assert gaps.coverage.missing_live_rows == 0
+    assert gaps.segments[0].ivf is None
+    batch = dataset.index_scan_statistics_many(
+        ["vector_cosine", "vector_l2", "vector_cosine"],
+        include_segment_stats=True,
+        include_partition_bytes=True,
+        include_coverage_gaps=True,
+    )
+    assert [stats.index_name for stats in batch] == [
+        "vector_cosine",
+        "vector_l2",
+        "vector_cosine",
+    ]
+    assert [stats.coverage.missing_live_rows for stats in batch] == [0, 0, 0]
 
     prior_stats = prior.index_scan_statistics("vector_cosine")
     assert prior_stats.dataset_version == prior.version
@@ -5480,3 +5498,36 @@ def test_index_scan_statistics_hnsw_partitions(tmp_path):
             1,
             0,
         ]
+
+
+@pytest.mark.parametrize("entry_counts", [(8, 0), (5, 3)], ids=["owned", "shared"])
+def test_index_scan_statistics_ivf_partition_bytes(tmp_path, entry_counts):
+    centroids = np.eye(2, dtype=np.float32)
+    vectors = np.repeat(centroids, entry_counts, axis=0)
+    dataset = lance.write_dataset(
+        vec_to_table(data=vectors), tmp_path, data_storage_version="2.2"
+    )
+    dataset.create_index(
+        "vector", "IVF_FLAT", num_partitions=2, ivf_centroids=centroids
+    )
+    with pytest.raises(ValueError, match="requires include_segment_stats"):
+        dataset.index_scan_statistics("vector_idx", include_partition_bytes=True)
+    with pytest.raises(ValueError, match="requires include_segment_stats"):
+        dataset.index_scan_statistics_many([], include_partition_bytes=True)
+
+    baseline = dataset.index_scan_statistics("vector_idx", include_segment_stats=True)
+    assert baseline.segments[0].ivf.partition_bytes is None
+    results = dataset.index_scan_statistics_many(
+        ["vector_idx", "vector_idx"],
+        include_segment_stats=True,
+        include_partition_bytes=True,
+    )
+    assert len(results) == 2
+    for stats in results:
+        ivf = stats.segments[0].ivf
+        assert ivf.partition_entry_counts == list(entry_counts)
+        if entry_counts[1] == 0:
+            assert ivf.partition_bytes[0] > 0
+            assert ivf.partition_bytes[1] == 0
+        else:
+            assert ivf.partition_bytes is None
