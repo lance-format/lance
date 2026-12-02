@@ -166,6 +166,20 @@ pub(crate) fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result
     Ok(current_array)
 }
 
+const MIN_MULTIVECTOR_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Approximate bytes of one multivector row of `data_type` holding `vectors_per_row` vectors.
+pub(crate) fn multivector_row_bytes(
+    data_type: &arrow::datatypes::DataType,
+    vectors_per_row: usize,
+) -> Result<usize> {
+    let dim = infer_vector_dim(data_type)?;
+    let element_bytes = infer_vector_element_type(data_type)?
+        .primitive_width()
+        .unwrap_or(4);
+    Ok((vectors_per_row * dim * element_bytes).max(1))
+}
+
 pub(crate) async fn estimate_multivector_vectors_per_row(
     dataset: &Dataset,
     column: &str,
@@ -178,27 +192,42 @@ pub(crate) async fn estimate_multivector_vectors_per_row(
 
     let projection = dataset.schema().project(&[column])?;
 
-    // Try a few random samples first (fast path).
-    let sample_batch_size = std::cmp::min(64, num_rows);
+    // Try a few random samples first (fast path). The first is one row, which
+    // sizes the rest so a sample of large rows stays near
+    // MIN_MULTIVECTOR_SAMPLE_BYTES.
+    let mut sample_rows = 1;
     for _ in 0..8 {
         let batch = dataset
-            .sample(sample_batch_size, &projection, fragments)
+            .sample(sample_rows.min(num_rows), &projection, fragments)
             .await?;
         let array = get_column_from_batch(&batch, column)?;
         let list_array = array.as_list::<i32>();
-        for i in 0..list_array.len() {
-            if list_array.is_null(i) {
-                continue;
-            }
-            let len = list_array.value_length(i) as usize;
-            if len > 0 {
-                return Ok(len);
-            }
+        // The mean over the sample, rounded down, so callers sizing a sample
+        // by it read at least as many vectors as they asked for.
+        let lengths = (0..list_array.len())
+            .filter(|&i| !list_array.is_null(i))
+            .map(|i| list_array.value_length(i) as usize)
+            .filter(|&len| len > 0);
+        let (rows, vectors) = lengths.fold((0_usize, 0_usize), |(rows, vectors), len| {
+            (rows + 1, vectors + len)
+        });
+        if vectors == 0 {
+            // Null and empty rows say nothing about the size of the others.
+            continue;
         }
+        let per_row = (vectors / rows).max(1);
+        let affordable = (MIN_MULTIVECTOR_SAMPLE_BYTES
+            / multivector_row_bytes(list_array.data_type(), per_row)?)
+        .clamp(1, 64);
+        if sample_rows >= affordable.min(num_rows) {
+            return Ok(per_row);
+        }
+        sample_rows = affordable;
     }
 
     // Fallback: scan a small prefix to find a non-null example. This avoids rare
-    // flakiness when values are extremely sparse.
+    // flakiness when values are extremely sparse. One row at a time: nothing
+    // is known yet about how large a row is.
     let mut scanner = dataset.scan();
     scanner.project(&[column])?;
     if let Some(fragments) = fragments {
@@ -207,12 +236,18 @@ pub(crate) async fn estimate_multivector_vectors_per_row(
     let column_expr = lance_datafusion::logical_expr::field_path_to_expr(column)?;
     scanner.filter_expr(column_expr.is_not_null());
     scanner.limit(Some(std::cmp::min(num_rows, 1024) as i64), None)?;
-    let batch = scanner.try_into_batch().await?;
-    let array = get_column_from_batch(&batch, column)?;
-    let list_array = array.as_list::<i32>();
-    for i in 0..list_array.len() {
-        let len = list_array.value_length(i) as usize;
-        if len > 0 {
+    scanner
+        .batch_size(1)
+        .batch_readahead(1)
+        .fragment_readahead(1);
+    let mut batches = scanner.try_into_stream().await?;
+    while let Some(batch) = batches.try_next().await? {
+        let array = get_column_from_batch(&batch, column)?;
+        let list_array = array.as_list::<i32>();
+        if let Some(len) = (0..list_array.len())
+            .map(|i| list_array.value_length(i) as usize)
+            .find(|&len| len > 0)
+        {
             return Ok(len);
         }
     }
@@ -407,12 +442,33 @@ async fn sample_or_scan_training_data(
         arrow::datatypes::DataType::List(_) => {
             // for multivector, we need `sample_size_hint` vectors for training,
             // but each multivector is a list of vectors, but we don't know how many
-            // vectors are in each multivector. Estimate this by looking at a non-null row.
+            // vectors are in each multivector. Estimate this from a sample of rows.
+            // The multivector futures are boxed so they add nothing to the
+            // size of an index build's future.
+            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
+                dataset,
+                column,
+                num_rows,
+                fragment_ids,
+            ))
+            .await?;
+            let row_bytes = multivector_row_bytes(&vector_field.data_type(), vectors_per_row)?;
+            if row_bytes >= LARGE_MULTIVECTOR_ROW_BYTES {
+                let rows =
+                    (LARGE_ROW_SAMPLE_READ_BYTES / row_bytes).clamp(1, LARGE_ROW_SAMPLE_ROWS);
+                return Box::pin(sample_across_rows(
+                    dataset,
+                    column,
+                    sample_size_hint,
+                    rows,
+                    num_rows,
+                    fragment_ids,
+                ))
+                .await;
+            }
             // Set a minimum sample size of 128 to avoid too small samples,
-            // it's not a problem because 128 multivectors is just about 64 MiB
-            let vectors_per_row =
-                estimate_multivector_vectors_per_row(dataset, column, num_rows, fragment_ids)
-                    .await?;
+            // it's not a problem because 128 rows under
+            // LARGE_MULTIVECTOR_ROW_BYTES is at most 128 MiB
             sample_size_hint.div_ceil(vectors_per_row).max(128)
         }
         _ => sample_size_hint,
@@ -444,6 +500,101 @@ async fn sample_or_scan_training_data(
         let batch = scan_all_training_data(dataset, column, is_nullable, fragment_ids).await?;
         vector_column_to_fsl(&batch, column)
     }
+}
+
+/// Multivector rows at least this large are sampled by [`sample_across_rows`].
+const LARGE_MULTIVECTOR_ROW_BYTES: usize = 1024 * 1024;
+/// Bytes of large multivector rows read to draw one training sample.
+const LARGE_ROW_SAMPLE_READ_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Large multivector rows one training sample draws from, at most.
+const LARGE_ROW_SAMPLE_ROWS: usize = 64;
+
+/// About `num_vectors` vectors of a multivector column, drawn in equal shares
+/// from `rows` distinct non-empty rows chosen at random. A sample of whole rows
+/// would cover only the few rows that fill it. Rows are read one at a time,
+/// except across runs of rows that hold nothing. When fewer than `rows` rows
+/// hold vectors, those rows are read again for a larger share each.
+async fn sample_across_rows(
+    dataset: &Dataset,
+    column: &str,
+    num_vectors: usize,
+    rows: usize,
+    num_rows: usize,
+    fragment_ids: Option<&[u32]>,
+) -> Result<FixedSizeListArray> {
+    let rows = rows.clamp(1, num_rows.max(1));
+    let per_row = num_vectors.div_ceil(rows);
+    let projection = dataset.schema().project(&[column])?;
+    let mut samples: Vec<ArrayRef> = Vec::with_capacity(rows);
+    let mut sampled_offsets = Vec::with_capacity(rows);
+    // Every row is a candidate, so a sparse column still yields its vectors.
+    let candidates = rand::seq::index::sample(&mut rand::rng(), num_rows, num_rows).into_vec();
+    let (mut start, mut step) = (0, 1);
+    while start < candidates.len() && samples.len() < rows {
+        let end = start.saturating_add(step).min(candidates.len());
+        let mut offsets = candidates[start..end]
+            .iter()
+            .map(|&offset| offset as u64)
+            .collect::<Vec<_>>();
+        offsets.sort_unstable();
+        let batch = dataset
+            .take_offsets(&offsets, &projection, fragment_ids)
+            .await?;
+        let lists = get_column_from_batch(&batch, column)?;
+        let lists = lists.as_list::<i32>();
+        let found = samples.len();
+        for (row, &offset) in offsets.iter().enumerate().take(lists.len()) {
+            if samples.len() < rows && !lists.is_null(row) && lists.value_length(row) > 0 {
+                samples.push(sample_row_vectors(lists.value(row), per_row)?);
+                sampled_offsets.push(offset);
+            }
+        }
+        // Rows that hold nothing are cheap to read, so a run of them is
+        // crossed in doubling steps.
+        step = if samples.len() == found {
+            (step * 2).min(1024)
+        } else {
+            1
+        };
+        start = end;
+    }
+    let sampled = samples.iter().map(|vectors| vectors.len()).sum::<usize>();
+    if samples.len() < rows && sampled < num_vectors {
+        let per_row = num_vectors.div_ceil(samples.len().max(1));
+        for (sample, offset) in samples.iter_mut().zip(sampled_offsets) {
+            let batch = dataset
+                .take_offsets(&[offset], &projection, fragment_ids)
+                .await?;
+            let lists = get_column_from_batch(&batch, column)?;
+            *sample = sample_row_vectors(lists.as_list::<i32>().value(0), per_row)?;
+        }
+    }
+    info!(
+        "Sample training data: drew vectors from {} rows of column {}",
+        samples.len(),
+        column
+    );
+    if samples.is_empty() {
+        let batch = RecordBatch::new_empty(Arc::new((&projection).into()));
+        return vector_column_to_fsl(&batch, column);
+    }
+    let samples = samples.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+    Ok(arrow::compute::concat(&samples)?
+        .as_fixed_size_list()
+        .clone())
+}
+
+/// At most `count` of `vectors`, evenly spaced from a random start.
+fn sample_row_vectors(vectors: ArrayRef, count: usize) -> Result<ArrayRef> {
+    if vectors.len() <= count {
+        return Ok(vectors);
+    }
+    let stride = vectors.len() as f64 / count as f64;
+    let phase = rand::random::<f64>() * stride;
+    let picks = arrow_array::UInt32Array::from_iter_values(
+        (0..count).map(|i| ((phase + i as f64 * stride) as usize).min(vectors.len() - 1) as u32),
+    );
+    Ok(arrow::compute::take(&vectors, &picks, None)?)
 }
 
 /// Sample `sample_size` non-null vectors from a FixedSizeList column, drawing
@@ -2189,6 +2340,138 @@ mod tests {
             filtered.values().as_primitive::<Float32Type>().values(),
             &expected_values[..]
         );
+    }
+
+    /// A multivector dataset of `lengths.len()` rows in files of two rows: row
+    /// `i` holds `lengths[i]` 4-d vectors whose values are all `i`, or is null.
+    async fn multivector_rows(lengths: &[Option<usize>]) -> Dataset {
+        let total = lengths.iter().flatten().sum::<usize>();
+        let mut values = Vec::with_capacity(total * 4);
+        for (row, len) in lengths.iter().enumerate() {
+            values.extend(std::iter::repeat_n(row as f32, len.unwrap_or(0) * 4));
+        }
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(values), 4).unwrap();
+        let item = Arc::new(Field::new("item", vectors.data_type().clone(), true));
+        let offsets =
+            arrow_buffer::OffsetBuffer::from_lengths(lengths.iter().map(|len| len.unwrap_or(0)));
+        let nulls = NullBuffer::from_iter(lengths.iter().map(|len| len.is_some()));
+        let lists = arrow_array::ListArray::new(item, offsets, Arc::new(vectors), Some(nulls));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "mv",
+            lists.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(lists)]).unwrap();
+        InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_estimate_multivector_vectors_per_row_is_the_mean() {
+        let lengths: Vec<_> = (1..=10).map(Some).collect();
+        let dataset = multivector_rows(&lengths).await;
+        let n = estimate_multivector_vectors_per_row(&dataset, "mv", lengths.len(), None)
+            .await
+            .unwrap();
+        assert_eq!(n, 5);
+    }
+
+    /// Each selected row gives an equal share, and null and empty rows none.
+    #[rstest::rstest]
+    #[case::whole_table(None, 0..8)]
+    #[case::fragments(Some(vec![1, 3]), [2, 3, 6, 7])]
+    #[tokio::test]
+    async fn test_sample_across_rows_draws_from_every_row(
+        #[case] fragment_ids: Option<Vec<u32>>,
+        #[case] rows: impl IntoIterator<Item = usize>,
+    ) {
+        let mut lengths = vec![Some(100); 8];
+        lengths.extend([None, Some(0)]);
+        let dataset = multivector_rows(&lengths).await;
+        let rows: Vec<usize> = rows.into_iter().collect();
+        let fragment_ids = fragment_ids.as_deref();
+        let num_rows = count_rows(&dataset, fragment_ids).await.unwrap();
+
+        let sample = sample_across_rows(
+            &dataset,
+            "mv",
+            rows.len() * 10,
+            rows.len(),
+            num_rows,
+            fragment_ids,
+        )
+        .await
+        .unwrap();
+        let mut drawn = vec![0; lengths.len()];
+        for vector in sample
+            .values()
+            .as_primitive::<Float32Type>()
+            .values()
+            .chunks(4)
+        {
+            drawn[vector[0] as usize] += 1;
+        }
+        let expected: Vec<usize> = (0..lengths.len())
+            .map(|row| if rows.contains(&row) { 10 } else { 0 })
+            .collect();
+        assert_eq!(drawn, expected);
+    }
+
+    /// A row at the large-row threshold takes the cross-row path: the sample
+    /// holds the vectors asked for, not whole rows.
+    #[tokio::test]
+    async fn test_maybe_sample_training_data_large_multivector_rows() {
+        let vectors_per_row = LARGE_MULTIVECTOR_ROW_BYTES / 16;
+        let dataset = multivector_rows(&[Some(vectors_per_row); 4]).await;
+        let sample = maybe_sample_training_data(&dataset, "mv", 1000, None)
+            .await
+            .unwrap();
+        assert_eq!(sample.len(), 1000);
+        let values = sample.values().as_primitive::<Float32Type>().values();
+        for row in 0..4 {
+            assert_eq!(values.iter().filter(|&&v| v == row as f32).count(), 250 * 4);
+        }
+    }
+
+    /// A column that is mostly null or empty trains on the rows that hold
+    /// vectors, wherever they are.
+    #[rstest::rstest]
+    #[case::one_row(1)]
+    #[case::three_rows(3)]
+    #[tokio::test]
+    async fn test_maybe_sample_training_data_sparse_large_multivector_rows(#[case] full: usize) {
+        let vectors_per_row = LARGE_MULTIVECTOR_ROW_BYTES / 16;
+        let mut lengths = vec![None; 4000];
+        lengths.extend(vec![Some(0); 96 - full]);
+        lengths.extend(vec![Some(vectors_per_row); full]);
+        let dataset = multivector_rows(&lengths).await;
+        for _ in 0..4 {
+            let sample = maybe_sample_training_data(&dataset, "mv", vectors_per_row, None)
+                .await
+                .unwrap();
+            assert_eq!(sample.len(), vectors_per_row.div_ceil(full) * full);
+        }
+    }
+
+    /// Rows that hold nothing do not size the estimate.
+    #[tokio::test]
+    async fn test_estimate_multivector_vectors_per_row_skips_empty_rows() {
+        let mut lengths = vec![None; 60];
+        lengths.extend([Some(0), Some(0), Some(7), Some(7)]);
+        let dataset = multivector_rows(&lengths).await;
+        for _ in 0..8 {
+            let n = estimate_multivector_vectors_per_row(&dataset, "mv", lengths.len(), None)
+                .await
+                .unwrap();
+            assert_eq!(n, 7);
+        }
     }
 
     #[tokio::test]
