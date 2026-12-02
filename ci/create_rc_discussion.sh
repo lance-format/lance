@@ -65,7 +65,17 @@ pip install --pre --extra-index-url https://pypi.fury.io/lance-format/pylance==$
 \`\`\`
 
 #### Java (Maven)
-Add to your \`pom.xml\`:
+Add the Lance Maven repository and pin the release candidate in your \`pom.xml\`.
+
+\`\`\`xml
+<repositories>
+  <repository>
+    <id>lance</id>
+    <url>https://maven.lance.org</url>
+  </repository>
+</repositories>
+\`\`\`
+
 \`\`\`xml
 <dependency>
   <groupId>org.lance</groupId>
