@@ -97,11 +97,21 @@ pub struct IvfBuildParams {
 
     /// URI of an encoded partition artifact for a whole-dataset V3 IVF_PQ build.
     ///
-    /// Supply the centroids and PQ codebook that produced the artifact and set
-    /// `retrain` to false. The artifact must contain the encoded rows for the
-    /// dataset snapshot being indexed. This is mutually exclusive with
-    /// `precomputed_partitions_file` and `precomputed_shuffle_buffers`. When
-    /// absent, the build uses the ordinary shuffle inputs.
+    /// Build the artifact from the same checked-out dataset snapshot and vector
+    /// column that will be indexed. Use the `_rowid` values returned by that
+    /// scan and emit one entry per eligible vector, skipping null and non-finite
+    /// vectors. A multivector row can contribute several entries with the same ID.
+    /// Finalize with the same distance metric, IVF centroids, and PQ codebook
+    /// used by the producer, with `retrain` set to false.
+    ///
+    /// Supply codes in row-major order, before Lance transposes them. With
+    /// 4-bit PQ, each byte packs two codeword IDs in sub-vector order. The low
+    /// nibble holds the even-indexed sub-vector and the high nibble holds the
+    /// following odd-indexed sub-vector, using zero-based indices.
+    ///
+    /// This is mutually exclusive with `precomputed_partitions_file` and
+    /// `precomputed_shuffle_buffers`. When absent, the build uses the ordinary
+    /// shuffle inputs.
     ///
     /// # Examples
     ///

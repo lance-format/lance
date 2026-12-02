@@ -1086,6 +1086,20 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             code_width,
         )
         .await?;
+        // A fixed-size list contributes at most one vector per live row. A
+        // multivector list can contribute more, and either can omit invalid vectors.
+        let (vector_type, _) = get_vector_type(dataset.schema(), &self.column)?;
+        if matches!(vector_type, DataType::FixedSizeList(_, _)) {
+            let live_rows = dataset.count_rows(None).await?;
+            if reader.num_rows() > live_rows {
+                return Err(Error::invalid_input(format!(
+                    "partition artifact has {} encoded vectors for column '{}', exceeding the {live_rows} live rows in dataset version {}",
+                    reader.num_rows(),
+                    self.column,
+                    dataset.version().version
+                )));
+            }
+        }
         Ok(Some(reader))
     }
 

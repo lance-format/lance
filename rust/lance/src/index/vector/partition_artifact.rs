@@ -227,9 +227,18 @@ impl PartitionArtifactBuilder {
     }
 
     /// Append rows with non-null `_rowid` (`UInt64`), `__ivf_part_id` (`UInt32`),
-    /// and `__pq_code` (a fixed-size list of `UInt8` with no null values). Codes
-    /// are in row order, before Lance's transposition for search. Calls preserve
-    /// row order within each partition, including across batches.
+    /// and `__pq_code` (a fixed-size list of `UInt8` with no null values).
+    /// Use `_rowid` values from a scan of the same checked-out dataset and vector
+    /// column that will be indexed. Emit one entry per eligible vector using the
+    /// distance metric, IVF centroids, and PQ codebook supplied to finalization.
+    /// Skip null and non-finite vectors. Use the same row ID for each eligible
+    /// child of a multivector row.
+    ///
+    /// Supply codes in row-major order, before Lance transposes them for search.
+    /// With 4-bit PQ, pack two codeword IDs per byte in sub-vector order. Put the
+    /// even-indexed sub-vector in the low nibble and the following odd-indexed
+    /// sub-vector in the high nibble, using zero-based indices. Calls preserve row
+    /// order within each partition, including across batches.
     ///
     /// Invalid input leaves the builder ready for another batch. An interrupted
     /// append or a bucket write failure ends the build.
@@ -910,11 +919,15 @@ impl ShuffleReader for PartitionArtifactShuffleReader {
 mod tests {
     use std::time::Duration;
 
-    use arrow_array::types::Int32Type;
-    use arrow_array::{ArrayRef, Float32Array, Int32Array, RecordBatchIterator, UInt32Array};
+    use arrow_array::types::{Float32Type, Int32Type};
+    use arrow_array::{
+        ArrayRef, Float32Array, Int32Array, ListArray, RecordBatchIterator, UInt32Array,
+    };
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
     use futures::TryStreamExt;
     use lance_index::IndexType;
     use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::vector::DIST_COL;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::pq::PQBuildParams;
     use lance_linalg::distance::DistanceType;
@@ -1198,94 +1211,178 @@ mod tests {
         assert!(error.to_string().contains("injected worker write error"));
     }
 
-    #[rstest]
-    #[case::valid(3)]
-    #[case::partition_count_mismatch(2)]
     #[tokio::test]
-    async fn create_ivf_pq_from_partition_artifact(#[case] artifact_partitions: usize) {
-        let vectors = FixedSizeListArray::try_new_from_values(
-            Float32Array::from_iter_values((0..4).flat_map(|i| [i as f32, 0.0, i as f32, 0.0])),
+    async fn partition_artifact_rejects_underreported_row_count() {
+        let store = Arc::new(ObjectStore::memory());
+        let root = Path::from("underreported-rows");
+        let manifest = serde_json::json!({
+            "version": MANIFEST_VERSION,
+            "num_partitions": 1,
+            "partitions": [{
+                "path": "partitions/bucket-00000.lance",
+                "num_rows": 1,
+                "ranges": [{"offset": 0, "num_rows": 2}]
+            }]
+        });
+        store
+            .put(
+                &root.clone().join(MANIFEST_FILE),
+                &serde_json::to_vec(&manifest).unwrap(),
+            )
+            .await
+            .unwrap();
+        let error = PartitionArtifactShuffleReader::open(store, root, 1, 2)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("row ranges contain 2 rows, expected 1")
+        );
+    }
+
+    #[rstest]
+    #[case::eight_bit(8, 3, 4, None)]
+    #[case::four_bit_filtered(4, 3, 4, None)]
+    #[case::partition_count_mismatch(8, 2, 4, Some("has 2 partitions, expected 3 IVF centroids"))]
+    #[case::too_many_live_entries(8, 3, 7, Some("exceeding the 6 live rows"))]
+    #[tokio::test]
+    async fn create_ivf_pq_from_partition_artifact(
+        #[case] num_bits: usize,
+        #[case] artifact_partitions: usize,
+        #[case] artifact_rows: usize,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let source_vectors = [
+            [1.25, 0.0, 5.25, 0.0],
+            [5.25, 0.0, 1.25, 0.0],
+            [2.25, 0.0, 7.25, 0.0],
+            [7.25, 0.0, 2.25, 0.0],
+            [0.0; 4],                  // Masked by the parent validity buffer.
+            [f32::NAN, 0.0, 1.0, 0.0], // Non-finite.
+            [3.0, 0.0, 4.0, 0.0],      // Deleted below.
+        ];
+        let vectors = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
             4,
-        )
-        .unwrap();
+            Arc::new(Float32Array::from_iter_values(
+                source_vectors.into_iter().flatten(),
+            )),
+            Some(NullBuffer::from(vec![
+                true, true, true, true, false, true, true,
+            ])),
+        );
         let data = RecordBatch::try_from_iter([
             (
                 "id",
-                Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+                Arc::new(Int32Array::from_iter_values(0..7)) as ArrayRef,
             ),
             ("vector", Arc::new(vectors)),
         ])
         .unwrap();
-        let batches = [Ok(data.slice(0, 2)), Ok(data.slice(2, 2))];
+        let batches = [Ok(data.slice(0, 4)), Ok(data.slice(4, 3))];
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(batches, data.schema()),
             "memory://",
             Some(WriteParams {
-                max_rows_per_file: 2,
+                max_rows_per_file: 4,
+                enable_stable_row_ids: num_bits == 4,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
         assert_eq!(dataset.get_fragments().len(), 2);
-        let rows = dataset.scan().with_row_id().try_into_batch().await.unwrap();
+        dataset.delete("id = 6").await.unwrap();
+        assert_eq!(dataset.count_deleted_rows().await.unwrap(), 1);
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 6);
+        let rows = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
         let ids = rows["id"].as_primitive::<Int32Type>().values();
-        let addresses = rows[ROW_ID].as_primitive::<UInt64Type>().values();
-        let mut row_ids = [0; 4];
-        for (&id, &address) in ids.iter().zip(addresses.iter()) {
-            row_ids[id as usize] = address;
+        let scanned_row_ids = rows[ROW_ID].as_primitive::<UInt64Type>().values();
+        let mut eligible_row_ids = [0; 4];
+        for (&id, &row_id) in ids.iter().zip(scanned_row_ids.iter()) {
+            if let Some(eligible_id) = eligible_row_ids.get_mut(id as usize) {
+                *eligible_id = row_id;
+            }
         }
 
-        // The first two centroids tie. The backend puts rows in both, which
-        // distinguishes this build from reassigning all rows to one centroid.
+        // The first two centroids tie. Placing rows in both shows the build
+        // used the artifact's assignments.
         let centroids = FixedSizeListArray::try_new_from_values(
             Float32Array::from([vec![0.0; 8], vec![100.0; 4]].concat()),
             4,
         )
         .unwrap();
+        let num_codewords = 1usize << num_bits;
         let codebook = Float32Array::from_iter_values(
-            (0..2).flat_map(|_| (0..256).flat_map(|code| [code as f32, 0.0])),
+            (0..2).flat_map(|_| (0..num_codewords).flat_map(|code| [code as f32, 0.0])),
         );
+        let code_width = if num_bits == 4 { 1 } else { 2 };
+        // For PQ4 the correct code for the query is 0x72. Swapping the
+        // nibbles makes the code 0x27 from another row the exact match.
+        let code_bytes: Vec<u8> = if num_bits == 4 {
+            [0x51, 0x15, 0x72, 0x27]
+                .into_iter()
+                .cycle()
+                .take(artifact_rows)
+                .collect()
+        } else {
+            [[1, 5], [5, 1], [2, 7], [7, 2]]
+                .into_iter()
+                .cycle()
+                .take(artifact_rows)
+                .flatten()
+                .collect()
+        };
         let codes = FixedSizeListArray::try_new_from_values(
-            UInt8Array::from(vec![0, 0, 1, 1, 2, 2, 3, 3]),
-            2,
+            UInt8Array::from(code_bytes),
+            code_width as i32,
         )
         .unwrap();
         let encoded = RecordBatch::try_from_iter([
             (
                 ROW_ID,
-                Arc::new(UInt64Array::from(row_ids.to_vec())) as ArrayRef,
+                Arc::new(UInt64Array::from_iter_values(
+                    eligible_row_ids.into_iter().cycle().take(artifact_rows),
+                )) as ArrayRef,
             ),
             (
                 PART_ID_COLUMN,
-                Arc::new(UInt32Array::from(vec![1, 0, 1, 0])),
+                Arc::new(UInt32Array::from_iter_values(
+                    [1, 0].into_iter().cycle().take(artifact_rows),
+                )),
             ),
             (PQ_CODE_COLUMN, Arc::new(codes)),
         ])
         .unwrap();
         let artifact = tempfile::tempdir().unwrap();
         let uri = artifact.path().to_str().unwrap();
-        let mut builder = PartitionArtifactBuilder::try_new(uri, artifact_partitions, 2, None)
-            .await
-            .unwrap();
+        let mut builder =
+            PartitionArtifactBuilder::try_new(uri, artifact_partitions, code_width, None)
+                .await
+                .unwrap();
         builder.append_batch(&encoded).await.unwrap();
-        builder.finish("metadata.json", Some(4.0)).await.unwrap();
+        builder.finish("metadata.json", None).await.unwrap();
 
         let mut ivf = IvfBuildParams::try_with_centroids(3, Arc::new(centroids)).unwrap();
         ivf.precomputed_partition_artifact_uri = Some(uri.to_owned());
-        let pq = PQBuildParams::with_codebook(2, 8, Arc::new(codebook));
+        let pq = PQBuildParams::with_codebook(2, num_bits, Arc::new(codebook));
         let params = VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf, pq);
         let built = dataset
             .create_index(&["vector"], IndexType::Vector, None, &params, true)
             .await;
-        if artifact_partitions != 3 {
+        if let Some(expected_error) = expected_error {
             let error = built.unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-            assert!(
-                error
-                    .to_string()
-                    .contains("has 2 partitions, expected 3 IVF centroids")
-            );
+            assert!(error.to_string().contains(expected_error), "{error}");
             assert!(dataset.load_indices().await.unwrap().is_empty());
             return;
         }
@@ -1297,21 +1394,17 @@ mod tests {
             .unwrap();
         assert_eq!(index.ivf_model().num_partitions(), 3);
         assert_eq!(index.partition_size(2), 0);
-        for (partition, expected) in [(0, [row_ids[1], row_ids[3]]), (1, [row_ids[0], row_ids[2]])]
-        {
+        for (partition, expected) in [
+            (0, [eligible_row_ids[1], eligible_row_ids[3]]),
+            (1, [eligible_row_ids[0], eligible_row_ids[2]]),
+        ] {
             let mut rows = index
                 .partition_reader(partition, false, &NoOpMetricsCollector)
                 .await
                 .unwrap();
             let mut indexed_ids = Vec::new();
             while let Some(batch) = rows.try_next().await.unwrap() {
-                indexed_ids.extend_from_slice(
-                    batch[ROW_ID]
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .unwrap()
-                        .values(),
-                );
+                indexed_ids.extend_from_slice(batch[ROW_ID].as_primitive::<UInt64Type>().values());
             }
             assert_eq!(indexed_ids, expected);
         }
@@ -1319,20 +1412,84 @@ mod tests {
             .scan()
             .project(&["id"])
             .unwrap()
-            .nearest("vector", &Float32Array::from(vec![3.0, 0.0, 3.0, 0.0]), 1)
+            .nearest("vector", &Float32Array::from(vec![2.0, 0.0, 7.0, 0.0]), 1)
             .unwrap()
             .nprobes(3)
+            .fast_search()
             .try_into_batch()
             .await
             .unwrap();
         assert_eq!(results.num_rows(), 1);
+        assert_eq!(results["id"].as_primitive::<Int32Type>().value(0), 2);
+        // The quantized reconstruction matches exactly. Its original vector
+        // is offset from the query, so a flat re-score would be nonzero.
         assert_eq!(
-            results["id"]
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .value(0),
-            3
+            results[DIST_COL].as_primitive::<Float32Type>().value(0),
+            0.0
         );
+    }
+
+    #[tokio::test]
+    async fn create_ivf_pq_from_multivector_partition_artifact() {
+        let centroids = Arc::new(
+            FixedSizeListArray::try_new_from_values(
+                Float32Array::from(vec![1.0, 0.0, 0.0, 1.0]),
+                2,
+            )
+            .unwrap(),
+        );
+        let vectors = ListArray::new(
+            Arc::new(Field::new("item", centroids.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 2].into()),
+            centroids.clone(),
+            None,
+        );
+        let data = RecordBatch::try_from_iter([("vector", Arc::new(vectors) as ArrayRef)]).unwrap();
+        let schema = data.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(data)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
+        let rows = dataset.scan().with_row_id().try_into_batch().await.unwrap();
+        let row_id = rows[ROW_ID].as_primitive::<UInt64Type>().value(0);
+        let encoded = encoded_batch(vec![row_id, row_id], vec![0, 1]);
+        let artifact = tempfile::tempdir().unwrap();
+        let uri = artifact.path().to_str().unwrap();
+        let mut builder = PartitionArtifactBuilder::try_new(uri, 2, 2, None)
+            .await
+            .unwrap();
+        builder.append_batch(&encoded).await.unwrap();
+        builder.finish("metadata.json", None).await.unwrap();
+
+        let mut ivf = IvfBuildParams::try_with_centroids(2, centroids).unwrap();
+        ivf.precomputed_partition_artifact_uri = Some(uri.to_owned());
+        let pq =
+            PQBuildParams::with_codebook(2, 8, Arc::new(Float32Array::from(vec![0.0; 256 * 2])));
+        let params = VectorIndexParams::with_ivf_pq_params(DistanceType::Cosine, ivf, pq);
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let indices = dataset.load_indices().await.unwrap();
+        let index = dataset
+            .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        for partition in 0..2 {
+            assert_eq!(index.partition_size(partition), 1);
+            let mut rows = index
+                .partition_reader(partition, false, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let row = rows.try_next().await.unwrap().unwrap();
+            assert_eq!(
+                row[ROW_ID].as_primitive::<UInt64Type>().values().as_ref(),
+                [row_id]
+            );
+        }
     }
 }
