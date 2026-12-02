@@ -1028,6 +1028,30 @@ fn test_to_string() {
     }
 }
 
+/// serde skips any value it is not given a type for: the unknown keys of a
+/// derived struct, `#[serde(skip_deserializing)]` fields, and `IgnoredAny`.
+#[test]
+fn test_deserialize_skips_unknown_keys() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Person {
+        name: String,
+        age: u32,
+    }
+
+    let owned = r#"{"name":"Alice","age":20,"extra":[1,{"k":null}]}"#
+        .parse::<OwnedJsonb>()
+        .unwrap();
+    assert_eq!(
+        from_raw_jsonb::<Person>(&owned.as_raw()).unwrap(),
+        Person {
+            name: "Alice".to_string(),
+            age: 20,
+        }
+    );
+    let skipped = from_raw_jsonb::<serde::de::IgnoredAny>(&owned.as_raw()).unwrap();
+    assert_eq!(skipped, serde::de::IgnoredAny);
+}
+
 /// A persisted value whose payload is cut short still has JEntries that claim
 /// the full length. `RawJsonb::new` takes such bytes, so the decoders have to
 /// fail with an error rather than panic.
