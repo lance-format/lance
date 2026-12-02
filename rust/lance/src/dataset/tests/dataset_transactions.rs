@@ -698,7 +698,6 @@ async fn test_inline_transaction() {
         ds.table_state.object_store.as_ref(),
         &ds.table_state.base,
         &lance_table::format::pb::Transaction::try_from(&tx).unwrap(),
-        None,
     )
     .await
     .unwrap();

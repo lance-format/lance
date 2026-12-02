@@ -13,6 +13,7 @@
  */
 package org.lance;
 
+import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.namespace.LanceNamespace;
 
 import org.apache.arrow.memory.BufferAllocator;
@@ -282,6 +283,17 @@ public class CommitBuilder {
    */
   public Dataset execute(Transaction transaction) {
     return execute(transaction, false);
+  }
+
+  /**
+   * Commit the transaction from a prepared merge insert result.
+   *
+   * @param result the result of {@link Dataset#mergeInsertUncommitted}
+   * @return a new dataset at the committed version
+   */
+  public Dataset execute(UncommittedMergeInsertResult result) {
+    Preconditions.checkNotNull(result, "Merge insert result must not be null");
+    return execute(result.transaction());
   }
 
   Dataset execute(Transaction transaction, boolean useDerivedAllocator) {

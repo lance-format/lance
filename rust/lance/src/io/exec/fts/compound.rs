@@ -1308,6 +1308,7 @@ impl ExecutionPlan for CompoundQueryExec {
                         prefilter.clone(),
                         metrics.clone(),
                         None,
+                        false,
                     )
                     .await?;
                     documents.iter_mut().for_each(|document| {
@@ -1348,6 +1349,7 @@ impl ExecutionPlan for CompoundQueryExec {
                                     prefilter.clone(),
                                     metrics.clone(),
                                     raw_score_floor,
+                                    false,
                                 )
                                 .await?;
                                 completion.iter_mut().for_each(|document| {
