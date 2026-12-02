@@ -13,6 +13,7 @@ use arrow_array::types::Int8Type;
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, Float32Array, StructArray, UInt8Array, UInt32Array,
 };
+use lance_arrow::FixedSizeListArrayExt;
 use lance_core::datatypes::{BlobKind, BlobV2Layout};
 use rstest::rstest;
 
@@ -785,22 +786,119 @@ fn ipc_round_trip(batch: &RecordBatch) -> RecordBatch {
     reader.next().unwrap().unwrap()
 }
 
+/// Blob layouts the writer prepares differently: dedicated objects, a shared
+/// pack, inline bytes, a mix of nulls, empties and external URIs, and a blob
+/// nested in a struct next to an ordinary field.
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    Dedicated,
+    Packed,
+    Inline,
+    Mixed,
+    Nested,
+}
+
+const LAYOUT_ROWS: usize = 64;
+const LAYOUT_PAYLOAD: usize = 64 * 1024;
+
+/// A LAION-like batch (key, view-type caption, blob, vector) for `layout`.
+fn layout_batch(layout: Layout, external_uri: &str) -> RecordBatch {
+    use arrow_array::StringViewArray;
+    let (inline, dedicated) = match layout {
+        Layout::Dedicated => (4, 8),
+        Layout::Inline => (2 * LAYOUT_PAYLOAD, 4 * LAYOUT_PAYLOAD),
+        _ => (1024, 4 * LAYOUT_PAYLOAD),
+    };
+    let image = crate::blob::blob_field_with_options(
+        "image",
+        true,
+        crate::blob::BlobFieldOptions {
+            inline_size_threshold: Some(inline),
+            dedicated_size_threshold: std::num::NonZeroUsize::new(dedicated),
+        },
+    );
+    let mut blobs = crate::blob::BlobArrayBuilder::new(LAYOUT_ROWS);
+    for i in 0..LAYOUT_ROWS {
+        match (layout, i % 4) {
+            (Layout::Mixed, 1) => blobs.push_null().unwrap(),
+            (Layout::Mixed, 2) => blobs.push_empty().unwrap(),
+            (Layout::Mixed, 3) => blobs.push_uri(external_uri.to_string()).unwrap(),
+            _ => blobs.push_bytes(vec![i as u8; LAYOUT_PAYLOAD]).unwrap(),
+        }
+    }
+    let blobs = blobs.finish().unwrap();
+    let (image_field, image_column) = if matches!(layout, Layout::Nested) {
+        let note = Arc::new(arrow_schema::Field::new("note", DataType::Utf8, false));
+        let notes = Arc::new(arrow_array::StringArray::from_iter_values(
+            (0..LAYOUT_ROWS).map(|i| format!("note {i}")),
+        )) as ArrayRef;
+        let image = Arc::new(image);
+        let meta = StructArray::from(vec![(note.clone(), notes), (image.clone(), blobs)]);
+        (
+            arrow_schema::Field::new("meta", meta.data_type().clone(), false),
+            Arc::new(meta) as ArrayRef,
+        )
+    } else {
+        (image, blobs)
+    };
+    let id = arrow_schema::Field::new("id", DataType::Int32, false).with_metadata(
+        std::collections::HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]),
+    );
+    let caption = arrow_schema::Field::new("caption", DataType::Utf8View, false);
+    let vector = arrow_schema::Field::new(
+        "vector",
+        DataType::FixedSizeList(
+            Arc::new(arrow_schema::Field::new("item", DataType::Float32, true)),
+            2,
+        ),
+        false,
+    );
+    RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![id, caption, image_field, vector])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from_iter_values(
+                0..LAYOUT_ROWS as i32,
+            )),
+            Arc::new(StringViewArray::from_iter_values(
+                (0..LAYOUT_ROWS).map(|i| format!("a caption long enough to leave the view {i}")),
+            )),
+            image_column,
+            Arc::new(
+                arrow_array::FixedSizeListArray::try_new_from_values(
+                    Float32Array::from_iter_values((0..LAYOUT_ROWS * 2).map(|v| v as f32)),
+                    2,
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap()
+}
+
 #[rstest]
 #[tokio::test]
-async fn test_blob_payloads_are_not_retained_through_passed_through_columns(
+async fn test_prepared_batches_do_not_retain_dropped_payloads(
+    #[values(
+        Layout::Dedicated,
+        Layout::Packed,
+        Layout::Inline,
+        Layout::Mixed,
+        Layout::Nested
+    )]
+    layout: Layout,
     #[values(false, true)] durable_write: bool,
 ) {
-    const ROWS: usize = 64;
-    const PAYLOAD: usize = 64 * 1024;
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
-    let blobs = (0..ROWS)
-        .map(|i| BlobTestValue::Bytes(vec![i as u8; PAYLOAD]))
-        .collect::<Vec<_>>();
-    let batch = ipc_round_trip(&create_blob_v2_batch(0, &blobs));
-    let input_bytes = batch.get_array_memory_size();
-    assert!(input_bytes >= ROWS * PAYLOAD);
-    let expected_ids = batch["id"].clone();
-    let expected_vectors = batch["vector"].clone();
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_path = external_dir.path().join("external.bin");
+    std::fs::write(&external_path, b"external").unwrap();
+    let batch = ipc_round_trip(&layout_batch(
+        layout,
+        &format!("file://{}", external_path.display()),
+    ));
     let writer = ShardWriter::open(
         store,
         base_path,
@@ -815,19 +913,75 @@ async fn test_blob_payloads_are_not_retained_through_passed_through_columns(
     )
     .await
     .unwrap();
-    writer.put(vec![batch]).await.unwrap();
+    writer.put(vec![batch.clone()]).await.unwrap();
 
-    // The memtable keeps ids, vectors and descriptors: a few KiB, not the
-    // 4 MiB of payloads the passed-through columns used to pin.
+    // Inline payloads stay in the MemTable by design; every other layout
+    // drops its payloads and keeps a few KiB of keys, captions and pointers.
+    let payloads = LAYOUT_ROWS * LAYOUT_PAYLOAD;
     let retained = writer.memory().retained_bytes();
-    assert!(
-        retained < ROWS * PAYLOAD / 16,
-        "memtable retains {retained} bytes for {input_bytes} bytes of input"
-    );
+    let bound = if matches!(layout, Layout::Inline) {
+        2 * payloads
+    } else {
+        payloads / 16
+    };
+    assert!(retained < bound, "{layout:?}: retained {retained} bytes");
 
     let scanned = writer.scan().await.unwrap().try_into_batch().await.unwrap();
-    assert_eq!(scanned["id"].as_ref(), expected_ids.as_ref());
-    assert_eq!(scanned["vector"].as_ref(), expected_vectors.as_ref());
+    for name in ["id", "caption", "vector"] {
+        assert_eq!(
+            scanned[name].as_ref(),
+            batch[name].as_ref(),
+            "{layout:?}: {name}"
+        );
+    }
+    if matches!(layout, Layout::Nested) {
+        let note = |b: &RecordBatch| {
+            b["meta"]
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap()
+                .column(0)
+                .clone()
+        };
+        assert_eq!(note(&scanned).as_ref(), note(&batch).as_ref());
+    }
+    writer.close().await.unwrap();
+}
+
+/// A caller that slices one large batch into several puts: each put must copy
+/// only its own rows, not the whole parent.
+#[tokio::test]
+async fn test_sliced_puts_copy_only_their_rows() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let batch = ipc_round_trip(&layout_batch(Layout::Packed, "unused"));
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        ShardWriterConfig {
+            shard_id: Uuid::new_v4(),
+            durable_write: true,
+            ..Default::default()
+        },
+        batch.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let quarter = LAYOUT_ROWS / 4;
+    for i in 0..4 {
+        writer
+            .put(vec![batch.slice(i * quarter, quarter)])
+            .await
+            .unwrap();
+    }
+    let retained = writer.memory().retained_bytes();
+    assert!(
+        retained < LAYOUT_ROWS * LAYOUT_PAYLOAD / 16,
+        "retained {retained} bytes"
+    );
+    let scanned = writer.scan().await.unwrap().try_into_batch().await.unwrap();
+    assert_eq!(scanned["id"].as_ref(), batch["id"].as_ref());
     writer.close().await.unwrap();
 }
 

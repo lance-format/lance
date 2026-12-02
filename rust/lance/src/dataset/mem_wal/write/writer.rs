@@ -149,26 +149,15 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
     }));
 }
 
-/// Give every column of a prepared batch allocations of its own, whenever Blob
-/// v2 preparation replaced any column.
+/// Copy every column of `prepared` into memory of its own when Blob v2
+/// preparation replaced any column.
 ///
-/// Arrow buffers are reference-counted views, and their memory is freed only
-/// when no view into it remains. A batch decoded from Arrow IPC keeps all of
-/// its columns in one allocation; a batch imported through the C data
-/// interface keeps every buffer alive through one shared owner. Preparation
-/// writes the Blob v2 payloads out and drops them from the batch, but the
-/// columns it keeps (passed through, or reused as children of a struct or list
-/// it rebuilds) still hold that memory, so the memtable would keep every
-/// payload byte alive until it is flushed. `BatchStore::retained_bytes` counts
-/// that correctly, which makes the memtable hit `max_unflushed_memtable_bytes`
-/// while holding a small fraction of that in rows.
-///
-/// Which buffers share memory cannot be read off their addresses: imported
-/// buffers each report their own pointer while sharing one owner. So once
-/// preparation replaced anything, every column is copied. The copy costs about
-/// the bytes the memtable keeps. Batches whose columns all pass through
-/// unchanged, which is every batch of a table without Blob v2 fields, keep
-/// nothing they would not keep anyway and are not copied.
+/// The columns it keeps, including children reused inside a rebuilt struct or
+/// list, still share memory with the dropped payloads: one IPC message body, or
+/// one owner for buffers imported through the C data interface. The MemTable
+/// would then keep every payload until it flushes. Addresses cannot tell which
+/// buffers share an owner, so every column is copied; batches with nothing
+/// replaced, as in tables without Blob v2 fields, are returned as they are.
 fn own_prepared_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
     let unchanged = input.num_columns() == prepared.num_columns()
         && input
@@ -187,12 +176,9 @@ fn own_prepared_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<Re
     Ok(RecordBatch::try_new(prepared.schema(), columns)?)
 }
 
-/// Copy `array` into allocations of its own, holding only its own rows.
-///
-/// `deep_copy_array_sliced` copies the array's rows, children included,
-/// through `MutableArrayData`, which reuses the data buffers of view arrays and
-/// the values of dictionaries as they are. Arrays containing either get every
-/// buffer of the compacted copy copied again.
+/// Copy `array`'s rows into new buffers. `MutableArrayData` reuses the data
+/// buffers of view arrays and dictionary values, so arrays containing them are
+/// copied once more, buffer by buffer.
 fn own_array(array: &dyn Array) -> ArrayRef {
     let copied = deep_copy_array_sliced(array);
     if shares_buffers_when_sliced(array.data_type()) {
@@ -208,17 +194,11 @@ fn shares_buffers_when_sliced(data_type: &DataType) -> bool {
         DataType::Utf8View | DataType::BinaryView | DataType::Dictionary(..) => true,
         DataType::List(field)
         | DataType::LargeList(field)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
         | DataType::FixedSizeList(field, _)
         | DataType::Map(field, _) => shares_buffers_when_sliced(field.data_type()),
         DataType::Struct(fields) => fields
             .iter()
             .any(|field| shares_buffers_when_sliced(field.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, field)| shares_buffers_when_sliced(field.data_type())),
-        DataType::RunEndEncoded(_, values) => shares_buffers_when_sliced(values.data_type()),
         _ => false,
     }
 }
