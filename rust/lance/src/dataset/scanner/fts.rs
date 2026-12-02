@@ -318,10 +318,8 @@ fn validate_fts_query_contract(query: &FtsQuery) -> Result<()> {
     match query {
         FtsQuery::Match(query) => validate_multiplier("MatchQuery boost", query.boost),
         FtsQuery::Phrase(_) => Ok(()),
-        // Nothing to re-check: the weights are private and every constructor,
-        // including `Deserialize`, goes through `try_with_boosts`, which enforces a
-        // finite value in `[MIN_BOOST, MAX_BOOST]`, stricter than the non-negative
-        // contract checked here.
+        // The combined-fields builders validate both the column weights and
+        // query boost, including on deserialization.
         FtsQuery::CombinedFields(_) => Ok(()),
         FtsQuery::Boost(query) => {
             validate_multiplier("BoostQuery negative_boost", query.negative_boost)?;
@@ -362,8 +360,7 @@ fn normalize_fts_zero_boosts(query: &mut FtsQuery) {
 
     match query {
         FtsQuery::Match(query) => normalize_zero(&mut query.boost),
-        // combined_fields weights are validated into `[1.0, 2^20]`, so no zero
-        // to normalize.
+        // CombinedFieldsQuery normalizes its boost at construction.
         FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => {}
         FtsQuery::Boost(query) => {
             normalize_zero(&mut query.negative_boost);
