@@ -330,6 +330,9 @@ impl ScalarQuantizationStorage {
     /// We did not check out of range in this call. But the out of range will
     /// panic once you access the data in the last [SQStorageChunk].
     fn chunk(&self, id: u32) -> (u32, &SQStorageChunk) {
+        if let [chunk] = self.chunks.as_slice() {
+            return (0, chunk);
+        }
         // Empty chunks share their starting offset with the next chunk.
         let index = self.offsets.partition_point(|&start| start <= id) - 1;
         (self.offsets[index], &self.chunks[index])
