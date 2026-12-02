@@ -8,10 +8,11 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::Schema as ArrowSchema;
+use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
-use lance_core::memory::{Component, register_component};
+use lance_core::memory::{Component, MemoryObserver, register_component};
 use lance_core::{Error, Result};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStore;
@@ -54,7 +55,6 @@ use crate::dataset::mem_wal::wal::{
     BatchDurableWatcher, TriggerIndexApply, TriggerWalFlush, WalAppender, WalFlushFailure,
     WalFlushResult, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig, WriterCursors,
 };
-use crate::dataset::write::ExternalBlobMode;
 
 /// Result of a write operation.
 #[derive(Debug)]
@@ -147,6 +147,44 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
         // Oldest first, so the front of the queue is what a waiter parks on.
         oldest_flush: state.frozen_flush_watchers.front().cloned(),
     }));
+}
+
+/// Copy the columns Blob v2 preparation passed through into allocations of
+/// their own, whenever preparation replaced some other column.
+///
+/// A batch decoded from Arrow IPC keeps all its columns in one allocation.
+/// Preparation writes the Blob v2 payloads out and replaces that column with
+/// descriptors, but the columns it passes through still point into the input
+/// allocation, so the memtable would keep every payload byte alive until it
+/// is flushed. `BatchStore::retained_bytes` counts that correctly, which makes
+/// the memtable hit `max_unflushed_memtable_bytes` while holding a small
+/// fraction of that in rows. Copying only the passed-through columns costs
+/// about what the memtable keeps, and nothing for batches without Blob v2
+/// payloads, where no column is replaced.
+fn own_passed_through_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
+    let passed_through = |(before, after): (&ArrayRef, &ArrayRef)| Arc::ptr_eq(before, after);
+    if input.num_columns() != prepared.num_columns()
+        || input
+            .columns()
+            .iter()
+            .zip(prepared.columns())
+            .all(passed_through)
+    {
+        return Ok(prepared);
+    }
+    let columns = input
+        .columns()
+        .iter()
+        .zip(prepared.columns())
+        .map(|pair| {
+            if passed_through(pair) {
+                deep_copy_array_sliced(pair.1.as_ref())
+            } else {
+                pair.1.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(RecordBatch::try_new(prepared.schema(), columns)?)
 }
 
 /// The bytes a MemTable-mode writer holds, for the memory gauges.
@@ -412,19 +450,15 @@ impl SharedWriterState {
             .unwrap_or_default();
         let source_store_params = self.config.store_params.clone().unwrap_or_default();
         let new_preprocessor = || {
-            BlobPreprocessor::new(
+            BlobPreprocessor::for_mem_wal(
                 self.object_store.as_ref().clone(),
                 data_dir.clone(),
                 target.data_file_key().to_string(),
                 &logical_schema,
-                None,
-                true,
-                ExternalBlobMode::Reference,
                 source_store_registry,
                 source_store_params,
-                None,
+                memtable.blob_id_allocator(),
             )
-            .map(|preprocessor| preprocessor.for_mem_wal(memtable.blob_id_allocator()))
         };
 
         // A non-durable put becomes visible when its in-memory index apply
@@ -439,7 +473,8 @@ impl SharedWriterState {
             let prepared = async {
                 let mut prepared = Vec::with_capacity(batches.len());
                 for batch in batches {
-                    prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                    let output = preprocessor.preprocess_batch(&batch).await?;
+                    prepared.push(own_passed_through_columns(&batch, output)?);
                 }
                 preprocessor.finish().await?;
                 Ok(prepared)
@@ -466,7 +501,8 @@ impl SharedWriterState {
         let prepared = async {
             let mut prepared = Vec::with_capacity(batches.len());
             for batch in batches {
-                prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                let output = preprocessor.preprocess_batch(&batch).await?;
+                prepared.push(own_passed_through_columns(&batch, output)?);
             }
             Ok(prepared)
         }
@@ -910,6 +946,10 @@ impl ShardWriter {
     /// `schema` should carry each field's id under `lance:field_id` in its
     /// field metadata; without them a replayed entry is matched by name, which
     /// a rename loses.
+    ///
+    /// A writer with a memtable is refused with an invalid-input error while
+    /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean, since none of
+    /// its flushes could run.
     #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     pub async fn open(
         object_store: Arc<ObjectStore>,
@@ -939,6 +979,13 @@ impl ShardWriter {
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
     ) -> Result<Self> {
+        // Every memtable flush checks LANCE_MEMORY_OBSERVE, and the flush
+        // handler gives up on an invalid value for good; refuse the writer
+        // before it claims the shard or accepts a single put instead. A
+        // WAL-only writer flushes no memtable.
+        if config.enable_memtable {
+            MemoryObserver::global()?;
+        }
         if !config.enable_memtable && !index_specs.is_empty() {
             return Err(Error::invalid_input(
                 "indexes require enable_memtable = true; \

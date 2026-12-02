@@ -2599,7 +2599,7 @@ async fn test_committing_a_segment_beside_an_unsupported_index_replaces_it() {
     // overlap branch rather than the empty-bitmap shortcut. Set by hand
     // because training it would take 40 MB of the shared pool to sort ten
     // rows - see `dataset_with_an_index_from_a_newer_build`.
-    segment.fragment_bitmap = Some(dataset.fragment_bitmap.as_ref().clone());
+    segment.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
     dataset
         .commit_existing_index_segments("id_idx", "id", vec![segment])
         .await
@@ -2640,7 +2640,7 @@ async fn test_committing_a_segment_on_disjoint_fragments_keeps_the_existing_one(
     // See `dataset_with_an_index_from_a_newer_build` for why nothing here trains.
     let untrained = manifest_index(&dataset, "id_idx").await;
     let mut existing = untrained.clone();
-    existing.fragment_bitmap = Some(dataset.fragment_bitmap.as_ref().clone());
+    existing.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
     dataset
         .apply_commit(
             Transaction::new(
@@ -2669,7 +2669,7 @@ async fn test_committing_a_segment_on_disjoint_fragments_keeps_the_existing_one(
     )
     .await
     .unwrap();
-    let appended = dataset.fragment_bitmap.as_ref() - &covered;
+    let appended = dataset.table_state.fragment_bitmap.as_ref() - &covered;
     assert!(!appended.is_empty());
 
     let mut segment = dataset
@@ -2753,7 +2753,7 @@ async fn test_committing_a_plain_segment_beside_a_covered_unsupported_one_is_rej
     )
     .await
     .unwrap();
-    let appended = dataset.fragment_bitmap.as_ref() - &covered_fragments;
+    let appended = dataset.table_state.fragment_bitmap.as_ref() - &covered_fragments;
     assert!(!appended.is_empty());
 
     let btree_params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
@@ -2898,15 +2898,24 @@ async fn test_a_detached_commit_does_not_erase_an_unsupported_index() {
 /// Both sides therefore have to count the same indices: planning from the
 /// filtered view while the commit carries the complete one makes compaction
 /// fail outright on a dataset holding an index from a newer build.
+///
+/// Every scalar index type is now address-domain (Inverted's migration to
+/// `INVERTED_ROW_ADDR_DOMAIN_VERSION` was the last one), so none of them can
+/// "just follow" a stable-row-id rewrite the way a row-id-domain index once
+/// could: an unreadable instance cannot be opened to remap it, and this
+/// build cannot tell that from metadata alone (its type still reports
+/// `supports_eager_remap`), so the covered group rewrites anyway and the
+/// commit drops the index's coverage of it instead of claiming rows it can
+/// no longer resolve (see `drop_rewritten_fragments`) -- the scanner falls
+/// back to a full scan for those rows rather than compaction being blocked.
 #[tokio::test]
-async fn test_compaction_survives_an_unsupported_index() {
+async fn test_compaction_drops_coverage_of_an_unsupported_index_it_rewrites() {
     let test_dir = tempfile::tempdir().unwrap();
     let test_uri = test_dir.path().to_str().unwrap();
 
-    // A text column alongside `two_column_reader`'s numeric ones: the only
-    // remaining row-id-domain scalar index type (Inverted) requires text;
-    // the others moved to row-address domain and no longer exercise this
-    // test.
+    // A text column alongside `two_column_reader`'s numeric ones: Inverted
+    // requires text, and every other scalar index type exercises this same
+    // drop-coverage path too now that all of them are address-domain.
     fn three_column_reader() -> impl arrow_array::RecordBatchReader + Send + 'static {
         lance_datagen::gen_batch()
             .col("id", array::step::<Int32Type>())
@@ -2925,10 +2934,6 @@ async fn test_compaction_survives_an_unsupported_index() {
         .unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
 
-    // Row-id-domain: its coverage is recalculated (not dropped) across a
-    // rewrite under stable row ids, which is exactly the property this test
-    // checks. The other scalar index types moved to row-address domain and
-    // no longer exercise it.
     let inverted_params = ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted);
     dataset
         .create_index_builder(&["text"], IndexType::Inverted, &inverted_params)
@@ -2956,8 +2961,9 @@ async fn test_compaction_survives_an_unsupported_index() {
         .await
         .unwrap();
 
-    // Without a real rewrite the assertions below hold vacuously: an empty
-    // plan commits nothing and re-reads the manifest it started from.
+    // Both the covered fragments and the uncovered ones rewrite, in separate
+    // groups (coverage was never split): compaction is not blocked by the
+    // unreadable index.
     assert_eq!(metrics.fragments_removed, 4);
     assert_eq!(dataset.get_fragments().len(), 2);
 
@@ -2970,8 +2976,9 @@ async fn test_compaction_survives_an_unsupported_index() {
         .map(|f| f.id() as u32)
         .collect::<RoaringBitmap>();
     assert!(
-        !after.fragment_bitmap.unwrap().is_disjoint(&live),
-        "the surviving index covers only fragments the rewrite deleted"
+        after.fragment_bitmap.unwrap().is_disjoint(&live),
+        "an unreadable address-domain index cannot be remapped eagerly, so its coverage of the \
+         rewritten fragments should have been dropped rather than claimed"
     );
 }
 
@@ -3220,8 +3227,8 @@ async fn test_covering_bits_follow_the_committed_declarations(
     assert_eq!(covering_bits(&dataset), (expected, expected));
     assert_eq!(row_addr_fence(&dataset), stable_row_ids);
     let stored = read_manifest_indexes(
-        &dataset.object_store,
-        &dataset.manifest_location,
+        &dataset.table_state.object_store,
+        &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3284,8 +3291,8 @@ async fn test_commit_existing_index_segments_reads_keys_like_the_manifest(
     }
     committed.unwrap();
     let stored = read_manifest_indexes(
-        &dataset.object_store,
-        &dataset.manifest_location,
+        &dataset.table_state.object_store,
+        &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3351,8 +3358,8 @@ async fn test_commit_existing_index_segments_accepts_one_index_in_both_layouts()
         .unwrap();
 
     let stored = read_manifest_indexes(
-        &dataset.object_store,
-        &dataset.manifest_location,
+        &dataset.table_state.object_store,
+        &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3405,8 +3412,8 @@ async fn test_commit_existing_index_segments_retains_a_sibling_in_the_other_layo
     }
     committed.unwrap();
     let stored = read_manifest_indexes(
-        &dataset.object_store,
-        &dataset.manifest_location,
+        &dataset.table_state.object_store,
+        &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3454,8 +3461,9 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
     assert_eq!(covering_bits(&dataset), (covering, covering));
 
     let reader = dataset
+        .table_state
         .object_store
-        .open(&dataset.manifest_location.path)
+        .open(&dataset.table_state.manifest_location.path)
         .await
         .unwrap();
     let section: lance_table::format::pb::IndexSection =
@@ -3477,8 +3485,8 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
     );
 
     let decoded = read_manifest_indexes(
-        &dataset.object_store,
-        &dataset.manifest_location,
+        &dataset.table_state.object_store,
+        &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3571,8 +3579,8 @@ async fn test_shallow_clone_keeps_the_independent_covering_contract() {
     let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
     assert_eq!(covering_bits(&cloned), (covering, covering));
     let stored = read_manifest_indexes(
-        &cloned.object_store,
-        &cloned.manifest_location,
+        &cloned.table_state.object_store,
+        &cloned.table_state.manifest_location,
         &cloned.manifest,
     )
     .await

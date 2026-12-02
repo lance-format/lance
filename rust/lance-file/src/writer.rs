@@ -82,10 +82,11 @@ pub(crate) fn encode_page_encoding(encoding: &PageEncoding) -> Result<Vec<u8>> {
     let envelope = match encoding {
         PageEncoding::Legacy(layout) => Any::from_msg(layout)?,
         PageEncoding::Structural(layout) => {
-            let layout = lance_encoding::format::pb21::PageLayout::try_from(layout.clone())?;
+            let layout =
+                lance_encoding::format::pb21::PageLayout::try_from(layout.as_ref().clone())?;
             Any::from_msg(&layout)?
         }
-        PageEncoding::Planar(layout) => Any::from_msg(layout)?,
+        PageEncoding::Planar(layout) => Any::from_msg(layout.as_ref())?,
     };
     Ok(envelope.encode_to_vec())
 }
@@ -312,4 +313,4 @@ impl FileWriter {
 
 #[cfg(test)]
 #[path = "writer_tests.rs"]
-mod writer_tests;
+pub(crate) mod writer_tests;

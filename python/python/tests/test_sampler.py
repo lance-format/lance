@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import random
+import subprocess
+import sys
 from collections import Counter
 from itertools import permutations, product
 from pathlib import Path
@@ -51,20 +53,122 @@ def sample_dataset(sample_dataset_path) -> lance.LanceDataset:
     return lance.dataset(sample_dataset_path)
 
 
-def test_consecutive_index_blocks():
+@pytest.fixture
+def preserve_random_state():
+    state = random.getstate()
+    yield
+    random.setstate(state)
+
+
+@pytest.mark.parametrize("randomize", [False, True])
+@pytest.mark.parametrize(
+    "total_rows,world_size,batch_size",
+    [
+        (1000, 4, 250),
+        (23, 4, 3),
+        (24, 4, 3),
+        (5, 4, 2),
+        (10, 3, 2),
+        (2, 4, 10),
+        (0, 4, 0),
+        (0, 4, 2),
+        (5, 1, 2),
+        (4, 2, 1),
+    ],
+)
+def test_consecutive_index_blocks(
+    total_rows, world_size, batch_size, randomize, preserve_random_state
+):
+    seen = set()
+    per_rank = (total_rows + world_size - 1) // world_size
+    for rank in range(world_size):
+        sampler = ShardedFixedBatchSampler(
+            rank=rank,
+            world_size=world_size,
+            total_num_rows=total_rows,
+            batch_size=batch_size,
+            randomize=randomize,
+        )
+        batches = list(sampler)
+        assert len(sampler) == len(batches) == sum(1 for _ in sampler)
+        start = rank * per_rank
+        end = min(start + per_rank, total_rows)
+        expected = (
+            [
+                list(range(i, min(i + batch_size, end)))
+                for i in range(start, end, batch_size)
+            ]
+            if start < end
+            else []
+        )
+        assert sorted(batches) == expected
+        if not randomize:
+            assert batches == expected
+        assert all(
+            isinstance(batch, list) and 0 < len(batch) <= batch_size
+            for batch in batches
+        )
+        rows = [row for batch in batches for row in batch]
+        assert len(rows) == len(set(rows))
+        assert seen.isdisjoint(rows)
+        seen.update(rows)
+    assert seen == set(range(total_rows))
+
+
+@pytest.mark.parametrize(
+    "rank,world_size,batch_size,total_rows,error",
+    [
+        (0, 0, 2, 5, "world_size"),
+        (0, -1, 2, 5, "world_size"),
+        (-1, 4, 2, 5, "rank"),
+        (4, 4, 2, 5, "rank"),
+        (0, 4, 2, -1, "total_num_rows"),
+        (0, 4, 0, 5, "batch_size"),
+        (0, 4, -1, 5, "batch_size"),
+        (0, 4, -1, 0, "batch_size"),
+    ],
+)
+def test_fixed_batch_sampler_invalid_configuration(
+    rank, world_size, batch_size, total_rows, error
+):
+    with pytest.raises(ValueError, match=error):
+        ShardedFixedBatchSampler(
+            rank, world_size, batch_size=batch_size, total_num_rows=total_rows
+        )
+
+
+@pytest.mark.parametrize("randomize", [False, True])
+def test_fixed_batch_sampler_first_batch_is_lazy(
+    monkeypatch, randomize, preserve_random_state
+):
+    row_ranges = []
+
+    def recording_range(*args):
+        result = range(*args)
+        if result.step == 1:
+            row_ranges.append(result)
+        return result
+
+    monkeypatch.setattr("lance.sampler.range", recording_range, raising=False)
     sampler = ShardedFixedBatchSampler(
         rank=0,
-        world_size=TEST_CONFIG["world_size"],
-        total_num_rows=TEST_CONFIG["total_rows"],
-        batch_size=TEST_CONFIG["batch_size"],
+        world_size=1,
+        total_num_rows=1_000_000,
+        batch_size=128,
+        randomize=randomize,
+        seed=42,
     )
-
-    batches = list(sampler)
-    expected_size = TEST_CONFIG["total_rows"] // (
-        TEST_CONFIG["world_size"] * TEST_CONFIG["batch_size"]
-    )
-    assert len(batches) == expected_size
-    assert batches[0] == list(range(TEST_CONFIG["batch_size"]))
+    batches = iter(sampler)
+    assert row_ranges == []
+    first = next(batches)
+    assert len(row_ranges) == 1
+    assert first == list(row_ranges[0])
+    assert len(first) == 128
+    second = next(batches)
+    assert len(row_ranges) == 2
+    assert second == list(row_ranges[1])
+    batches.close()
+    assert len(row_ranges) == 2
 
 
 def _distributed_test_worker(rank, world_size, dataset_path):
@@ -94,7 +198,7 @@ def _distributed_test_worker(rank, world_size, dataset_path):
         dataset = lance.dataset(dataset_path)
         assert len(dataset) == TEST_CONFIG["total_rows"]
 
-        sampler = ShardedBatchSampler(
+        sampler = ShardedFixedBatchSampler(
             rank=rank,
             world_size=world_size,
             total_num_rows=TEST_CONFIG["total_rows"],
@@ -188,27 +292,29 @@ def test_filtered_data_handling(sample_dataset):
     assert all(id_val % 4 == 0 for id_val in all_ids), "Should keep rank 0 shard"
 
 
-def test_randomization_effect():
+@pytest.mark.parametrize("seed", [0, 42])
+@pytest.mark.parametrize("epoch", [0, 1, 2])
+def test_randomization_effect(seed, epoch, preserve_random_state):
     """Verify epoch-based randomization behavior."""
-    # Initialize randomized sampler
-    sampler = ShardedFixedBatchSampler(
-        rank=0,
-        world_size=4,
-        total_num_rows=2000,
-        batch_size=250,
-        randomize=True,
-        seed=42,
-    )
-
-    assert len(list(sampler)) > 1
-
-    # Cross-epoch comparison
-    sampler.set_epoch(1)
-    epoch1 = list(sampler)
-    sampler.set_epoch(2)
-    epoch2 = list(sampler)
-
-    assert epoch1 != epoch2, "Different epochs should produce different orders"
+    for rank in range(4):
+        sampler = ShardedFixedBatchSampler(
+            rank=rank,
+            world_size=4,
+            total_num_rows=101,
+            batch_size=7,
+            randomize=True,
+            seed=seed,
+        )
+        sampler.set_epoch(epoch)
+        assert len(sampler) == sum(1 for _ in sampler)
+        # Reproduce the former eager layout and shuffle to pin seeded batch order.
+        start, end = rank * 26, min((rank + 1) * 26, 101)
+        expected = [list(range(i, min(i + 7, end))) for i in range(start, end, 7)]
+        rng = random.Random(seed + epoch)
+        rng.shuffle(expected)
+        assert list(sampler) == expected
+        assert random.getstate() == rng.getstate()
+        assert list(sampler) == expected
 
 
 @pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
@@ -228,6 +334,55 @@ def test_set_epoch_reshuffles(tmp_path: Path, sampler_cls):
     epoch2 = first_ids()
 
     assert epoch1 != epoch2, "Different epochs should produce different orders"
+
+
+def test_set_epoch_does_not_import_torch():
+    # Only LanceDataset moves the epoch into torch shared memory; a sampler used
+    # on its own must not pull torch in.
+    code = (
+        "import sys; "
+        "from lance.sampler import ShardedBatchSampler, ShardedFragmentSampler; "
+        "[cls(0, 1, randomize=True).set_epoch(1) "
+        "for cls in (ShardedBatchSampler, ShardedFragmentSampler)]; "
+        "assert 'torch' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_sharded_batch_sampler_reads_ranges_on_demand(tmp_path, monkeypatch):
+    ds = lance.write_dataset(
+        pa.table({"id": range(257)}), tmp_path / "data.lance", max_rows_per_file=128
+    )
+    visited = []
+
+    def recording_range(*args):
+        for start in range(*args):
+            visited.append(start)
+            yield start
+
+    monkeypatch.setattr("lance.sampler.range", recording_range, raising=False)
+    sampler = ShardedBatchSampler(rank=1, world_size=2)
+    with sampler(ds, columns=["id"], batch_size=2, batch_readahead=1) as batches:
+        assert next(batches)["id"].to_pylist() == [2, 3]
+        assert 0 < len(visited) < len(range(2, 257, 4))
+
+
+@pytest.mark.parametrize("randomize", [False, True])
+def test_sharded_batch_sampler_unfiltered_order(
+    tmp_path, randomize, preserve_random_state
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(24)}), tmp_path / "data.lance", max_rows_per_file=6
+    )
+    ds.delete("id IN (2, 8)")
+    ids = ds.to_table()["id"].to_pylist()
+    expected = [ids[i : i + 3] for i in range(3, len(ids), 6)]
+    sampler = ShardedBatchSampler(rank=1, world_size=2, randomize=randomize, seed=47)
+    sampler.set_epoch(2)
+    if randomize:
+        random.Random(49).shuffle(expected)
+    with sampler(ds, columns=["id"], batch_size=3) as batches:
+        assert [batch["id"].to_pylist() for batch in batches] == expected
 
 
 @pytest.mark.parametrize("world_size", [3, 4])
@@ -250,6 +405,20 @@ def test_sharded_batch_sampler_filter_no_match(tmp_path: Path, randomize):
     ds = lance.write_dataset(pa.table({"id": range(10)}), tmp_path / "data.lance")
     sampler = ShardedBatchSampler(rank=0, world_size=2, randomize=randomize)
     assert list(sampler(ds, columns=["id"], filter="id > 100")) == []
+
+
+def test_sharded_batch_sampler_filter_keeps_global_rng_without_randomize(
+    tmp_path: Path, preserve_random_state
+):
+    ds = lance.write_dataset(pa.table({"id": range(10)}), tmp_path / "data.lance")
+    sampler = ShardedBatchSampler(rank=0, world_size=1, randomize=False, seed=7)
+
+    random.seed(123)
+    expected = random.Random(123).random()
+    batches = list(sampler(ds, columns=["id"], filter="id >= 0", batch_size=4))
+
+    assert [v for b in batches for v in b["id"].to_pylist()] == list(range(10))
+    assert random.random() == expected
 
 
 @pytest.mark.parametrize("randomize", [False, True])
@@ -490,9 +659,15 @@ def test_maybe_sample_filtered(
 def _patch_small_torch_sampler(monkeypatch, max_takes):
     import lance.torch.data as torch_data
 
-    def sample(dataset, n, columns, batch_size=128, filt=None):
+    def sample(dataset, n, columns, batch_size=128, filt=None, with_row_id=False):
         return maybe_sample(
-            dataset, n, columns, batch_size=batch_size, max_takes=max_takes, filt=filt
+            dataset,
+            n,
+            columns,
+            batch_size=batch_size,
+            max_takes=max_takes,
+            filt=filt,
+            with_row_id=with_row_id,
         )
 
     monkeypatch.setattr(torch_data, "maybe_sample", sample)
@@ -626,6 +801,93 @@ def test_maybe_sample_coalesces_multiple_strata_per_output_batch(
     assert [batch.num_rows for batch in actual] == [6, 7, 4]
     # Three output batches coalesce the eight selected strata into three takes.
     assert dataset.take_sizes == [6, 7, 4]
+
+
+@pytest.mark.parametrize("stable_ids", [False, True])
+@pytest.mark.parametrize(
+    "n,columns,filt",
+    [
+        (2, ["id"], None),
+        (4, {"id": "id + 10"}, None),
+        (7, ["id"], None),
+        (3, ["id"], "id is not null"),
+    ],
+    ids=["uniform", "stratified", "full", "filtered"],
+)
+def test_torch_sampled_row_ids(
+    tmp_path,
+    monkeypatch,
+    preserve_numpy_state,
+    preserve_random_state,
+    stable_ids,
+    n,
+    columns,
+    filt,
+):
+    pytest.importorskip("torch")
+    from lance.torch.data import LanceDataset as TorchDataset
+
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1, None, 3, 4, 5, 6, 7]}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=stable_ids,
+    )
+    ds.delete("id = 1")
+    _patch_small_torch_sampler(monkeypatch, max_takes=3)
+    projection = columns.copy()
+    reference = ds.to_table(columns=projection, filter=filt, with_row_id=True)
+    sample = TorchDataset(
+        ds,
+        batch_size=2,
+        columns=columns,
+        filter=filt,
+        samples=n,
+        with_row_id=True,
+        to_tensor_fn=None,
+        auto_detect_rank=False,
+    )
+    rows = pa.Table.from_batches(list(sample))
+    assert rows.column_names == ["id", "_rowid"]
+    assert rows.num_rows == n
+    assert columns == projection
+    expected_ids = {r["id"]: r["_rowid"] for r in reference.to_pylist()}
+    assert rows["_rowid"].to_pylist() == [
+        expected_ids[v] for v in rows["id"].to_pylist()
+    ]
+
+
+@pytest.mark.parametrize("with_row_id", [False, True])
+def test_filtered_sample_preserves_implicit_row_ids(
+    tmp_path, preserve_random_state, with_row_id
+):
+    ds = lance.write_dataset(
+        pa.table({"value": [0, 1, None, 3, None, 5]}), tmp_path, max_rows_per_file=3
+    )
+    ds.delete("value = 0")
+    ds = lance.dataset(
+        tmp_path,
+        default_scan_options={"include_deleted_rows": True, "with_row_id": True},
+    )
+    batches = maybe_sample(
+        ds, 4, ["value"], filt="value is not null", with_row_id=with_row_id
+    )
+    rows = pa.Table.from_batches(list(batches)).to_pylist()
+    assert rows
+    assert all(row["value"] is not None and row["_rowid"] is not None for row in rows)
+
+
+def test_filtered_sample_with_expression_projection(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": [None, None, 7]}), tmp_path, max_rows_per_file=2
+    )
+    columns = {"id": "coalesce(id, 0)"}
+    filt = "id is not null"
+    assert list(maybe_sample(ds, 0, columns, filt=filt)) == []
+    with pytest.raises(NotImplementedError, match="requires column names"):
+        list(maybe_sample(ds, 2, columns, filt=filt))
+    full = pa.Table.from_batches(list(maybe_sample(ds, 3, columns, filt=filt)))
+    assert full["id"].to_pylist() == [7]
 
 
 def test_torch_dataset_preserves_prefetch_rows_and_rng(

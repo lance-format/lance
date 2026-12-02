@@ -45,6 +45,7 @@ pub mod json;
 pub mod list;
 pub mod memory;
 pub mod scalar;
+pub mod stats;
 pub mod stream;
 pub mod r#struct;
 
@@ -715,11 +716,7 @@ impl RecordBatchExt for RecordBatch {
                 index
             )));
         }
-        fields[index] = Arc::new(Field::new(
-            new_name,
-            fields[index].data_type().clone(),
-            fields[index].is_nullable(),
-        ));
+        fields[index] = Arc::new(fields[index].as_ref().clone().with_name(new_name));
         Self::try_new(
             Arc::new(Schema::new_with_metadata(
                 fields,
@@ -1009,7 +1006,14 @@ fn merge_list_struct_helper<T: OffsetSizeTrait>(
         )
     } else {
         if left_list.offsets().inner() != right_list.offsets().inner() {
-            panic!("Attempt to merge list struct arrays which do not have same offsets");
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Cannot merge list struct arrays with different offsets \
+                 (left: {} rows, {} values; right: {} rows, {} values)",
+                left_list.len(),
+                left_list.values().len(),
+                right_list.len(),
+                right_list.values().len(),
+            )));
         }
         // The lists share offsets, and an entry is valid if either side has it,
         // as for struct rows. Each side's items under its own null entries are
@@ -1038,7 +1042,7 @@ fn merge_list_struct_helper<T: OffsetSizeTrait>(
 }
 
 /// Merge two lists whose items hold structs. Only succeeds if both lists have
-/// the same offsets or one of them is all-null; panics otherwise.
+/// the same offsets or one of them is all-null; returns an error otherwise.
 ///
 /// `left_parent` and `right_parent`, when given, null each side's entries under
 /// its null parent rows before the merge.
@@ -1344,7 +1348,7 @@ fn merge(left_struct_array: &StructArray, right_struct_array: &StructArray) -> R
                         } else {
                             // The struct fields differ, so merge them structurally. merge_list_struct
                             // only succeeds when both lists share offsets or one side is all-null;
-                            // it panics otherwise.
+                            // it returns an error otherwise.
                             let merged_sub_array = merge_list_struct(
                                 left_column,
                                 right_column,
@@ -1632,7 +1636,7 @@ pub trait BufferExt {
 }
 
 fn is_pwr_two(n: u64) -> bool {
-    n & (n - 1) == 0
+    n.is_power_of_two()
 }
 
 impl BufferExt for arrow_buffer::Buffer {
@@ -2055,6 +2059,44 @@ mod tests {
             RecordBatch::try_new(Arc::new(both_schema), vec![Arc::new(both_null_list)]).unwrap();
         let merged = x_batch.merge(&y_null_batch).unwrap();
         assert_eq!(merged, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::different_lengths(vec![1, 1], vec![2, 1])]
+    #[case::same_total_length(vec![1, 1], vec![2, 0])]
+    fn test_merge_list_struct_mismatched_offsets(
+        #[case] left_lengths: Vec<usize>,
+        #[case] right_lengths: Vec<usize>,
+        #[values(false, true)] large: bool,
+    ) {
+        let batch = |name: &str, lengths: &[usize]| {
+            let values = StructArray::from(vec![(
+                Arc::new(Field::new(name, DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![0; lengths.iter().sum()])) as ArrayRef,
+            )]);
+            let field = Arc::new(Field::new("item", values.data_type().clone(), true));
+            let list: ArrayRef = if large {
+                Arc::new(LargeListArray::new(
+                    field,
+                    OffsetBuffer::from_lengths(lengths.iter().copied()),
+                    Arc::new(values),
+                    None,
+                ))
+            } else {
+                Arc::new(ListArray::new(
+                    field,
+                    OffsetBuffer::from_lengths(lengths.iter().copied()),
+                    Arc::new(values),
+                    None,
+                ))
+            };
+            RecordBatch::try_from_iter([("cells", list)]).unwrap()
+        };
+        let error = batch("idx", &left_lengths)
+            .merge(&batch("timestamp", &right_lengths))
+            .unwrap_err();
+        assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+        assert!(error.to_string().contains("different offsets"), "{error}");
     }
 
     #[test]
@@ -3760,5 +3802,53 @@ mod tests {
             panic!("expected an error for non-binary array");
         };
         assert!(error.to_string().contains("Expecting a binary type"));
+    }
+
+    #[test]
+    fn test_rename_column_preserves_field_metadata() {
+        let field_metadata = HashMap::from([
+            (
+                ARROW_EXT_NAME_KEY.to_string(),
+                "example.extension".to_string(),
+            ),
+            (
+                ARROW_EXT_META_KEY.to_string(),
+                "extension metadata".to_string(),
+            ),
+        ]);
+        let schema_metadata =
+            HashMap::from([("schema-key".to_string(), "schema-value".to_string())]);
+        let batch = arrow_array::record_batch!(("old_name", Int32, [1, 2])).unwrap();
+        let field = batch
+            .schema()
+            .field(0)
+            .clone()
+            .with_nullable(false)
+            .with_metadata(field_metadata.clone());
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(
+                vec![field],
+                schema_metadata.clone(),
+            )),
+            batch.columns().to_vec(),
+        )
+        .unwrap();
+
+        let renamed = batch.rename_column(0, "new_name").unwrap();
+        let renamed_field = renamed.schema().field(0).clone();
+
+        assert_eq!(renamed_field.name(), "new_name");
+        assert_eq!(renamed_field.data_type(), &DataType::Int32);
+        assert!(!renamed_field.is_nullable());
+        assert_eq!(renamed_field.metadata(), &field_metadata);
+        assert_eq!(renamed.schema().metadata(), &schema_metadata);
+    }
+
+    #[test]
+    fn test_is_pwr_two_rejects_zero() {
+        assert!(!is_pwr_two(0));
+        assert!(is_pwr_two(1));
+        assert!(is_pwr_two(8));
+        assert!(!is_pwr_two(12));
     }
 }

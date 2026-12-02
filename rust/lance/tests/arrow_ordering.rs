@@ -91,9 +91,10 @@ use arrow_array::types::{
 };
 use arrow_array::{
     Array, ArrayRef, ArrowNativeTypeOp, BinaryArray, BooleanArray, Date32Array, Date64Array,
-    Decimal128Array, Decimal256Array, Float16Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch,
-    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Float16Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
+    LargeStringArray, RecordBatch, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use arrow_ord::ord::make_comparator;
 use arrow_ord::sort::{SortColumn, lexsort_to_indices, sort_to_indices};
@@ -109,8 +110,8 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use futures::TryStreamExt;
 use half::f16;
-use lance_arrow_scalar::ArrowScalar;
-use lance_arrow_stats::StatisticsAccumulator;
+use lance_arrow::scalar::ArrowScalar;
+use lance_arrow::stats::StatisticsAccumulator;
 use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
 use lance_index::scalar::btree::OrderableScalarValue;
 use rstest::rstest;
@@ -584,6 +585,34 @@ fn binary() -> Fixture {
     )
 }
 
+/// Width-2 values whose leading bytes straddle `7F`/`80` and reach `FF`, so a
+/// signed byte comparison would misplace them.
+fn fixed_size_binary() -> Fixture {
+    build(
+        "FixedSizeBinary(2)",
+        vec![
+            ("[00 00]", [0x00_u8, 0x00]),
+            ("[00 01]", [0x00, 0x01]),
+            ("[7F FF]", [0x7F, 0xFF]),
+            ("[80 00]", [0x80, 0x00]),
+            ("[80 00] (duplicate)", [0x80, 0x00]),
+            ("[FF 00]", [0xFF, 0x00]),
+            ("[FF FF]", [0xFF, 0xFF]),
+        ],
+        1,
+        |bytes| bytes.to_vec(),
+        no_nan,
+        |values| {
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.into_iter(), 2)
+                    .unwrap(),
+            )
+        },
+        |array, row| array.as_fixed_size_binary().value(row).to_vec(),
+        None,
+    )
+}
+
 fn int64() -> Fixture {
     build(
         "Int64",
@@ -775,6 +804,7 @@ fn fixtures() -> Vec<Fixture> {
         utf8(),
         large_utf8(),
         binary(),
+        fixed_size_binary(),
         int64(),
         uint64(),
         date32(),

@@ -14,7 +14,6 @@ use arrow_array::{
     Array, ArrayRef, DictionaryArray, Float32Array, StructArray, UInt8Array, UInt32Array,
 };
 use lance_core::datatypes::{BlobKind, BlobV2Layout};
-use object_store::ObjectStoreExt;
 use rstest::rstest;
 
 #[tokio::test]
@@ -91,8 +90,7 @@ async fn test_dictionary_capacity_rejection_preserves_shared_blob_pack() {
     let sidecars = blob_sidecars(store.as_ref(), &data_dir).await;
     assert_eq!(sidecars.len(), 1);
     let payload = store
-        .inner
-        .get(&sidecars[0])
+        .read_object(&sidecars[0])
         .await
         .unwrap()
         .bytes()
@@ -150,8 +148,7 @@ async fn test_durable_blob_puts_share_pack_until_wal_flush() {
     let sidecars = blob_sidecars(store.as_ref(), &data_dir).await;
     assert_eq!(sidecars.len(), 1, "both puts must share one packed object");
     let payload = store
-        .inner
-        .get(&sidecars[0])
+        .read_object(&sidecars[0])
         .await
         .unwrap()
         .bytes()
@@ -500,8 +497,7 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush() {
         }
 
         let first_wal = store
-            .inner
-            .head(&writer.wal_flusher.wal_appender().wal_entry_path(1))
+            .stat(&writer.wal_flusher.wal_appender().wal_entry_path(1))
             .await
             .unwrap();
         assert!(first_wal.size < 128 * 1024);
@@ -772,4 +768,74 @@ async fn test_blob_descriptor_filter_on_fresh_vector_scan() {
         .unwrap();
     assert_eq!(vector.try_into_batch().await.unwrap().num_rows(), 1);
     writer.close().await.unwrap();
+}
+
+/// Round-trip `batch` through Arrow IPC, the way a writer service receives it:
+/// the decoded columns all share the one allocation holding the message body.
+fn ipc_round_trip(batch: &RecordBatch) -> RecordBatch {
+    let mut bytes = Vec::new();
+    {
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+        writer.write(batch).unwrap();
+        writer.finish().unwrap();
+    }
+    let mut reader =
+        arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+    reader.next().unwrap().unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_blob_payloads_are_not_retained_through_passed_through_columns(
+    #[values(false, true)] durable_write: bool,
+) {
+    const ROWS: usize = 64;
+    const PAYLOAD: usize = 64 * 1024;
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let blobs = (0..ROWS)
+        .map(|i| BlobTestValue::Bytes(vec![i as u8; PAYLOAD]))
+        .collect::<Vec<_>>();
+    let batch = ipc_round_trip(&create_blob_v2_batch(0, &blobs));
+    let input_bytes = batch.get_array_memory_size();
+    assert!(input_bytes >= ROWS * PAYLOAD);
+    let expected_ids = batch["id"].clone();
+    let expected_vectors = batch["vector"].clone();
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        ShardWriterConfig {
+            shard_id: Uuid::new_v4(),
+            durable_write,
+            ..Default::default()
+        },
+        batch.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    writer.put(vec![batch]).await.unwrap();
+
+    // The memtable keeps ids, vectors and descriptors: a few KiB, not the
+    // 4 MiB of payloads the passed-through columns used to pin.
+    let retained = writer.memory().retained_bytes();
+    assert!(
+        retained < ROWS * PAYLOAD / 16,
+        "memtable retains {retained} bytes for {input_bytes} bytes of input"
+    );
+
+    let scanned = writer.scan().await.unwrap().try_into_batch().await.unwrap();
+    assert_eq!(scanned["id"].as_ref(), expected_ids.as_ref());
+    assert_eq!(scanned["vector"].as_ref(), expected_vectors.as_ref());
+    writer.close().await.unwrap();
+}
+
+#[test]
+fn test_batches_without_replaced_columns_are_not_copied() {
+    let batch = ipc_round_trip(&create_blob_v2_batch(0, &[BlobTestValue::Null]));
+    let prepared = own_passed_through_columns(&batch, batch.clone()).unwrap();
+    for (before, after) in batch.columns().iter().zip(prepared.columns()) {
+        assert!(Arc::ptr_eq(before, after));
+    }
 }

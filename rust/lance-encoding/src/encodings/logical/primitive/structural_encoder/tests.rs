@@ -21,8 +21,10 @@ use prost::Message;
 use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
 use crate::compression::DefaultDecompressionStrategy;
+#[cfg(feature = "bitpacking")]
+use crate::compression::{BlockCompressor, CompressionStrategy, try_bitpacking_block};
 use crate::constants::{
-    COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY,
+    AXIS_DELTA_META_KEY, COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY,
     DICT_SIZE_RATIO_META_KEY, DICT_VALUES_COMPRESSION_LEVEL_META_KEY,
     DICT_VALUES_COMPRESSION_META_KEY, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
 };
@@ -38,6 +40,16 @@ use crate::testing::{
     TestCases, TestEncoding, check_round_trip_encoding_of_data,
     check_round_trip_encoding_of_data_with_expected,
 };
+#[cfg(feature = "bitpacking")]
+use crate::{
+    encodings::{
+        logical::primitive::{fullzip::PerValueCompressor, miniblock::MiniBlockCompressor},
+        physical::value::ValueEncoder,
+    },
+    repdef::{DefinitionInterpretation, SerializedRepDefs},
+};
+#[cfg(feature = "bitpacking")]
+use lance_core::{Result, datatypes::Field};
 
 use super::{DictionaryEncodingPolicy, MiniblockChunkSize, PrimitiveStructuralEncoder};
 
@@ -870,7 +882,7 @@ async fn test_tensor_per_value_compression(
         (COMPRESSION_META_KEY.to_string(), compression.to_string()),
         (COMPRESSION_LEVEL_META_KEY.to_string(), "3".to_string()),
         // Exercise the configured codec independently of automatic selection.
-        ("lance-encoding:axis-delta".to_string(), "off".to_string()),
+        (AXIS_DELTA_META_KEY.to_string(), "off".to_string()),
     ]);
     let field = arrow_schema::Field::new("tensor", array.data_type().clone(), true)
         .with_metadata(metadata.clone());
@@ -938,6 +950,7 @@ fn test_planar_vector_dictionary_rejects_unhelpful_candidates(
             &field,
             DictionaryEncodingPolicy::Planar,
             rows as u64,
+            &mut None,
         )
         .unwrap()
         .is_none()
@@ -1195,6 +1208,7 @@ fn test_should_not_dictionary_encode_unsupported_bits() {
 #[rstest::rstest]
 #[case::legacy_u16(DictionaryEncodingPolicy::LegacyU16)]
 #[case::legacy_u32(DictionaryEncodingPolicy::LegacyU32)]
+#[case::bounded_u32(DictionaryEncodingPolicy::BoundedU32)]
 #[case::planar(DictionaryEncodingPolicy::Planar)]
 fn test_should_not_dictionary_encode_near_unique_sample(#[case] policy: DictionaryEncodingPolicy) {
     use crate::constants::DICT_SIZE_RATIO_META_KEY;
@@ -1253,6 +1267,110 @@ fn test_planar_dictionary_probe_preserves_budgets(#[case] divisor: u64, #[case] 
 }
 
 #[test]
+fn bounded_dictionary_rechecks_interleaved_values_with_original_limits() {
+    use crate::constants::DICT_MAX_SIZE_META_KEY;
+
+    let rows = 65_536;
+    let distinct = 997;
+    let data = create_test_fixed_data_block(rows, distinct, 64);
+    let metadata = HashMap::from([(DICT_DIVISOR_META_KEY.to_string(), "32".to_string())]);
+    let arrow = ArrowField::new("edge", DataType::Float64, false).with_metadata(metadata.clone());
+    let field = lance_core::datatypes::Field::try_from(&arrow).unwrap();
+    assert!(
+        PrimitiveStructuralEncoder::should_dictionary_encode(
+            &data,
+            &field,
+            DictionaryEncodingPolicy::LegacyU32
+        )
+        .is_none()
+    );
+    let mut permit = None;
+    let (indices, items) = PrimitiveStructuralEncoder::try_dictionary_encode(
+        &data,
+        &field,
+        DictionaryEncodingPolicy::BoundedU32,
+        rows,
+        &mut permit,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(permit.is_some());
+    assert_eq!(items.num_values(), distinct);
+    let (DataBlock::FixedWidth(indices), DataBlock::FixedWidth(items)) = (indices, items) else {
+        panic!("expected 2.2 scalar dictionary buffers")
+    };
+    let indices = indices.data.borrow_to_typed_slice::<i32>();
+    let items = items.data.borrow_to_typed_slice::<u64>();
+    assert_eq!(indices.len(), rows as usize);
+    for (row, &index) in indices.iter().enumerate() {
+        assert_eq!(items[index as usize], row as u64 % distinct);
+    }
+    drop(permit);
+
+    let mut metadata = metadata;
+    metadata.insert(
+        DICT_MAX_SIZE_META_KEY.to_string(),
+        ((distinct - 1) * 8).to_string(),
+    );
+    let arrow = arrow.with_metadata(metadata);
+    let field = lance_core::datatypes::Field::try_from(&arrow).unwrap();
+    let mut permit = None;
+    assert!(
+        PrimitiveStructuralEncoder::try_dictionary_encode(
+            &data,
+            &field,
+            DictionaryEncodingPolicy::BoundedU32,
+            rows,
+            &mut permit
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        permit.is_none(),
+        "unsuccessful construction must release its slot"
+    );
+}
+
+#[test]
+fn bounded_dictionary_aborts_on_deceptive_short_string_runs() {
+    let data = create_sorted_variable_width_block(200_002, 100_001);
+    let arrow = ArrowField::new("strings", DataType::Utf8, false);
+    let field = lance_core::datatypes::Field::try_from(&arrow).unwrap();
+    let budget = PrimitiveStructuralEncoder::should_dictionary_encode(
+        &data,
+        &field,
+        DictionaryEncodingPolicy::BoundedU32,
+    )
+    .expect("short repeated runs should reach the bounded probe");
+    assert!(budget.probe_permit.is_some());
+    assert_eq!(budget.max_dict_entries, 16_384);
+    assert_eq!(budget.max_dict_bytes, 512 * 1024);
+    assert!(
+        dictionary_encode(
+            &data,
+            budget.max_dict_entries,
+            budget.max_encoded_size,
+            budget.max_dict_bytes
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn bounded_dictionary_limits_simultaneous_builders_and_recovers_slots() {
+    use super::{DictProbePermit, MAX_ACTIVE_DICT_PROBES};
+    use std::sync::atomic::AtomicUsize;
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    let mut held: Vec<_> = (0..MAX_ACTIVE_DICT_PROBES)
+        .map(|_| DictProbePermit::acquire(&ACTIVE).unwrap())
+        .collect();
+    assert!(DictProbePermit::acquire(&ACTIVE).is_none());
+    held.pop();
+    assert!(DictProbePermit::acquire(&ACTIVE).is_some());
+}
+
+#[test]
 fn test_v2_1_miniblock_serializes_log_num_values_15() {
     let miniblocks = MiniBlockCompressed {
         data: vec![LanceBuffer::from(vec![1_u8; 16])],
@@ -1283,6 +1401,103 @@ fn test_v2_1_miniblock_serializes_log_num_values_15() {
         chunk_metadata[0] & 0x0F,
         15,
         "V2.1 metadata should use all 4 bits for log_num_values"
+    );
+}
+
+#[cfg(feature = "bitpacking")]
+#[rstest::rstest]
+#[case::level_count(true, 49_150)]
+#[case::level_buffer_bytes(false, 16_384)]
+fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
+    #[case] compressed_levels: bool,
+    #[case] first_chunk_levels: u16,
+) {
+    // The raw case overflows only the level buffer length. The bitpacked case
+    // has small buffers but more levels than the count field can hold.
+    #[derive(Debug)]
+    struct Strategy(bool);
+    impl CompressionStrategy for Strategy {
+        fn minichunk_size(&self, _field: &Field) -> Result<Option<u64>> {
+            Ok(Some(256 * 1024))
+        }
+
+        fn create_block_compressor(
+            &self,
+            _field: &Field,
+            data: &DataBlock,
+        ) -> Result<Box<dyn BlockCompressor>> {
+            Ok(if self.0 {
+                try_bitpacking_block(data).unwrap()
+            } else {
+                Box::new(ValueEncoder::default())
+            })
+        }
+
+        fn create_per_value(
+            &self,
+            _field: &Field,
+            _data: &DataBlock,
+        ) -> Result<Box<dyn PerValueCompressor>> {
+            Ok(Box::new(ValueEncoder::default()))
+        }
+
+        fn create_miniblock_compressor(
+            &self,
+            _field: &Field,
+            _data: &DataBlock,
+        ) -> Result<Box<dyn MiniBlockCompressor>> {
+            Ok(Box::new(ValueEncoder::default()))
+        }
+    }
+
+    let num_values = 32_769;
+    let data = DataBlock::FixedWidth(FixedWidthDataBlock {
+        data: LanceBuffer::reinterpret_vec((0..num_values).collect::<Vec<u64>>()),
+        bits_per_value: 64,
+        num_values,
+        block_info: BlockInfo::new(),
+    });
+    let (rep, def, layers) = if compressed_levels {
+        // One visible list item followed by two empty lists. A count of
+        // 32,768 values needs 98,302 levels in the first chunk.
+        (
+            Some(vec![1; 3 * num_values as usize]),
+            [0, 1, 1].repeat(num_values as usize),
+            vec![
+                DefinitionInterpretation::AllValidItem,
+                DefinitionInterpretation::EmptyableList,
+            ],
+        )
+    } else {
+        (
+            None,
+            (0..num_values).map(|i| (i % 2) as u16).collect::<Vec<_>>(),
+            vec![DefinitionInterpretation::NullableItem],
+        )
+    };
+    let num_rows = def.len() as u64;
+    let repdef = SerializedRepDefs::new(rep, Some(def), layers);
+    let field = Field::new_arrow("value", DataType::UInt64, true).unwrap();
+    let encoded = PrimitiveStructuralEncoder::encode_miniblock(
+        0,
+        &field,
+        &Strategy(compressed_levels),
+        data,
+        repdef,
+        0,
+        None,
+        num_rows,
+        MiniblockChunkSize::U32,
+    )
+    .unwrap();
+    let words = encoded.data[0].borrow_to_typed_slice::<u32>();
+    assert_eq!(
+        words.iter().map(|word| word & 15).collect::<Vec<_>>(),
+        [14, 14, 0]
+    );
+    assert_eq!(
+        u16::from_le_bytes(encoded.data[1][..2].try_into().unwrap()),
+        first_chunk_levels
     );
 }
 
@@ -1353,7 +1568,7 @@ fn variable_offset_test_array(lengths: &[usize], num_rows: usize) -> ArrayRef {
 
 fn miniblock_layout(page: &crate::encoder::EncodedPage) -> metadata::MiniBlockLayout {
     let layout = match &page.description {
-        PageEncoding::Structural(layout) => layout.clone(),
+        PageEncoding::Structural(layout) => layout.as_ref().clone(),
         PageEncoding::Planar(layout) => layout.dense_execution_layout().unwrap(),
         _ => panic!("expected structural page encoding"),
     };
@@ -1518,7 +1733,7 @@ async fn test_v2_3_generic_offsets_preserve_legacy_and_take_io() {
     ));
     assert!(matches!(
         variable_offset_compression(&v2_3),
-        Compression::Delta(_)
+        Compression::MonotonicDelta(_)
     ));
     assert!(variable_value_wire_bytes(&v2_3) < variable_value_wire_bytes(&v2_2));
     assert_eq!(miniblock_layout(&v2_2).num_buffers, 1);
@@ -2167,11 +2382,11 @@ async fn test_axis_delta_per_value_compression(
             "lance-encoding:structural-encoding".to_string(),
             structure.to_string(),
         ),
-        ("lance-encoding:axis-delta".to_string(), mode.to_string()),
+        (AXIS_DELTA_META_KEY.to_string(), mode.to_string()),
         (COMPRESSION_META_KEY.to_string(), compression.to_string()),
     ]);
     if mode == "default" {
-        metadata.remove("lance-encoding:axis-delta");
+        metadata.remove(AXIS_DELTA_META_KEY);
     }
     metadata.insert(
         "ARROW:extension:name".into(),
@@ -2303,7 +2518,7 @@ async fn test_default_axis_delta_preserves_other_encodings(
         // or the tensor is unsupported. Stable writers already use raw storage.
         metadata.remove(COMPRESSION_META_KEY);
     }
-    metadata.insert("lance-encoding:axis-delta".into(), "off".into());
+    metadata.insert(AXIS_DELTA_META_KEY.into(), "off".into());
     let field =
         arrow_schema::Field::new("value", array.data_type().clone(), false).with_metadata(metadata);
     let disabled = encode_first_page(field, array, version).await;
