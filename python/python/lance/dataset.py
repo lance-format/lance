@@ -122,6 +122,8 @@ if TYPE_CHECKING:
     from .commit import CommitLock
     from .lance.indices import (
         IndexDescription,
+        IndexLabelStatistics,
+        IndexNGramStatistics,
         IndexScanStatistics,
         IndexTermStatistics,
     )
@@ -563,9 +565,9 @@ class LanceDataset(pa.dataset.Dataset):
         each coverage total. Set ``resolve_data_file_sizes=True`` to issue HEAD
         requests for sizes missing from the manifest.
 
-        Set ``include_scalar_stats=True`` to read native scalar lookup files,
-        summaries, and footers. Set ``include_fts_stats=True`` to read document
-        footers, token dictionaries, and posting length metadata for physical
+        Set ``include_scalar_stats=True`` to read scalar lookup files, summaries,
+        footers, and projected key dictionaries. Set ``include_fts_stats=True``
+        to read document footers, token dictionaries, and posting lengths for
         FTS corpus statistics. These flags preserve the default coverage
         inspection. Stored entries may refer to stale or deleted rows.
 
@@ -650,6 +652,42 @@ class LanceDataset(pa.dataset.Dataset):
         ``KeyError``. An index of another family raises ``ValueError``.
         """
         return self._ds.index_term_statistics(index_name, terms)
+
+    def index_label_statistics(
+        self, index_name: str, labels: Sequence[Any]
+    ) -> list[IndexLabelStatistics]:
+        """Measure postings for typed, non-null keys in a native LabelList index.
+
+        Cold lookups can read the entire label dictionary and matching postings.
+        Warm lookups can reuse the dictionary. Repeated keys share I/O and
+        results preserve input order. Counts include stale and deleted entries.
+        Serialized bitmap lengths exclude file metadata and shared page overhead.
+        An absent index raises ``KeyError``. An invalid key or family raises
+        ``ValueError``.
+
+        Examples
+        --------
+        >>> dataset.index_label_statistics("tags_idx", ["red"])  # doctest: +SKIP
+        """
+        return self._ds.index_label_statistics(index_name, labels)
+
+    def index_ngram_statistics(
+        self, index_name: str, ngrams: Sequence[str]
+    ) -> list[IndexNGramStatistics]:
+        """Measure postings for exact trigram keys in a native NGram index.
+
+        Use three ASCII lowercase letters or digits per key. A cold lookup can
+        read the token dictionary and matching postings. Warm lookups can reuse
+        the dictionary. Counts and byte lengths describe original stored
+        postings. Repeated keys share I/O and results preserve input order.
+        An absent index raises ``KeyError``. An invalid key or family raises
+        ``ValueError``.
+
+        Examples
+        --------
+        >>> dataset.index_ngram_statistics("text_idx", ["abc"])  # doctest: +SKIP
+        """
+        return self._ds.index_ngram_statistics(index_name, ngrams)
 
     def index_statistics(self, index_name: str) -> Dict[str, Any]:
         warnings.warn(
