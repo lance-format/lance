@@ -66,6 +66,7 @@ pub use physical::{
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IndexScanStatisticsOptions {
     include_segment_stats: bool,
+    include_partition_bytes: bool,
     resolve_data_file_sizes: bool,
     include_scalar_stats: bool,
     include_fts_stats: bool,
@@ -80,6 +81,15 @@ impl IndexScanStatisticsOptions {
     /// The layout occupies space proportional to the sum of their partition counts.
     pub fn with_segment_stats(mut self, include_segment_stats: bool) -> Self {
         self.include_segment_stats = include_segment_stats;
+        self
+    }
+
+    /// Include exact IVF partition payload bytes where the file layout permits.
+    ///
+    /// Requires [Self::with_segment_stats] to be enabled. Only metadata is
+    /// used to determine the encoded byte ranges.
+    pub fn with_partition_bytes(mut self, include_partition_bytes: bool) -> Self {
+        self.include_partition_bytes = include_partition_bytes;
         self
     }
 
@@ -235,6 +245,10 @@ pub struct IndexScanIvfStatistics {
     pub num_partitions: u64,
     /// Stored vector entries per partition in partition-ID order.
     pub partition_entry_counts: Vec<u64>,
+    /// Encoded payload bytes per partition, in the same order as
+    /// [Self::partition_entry_counts]. Absent unless requested and every
+    /// required payload range can be attributed. File-wide metadata is excluded.
+    pub partition_bytes: Option<Vec<u64>>,
 }
 
 impl Dataset {
@@ -254,6 +268,8 @@ impl Dataset {
     /// auxiliary files described by their options and preserve coverage semantics.
     /// [IndexScanStatisticsOptions::with_hnsw_stats] independently permits
     /// reading the root graph index file's metadata.
+    /// Use [IndexScanStatisticsOptions::with_partition_bytes] with segment
+    /// statistics to include exact IVF payload sizes where available.
     /// JSON details include `target_index_type` and, when recorded,
     /// `target_index_version` for each resolved wrapper.
     ///
@@ -265,7 +281,12 @@ impl Dataset {
     ///
     /// async fn inspect(dataset: &Dataset, name: &str) -> Result<IndexScanStatistics> {
     ///     dataset
-    ///         .index_scan_statistics(name, IndexScanStatisticsOptions::default())
+    ///         .index_scan_statistics(
+    ///             name,
+    ///             IndexScanStatisticsOptions::default()
+    ///                 .with_segment_stats(true)
+    ///                 .with_partition_bytes(true),
+    ///         )
     ///         .await
     /// }
     /// ```
@@ -309,6 +330,11 @@ impl Dataset {
         names: &[&str],
         options: IndexScanStatisticsOptions,
     ) -> Result<Vec<IndexScanStatistics>> {
+        if options.include_partition_bytes && !options.include_segment_stats {
+            return Err(Error::invalid_input(
+                "include_partition_bytes requires include_segment_stats",
+            ));
+        }
         if names.is_empty() {
             return Ok(Vec::new());
         }
@@ -424,6 +450,7 @@ impl Dataset {
                         .map(|query| (*stored, *query))
                 }),
                 &mut legacy_vector_coverage,
+                options.include_partition_bytes,
             )
             .await?
         } else {
@@ -1024,6 +1051,7 @@ async fn inspect_ivf<'a>(
     name: &str,
     metadata: impl Iterator<Item = (&'a IndexMetadata, &'a IndexMetadata)>,
     legacy_vector_coverage: &mut HashMap<Uuid, Option<RoaringBitmap>>,
+    include_partition_bytes: bool,
 ) -> Result<HashMap<Uuid, IndexScanIvfStatistics>> {
     let mut layouts = HashMap::with_capacity(metadata.size_hint().0);
     for (stored, query) in metadata {
@@ -1083,12 +1111,23 @@ async fn inspect_ivf<'a>(
                         ))
                     })
                 })?;
+        let partition_bytes = if include_partition_bytes {
+            handle.ivf_partition_payload_bytes().map_err(|error| {
+                Error::index(format!(
+                    "snapshot {}, index '{name}', segment {}: {error}",
+                    dataset.manifest.version, stored.uuid
+                ))
+            })?
+        } else {
+            None
+        };
         layouts.insert(
             stored.uuid,
             IndexScanIvfStatistics {
                 indexed_vector_entries,
                 num_partitions: partition_entry_counts.len() as u64,
                 partition_entry_counts,
+                partition_bytes,
             },
         );
     }

@@ -1007,7 +1007,7 @@ struct PyIndexScanHnswPartitionStatistics {
     max_level: Option<u64>,
 }
 
-/// Stored vector entry counts in partition-ID order.
+/// Stored vector entry counts and optional encoded bytes in partition-ID order.
 #[pyclass(
     name = "IndexScanIvfStatistics",
     module = "lance.indices",
@@ -1020,6 +1020,7 @@ struct PyIndexScanIvfStatistics {
     indexed_vector_entries: u64,
     num_partitions: u64,
     partition_entry_counts: Vec<u64>,
+    partition_bytes: Option<Vec<u64>>,
 }
 
 impl From<IndexScanIvfStatistics> for PyIndexScanIvfStatistics {
@@ -1028,6 +1029,7 @@ impl From<IndexScanIvfStatistics> for PyIndexScanIvfStatistics {
             indexed_vector_entries: layout.indexed_vector_entries,
             num_partitions: layout.num_partitions,
             partition_entry_counts: layout.partition_entry_counts,
+            partition_bytes: layout.partition_bytes,
         }
     }
 }
