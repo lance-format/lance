@@ -1589,7 +1589,9 @@ def test_v15_update_with_row_address_fts_covering(
     verify(None, value)
     # Restore the old writer's post-update version, where the moved fragment
     # can still be listed as covered by the original postings.
-    restored = lance.dataset(case.path, version=updated_version, session=lance.Session())
+    restored = lance.dataset(
+        case.path, version=updated_version, session=lance.Session()
+    )
     restored.restore()
     verify(None, value)
     restored.optimize.optimize_indices(index_names=["text_idx"])
