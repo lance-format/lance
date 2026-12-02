@@ -578,7 +578,7 @@ async fn generic_offsets_are_gated_by_file_version(
             continue;
         }
         let normalized = match &page.encoding {
-            lance_encoding::decoder::PageEncoding::Structural(l) => l.clone(),
+            lance_encoding::decoder::PageEncoding::Structural(l) => l.as_ref().clone(),
             lance_encoding::decoder::PageEncoding::Planar(l) => l.dense_execution_layout().unwrap(),
             _ => panic!("expected structural page"),
         };

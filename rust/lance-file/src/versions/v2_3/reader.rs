@@ -374,7 +374,7 @@ pub fn decode_column(
                 column_index,
                 page_index,
                 page,
-                lance_encoding::decoder::PageEncoding::Planar(layout),
+                lance_encoding::decoder::PageEncoding::from(layout),
             )
         })
         .collect::<Result<Vec<_>>>()?;

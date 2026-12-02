@@ -2412,7 +2412,7 @@ mod tests {
             .map(|page_index| PageInfo {
                 num_rows: ROWS_PER_PAGE,
                 priority: page_index * ROWS_PER_PAGE,
-                encoding: PageEncoding::Structural(metadata::PageLayout {
+                encoding: PageEncoding::from(metadata::PageLayout {
                     layout: Some(metadata::page_layout::Layout::ConstantLayout(
                         metadata::ConstantLayout {
                             layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],

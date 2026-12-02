@@ -191,7 +191,7 @@ fn planar_fixture(
     codec: pb23::value_plane::Codec,
     buffers: Vec<Vec<u8>>,
 ) -> Bytes {
-    let page = PageEncoding::Planar(pb23::PlanarLayout {
+    let page = PageEncoding::from(pb23::PlanarLayout {
         structure: Some(pb23::StructuralPlane {
             codec: Some(structure),
         }),
@@ -1038,7 +1038,7 @@ async fn stable_wire_fixed_size_lists(
             buffers
         })
         .collect::<Vec<_>>();
-    let page = PageEncoding::Structural(metadata::PageLayout {
+    let page = PageEncoding::from(metadata::PageLayout {
         layout: Some(Layout::MiniBlockLayout(metadata::MiniBlockLayout {
             value_compression: Some(rows.encoding(if compressed {
                 bitpacking()
