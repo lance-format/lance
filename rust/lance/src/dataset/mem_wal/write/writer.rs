@@ -8,9 +8,9 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::Schema as ArrowSchema;
-use lance_arrow::deepcopy::deep_copy_array_sliced;
+use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_schema::{DataType, Schema as ArrowSchema};
+use lance_arrow::deepcopy::{deep_copy_array, deep_copy_array_sliced};
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
 use lance_core::{Error, Result};
@@ -149,42 +149,78 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
     }));
 }
 
-/// Copy the columns Blob v2 preparation passed through into allocations of
-/// their own, whenever preparation replaced some other column.
+/// Give every column of a prepared batch allocations of its own, whenever Blob
+/// v2 preparation replaced any column.
 ///
-/// A batch decoded from Arrow IPC keeps all its columns in one allocation.
-/// Preparation writes the Blob v2 payloads out and replaces that column with
-/// descriptors, but the columns it passes through still point into the input
-/// allocation, so the memtable would keep every payload byte alive until it
-/// is flushed. `BatchStore::retained_bytes` counts that correctly, which makes
-/// the memtable hit `max_unflushed_memtable_bytes` while holding a small
-/// fraction of that in rows. Copying only the passed-through columns costs
-/// about what the memtable keeps, and nothing for batches without Blob v2
-/// payloads, where no column is replaced.
-fn own_passed_through_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
-    let passed_through = |(before, after): (&ArrayRef, &ArrayRef)| Arc::ptr_eq(before, after);
-    if input.num_columns() != prepared.num_columns()
-        || input
+/// Arrow buffers are reference-counted views, and their memory is freed only
+/// when no view into it remains. A batch decoded from Arrow IPC keeps all of
+/// its columns in one allocation; a batch imported through the C data
+/// interface keeps every buffer alive through one shared owner. Preparation
+/// writes the Blob v2 payloads out and drops them from the batch, but the
+/// columns it keeps (passed through, or reused as children of a struct or list
+/// it rebuilds) still hold that memory, so the memtable would keep every
+/// payload byte alive until it is flushed. `BatchStore::retained_bytes` counts
+/// that correctly, which makes the memtable hit `max_unflushed_memtable_bytes`
+/// while holding a small fraction of that in rows.
+///
+/// Which buffers share memory cannot be read off their addresses: imported
+/// buffers each report their own pointer while sharing one owner. So once
+/// preparation replaced anything, every column is copied. The copy costs about
+/// the bytes the memtable keeps. Batches whose columns all pass through
+/// unchanged, which is every batch of a table without Blob v2 fields, keep
+/// nothing they would not keep anyway and are not copied.
+fn own_prepared_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
+    let unchanged = input.num_columns() == prepared.num_columns()
+        && input
             .columns()
             .iter()
             .zip(prepared.columns())
-            .all(passed_through)
-    {
+            .all(|(before, after)| Arc::ptr_eq(before, after));
+    if unchanged {
         return Ok(prepared);
     }
-    let columns = input
+    let columns = prepared
         .columns()
         .iter()
-        .zip(prepared.columns())
-        .map(|pair| {
-            if passed_through(pair) {
-                deep_copy_array_sliced(pair.1.as_ref())
-            } else {
-                pair.1.clone()
-            }
-        })
+        .map(|column| own_array(column.as_ref()))
         .collect::<Vec<_>>();
     Ok(RecordBatch::try_new(prepared.schema(), columns)?)
+}
+
+/// Copy `array` into allocations of its own, holding only its own rows.
+///
+/// `deep_copy_array_sliced` copies the array's rows, children included,
+/// through `MutableArrayData`, which reuses the data buffers of view arrays and
+/// the values of dictionaries as they are. Arrays containing either get every
+/// buffer of the compacted copy copied again.
+fn own_array(array: &dyn Array) -> ArrayRef {
+    let copied = deep_copy_array_sliced(array);
+    if shares_buffers_when_sliced(array.data_type()) {
+        deep_copy_array(copied.as_ref())
+    } else {
+        copied
+    }
+}
+
+/// Whether `MutableArrayData` can hand back buffers of the source for this type.
+fn shares_buffers_when_sliced(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8View | DataType::BinaryView | DataType::Dictionary(..) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => shares_buffers_when_sliced(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| shares_buffers_when_sliced(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| shares_buffers_when_sliced(field.data_type())),
+        DataType::RunEndEncoded(_, values) => shares_buffers_when_sliced(values.data_type()),
+        _ => false,
+    }
 }
 
 /// The bytes a MemTable-mode writer holds, for the memory gauges.
@@ -474,7 +510,7 @@ impl SharedWriterState {
                 let mut prepared = Vec::with_capacity(batches.len());
                 for batch in batches {
                     let output = preprocessor.preprocess_batch(&batch).await?;
-                    prepared.push(own_passed_through_columns(&batch, output)?);
+                    prepared.push(own_prepared_columns(&batch, output)?);
                 }
                 preprocessor.finish().await?;
                 Ok(prepared)
@@ -502,7 +538,7 @@ impl SharedWriterState {
             let mut prepared = Vec::with_capacity(batches.len());
             for batch in batches {
                 let output = preprocessor.preprocess_batch(&batch).await?;
-                prepared.push(own_passed_through_columns(&batch, output)?);
+                prepared.push(own_prepared_columns(&batch, output)?);
             }
             Ok(prepared)
         }

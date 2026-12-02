@@ -834,8 +834,108 @@ async fn test_blob_payloads_are_not_retained_through_passed_through_columns(
 #[test]
 fn test_batches_without_replaced_columns_are_not_copied() {
     let batch = ipc_round_trip(&create_blob_v2_batch(0, &[BlobTestValue::Null]));
-    let prepared = own_passed_through_columns(&batch, batch.clone()).unwrap();
+    let prepared = own_prepared_columns(&batch, batch.clone()).unwrap();
     for (before, after) in batch.columns().iter().zip(prepared.columns()) {
         assert!(Arc::ptr_eq(before, after));
+    }
+}
+
+/// Largest allocation any buffer reachable from `data` keeps alive.
+fn largest_allocation(data: &arrow::array::ArrayData) -> usize {
+    let own = data
+        .buffers()
+        .iter()
+        .chain(data.nulls().map(|nulls| nulls.buffer()))
+        .map(|buffer| buffer.capacity().max(buffer.len()))
+        .max()
+        .unwrap_or(0);
+    data.child_data()
+        .iter()
+        .map(largest_allocation)
+        .fold(own, usize::max)
+}
+
+/// Columns that preparation passes through, view-type columns (also nested), and the
+/// non-blob children of a struct it rebuilds must all stop pointing into the
+/// input allocation once any column is replaced.
+#[test]
+fn test_replaced_batches_own_every_column() {
+    use arrow_array::{BinaryArray, Int32Array, StringViewArray};
+    const ROWS: usize = 16;
+    const PAYLOAD: usize = 64 * 1024;
+    let payload = BinaryArray::from_iter_values((0..ROWS).map(|i| vec![i as u8; PAYLOAD]));
+    let note = StringViewArray::from_iter_values(
+        (0..ROWS).map(|i| format!("a note long enough to leave the view {i}")),
+    );
+    let meta = StructArray::from(vec![
+        (
+            Arc::new(arrow_schema::Field::new(
+                "note",
+                arrow_schema::DataType::Utf8View,
+                false,
+            )),
+            Arc::new(note) as ArrayRef,
+        ),
+        (
+            Arc::new(arrow_schema::Field::new(
+                "payload",
+                arrow_schema::DataType::Binary,
+                false,
+            )),
+            Arc::new(payload.clone()) as ArrayRef,
+        ),
+    ]);
+    let caption = StringViewArray::from_iter_values(
+        (0..ROWS).map(|i| format!("a caption long enough to leave the view {i}")),
+    );
+    let input = ipc_round_trip(
+        &RecordBatch::try_from_iter(vec![
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef,
+            ),
+            ("caption", Arc::new(caption) as ArrayRef),
+            ("meta", Arc::new(meta) as ArrayRef),
+            ("payload", Arc::new(payload) as ArrayRef),
+        ])
+        .unwrap(),
+    );
+    assert!(largest_allocation(&input["id"].to_data()) >= 2 * ROWS * PAYLOAD);
+
+    // What preparation hands back: payloads replaced, the struct rebuilt
+    // around its original `note` child, everything else passed through.
+    let small =
+        |len| Arc::new(BinaryArray::from_iter_values((0..len).map(|_| [0u8; 4]))) as ArrayRef;
+    let input_meta = input["meta"]
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    let rebuilt_meta = StructArray::new(
+        input_meta.fields().clone(),
+        vec![input_meta.column(0).clone(), small(ROWS)],
+        None,
+    );
+    let prepared = RecordBatch::try_new(
+        input.schema(),
+        vec![
+            input["id"].clone(),
+            input["caption"].clone(),
+            Arc::new(rebuilt_meta),
+            small(ROWS),
+        ],
+    )
+    .unwrap();
+
+    let owned = own_prepared_columns(&input, prepared.clone()).unwrap();
+    for (name, column) in owned.schema().fields().iter().zip(owned.columns()) {
+        let largest = largest_allocation(&column.to_data());
+        assert!(
+            largest < PAYLOAD,
+            "column {} still keeps a {largest}-byte allocation alive",
+            name.name()
+        );
+    }
+    for (copied, original) in owned.columns().iter().zip(prepared.columns()) {
+        assert_eq!(copied.as_ref(), original.as_ref());
     }
 }
