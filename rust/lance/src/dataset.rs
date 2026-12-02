@@ -2004,17 +2004,44 @@ impl Dataset {
                 })?;
                 let offsets = sample_row_offsets(&mut rand::rng(), num_rows, n);
 
-                let row_addrs = row_offsets_to_row_addresses(&selected_fragments, &offsets).await?;
-                let dataset = Arc::new(self.clone());
-                let projection = Arc::new(
-                    ProjectionRequest::from(projection.clone())
-                        .into_projection_plan(dataset.clone())?,
-                );
-                TakeBuilder::try_new_from_addresses(dataset, row_addrs, projection)?
-                    .execute()
+                self.take_offsets_in_fragments(&selected_fragments, &offsets, projection)
                     .await
             }
         }
+    }
+
+    /// The rows at `offsets`, counted over the live rows of `fragment_ids`, or
+    /// of the whole dataset when `None`.
+    pub(crate) async fn take_offsets(
+        &self,
+        offsets: &[u64],
+        projection: &Schema,
+        fragment_ids: Option<&[u32]>,
+    ) -> Result<RecordBatch> {
+        match fragment_ids {
+            None => self.take(offsets, projection.clone()).await,
+            Some(fragment_ids) => {
+                let fragments = self.get_fragments_from_ids(fragment_ids)?;
+                self.take_offsets_in_fragments(&fragments, offsets, projection)
+                    .await
+            }
+        }
+    }
+
+    async fn take_offsets_in_fragments(
+        &self,
+        fragments: &[FileFragment],
+        offsets: &[u64],
+        projection: &Schema,
+    ) -> Result<RecordBatch> {
+        let row_addrs = row_offsets_to_row_addresses(fragments, offsets).await?;
+        let dataset = Arc::new(self.clone());
+        let projection = Arc::new(
+            ProjectionRequest::from(projection.clone()).into_projection_plan(dataset.clone())?,
+        );
+        TakeBuilder::try_new_from_addresses(dataset, row_addrs, projection)?
+            .execute()
+            .await
     }
 
     /// Delete rows based on a predicate.

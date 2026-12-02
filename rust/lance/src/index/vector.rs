@@ -663,13 +663,21 @@ pub(crate) async fn count_trainable_vectors(
         return Ok(0);
     }
 
+    // A multivector batch is sized in bytes, from rows that hold vectors: a
+    // run of null rows says nothing about the size of the rows after it.
+    let batch_size = if is_multivector {
+        // Boxed so it adds nothing to the size of an index build's future.
+        Box::pin(multivector_count_batch_rows(dataset, column, total_rows)).await?
+    } else {
+        1024
+    };
     let mut scanner = dataset.scan();
     scanner.project(&[column])?;
     // These callers need a threshold, not a full count. Bound prefetch so a
     // small training floor does not schedule reads from the rest of the table.
     // Keep batches large enough to also scan sparse or all-null inputs efficiently.
     scanner
-        .batch_size(1024)
+        .batch_size(batch_size)
         .batch_readahead(1)
         .fragment_readahead(1);
     let mut batches = scanner.try_into_stream().await?;
@@ -694,6 +702,22 @@ pub(crate) async fn count_trainable_vectors(
         }
     }
     Ok(vectors)
+}
+
+/// Bytes of multivector rows in one batch while counting their vectors.
+const COUNT_VECTORS_READ_BYTES: usize = 32 * 1024 * 1024;
+
+/// Rows of multivector `column` that fit one `COUNT_VECTORS_READ_BYTES` batch.
+async fn multivector_count_batch_rows(
+    dataset: &Dataset,
+    column: &str,
+    total_rows: usize,
+) -> Result<usize> {
+    let vectors_per_row =
+        utils::estimate_multivector_vectors_per_row(dataset, column, total_rows, None).await?;
+    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    let row_bytes = utils::multivector_row_bytes(&vector_type, vectors_per_row)?;
+    Ok((COUNT_VECTORS_READ_BYTES / row_bytes).clamp(1, 1024))
 }
 
 fn is_multivector(dataset: &Dataset, column: &str) -> Result<bool> {
