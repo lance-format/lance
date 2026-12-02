@@ -984,13 +984,7 @@ impl InvertedIndex {
         &self,
         request: ModernSearchRequest<'_>,
     ) -> Result<Vec<ScoredDoc>> {
-        let ranked = self.bm25_search_modern_candidates(request).await?;
-        if let Some(result) = self.resolve_resident_modern_candidates(&ranked)? {
-            return Ok(result);
-        }
-        self.document_projections_resident
-            .store(false, Ordering::Release);
-        self.resolve_deferred_modern_candidates(ranked).await
+        self.bm25_search_modern_candidates(request).await
     }
 
     async fn bm25_search_modern_deferred(
@@ -1034,14 +1028,22 @@ impl InvertedIndex {
                 .try_collect::<Vec<_>>()
                 .await?;
         }
-        let ranked = self.bm25_search_modern_candidates(request).await?;
-        self.resolve_deferred_modern_candidates(ranked).await
+        self.bm25_search_modern_candidates(request).await
     }
 
+    /// Score every partition, resolve each partition's candidates to the
+    /// identity the caller emits, and cut to `limit` on that identity.
+    ///
+    /// The resolution happens before the cross-partition cutoff on purpose. A
+    /// candidate is a `(partition, doc id)` coordinate while it is being scored,
+    /// and that coordinate is not the row address the plan above sorts and pages
+    /// on -- a remap can leave the two out of step. Cutting on the coordinate
+    /// and resolving afterwards would therefore keep a different member of a
+    /// tie than the order the caller emits in implies.
     async fn bm25_search_modern_candidates(
         &self,
         request: ModernSearchRequest<'_>,
-    ) -> Result<Vec<Reverse<ScoredPartitionDoc>>> {
+    ) -> Result<Vec<ScoredDoc>> {
         let ModernSearchRequest {
             tokens,
             params,
@@ -1237,124 +1239,97 @@ impl InvertedIndex {
             })
             .collect::<Vec<_>>();
 
-        let mut ranked = BinaryHeap::new();
         let mut parts = stream::iter(parts)
             .buffer_unordered(buffered_chunks)
             .map_ok(|results| stream::iter(results.into_iter().map(Result::Ok)))
             .try_flatten();
-        while let Some((partition_ordinal, scored)) = parts.try_next().await? {
-            for (doc_id, score) in scored {
-                push_scored_partition_doc(
-                    &mut ranked,
-                    limit,
-                    PartitionDocId::try_new(partition_ordinal, doc_id)?,
-                    score,
-                );
-            }
+        let mut per_partition = Vec::new();
+        while let Some(entry) = parts.try_next().await? {
+            per_partition.push(entry);
         }
 
-        Ok(ranked.into_sorted_vec())
-    }
-
-    fn resolve_resident_modern_candidates(
-        &self,
-        ranked: &[Reverse<ScoredPartitionDoc>],
-    ) -> Result<Option<Vec<ScoredDoc>>> {
-        if self.partitions.iter().any(|partition| {
-            partition
-                .docs
-                .modern()
-                .is_some_and(|documents| documents.coordinate_rank() > 0)
-        }) {
-            return Ok(None);
-        }
-        let mut resolved_documents = ranked
-            .iter()
-            .map(|Reverse(candidate)| ScoredDoc::new(0, candidate.score.0))
-            .collect::<Vec<_>>();
-        let mut by_partition = BTreeMap::<usize, Vec<(usize, DocId)>>::new();
-        for (rank, Reverse(candidate)) in ranked.iter().enumerate() {
-            let partition_ordinal = candidate.document.partition_ordinal();
-            let doc_id = candidate.document.doc_id;
-            by_partition
-                .entry(partition_ordinal)
-                .or_default()
-                .push((rank, doc_id));
-        }
-        for (partition_ordinal, entries) in by_partition {
-            let documents = self
-                .partitions
-                .get(partition_ordinal)
-                .and_then(|partition| partition.docs.modern())
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "resident FTS candidates reference missing modern partition ordinal {partition_ordinal}"
-                    ))
-                })?;
-            let doc_ids = entries
-                .iter()
-                .map(|(_, doc_id)| *doc_id)
-                .collect::<Vec<_>>();
-            let Some(resolved) = documents.cached_row_addresses(&doc_ids)? else {
-                return Ok(None);
-            };
-            for ((rank, _), address) in entries.into_iter().zip(resolved) {
-                resolved_documents[rank].row_id = address;
-            }
-        }
-        Ok(Some(resolved_documents))
-    }
-
-    async fn resolve_deferred_modern_candidates(
-        &self,
-        ranked: Vec<Reverse<ScoredPartitionDoc>>,
-    ) -> Result<Vec<ScoredDoc>> {
-        let mut resolved_documents = ranked
-            .iter()
-            .map(|Reverse(candidate)| ScoredDoc::new(0, candidate.score.0))
-            .collect::<Vec<_>>();
-        let mut by_partition = BTreeMap::<usize, Vec<(usize, DocId)>>::new();
-        for (rank, Reverse(candidate)) in ranked.iter().enumerate() {
-            let partition_ordinal = candidate.document.partition_ordinal();
-            let doc_id = candidate.document.doc_id;
-            by_partition
-                .entry(partition_ordinal)
-                .or_default()
-                .push((rank, doc_id));
-        }
-        let mut address_reads = Vec::with_capacity(by_partition.len());
+        // Every partition's candidates are resolved before any of them is cut,
+        // with the byte-bounded concurrency the single global resolution used.
+        // Each read now covers one partition's `limit` candidates rather than
+        // the merged `limit`, so no individual read grew; only their number did.
         let mut largest_read_bytes = 0;
-        for (partition_ordinal, entries) in by_partition {
-            let documents = self
+        for (partition_ordinal, scored) in &per_partition {
+            let Some(documents) = self
                 .partitions
-                .get(partition_ordinal)
+                .get(*partition_ordinal)
                 .and_then(|partition| partition.docs.modern())
-                .cloned()
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "deferred FTS candidates reference missing modern partition ordinal {partition_ordinal}"
-                    ))
-                })?;
-            let doc_ids = entries
-                .iter()
-                .map(|(_, doc_id)| *doc_id)
-                .collect::<Vec<_>>();
+            else {
+                continue;
+            };
+            let doc_ids = scored.iter().map(|(doc_id, _)| *doc_id).collect::<Vec<_>>();
             largest_read_bytes =
                 largest_read_bytes.max(documents.estimated_address_read_bytes(&doc_ids));
-            address_reads.push(async move {
-                let resolved = documents.resolve_document_keys(&doc_ids).await?;
-                Result::Ok((entries, resolved))
-            });
         }
         let concurrency = address_read_concurrency(self.store.io_parallelism(), largest_read_bytes);
-        let mut address_reads = stream::iter(address_reads).buffer_unordered(concurrency);
-        while let Some((entries, resolved)) = address_reads.try_next().await? {
-            for ((rank, _), (row_id, doc_index)) in entries.into_iter().zip(resolved) {
-                resolved_documents[rank].row_id = row_id;
-                resolved_documents[rank].doc_index = doc_index;
+        let mut resolved = stream::iter(per_partition.into_iter().map(
+            |(partition_ordinal, scored)| {
+                self.resolve_partition_candidates(partition_ordinal, scored)
+            },
+        ))
+        .buffer_unordered(concurrency);
+
+        let mut ranked = BinaryHeap::new();
+        while let Some(documents) = resolved.try_next().await? {
+            for document in documents {
+                push_ranked_scored_doc(&mut ranked, limit, document);
             }
         }
-        Ok(resolved_documents)
+
+        Ok(ranked_scored_docs_in_order(ranked))
+    }
+
+    /// Resolve one partition's scored candidates from `(doc id, score)` to the
+    /// `(row address, element coordinate, score)` the caller emits.
+    ///
+    /// Addresses come from the cache when the partition's projection is
+    /// resident and the documents carry no element coordinate; otherwise they
+    /// are read, which is the cost of cutting on the right identity.
+    async fn resolve_partition_candidates(
+        &self,
+        partition_ordinal: usize,
+        scored: Vec<(DocId, f32)>,
+    ) -> Result<Vec<ScoredDoc>> {
+        if scored.is_empty() {
+            return Ok(Vec::new());
+        }
+        let documents = self
+            .partitions
+            .get(partition_ordinal)
+            .and_then(|partition| partition.docs.modern())
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "FTS candidates reference missing modern partition ordinal {partition_ordinal}"
+                ))
+            })?;
+        let doc_ids = scored.iter().map(|(doc_id, _)| *doc_id).collect::<Vec<_>>();
+        let resolved = if documents.coordinate_rank() == 0 {
+            match documents.cached_row_addresses(&doc_ids)? {
+                Some(addresses) => addresses
+                    .into_iter()
+                    .map(|address| (address, Vec::new()))
+                    .collect(),
+                None => {
+                    self.document_projections_resident
+                        .store(false, Ordering::Release);
+                    documents.resolve_document_keys(&doc_ids).await?
+                }
+            }
+        } else {
+            documents.resolve_document_keys(&doc_ids).await?
+        };
+
+        Ok(scored
+            .into_iter()
+            .zip(resolved)
+            .map(|((_, score), (address, doc_index))| {
+                ScoredDoc::with_doc_index(address, doc_index, score)
+            })
+            .collect())
     }
 }
 
