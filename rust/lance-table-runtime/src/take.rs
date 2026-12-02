@@ -379,11 +379,9 @@ impl Table {
                 .open_with_io_stats(&schema, config, io_stats)
                 .await?;
             let range = first.row_offset() as u64..last.row_offset() as u64 + 1;
-            let _charge = charge_read(
-                self.state.session.read_budget(),
-                &reader,
-                vec![range.clone()],
-            )
+            let _charge = charge_read(self.state.session.read_budget(), &reader, || {
+                vec![range.clone()]
+            })
             .await?;
             return reader
                 .read_range_as_batch(range.start as usize..range.end as usize)
@@ -501,16 +499,16 @@ impl Table {
 
 /// Charges what reading `ranges` with `reader` loads to the session's read
 /// memory budget, without waiting: a take's caller may hold a paused scan
-/// whose memory only it can release.
+/// whose memory only it can release. `ranges` is built only under a budget.
 async fn charge_read(
     read_budget: Option<&Arc<ReadMemoryBudget>>,
     reader: &FragmentReader,
-    ranges: Vec<Range<u64>>,
+    ranges: impl FnOnce() -> Vec<Range<u64>>,
 ) -> Result<Option<Reservation>> {
     let Some(read_budget) = read_budget else {
         return Ok(None);
     };
-    let estimate = reader.estimate_read(ranges.into()).await?;
+    let estimate = reader.estimate_read(ranges().into()).await?;
     Ok(Some(
         read_budget
             .reader(QueryId::unique())
@@ -532,11 +530,9 @@ fn read_fragment(
         let reader = fragment
             .open_with_io_stats(&schema, config, io_stats)
             .await?;
-        let charge = charge_read(
-            read_budget.as_ref(),
-            &reader,
-            bitmap_to_ranges(&offsets.iter().copied().collect()),
-        )
+        let charge = charge_read(read_budget.as_ref(), &reader, || {
+            bitmap_to_ranges(&offsets.iter().copied().collect())
+        })
         .await?;
         Ok((reader.take_rows(&offsets).await?, charge))
     }
