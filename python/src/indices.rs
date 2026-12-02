@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -12,11 +13,14 @@ use lance::dataset::Dataset as LanceDataset;
 use lance::index::vector::ivf::builder::write_vector_storage;
 use lance::index::vector::pq::build_pq_model_in_fragments;
 use lance::index::{
-    DatasetIndexExt, IndexScanCoverage, IndexScanIvfStatistics, IndexScanSegmentStatistics,
-    IndexScanStatistics, IndexSegment, IntoIndexSegment,
+    DatasetIndexExt, IndexScanCoverage, IndexScanEntryCount, IndexScanEntryUnit,
+    IndexScanFtsStatistics, IndexScanHnswStatistics, IndexScanIvfStatistics,
+    IndexScanScalarStatistics, IndexScanSegmentStatistics, IndexScanStatistics, IndexSegment,
+    IndexTermStatistics, IntoIndexSegment,
 };
 use lance::io::ObjectStore;
 use lance_index::progress::NoopIndexBuildProgress;
+use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::vector::ivf::shuffler::{IvfShuffler, shuffle_vectors};
 use lance_index::vector::{
     ivf::{IvfBuildParams, storage::IvfModel},
@@ -38,6 +42,7 @@ use pyo3::{
 use lance::index::DatasetIndexInternalExt;
 
 use crate::bitmap::PyBitmap;
+use crate::dataset::scalar_value_to_py;
 use crate::fragment::FileFragment;
 use crate::utils::{PyJson, PyLance, parse_distance_type};
 use crate::{
@@ -838,6 +843,7 @@ pub struct PyIndexScanStatistics {
     details: Option<PyJson>,
     total_index_bytes: Option<u64>,
     coverage: Option<PyIndexScanCoverage>,
+    index_entry_count: Option<PyIndexScanEntryCount>,
     segments: Vec<PyIndexScanSegmentStatistics>,
 }
 
@@ -858,6 +864,7 @@ impl From<IndexScanStatistics> for PyIndexScanStatistics {
             details: stats.details.map(|details| PyJson(details.to_string())),
             total_index_bytes: stats.total_index_bytes,
             coverage: stats.coverage.map(Into::into),
+            index_entry_count: stats.index_entry_count.map(Into::into),
             segments: stats.segments.into_iter().map(Into::into).collect(),
         }
     }
@@ -877,9 +884,11 @@ struct PyIndexScanCoverage {
     uncovered_fragment_ids: PyBitmap,
     covered_fragment_live_rows: Option<u64>,
     uncovered_fragment_live_rows: Option<u64>,
+    covered_data_bytes: Option<u64>,
     uncovered_data_bytes: Option<u64>,
     covered_live_row_ratio: Option<f64>,
     overlay_stale_row_slots: u64,
+    missing_live_rows: Option<u64>,
 }
 
 impl From<IndexScanCoverage> for PyIndexScanCoverage {
@@ -889,9 +898,11 @@ impl From<IndexScanCoverage> for PyIndexScanCoverage {
             uncovered_fragment_ids: PyBitmap::new(coverage.uncovered_fragment_ids),
             covered_fragment_live_rows: coverage.covered_fragment_live_rows,
             uncovered_fragment_live_rows: coverage.uncovered_fragment_live_rows,
+            covered_data_bytes: coverage.covered_data_bytes,
             uncovered_data_bytes: coverage.uncovered_data_bytes,
             covered_live_row_ratio: coverage.covered_live_row_ratio,
             overlay_stale_row_slots: coverage.overlay_stale_row_slots,
+            missing_live_rows: coverage.missing_live_rows,
         }
     }
 }
@@ -919,6 +930,10 @@ struct PyIndexScanSegmentStatistics {
     covered_fragment_live_rows: Option<u64>,
     covered_fragment_deleted_rows: Option<u64>,
     ivf: Option<PyIndexScanIvfStatistics>,
+    index_entry_count: Option<PyIndexScanEntryCount>,
+    scalar: Option<PyIndexScanScalarStatistics>,
+    fts: Option<PyIndexScanFtsStatistics>,
+    hnsw: Option<PyIndexScanHnswStatistics>,
 }
 
 impl From<IndexScanSegmentStatistics> for PyIndexScanSegmentStatistics {
@@ -937,11 +952,64 @@ impl From<IndexScanSegmentStatistics> for PyIndexScanSegmentStatistics {
             covered_fragment_live_rows: segment.covered_fragment_live_rows,
             covered_fragment_deleted_rows: segment.covered_fragment_deleted_rows,
             ivf: segment.ivf.map(Into::into),
+            index_entry_count: segment.index_entry_count.map(Into::into),
+            scalar: segment.scalar.map(PyIndexScanScalarStatistics),
+            fts: segment.fts.map(Into::into),
+            hnsw: segment.hnsw.map(Into::into),
         }
     }
 }
 
-/// Stored vector entry counts in partition-ID order.
+/// Physical HNSW graph summaries keyed by IVF partition ID.
+#[pyclass(
+    name = "IndexScanHnswStatistics",
+    module = "lance.indices",
+    frozen,
+    get_all,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+struct PyIndexScanHnswStatistics {
+    partitions: BTreeMap<u32, PyIndexScanHnswPartitionStatistics>,
+}
+
+impl From<IndexScanHnswStatistics> for PyIndexScanHnswStatistics {
+    fn from(stats: IndexScanHnswStatistics) -> Self {
+        Self {
+            partitions: stats
+                .partitions
+                .into_iter()
+                .map(|(id, graph)| {
+                    (
+                        id,
+                        PyIndexScanHnswPartitionStatistics {
+                            num_nodes: graph.num_nodes,
+                            num_levels: graph.num_levels,
+                            max_level: graph.max_level,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Physical counts from a partition's HNSW graph.
+#[pyclass(
+    name = "IndexScanHnswPartitionStatistics",
+    module = "lance.indices",
+    frozen,
+    get_all,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+struct PyIndexScanHnswPartitionStatistics {
+    num_nodes: u64,
+    num_levels: u64,
+    max_level: Option<u64>,
+}
+
+/// Stored vector entry counts and optional encoded bytes in partition-ID order.
 #[pyclass(
     name = "IndexScanIvfStatistics",
     module = "lance.indices",
@@ -954,6 +1022,7 @@ struct PyIndexScanIvfStatistics {
     indexed_vector_entries: u64,
     num_partitions: u64,
     partition_entry_counts: Vec<u64>,
+    partition_bytes: Option<Vec<u64>>,
 }
 
 impl From<IndexScanIvfStatistics> for PyIndexScanIvfStatistics {
@@ -962,6 +1031,168 @@ impl From<IndexScanIvfStatistics> for PyIndexScanIvfStatistics {
             indexed_vector_entries: layout.indexed_vector_entries,
             num_partitions: layout.num_partitions,
             partition_entry_counts: layout.partition_entry_counts,
+            partition_bytes: layout.partition_bytes,
+        }
+    }
+}
+
+/// Exact number of stored entries in a single unit.
+#[pyclass(
+    name = "IndexScanEntryCount",
+    module = "lance.indices",
+    frozen,
+    get_all,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+struct PyIndexScanEntryCount {
+    count: u64,
+    unit: &'static str,
+}
+
+impl From<IndexScanEntryCount> for PyIndexScanEntryCount {
+    fn from(entries: IndexScanEntryCount) -> Self {
+        Self {
+            count: entries.count,
+            unit: match entries.unit {
+                IndexScanEntryUnit::BTreeRow => "btree_row",
+                IndexScanEntryUnit::BitmapRowMembership => "bitmap_row_membership",
+                IndexScanEntryUnit::FtsDocument => "fts_document",
+                _ => "unknown",
+            },
+        }
+    }
+}
+
+/// Physical scalar lookup and summary statistics.
+#[pyclass(
+    name = "IndexScanScalarStatistics",
+    module = "lance.indices",
+    frozen,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+struct PyIndexScanScalarStatistics(IndexScanScalarStatistics);
+
+#[pymethods]
+impl PyIndexScanScalarStatistics {
+    #[getter]
+    fn min(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .min
+            .clone()
+            .map(|value| scalar_value_to_py(py, value))
+            .transpose()
+    }
+
+    #[getter]
+    fn max(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .max
+            .clone()
+            .map(|value| scalar_value_to_py(py, value))
+            .transpose()
+    }
+
+    #[getter]
+    fn num_pages(&self) -> Option<u64> {
+        self.0.num_pages
+    }
+
+    #[getter]
+    fn num_bitmaps(&self) -> Option<u64> {
+        self.0.num_bitmaps
+    }
+
+    #[getter]
+    fn num_blocks(&self) -> Option<u64> {
+        self.0.num_blocks
+    }
+
+    #[getter]
+    fn expected_items_per_block(&self) -> Option<u64> {
+        self.0.expected_items_per_block
+    }
+
+    #[getter]
+    fn target_false_positive_probability(&self) -> Option<f64> {
+        self.0.target_false_positive_probability
+    }
+
+    #[getter]
+    fn zone_count(&self) -> Option<u64> {
+        self.0.zone_count
+    }
+
+    #[getter]
+    fn null_count(&self) -> Option<u64> {
+        self.0.null_count
+    }
+
+    #[getter]
+    fn nan_count(&self) -> Option<u64> {
+        self.0.nan_count
+    }
+
+    #[getter]
+    fn distinct_value_count(&self) -> Option<u64> {
+        self.0.distinct_value_count
+    }
+}
+
+/// Stored full-text corpus measurements, including entries pending maintenance.
+#[pyclass(
+    name = "IndexScanFtsStatistics",
+    module = "lance.indices",
+    frozen,
+    get_all,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+struct PyIndexScanFtsStatistics {
+    document_granularity: Option<&'static str>,
+    num_documents: Option<u64>,
+    vocab_size: Option<u64>,
+    total_postings: Option<u64>,
+    avg_document_length: Option<f64>,
+}
+
+impl From<IndexScanFtsStatistics> for PyIndexScanFtsStatistics {
+    fn from(fts: IndexScanFtsStatistics) -> Self {
+        Self {
+            document_granularity: fts
+                .document_granularity
+                .map(|granularity| match granularity {
+                    DocumentGranularity::Row => "row",
+                    DocumentGranularity::ListElement => "list_element",
+                }),
+            num_documents: fts.num_documents,
+            vocab_size: fts.vocab_size,
+            total_postings: fts.total_postings,
+            avg_document_length: fts.avg_document_length,
+        }
+    }
+}
+
+/// Physical posting statistics for an exact dictionary token.
+#[pyclass(
+    name = "IndexTermStatistics",
+    module = "lance.indices",
+    frozen,
+    get_all
+)]
+pub struct PyIndexTermStatistics {
+    term: String,
+    document_frequency: Option<u64>,
+    posting_bytes: Option<u64>,
+}
+
+impl From<IndexTermStatistics> for PyIndexTermStatistics {
+    fn from(stats: IndexTermStatistics) -> Self {
+        Self {
+            term: stats.term,
+            document_frequency: stats.document_frequency,
+            posting_bytes: stats.posting_bytes,
         }
     }
 }
@@ -982,6 +1213,12 @@ pub fn register_indices(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     indices.add_class::<PyIndexScanCoverage>()?;
     indices.add_class::<PyIndexScanSegmentStatistics>()?;
     indices.add_class::<PyIndexScanIvfStatistics>()?;
+    indices.add_class::<PyIndexScanEntryCount>()?;
+    indices.add_class::<PyIndexScanScalarStatistics>()?;
+    indices.add_class::<PyIndexScanFtsStatistics>()?;
+    indices.add_class::<PyIndexTermStatistics>()?;
+    indices.add_class::<PyIndexScanHnswStatistics>()?;
+    indices.add_class::<PyIndexScanHnswPartitionStatistics>()?;
     indices.add_class::<PyIndexSegmentDescription>()?;
     indices.add_wrapped(wrap_pyfunction!(get_ivf_model))?;
     m.add_submodule(&indices)?;

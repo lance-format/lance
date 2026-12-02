@@ -27,6 +27,7 @@ use super::{CompositeOperation, FieldId, FieldRef, Ref};
 use crate::feature_flags::{
     FLAG_MANAGED_BLOBS, apply_index_object_metadata_flag, apply_zone_write_seeds_version_config,
     inherit_sticky_feature_flags, managed_blobs_enabled, validate_auto_cleanup_config,
+    validate_written_auto_cleanup_interval,
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
@@ -41,7 +42,7 @@ use crate::system_index::mem_wal::{
     CompactedSsTable, MEM_WAL_INDEX_NAME, update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::manifest_build::{apply_range_segments, check_blob_nesting};
-use crate::transaction::validate::schema_fragments_valid;
+use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragments_valid};
 use crate::transaction::{FragReuseUpdate, LogicalIndexSegments, ReadVersionState, Transaction};
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result, is_system_column};
@@ -194,6 +195,7 @@ pub(super) struct ApplyState<'a> {
     /// to be written back over the assembled manifest.
     config: HashMap<String, String>,
     table_metadata: HashMap<String, String>,
+    auto_cleanup_interval_written: bool,
     /// Whether an action in this operation wrote or deleted
     /// [`ZONE_WRITE_SEEDS_VERSION_KEY`](crate::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY).
     /// An inherited value, even `"1"`, is not an opt-in.
@@ -239,6 +241,10 @@ pub(super) struct ApplyState<'a> {
     /// by fragment and field, so a re-encode can be checked to re-bind what it
     /// tombstoned.
     tombstoned_fields: HashMap<(u64, i32), TombstonedField>,
+
+    /// Whether a [`ConfigUpdate`](super::ConfigUpdate) changed field metadata,
+    /// the only way an operation can change how a committed field decodes.
+    updates_field_metadata: bool,
 
     /// Committed fragments whose values a data-changing action changed in
     /// place, which on a stable row id table leaves their row versions stale,
@@ -306,6 +312,7 @@ impl<'a> ApplyState<'a> {
             existing_base_paths: manifest.base_paths.clone(),
             config: manifest.config.clone(),
             table_metadata: manifest.table_metadata.clone(),
+            auto_cleanup_interval_written: false,
             zone_write_seeds_version_written: false,
             fragment_high_water: manifest.max_fragment_id(),
             field_high_water: manifest.max_field_id(),
@@ -319,6 +326,7 @@ impl<'a> ApplyState<'a> {
             reserved_row_ids: 0,
             touched_index_names: BTreeSet::new(),
             tombstoned_fields: HashMap::new(),
+            updates_field_metadata: false,
             value_changed_fragments: BTreeSet::new(),
             restamped_fragments: BTreeSet::new(),
             removed_fragments: HashMap::new(),
@@ -362,7 +370,9 @@ impl<'a> ApplyState<'a> {
             field_high_water,
             config: dataset_config,
             table_metadata,
+            auto_cleanup_interval_written,
             zone_write_seeds_version_written,
+            updates_field_metadata,
             ..
         } = self;
 
@@ -393,6 +403,15 @@ impl<'a> ApplyState<'a> {
             )?;
         }
 
+        // Compared before assembly, which may promote a blob to v2 on its own,
+        // and raised after the blob nesting check, which has the more specific
+        // error. Against the current manifest, so a field that was empty when
+        // the edit began but that a concurrent append filled is still covered.
+        let decoding_check = if updates_field_metadata {
+            check_field_decoding_unchanged(&current_manifest.schema, &schema)
+        } else {
+            Ok(())
+        };
         let mut manifest = transaction.assemble_manifest(
             Some(current_manifest),
             schema,
@@ -406,6 +425,7 @@ impl<'a> ApplyState<'a> {
         )?;
         // After assembly, which may promote a blob to v2.
         check_blob_nesting(&manifest, Some(current_manifest))?;
+        decoding_check?;
         // Checked on the final schema because several actions shape the key: a
         // ConfigUpdate declares it, an AlterField can loosen a key column's
         // nullability. A table whose key was invalid before this check existed
@@ -432,6 +452,7 @@ impl<'a> ApplyState<'a> {
         {
             validate_auto_cleanup_config(&manifest)?;
         }
+        validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
         // Both read the final schema and config, so they come after those land.
         apply_range_segments(&mut manifest, Some(current_manifest))?;
         if managed_blobs_enabled(&manifest.schema)? {
@@ -590,6 +611,13 @@ impl<'a> ApplyState<'a> {
         &mut self.schema
     }
 
+    /// Record that a [`ConfigUpdate`](super::ConfigUpdate) changed field
+    /// metadata, so the commit checks that no committed field decodes
+    /// differently.
+    pub(super) fn note_field_metadata_update(&mut self) {
+        self.updates_field_metadata = true;
+    }
+
     /// Check that a field may take `name` under `parent_id` (or at the top
     /// level, for `None`). No field there may have it already: names are
     /// unique among siblings, and this is the one place the schema is at hand
@@ -636,6 +664,10 @@ impl<'a> ApplyState<'a> {
 
     pub(super) fn config_mut(&mut self) -> &mut HashMap<String, String> {
         &mut self.config
+    }
+
+    pub(super) fn mark_auto_cleanup_interval_written(&mut self) {
+        self.auto_cleanup_interval_written = true;
     }
 
     /// Record that this operation itself writes or deletes the zone write seed
