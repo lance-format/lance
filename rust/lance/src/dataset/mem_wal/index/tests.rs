@@ -115,9 +115,9 @@ impl MemIndex for StubMemIndex {
                 .get(&value.to_string())
                 .cloned()
                 .unwrap_or_default(),
-            SargableQuery::IsIn(values) => values
-                .iter()
-                .filter_map(|value| postings.get(&value.to_string()))
+            SargableQuery::IsIn(values) => (0..values.len())
+                .filter_map(|row| Self::key(values.as_ref(), row))
+                .filter_map(|key| postings.get(&key))
                 .flatten()
                 .copied()
                 .collect(),
