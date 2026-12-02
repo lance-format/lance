@@ -216,6 +216,33 @@ fn read_word(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(word)
 }
 
+fn consecutive_residuals<T: Word>(
+    bytes: &[u8],
+    width: usize,
+    range: Range<usize>,
+) -> impl Iterator<Item = T> + '_ {
+    let start_bit = range.start * width;
+    let end_bit = range.end * width;
+    let (words, tail) = bytes[start_bit / 8..end_bit.div_ceil(8)].as_chunks::<8>();
+    let mut words = words.iter().copied().map(u64::from_le_bytes);
+    // The validated range can consume the zero-extended tail at most once.
+    let tail = read_word(tail);
+    let skip_bits = start_bit % 8;
+    let mut pending = u128::from(words.next().unwrap_or(tail) >> skip_bits);
+    let mut pending_bits = 64 - skip_bits;
+    let mask = u64::MAX >> (64 - width);
+    (0..range.len()).map(move |_| {
+        if pending_bits < width {
+            pending |= u128::from(words.next().unwrap_or(tail)) << pending_bits;
+            pending_bits += 64;
+        }
+        let residual = T::from_bits(pending as u64 & mask);
+        pending >>= width;
+        pending_bits -= width;
+        residual
+    })
+}
+
 fn pack_residuals<T: Word>(
     residuals: impl Iterator<Item = T>,
     num_values: usize,
@@ -569,23 +596,10 @@ impl<'a, T: Word> Chunk<'a, T> {
         })
     }
 
-    fn residual(&self, index: usize) -> T {
-        match &self.residuals {
-            Residuals::FastLanes(words) => {
-                // SAFETY: the chunk parser verifies width and packed length.
-                // The caller only requests positions within the chunk.
-                unsafe { T::unchecked_unpack_single(self.width, words, index) }
-            }
-            Residuals::Consecutive(bytes) => {
-                let start = index * self.width;
-                let byte_start = start / 8;
-                let byte_end = (start + self.width).div_ceil(8);
-                let mut word = [0; 16];
-                word[..byte_end - byte_start].copy_from_slice(&bytes[byte_start..byte_end]);
-                let value = (u128::from_le_bytes(word) >> (start % 8)) as u64;
-                T::from_bits(value & (u64::MAX >> (64 - self.width)))
-            }
-        }
+    fn fastlanes_residual(&self, words: &[T], index: usize) -> T {
+        // SAFETY: the chunk parser verifies width and packed length.
+        // The caller only requests positions within the chunk.
+        unsafe { T::unchecked_unpack_single(self.width, words, index) }
     }
 
     fn unpack_fastlanes(&self, words: &[T], output: &mut [T; LANES_VALUES]) {
@@ -601,9 +615,9 @@ impl<'a, T: Word> Chunk<'a, T> {
         }
         match self.frame {
             Frame::For { base } if self.width == 0 => output.resize(selection.len(), base),
-            Frame::For { base } => {
-                if let Residuals::FastLanes(words) = &self.residuals
-                    && selection.len() as u64 > InlineBitpacking::SPARSE_UNPACK_THRESHOLD
+            Frame::For { base } => match &self.residuals {
+                Residuals::FastLanes(words)
+                    if selection.len() as u64 > InlineBitpacking::SPARSE_UNPACK_THRESHOLD =>
                 {
                     let mut unpacked = [T::zero(); LANES_VALUES];
                     self.unpack_fastlanes(words, &mut unpacked);
@@ -612,55 +626,61 @@ impl<'a, T: Word> Chunk<'a, T> {
                             .iter()
                             .map(|word| word.wrapping_add(&base)),
                     );
-                } else {
-                    output.extend(selection.map(|index| self.residual(index).wrapping_add(&base)));
                 }
-            }
+                Residuals::FastLanes(words) => output.extend(
+                    selection
+                        .map(|index| self.fastlanes_residual(words, index).wrapping_add(&base)),
+                ),
+                Residuals::Consecutive(bytes) => output.extend(
+                    consecutive_residuals::<T>(bytes, self.width, selection)
+                        .map(|word| word.wrapping_add(&base)),
+                ),
+            },
             Frame::Delta {
                 first,
                 reference_delta,
             } => {
-                let value_at_start = |prefix: T| {
-                    first
-                        .wrapping_add(&T::from_bits(
-                            reference_delta.bits().wrapping_mul(selection.start as u64),
-                        ))
-                        .wrapping_add(&prefix)
-                };
+                let first = first.wrapping_add(&T::from_bits(
+                    reference_delta.bits().wrapping_mul(selection.start as u64),
+                ));
                 if self.width == 0 {
-                    let mut value = value_at_start(T::zero());
+                    let mut value = first;
                     output.resize_with(selection.len(), || {
                         let current = value;
                         value = value.wrapping_add(&reference_delta);
                         current
                     });
-                } else if let Residuals::FastLanes(words) = &self.residuals
-                    && selection.end as u64 > InlineBitpacking::SPARSE_UNPACK_THRESHOLD
-                {
-                    let mut unpacked = [T::zero(); LANES_VALUES];
-                    self.unpack_fastlanes(words, &mut unpacked);
-                    let (prefix, _) = unpacked.split_at(selection.start);
-                    let prefix_sum = prefix
-                        .iter()
-                        .fold(T::zero(), |acc, word| acc.wrapping_add(word));
-                    append_delta(
-                        value_at_start(prefix_sum),
-                        reference_delta,
-                        unpacked[selection.start..selection.end - 1].iter().copied(),
-                        &mut output,
-                    );
                 } else {
-                    let prefix_sum = (0..selection.start).fold(T::zero(), |acc, index| {
-                        acc.wrapping_add(&self.residual(index))
-                    });
-                    let residuals =
-                        (selection.start..selection.end - 1).map(|index| self.residual(index));
-                    append_delta(
-                        value_at_start(prefix_sum),
-                        reference_delta,
-                        residuals,
-                        &mut output,
-                    );
+                    let residual_range = 0..selection.end - 1;
+                    match &self.residuals {
+                        Residuals::FastLanes(words)
+                            if selection.end as u64 > InlineBitpacking::SPARSE_UNPACK_THRESHOLD =>
+                        {
+                            let mut unpacked = [T::zero(); LANES_VALUES];
+                            self.unpack_fastlanes(words, &mut unpacked);
+                            append_delta(
+                                first,
+                                reference_delta,
+                                unpacked[residual_range].iter().copied(),
+                                selection.start,
+                                &mut output,
+                            );
+                        }
+                        Residuals::FastLanes(words) => append_delta(
+                            first,
+                            reference_delta,
+                            residual_range.map(|index| self.fastlanes_residual(words, index)),
+                            selection.start,
+                            &mut output,
+                        ),
+                        Residuals::Consecutive(bytes) => append_delta(
+                            first,
+                            reference_delta,
+                            consecutive_residuals::<T>(bytes, self.width, residual_range),
+                            selection.start,
+                            &mut output,
+                        ),
+                    }
                 }
             }
         }
@@ -669,15 +689,21 @@ impl<'a, T: Word> Chunk<'a, T> {
 }
 
 fn append_delta<T: Word>(
-    mut first: T,
+    first: T,
     reference_delta: T,
-    residuals: impl Iterator<Item = T>,
+    mut residuals: impl Iterator<Item = T>,
+    prefix_len: usize,
     output: &mut Vec<T>,
 ) {
-    output.push(first);
+    let prefix = residuals
+        .by_ref()
+        .take(prefix_len)
+        .fold(T::zero(), |sum, word| sum.wrapping_add(&word));
+    let mut value = first.wrapping_add(&prefix);
+    output.push(value);
     for residual in residuals {
-        first = first.wrapping_add(&reference_delta).wrapping_add(&residual);
-        output.push(first);
+        value = value.wrapping_add(&reference_delta).wrapping_add(&residual);
+        output.push(value);
     }
 }
 
@@ -829,6 +855,10 @@ mod tests {
                 .map(|idx| T::from_bits(2u64.wrapping_sub(idx * 17 + idx / 2)))
                 .collect::<Vec<_>>();
             check_chunk(&jitter, 1, 1);
+            let short_jitter = (0..512)
+                .map(|idx| T::from_bits(2u64.wrapping_sub(idx * 95 + (idx % 2) * 30)))
+                .collect::<Vec<_>>();
+            check_chunk(&short_jitter, 1, 6);
             // The width of the small signed range is independent of the word width.
             let crossings = [2i64, -7, 0, 5, -3, -2, 3, -5];
             let mut narrow = (0..1003)
