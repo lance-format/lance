@@ -21,15 +21,15 @@ use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef,
 };
-use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::{FutureExt, TryStreamExt};
 use lance_arrow::{list::ListArrayExt, r#struct::StructArrayExt};
 use lance_core::datatypes::{
     BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobKind, BlobV2Layout, Field as LanceField,
 };
 use lance_core::{Error, Result};
 
-use super::{collect_blob_v2_descriptor_files, preserve_managed_descriptors};
+use super::{collect_blob_v2_descriptor_files, preserve_managed_descriptors, read_blob_files};
 use crate::Table;
 
 /// Classification for one blob v2 row during rewrite.
@@ -221,6 +221,13 @@ async fn descriptor_to_logical_blob_array(
         collect_blob_v2_descriptor_files(dataset, blob_field_id, descriptions, &data_row_addrs)
             .await?
     };
+    // One planned read for the batch coalesces neighbouring payloads and keeps
+    // requests in flight, instead of a round trip per row. Consume it as a
+    // stream so packed and dedicated payloads, which can be large, are copied
+    // into the builder one at a time rather than all held at once.
+    let mut payloads = read_blob_files(blob_files.iter().map(Option::as_ref))
+        .try_into_stream()
+        .await?;
 
     let data_capacity =
         classification
@@ -255,7 +262,6 @@ async fn descriptor_to_logical_blob_array(
     let mut out_position_builder = PrimitiveBuilder::<UInt64Type>::with_capacity(num_rows);
     let mut out_size_builder = PrimitiveBuilder::<UInt64Type>::with_capacity(num_rows);
 
-    let mut blob_file_idx = 0;
     #[allow(clippy::needless_range_loop)]
     for i in 0..num_rows {
         match classification.row_classes[i] {
@@ -294,17 +300,16 @@ async fn descriptor_to_logical_blob_array(
                 }
             }
             RowClass::DataBlob => {
-                let blob_file = blob_files
-                    .get(blob_file_idx)
-                    .and_then(Option::as_ref)
+                let data = payloads
+                    .try_next()
+                    .await?
+                    .and_then(|payload| payload.data)
                     .ok_or_else(|| {
                         Error::internal(format!(
                             "Non-null blob row {} in field '{}' resolved to null",
                             i, field_name
                         ))
                     })?;
-                let data = blob_file.read().await?;
-                blob_file_idx += 1;
                 data_builder.append_value(data.as_ref());
                 uri_builder.append_null();
                 out_position_builder.append_null();
