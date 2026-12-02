@@ -810,6 +810,14 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         Ok(None)
     }
 
+    /// Return exact encoded payload bytes in IVF partition order.
+    ///
+    /// Returns `None` if the layout cannot attribute all payload ranges to
+    /// individual partitions. File-wide metadata is excluded.
+    fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
     /// the index type of this vector index.
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType);
 

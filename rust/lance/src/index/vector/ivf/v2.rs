@@ -102,6 +102,7 @@ use uuid::Uuid;
 
 use super::{IvfIndexPartitionStatistics, IvfIndexStatistics, maybe_centroids_for_stats};
 
+mod partition_bytes;
 mod partition_search;
 #[cfg(test)]
 use partition_search::balanced_query_ranges;
@@ -3820,6 +3821,30 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             )));
         }
         Ok(Some(lengths.iter().copied().map(u64::from).collect()))
+    }
+
+    fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        let partitions = self.ivf.num_partitions();
+        let index =
+            partition_bytes::file_partition_bytes(self.reader.metadata(), &self.ivf, partitions)
+                .map_err(|error| Error::index(format!("{INDEX_FILE_NAME}: {error}")))?;
+        let storage = partition_bytes::file_partition_bytes(
+            self.storage.reader().metadata(),
+            self.storage.ivf(),
+            partitions,
+        )
+        .map_err(|error| Error::index(format!("{INDEX_AUXILIARY_FILE_NAME}: {error}")))?;
+        let (Some(mut index), Some(storage)) = (index, storage) else {
+            return Ok(None);
+        };
+        for (partition_id, (index, storage)) in index.iter_mut().zip(storage).enumerate() {
+            *index = index.checked_add(storage).ok_or_else(|| {
+                Error::index(format!(
+                    "IVF partition {partition_id} payload bytes exceed u64"
+                ))
+            })?;
+        }
+        Ok(Some(index))
     }
 
     /// the index type of this vector index.

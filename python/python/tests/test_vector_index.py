@@ -5480,3 +5480,36 @@ def test_index_scan_statistics_hnsw_partitions(tmp_path):
             1,
             0,
         ]
+
+
+@pytest.mark.parametrize("entry_counts", [(8, 0), (5, 3)], ids=["owned", "shared"])
+def test_index_scan_statistics_ivf_partition_bytes(tmp_path, entry_counts):
+    centroids = np.eye(2, dtype=np.float32)
+    vectors = np.repeat(centroids, entry_counts, axis=0)
+    dataset = lance.write_dataset(
+        vec_to_table(data=vectors), tmp_path, data_storage_version="2.2"
+    )
+    dataset.create_index(
+        "vector", "IVF_FLAT", num_partitions=2, ivf_centroids=centroids
+    )
+    with pytest.raises(ValueError, match="requires include_segment_stats"):
+        dataset.index_scan_statistics("vector_idx", include_partition_bytes=True)
+    with pytest.raises(ValueError, match="requires include_segment_stats"):
+        dataset.index_scan_statistics_many([], include_partition_bytes=True)
+
+    baseline = dataset.index_scan_statistics("vector_idx", include_segment_stats=True)
+    assert baseline.segments[0].ivf.partition_bytes is None
+    results = dataset.index_scan_statistics_many(
+        ["vector_idx", "vector_idx"],
+        include_segment_stats=True,
+        include_partition_bytes=True,
+    )
+    assert len(results) == 2
+    for stats in results:
+        ivf = stats.segments[0].ivf
+        assert ivf.partition_entry_counts == list(entry_counts)
+        if entry_counts[1] == 0:
+            assert ivf.partition_bytes[0] > 0
+            assert ivf.partition_bytes[1] == 0
+        else:
+            assert ivf.partition_bytes is None
