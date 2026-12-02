@@ -4336,6 +4336,108 @@ mod tests {
         }
     }
 
+    /// A writer that fails every write once `fail_after` bytes were accepted.
+    struct FailingWriter {
+        written: usize,
+        fail_after: usize,
+    }
+
+    impl tokio::io::AsyncWrite for FailingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.written >= self.fail_after {
+                return std::task::Poll::Ready(Err(std::io::Error::other(
+                    "injected write failure",
+                )));
+            }
+            self.written += buf.len();
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Writer for FailingWriter {
+        async fn tell(&mut self) -> lance_core::Result<usize> {
+            Ok(self.written)
+        }
+
+        async fn shutdown(&mut self) -> lance_core::Result<lance_io::object_writer::WriteResult> {
+            Ok(lance_io::object_writer::WriteResult {
+                size: self.written,
+                e_tag: None,
+            })
+        }
+    }
+
+    /// When a deferred page write fails, the error is returned, the encodes
+    /// still pending are drained, and the writer has nothing left to write.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_deferred_batch_write_failure_drains_pending(
+        #[case] version: ConcreteFileVersion,
+    ) {
+        let width = 64_i32;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new(
+                "pq_code",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), width),
+                true,
+            ),
+        ]));
+        let batches = pq_code_batches(&arrow_schema, 40, width);
+        let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        // Small buffers make every batch emit pages, so writes (and failures) happen early.
+        let options = FileWriterOptions {
+            data_cache_bytes: Some(1024),
+            max_page_bytes: Some(1024),
+            keep_original_array: None,
+        };
+        let mut writer = create_writer(
+            Box::new(FailingWriter {
+                written: 0,
+                fail_after: 4096,
+            }),
+            lance_schema,
+            version,
+            options,
+        )
+        .unwrap();
+
+        let mut failed = false;
+        for batch in &batches {
+            if writer.write_batch_deferred(batch, 4).await.is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "the injected write failure was never hit");
+        // The failed call drained the pending encodes, so only the writer's own
+        // (failing) sink remains: nothing is left to encode or write.
+        writer.write_pending().await.unwrap();
+    }
+
     /// Interleaving deferred writes with `write_batch`, `tell` and
     /// `add_global_buffer` writes the same bytes as writing everything inline.
     #[tokio::test]

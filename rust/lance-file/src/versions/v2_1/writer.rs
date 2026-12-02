@@ -19,7 +19,10 @@ use crate::{
     format::{MAGIC, pbfile},
     writer::{
         FileWriteSummary, FileWriterOptions,
-        structural::{EncodedBatchBody, EncodingPipeline, StructuralFileSink, encode_batch_body},
+        structural::{
+            EncodedBatchBody, EncodingPipeline, StructuralFileSink, drain_pending_encodes,
+            encode_batch_body,
+        },
     },
 };
 
@@ -129,7 +132,23 @@ impl Writer {
     /// A batch whose encoding needs out-of-line buffers is rejected while any
     /// earlier batch is unwritten. Any other operation on the writer first
     /// writes all pending batches.
+    ///
+    /// If an error occurs, the remaining pending encodes are run to
+    /// completion (and their results discarded) before it is returned, so no
+    /// encode task outlives the failed call.
     pub async fn write_batch_deferred(
+        &mut self,
+        batch: &RecordBatch,
+        max_pending: usize,
+    ) -> Result<()> {
+        let result = self.try_write_batch_deferred(batch, max_pending).await;
+        if result.is_err() {
+            drain_pending_encodes(&mut self.pending).await;
+        }
+        result
+    }
+
+    async fn try_write_batch_deferred(
         &mut self,
         batch: &RecordBatch,
         max_pending: usize,
@@ -153,7 +172,18 @@ impl Writer {
     }
 
     /// Write every batch scheduled by [`Self::write_batch_deferred`].
+    ///
+    /// If an error occurs, the remaining pending encodes are run to
+    /// completion (and their results discarded) before it is returned.
     pub async fn write_pending(&mut self) -> Result<()> {
+        let result = self.try_write_pending().await;
+        if result.is_err() {
+            drain_pending_encodes(&mut self.pending).await;
+        }
+        result
+    }
+
+    async fn try_write_pending(&mut self) -> Result<()> {
         while let Some(tasks) = self.pending.pop_front() {
             self.sink.write_pages(tasks).await?;
         }

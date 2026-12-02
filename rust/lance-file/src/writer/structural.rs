@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use core::panic;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
@@ -1252,6 +1255,17 @@ fn spawn_eagerly(task: EncodeTask) -> EncodeTask {
     .boxed()
 }
 
+/// Runs every pending encode to completion and discards the results.
+///
+/// Called after a failed write so that no spawned encode outlives the call that
+/// failed (matching the care `write_pages` takes for the batch it was writing).
+/// Errors from the drained encodes are ignored; the caller returns the first error.
+pub async fn drain_pending_encodes(pending: &mut VecDeque<FuturesOrdered<EncodeTask>>) {
+    while let Some(mut tasks) = pending.pop_front() {
+        while tasks.next().await.is_some() {}
+    }
+}
+
 #[cfg(test)]
 mod eager_tests {
     use std::sync::{
@@ -1284,5 +1298,33 @@ mod eager_tests {
             "encode did not start eagerly"
         );
         assert!(task.await.is_err());
+    }
+
+    /// Draining runs every pending encode to completion, even failing ones.
+    #[tokio::test]
+    async fn test_drain_pending_encodes_runs_all_tasks() {
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut pending = VecDeque::new();
+        for batch in 0..3 {
+            let mut tasks = FuturesOrdered::new();
+            for i in 0..3 {
+                let finished = finished.clone();
+                let task: EncodeTask = async move {
+                    tokio::task::yield_now().await;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    if batch == 0 && i == 0 {
+                        Err(Error::internal("failing encode"))
+                    } else {
+                        Err(Error::internal("not a real page"))
+                    }
+                }
+                .boxed();
+                tasks.push_back(task);
+            }
+            pending.push_back(tasks);
+        }
+        drain_pending_encodes(&mut pending).await;
+        assert!(pending.is_empty());
+        assert_eq!(finished.load(Ordering::SeqCst), 9);
     }
 }
