@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::progress::NoopIndexBuildProgress;
+use crate::scalar::inverted::InvertedIndexPlugin;
+use lance_core::ROW_ADDR;
 
 use crate::Index;
 
@@ -24,6 +27,7 @@ async fn test_calculate_included_frags_is_unsupported() -> Result<()> {
         TokenSetFormat::default(),
         "hello",
         100,
+        true,
     )
     .await?;
 
@@ -175,8 +179,11 @@ async fn test_update_preserves_v2_format_version() -> Result<()> {
 
     let format_version = InvertedListFormatVersion::V2;
     let posting_tail_codec = format_version.posting_tail_codec();
+    // A genuine pre-migration segment: it is loaded below as a legacy V2
+    // index, so its docs file has to carry the legacy identity column too.
     let mut partition =
-        InnerBuilder::new_with_format_version(0, false, TokenSetFormat::default(), format_version);
+        InnerBuilder::new_with_format_version(0, false, TokenSetFormat::default(), format_version)
+            .with_identity_column(lance_core::ROW_ID);
     partition.tokens.get_or_add("hello");
     let mut posting_list =
         PostingListBuilder::new_with_posting_tail_codec(false, posting_tail_codec);
@@ -209,13 +216,15 @@ async fn test_update_preserves_v2_format_version() -> Result<()> {
         .unwrap();
     writer.finish_with_metadata(metadata).await.unwrap();
 
-    let index = InvertedIndex::load(src_store, None, &LanceCache::no_cache()).await?;
+    let index = InvertedIndex::load(src_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
     assert_eq!(index.format_version(), format_version);
     assert_eq!(index.index_version(), INVERTED_INDEX_VERSION_V2);
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("doc", DataType::Utf8, true),
-        Field::new(ROW_ID, DataType::UInt64, false),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
     ]));
     let docs = Arc::new(StringArray::from(vec![Some("hello again")]));
     let row_ids = Arc::new(UInt64Array::from(vec![101u64]));
@@ -227,7 +236,9 @@ async fn test_update_preserves_v2_format_version() -> Result<()> {
 
     assert_eq!(created.index_version, INVERTED_INDEX_VERSION_V2);
 
-    let updated = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+    let updated = InvertedIndex::load(dest_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
     assert_eq!(updated.format_version(), format_version);
     assert_eq!(updated.index_version(), INVERTED_INDEX_VERSION_V2);
     // Consolidating the two tiny partitions must preserve their V2 format.
@@ -261,13 +272,16 @@ async fn test_block_size_256_writes_v3_metadata_and_index_version() -> Result<()
     let format_version = params.resolved_format_version();
     assert_eq!(format_version, InvertedListFormatVersion::V3);
 
+    // Loaded below as a legacy V3 segment, so the file carries that domain's
+    // identity column.
     let mut partition = InnerBuilder::new_with_format_version_and_block_size(
         0,
         false,
         TokenSetFormat::default(),
         format_version,
         params.posting_block_size(),
-    );
+    )
+    .with_identity_column(lance_core::ROW_ID);
     partition.tokens.get_or_add("hello");
     let mut posting_list = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
         false,
@@ -281,7 +295,9 @@ async fn test_block_size_256_writes_v3_metadata_and_index_version() -> Result<()
 
     write_test_metadata(&src_store, vec![0], params).await;
 
-    let index = InvertedIndex::load(src_store, None, &LanceCache::no_cache()).await?;
+    let index = InvertedIndex::load(src_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
     assert_eq!(index.format_version(), InvertedListFormatVersion::V3);
     assert_eq!(index.index_version(), INVERTED_INDEX_VERSION_V3);
 
@@ -290,7 +306,9 @@ async fn test_block_size_256_writes_v3_metadata_and_index_version() -> Result<()
         .await?;
     assert_eq!(created.index_version, INVERTED_INDEX_VERSION_V3);
 
-    let updated = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+    let updated = InvertedIndex::load(dest_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
     assert_eq!(updated.format_version(), InvertedListFormatVersion::V3);
     assert_eq!(updated.index_version(), INVERTED_INDEX_VERSION_V3);
 
@@ -318,6 +336,7 @@ async fn test_merge_segments_preserves_arrow_token_set_format() -> Result<()> {
         TokenSetFormat::Arrow,
         "hello",
         100,
+        false,
     )
     .await?;
     assert_eq!(index.index_version(), 0);
@@ -331,7 +350,9 @@ async fn test_merge_segments_preserves_arrow_token_set_format() -> Result<()> {
     .await?;
 
     assert_eq!(created.index_version, 0);
-    let merged = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+    let merged = InvertedIndex::load(dest_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
     assert_eq!(merged.index_version(), 0);
     assert_eq!(merged.token_set_format, TokenSetFormat::Arrow);
 
@@ -374,7 +395,8 @@ async fn test_merge_segments_preserves_format_version(
         .format_version(format_version);
 
     let index =
-        write_single_partition_index(src_store, params, TokenSetFormat::Fst, "hello", 100).await?;
+        write_single_partition_index(src_store, params, TokenSetFormat::Fst, "hello", 100, false)
+            .await?;
     assert_eq!(index.format_version(), format_version);
 
     let created = InvertedIndex::merge_segments(
@@ -387,7 +409,9 @@ async fn test_merge_segments_preserves_format_version(
     .await?;
     assert_eq!(created.index_version, format_version.index_version());
 
-    let merged = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+    let merged = InvertedIndex::load(dest_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
     assert_eq!(merged.format_version(), format_version);
     assert_eq!(merged.index_version(), format_version.index_version());
 
@@ -420,7 +444,9 @@ async fn test_merge_v1_segments_with_empty_segment(#[case] is_empty_first: bool)
     let params = InvertedIndexParams::default().format_version(InvertedListFormatVersion::V1);
 
     write_test_metadata(&empty_store, Vec::new(), params.clone()).await;
-    let empty = InvertedIndex::load(empty_store, None, &LanceCache::no_cache()).await?;
+    let empty = InvertedIndex::load(empty_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
     assert_eq!(empty.partition_count(), 0);
     assert_eq!(empty.format_version(), InvertedListFormatVersion::V1);
 
@@ -430,6 +456,7 @@ async fn test_merge_v1_segments_with_empty_segment(#[case] is_empty_first: bool)
         TokenSetFormat::default(),
         "hello",
         100,
+        false,
     )
     .await?;
     let segments = if is_empty_first {
@@ -448,7 +475,9 @@ async fn test_merge_v1_segments_with_empty_segment(#[case] is_empty_first: bool)
     .await?;
     assert_eq!(created.index_version, INVERTED_INDEX_VERSION_V1);
 
-    let merged = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+    let merged = InvertedIndex::load(dest_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
     assert_eq!(merged.format_version(), InvertedListFormatVersion::V1);
     assert_eq!(merged.index_version(), INVERTED_INDEX_VERSION_V1);
 
@@ -492,11 +521,18 @@ async fn test_merge_segments_uses_memory_limit_for_old_partitions() -> Result<()
         TokenSetFormat::default(),
         "alpha",
         100,
+        true,
     )
     .await?;
-    let second =
-        write_single_partition_index(src_store_2, params, TokenSetFormat::default(), "beta", 200)
-            .await?;
+    let second = write_single_partition_index(
+        src_store_2,
+        params,
+        TokenSetFormat::default(),
+        "beta",
+        200,
+        true,
+    )
+    .await?;
 
     let mut builder = InvertedIndexBuilder::new(InvertedIndexParams::default().memory_limit_mb(0))
         .with_token_set_format(TokenSetFormat::default());
@@ -617,4 +653,130 @@ async fn fts_total_hits_resident_evidence_and_overlapping_partitions() -> Result
         Some(4)
     );
     Ok(())
+}
+
+/// A segment's document identity column is derived from the `index_version` it
+/// is trained at, never chosen beside it, so the public training entry points
+/// cannot produce a row-address-domain segment that names its column `_rowid`
+/// (the shape of the batch-remap bug, and a layout the format does not allow).
+#[rstest::rstest]
+#[case::row_address_domain(false)]
+#[case::legacy(true)]
+#[tokio::test]
+async fn train_names_the_identity_column_for_its_version(#[case] legacy: bool) -> Result<()> {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let params = InvertedIndexParams::default();
+    let (expected_version, expected_column) = if legacy {
+        (
+            InvertedIndexPlugin::legacy_index_version(&params),
+            lance_core::ROW_ID,
+        )
+    } else {
+        (INVERTED_ROW_ADDR_DOMAIN_VERSION, ROW_ADDR)
+    };
+    let at_version = legacy.then_some(expected_version);
+    let created = match at_version {
+        None => {
+            InvertedIndexPlugin::train_inverted_index(
+                identity_training_stream(),
+                store.as_ref(),
+                params,
+                None,
+                Arc::new(NoopIndexBuildProgress),
+            )
+            .await?
+        }
+        Some(version) => {
+            InvertedIndexPlugin::train_inverted_index_at_version(
+                identity_training_stream(),
+                store.as_ref(),
+                params,
+                None,
+                Arc::new(NoopIndexBuildProgress),
+                version,
+            )
+            .await?
+        }
+    };
+    assert_eq!(created.index_version, expected_version);
+
+    let cache = LanceCache::no_cache();
+    let load = InvertedIndex::load(store.clone(), None, &cache);
+    let index = if expected_column == ROW_ADDR {
+        load.await?
+    } else {
+        load.in_legacy_row_id_domain().await?
+    };
+    assert_eq!(index.index_version(), expected_version);
+    // Read the column off the file rather than the loaded index, whose own
+    // name is derived from the declared version and so would agree either way.
+    for partition in &index.partitions {
+        let reader = store
+            .open_index_file(&crate::scalar::inverted::builder::doc_file_path(
+                partition.id(),
+            ))
+            .await?;
+        assert_eq!(
+            crate::scalar::inverted::documents::docs_identity_column_of(reader.as_ref())?,
+            expected_column,
+            "a segment at version {expected_version} must store identities under \
+             {expected_column}"
+        );
+    }
+    Ok(())
+}
+
+/// Training refuses a version this build does not write, rather than labelling
+/// a segment something its contents do not match.
+#[tokio::test]
+async fn train_rejects_a_version_it_does_not_write() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let result = InvertedIndexPlugin::train_inverted_index_at_version(
+        identity_training_stream(),
+        store.as_ref(),
+        InvertedIndexParams::default(),
+        None,
+        Arc::new(NoopIndexBuildProgress),
+        INVERTED_ROW_ADDR_DOMAIN_VERSION + 1,
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("a version this build does not write must be refused");
+    };
+    assert!(
+        error.to_string().contains("cannot train an FTS segment"),
+        "unexpected error: {error}"
+    );
+}
+
+fn identity_training_stream() -> SendableRecordBatchStream {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("doc", DataType::Utf8, true),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec![Some("hello world"), Some("hello")])),
+            Arc::new(UInt64Array::from(vec![
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(1, 0)),
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(1, 1)),
+            ])),
+        ],
+    )
+    .unwrap();
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::iter(vec![Ok(batch)]),
+    ))
 }

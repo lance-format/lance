@@ -30,16 +30,16 @@ use crate::data::{
     BlockInfo, DataBlock, VariableWidthBlock, concat_decoded_arrays, dictionary_batch_limit,
 };
 use crate::decoder::{
-    ColumnInfo, DecodePageTask, DecodedArray, DrainLimit, FilterExpression, IO_REQUEST_BATCH_BYTES,
-    ListReadMode, LoadedPageShard, MessageType, PageEncoding, PageInfo, RequestBatch,
-    ScheduledScanLine, SchedulerContext, StructuralDecodeArrayTask, StructuralFieldDecoder,
-    StructuralFieldScheduler, StructuralPageDecoder, StructuralSchedulingJob, UnloadedPageShard,
-    VariablePageDecodePlan,
+    ColumnInfo, DecodePageTask, DecodedArray, DecodedPage, DrainLimit, FilterExpression,
+    IO_REQUEST_BATCH_BYTES, ListReadMode, LoadedPageShard, MessageType, PageEncoding, PageInfo,
+    RequestBatch, ScheduledScanLine, SchedulerContext, StructuralDecodeArrayTask,
+    StructuralFieldDecoder, StructuralFieldScheduler, StructuralPageDecoder,
+    StructuralSchedulingJob, UnloadedPageShard, VariablePageDecodePlan,
 };
 use crate::encodings::logical::primitive::blob::{BlobDescriptionPageScheduler, BlobPageScheduler};
 use crate::format::metadata::PageLayout;
 use crate::format::{EncodingUtils, metadata};
-use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation};
+use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation, RepDefUnraveler};
 
 use super::structure::StructuralProjection;
 use super::{
@@ -923,6 +923,8 @@ impl StructuralFieldScheduler for StructuralPrimitiveFieldScheduler {
     }
 }
 
+type VariableBatchDecodePlan = (VariablePageDecodePlan, Vec<(u64, u64)>);
+
 /// Takes the output from several pages decoders and
 /// concatenates them.
 #[derive(Debug)]
@@ -933,20 +935,34 @@ pub struct StructuralCompositeDecodeArrayTask {
 }
 
 impl StructuralCompositeDecodeArrayTask {
-    fn variable_decode_plan(&self) -> Option<(VariablePageDecodePlan, Vec<(u64, u64)>)> {
+    fn variable_offset_width(&self) -> Option<u8> {
         if self.tasks.len() <= 1 {
             return None;
         }
-        let bits_per_offset = match self.data_type {
-            DataType::Utf8 | DataType::Binary => 32,
-            DataType::LargeUtf8 | DataType::LargeBinary => 64,
-            _ => return None,
-        };
+        match self.data_type {
+            DataType::Utf8 | DataType::Binary => Some(32),
+            DataType::LargeUtf8 | DataType::LargeBinary => Some(64),
+            _ => None,
+        }
+    }
+
+    fn variable_decode_plan(&self) -> Option<VariableBatchDecodePlan> {
+        let bits_per_offset = self.variable_offset_width()?;
+        Self::combine_variable_plans(
+            bits_per_offset,
+            self.tasks.iter().map(|task| task.variable_decode_plan()),
+        )
+    }
+
+    fn combine_variable_plans(
+        bits_per_offset: u8,
+        plans: impl ExactSizeIterator<Item = Option<VariablePageDecodePlan>>,
+    ) -> Option<VariableBatchDecodePlan> {
         let mut num_values = 0u64;
         let mut decompressed_bytes = 0u64;
-        let mut page_plans = Vec::with_capacity(self.tasks.len());
-        for task in &self.tasks {
-            let plan = task.variable_decode_plan()?;
+        let mut page_plans = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let plan = plan?;
             if plan.bits_per_offset != bits_per_offset {
                 return None;
             }
@@ -965,6 +981,41 @@ impl StructuralCompositeDecodeArrayTask {
                 bits_per_offset,
             },
             page_plans,
+        ))
+    }
+
+    fn prepare_dictionary_pages(
+        &mut self,
+        bits_per_offset: u8,
+    ) -> Result<Option<VariableBatchDecodePlan>> {
+        // A dictionary's selected keys are available after page decode, but its
+        // payload has not been expanded yet. Keep the decoded page for fallback
+        // as well, so keys and definition levels are never decoded twice.
+        let mut tasks = std::mem::take(&mut self.tasks).into_iter();
+        self.tasks.reserve(tasks.len());
+        let mut plans = Vec::with_capacity(tasks.len());
+        for task in tasks.by_ref() {
+            let (task, plan) = if let Some(plan) = task.variable_decode_plan() {
+                (task, Some(plan))
+            } else {
+                let page = task.decode()?;
+                let plan = match &page.data {
+                    DataBlock::Dictionary(dict) => dict.variable_decode_plan(),
+                    _ => None,
+                };
+                let task: Box<dyn DecodePageTask> = Box::new(PreparedVariablePage { page, plan });
+                (task, plan)
+            };
+            self.tasks.push(task);
+            plans.push(plan);
+            if plan.is_none_or(|plan| plan.bits_per_offset != bits_per_offset) {
+                self.tasks.extend(tasks);
+                return Ok(None);
+            }
+        }
+        Ok(Self::combine_variable_plans(
+            bits_per_offset,
+            plans.into_iter(),
         ))
     }
 
@@ -993,6 +1044,11 @@ impl StructuralCompositeDecodeArrayTask {
             }
         }
 
+        trace!(
+            "Bridging {} variable-width pages with {} payload bytes",
+            page_plans.len(),
+            plan.decompressed_bytes
+        );
         let mut data = reserve(plan.decompressed_bytes)?;
         let num_offsets = plan.num_values.checked_add(1).ok_or_else(|| {
             Error::invalid_input(format!(
@@ -1018,13 +1074,13 @@ impl StructuralCompositeDecodeArrayTask {
             unravelers.push(task.decode_variable_into(&mut data, &mut offsets)?);
             let produced_bytes = data.len().checked_sub(data_start).ok_or_else(|| {
                 Error::corrupt_file_named(
-                    "variable_full_zip",
+                    "variable_page_bridge",
                     format!("page {page_idx} shortened the shared data buffer"),
                 )
             })? as u64;
             if produced_bytes != expected_bytes {
                 return Err(Error::corrupt_file_named(
-                    "variable_full_zip",
+                    "variable_page_bridge",
                     format!(
                         "page {page_idx} produced {produced_bytes} bytes, expected {expected_bytes}"
                     ),
@@ -1034,13 +1090,13 @@ impl StructuralCompositeDecodeArrayTask {
                 .checked_sub(offsets_start)
                 .ok_or_else(|| {
                     Error::corrupt_file_named(
-                        "variable_full_zip",
+                        "variable_page_bridge",
                         format!("page {page_idx} shortened the shared offsets buffer"),
                     )
                 })? as u64;
             if produced_offsets != expected_values {
                 return Err(Error::corrupt_file_named(
-                    "variable_full_zip",
+                    "variable_page_bridge",
                     format!(
                         "page {page_idx} produced {produced_offsets} offsets, expected {expected_values}"
                     ),
@@ -1117,9 +1173,42 @@ impl StructuralCompositeDecodeArrayTask {
     }
 }
 
+#[derive(Debug)]
+struct PreparedVariablePage {
+    page: DecodedPage,
+    plan: Option<VariablePageDecodePlan>,
+}
+
+impl DecodePageTask for PreparedVariablePage {
+    fn decode(self: Box<Self>) -> Result<DecodedPage> {
+        Ok(self.page)
+    }
+
+    fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        self.plan
+    }
+
+    fn decode_variable_into(
+        self: Box<Self>,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        let DataBlock::Dictionary(dict) = &self.page.data else {
+            return Err(Error::internal("Expected a prepared dictionary page"));
+        };
+        dict.append_planned_variable(out_data, out_offsets)?;
+        Ok(self.page.repdef)
+    }
+}
+
 impl StructuralDecodeArrayTask for StructuralCompositeDecodeArrayTask {
-    fn decode(self: Box<Self>) -> Result<DecodedArray> {
+    fn decode(mut self: Box<Self>) -> Result<DecodedArray> {
         if let Some((plan, page_plans)) = self.variable_decode_plan() {
+            return self.decode_variable(plan, page_plans);
+        }
+        if let Some(bits_per_offset) = self.variable_offset_width()
+            && let Some((plan, page_plans)) = self.prepare_dictionary_pages(bits_per_offset)?
+        {
             return self.decode_variable(plan, page_plans);
         }
         let mut arrays = Vec::with_capacity(self.tasks.len());
@@ -1348,10 +1437,9 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
 mod tests {
     use std::ops::Range;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[cfg(any(feature = "zstd", feature = "lz4"))]
-    use arrow_array::StringArray;
-    use arrow_array::{Array, ArrayRef, Int32Array, StructArray, cast::AsArray};
+    use arrow_array::{Array, ArrayRef, Int32Array, StringArray, StructArray, cast::AsArray};
     use arrow_schema::{DataType, Field as ArrowField};
     use bytes::Bytes;
     use lance_core::{Error, Result};
@@ -1359,6 +1447,7 @@ mod tests {
     use crate::EncodingsIo;
     use crate::buffer::LanceBuffer;
     use crate::compression::VariableWidthOffsets;
+    use crate::data::{BlockInfo, DataBlock, DictionaryDataBlock, FixedWidthDataBlock};
     use crate::decoder::{
         DecodePageTask, DecodedPage, FilterExpression, RequestBatch, SchedulerContext,
         StructuralDecodeArrayTask, StructuralFieldDecoder, StructuralFieldScheduler,
@@ -1443,6 +1532,77 @@ mod tests {
             should_validate: true,
             data_type,
         }
+    }
+
+    #[derive(Debug)]
+    struct CountingPageTask {
+        page: DecodedPage,
+        decode_calls: Arc<AtomicUsize>,
+    }
+
+    impl DecodePageTask for CountingPageTask {
+        fn decode(self: Box<Self>) -> Result<DecodedPage> {
+            self.decode_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.page)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::bridge(true)]
+    #[case::fallback(false)]
+    fn test_dictionary_bridge_reuses_decoded_keys(#[case] can_bridge: bool) {
+        fn string_block(items: Vec<&str>) -> DataBlock {
+            DataBlock::from_decoded_array(Arc::new(StringArray::from(items)))
+        }
+
+        fn dictionary(items: Vec<&str>) -> DataBlock {
+            DataBlock::Dictionary(DictionaryDataBlock::from_parts(
+                FixedWidthDataBlock {
+                    data: LanceBuffer::from(vec![1_u8, 0, 1]),
+                    bits_per_value: 8,
+                    num_values: 3,
+                    block_info: BlockInfo::new(),
+                },
+                string_block(items),
+            ))
+        }
+
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let make_task = |data: DataBlock, decode_calls| {
+            let repdef = RepDefUnraveler::new(
+                None,
+                None,
+                vec![DefinitionInterpretation::AllValidItem].into(),
+                data.num_values(),
+            );
+            Box::new(CountingPageTask {
+                page: DecodedPage { data, repdef },
+                decode_calls,
+            })
+        };
+        let second = if can_bridge {
+            dictionary(vec!["much longer", ""])
+        } else {
+            string_block(vec!["", "much longer", ""])
+        };
+        let mut composite = mock_variable_composite(
+            DataType::Utf8,
+            vec![
+                make_task(dictionary(vec!["a", "beta"]), first_calls.clone()),
+                make_task(second, second_calls.clone()),
+            ],
+        );
+
+        assert_eq!(
+            composite.prepare_dictionary_pages(32).unwrap().is_some(),
+            can_bridge
+        );
+        let actual = Box::new(composite).decode().unwrap();
+        let expected = StringArray::from(vec!["beta", "a", "beta", "", "much longer", ""]);
+        assert_eq!(actual.array.as_ref(), &expected as &dyn Array);
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
     }
 
     #[rstest::rstest]

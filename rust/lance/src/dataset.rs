@@ -43,7 +43,7 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_table_runtime::{Table, TableState, TableView};
@@ -1114,22 +1114,23 @@ impl Dataset {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// When `version` is the version this handle is checked out at, the
-    /// in-memory manifest is used and the transaction is read directly from
-    /// storage, so no manifest download is needed. Otherwise the version's
-    /// manifest is read transiently: no historical `Dataset` is constructed,
-    /// no `IndexSection` is decoded, and no session cache is written, so
-    /// scanning many historical versions does not fill the shared caches. A
-    /// manifest that the session cache already holds (for example after
-    /// `checkout_version`) is reused instead of being downloaded again.
+    /// On the main branch, the held version uses the in-memory manifest without
+    /// looking up its location. On a named branch, even the held version is
+    /// resolved again. A manifest cached with that location's ETag can be reused.
+    /// On a cache miss the manifest is read transiently. A lookup constructs no
+    /// `Dataset`, decodes no `IndexSection`, and writes no session cache entries.
     ///
     /// Neither path consults or populates the session's transaction cache
     /// (unlike [`Self::read_transaction`]): that cache is keyed only by
     /// version number, which is not safe to reuse across a dataset dropped
     /// and recreated at the same URI within the same session (see #8916).
     ///
+    /// On a handle opened through a named-branch tag, numbered reads resolve
+    /// the current version record in storage. The timestamp and transaction
+    /// describe the same publication. Recreating the branch invalidates these reads.
+    ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up).
+    /// been cleaned up) or the handle's branch has been deleted and recreated.
     ///
     /// # Example
     ///
@@ -2003,17 +2004,44 @@ impl Dataset {
                 })?;
                 let offsets = sample_row_offsets(&mut rand::rng(), num_rows, n);
 
-                let row_addrs = row_offsets_to_row_addresses(&selected_fragments, &offsets).await?;
-                let dataset = Arc::new(self.clone());
-                let projection = Arc::new(
-                    ProjectionRequest::from(projection.clone())
-                        .into_projection_plan(dataset.clone())?,
-                );
-                TakeBuilder::try_new_from_addresses(dataset, row_addrs, projection)?
-                    .execute()
+                self.take_offsets_in_fragments(&selected_fragments, &offsets, projection)
                     .await
             }
         }
+    }
+
+    /// The rows at `offsets`, counted over the live rows of `fragment_ids`, or
+    /// of the whole dataset when `None`.
+    pub(crate) async fn take_offsets(
+        &self,
+        offsets: &[u64],
+        projection: &Schema,
+        fragment_ids: Option<&[u32]>,
+    ) -> Result<RecordBatch> {
+        match fragment_ids {
+            None => self.take(offsets, projection.clone()).await,
+            Some(fragment_ids) => {
+                let fragments = self.get_fragments_from_ids(fragment_ids)?;
+                self.take_offsets_in_fragments(&fragments, offsets, projection)
+                    .await
+            }
+        }
+    }
+
+    async fn take_offsets_in_fragments(
+        &self,
+        fragments: &[FileFragment],
+        offsets: &[u64],
+        projection: &Schema,
+    ) -> Result<RecordBatch> {
+        let row_addrs = row_offsets_to_row_addresses(fragments, offsets).await?;
+        let dataset = Arc::new(self.clone());
+        let projection = Arc::new(
+            ProjectionRequest::from(projection.clone()).into_projection_plan(dataset.clone())?,
+        );
+        TakeBuilder::try_new_from_addresses(dataset, row_addrs, projection)?
+            .execute()
+            .await
     }
 
     /// Delete rows based on a predicate.
@@ -2121,9 +2149,9 @@ impl Dataset {
         };
         if let Some(session) = session {
             ds.index_cache = Arc::new(session.index_cache.for_dataset(&ds.table_state.uri));
-            ds.table_state.metadata_cache =
-                Arc::new(session.metadata_cache().for_dataset(ds.uri()));
-            ds.table_state.set_session(session.table_session.clone());
+            ds.table_state
+                .reconfigure_session(&ds.manifest, session.table_session.clone())
+                .await;
             ds.session = session;
         }
 
@@ -3660,12 +3688,7 @@ impl Dataset {
             }
         }
 
-        let indices = read_manifest_indexes(
-            self.table_state.object_store.as_ref(),
-            &self.table_state.manifest_location,
-            &self.manifest,
-        )
-        .await?;
+        let indices = self.table_state.read_index_metadata(&self.manifest).await?;
 
         for index in &indices {
             if lance_table::system_index::frag_reuse::metadata::is_tagged(index) {

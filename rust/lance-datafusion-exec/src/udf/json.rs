@@ -463,24 +463,33 @@ fn extract_json_path_with_type(
         Ok(Some(owned_value)) => {
             let raw = owned_value.as_raw();
 
-            // Determine type using JsonbType enum
-            let jsonb_type = if raw.is_null().unwrap_or(false) {
+            // Determine type using JsonbType enum. A probe that fails means
+            // the selected bytes are not the JSONB value its header claims;
+            // swallowed, such a value would be tagged and handed to index
+            // training as a value no reader can decode.
+            let failed = |e: lance_jsonb::Error| {
+                common::execution_error(format!(
+                    "Failed to determine the type of the value at path '{}': {}",
+                    path, e
+                ))
+            };
+            let jsonb_type = if raw.is_null().map_err(failed)? {
                 JsonbType::Null
-            } else if raw.is_boolean().unwrap_or(false) {
+            } else if raw.is_boolean().map_err(failed)? {
                 JsonbType::Boolean
-            } else if raw.is_number().unwrap_or(false) {
-                let is_float_storage =
-                    matches!(raw.as_number(), Ok(Some(lance_jsonb::Number::Float64(_))));
-                if !is_float_storage && raw.is_i64().unwrap_or(false) {
+            } else if raw.is_number().map_err(failed)? {
+                let number = raw.as_number().map_err(failed)?;
+                let is_float_storage = matches!(number, Some(lance_jsonb::Number::Float64(_)));
+                if !is_float_storage && raw.is_i64().map_err(failed)? {
                     JsonbType::Int64
                 } else {
                     JsonbType::Float64
                 }
-            } else if raw.is_string().unwrap_or(false) {
+            } else if raw.is_string().map_err(failed)? {
                 JsonbType::String
-            } else if raw.is_array().unwrap_or(false) {
+            } else if raw.is_array().map_err(failed)? {
                 JsonbType::Array
-            } else if raw.is_object().unwrap_or(false) {
+            } else if raw.is_object().map_err(failed)? {
                 JsonbType::Object
             } else {
                 JsonbType::String // default to string
@@ -1488,6 +1497,35 @@ mod tests {
             assert_eq!(type_tags.value(0), expected.as_u8());
         }
 
+        Ok(())
+    }
+
+    /// A selected value whose bytes do not decode is an error. Returned with
+    /// a type tag, index training would pick a target type from bytes that
+    /// no reader can read.
+    #[tokio::test]
+    async fn test_json_extract_with_type_rejects_undecodable_value() -> Result<()> {
+        // {"v": X}. X sits behind a container jentry, so the selector hands
+        // it over unread, but it holds a scalar number whose payload tag no
+        // decoder knows.
+        let document = [
+            0x40, 0x00, 0x00, 0x01, // object header, one entry
+            0x10, 0x00, 0x00, 0x01, // key jentry: a string of one byte
+            0x50, 0x00, 0x00, 0x0A, // value jentry: a container of ten bytes
+            b'v', 0x20, 0x00, 0x00, 0x00, // X: scalar header
+            0x20, 0x00, 0x00, 0x02, // X: number jentry of two bytes
+            0x80, 0x01, // X: a number payload with an unknown tag
+        ];
+        let jsonb_array: ArrayRef =
+            Arc::new(LargeBinaryArray::from(vec![Some(document.as_slice())]));
+        let path_array: ArrayRef = Arc::new(StringArray::from(vec![Some("$.v")]));
+
+        let result =
+            json_extract_with_type_impl(&[jsonb_array.clone(), path_array.clone()]).unwrap_err();
+        assert!(result.to_string().contains("$.v"), "{result}");
+        // The typed getter, which reads the same value by key, already refuses it.
+        let key_array: ArrayRef = Arc::new(StringArray::from(vec![Some("v")]));
+        assert!(json_get_float_impl(&[jsonb_array, key_array]).is_err());
         Ok(())
     }
 
