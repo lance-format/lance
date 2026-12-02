@@ -63,9 +63,9 @@ row ids throughout, and merging never combines segments of differing domain.
 
 Each segment's manifest `VectorIndexDetails` may contain
 `coarse_quantizer_fingerprint` (optional bytes, field 10): the raw 32-byte output
-of unkeyed BLAKE3, not hexadecimal text. It identifies the final persisted IVF
-coarse-routing state, not the entire index, quantization codebook compatibility,
-or eligibility for physical segment merging.
+of unkeyed BLAKE3 using the v1 encoding below, not hexadecimal text. It identifies
+the final persisted IVF coarse-routing state, not the entire index, quantization
+codebook compatibility, or eligibility for physical segment merging.
 
 Writers must recompute the fingerprint when routing state changes, and omit or
 clear it when no reliable fingerprint can be computed. An unchanged routing
@@ -108,10 +108,14 @@ fingerprints must not share routing. The fingerprint is a writer assertion,
 not an index-file integrity checksum.
 
 Older readers may ignore the optional field; existing indices need no rewrite
-and use independent routing when it is absent. This encoding must not be
-repurposed for different routing semantics. Future encodings require a separately
-specified domain and must not make incompatible routing states compare equal.
-The stored digest has no separate version byte.
+and use independent routing when it is absent. Field 10 is reserved for this v1
+encoding and must not be repurposed. Future fingerprint schemes require a
+different optional field and a separately specified domain. Writers may also
+populate field 10 only if they can compute a valid v1 fingerprint for the final
+routing state; otherwise they must omit or clear it. A v1 reader ignores unknown
+fields and routes those segments independently when field 10 is absent.
+The digest contains neither a readable domain nor a version byte: changing the
+hash domain alone does not make an unknown scheme detectable by a v1 reader.
 
 ## PCA Pre-transform
 

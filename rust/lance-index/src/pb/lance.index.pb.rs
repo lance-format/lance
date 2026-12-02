@@ -324,13 +324,14 @@ pub struct VectorIndexDetails {
     #[prost(map = "string, string", tag = "9")]
     pub runtime_hints:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-    /// A 32-byte BLAKE3 fingerprint of the final IVF coarse-routing state:
+    /// A 32-byte v1 BLAKE3 fingerprint of the final IVF coarse-routing state:
     /// - Index distance metric.
     /// - Centroid scalar type and shape (count and dimension).
     /// - Centroid values in partition-ID order and coordinate order.
     ///
     /// Readers may reuse routing only for identical, well-formed fingerprints.
-    /// Absent when no reliable fingerprint is available.
+    /// This field is reserved for v1; future schemes use a different field.
+    /// Absent when no reliable v1 fingerprint is available.
     /// See "Coarse-routing fingerprint" in
     /// docs/src/format/index/vector/index.md for the canonical encoding.
     #[prost(bytes = "vec", optional, tag = "10")]
