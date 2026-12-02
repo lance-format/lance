@@ -579,7 +579,6 @@ impl AsyncWrite for ObjectWriter {
                         });
                         self.state = UploadState::CreatingUpload(fut);
                     }
-                    // TODO: Make max concurrency configurable from storage options.
                     UploadState::InProgress {
                         upload,
                         part_idx,

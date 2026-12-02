@@ -1547,6 +1547,38 @@ mod tests {
             index_matches_criteria(&ngram_index, &criteria, &[&field], true, &schema).unwrap();
         assert!(!result);
 
+        // A JSON index answers equality on the value at a path, not on the
+        // document, so it must not be chosen as an exact-equality join key
+        // even when its target index is exact.
+        let mut json_index = make_index_metadata("json_index", 1, Some(IndexType::BTree));
+        json_index.index_details = Some(Arc::new(
+            prost_types::Any::from_msg(&lance_index::pb::JsonIndexDetails {
+                path: "p".to_string(),
+                target_details: Some(
+                    prost_types::Any::from_msg(&BTreeIndexDetails::default()).unwrap(),
+                ),
+                target_data_type: 0,
+                target_index_version: Some(0),
+            })
+            .unwrap(),
+        ));
+        let json_field = Field::new_arrow("myjson", DataType::Utf8, true).unwrap();
+        let json_schema = lance_core::datatypes::Schema {
+            fields: vec![json_field.clone()],
+            metadata: Default::default(),
+        };
+        let result =
+            index_matches_criteria(&json_index, &criteria, &[&json_field], false, &json_schema)
+                .unwrap();
+        assert!(!result);
+
+        // Without the exact-equality requirement the same index still matches.
+        criteria.must_support_exact_equality = false;
+        let result =
+            index_matches_criteria(&json_index, &criteria, &[&json_field], false, &json_schema)
+                .unwrap();
+        assert!(result);
+
         // test multiple indices
         let mut criteria = IndexCriteria {
             must_support_fts: false,

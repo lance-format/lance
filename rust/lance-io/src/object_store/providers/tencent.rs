@@ -9,8 +9,8 @@ use url::Url;
 
 use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
-    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
-    ObjectStoreParams, ObjectStoreProvider, StorageOptions,
+    CommitHandlerType, DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM,
+    DEFAULT_MAX_IOP_SIZE, ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions,
 };
 use lance_core::error::{Error, Result};
 
@@ -86,7 +86,7 @@ impl ObjectStoreProvider for TencentStoreProvider {
             .map_err(|e| Error::invalid_input(format!("Failed to create COS operator: {:?}", e)))?;
         let operator = finish_opendal_operator(operator, storage_options.client_max_retries());
 
-        let opendal_store = Arc::new(OpendalStore::new(operator));
+        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(OpendalStore::new(operator));
 
         let mut url = base_path;
         if !url.path().ends_with('/') {
@@ -95,7 +95,8 @@ impl ObjectStoreProvider for TencentStoreProvider {
 
         Ok(ObjectStore {
             scheme: "cos".to_string(),
-            inner: opendal_store,
+            commit_handler_type: Some((CommitHandlerType::TencentCos, Arc::downgrade(&inner))),
+            inner,
             external_blob_inner: None,
             mutation_backend: None,
             _external_blob_origin: None,
@@ -105,7 +106,7 @@ impl ObjectStoreProvider for TencentStoreProvider {
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
             download_retry_count: storage_options.download_retry_count(),
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),

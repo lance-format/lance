@@ -50,9 +50,8 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// Unlike a `MultiMatch` plan (one [`super::MatchQueryExec`] per column fused by a
 /// `max` aggregate, i.e. `best_fields`), this is a single node: it opens every
 /// target column's segments, blends their corpus statistics, and runs one merged
-/// scan so term statistics are shared across fields. Per-column boosts are baked
-/// into the blended term frequency, so there is no post-scan boost multiplier or
-/// `AggregateExec(max)`. Emits `(ROW_ID, SCORE)` in [`FTS_SCHEMA`].
+/// scan so term statistics are shared across fields. Per-column weights shape
+/// the blend and the query boost scales its final score. Emits `(ROW_ID, SCORE)` in [`FTS_SCHEMA`].
 ///
 /// Reconstruct the leaf with its complete candidate scope and scorer override.
 /// A shared scorer must be reconnected by the enclosing corpus owner; it is not
@@ -671,7 +670,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 &columns,
                 &tokens,
                 &params,
-                query.operator(),
+                &query,
                 scorer.as_ref(),
                 pre_filter,
                 metrics.as_ref(),

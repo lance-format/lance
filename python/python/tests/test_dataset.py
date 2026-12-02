@@ -1097,6 +1097,21 @@ def test_migrate_to_non_reusable_field_ids(tmp_path: Path, migrate: bool):
     assert field_ids == {"a": 0, "c": 2 if migrate else 1}
 
 
+@pytest.mark.parametrize("enable", [False, True])
+def test_write_dataset_enable_non_reusable_field_ids(tmp_path: Path, enable: bool):
+    ds = lance.write_dataset(
+        pa.table({"a": [1, 2, 3]}), tmp_path, enable_non_reusable_field_ids=enable
+    )
+    ds.add_columns({"b": "a * 10"})
+    ds.drop_columns(["b"])
+    ds.add_columns({"c": "a * 7"})
+
+    fields = lance.dataset(tmp_path).lance_schema.fields()
+    field_ids = {f.name(): f.id() for f in fields}
+    # Without the option, c takes b's dropped ID.
+    assert field_ids == {"a": 0, "c": 2 if enable else 1}
+
+
 def test_tag(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
@@ -1683,6 +1698,20 @@ def test_take_duplicate_index(tmp_path: Path, indices: List[int]):
     expected = table.take(pa.array(indices, pa.int64()))
 
     assert dataset.take(indices) == expected
+
+
+@pytest.mark.parametrize("indices", [[23], [0, 23], [30, 1]])
+def test_take_index_out_of_bounds(tmp_path: Path, indices: List[int]):
+    table = pa.table({"x": range(24)})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=9)
+    dataset.delete("x = 0")
+
+    out_of_bounds = max(indices)
+    with pytest.raises(
+        OSError,
+        match=f"take index {out_of_bounds} is out of bounds for a table with 23 rows",
+    ):
+        dataset.take(indices)
 
 
 def test_take_with_columns(tmp_path: Path):
@@ -11978,6 +12007,36 @@ def test_field_metadata_multiple_fields(tmp_path: Path):
     # str field should be unchanged
     assert str_field.metadata["type"] == "string"
     assert str_field.metadata["encoding"] == "utf8"
+
+
+@pytest.mark.parametrize("data_storage_version", ["2.0", "2.1", "2.2"])
+def test_field_metadata_rejects_decoding_change(tmp_path: Path, data_storage_version):
+    """A metadata update cannot change how a column's stored data decodes."""
+    struct_type = pa.struct([("a", pa.int32()), ("b", pa.int32())])
+    tbl = pa.table(
+        {
+            "s": pa.array([{"a": 1, "b": 2}, {"a": 3, "b": 4}], struct_type),
+            "l": pa.array([[1, 2], [3]], pa.list_(pa.int32())),
+            "bin": pa.array([b"x", b"yy"], pa.large_binary()),
+        }
+    )
+    ds = lance.write_dataset(tbl, tmp_path, data_storage_version=data_storage_version)
+    version = ds.version
+
+    with pytest.raises(OSError, match="'s'.*packed"):
+        ds.update_field_metadata({"s": {"packed": "true"}})
+    with pytest.raises(OSError, match="'l'.*packed"):
+        ds.update_field_metadata({"l": {"packed": "true"}})
+    with pytest.raises(OSError, match="'bin'.*lance-encoding:blob"):
+        ds.update_field_metadata({"bin": {"lance-encoding:blob": "true"}})
+
+    ds = lance.dataset(tmp_path)
+    assert ds.version == version
+    assert ds.to_table() == tbl
+
+    # Other keys on the same columns are still updatable.
+    ds.update_field_metadata({"s": {"description": "a struct"}})
+    assert ds.to_table() == tbl
 
 
 def test_metadata_apis_return_post_image(tmp_path: Path):

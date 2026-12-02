@@ -44,6 +44,7 @@ import org.lance.memwal.ShardWriterConfig;
 import org.lance.merge.MergeInsertAnalysis;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.MergeInsertResult;
+import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.namespace.LanceNamespace;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
@@ -776,6 +777,31 @@ public class Dataset implements Closeable {
         .detached(detached)
         .enableV2ManifestPaths(enableV2ManifestPaths)
         .execute(transaction, true);
+  }
+
+  /**
+   * Commit a prepared merge insert and return a new dataset at the committed version.
+   *
+   * @param result the result of {@link #mergeInsertUncommitted}
+   * @return the committed dataset
+   */
+  public Dataset commitTransaction(UncommittedMergeInsertResult result) {
+    return commitTransaction(result, false, true);
+  }
+
+  /**
+   * Commit a prepared merge insert with the options of {@link #commitTransaction(Transaction,
+   * boolean, boolean)}.
+   *
+   * @param result the result of {@link #mergeInsertUncommitted}
+   * @param detached whether to commit outside the main dataset lineage
+   * @param enableV2ManifestPaths whether to use v2 manifest paths when creating a dataset
+   * @return the committed dataset
+   */
+  public Dataset commitTransaction(
+      UncommittedMergeInsertResult result, boolean detached, boolean enableV2ManifestPaths) {
+    Preconditions.checkNotNull(result, "Merge insert result must not be null");
+    return commitTransaction(result.transaction(), detached, enableV2ManifestPaths);
   }
 
   /**
@@ -2956,6 +2982,36 @@ public class Dataset implements Closeable {
   }
 
   private native MergeInsertResult nativeMergeInsert(
+      MergeInsertParams mergeInsert, long arrowStreamMemoryAddress);
+
+  /**
+   * Execute a merge insert and prepare its transaction for a later commit.
+   *
+   * <p>Preparation consumes the source stream and may write data and deletion files. The prepared
+   * transaction publishes a new version when committed. Use the returned transaction with {@link
+   * CommitBuilder#execute(Transaction)} or {@link #commitTransaction(Transaction)} to retain the
+   * row information needed for conflict resolution. In case of a conflict, prepare again against
+   * the latest version with a new source stream.
+   *
+   * <pre>{@code
+   * try (UncommittedMergeInsertResult result = dataset.mergeInsertUncommitted(params, source);
+   *     Dataset committed = dataset.commitTransaction(result.transaction())) {
+   *   // Read the committed dataset.
+   * }
+   * }</pre>
+   *
+   * @param mergeInsert merge insert options
+   * @param source source data, consumed by this call
+   * @return the prepared transaction and execution statistics
+   */
+  public UncommittedMergeInsertResult mergeInsertUncommitted(
+      MergeInsertParams mergeInsert, ArrowArrayStream source) {
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      return nativeMergeInsertUncommitted(mergeInsert, source.memoryAddress());
+    }
+  }
+
+  private native UncommittedMergeInsertResult nativeMergeInsertUncommitted(
       MergeInsertParams mergeInsert, long arrowStreamMemoryAddress);
 
   /**

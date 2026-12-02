@@ -901,17 +901,7 @@ async fn commit_transaction_inner(
         let may_change_schema = operation_may_change_schema(&pb_transaction);
 
         let current_transaction_file = if !build_config.disable_transaction_file() {
-            // Concurrent executions can submit the very same Transaction. Each
-            // keyed attempt must own its file so a loser cannot delete the
-            // winner's transaction record during conflict cleanup.
-            let attempt_id = append_idempotency_key.map(|_| uuid::Uuid::new_v4());
-            write_transaction_file(
-                object_store,
-                &dataset.state.base,
-                &pb_transaction,
-                attempt_id,
-            )
-            .await?
+            write_transaction_file(object_store, &dataset.state.base, &pb_transaction).await?
         } else {
             String::new()
         };

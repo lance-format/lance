@@ -26,6 +26,7 @@ arrow-schema.workspace = true
 async-trait.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
+aws-smithy-runtime-api = { version = "1", optional = true, features = ["client"] }
 byteorder.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -94,7 +95,7 @@ gcp = [
     "dep:serde_json",
     "dep:quick-xml",
 ]
-aws = ["object_store/aws", "dep:aws-config", "dep:aws-credential-types", "dep:opendal", "opendal/services-s3", "dep:object_store_opendal", "dep:quick-xml"]
+aws = ["object_store/aws", "dep:aws-config", "dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:opendal", "opendal/services-s3", "dep:object_store_opendal", "dep:quick-xml"]
 azure = ["object_store/azure", "dep:opendal", "opendal/services-azblob", "opendal/services-azdls", "dep:object_store_opendal", "dep:quick-xml"]
 oss = ["dep:opendal", "opendal/services-oss", "dep:object_store_opendal"]
 goosefs = [

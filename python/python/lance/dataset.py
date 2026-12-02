@@ -537,6 +537,8 @@ class LanceDataset(pa.dataset.Dataset):
         include_scalar_stats: bool = False,
         include_fts_stats: bool = False,
         include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
     ) -> IndexScanStatistics:
         """Inspect a named data index at this dataset version.
 
@@ -549,6 +551,10 @@ class LanceDataset(pa.dataset.Dataset):
         For overlapping legacy vector segments that store stable row IDs,
         coverage remains unknown even in detailed mode. Detailed statistics
         return one entry count per partition of each eligible vector segment.
+        Set ``include_partition_bytes=True`` with ``include_segment_stats=True``
+        to report encoded payload bytes in the same partition order. The
+        measurement excludes file-wide metadata and is ``None`` when the
+        layout cannot attribute all payload bytes to individual partitions.
         Each data byte total counts a whole file once by storage base and path.
         A file shared by covered and uncovered fragments contributes once to
         each coverage total. Set ``resolve_data_file_sizes=True`` to issue HEAD
@@ -563,6 +569,12 @@ class LanceDataset(pa.dataset.Dataset):
         Set ``include_hnsw_stats=True`` to read stored graph summaries from
         supported IVF-HNSW root files. This does not open graph partitions
         or enable coverage verification.
+        Set ``include_coverage_gaps=True`` to count eligible live rows missing
+        from supported single-vector IVF indices in covered fragments. This
+        scans the covered vector column and stored index row IDs, and can
+        read deletion and row-ID mapping metadata. The result is available as
+        ``coverage.missing_live_rows`` when membership can be verified.
+        Rows requiring overlay replay are reported separately.
         JSON details report ``target_index_type`` and include
         ``target_index_version`` when the wrapper recorded a version.
 
@@ -570,6 +582,8 @@ class LanceDataset(pa.dataset.Dataset):
         ------
         KeyError
             If the name is absent from the snapshot.
+        ValueError
+            If partition bytes are requested without segment statistics.
 
         Examples
         --------
@@ -584,6 +598,8 @@ class LanceDataset(pa.dataset.Dataset):
             include_scalar_stats=include_scalar_stats,
             include_fts_stats=include_fts_stats,
             include_hnsw_stats=include_hnsw_stats,
+            include_partition_bytes=include_partition_bytes,
+            include_coverage_gaps=include_coverage_gaps,
         )
 
     def index_scan_statistics_many(
@@ -595,6 +611,8 @@ class LanceDataset(pa.dataset.Dataset):
         include_scalar_stats: bool = False,
         include_fts_stats: bool = False,
         include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
     ) -> list[IndexScanStatistics]:
         """Inspect named indices at this version in input order.
 
@@ -609,6 +627,8 @@ class LanceDataset(pa.dataset.Dataset):
             include_scalar_stats=include_scalar_stats,
             include_fts_stats=include_fts_stats,
             include_hnsw_stats=include_hnsw_stats,
+            include_partition_bytes=include_partition_bytes,
+            include_coverage_gaps=include_coverage_gaps,
         )
 
     def index_term_statistics(
@@ -1636,6 +1656,17 @@ class LanceDataset(pa.dataset.Dataset):
         replace : bool, default False
             If True, completely replace all metadata for the specified fields.
             If False, incrementally update only the specified keys for each field.
+
+            A replace removes every key it does not restate, so restate the
+            annotations needed to decode or interpret the values a field
+            already holds: the packed markers (``packed``,
+            ``lance-encoding:packed``), the blob marker
+            (``lance-encoding:blob``), and extension-type metadata
+            (``ARROW:extension:name``, ``ARROW:extension:metadata``), with
+            their values unchanged. The update is refused if it changes, adds
+            or drops a packed or blob key, or the extension name of a Blob v2
+            field. Other extension-type metadata is not checked, and dropping
+            it makes readers return the values as their storage type.
 
         Examples
         --------
@@ -6181,6 +6212,7 @@ def write_dataset(
     use_legacy_format: Optional[bool] = None,
     enable_v2_manifest_paths: bool = True,
     enable_stable_row_ids: bool = False,
+    enable_non_reusable_field_ids: bool = False,
     auto_cleanup_options: Optional[AutoCleanupConfig] = None,
     disable_transaction_file: bool = False,
     commit_message: Optional[str] = None,
@@ -6277,6 +6309,12 @@ def write_dataset(
         insert relocate or rewrite the row without changing its id. This only
         applies to new datasets; a write to an existing dataset keeps that
         dataset's own setting.
+    enable_non_reusable_field_ids : bool, default False
+        If True, and this creates a new dataset, field IDs are never reused: a
+        field added after another is dropped gets an ID above every ID the
+        dataset has used. This only applies to new datasets; to enable it on an
+        existing dataset, use
+        :meth:`LanceDataset.migrate_to_non_reusable_field_ids`.
     auto_cleanup_options: optional, AutoCleanupConfig
         Config options for automatic cleanup of the dataset.
         If set, and this is a new dataset, old dataset versions will be automatically
@@ -6474,6 +6512,7 @@ def write_dataset(
         "data_storage_version": data_storage_version,
         "enable_v2_manifest_paths": enable_v2_manifest_paths,
         "enable_stable_row_ids": enable_stable_row_ids,
+        "enable_non_reusable_field_ids": enable_non_reusable_field_ids,
         "auto_cleanup_options": auto_cleanup_options,
         "disable_transaction_file": disable_transaction_file,
         "transaction_properties": merged_properties,

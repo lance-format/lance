@@ -238,7 +238,7 @@ pub fn exclusive_scaled_score_floor(scaled_score_floor: f32, factor: f32) -> Opt
     Some(f32::from_bits(lower_bits))
 }
 
-fn checked_score(score: f32, context: &str) -> Result<f32> {
+pub(super) fn checked_score(score: f32, context: &str) -> Result<f32> {
     if score.is_finite() {
         Ok(score)
     } else {

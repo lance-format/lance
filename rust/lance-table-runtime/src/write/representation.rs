@@ -16,11 +16,18 @@
 //! field whose extension type differs from the table's, or that is a blob, is
 //! left as it is, for the schema check to report.
 //!
+//! The one conversion across families is Arrow JSON text, which a table
+//! stores as Lance JSON (JSONB). A write encodes it in its schema adapter, so
+//! [`TableRepresentation::try_new`] leaves it alone; a merge joins its source
+//! against the table before that, and asks for it with
+//! [`TableRepresentation::try_new_with_json`].
+//!
 //! ```text
 //! input                              table
 //! Utf8 | LargeUtf8 | Utf8View    --> Utf8 | LargeUtf8
 //! Dictionary(_, any of these)    --> Dictionary(K, Utf8 | LargeUtf8)
 //! (and the same for Binary, LargeBinary and BinaryView)
+//! arrow.json Utf8 | LargeUtf8    --> lance.json LargeBinary   (try_new_with_json)
 //! ```
 
 use std::collections::HashMap;
@@ -37,6 +44,11 @@ use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaRef};
 use arrow_select::take::take;
 use futures::StreamExt;
+use lance_arrow::ARROW_EXT_NAME_KEY;
+use lance_arrow::json::{
+    ARROW_JSON_EXT_NAME, arrow_json_to_lance_json, convert_json_columns, is_arrow_json_field,
+    is_json_field,
+};
 use lance_arrow::schema::FieldExt;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
@@ -86,11 +98,19 @@ fn same_extension(input: &ArrowField, table: &ArrowField) -> bool {
 /// Dictionary targets are skipped unless `convert_dictionaries`: a converted
 /// batch carries dictionary keys of its own, and Legacy V1 files store the
 /// table's dictionary instead, so its keys would decode to other values.
+///
+/// With `encode_json`, Arrow JSON text becomes the table's Lance JSON field.
 fn target_field(
     input: &ArrowField,
     table: &ArrowField,
     convert_dictionaries: bool,
+    encode_json: bool,
 ) -> Option<ArrowField> {
+    // Another family and extension, encoded rather than cast; so it comes
+    // before the checks that leave such a field to the schema check.
+    if encode_json && is_arrow_json_field(input) && is_json_field(table) {
+        return Some(arrow_json_to_lance_json(input));
+    }
     if input.data_type() == table.data_type() || !same_extension(input, table) || table.is_blob() {
         return None;
     }
@@ -104,7 +124,12 @@ fn target_field(
                         .iter()
                         .find(|table_child| table_child.name() == input_child.name())
                         .and_then(|table_child| {
-                            target_field(input_child, table_child, convert_dictionaries)
+                            target_field(
+                                input_child,
+                                table_child,
+                                convert_dictionaries,
+                                encode_json,
+                            )
                         });
                     changed |= converted.is_some();
                     converted
@@ -118,16 +143,26 @@ fn target_field(
             DataType::Struct(children.into())
         }
         (DataType::List(input_item), DataType::List(table_item)) => DataType::List(Arc::new(
-            target_field(input_item, table_item, convert_dictionaries)?,
+            target_field(input_item, table_item, convert_dictionaries, encode_json)?,
         )),
-        (DataType::LargeList(input_item), DataType::LargeList(table_item)) => DataType::LargeList(
-            Arc::new(target_field(input_item, table_item, convert_dictionaries)?),
-        ),
+        (DataType::LargeList(input_item), DataType::LargeList(table_item)) => {
+            DataType::LargeList(Arc::new(target_field(
+                input_item,
+                table_item,
+                convert_dictionaries,
+                encode_json,
+            )?))
+        }
         (
             DataType::FixedSizeList(input_item, input_size),
             DataType::FixedSizeList(table_item, table_size),
         ) if input_size == table_size => DataType::FixedSizeList(
-            Arc::new(target_field(input_item, table_item, convert_dictionaries)?),
+            Arc::new(target_field(
+                input_item,
+                table_item,
+                convert_dictionaries,
+                encode_json,
+            )?),
             *input_size,
         ),
         (DataType::Map(input_entries, sorted), DataType::Map(table_entries, _)) => DataType::Map(
@@ -135,6 +170,7 @@ fn target_field(
                 input_entries,
                 table_entries,
                 convert_dictionaries,
+                encode_json,
             )?),
             *sorted,
         ),
@@ -172,6 +208,30 @@ impl TableRepresentation {
         table: &Schema,
         version: ConcreteFileVersion,
     ) -> Option<Self> {
+        Self::plan(input, table, version, false)
+    }
+
+    /// Like [`Self::try_new`], and also encodes Arrow JSON text columns as
+    /// the table's stored JSON.
+    ///
+    /// A write encodes them later, in its schema adapter. A merge joins its
+    /// source against the table first, and the table side of that join is
+    /// read in the stored form; given as text, a JSON key never compared
+    /// equal to a stored document.
+    pub fn try_new_with_json(
+        input: &ArrowSchema,
+        table: &Schema,
+        version: ConcreteFileVersion,
+    ) -> Option<Self> {
+        Self::plan(input, table, version, true)
+    }
+
+    fn plan(
+        input: &ArrowSchema,
+        table: &Schema,
+        version: ConcreteFileVersion,
+        encode_json: bool,
+    ) -> Option<Self> {
         let table = ArrowSchema::from(table);
         let convert_dictionaries = version != ConcreteFileVersion::V1;
         let mut changed = false;
@@ -184,7 +244,12 @@ impl TableRepresentation {
                         .field_with_name(input_field.name())
                         .ok()
                         .and_then(|table_field| {
-                            target_field(input_field, table_field, convert_dictionaries)
+                            target_field(
+                                input_field,
+                                table_field,
+                                convert_dictionaries,
+                                encode_json,
+                            )
                         });
                 changed |= converted.is_some();
                 converted
@@ -235,6 +300,11 @@ impl TableRepresentation {
 fn convert_array(array: &ArrayRef, target: &FieldRef, path: &str) -> Result<ArrayRef> {
     if array.data_type() == target.data_type() {
         return Ok(array.clone());
+    }
+    // A cast to the stored type would only take the bytes of the text; the
+    // documents have to be encoded.
+    if is_json_field(target) && matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+        return encode_json(array, path);
     }
     let child_path = |child: &ArrowField| format!("{path}.{}", child.name());
     Ok(match target.data_type() {
@@ -293,6 +363,25 @@ fn convert_list<O: OffsetSizeTrait>(
         values,
         array.nulls().cloned(),
     )?))
+}
+
+/// Encode a column of Arrow JSON text as the stored JSON, through the
+/// conversion a write uses, so a value that is not valid JSON fails the same
+/// way.
+fn encode_json(array: &ArrayRef, path: &str) -> Result<ArrayRef> {
+    let text =
+        ArrowField::new("", array.data_type().clone(), true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )]));
+    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![text])), vec![array.clone()])?;
+    convert_json_columns(&batch)
+        .map(|batch| batch.column(0).clone())
+        .map_err(|error| {
+            Error::invalid_input(format!(
+                "cannot convert field `{path}` to the table's JSON: {error}"
+            ))
+        })
 }
 
 /// Convert a string or binary array, or a dictionary of one, to `target`.
