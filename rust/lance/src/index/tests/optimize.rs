@@ -9,6 +9,9 @@ use crate::index::frag_reuse::{
     MissingCoverageReason, frag_reuse_entry_appending, segment_coverage_reason,
 };
 use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
+use arrow::datatypes::UInt64Type;
+use lance_core::ROW_ID;
+use lance_index::MAX_PARTITION_SIZE_FACTOR;
 use lance_index::scalar::inverted::METADATA_FILE;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{IndexStore, index_files_to_table};
@@ -1770,4 +1773,170 @@ async fn test_optimize_rebuilds_dormant_vector_index_instead_of_merging_stale_ro
         distance > 1_000.0,
         "nearest distance {distance} should reflect the rewritten vectors, not stale postings"
     );
+}
+
+/// An index built on a small table and maintained only by appends: with
+/// rebalancing the appends split every partition that outgrows the target
+/// recorded at build time, so the summed partition sizes stay under the split
+/// threshold and the partition count follows the table; without it every
+/// append is a delta that keeps the build-time partitions.
+#[rstest]
+#[case::append(OptimizeOptions::append(), false)]
+#[case::append_with_rebalancing(OptimizeOptions::append().with_partition_rebalancing(), true)]
+#[tokio::test]
+async fn test_append_with_rebalancing_grows_partitions(
+    #[case] options: OptimizeOptions,
+    #[case] rebalances: bool,
+    #[values(false, true)] enable_stable_row_ids: bool,
+    #[values(false, true)] distributed: bool,
+) {
+    const DIMENSION: i32 = 4;
+    const TARGET_PARTITION_SIZE: usize = 64;
+    const INITIAL_ROWS: usize = 128;
+    const APPENDS: usize = 6;
+    const ROWS_PER_FRAGMENT: usize = 160;
+    const NUM_QUERIES: usize = 8;
+    const NPROBES: usize = 6;
+    const K: usize = 10;
+    let split_threshold = MAX_PARTITION_SIZE_FACTOR * TARGET_PARTITION_SIZE;
+    let total_rows = INITIAL_ROWS + APPENDS * 2 * ROWS_PER_FRAGMENT;
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "vector",
+        DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            DIMENSION,
+        ),
+        false,
+    )]));
+    let batch = |rows: usize| {
+        let values = generate_random_array(rows * DIMENSION as usize);
+        let vectors = FixedSizeListArray::try_new_from_values(values, DIMENSION).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(vectors)]).unwrap()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch(INITIAL_ROWS))], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams::with_target_partition_size(TARGET_PARTITION_SIZE),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+    assert_eq!(trained_partitions(&dataset).await, vec![2]);
+
+    for _ in 0..APPENDS {
+        let fragments = vec![Ok(batch(ROWS_PER_FRAGMENT)), Ok(batch(ROWS_PER_FRAGMENT))];
+        dataset
+            .append(
+                RecordBatchIterator::new(fragments, schema.clone()),
+                Some(WriteParams {
+                    max_rows_per_file: ROWS_PER_FRAGMENT,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        if distributed {
+            let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+                .await
+                .unwrap();
+            let mut built = Vec::new();
+            for task in &plan.tasks {
+                assert_eq!(task.enable_partition_rebalancing, rebalances);
+                built.extend(task.execute(&dataset).await.unwrap());
+            }
+            let mut merged = Vec::new();
+            for merge in &plan.merges {
+                merged.extend(merge.execute(&dataset, &built).await.unwrap());
+            }
+            crate::index::optimize::commit_optimize_indices(&mut dataset, merged, &options)
+                .await
+                .unwrap();
+        } else {
+            dataset.optimize_indices(&options).await.unwrap();
+        }
+        assert!(
+            dataset
+                .unindexed_fragments("vector_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let logical_index = dataset
+        .open_logical_vector_index("vector", "vector_idx")
+        .await
+        .unwrap();
+    let segment_partition_sizes = logical_index.as_ivf().unwrap().partition_sizes();
+    let num_partitions = segment_partition_sizes[0].1.len();
+    // Every segment shares one model, so a query probes each partition's rows
+    // summed over the segments.
+    assert!(
+        segment_partition_sizes
+            .iter()
+            .all(|(_, sizes)| sizes.len() == num_partitions)
+    );
+    let mut summed_sizes = vec![0; num_partitions];
+    for (_, sizes) in &segment_partition_sizes {
+        for (summed, size) in summed_sizes.iter_mut().zip(sizes) {
+            *summed += size;
+        }
+    }
+    assert_eq!(summed_sizes.iter().sum::<usize>(), total_rows);
+    let largest = *summed_sizes.iter().max().unwrap();
+    if rebalances {
+        assert!(
+            largest <= split_threshold,
+            "largest partition {largest} is above {split_threshold}: {summed_sizes:?}"
+        );
+        assert!(
+            num_partitions >= total_rows.div_ceil(split_threshold),
+            "{num_partitions} partitions for {total_rows} rows"
+        );
+    } else {
+        assert_eq!(num_partitions, 2);
+        assert_eq!(segment_partition_sizes.len(), 1 + APPENDS);
+        assert!(largest > split_threshold);
+    }
+
+    let queries = generate_random_array(NUM_QUERIES * DIMENSION as usize);
+    let mut hits = 0;
+    for query in queries.values().chunks(DIMENSION as usize) {
+        let query = Float32Array::from(query.to_vec());
+        let mut row_ids = Vec::with_capacity(2);
+        for use_index in [true, false] {
+            let result = dataset
+                .scan()
+                .nearest("vector", &query, K)
+                .unwrap()
+                .nprobes(NPROBES)
+                .use_index(use_index)
+                .with_row_id()
+                .try_into_batch()
+                .await
+                .unwrap();
+            row_ids.push(
+                result[ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect::<HashSet<_>>(),
+            );
+        }
+        hits += row_ids[0].intersection(&row_ids[1]).count();
+    }
+    let recall = hits as f32 / (NUM_QUERIES * K) as f32;
+    assert!(recall >= 0.5, "recall@{K} = {recall}");
 }
