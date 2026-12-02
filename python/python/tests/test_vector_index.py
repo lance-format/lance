@@ -20,7 +20,12 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from conftest import ProgressRecorder, progress_event_tags, stage_progress_values
+from conftest import (
+    ProgressRecorder,
+    assert_progress_memory,
+    progress_event_tags,
+    stage_progress_values,
+)
 from lance import LanceDataset, LanceFragment
 from lance._dataset.index import VectorIndexReader
 from lance._dataset.scanner import ScannerBuilder, VectorSearchQuery
@@ -954,7 +959,9 @@ def test_ann(indexed_dataset):
 
 
 def test_create_index_progress_callback_vector(tmp_path):
-    ds = _make_sample_dataset_base(tmp_path, "vector_progress", 1500, 128)
+    ds = _make_sample_dataset_base(
+        tmp_path, "vector_progress", 1024, 16, max_rows_per_file=512
+    )
     recorder = ProgressRecorder()
 
     ds.create_index(
@@ -986,6 +993,22 @@ def test_create_index_progress_callback_vector(tmp_path):
     merge_progress = stage_progress_values(recorder.events, "merge_partitions")
     assert merge_progress
     assert merge_progress[-1] == 4
+    assert_progress_memory(recorder.events)
+
+    vectors = np.asarray(ds.to_table(columns=["vector"])["vector"].to_pylist())
+    query = vectors[0]
+    expected = set(np.argsort(np.linalg.norm(vectors - query, axis=1))[:10])
+    actual = ds.to_table(
+        columns=["id"],
+        nearest={
+            "column": "vector",
+            "q": query,
+            "k": 10,
+            "nprobes": 4,
+            "refine_factor": 4,
+        },
+    )["id"].to_pylist()
+    assert len(expected.intersection(actual)) / 10 >= 0.5
 
 
 def test_create_index_progress_callback_error_before_completion_propagates(tmp_path):
@@ -1005,8 +1028,10 @@ def test_create_index_progress_callback_error_before_completion_propagates(tmp_p
 
     tags = progress_event_tags(recorder.events)
     assert tags == ["start:train_ivf"]
+    assert_progress_memory(recorder.events)
     assert not ds.has_index
     assert ds.describe_indices() == []
+    assert lance.dataset(ds.uri).describe_indices() == []
 
 
 def test_distributed_ivf_pq_partition_window_env_override(tmp_path, monkeypatch):
@@ -3257,6 +3282,47 @@ def test_optimize_indices(indexed_dataset):
     assert stats["num_indices"] == 2
 
 
+@pytest.mark.parametrize(
+    "num_indices_to_merge, enable_partition_rebalancing, expect_split, num_indices",
+    [
+        (1, None, False, 1),
+        (1, True, True, 1),
+        # An append keeps its delta segment unless a partition needs a split.
+        (0, None, False, 2),
+        (0, True, True, 1),
+    ],
+)
+def test_optimize_indices_partition_rebalancing_with_merge_count(
+    tmp_path,
+    num_indices_to_merge,
+    enable_partition_rebalancing,
+    expect_split,
+    num_indices,
+):
+    rng = np.random.default_rng(42)
+    dataset = lance.write_dataset(
+        vec_to_table(rng.standard_normal((400, 8), dtype=np.float32)), tmp_path
+    )
+    # 400 rows at 200 per partition: two partitions, split above 800 rows.
+    dataset = dataset.create_index(
+        "vector", index_type="IVF_FLAT", target_partition_size=200
+    )
+    dataset = lance.write_dataset(
+        vec_to_table(rng.standard_normal((2000, 8), dtype=np.float32)),
+        dataset.uri,
+        mode="append",
+    )
+
+    dataset.optimize.optimize_indices(
+        num_indices_to_merge=num_indices_to_merge,
+        enable_partition_rebalancing=enable_partition_rebalancing,
+    )
+    stats = dataset.stats.index_stats("vector_idx")
+    assert stats["num_indices"] == num_indices
+    num_partitions = stats["indices"][0]["num_partitions"]
+    assert (num_partitions > 2) == expect_split, num_partitions
+
+
 @pytest.mark.parametrize("enable_stable_row_ids", [False, True])
 def test_segment_ownership_filter_precedes_partition_topk(
     tmp_path, enable_stable_row_ids
@@ -5362,6 +5428,23 @@ def test_index_scan_statistics_candidates_and_snapshot(tmp_path):
     assert cosine.segments[0].ivf.num_partitions == 2
     assert cosine.segments[0].ivf.partition_entry_counts == [4, 2]
     assert cosine.segments[0].ivf.indexed_vector_entries == 6
+    assert cosine.coverage.missing_live_rows is None
+
+    gaps = dataset.index_scan_statistics("vector_l2", include_coverage_gaps=True)
+    assert gaps.coverage.missing_live_rows == 0
+    assert gaps.segments[0].ivf is None
+    batch = dataset.index_scan_statistics_many(
+        ["vector_cosine", "vector_l2", "vector_cosine"],
+        include_segment_stats=True,
+        include_partition_bytes=True,
+        include_coverage_gaps=True,
+    )
+    assert [stats.index_name for stats in batch] == [
+        "vector_cosine",
+        "vector_l2",
+        "vector_cosine",
+    ]
+    assert [stats.coverage.missing_live_rows for stats in batch] == [0, 0, 0]
 
     prior_stats = prior.index_scan_statistics("vector_cosine")
     assert prior_stats.dataset_version == prior.version
@@ -5375,3 +5458,76 @@ def test_index_scan_statistics_candidates_and_snapshot(tmp_path):
         setattr(l2, "live_rows", 100)
     with pytest.raises(KeyError, match="missing_index"):
         dataset.index_scan_statistics("missing_index")
+
+
+def test_index_scan_statistics_hnsw_partitions(tmp_path):
+    centroids = np.array([[1, 0], [0, 1], [-1, 0]], dtype=np.float32)
+    vectors = np.repeat(centroids, [32, 1, 0], axis=0)
+    ds = lance.write_dataset(vec_to_table(data=vectors), tmp_path, max_rows_per_file=16)
+    ds.create_index(
+        "vector",
+        "IVF_HNSW_FLAT",
+        num_partitions=3,
+        ivf_centroids=centroids,
+        m=4,
+        ef_construction=16,
+    )
+    assert ds.index_scan_statistics("vector_idx").segments[0].hnsw is None
+
+    segment = ds.index_scan_statistics("vector_idx", include_hnsw_stats=True).segments[
+        0
+    ]
+    assert segment.ivf is None
+    graphs = segment.hnsw.partitions
+    assert list(graphs) == [0, 1, 2]
+    assert [graph.num_nodes for graph in graphs.values()] == [32, 1, 0]
+    assert graphs[0].num_levels > 1
+    assert graphs[0].max_level == graphs[0].num_levels - 1
+    assert graphs[2].num_levels == 0
+    assert graphs[2].max_level is None
+
+    batch = ds.index_scan_statistics_many(
+        ["vector_idx", "vector_idx"], include_hnsw_stats=True
+    )
+    assert len(batch) == 2
+    for stats in batch:
+        assert [
+            graph.num_nodes for graph in stats.segments[0].hnsw.partitions.values()
+        ] == [
+            32,
+            1,
+            0,
+        ]
+
+
+@pytest.mark.parametrize("entry_counts", [(8, 0), (5, 3)], ids=["owned", "shared"])
+def test_index_scan_statistics_ivf_partition_bytes(tmp_path, entry_counts):
+    centroids = np.eye(2, dtype=np.float32)
+    vectors = np.repeat(centroids, entry_counts, axis=0)
+    dataset = lance.write_dataset(
+        vec_to_table(data=vectors), tmp_path, data_storage_version="2.2"
+    )
+    dataset.create_index(
+        "vector", "IVF_FLAT", num_partitions=2, ivf_centroids=centroids
+    )
+    with pytest.raises(ValueError, match="requires include_segment_stats"):
+        dataset.index_scan_statistics("vector_idx", include_partition_bytes=True)
+    with pytest.raises(ValueError, match="requires include_segment_stats"):
+        dataset.index_scan_statistics_many([], include_partition_bytes=True)
+
+    baseline = dataset.index_scan_statistics("vector_idx", include_segment_stats=True)
+    assert baseline.segments[0].ivf.partition_bytes is None
+    results = dataset.index_scan_statistics_many(
+        ["vector_idx", "vector_idx"],
+        include_segment_stats=True,
+        include_partition_bytes=True,
+    )
+    assert len(results) == 2
+    for stats in results:
+        ivf = stats.segments[0].ivf
+        assert ivf.partition_entry_counts == list(entry_counts)
+        if entry_counts[1] == 0:
+            assert ivf.partition_bytes[0] > 0
+            assert ivf.partition_bytes[1] == 0
+        else:
+            assert ivf.partition_bytes is None

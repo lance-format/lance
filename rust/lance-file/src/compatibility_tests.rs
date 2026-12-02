@@ -34,6 +34,8 @@ use crate::versions::v1::writer::{
 };
 use crate::writer::FileWriterOptions;
 
+mod fsl;
+
 fn compatibility_fixture_batch() -> RecordBatch {
     let row_count = 4097;
     let ids = Arc::new(Int32Array::from_iter_values(0..row_count)) as ArrayRef;
@@ -316,21 +318,15 @@ async fn write_v2_0_embedded_fixtures(batch: &RecordBatch, schema: &LanceSchema)
     )
 }
 
-async fn assert_current_reader_roundtrip(
-    fixture: &[u8],
-    version: ConcreteFileVersion,
-    expected: &RecordBatch,
-) -> FileReader {
-    let fs = FsFixture::default();
-    let mut fixture_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
-    fixture_writer.write_all(fixture).await.unwrap();
-    Writer::shutdown(fixture_writer.as_mut()).await.unwrap();
+async fn open_current_fixture(fs: &FsFixture, fixture: &[u8]) -> lance_core::Result<FileReader> {
+    let mut fixture_writer = fs.object_store.create(&fs.tmp_path).await?;
+    fixture_writer.write_all(fixture).await?;
+    Writer::shutdown(fixture_writer.as_mut()).await?;
     let scheduler = fs
         .scheduler
         .open_file(&fs.tmp_path, &CachedFileSize::new(fixture.len() as u64))
-        .await
-        .unwrap();
-    let reader = FileReader::try_open(
+        .await?;
+    FileReader::try_open(
         scheduler,
         None,
         Arc::<DecoderPlugins>::default(),
@@ -338,7 +334,15 @@ async fn assert_current_reader_roundtrip(
         FileReaderOptions::default(),
     )
     .await
-    .unwrap();
+}
+
+async fn assert_current_reader_roundtrip(
+    fixture: &[u8],
+    version: ConcreteFileVersion,
+    expected: &RecordBatch,
+) -> FileReader {
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, fixture).await.unwrap();
     assert_eq!(reader.metadata().version(), version);
     assert!(
         reader
@@ -574,7 +578,7 @@ async fn generic_offsets_are_gated_by_file_version(
             continue;
         }
         let normalized = match &page.encoding {
-            lance_encoding::decoder::PageEncoding::Structural(l) => l.clone(),
+            lance_encoding::decoder::PageEncoding::Structural(l) => l.as_ref().clone(),
             lance_encoding::decoder::PageEncoding::Planar(l) => l.dense_execution_layout().unwrap(),
             _ => panic!("expected structural page"),
         };

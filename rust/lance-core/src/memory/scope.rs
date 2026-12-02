@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::Result;
 
-use super::observer::{MemoryObserver, StageWindow};
+use super::observer::{MemoryObserver, MemorySnapshot, StageWindow};
 use super::report::OperationReport;
 
 /// An operation Lance observes, reported as its `operation` label.
@@ -165,6 +165,38 @@ impl StageReporter {
         }))
     }
 
+    /// Opens a stage with fresh current memory readings, or no snapshot when
+    /// the operation is not observed. See [`MemoryObserver::open_window_with_memory`].
+    pub fn start_with_memory(&self, stage: &str) -> (Stage, Option<MemorySnapshot>) {
+        match self.0.as_ref() {
+            Some(observed) => {
+                let (window, memory) = observed.observer.open_window_with_memory();
+                observed.report.stage_start(stage);
+                (
+                    Stage(Some((window, observed.clone(), stage.to_string()))),
+                    Some(memory),
+                )
+            }
+            None => (Stage(None), None),
+        }
+    }
+
+    /// Current memory of this operation's process, cached for up to 100 ms.
+    /// Does not emit an event or recheck the process-wide observation switch.
+    pub fn current_memory(&self) -> Option<MemorySnapshot> {
+        self.0
+            .as_ref()
+            .map(|observed| observed.observer.current_memory())
+    }
+
+    /// Fresh current memory without a stage peak or an emitted event. This
+    /// also handles callbacks whose stage has no matching start.
+    pub fn refresh_memory(&self) -> Option<MemorySnapshot> {
+        self.0
+            .as_ref()
+            .map(|observed| observed.observer.refresh_memory())
+    }
+
     /// Whether stages are reported, that is whether the operation is observed.
     pub fn is_observed(&self) -> bool {
         self.0.is_some()
@@ -185,6 +217,16 @@ impl Stage {
         if let Some((window, observed, stage)) = self.0 {
             observed.report.stage_complete(&stage, window.close());
         }
+    }
+
+    /// Reports completion once and returns fresh current memory together with
+    /// this stage's peak. See [`StageWindow::close_with_memory`].
+    pub fn complete_with_memory(self) -> Option<MemorySnapshot> {
+        self.0.map(|(window, observed, stage)| {
+            let memory = window.close_with_memory();
+            observed.report.stage_complete(&stage, memory.peak_bytes);
+            memory
+        })
     }
 }
 

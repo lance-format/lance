@@ -16,17 +16,18 @@ use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
 use lance_table::format::Fragment;
-use lance_table::io::commit::CommitHandler;
+use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
 use object_store::path::Path;
 use tracing::info;
 
 use crate::blob::prepared_to_logical_blob_schema;
 use crate::commit::{
-    CommitDestination, CommitIndexHook, CommitLifecycleHook, resolve_commit_handler,
+    CommitDestination, CommitIndexHook, CommitLifecycleHook, validate_commit_handler_override,
 };
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
+use super::representation::TableRepresentation;
 use super::schema::{blob_write_comparison_schemas, schema_compare_options};
 use super::{
     FragmentWriteOptions, WriteMode, WriteParams, WriteProgressFn, WriteSeedHook, WriteStats,
@@ -172,7 +173,7 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let stages = scope.stages();
         let write_stage = stages.start("write_fragments");
-        let (transaction, context) = self.write_uncommitted_impl(data).await?;
+        let (transaction, context) = self.write_uncommitted_impl(data, false).await?;
         write_stage.complete();
         let table = self.do_commit(&context, transaction, &stages).await?;
         scope.finish();
@@ -205,7 +206,7 @@ impl<'a> InsertBuilder<'a> {
                 .collect()
         });
         let (transaction, context) = self
-            .write_uncommitted_streams(stream, schema, additional_streams)
+            .write_uncommitted_streams(stream, schema, false, additional_streams)
             .await?;
         write_stage.complete();
         let table = self.do_commit(&context, transaction, &stages).await?;
@@ -274,7 +275,7 @@ impl<'a> InsertBuilder<'a> {
     pub async fn execute_uncommitted(&self, data: Vec<RecordBatch>) -> Result<Transaction> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (transaction, _) = self.write_uncommitted_impl(data).await?;
+        let (transaction, _) = self.write_uncommitted_impl(data, true).await?;
         write_stage.complete();
         scope.finish();
         Ok(transaction)
@@ -293,7 +294,8 @@ impl<'a> InsertBuilder<'a> {
             .with_commit_handler(context.commit_handler.clone())
             .with_object_store(context.object_store.clone())
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
-            .with_disable_transaction_file(context.params.disable_transaction_file);
+            .with_disable_transaction_file(context.params.disable_transaction_file)
+            .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
 
         if let Some(params) = context.params.store_params.as_ref() {
             commit_builder = commit_builder.with_store_params(params.clone());
@@ -326,6 +328,7 @@ impl<'a> InsertBuilder<'a> {
     async fn write_uncommitted_impl(
         &self,
         data: Vec<RecordBatch>,
+        staged: bool,
     ) -> Result<(Transaction, WriteContext<'_>)> {
         // TODO: This should be able to split the data up based on max_rows_per_file
         // and write in parallel. https://github.com/lance-format/lance/issues/1980
@@ -342,7 +345,8 @@ impl<'a> InsertBuilder<'a> {
         }
         let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
         let (stream, schema) = StreamingWriteSource::into_stream_and_schema(reader).await?;
-        self.write_uncommitted_streams(stream, schema, None).await
+        self.write_uncommitted_streams(stream, schema, staged, None)
+            .await
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -355,7 +359,9 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
-        let (transaction, _) = self.write_uncommitted_streams(stream, schema, None).await?;
+        let (transaction, _) = self
+            .write_uncommitted_streams(stream, schema, true, None)
+            .await?;
         write_stage.complete();
         scope.finish();
         Ok(transaction)
@@ -365,6 +371,7 @@ impl<'a> InsertBuilder<'a> {
         &self,
         stream: SendableRecordBatchStream,
         schema: Schema,
+        staged: bool,
         additional_streams: Option<Vec<SendableRecordBatchStream>>,
     ) -> Result<(Transaction, WriteContext<'_>)> {
         // Resolve the destination once for fragment staging and final publication.
@@ -389,7 +396,12 @@ impl<'a> InsertBuilder<'a> {
             mode=?context.params.mode
         );
 
+        let (stream, schema) = Self::convert_to_table_representation(&context, stream, schema)?;
         self.validate_write(&mut context, &schema)?;
+        if staged {
+            // Before any data file is written.
+            reject_staged_non_reusable_create(&context)?;
+        }
 
         let existing_base_paths = context.dest.table().map(|ds| &ds.manifest.base_paths);
         let target_base_info = validate_and_resolve_target_bases_with_primary(
@@ -531,6 +543,30 @@ impl<'a> InsertBuilder<'a> {
         Ok(transaction)
     }
 
+    /// Convert string and binary columns appended to an existing table to the
+    /// representations the table stores, so the rest of the write sees the
+    /// table's types.
+    fn convert_to_table_representation(
+        context: &WriteContext,
+        stream: SendableRecordBatchStream,
+        schema: Schema,
+    ) -> Result<(SendableRecordBatchStream, Schema)> {
+        let (WriteMode::Append, CommitDestination::Table(table)) =
+            (&context.params.mode, &context.dest)
+        else {
+            return Ok((stream, schema));
+        };
+        let Some(representation) = TableRepresentation::try_new(
+            stream.schema().as_ref(),
+            table.schema(),
+            context.storage_version,
+        ) else {
+            return Ok((stream, schema));
+        };
+        let schema = Schema::try_from(representation.schema().as_ref())?;
+        Ok((representation.convert_stream(stream), schema))
+    }
+
     fn validate_write(&self, context: &mut WriteContext, data_schema: &Schema) -> Result<()> {
         // Write mode
         match (&context.params.mode, &context.dest) {
@@ -640,12 +676,17 @@ impl<'a> InsertBuilder<'a> {
                     &params.store_params.clone().unwrap_or_default(),
                 )
                 .await?;
-                let commit_handler = resolve_commit_handler(
+                let commit_handler = match validate_commit_handler_override(
                     uri,
                     params.commit_handler.clone(),
                     &params.store_params,
-                )
-                .await?;
+                )? {
+                    Some(handler) => handler,
+                    None => {
+                        commit_handler_from_url_and_store(uri, &params.store_params, &object_store)
+                            .await?
+                    }
+                };
                 (object_store, base_path, commit_handler)
             }
         };
@@ -705,4 +746,18 @@ struct WriteContext<'a> {
     base_path: Path,
     commit_handler: Arc<dyn CommitHandler>,
     storage_version: ConcreteFileVersion,
+}
+
+/// A staged create returns a transaction, which cannot carry the
+/// `enable_non_reusable_field_ids` opt-in to the commit that creates the
+/// dataset. Rather than create it with reusable field IDs, ask for the opt-in
+/// on the commit, where it applies.
+fn reject_staged_non_reusable_create(context: &WriteContext<'_>) -> Result<()> {
+    if context.params.enable_non_reusable_field_ids && context.dest.table().is_none() {
+        return Err(Error::invalid_input(
+            "enable_non_reusable_field_ids is not carried by an uncommitted create; set it \
+             with CommitBuilder::use_non_reusable_field_ids when committing the transaction",
+        ));
+    }
+    Ok(())
 }

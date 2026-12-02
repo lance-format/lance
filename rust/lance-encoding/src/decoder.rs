@@ -38,7 +38,7 @@
 //!    bridging".  If we are trying to decode into a batch of 1024 rows and
 //!    the rows 0..1024 are spread across two pages then we can avoid a memory
 //!    copy by allocating once and decoding each page into the outer allocation.
-//!    (note: page bridging is not actually implemented yet)
+//!    Variable-width full-zip tasks can opt into this path.
 //!
 //! However, there are some limitations for physical decoders:
 //!
@@ -247,7 +247,9 @@ use crate::array_encoding::logical::{
     binary::BinaryFieldScheduler, blob::BlobFieldScheduler, list::ListFieldScheduler,
     primitive::PrimitiveFieldScheduler,
 };
-use crate::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
+use crate::compression::{
+    DecompressionStrategy, DefaultDecompressionStrategy, VariableWidthOffsets,
+};
 use crate::data::DataBlock;
 use crate::encoder::EncodedBatch;
 use crate::encodings::logical::fixed_size_list::StructuralFixedSizeListScheduler;
@@ -446,20 +448,26 @@ pub enum PageEncoding {
     /// The frozen 2.0 array grammar.
     Legacy(pb::ArrayEncoding),
     /// Execution metadata decoded from or destined for the stable 2.1/2.2 grammar.
-    Structural(metadata::PageLayout),
+    Structural(Box<metadata::PageLayout>),
     /// The unstable 2.3 independent structure and value planes.
-    Planar(crate::format::pb23::PlanarLayout),
+    Planar(Box<crate::format::pb23::PlanarLayout>),
 }
 
 impl From<metadata::PageLayout> for PageEncoding {
     fn from(layout: metadata::PageLayout) -> Self {
-        Self::Structural(layout)
+        Self::Structural(Box::new(layout))
     }
 }
 
 impl From<crate::format::pb21::PageLayout> for PageEncoding {
     fn from(layout: crate::format::pb21::PageLayout) -> Self {
-        Self::Structural(layout.into())
+        Self::Structural(Box::new(layout.into()))
+    }
+}
+
+impl From<crate::format::pb23::PlanarLayout> for PageEncoding {
+    fn from(layout: crate::format::pb23::PlanarLayout) -> Self {
+        Self::Planar(Box::new(layout))
     }
 }
 
@@ -468,7 +476,10 @@ impl DeepSizeOf for PageEncoding {
         match self {
             Self::Legacy(encoding) => encoding.encoded_len() * 4,
             Self::Structural(encoding) => encoding.estimated_size(),
-            Self::Planar(encoding) => encoding.encoded_len() * 4,
+            Self::Planar(encoding) => {
+                std::mem::size_of::<crate::format::pb23::PlanarLayout>()
+                    + encoding.encoded_len() * 4
+            }
         }
     }
 }
@@ -989,10 +1000,12 @@ impl CoreFieldDecoderStrategy {
                     let column_info = column_infos.peek();
                     if column_info.page_infos.iter().any(|page| {
                         matches!(
-                            page.encoding,
-                            PageEncoding::Structural(metadata::PageLayout {
-                                layout: Some(metadata::page_layout::Layout::BlobLayout(_))
-                            })
+                            &page.encoding,
+                            PageEncoding::Structural(layout)
+                                if matches!(
+                                    layout.layout,
+                                    Some(metadata::page_layout::Layout::BlobLayout(_))
+                                )
                         )
                     }) {
                         let column_info = column_infos.expect_next()?;
@@ -2362,6 +2375,40 @@ impl StructuralBatchDecodeStream {
         Ok(scheduled_need.min(self.rows_scheduled))
     }
 
+    /// A page already loaded for the first speculative batch can hold the rest of
+    /// a small fragment. Reuse it only when the decoder can size the UTF-8 data.
+    fn initial_utf8_batch_rows(&self, original_rows: u64, byte_target: u64) -> u64 {
+        if !matches!(
+            self.root_decoder.data_type(),
+            DataType::Struct(fields) if fields.len() == 1 && fields[0].data_type() == &DataType::Utf8
+        ) {
+            return original_rows;
+        }
+        let available_rows = (self.rows_scheduled - self.rows_drained)
+            .min(self.rows_remaining)
+            .min(self.rows_per_batch as u64);
+        if available_rows <= original_rows {
+            return original_rows;
+        }
+        let Ok(sizes) = self.root_decoder.plan_decoded_bytes(available_rows) else {
+            return original_rows;
+        };
+        CANDIDATE_BATCH_SIZES
+            .into_iter()
+            .zip(sizes)
+            .rev()
+            .find_map(|(candidate, bytes)| {
+                let rows = u64::from(candidate).min(available_rows);
+                // Skip all-null pages. Leave room for offset and validity buffers
+                // and for the allocation used to combine decoded page slices.
+                let fits = bytes > rows.div_ceil(8)
+                    && bytes <= I32_OFFSET_BYTE_BUDGET
+                    && bytes.saturating_mul(2).saturating_add(5 * (rows + 1)) <= byte_target;
+                (rows > original_rows && fits).then_some(rows)
+            })
+            .unwrap_or(original_rows)
+    }
+
     #[instrument(level = "debug", skip_all)]
     async fn next_batch_task(&mut self) -> Result<Option<NextDecodeTask>> {
         trace!(
@@ -2412,6 +2459,12 @@ impl StructuralBatchDecodeStream {
             return Ok(None);
         }
 
+        if self.has_variable_width
+            && self.bytes_per_row_feedback.load(Ordering::Relaxed) == 0
+            && let Some(byte_target) = self.batch_size_bytes
+        {
+            to_take = self.initial_utf8_batch_rows(to_take, byte_target);
+        }
         let limit = StructuralFieldDecoder::max_rows_to_drain(
             &self.root_decoder,
             to_take,
@@ -3512,6 +3565,13 @@ impl EncodingsIo for RequestBatch {
     fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
         self.shared.inner.with_coalesce_gap(gap)
     }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.shared.inner.with_request_planner(planner)
+    }
 }
 
 pub struct SchedulerContext {
@@ -3777,9 +3837,56 @@ pub struct DecodedPage {
     pub repdef: RepDefUnraveler,
 }
 
+/// Output requirements for appending a variable-width page to shared buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VariablePageDecodePlan {
+    /// Number of physical output values, including null slots.
+    pub num_values: u64,
+    /// Exact size of the output values buffer in bytes.
+    pub decompressed_bytes: u64,
+    /// Offset width in bits, either 32 or 64.
+    pub bits_per_offset: u8,
+}
+
 pub trait DecodePageTask: Send + std::fmt::Debug {
     /// Decodes the data into an Arrow array
     fn decode(self: Box<Self>) -> Result<DecodedPage>;
+
+    /// Returns the exact output counts required to decode this page directly into
+    /// shared variable-width buffers via [`Self::decode_variable_into`].
+    ///
+    /// Returns `None` when direct decoding is unsupported or when exact counts are
+    /// unavailable without decompressing.
+    ///
+    /// Implementations returning `Some` must also implement
+    /// [`Self::decode_variable_into`], append exactly `decompressed_bytes` bytes to
+    /// `out_data`, and append exactly `num_values` end offsets to `out_offsets`.
+    fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        None
+    }
+
+    /// Appends this page's decoded values to `out_data` and their end offsets,
+    /// measured from the start of `out_data`, to `out_offsets`, returning its
+    /// repetition and definition levels for restoring validity and nested structure.
+    ///
+    /// Callers must only invoke this after [`Self::variable_decode_plan`] returns
+    /// `Some`, passing an `out_offsets` variant matching `plan.bits_per_offset`
+    /// that already contains the initial starting offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotSupported` when direct variable-width decoding is
+    /// unsupported, or a corruption/decompression error if the page payload is
+    /// invalid.
+    fn decode_variable_into(
+        self: Box<Self>,
+        _out_data: &mut Vec<u8>,
+        _out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        Err(Error::not_supported(
+            "Direct variable-width decoding is not supported for this page".to_string(),
+        ))
+    }
 }
 
 pub trait StructuralPageDecoder: std::fmt::Debug + Send {
@@ -4919,12 +5026,11 @@ mod tests {
 
     /// Helper: encode a batch, then decode it as a stream with optional
     /// `batch_size_bytes`, collecting all output batches.
-    async fn decode_batches_with_byte_limit(
+    async fn byte_limited_decode_tasks(
         batch: &RecordBatch,
         batch_size: u32,
         batch_size_bytes: Option<u64>,
-        readahead: usize,
-    ) -> Vec<RecordBatch> {
+    ) -> BoxStream<'static, ReadBatchTask> {
         use crate::{
             encoder::{EncodingOptions, encode_batch},
             testing::{TestEncoding, test_encoding_strategy},
@@ -4968,7 +5074,7 @@ mod tests {
             io_scheduler,
         );
 
-        let decode_stream = create_decode_stream(
+        create_decode_stream(
             &encoded.schema,
             encoded.num_rows,
             batch_size,
@@ -4978,9 +5084,17 @@ mod tests {
             rx,
             batch_size_bytes,
         )
-        .unwrap();
+        .unwrap()
+    }
 
-        decode_stream
+    async fn decode_batches_with_byte_limit(
+        batch: &RecordBatch,
+        batch_size: u32,
+        batch_size_bytes: Option<u64>,
+        readahead: usize,
+    ) -> Vec<RecordBatch> {
+        byte_limited_decode_tasks(batch, batch_size, batch_size_bytes)
+            .await
             .map(|task| task.task)
             .buffered(readahead)
             .try_collect()
@@ -5095,6 +5209,54 @@ mod tests {
         let batches = decode_batches_with_byte_limit(&input_batch, 100, Some(10_000), 1).await;
         assert_eq!(batches.len(), 10);
         assert!(batches.iter().all(|batch| batch.num_rows() == 100));
+    }
+
+    #[tokio::test]
+    async fn test_byte_sized_batches_reuses_loaded_narrow_utf8_page() {
+        let values = arrow_array::StringArray::from_iter_values(
+            (0..397).map(|row| format!("company-{row:035}")),
+        );
+        let input =
+            RecordBatch::try_from_iter([("company_id", Arc::new(values) as ArrayRef)]).unwrap();
+        let target_bytes = 64 * 1024;
+        let batches = decode_batches_with_byte_limit(&input, 8192, Some(target_bytes), 4).await;
+
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].column(0).get_buffer_memory_size() <= target_bytes as usize);
+        assert_eq!(batches[0], input);
+    }
+
+    #[tokio::test]
+    async fn test_byte_sized_batches_preserves_utf8_fallback_before_feedback() {
+        let long_value = "x".repeat(400);
+        let inputs = [
+            StringArray::from_iter_values((0..512).map(|_| long_value.as_str())),
+            StringArray::new_null(512),
+        ];
+        let target_bytes = 64 * 1024;
+        for values in inputs {
+            let input =
+                RecordBatch::try_from_iter([("text", Arc::new(values) as ArrayRef)]).unwrap();
+            let tasks = byte_limited_decode_tasks(&input, 8192, Some(target_bytes))
+                .await
+                .collect::<Vec<_>>()
+                .await;
+            // Drain all tasks before polling any decode future, so no feedback is visible.
+            assert_eq!(tasks.len(), 4);
+            for task in &tasks {
+                assert_eq!(task.num_rows, 128);
+            }
+            let batches = futures::future::try_join_all(tasks.into_iter().map(|task| task.task))
+                .await
+                .unwrap();
+            assert!(
+                batches
+                    .iter()
+                    .all(|batch| batch.column(0).get_buffer_memory_size() <= target_bytes as usize)
+            );
+            let output = arrow_select::concat::concat_batches(&input.schema(), &batches).unwrap();
+            assert_eq!(output, input);
+        }
     }
 
     #[tokio::test]
@@ -5238,5 +5400,28 @@ mod tests {
             error.to_string().contains("start is after end"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn page_encoding_keeps_inline_size_bounded() {
+        // PageEncoding sits inline inside PageInfo, EncodedPage, and async
+        // read/write futures across all file versions. Keep large layout
+        // payloads boxed so adding fields to format metadata does not bloat
+        // stack frames (for example on 1 MiB JVM threads driving lance-jni).
+        let page_encoding_size = std::mem::size_of::<super::PageEncoding>();
+        let legacy_size = std::mem::size_of::<crate::format::pb::ArrayEncoding>();
+        let structural_size = std::mem::size_of::<crate::format::metadata::PageLayout>();
+        let planar_size = std::mem::size_of::<crate::format::pb23::PlanarLayout>();
+        assert!(
+            page_encoding_size
+                <= legacy_size + std::mem::align_of::<crate::format::pb::ArrayEncoding>(),
+            "PageEncoding inline size ({page_encoding_size} B) should stay bounded by Legacy ({legacy_size} B), not Structural ({structural_size} B) or Planar ({planar_size} B)",
+        );
+        assert!(page_encoding_size < structural_size);
+        assert!(page_encoding_size < planar_size);
+        let structural = super::PageEncoding::from(crate::format::metadata::PageLayout::default());
+        assert!(structural.deep_size_of() >= structural_size);
+        let planar = super::PageEncoding::from(crate::format::pb23::PlanarLayout::default());
+        assert!(planar.deep_size_of() >= planar_size);
     }
 }

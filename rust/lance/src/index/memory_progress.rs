@@ -81,6 +81,7 @@ pub fn observing_progress(
         return inner;
     }
     Arc::new(MemoryObservingProgress {
+        wants_memory: inner.wants_memory_snapshots(),
         inner,
         stages: stages.clone(),
         open: Mutex::default(),
@@ -121,6 +122,7 @@ pub fn index_type_label(index_type: IndexType, params: &dyn IndexParams) -> Stri
 #[derive(Debug)]
 struct MemoryObservingProgress {
     inner: Arc<dyn IndexBuildProgress>,
+    wants_memory: bool,
     stages: StageReporter,
     /// Open stages by name. A stage may run nested in, or again after, another
     /// stage of the same name, so each name keeps a stack.
@@ -140,24 +142,42 @@ impl IndexBuildProgress for MemoryObservingProgress {
     }
 
     async fn stage_start(&self, stage: &str, total: Option<u64>, unit: &str) -> Result<()> {
-        let started = self.stages.start(stage);
+        let (started, memory) = if self.wants_memory {
+            self.stages.start_with_memory(stage)
+        } else {
+            (self.stages.start(stage), None)
+        };
         self.open()
             .entry(stage.to_string())
             .or_default()
             .push(started);
-        self.inner.stage_start(stage, total, unit).await
+        self.inner
+            .stage_start_with_memory(stage, total, unit, memory)
+            .await
     }
 
     async fn stage_progress(&self, stage: &str, completed: u64) -> Result<()> {
-        self.inner.stage_progress(stage, completed).await
+        let memory = self
+            .wants_memory
+            .then(|| self.stages.current_memory())
+            .flatten();
+        self.inner
+            .stage_progress_with_memory(stage, completed, memory)
+            .await
     }
 
     async fn stage_complete(&self, stage: &str) -> Result<()> {
         let started = self.open().get_mut(stage).and_then(Vec::pop);
-        if let Some(started) = started {
-            started.complete();
-        }
-        self.inner.stage_complete(stage).await
+        let memory = match started {
+            Some(started) if self.wants_memory => started.complete_with_memory(),
+            Some(started) => {
+                started.complete();
+                None
+            }
+            None if self.wants_memory => self.stages.refresh_memory(),
+            None => None,
+        };
+        self.inner.stage_complete_with_memory(stage, memory).await
     }
 }
 
@@ -165,13 +185,64 @@ impl IndexBuildProgress for MemoryObservingProgress {
 mod tests {
     use super::*;
     use crate::Error;
-    use lance_core::memory::MemoryObserver;
+    use lance_core::memory::{MemoryObserver, MemorySnapshot};
     use lance_linalg::distance::MetricType;
     use rstest::rstest;
     use std::any::Any;
     use std::time::Duration;
 
     lance_testing::define_stage_event_progress!(RecordingProgress, IndexBuildProgress, Result<()>);
+
+    #[derive(Debug, Default)]
+    struct SnapshotProgress {
+        progress: RecordingProgress,
+        snapshots: Mutex<Vec<(&'static str, Option<MemorySnapshot>)>>,
+    }
+
+    #[async_trait]
+    impl IndexBuildProgress for SnapshotProgress {
+        fn wants_memory_snapshots(&self) -> bool {
+            true
+        }
+
+        async fn stage_start(&self, stage: &str, total: Option<u64>, unit: &str) -> Result<()> {
+            self.stage_start_with_memory(stage, total, unit, None).await
+        }
+        async fn stage_progress(&self, stage: &str, completed: u64) -> Result<()> {
+            self.stage_progress_with_memory(stage, completed, None)
+                .await
+        }
+        async fn stage_complete(&self, stage: &str) -> Result<()> {
+            self.stage_complete_with_memory(stage, None).await
+        }
+        async fn stage_start_with_memory(
+            &self,
+            stage: &str,
+            total: Option<u64>,
+            unit: &str,
+            memory: Option<MemorySnapshot>,
+        ) -> Result<()> {
+            self.snapshots.lock().unwrap().push(("start", memory));
+            self.progress.stage_start(stage, total, unit).await
+        }
+        async fn stage_progress_with_memory(
+            &self,
+            stage: &str,
+            completed: u64,
+            memory: Option<MemorySnapshot>,
+        ) -> Result<()> {
+            self.snapshots.lock().unwrap().push(("progress", memory));
+            self.progress.stage_progress(stage, completed).await
+        }
+        async fn stage_complete_with_memory(
+            &self,
+            stage: &str,
+            memory: Option<MemorySnapshot>,
+        ) -> Result<()> {
+            self.snapshots.lock().unwrap().push(("complete", memory));
+            self.progress.stage_complete(stage).await
+        }
+    }
 
     #[derive(Debug)]
     struct FailingProgress;
@@ -219,6 +290,7 @@ mod tests {
     #[serial_test::serial(memory_events)]
     async fn test_every_call_reaches_the_inner_progress_in_order() {
         let inner = Arc::new(RecordingProgress::default());
+        assert!(!inner.wants_memory_snapshots());
         let build = observed(inner.clone());
         let progress = build.progress();
         progress
@@ -264,6 +336,56 @@ mod tests {
             assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
             assert!(error.to_string().contains(message), "{error}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(memory_events)]
+    async fn test_snapshots_follow_nested_and_repeated_stages() {
+        let inner = Arc::new(SnapshotProgress::default());
+        let build = observed(inner.clone());
+        let progress = build.progress();
+        for _ in 0..2 {
+            progress.stage_start("same", Some(3), "rows").await.unwrap();
+            progress.stage_progress("same", 1).await.unwrap();
+            progress.stage_start("same", None, "").await.unwrap();
+            progress.stage_complete("same").await.unwrap();
+            progress.stage_progress("same", 3).await.unwrap();
+            progress.stage_complete("same").await.unwrap();
+        }
+        build.finish();
+        let events = inner.progress.recorded_events();
+        let snapshots = inner.snapshots.lock().unwrap();
+        assert_eq!(events.len(), 12);
+        assert_eq!(snapshots.len(), events.len());
+        for ((event, stage, _), (memory_event, memory)) in events.iter().zip(snapshots.iter()) {
+            assert_eq!(event, memory_event);
+            assert_eq!(stage, "same");
+            let memory = memory.expect("an explicitly observed stage attaches a snapshot");
+            assert_eq!(
+                memory.peak_bytes.is_some(),
+                cfg!(target_os = "linux") && event == "complete"
+            );
+            if let (Some(rss), Some(peak)) = (memory.rss_bytes, memory.peak_bytes) {
+                assert!(peak >= rss);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unobserved_callbacks_receive_no_snapshots() {
+        let inner = Arc::new(SnapshotProgress::default());
+        let build = ObservedBuild::unobserved(inner.clone());
+        let progress = build.progress();
+        progress
+            .stage_start("load_data", None, "rows")
+            .await
+            .unwrap();
+        progress.stage_progress("load_data", 1).await.unwrap();
+        progress.stage_complete("load_data").await.unwrap();
+        assert_eq!(
+            *inner.snapshots.lock().unwrap(),
+            [("start", None), ("progress", None), ("complete", None),]
+        );
     }
 
     #[test]
@@ -355,17 +477,23 @@ mod tests {
             }
             let (subscriber, handle) = mock.only().run_with_handle();
             let guard = tracing::subscriber::set_default(subscriber);
-            let build = observed(Arc::new(RecordingProgress::default()));
+            let inner = Arc::new(SnapshotProgress::default());
+            let build = observed(inner.clone());
             let progress = build.progress();
             progress
                 .stage_start("train_ivf", Some(3), "iterations")
                 .await
                 .unwrap();
             progress.stage_start("nested", None, "").await.unwrap();
+            progress.stage_progress("nested", 1).await.unwrap();
             progress.stage_complete("nested").await.unwrap();
             progress.stage_complete("train_ivf").await.unwrap();
             // A stage that never started reports nothing when it completes.
             progress.stage_complete("never_started").await.unwrap();
+            let unmatched = inner.snapshots.lock().unwrap().last().copied().unwrap();
+            assert_eq!(unmatched.0, "complete");
+            assert!(unmatched.1.is_some());
+            assert_eq!(unmatched.1.unwrap().peak_bytes, None);
             build.finish();
             drop(guard);
             handle.assert_finished();
@@ -510,10 +638,11 @@ mod tests {
         #[serial_test::serial(memory_events)]
         fn test_every_completed_stage_and_the_build_record_a_peak() {
             let recorded = record_peaks(async || {
-                let build = observed(Arc::new(RecordingProgress::default()));
+                let build = observed(Arc::new(SnapshotProgress::default()));
                 let progress = build.progress();
                 for stage in ["write_root_index", "rebuild_hnsw_graph"] {
                     progress.stage_start(stage, None, "").await.unwrap();
+                    progress.stage_progress(stage, 1).await.unwrap();
                 }
                 for stage in ["rebuild_hnsw_graph", "write_root_index"] {
                     progress.stage_complete(stage).await.unwrap();
@@ -530,6 +659,13 @@ mod tests {
             assert_eq!(stage_peaks(&recorded, "write_root_index"), 1);
             assert_eq!(stage_peaks(&recorded, "rebuild_hnsw_graph"), 1);
             assert_eq!(stage_peaks(&recorded, "load_data"), 2);
+            assert_eq!(
+                recorded
+                    .iter()
+                    .filter(|(name, _, _)| name == METRIC_OPERATION_PEAK)
+                    .count(),
+                1
+            );
             let labels = |name: &str| {
                 recorded
                     .iter()

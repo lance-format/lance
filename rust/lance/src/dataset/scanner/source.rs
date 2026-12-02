@@ -58,7 +58,7 @@ use crate::io::exec::{
 use crate::{Error, Result};
 
 use super::{
-    DEFAULT_IO_BUFFER_SIZE, LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner,
+    LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner, default_io_buffer_size,
     validate_batch_size,
 };
 
@@ -130,7 +130,7 @@ impl TakeOperation {
     /// If a take expression is combined with some other filter via an AND then the remainder will be
     /// returned as well.  For example, `_rowid = 10` will return (take_op, None) and
     /// `_rowid = 10 AND x > 70` will return (take_op, Some(x > 70)).
-    pub(super) fn try_from_expr(expr: &Expr) -> Option<(Self, Option<Expr>)> {
+    pub(in crate::dataset) fn try_from_expr(expr: &Expr) -> Option<(Self, Option<Expr>)> {
         if let Expr::BinaryExpr(binary) = expr {
             match binary.op {
                 datafusion_expr::Operator::And => {
@@ -1128,7 +1128,7 @@ impl Scanner {
     }
 
     fn get_io_buffer_size(&self) -> u64 {
-        self.io_buffer_size.unwrap_or(*DEFAULT_IO_BUFFER_SIZE)
+        self.io_buffer_size.unwrap_or_else(default_io_buffer_size)
     }
 
     /// Create an Execution plan with a scan node

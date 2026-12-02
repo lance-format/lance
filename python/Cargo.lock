@@ -43,21 +43,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alloc-no-stdlib"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
-
-[[package]]
-name = "alloc-stdlib"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94fb8275041c72129eb51b7d0322c29b8387a0386127718b096429201a5d6ece"
-dependencies = [
- "alloc-no-stdlib",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1105,27 +1090,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "brotli"
-version = "8.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
-dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
-]
-
-[[package]]
-name = "brotli-decompressor"
-version = "5.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
-dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
-]
-
-[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1828,7 +1792,6 @@ dependencies = [
  "log",
  "num-traits",
  "object_store 0.13.2",
- "parquet",
  "sqlparser",
  "tokio",
  "uuid",
@@ -1948,39 +1911,6 @@ dependencies = [
  "object_store 0.13.2",
  "tokio",
  "tokio-stream",
-]
-
-[[package]]
-name = "datafusion-datasource-parquet"
-version = "55.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c521ae91b6d899d7190812881f45fe9463c222c11d90149f5332a2e56555904"
-dependencies = [
- "arrow",
- "arrow-schema",
- "async-trait",
- "bytes",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-datasource",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-functions",
- "datafusion-functions-aggregate-common",
- "datafusion-physical-expr",
- "datafusion-physical-expr-adapter",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
- "datafusion-proto-models",
- "datafusion-pruning",
- "datafusion-session",
- "futures",
- "itertools 0.15.0",
- "log",
- "object_store 0.13.2",
- "parking_lot",
- "parquet",
- "tokio",
 ]
 
 [[package]]
@@ -2375,7 +2305,6 @@ dependencies = [
  "datafusion-datasource-arrow",
  "datafusion-datasource-csv",
  "datafusion-datasource-json",
- "datafusion-datasource-parquet",
  "datafusion-execution",
  "datafusion-expr",
  "datafusion-functions-table",
@@ -2776,7 +2705,6 @@ checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
- "zlib-rs",
 ]
 
 [[package]]
@@ -2885,7 +2813,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsst"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow-array",
  "rand 0.9.5",
@@ -4134,7 +4062,7 @@ checksum = "e037a2e1d8d5fdbd49b16a4ea09d5d6401c1f29eca5ff29d03d3824dba16256a"
 
 [[package]]
 name = "lance"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4210,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "lance-arrow"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4233,7 +4161,7 @@ dependencies = [
 
 [[package]]
 name = "lance-bitpacking"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrayref",
  "crunchy",
@@ -4242,7 +4170,7 @@ dependencies = [
 
 [[package]]
 name = "lance-core"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4280,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4312,7 +4240,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion-exec"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4338,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datagen"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4355,7 +4283,7 @@ dependencies = [
 
 [[package]]
 name = "lance-derive"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4364,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "lance-encoding"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -4398,7 +4326,7 @@ dependencies = [
 
 [[package]]
 name = "lance-file"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -4428,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "lance-geo"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4459,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4531,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index-core"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4554,7 +4482,7 @@ dependencies = [
 
 [[package]]
 name = "lance-io"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4562,6 +4490,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-smithy-runtime-api",
  "byteorder",
  "bytes",
  "chrono",
@@ -4571,6 +4500,7 @@ dependencies = [
  "io-uring",
  "lance-core",
  "lance-namespace",
+ "libc",
  "log",
  "metrics",
  "moka",
@@ -4599,7 +4529,7 @@ dependencies = [
 
 [[package]]
 name = "lance-jsonb"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -4616,7 +4546,7 @@ dependencies = [
 
 [[package]]
 name = "lance-linalg"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "argminmax",
  "arrow-array",
@@ -4631,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4645,7 +4575,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace-impls"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4694,7 +4624,7 @@ dependencies = [
 
 [[package]]
 name = "lance-select"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4708,7 +4638,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4749,7 +4679,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table-runtime"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4793,7 +4723,7 @@ dependencies = [
 
 [[package]]
 name = "lance-tokenizer"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
  "frostem",
  "icu_segmenter",
@@ -5993,40 +5923,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "parquet"
-version = "59.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20033034bc38d6bbb14518717e115cceed4bce3f2425232034a6f6be91877425"
-dependencies = [
- "ahash",
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-ipc",
- "arrow-schema",
- "arrow-select",
- "base64 0.23.1",
- "brotli",
- "bytes",
- "chrono",
- "flate2",
- "futures",
- "half",
- "hashbrown 0.17.1",
- "lz4_flex 0.14.0",
- "num-bigint 0.5.1",
- "num-integer",
- "num-traits",
- "object_store 0.13.2",
- "seq-macro",
- "simdutf8",
- "snap",
- "tokio",
- "twox-hash",
- "zstd 0.13.1",
-]
-
-[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6421,9 +6317,8 @@ dependencies = [
 
 [[package]]
 name = "pylance"
-version = "16.0.0-beta.5"
+version = "16.0.0-beta.7"
 dependencies = [
- "alloc-stdlib",
  "arrow",
  "arrow-array",
  "arrow-cast",
@@ -7915,12 +7810,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "snap"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b6b67fb9a61334225b5b790716f609cd58395f895b3fe8b328786812a40bc3b"
 
 [[package]]
 name = "socket2"
@@ -9706,12 +9595,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "zlib-rs"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3be3d40e40a133f9c916ee3f9f4fa2d9d63435b5fbe1bfc6d9dae0aa0ada1513"
 
 [[package]]
 name = "zmij"

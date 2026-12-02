@@ -64,7 +64,7 @@ fn read_memory() -> Readings {
 
 /// The memory charged to the cgroup that sets the tightest limit on the
 /// process, and that limit.
-fn cgroup_memory() -> (Option<u64>, Option<u64>) {
+pub(super) fn cgroup_memory() -> (Option<u64>, Option<u64>) {
     #[cfg(target_os = "linux")]
     {
         super::cgroup::read_cgroup_memory().map_or((None, None), |cgroup| {

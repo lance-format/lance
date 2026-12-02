@@ -227,13 +227,18 @@ impl Scanner {
         Ok((scanner, name))
     }
 
+    #[pyo3(signature = (output_limit=None))]
     fn to_pyarrow(
         self_: PyRef<'_, Self>,
+        output_limit: Option<usize>,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
         let scanner = self_.scanner.clone();
         let reader = rt()
             .spawn(Some(self_.py()), async move {
-                LanceReader::try_new(scanner).await
+                scanner
+                    .try_into_stream_with_output_limit(output_limit)
+                    .await
+                    .map(LanceReader::from_stream)
             })?
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
@@ -737,6 +742,7 @@ impl PySearchFilter {
             approx_mode,
             rq_graph_scoring,
             search_effort,
+            segment_ef: Default::default(),
         };
         vector_query
             .validate_search_effort()

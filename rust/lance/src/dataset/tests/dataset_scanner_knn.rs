@@ -1338,6 +1338,8 @@ async fn test_batch_refined_knn_scales_cosine_range_for_ann_stage() {
 #[case::cosine(2, true, MetricType::Cosine, "none")]
 #[case::dot(2, true, MetricType::Dot, "none")]
 #[case::adaptive(2, false, MetricType::L2, "none")]
+#[case::adaptive_factor_one(1, false, MetricType::L2, "none")]
+#[case::adaptive_prefilter(1, false, MetricType::L2, "prefilter")]
 #[case::prefilter(2, true, MetricType::L2, "prefilter")]
 #[case::postfilter(2, true, MetricType::L2, "postfilter")]
 #[case::empty(2, true, MetricType::L2, "empty")]
@@ -1365,9 +1367,16 @@ async fn test_batch_knn_indexed_refine(
     if fixed_probes {
         scan.nprobes(2);
     }
+    // Vectors repeat every 80 rows. Across the wrap, the adaptive case has
+    // seven near vectors and five far ones, all distinct, for a top ten.
+    let filter = if !fixed_probes && scenario == "prefilter" {
+        "i BETWEEN 155 AND 166"
+    } else {
+        "i > 100"
+    };
     match scenario {
         "prefilter" | "postfilter" => {
-            scan.filter("i > 100")
+            scan.filter(filter)
                 .unwrap()
                 .prefilter(scenario == "prefilter");
         }
@@ -1380,8 +1389,9 @@ async fn test_batch_knn_indexed_refine(
         _ => {}
     }
     let plan = scan.explain_plan(false).await.unwrap();
-    assert_eq!(plan.contains("BatchRefine"), fixed_probes, "{plan}");
-    assert_eq!(plan.contains("ANNIvfBatch"), fixed_probes, "{plan}");
+    let shared = fixed_probes || factor == 1;
+    assert_eq!(plan.contains("BatchRefine"), shared, "{plan}");
+    assert_eq!(plan.contains("ANNIvfBatch"), shared, "{plan}");
     let batch = scan.try_into_batch().await.unwrap();
     assert_query_index_field(&batch);
     for query_index in 0..2 {
@@ -1396,7 +1406,7 @@ async fn test_batch_knn_indexed_refine(
         match scenario {
             "prefilter" | "postfilter" => {
                 single
-                    .filter("i > 100")
+                    .filter(filter)
                     .unwrap()
                     .prefilter(scenario == "prefilter");
             }
@@ -1419,6 +1429,11 @@ async fn test_batch_knn_indexed_refine(
         assert_eq!(actual["i"].as_ref(), single["i"].as_ref());
         assert_eq!(actual["vec"].as_ref(), single["vec"].as_ref());
         assert_eq!(actual[DIST_COL].as_ref(), single[DIST_COL].as_ref());
+        if !fixed_probes && scenario == "prefilter" {
+            let mut ids = actual["i"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, [155, 156, 157, 160, 161, 162, 163, 164, 165, 166]);
+        }
         if scenario != "none" {
             continue;
         }
@@ -2079,6 +2094,100 @@ async fn test_can_project_distance() {
 
 #[rstest]
 #[tokio::test]
+async fn test_knn_residual_partial_scalar_coverage(#[values(false, true)] stable_ids: bool) {
+    let mut ds = TestVectorDataset::new(LanceFileVersion::Stable, stable_ids)
+        .await
+        .unwrap();
+    ds.make_rq_vector_index(4).await.unwrap();
+    ds.append_new_data().await.unwrap();
+    ds.make_scalar_index().await.unwrap();
+
+    // With full scalar coverage, the residual lookup can prune vector reads.
+    let mut covered = ds.dataset.scan();
+    covered
+        .nearest("vec", &Float32Array::from(vec![0.0; 32]), 9)
+        .unwrap()
+        .nprobes(2)
+        .refine(1)
+        .filter("i = 402")
+        .unwrap()
+        .prefilter(true)
+        .project(&["i"])
+        .unwrap();
+    let plan = covered.explain_plan(false).await.unwrap();
+    assert!(plan.matches("ScalarIndexQuery").count() >= 2, "{plan}");
+    let batch = covered.try_into_batch().await.unwrap();
+    assert_eq!(batch["i"].as_primitive::<Int32Type>().values(), &[402]);
+
+    ds.append_data_with_range(420, 430).await.unwrap();
+    ds.dataset.delete("i = 403").await.unwrap();
+
+    let mut scan = ds.dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 10)
+        .unwrap()
+        .nprobes(2)
+        .refine(1)
+        .filter("i IN (1, 402, 403, 421, 422) AND s != 's-422'")
+        .unwrap()
+        .prefilter(true)
+        .project(&["i"])
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    // Both the ANN prefilter and the scalar-covered part of the residual
+    // evaluate the index. The second appended fragment has no scalar index.
+    assert!(plan.matches("ScalarIndexQuery").count() >= 2, "{plan}");
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["i"].as_primitive::<Int32Type>().values(),
+        &[421, 402, 1]
+    );
+
+    // The first residual fragment has two live hits separated by nonmatches and
+    // a deletion. Read through the holes while preserving the scalar selection.
+    let mut scan = ds.dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 10)
+        .unwrap()
+        .nprobes(2)
+        .refine(1)
+        .filter("i IN (1, 402, 403, 407, 421, 422)")
+        .unwrap()
+        .prefilter(true)
+        .project(&["i"])
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut ids = batch["i"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 402, 407, 421, 422]);
+
+    // Only the ANN branch evaluates the index for these simple comparisons
+    // on a mixed tail. The residual scan applies the predicate and deletions.
+    for (predicate, expected) in [
+        ("i < 425", vec![400, 401, 402, 404, 420, 421, 422, 423, 424]),
+        ("i = 402", vec![402]),
+        ("i = 421", vec![421]),
+    ] {
+        let mut scan = ds.dataset.scan();
+        scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 9)
+            .unwrap()
+            .nprobes(2)
+            .refine(1)
+            .filter(predicate)
+            .unwrap()
+            .prefilter(true)
+            .project(&["i"])
+            .unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert_eq!(plan.matches("ScalarIndexQuery").count(), 1, "{plan}");
+        assert!(plan.contains("LanceScan:"), "{plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        let mut ids = batch["i"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, expected);
+    }
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_knn_with_new_data(
     #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)]
     data_storage_version: LanceFileVersion,
@@ -2617,6 +2726,40 @@ async fn test_knn_no_metric_uses_index_metric() {
         "Expected ANN index with L2 metric in plan:\n{}",
         plan
     );
+}
+
+#[tokio::test]
+async fn test_refined_knn_merges_tied_indexed_and_appended_rows() {
+    let fixture = FragmentVectorFixture::new(true, true).await;
+    let query = Float32Array::from(vec![101.0, 0.0, 0.0, 0.0]);
+    // The indexed row at x=100 and the appended row at x=102 tie on the
+    // inclusive lower bound. The indexed x=101 and x=103 are outside [1, 4).
+    let expected_ids = [16, 48];
+    let expected_x = [100.0, 102.0];
+    for k in [1, 2, 3] {
+        let mut scan = fixture.dataset.scan();
+        scan.nearest("vec", &query, k)
+            .unwrap()
+            .nprobes(1)
+            .refine(2)
+            .distance_range(Some(1.0), Some(4.0))
+            .project(&["id", "vec", DIST_COL])
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>().values();
+        assert_eq!(ids.as_ref(), &expected_ids[..k.min(2)]);
+        for (row, x) in expected_x.iter().take(batch.num_rows()).enumerate() {
+            assert_eq!(
+                batch[DIST_COL].as_primitive::<Float32Type>().value(row),
+                1.0
+            );
+            let vector = batch["vec"].as_fixed_size_list().value(row);
+            assert_eq!(
+                vector.as_primitive::<Float32Type>().values().as_ref(),
+                &[*x, 0.0, 0.0, 0.0]
+            );
+        }
+    }
 }
 
 /// A cosine SQ index ranks as twice `1 - cos`, so a refined search that also
@@ -3464,6 +3607,7 @@ async fn test_quantized_refinement_cache_snapshot_identity(#[case] change: fn(&m
         dist_q_c: 0.0,
         approx_mode: ApproxMode::Normal,
         rq_graph_scoring: Default::default(),
+        segment_ef: Default::default(),
     };
     let options = QuantizedRefinementOptions {
         result_count: 10,
@@ -3617,6 +3761,7 @@ async fn check_hnsw_sq_candidates(
                 maximum_nprobes: Some(2),
                 search_effort: 0.5,
                 ef: Some(ef),
+                segment_ef: Default::default(),
                 refine_factor: None,
                 metric_type: Some(DistanceType::L2),
                 use_index: true,
@@ -4435,7 +4580,10 @@ async fn test_quantized_refinement_merges_unindexed_distance_scales(
         );
     }
     let plan = scanner.explain_plan(false).await.unwrap();
-    if !exact_refine {
+    if exact_refine {
+        // Score indexed candidates and unindexed rows once each before merging.
+        assert_eq!(plan.matches("KNNVectorDistance").count(), 2, "{plan}");
+    } else {
         // Only the unindexed scan computes vector distances. Indexed rows
         // retain their quantized scores without taking their original vectors.
         assert_eq!(plan.matches("KNNVectorDistance").count(), 1, "{plan}");

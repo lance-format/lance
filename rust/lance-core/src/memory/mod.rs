@@ -18,6 +18,10 @@
 //!   feature, as the peak of every stage and of the whole operation next to
 //!   gauges for the process and its cgroup.
 //!
+//! Index progress consumers can also request [`MemorySnapshot`] values at stage
+//! boundaries and during progress, independently of the `metrics` feature or a
+//! recorder. Intermediate readings share a cache for up to 100 ms.
+//!
 //! Process and cgroup readings come from `/proc` and cgroupfs, so they are
 //! available on Linux only. The Python and Java bridges additionally pass
 //! [`read_glibc_heap`] to [`refresh_metrics_with_heap`] to report allocator
@@ -56,7 +60,7 @@ pub use components::{Component, register_component};
 pub use heap::{HeapMemory, HeapProvider, read_glibc_heap};
 #[doc(hidden)]
 pub use ivf::IvfPartitionCopies;
-pub use observer::{MemoryObserver, OBSERVE_ENV_VAR, StageWindow, set_observation};
+pub use observer::{MemoryObserver, MemorySnapshot, OBSERVE_ENV_VAR, StageWindow, set_observation};
 pub use report::OperationReport;
 pub use scope::{ObservedOperation, OperationScope, Stage, StageReporter};
 pub use telemetry::{
@@ -65,6 +69,22 @@ pub use telemetry::{
     METRIC_STAGE_PEAK, PEAK_BOUNDS, describe_metrics, histogram_bounds, refresh_metrics,
     refresh_metrics_with_heap,
 };
+
+/// The tightest finite cgroup memory limit of this process and its ancestors
+/// in bytes. Returns `None` when unlimited, unavailable, or outside Linux.
+///
+/// Each call reads cgroupfs, so callers sizing process defaults should reuse
+/// the result across operations.
+pub fn cgroup_memory_limit_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        cgroup::read_cgroup_memory()?.limit_bytes
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
 
 /// Taken by every test that emits memory events. Tracing caches a callsite's
 /// interest when it is first hit, and while only one scoped subscriber exists
