@@ -252,6 +252,21 @@ impl Tags<'_> {
         self.get(tag).await.map(|tag| tag.version)
     }
 
+    pub(crate) async fn confirm_checkout(&self, name: &str, target: &TagContents) -> Result<()> {
+        // A namespace can prune and republish a version without recreating its branch.
+        let current = self.get(name).await?;
+        if current.branch != target.branch
+            || current.version != target.version
+            || current.created_at != target.created_at
+            || current.updated_at != target.updated_at
+        {
+            return Err(Error::RefConflict {
+                message: format!("tag {name} changed during checkout"),
+            });
+        }
+        Ok(())
+    }
+
     fn tag_path(&self, tag: &str) -> Result<Path> {
         check_valid_tag(tag)?;
         Ok(tag_path(&self.refs.root()?.path, tag))

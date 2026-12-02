@@ -43,7 +43,7 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_table_runtime::{Table, TableState, TableView};
@@ -1125,6 +1125,10 @@ impl Dataset {
     /// version number, which is not safe to reuse across a dataset dropped
     /// and recreated at the same URI within the same session (see #8916).
     ///
+    /// On a handle opened through a named-branch tag, numbered reads resolve
+    /// the current version record in storage. The timestamp and transaction
+    /// describe the same publication. Recreating the branch invalidates these reads.
+    ///
     /// Returns an error if the version does not exist (for example, if it has
     /// been cleaned up) or the handle's branch has been deleted and recreated.
     ///
@@ -2118,9 +2122,9 @@ impl Dataset {
         };
         if let Some(session) = session {
             ds.index_cache = Arc::new(session.index_cache.for_dataset(&ds.table_state.uri));
-            ds.table_state.metadata_cache =
-                Arc::new(session.metadata_cache().for_dataset(ds.uri()));
-            ds.table_state.set_session(session.table_session.clone());
+            ds.table_state
+                .reconfigure_session(&ds.manifest, session.table_session.clone())
+                .await;
             ds.session = session;
         }
 
@@ -3657,12 +3661,7 @@ impl Dataset {
             }
         }
 
-        let indices = read_manifest_indexes(
-            self.table_state.object_store.as_ref(),
-            &self.table_state.manifest_location,
-            &self.manifest,
-        )
-        .await?;
+        let indices = self.table_state.read_index_metadata(&self.manifest).await?;
 
         for index in &indices {
             if lance_table::system_index::frag_reuse::metadata::is_tagged(index) {
