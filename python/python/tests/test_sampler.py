@@ -198,7 +198,7 @@ def _distributed_test_worker(rank, world_size, dataset_path):
         dataset = lance.dataset(dataset_path)
         assert len(dataset) == TEST_CONFIG["total_rows"]
 
-        sampler = ShardedBatchSampler(
+        sampler = ShardedFixedBatchSampler(
             rank=rank,
             world_size=world_size,
             total_num_rows=TEST_CONFIG["total_rows"],
