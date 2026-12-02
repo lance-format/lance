@@ -16,7 +16,8 @@ use crate::feature_flags::{
     ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_object_metadata_flag,
     apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
     ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
-    managed_blobs_enabled, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    managed_blobs_enabled, validate_auto_cleanup_config, validate_auto_cleanup_interval,
+    validate_non_reusable_field_id_flags,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -1945,6 +1946,9 @@ impl Transaction {
                 config_upsert_values: Some(tm),
                 ..
             } => {
+                if let Some(value) = tm.get("lance.auto_cleanup.interval") {
+                    validate_auto_cleanup_interval(value)?;
+                }
                 manifest.config_mut().extend(tm.clone());
             }
             Operation::UpdateConfig {
@@ -1985,6 +1989,13 @@ impl Transaction {
                     }
                 }
                 if let Some(config_updates) = config_updates {
+                    for entry in &config_updates.update_entries {
+                        if entry.key == "lance.auto_cleanup.interval"
+                            && let Some(value) = &entry.value
+                        {
+                            validate_auto_cleanup_interval(value)?;
+                        }
+                    }
                     let mut config = manifest.config.clone();
                     apply_update_map(&mut config, config_updates);
                     manifest.config = config;
@@ -4308,6 +4319,42 @@ mod tests {
             activated.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
             0
         );
+    }
+
+    #[rstest::rstest]
+    #[case::invalid(Some("not-a-number"), false)]
+    #[case::zero(Some("0"), true)]
+    #[case::max(Some("18446744073709551615"), true)]
+    #[case::inherited(None, true)]
+    fn overwrite_validates_explicit_auto_cleanup_interval(
+        #[case] value: Option<&str>,
+        #[case] is_valid: bool,
+    ) {
+        let key = "lance.auto_cleanup.interval";
+        let mut manifest = sample_manifest();
+        manifest.config.insert(key.into(), "not-a-number".into());
+        let transaction = Transaction::new(
+            manifest.version,
+            Operation::Overwrite {
+                schema: manifest.schema.clone(),
+                fragments: vec![],
+                config_upsert_values: value
+                    .map(|value| HashMap::from([(key.into(), value.into())])),
+                initial_bases: None,
+            },
+            None,
+        );
+        let result =
+            transaction.build_manifest(Some(&manifest), vec![], "txn", &default_build_config());
+        if is_valid {
+            let (result, _) = result.unwrap();
+            assert_eq!(result.config[key], value.unwrap_or("not-a-number"));
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(key));
+            assert!(error.to_string().contains("not-a-number"));
+        }
     }
 
     #[test]

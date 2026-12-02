@@ -54,14 +54,17 @@ async fn test_auto_cleanup_failure_preserves_successful_commit() {
         .await
         .unwrap();
     dataset
-        .update_config([("lance.auto_cleanup.interval", "invalid")])
+        .update_config([
+            ("lance.auto_cleanup.interval", "1"),
+            ("lance.auto_cleanup.older_than", "invalid"),
+        ])
         .await
         .unwrap();
 
     dataset.checkout_latest().await.unwrap();
     assert_eq!(dataset.version().version, 2);
     assert_eq!(
-        dataset.manifest.config["lance.auto_cleanup.interval"],
+        dataset.manifest.config["lance.auto_cleanup.older_than"],
         "invalid"
     );
     assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
@@ -69,7 +72,86 @@ async fn test_auto_cleanup_failure_preserves_successful_commit() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Cleanup { .. }));
-    assert!(error.to_string().contains("lance.auto_cleanup.interval"));
+    assert!(error.to_string().contains("lance.auto_cleanup.older_than"));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_invalid_auto_cleanup_interval_rejected_before_commit(
+    #[values(false, true)] is_replacement: bool,
+) {
+    let mut dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(2))
+        .await
+        .unwrap();
+    let key = "lance.auto_cleanup.interval";
+    let update = dataset.update_config([(key, "not-a-number")]);
+    let error = if is_replacement {
+        update.replace().await
+    } else {
+        update.await
+    }
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains(key));
+    assert!(error.to_string().contains("not-a-number"));
+    assert_eq!(dataset.version().version, 1);
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(dataset.version().version, 1);
+    assert!(!dataset.config().contains_key(key));
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
+}
+
+#[rstest::rstest]
+#[case::remove(None, false)]
+#[case::correct(Some("0"), false)]
+#[case::replace(None, true)]
+#[tokio::test]
+async fn test_inherited_invalid_auto_cleanup_interval_stays_repairable(
+    #[case] repaired: Option<&str>,
+    #[case] is_replacement: bool,
+) {
+    let mut dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(2))
+        .await
+        .unwrap();
+    let key = "lance.auto_cleanup.interval";
+    // Seed a previously accepted value without going through the config API.
+    Arc::make_mut(&mut dataset.manifest)
+        .config
+        .insert(key.into(), "not-a-number".into());
+    let rows = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(2), BatchCount::from(1));
+    dataset.append(rows, None).await.unwrap();
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(dataset.version().version, 2);
+    assert_eq!(dataset.config()[key], "not-a-number");
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 6);
+    dataset
+        .update_config([("lance.auto_cleanup.retain_versions", "1")])
+        .await
+        .unwrap();
+    let error = dataset
+        .update_config([(key, "not-a-number")])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains(key));
+    assert_eq!(dataset.version().version, 3);
+
+    let update = dataset.update_config([(key, repaired)]);
+    if is_replacement {
+        update.replace().await.unwrap();
+    } else {
+        update.await.unwrap();
+    }
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(dataset.version().version, 4);
+    assert_eq!(dataset.config().get(key).map(String::as_str), repaired);
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 6);
 }
 
 #[rstest::rstest]

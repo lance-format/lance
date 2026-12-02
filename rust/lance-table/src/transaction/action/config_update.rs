@@ -7,7 +7,7 @@ use super::apply::ApplyState;
 use super::footprint::UnenforcedKey;
 use super::proto::required;
 use super::{ConfigMap, Coordinate, FieldRef, Footprint};
-use crate::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
+use crate::feature_flags::{ZONE_WRITE_SEEDS_VERSION_KEY, validate_auto_cleanup_interval};
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
 use crate::transaction::update_map::apply_update_map;
@@ -49,6 +49,13 @@ pub struct FieldMetadataUpdate {
 impl ConfigUpdate {
     pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
         if let Some(updates) = &self.config {
+            for entry in &updates.update_entries {
+                if entry.key == "lance.auto_cleanup.interval"
+                    && let Some(value) = &entry.value
+                {
+                    validate_auto_cleanup_interval(value)?;
+                }
+            }
             if updates.replace
                 || updates
                     .update_entries
@@ -586,6 +593,52 @@ mod tests {
         })
     }
 
+    #[rstest::rstest]
+    #[case::text("not-a-number")]
+    #[case::empty("")]
+    #[case::negative("-1")]
+    #[case::fractional("1.5")]
+    #[case::overflow("18446744073709551616")]
+    #[case::whitespace(" 1")]
+    fn test_config_update_rejects_invalid_auto_cleanup_interval(
+        #[case] value: &str,
+        #[values(false, true)] has_inherited_value: bool,
+        #[values(false, true)] is_replacement: bool,
+    ) {
+        let key = "lance.auto_cleanup.interval";
+        let mut manifest = backed_manifest();
+        if has_inherited_value {
+            manifest.config.insert(key.into(), value.into());
+        }
+        let mut updates = merge(&[(key, Some(value))]);
+        updates.replace = is_replacement;
+        let error = apply(
+            &manifest,
+            vec![Action::ConfigUpdate(ConfigUpdate {
+                config: Some(updates),
+                ..Default::default()
+            })],
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(key));
+        assert!(error.to_string().contains(&format!("{value:?}")));
+        assert!(error.to_string().contains("unsigned 64-bit integer"));
+    }
+
+    #[rstest::rstest]
+    #[case::zero(Some("0"))]
+    #[case::positive(Some("1"))]
+    #[case::max(Some("18446744073709551615"))]
+    #[case::remove(None)]
+    fn test_config_update_accepts_valid_auto_cleanup_interval(#[case] value: Option<&str>) {
+        let key = "lance.auto_cleanup.interval";
+        let mut manifest = backed_manifest();
+        manifest.config.insert(key.into(), "not-a-number".into());
+        let result = apply(&manifest, vec![set_config(&[(key, value)])]).unwrap();
+        assert_eq!(result.config.get(key).map(String::as_str), value);
+    }
+
     /// Each update alone is valid; together they name both the retention
     /// policy and the legacy interval it replaces.
     #[test]
@@ -619,6 +672,15 @@ mod tests {
         assert!(crate::feature_flags::validate_auto_cleanup_config(&manifest).is_err());
 
         apply(&manifest, vec![set_config(&[("unrelated", Some("1"))])]).unwrap();
+    }
+
+    #[test]
+    fn test_inherited_invalid_auto_cleanup_interval_does_not_block_unrelated_update() {
+        let key = "lance.auto_cleanup.interval";
+        let mut manifest = backed_manifest();
+        manifest.config.insert(key.into(), "not-a-number".into());
+        let result = apply(&manifest, vec![set_config(&[("unrelated", Some("1"))])]).unwrap();
+        assert_eq!(result.config[key], "not-a-number");
     }
 
     #[test]

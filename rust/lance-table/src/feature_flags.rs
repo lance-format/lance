@@ -331,6 +331,17 @@ pub fn validate_auto_cleanup_config(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Validate an explicitly supplied legacy interval, leaving inherited values
+/// readable and repairable even if an earlier writer accepted a malformed one.
+pub(crate) fn validate_auto_cleanup_interval(value: &str) -> Result<()> {
+    value.parse::<u64>().map_err(|error| {
+        Error::invalid_input(format!(
+            "lance.auto_cleanup.interval={value:?} must be an unsigned 64-bit integer: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
 /// Validate a change to [`ZONE_WRITE_SEEDS_VERSION_KEY`].
 ///
 /// Accepts absent, `"0"`, or `"1"`. Call before publishing a commit that
