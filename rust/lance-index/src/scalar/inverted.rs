@@ -838,15 +838,16 @@ mod tests {
     use crate::prefilter::NoFilter;
     use crate::progress::noop_progress;
     use crate::scalar::inverted::document_tokenizer::DocType;
+    use crate::scalar::inverted::query::Operator;
     use crate::scalar::lance_format::LanceIndexStore;
     use crate::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow_array::{
         ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StringArray, StringViewArray,
         UInt64Array,
     };
-    use arrow_buffer::{NullBuffer, OffsetBuffer};
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
-    use lance_core::{ROW_ID, utils::tempfile::TempObjDir};
+    use lance_core::{ROW_ID, utils::tempfile::TempDir};
     use lance_io::object_store::ObjectStore;
     use rstest::rstest;
 
@@ -965,9 +966,10 @@ mod tests {
             let request = plugin.new_training_request("{}", schema.field(0)).unwrap();
             let input = RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(batch)]));
             let cache = Arc::new(LanceCache::no_cache());
+            let directory = TempDir::default();
             let store = Arc::new(LanceIndexStore::new(
                 ObjectStore::local().into(),
-                TempObjDir::default(),
+                directory.obj_path(),
                 cache.clone(),
             ));
             plugin
