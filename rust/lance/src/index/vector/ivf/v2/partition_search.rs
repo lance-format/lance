@@ -40,11 +40,24 @@ use super::{
 };
 use crate::index::PreFilter;
 
+#[cfg(test)]
+pub(super) mod test_observation;
+
 /// A partition loaded and filtered for one query, ready to score on the CPU
 /// pool. It pins the partition's storage until it is scored or dropped.
 pub(super) trait PreparedPartition: Send {
     /// Bytes of partition storage this value keeps alive.
     fn size_bytes(&self) -> usize;
+
+    #[cfg(test)]
+    fn pinned_size_bytes(&self) -> usize {
+        self.size_bytes()
+    }
+
+    #[cfg(test)]
+    fn observation(&self) -> Option<test_observation::PreparedProbe> {
+        None
+    }
 
     /// The partition's top `k * refine_factor` rows for the query.
     fn search(
@@ -167,7 +180,14 @@ async fn score_chunk(
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<BinaryHeap<OrderedNode<u64>>> {
     let bytes: Vec<usize> = chunk.iter().map(|prepared| prepared.size_bytes()).collect();
-    let ranges = balanced_byte_ranges(&bytes, *SCORING_TASK_BYTES, max_tasks);
+    let task_bytes = *SCORING_TASK_BYTES;
+    #[cfg(test)]
+    let task_bytes = test_observation::current()
+        .and_then(|trace| trace.task_bytes)
+        .unwrap_or(task_bytes);
+    let ranges = balanced_byte_ranges(&bytes, task_bytes, max_tasks);
+    #[cfg(test)]
+    test_observation::record_chunk(&chunk, &ranges);
     if ranges.is_empty() {
         return Ok(heap);
     }
@@ -234,8 +254,11 @@ pub(super) async fn search_partitions(
     }
 
     let prepare_parallelism = get_num_compute_intensive_cpus().max(1);
+    #[cfg(test)]
+    let observation = test_observation::current();
     let raw_query_context = source.raw_query_context(&query.key)?;
 
+    let mut declined_fast = None;
     if supports_global_topk_heap
         && let Some(NativeRabitScan { index, strategy }) = native_rabit_scan
         && let Ok(index) = index.downcast::<RabitIndex>()
@@ -269,7 +292,7 @@ pub(super) async fn search_partitions(
                     query.k
                 ))
             })?;
-            if let Some(batches) = strategy.search_partition_stream(context)? {
+            if let Some(batches) = strategy.search_partition_stream(context.clone())? {
                 return rabit_scan::controlled_partition_stream(
                     batches,
                     end_idx - start_idx,
@@ -277,22 +300,78 @@ pub(super) async fn search_partitions(
                     control.clone(),
                 );
             }
-        } else if let Some(batch) = strategy.search(context).await? {
+        } else if let Some(batch) = strategy.search(context.clone()).await? {
             return Ok(Box::pin(RecordBatchStreamAdapter::new(
                 VECTOR_RESULT_SCHEMA.clone(),
                 stream::once(async move { Ok(batch) }),
             )));
         }
-    }
-    if control.is_none() && supports_global_topk_heap {
-        let heap_capacity = query.k * query.refine_factor.unwrap_or(1) as usize;
-        {
-            let _wait_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::PrefilterWait);
-            pre_filter.wait_for_ready().await?;
+        if query.k > 0 && context.supports_fast_signs() {
+            declined_fast = Some(context);
         }
-        let prepare_source = source.clone();
-        let prepare_metrics = metrics.clone();
-        let prepare_raw_query_context = raw_query_context.clone();
+    }
+    #[cfg(test)]
+    if observation.as_ref().is_some_and(|trace| trace.force_whole) {
+        declined_fast = None;
+    }
+
+    let shared_heap = control.is_none() && supports_global_topk_heap;
+    if shared_heap {
+        let _wait_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::PrefilterWait);
+        pre_filter.wait_for_ready().await?;
+    }
+    let prepare_source = source.clone();
+    let prepare_metrics = metrics.clone();
+    let shared_query = Arc::new(query.clone());
+    let prepare = move |idx| {
+        let partition_id = partitions.value(idx) as usize;
+        let dist_q_c = q_c_dists.value(idx);
+        let source = prepare_source.clone();
+        let metrics = prepare_metrics.clone();
+        let query = shared_query.clone();
+        let pre_filter = pre_filter.clone();
+        let raw_query = raw_query_context.clone();
+        let fast = declined_fast.clone();
+        let prepared = async move {
+            // A strategy can decline scheduling and still configure a plane cache.
+            // Feed eligible signs into the same CPU scheduler as whole partitions.
+            if let Some(context) = fast
+                && let Some(prepared) = Box::pin(context.prepare_declined_fast(
+                    partition_id,
+                    query.clone(),
+                    dist_q_c,
+                    shared_heap,
+                ))
+                .await?
+            {
+                return Ok(Box::new(prepared) as Box<dyn PreparedPartition>);
+            }
+            source
+                .prepare_scored_partition(
+                    partition_id,
+                    query,
+                    dist_q_c,
+                    pre_filter,
+                    metrics,
+                    raw_query,
+                    !shared_heap,
+                )
+                .await
+        };
+        #[cfg(test)]
+        let prepared = test_observation::observe_prepare(
+            observation.clone(),
+            partition_id,
+            Box::pin(prepared),
+        );
+        prepared
+    };
+    let prepared = stream::iter(start_idx..end_idx)
+        .map(prepare)
+        .buffered(prepare_parallelism);
+
+    if shared_heap {
+        let heap_capacity = query.k * query.refine_factor.unwrap_or(1) as usize;
         // Stream prepared partitions through scoring in chunks rather than
         // collecting all of them first. A prepared partition pins its whole
         // quantized storage, so collecting `nprobes` of them before scoring
@@ -303,22 +382,12 @@ pub(super) async fn search_partitions(
         // `buffered` preserves the probe order, so the heap accumulates
         // partitions in the same order as before (which decides which of
         // several rows tied at the k-th distance the capped heap keeps).
-        let shared_query = Arc::new(query.clone());
-        let mut prepared = stream::iter(start_idx..end_idx)
-            .map(move |idx| {
-                prepare_source.clone().prepare_scored_partition(
-                    partitions.value(idx) as usize,
-                    shared_query.clone(),
-                    q_c_dists.value(idx),
-                    pre_filter.clone(),
-                    prepare_metrics.clone(),
-                    prepare_raw_query_context.clone(),
-                    false,
-                )
-            })
-            .buffered(prepare_parallelism)
-            .fuse();
+        let mut prepared = prepared.fuse();
         let chunk_bytes = *GLOBAL_TOPK_CHUNK_BYTES;
+        #[cfg(test)]
+        let chunk_bytes = test_observation::current()
+            .and_then(|trace| trace.chunk_bytes)
+            .unwrap_or(chunk_bytes);
 
         let mut heap = BinaryHeap::with_capacity(heap_capacity);
         // Score each chunk on the CPU pool while the next chunk prepares (the
@@ -380,27 +449,9 @@ pub(super) async fn search_partitions(
         mpsc::channel::<Result<Box<dyn PreparedPartition>>>(*STREAMING_SEARCH_BATCH_SIZE);
     let (batch_tx, batch_rx) = mpsc::channel::<DataFusionResult<RecordBatch>>(1);
 
-    let prepare_source = source.clone();
-    let prepare_metrics = metrics.clone();
-    let prepare_raw_query_context = raw_query_context.clone();
     lance_core::utils::tokio::spawn(async move {
-        let shared_query = Arc::new(query.clone());
-        let prepare_stream = stream::iter(start_idx..end_idx)
-            .map(move |idx| {
-                prepare_source.clone().prepare_scored_partition(
-                    partitions.value(idx) as usize,
-                    shared_query.clone(),
-                    q_c_dists.value(idx),
-                    pre_filter.clone(),
-                    prepare_metrics.clone(),
-                    prepare_raw_query_context.clone(),
-                    true,
-                )
-            })
-            .buffered(prepare_parallelism);
-
-        futures::pin_mut!(prepare_stream);
-        while let Some(prepared) = prepare_stream.next().await {
+        futures::pin_mut!(prepared);
+        while let Some(prepared) = prepared.next().await {
             let has_error = prepared.is_err();
             if prepared_tx.send(prepared).await.is_err() || has_error {
                 break;

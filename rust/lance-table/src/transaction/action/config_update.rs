@@ -7,7 +7,7 @@ use super::apply::ApplyState;
 use super::footprint::UnenforcedKey;
 use super::proto::required;
 use super::{ConfigMap, Coordinate, FieldRef, Footprint};
-use crate::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
+use crate::feature_flags::{AUTO_CLEANUP_INTERVAL_KEY, ZONE_WRITE_SEEDS_VERSION_KEY};
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
 use crate::transaction::update_map::apply_update_map;
@@ -49,6 +49,13 @@ pub struct FieldMetadataUpdate {
 impl ConfigUpdate {
     pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
         if let Some(updates) = &self.config {
+            if updates
+                .update_entries
+                .iter()
+                .any(|entry| entry.key == AUTO_CLEANUP_INTERVAL_KEY)
+            {
+                state.mark_auto_cleanup_interval_written();
+            }
             if updates.replace
                 || updates
                     .update_entries
@@ -68,6 +75,7 @@ impl ConfigUpdate {
         if self.field_metadata.is_empty() {
             return Ok(());
         }
+        state.note_field_metadata_update();
 
         // The unenforced primary and clustering keys are reserved schema
         // properties: each is immutable once set, and its reserved keys cannot
@@ -280,11 +288,13 @@ mod tests {
     use crate::feature_flags::{FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_VERSION_KEY};
     use crate::format::Manifest;
     use crate::transaction::action::test_support::{
-        added_field, apply, backed_manifest, footprint,
+        added_field, apply, backed_manifest, footprint, one_column_file, unbacked_manifest,
     };
-    use crate::transaction::action::{Action, AddField, DropField};
+    use crate::transaction::action::{
+        Action, AddDataFile, AddField, DropField, Ref, TombstoneFieldData,
+    };
     use crate::transaction::update_map::UpdateMapEntry;
-    use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+    use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME};
     use lance_core::datatypes::Schema;
     use std::sync::Arc;
 
@@ -619,6 +629,29 @@ mod tests {
     }
 
     #[test]
+    fn test_config_update_validates_explicit_auto_cleanup_interval() {
+        let mut manifest = backed_manifest();
+        manifest
+            .config
+            .insert(AUTO_CLEANUP_INTERVAL_KEY.into(), "invalid".into());
+
+        let set_invalid = set_config(&[(AUTO_CLEANUP_INTERVAL_KEY, Some("invalid"))]);
+        let error = apply(&manifest, vec![set_invalid.clone()]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(AUTO_CLEANUP_INTERVAL_KEY));
+
+        let updated = apply(
+            &manifest,
+            vec![
+                set_invalid,
+                set_config(&[(AUTO_CLEANUP_INTERVAL_KEY, Some("10"))]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(updated.config[AUTO_CLEANUP_INTERVAL_KEY], "10");
+    }
+
+    #[test]
     fn test_config_update_validates_and_activates_zone_write_seeds_version() {
         let error = apply(
             &backed_manifest(),
@@ -778,5 +811,174 @@ mod tests {
         // A different reserved key, or plain metadata, is a different thing.
         assert!(!primary_key(1).conflicts_with(&clustering_key));
         assert!(!primary_key(1).conflicts_with(&comment));
+    }
+
+    fn mark_blob(field: FieldRef) -> Action {
+        Action::ConfigUpdate(ConfigUpdate {
+            field_metadata: vec![FieldMetadataUpdate {
+                field,
+                updates: merge(&[(BLOB_META_KEY, Some("true"))]),
+            }],
+            ..Default::default()
+        })
+    }
+
+    /// Data files keep the layout they were written with, so the action path
+    /// refuses metadata that would decode an existing column differently,
+    /// stored or not, as the named metadata update does.
+    #[test]
+    fn test_config_update_rejects_a_decoding_change_to_an_existing_field() {
+        for manifest in [backed_manifest(), unbacked_manifest()] {
+            let error = apply(&manifest, vec![mark_blob(FieldRef::Committed(0))]).unwrap_err();
+
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains(BLOB_META_KEY), "{error}");
+        }
+    }
+
+    /// `backed_manifest` with a second fragment whose file also holds field 0.
+    fn manifest_with_two_backed_fragments() -> Manifest {
+        let mut manifest = backed_manifest();
+        let mut second = manifest.fragments[0].clone();
+        second.id = 1;
+        second.files[0].path = "data/1.lance".to_string();
+        manifest.fragments = Arc::new(vec![manifest.fragments[0].clone(), second]);
+        manifest
+    }
+
+    /// Re-encode field 0 of `fragment`: tombstone it and bind it to a new file.
+    fn reencode_field_zero(fragment: u64) -> [Action; 2] {
+        [
+            Action::TombstoneFieldData(TombstoneFieldData {
+                fragment: Ref::Committed(fragment),
+                field_ids: vec![FieldRef::Committed(0)],
+                data_change: false,
+            }),
+            Action::AddDataFile(AddDataFile {
+                fragment: Ref::Committed(fragment),
+                file: one_column_file(&format!("data/reencoded-{fragment}.lance")),
+                field_ids: vec![FieldRef::Committed(0)],
+                data_change: false,
+                base: None,
+            }),
+        ]
+    }
+
+    /// A same-id re-encode does not make a decoding change safe: it keeps the
+    /// field's overlays in the old layout, and a writer staged against the old
+    /// schema can still commit an old-layout file after it.
+    #[test]
+    fn test_config_update_rejects_a_decoding_change_even_with_a_full_reencode() {
+        let manifest = manifest_with_two_backed_fragments();
+        let mut actions = Vec::new();
+        actions.extend(reencode_field_zero(0));
+        actions.extend(reencode_field_zero(1));
+        actions.push(mark_blob(FieldRef::Committed(0)));
+
+        let error = apply(&manifest, actions).unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(BLOB_META_KEY), "{error}");
+    }
+
+    /// A re-encode that keeps the decoding markers still commits, together
+    /// with field metadata edits that leave them alone.
+    #[test]
+    fn test_a_reencode_keeping_the_decoding_commits_with_other_field_metadata_edits() {
+        let manifest = manifest_with_two_backed_fragments();
+        let mut actions = Vec::new();
+        actions.extend(reencode_field_zero(0));
+        actions.extend(reencode_field_zero(1));
+        actions.push(Action::ConfigUpdate(ConfigUpdate {
+            field_metadata: vec![FieldMetadataUpdate {
+                field: FieldRef::Committed(0),
+                updates: merge(&[("description", Some("re-encoded"))]),
+            }],
+            ..Default::default()
+        }));
+
+        let next = apply(&manifest, actions).unwrap();
+
+        let field = next.schema.field_by_id(0).unwrap();
+        assert_eq!(field.metadata.get("description").unwrap(), "re-encoded");
+        assert!(!field.is_blob());
+        assert!(
+            next.fragments
+                .iter()
+                .all(|fragment| fragment.files[0].path.starts_with("data/reencoded-")),
+            "{:?}",
+            next.fragments
+        );
+    }
+
+    /// A field minted in the same operation takes its layout from its first
+    /// write.
+    #[test]
+    fn test_config_update_sets_the_decoding_of_a_field_minted_in_the_same_operation() {
+        let next = apply(
+            &backed_manifest(),
+            vec![
+                Action::AddField(AddField {
+                    local: 0,
+                    parent: None,
+                    def: added_field("fresh"),
+                }),
+                mark_blob(FieldRef::Local(0)),
+            ],
+        )
+        .unwrap();
+
+        assert!(next.schema.field("fresh").unwrap().is_blob());
+    }
+
+    /// A table whose only column is the packed struct `s`, with the children
+    /// `children`, and the id of `s`.
+    fn packed_struct_manifest(children: Vec<arrow_schema::Field>) -> (Manifest, i32) {
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        let s = ArrowField::new("s", DataType::Struct(children.into()), true).with_metadata(
+            std::collections::HashMap::from([("packed".to_string(), "true".to_string())]),
+        );
+        let mut manifest = backed_manifest();
+        manifest.schema = Schema::try_from(&ArrowSchema::new(vec![s])).unwrap();
+        manifest.fragments = Arc::new(Vec::new());
+        let id = manifest.schema.field("s").unwrap().id;
+        (manifest, id)
+    }
+
+    /// Changing a packed struct's children leaves its own markers alone, so it
+    /// is not a decoding change of the struct. Dropping the last child is
+    /// refused for the schema it leaves, not as a decoding change; an empty
+    /// struct, which only a table whose schema already fails that check can
+    /// hold, may take a first child.
+    #[test]
+    fn test_changing_a_packed_structs_children_keeps_its_decoding() {
+        use arrow_schema::{DataType, Field as ArrowField};
+        let (manifest, _) =
+            packed_struct_manifest(vec![ArrowField::new("a", DataType::Int32, true)]);
+        let child = manifest.schema.field("s.a").unwrap().id;
+        let error = apply(
+            &manifest,
+            vec![Action::DropField(DropField {
+                field: FieldRef::Committed(child),
+            })],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("takes at least one child"),
+            "{error}"
+        );
+
+        let (manifest, parent) = packed_struct_manifest(Vec::new());
+        let next = apply(
+            &manifest,
+            vec![Action::AddField(AddField {
+                local: 0,
+                parent: Some(FieldRef::Committed(parent)),
+                def: added_field("a"),
+            })],
+        )
+        .unwrap();
+        assert!(next.schema.field("s.a").is_some());
+        assert!(next.schema.field("s").unwrap().is_packed_struct());
     }
 }

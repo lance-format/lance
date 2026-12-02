@@ -8,7 +8,7 @@ use super::json_filter_ids;
 use super::*;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::index::frag_reuse_reader::tests::persist_fixture;
-use crate::index::{CreateIndexBuilder, IndexScanStatisticsOptions};
+use crate::index::{CreateIndexBuilder, IndexScanStatistics, IndexScanStatisticsOptions};
 use lance_arrow::json::JsonArray;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::pb::JsonTargetDataType;
@@ -629,6 +629,7 @@ async fn assert_json_scan_coverage(
 ) {
     let recorded = dataset.load_indices_by_name(name).await.unwrap();
     let cold = DatasetBuilder::from_uri(dataset.uri())
+        .with_version(dataset.manifest().version)
         .with_session(Arc::new(Session::default()))
         .load()
         .await
@@ -636,9 +637,12 @@ async fn assert_json_scan_coverage(
     assert_eq!(cold.manifest().version, dataset.manifest().version);
     let io = cold.table_state.object_store.io_tracker();
     let options = IndexScanStatisticsOptions::default();
+    let mut cold_stats: Option<IndexScanStatistics> = None;
     for (warm, detail) in [(false, false), (true, false), (true, true)] {
         if warm {
             cold.load_indices().await.unwrap();
+        } else {
+            cold.table_view().to_table().index_cache().clear().await;
         }
         io.incremental_stats();
         let stats = cold
@@ -647,9 +651,9 @@ async fn assert_json_scan_coverage(
             .unwrap();
         let storage = io.incremental_stats();
         assert_eq!(storage.write_iops, 0);
-        assert!(storage.read_iops > 0);
-        assert!(!storage.requests.is_empty());
-        if !detail {
+        if !warm {
+            assert!(storage.read_iops > 0);
+            assert!(!storage.requests.is_empty());
             assert!(
                 storage.requests.iter().all(|request| {
                     request.path == cold.manifest_location().path
@@ -658,6 +662,31 @@ async fn assert_json_scan_coverage(
                 "{:?}",
                 storage.requests
             );
+        } else if !detail {
+            assert_eq!(storage.read_iops, 0);
+            assert!(storage.requests.is_empty(), "{:?}", storage.requests);
+            let baseline = cold_stats.as_ref().unwrap();
+            assert_eq!(stats.coverage, baseline.coverage);
+            assert_eq!(stats.index_type, baseline.index_type);
+            assert_eq!(stats.type_url, baseline.type_url);
+            assert_eq!(stats.details, baseline.details);
+            for (segment, cold_segment) in stats.segments.iter().zip(&baseline.segments) {
+                assert_eq!(segment.uuid, cold_segment.uuid);
+                assert_eq!(segment.index_type, cold_segment.index_type);
+                assert_eq!(segment.details, cold_segment.details);
+                assert_eq!(
+                    segment.covered_fragment_ids,
+                    cold_segment.covered_fragment_ids
+                );
+                assert_eq!(
+                    segment.covered_fragment_live_rows,
+                    cold_segment.covered_fragment_live_rows
+                );
+                assert_eq!(
+                    segment.covered_fragment_deleted_rows,
+                    cold_segment.covered_fragment_deleted_rows
+                );
+            }
         }
         assert_eq!(stats.segments.len(), recorded.len());
         let mut all_covered = true;
@@ -688,11 +717,14 @@ async fn assert_json_scan_coverage(
             stats.coverage.is_some(),
             has_logical_coverage && all_covered
         );
-        if let Some(coverage) = stats.coverage {
+        if let Some(coverage) = &stats.coverage {
             assert_eq!(coverage.covered_fragment_live_rows, stats.live_rows);
             assert_eq!(coverage.covered_live_row_ratio, Some(1.0));
             assert_eq!(coverage.uncovered_fragment_live_rows, Some(0));
             assert_eq!(coverage.uncovered_data_bytes, Some(0));
+        }
+        if !warm {
+            cold_stats = Some(stats);
         }
     }
 }
