@@ -32,13 +32,13 @@ struct UnitQueue {
 impl UnitQueue {
     fn new(mut units: FragmentUnitStream, capacity: usize) -> Arc<Self> {
         let (sender, receiver) = async_channel::bounded(capacity.max(1));
-        let producer = SpawnedTask::spawn(async move {
+        let producer = SpawnedTask::spawn(capture_compute_concurrency(async move {
             while let Some(unit) = units.next().await {
                 if sender.send(unit).await.is_err() {
                     return;
                 }
             }
-        });
+        }));
         Arc::new(Self {
             receiver,
             _producer: producer,
@@ -106,7 +106,7 @@ impl FilteredReadStream {
             .map(move |scoped_fragment| {
                 let unit_size = unit_size.clone();
                 let opener = opener.clone();
-                SpawnedTask::spawn(
+                SpawnedTask::spawn(capture_compute_concurrency(
                     async move {
                         let fragment = opener.open(scoped_fragment).await?;
                         let units = fragment.plan_units(&unit_size).await?;
@@ -117,7 +117,7 @@ impl FilteredReadStream {
                         ))
                     }
                     .in_current_span(),
-                )
+                ))
                 .map(|thread_result| thread_result.unwrap())
             })
             .buffered(readahead)
@@ -139,7 +139,8 @@ impl FilteredReadStream {
             let unit_budget = admission.reserve(unit.rows(), unit.estimate).await;
             fragment.read_ranges(unit.ranges, Some(unit_budget)).await
         };
-        SpawnedTask::spawn(read.in_current_span()).map(|thread_result| thread_result.unwrap())
+        SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
+            .map(|thread_result| thread_result.unwrap())
     }
 
     /// Reads the units with up to `readahead` of them admitted ahead, taking

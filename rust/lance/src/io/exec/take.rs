@@ -35,7 +35,7 @@ use lance_core::datatypes::{Field, OnMissing, Projection};
 use lance_core::error::{DataFusionResult, LanceOptionExt};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::futures::FinallyStreamExt;
-use lance_core::utils::tokio::get_num_compute_intensive_cpus;
+use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, READ_BUDGET_WAIT_TIME_METRIC};
 use lance_file::reader::ReadEstimate;
@@ -539,8 +539,12 @@ impl TakeStream {
                 // Taken in input order, the order the batches are emitted in.
                 let admission = this.scan_budget.as_ref().map(ScanBudget::admission);
                 Ok(
-                    SpawnedTask::spawn(this.map_batch(batch, batch_index as u32, admission))
-                        .map(|res| res.unwrap()),
+                    SpawnedTask::spawn(capture_compute_concurrency(this.map_batch(
+                        batch,
+                        batch_index as u32,
+                        admission,
+                    )))
+                    .map(|res| res.unwrap()),
                 )
             })
             .boxed();

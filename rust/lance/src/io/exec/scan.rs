@@ -26,7 +26,7 @@ use futures::stream::{BoxStream, Stream};
 use futures::{FutureExt, TryFutureExt, stream};
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::SchemaExt;
-use lance_core::utils::tokio::get_num_compute_intensive_cpus;
+use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::utils::tracing::StreamTracingExt;
 use lance_core::{
     Error, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD,
@@ -138,7 +138,7 @@ fn budgeted_fragment_batches(
                 priority as u32,
                 force_row_address,
             );
-            SpawnedTask::spawn(
+            SpawnedTask::spawn(capture_compute_concurrency(
                 async move {
                     let reader = Arc::new(open.await?);
                     // A scan range counts rows after deletions, like `read_range`.
@@ -155,7 +155,7 @@ fn budgeted_fragment_batches(
                     })))
                 }
                 .in_current_span(),
-            )
+            ))
             .map(|res| res.unwrap())
         })
         .buffered(readahead)
@@ -197,7 +197,8 @@ fn budgeted_fragment_batches(
                         .boxed(),
                 )
             };
-            SpawnedTask::spawn(read.in_current_span()).map(|res| res.unwrap())
+            SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
+                .map(|res| res.unwrap())
         })
         .buffered(readahead)
         .boxed()

@@ -53,7 +53,7 @@ use lance_arrow::{DataTypeExt, RecordBatchExt};
 use lance_core::datatypes::{Field, OnMissing, Schema as LanceSchema, format_field_path_minimal};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::futures::FinallyStreamExt;
-use lance_core::utils::tokio::get_num_compute_intensive_cpus;
+use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID, ROW_ID_FIELD,
     ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection,
@@ -793,8 +793,10 @@ impl FilteredReadStream {
             None => {
                 let fragment_streams = futures::stream::iter(scoped_fragments)
                     .map(move |scoped_fragment| {
-                        SpawnedTask::spawn(opener.clone().read(scoped_fragment).in_current_span())
-                            .map(|thread_result| thread_result.unwrap())
+                        SpawnedTask::spawn(capture_compute_concurrency(
+                            opener.clone().read(scoped_fragment).in_current_span(),
+                        ))
+                        .map(|thread_result| thread_result.unwrap())
                     })
                     .buffered(fragment_readahead);
                 (fragment_streams.try_flatten().boxed(), None)
