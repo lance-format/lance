@@ -13,11 +13,15 @@ use std::time::Duration;
 use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
-use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+use arrow_array::{
+    ArrayRef, BinaryArray, Int32Array, RecordBatch, RecordBatchIterator, UInt64Array,
+};
 use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::ROW_ID;
 use lance_core::datatypes::{BlobHandling, OnMissing};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{ArrayGenerator, ArrayGeneratorExt, ByteCount, array, gen_batch};
@@ -461,6 +465,66 @@ async fn test_budgeted_compaction(#[values(1, 4 * 1024 * 1024)] limit: u64) {
     );
     let dataset = Arc::new(dataset);
     assert_eq!(read(&dataset, Read::Scan, 1024, rows).await, expected);
+    assert_released(&dataset);
+}
+
+/// A row-stream read copies a fetched value once per repeat of its key, and
+/// the expanded output is charged until it is emitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_charges_repeated_keys() {
+    const PAYLOAD: usize = 64 * 1024;
+    const REPEATS: usize = 64;
+    let dir = TempStrDir::default();
+    let source = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..4)) as ArrayRef,
+        ),
+        (
+            "value",
+            Arc::new(BinaryArray::from_iter_values(
+                (0..4u8).map(|id| vec![id; PAYLOAD]),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let schema = source.schema();
+    Dataset::write(
+        RecordBatchIterator::new([Ok(source)], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let dataset = open(&dir, Some(1 << 30)).await;
+    // Row address 0 of fragment 0, repeated.
+    let input = RecordBatch::try_from_iter([(
+        ROW_ID,
+        Arc::new(UInt64Array::from(vec![0u64; REPEATS])) as ArrayRef,
+    )])
+    .unwrap();
+    let rows =
+        MemorySourceConfig::try_new_exec(&[vec![input.clone()]], input.schema(), None).unwrap();
+    let options = FilteredReadOptions::basic_full_read(&dataset);
+    let read = FilteredReadExec::try_new(dataset.clone(), options, Some(rows)).unwrap();
+    let batches = within(300, collect(&read)).await;
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        REPEATS
+    );
+    let peak = dataset
+        .session
+        .read_budget()
+        .unwrap()
+        .stats()
+        .peak_reserved_bytes;
+    assert!(
+        peak >= (REPEATS * PAYLOAD) as u64,
+        "{peak} bytes reserved for {REPEATS} copies of a {PAYLOAD}-byte value"
+    );
     assert_released(&dataset);
 }
 

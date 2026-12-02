@@ -3895,7 +3895,24 @@ impl RowStreamRead {
             self.source.new_fields_schema.as_ref(),
             &self.source.intermediate_output_schema,
         )?;
-        Ok(read_data.with_batch(output))
+        // Repeated keys copy a fetched row once per repeat, beyond what was
+        // charged for the rows read.
+        let copies = match &self.scan_budget {
+            Some(scan_budget) => {
+                let fetched = |batch: &RecordBatch| -> DataFusionResult<u64> {
+                    let columns = batch.project_by_schema(&self.source.new_fields_schema)?;
+                    Ok(columns.get_array_memory_size() as u64)
+                };
+                let growth = fetched(&output)?.saturating_sub(fetched(read_data.batch())?);
+                (growth > 0).then(|| scan_budget.charge(growth))
+            }
+            None => None,
+        };
+        let attached = read_data.with_batch(output);
+        Ok(match copies {
+            Some(copies) => attached.with_reservation(Arc::new(copies)),
+            None => attached,
+        })
     }
 
     async fn execute_batch(
