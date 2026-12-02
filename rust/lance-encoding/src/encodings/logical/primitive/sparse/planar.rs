@@ -4,6 +4,7 @@
 //! Sparse structure composed with independently scheduled value storage.
 
 use super::*;
+use crate::compression::PlanarDecompressionStrategy;
 use crate::format::pb23;
 use arrow_array::new_null_array;
 use arrow_data::transform::MutableArrayData;
@@ -509,6 +510,8 @@ impl PlanarSparseScheduler {
         field: &Field,
         decompressors: &dyn DecompressionStrategy,
     ) -> Result<Self> {
+        let planar_decompressors = PlanarDecompressionStrategy::new(decompressors);
+        let decompressors = &planar_decompressors;
         super::super::planar::validate_page(page, layout, field, decompressors)?;
         let structure = layout
             .sparse()

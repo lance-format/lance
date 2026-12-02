@@ -23,7 +23,9 @@ use log::{debug, trace};
 
 use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
-use crate::compression::{DecompressionStrategy, VariableWidthOffsets};
+use crate::compression::{
+    DecompressionStrategy, PlanarDecompressionStrategy, VariableWidthOffsets,
+};
 use crate::data::{
     BlockInfo, DataBlock, VariableWidthBlock, concat_decoded_arrays, dictionary_batch_limit,
 };
@@ -533,11 +535,12 @@ impl StructuralPrimitiveFieldScheduler {
                     })),
                 ) as Box<dyn StructuralPageScheduler>
             } else {
-                planar::validate_page(page_info, layout, target_field, decompressors)?;
+                let decompressors = PlanarDecompressionStrategy::new(decompressors);
+                planar::validate_page(page_info, layout, target_field, &decompressors)?;
                 Self::page_layout_to_scheduler(
                     page_info,
                     &layout.dense_execution_layout()?,
-                    decompressors,
+                    &decompressors,
                     cache_repetition_index,
                     target_field,
                     list_read_mode,
