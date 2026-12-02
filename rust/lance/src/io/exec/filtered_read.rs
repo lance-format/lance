@@ -204,6 +204,7 @@ struct ScopedFragmentRead {
     read_projection: Arc<Projection>,
     schemas: Arc<FragmentReadSchemas>,
     with_deleted_rows: bool,
+    ignore_deletions: bool,
     fragment_id_column: Option<FragmentIdColumn>,
     batch_size: u32,
     file_reader_options: Option<FileReaderOptions>,
@@ -218,6 +219,7 @@ struct ScopedFragmentRead {
 impl ScopedFragmentRead {
     fn frag_read_config(&self) -> FragReadConfig {
         let mut config = FragReadConfig::default()
+            .with_ignore_deletions(self.ignore_deletions)
             .with_row_id(self.with_deleted_rows || self.read_projection.with_row_id)
             .with_row_address(self.read_projection.with_row_addr)
             .with_row_last_updated_at_version(self.read_projection.with_row_last_updated_at_version)
@@ -1123,6 +1125,7 @@ impl FilteredReadStream {
         };
 
         Ok(FilteredReadInternalPlan {
+            ranges_exclude_deletions: options.fragments.is_none() && !options.with_deleted_rows,
             rows: fragments_to_read,
             filters,
             scan_range_after_filter,
@@ -1219,6 +1222,8 @@ impl FilteredReadStream {
                     })
                     .clone();
 
+                // Coalescing can widen the physical ranges across deleted rows.
+                let ignore_deletions = plan.ranges_exclude_deletions && selected_offsets.is_none();
                 scoped_fragments.push(ScopedFragmentRead {
                     fragment: Arc::new(FileFragment::from_table(
                         dataset.clone(),
@@ -1230,6 +1235,7 @@ impl FilteredReadStream {
                     read_projection,
                     schemas,
                     with_deleted_rows: options.with_deleted_rows,
+                    ignore_deletions,
                     fragment_id_column: options.fragment_id_column.clone(),
                     batch_size: default_batch_size,
                     file_reader_options: options.file_reader_options.clone(),
@@ -2723,6 +2729,9 @@ pub struct FilteredReadPlan {
 /// This avoids expensive range↔bitmap conversion
 #[derive(Clone, Debug)]
 struct FilteredReadInternalPlan {
+    /// Only internal scans over manifest descriptors guarantee live physical ranges.
+    /// Imported and row-stream plans must keep the reader's deletion check.
+    ranges_exclude_deletions: bool,
     /// Fragment ID to ranges to read (BTreeMap for deterministic order with scan_range_after_filter)
     rows: BTreeMap<u32, Vec<Range<u64>>>,
     /// Filter to apply per fragment (fragments not here don't need filtering)
@@ -3149,6 +3158,7 @@ impl FilteredReadExec {
             }
         }
         let internal_plan = FilteredReadInternalPlan {
+            ranges_exclude_deletions: false,
             rows,
             filters: plan.filters,
             scan_range_after_filter: plan.scan_range_after_filter,
@@ -3632,6 +3642,7 @@ impl RowStreamRead {
         }
         Ok((
             FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3808,6 +3819,7 @@ impl RowStreamRead {
         else {
             // Every key is null
             return Ok(FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3852,6 +3864,7 @@ impl RowStreamRead {
             }
         }
         Ok(FilteredReadInternalPlan {
+            ranges_exclude_deletions: false,
             rows,
             filters: HashMap::new(),
             scan_range_after_filter: None,
@@ -6027,6 +6040,98 @@ mod tests {
         assert_eq!(batches[0].num_rows(), 1);
     }
 
+    #[tokio::test]
+    async fn exact_scan_ranges_and_imported_plans_with_deletions() {
+        let dir = TempStrDir::default();
+        let batch = arrow_array::record_batch!(("i", Int32, (0..16).collect::<Vec<_>>())).unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 8,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("i IN (2, 3, 7, 8, 10)").await.unwrap();
+        let dataset = Arc::new(dataset);
+        for explicit in [false, true] {
+            let mut scan = dataset.scan();
+            scan.batch_size(3).with_row_id().with_row_address();
+            if explicit {
+                scan.with_fragments(dataset.fragments().as_ref().clone());
+            }
+            scan.filter("i % 2 = 0").unwrap();
+            scan.limit(Some(3), Some(1)).unwrap();
+            let batch = scan.try_into_batch().await.unwrap();
+            assert_eq!(batch["i"].as_primitive::<Int32Type>().values(), &[4, 6, 12]);
+            assert_eq!(
+                batch[ROW_ID].as_primitive::<UInt64Type>().values(),
+                &[4, 6, 12]
+            );
+            assert_eq!(
+                batch[ROW_ADDR].as_primitive::<UInt64Type>().values(),
+                &[4, 6, (1_u64 << 32) | 4]
+            );
+        }
+
+        let mut scan = dataset.scan();
+        scan.with_row_id().with_row_address().include_deleted_rows();
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), 16);
+        for row in 0..16 {
+            let deleted = [2, 3, 7, 8, 10].contains(&row);
+            assert_eq!(batch[ROW_ID].is_null(row), deleted);
+            assert_eq!(batch[ROW_ADDR].is_null(row), deleted);
+            assert_eq!(
+                batch["i"].as_primitive::<Int32Type>().value(row),
+                row as i32
+            );
+        }
+
+        let mut full = RowAddrTreeMap::new();
+        full.insert_fragment(0);
+        let mut partial = RowAddrTreeMap::new();
+        partial.insert_bitmap(0, RoaringBitmap::from_iter([1, 2, 4, 7]));
+        for (rows, expected) in [(full, &[0_u64, 1, 4, 5, 6][..]), (partial, &[1, 4][..])] {
+            let options = FilteredReadOptions::basic_full_read(&dataset).with_projection(
+                dataset
+                    .empty_projection()
+                    .union_columns(["i"], OnMissing::Error)
+                    .unwrap()
+                    .with_row_addr(),
+            );
+            let plan = FilteredReadExec::try_new(dataset.clone(), options, None)
+                .unwrap()
+                .with_plan(FilteredReadPlan {
+                    rows,
+                    filters: HashMap::new(),
+                    scan_range_after_filter: None,
+                })
+                .await
+                .unwrap();
+            let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+            let schema = stream.schema();
+            let output =
+                concat_batches(&schema, &stream.try_collect::<Vec<_>>().await.unwrap()).unwrap();
+            assert_eq!(
+                output[ROW_ADDR].as_primitive::<UInt64Type>().values(),
+                expected
+            );
+            assert!(
+                output["i"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .map(|value| *value as u64)
+                    .eq(expected.iter().copied())
+            );
+        }
+    }
+
     #[test_log::test(tokio::test)]
     async fn test_with_deleted_rows() {
         let fixture = Arc::new(TestFixture::new().await);
@@ -8199,6 +8304,7 @@ mod tests {
             let mut rows = BTreeMap::new();
             rows.insert(2u32, vec![0u64..5]);
             let plan = FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -8254,6 +8360,7 @@ mod tests {
                 .map(|frag| (frag.id as u32, vec![0u64..10]))
                 .collect::<BTreeMap<_, _>>();
             let plan = FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
