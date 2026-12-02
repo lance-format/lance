@@ -59,6 +59,8 @@ pub struct UringReader {
 
     /// Block size for I/O operations
     block_size: usize,
+    /// Store override; `None` keeps the io_uring environment setting or default.
+    io_parallelism: Option<usize>,
 
     /// File size (determined at open time)
     size: usize,
@@ -85,6 +87,7 @@ impl UringReader {
         block_size: usize,
         known_size: Option<usize>,
         io_tracker: Arc<IOTracker>,
+        io_parallelism: Option<usize>,
     ) -> Result<Box<dyn Reader>> {
         // Determine block size with environment variable override
         let block_size = URING_BLOCK_SIZE.unwrap_or(block_size.max(DEFAULT_URING_BLOCK_SIZE));
@@ -107,6 +110,7 @@ impl UringReader {
             Ok(Box::new(Self {
                 handle: Arc::new(UringFileHandle::new(file, path_clone)),
                 block_size,
+                io_parallelism,
                 size,
                 io_tracker,
             }) as Box<dyn Reader>)
@@ -205,10 +209,12 @@ impl Reader for UringReader {
     }
 
     fn io_parallelism(&self) -> usize {
-        std::env::var("LANCE_URING_IO_PARALLELISM")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_URING_IO_PARALLELISM)
+        self.io_parallelism.unwrap_or_else(|| {
+            std::env::var("LANCE_URING_IO_PARALLELISM")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(DEFAULT_URING_IO_PARALLELISM)
+        })
     }
 
     /// Returns the file size.

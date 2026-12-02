@@ -7,14 +7,21 @@ import pytest
 import yaml
 
 
-@pytest.mark.parametrize(
-    ("failures", "attempts", "exit_code"), [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 3, 1)]
-)
-def test_maven_setup_retries_before_publishing(tmp_path, failures, attempts, exit_code):
+@pytest.fixture(scope="module")
+def java_publish_workflow():
     workflow = (
         Path(__file__).resolve().parents[1] / ".github/workflows/java-publish.yml"
     )
-    steps = yaml.safe_load(workflow.read_text())["jobs"]["publish"]["steps"]
+    return yaml.safe_load(workflow.read_text())
+
+
+@pytest.mark.parametrize(
+    ("failures", "attempts", "exit_code"), [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 3, 1)]
+)
+def test_maven_setup_retries_before_publishing(
+    tmp_path, java_publish_workflow, failures, attempts, exit_code
+):
+    steps = java_publish_workflow["jobs"]["publish"]["steps"]
     setup = next(step for step in steps if step.get("name") == "Set up Maven")
 
     wrapper = tmp_path / "mvnw"
@@ -34,21 +41,175 @@ test "$(wc -l < calls)" -gt {failures}
     assert (tmp_path / "calls").read_text().splitlines() == ["--version"] * attempts
 
 
-def test_r2_mirror_can_retry_from_maven_central(tmp_path):
-    workflow = (
-        Path(__file__).resolve().parents[1] / ".github/workflows/java-publish.yml"
+@pytest.fixture
+def route_release(tmp_path, java_publish_workflow):
+    route = next(
+        step
+        for step in java_publish_workflow["jobs"]["publish"]["steps"]
+        if step.get("id") == "route"
     )
-    jobs = yaml.safe_load(workflow.read_text())["jobs"]
+
+    def run(ref, version=None, *, event="release", mode="", prerelease=False):
+        if version is not None:
+            java = tmp_path / "java"
+            java.mkdir()
+            (java / "pom.xml").write_text(
+                '<project xmlns="http://maven.apache.org/POM/4.0.0">'
+                f"<version>{version}</version></project>"
+            )
+        output = tmp_path / "output"
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", route["run"]],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "CHECKOUT_REF": ref,
+                "GITHUB_OUTPUT": str(output),
+                "EVENT_NAME": event,
+                "RELEASE_MODE": mode,
+                "RELEASE_PRERELEASE": str(prerelease).lower(),
+            },
+            capture_output=True,
+            text=True,
+        )
+        return result, output
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("version", "prerelease", "destination"),
+    [
+        pytest.param("16.0.0-beta.5", False, "r2", id="beta"),
+        pytest.param("15.0.0-rc.1", False, "r2", id="rc"),
+        pytest.param("15.0.0", False, "central", id="stable"),
+        pytest.param("15.0.0", True, "r2", id="prerelease-flag"),
+    ],
+)
+def test_published_java_release_destination(
+    route_release, version, prerelease, destination
+):
+    result, output = route_release(
+        f"refs/tags/v{version}", version, prerelease=prerelease
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.read_text() == f"destination={destination}\n"
+
+
+@pytest.mark.parametrize(
+    ("ref", "version", "destination"),
+    [
+        pytest.param("v16.0.0-beta.5", "16.0.0-beta.5", "r2", id="beta-tag"),
+        pytest.param("refs/heads/main", "16.0.0-beta.5", "r2", id="beta-branch"),
+        pytest.param("0134628aa9d3", "15.0.0", "central", id="stable-sha"),
+    ],
+)
+def test_manual_java_release_destination(route_release, ref, version, destination):
+    result, output = route_release(
+        ref, version, event="workflow_dispatch", mode="release"
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.read_text() == f"destination={destination}\n"
+
+
+@pytest.mark.parametrize(
+    ("event", "mode"),
+    [
+        pytest.param("pull_request", "", id="pr"),
+        pytest.param("workflow_dispatch", "dry_run", id="manual"),
+    ],
+)
+def test_java_dry_run_destination(route_release, event, mode):
+    result, output = route_release("refs/heads/main", event=event, mode=mode)
+    assert result.returncode == 0, result.stderr
+    assert output.read_text() == "destination=dry-run\n"
+
+
+@pytest.mark.parametrize(
+    ("ref", "version", "error"),
+    [
+        pytest.param(
+            "v16.0.0-beta.5", "16.0.0", "does not match Java version", id="beta-tag"
+        ),
+        pytest.param(
+            "refs/tags/v15.0.0",
+            "15.0.0-rc.1",
+            "does not match Java version",
+            id="stable-tag",
+        ),
+        pytest.param(
+            "refs/heads/main",
+            "16.0.0-SNAPSHOT",
+            "Unsupported Java release version",
+            id="snapshot",
+        ),
+    ],
+)
+def test_java_release_rejects_invalid_tag_or_version(
+    route_release, ref, version, error
+):
+    result, output = route_release(
+        ref, version, event="workflow_dispatch", mode="release"
+    )
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert not output.exists()
+
+
+def test_java_release_destinations_gate_publish_steps(java_publish_workflow):
+    jobs = java_publish_workflow["jobs"]
+    publish = jobs["publish"]
+    mirror = jobs["mirror-r2"]
+    assert (
+        java_publish_workflow["env"]["CHECKOUT_REF"]
+        == "${{ inputs.ref || github.ref }}"
+    )
+    for job in (jobs["build-linux"], jobs["build-macos"], publish):
+        checkout = next(
+            step for step in job["steps"] if step.get("name") == "Checkout repository"
+        )
+        assert checkout["with"]["ref"] == "${{ env.CHECKOUT_REF }}"
+
+    steps = {step.get("name"): step for step in publish["steps"]}
+    central = "steps.route.outputs.destination == 'central'"
+    r2 = "steps.route.outputs.destination == 'r2'"
+    assert steps["Set up Java 11 for Maven Central"]["if"] == central
+    assert "server-id" not in steps["Set up Java 11"]["with"]
+    assert steps["Publish to Maven Central"]["if"] == central
+    assert steps["Record signed bundle checksums for the R2 mirror"]["if"] == central
+    assert steps["Stage signed Java prerelease"]["if"] == r2
+    assert steps["Save signed prerelease for R2 upload"]["if"] == r2
+    assert steps["Dry run"]["if"] == "steps.route.outputs.destination == 'dry-run'"
+    assert steps["Select Java release destination"]["env"]["RELEASE_PRERELEASE"] == (
+        "${{ github.event.release.prerelease }}"
+    )
+
+    assert publish["outputs"]["destination"] == "${{ steps.route.outputs.destination }}"
+    central = "needs.publish.outputs.destination == 'central'"
+    r2 = "needs.publish.outputs.destination == 'r2'"
+    assert mirror["if"] == f"{central} || {r2}"
+    prerelease, download, _ = mirror["steps"]
+    assert prerelease["if"] == r2
+    assert prerelease["with"] == {
+        key: steps["Save signed prerelease for R2 upload"]["with"][key]
+        for key in ("name", "path")
+    }
+    assert download["if"] == central
+
+
+def test_r2_mirror_can_retry_from_maven_central(tmp_path, java_publish_workflow):
+    jobs = java_publish_workflow["jobs"]
     publish = jobs["publish"]
     mirror = jobs["mirror-r2"]
     manifest = next(step for step in publish["steps"] if step.get("id") == "bundle")
     deploy = next(
-        step for step in publish["steps"] if " deploy " in step.get("run", "")
+        step
+        for step in publish["steps"]
+        if step.get("name") == "Publish to Maven Central"
     )
-    download, upload = mirror["steps"]
+    _, download, upload = mirror["steps"]
     assert publish["steps"].index(deploy) < publish["steps"].index(manifest)
     assert mirror["needs"] == "publish"
-    assert mirror["if"] == manifest["if"] == " ".join(deploy["if"].split())
     assert (
         publish["outputs"]["bundle-checksums"]
         == "${{ steps.bundle.outputs.checksums }}"
@@ -106,28 +267,27 @@ def test_r2_mirror_can_retry_from_maven_central(tmp_path):
     assert result.returncode != 0
 
 
-def test_maven_cache_contract_across_java_workflows():
+def test_maven_cache_contract_across_java_workflows(java_publish_workflow):
     repo_root = Path(__file__).resolve().parents[1]
     java_workflow = yaml.safe_load(
         (repo_root / ".github/workflows/java.yml").read_text()
-    )
-    publish_workflow = yaml.safe_load(
-        (repo_root / ".github/workflows/java-publish.yml").read_text()
     )
 
     for job_name, steps in [
         ("build-jni", java_workflow["jobs"]["build-jni"]["steps"]),
         ("build-and-test-java", java_workflow["jobs"]["build-and-test-java"]["steps"]),
-        ("publish", publish_workflow["jobs"]["publish"]["steps"]),
+        ("publish", java_publish_workflow["jobs"]["publish"]["steps"]),
     ]:
-        setup_java = next(
+        setup_java = [
             step
             for step in steps
             if step.get("uses", "").startswith("actions/setup-java@")
-        )
-        assert "cache" not in setup_java.get("with", {}), (
-            f"{job_name} should not use setup-java's built-in cache"
-        )
+        ]
+        assert setup_java
+        for step in setup_java:
+            assert "cache" not in step.get("with", {}), (
+                f"{job_name} should not use setup-java's built-in cache"
+            )
 
     jni_cache = next(
         step
@@ -141,7 +301,7 @@ def test_maven_cache_contract_across_java_workflows():
     )
     publish_cache = next(
         step
-        for step in publish_workflow["jobs"]["publish"]["steps"]
+        for step in java_publish_workflow["jobs"]["publish"]["steps"]
         if step.get("name") == "Restore Maven dependencies"
     )
 
@@ -161,10 +321,14 @@ def test_maven_cache_contract_across_java_workflows():
         == "maven-java-tests-${{ runner.os }}-${{ runner.arch }}-with-spotless-"
     )
 
-    for step_name in ("Dry run", "Publish with Java 11"):
+    for step_name in (
+        "Dry run",
+        "Publish to Maven Central",
+        "Stage signed Java prerelease",
+    ):
         step = next(
             s
-            for s in publish_workflow["jobs"]["publish"]["steps"]
+            for s in java_publish_workflow["jobs"]["publish"]["steps"]
             if s.get("name") == step_name
         )
         run_script = step["run"]

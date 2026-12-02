@@ -50,7 +50,8 @@ use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
 use crate::index::vector::utils::{
-    default_distance_type_for, get_vector_dim, get_vector_type, validate_distance_type_for,
+    default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
+    validate_distance_type_for,
 };
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
@@ -68,6 +69,10 @@ use crate::{Error, Result};
 
 use super::source::ScanOptions;
 use super::{DEFAULT_XTR_OVERFETCH, FilterPlan, PlannedFilteredScan, Scanner};
+
+/// Estimated vector bytes above which an unindexed nearest query warns about brute-force
+/// search. Matches the flat FTS warning threshold (`BYTES_ACCUMULATED_WARNING_THRESHOLD`).
+const FLAT_SEARCH_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The multiple of the exact distance a vector index ranks by. Lance indexes
 /// cosine on SQ, PQ, and RQ as L2 over normalized vectors, twice `1 - cos`;
@@ -355,6 +360,31 @@ impl Scanner {
                                 q.metric_type,
                                 q.column
                             );
+                        } else if !self.fast_search {
+                            // `fast_search` skips the flat scan. The estimate uses manifest row
+                            // counts (no I/O) and ignores filters, so it is approximate.
+                            let searched_fragments = self
+                                .fragments
+                                .as_deref()
+                                .unwrap_or(self.dataset.fragments().as_slice());
+                            let num_rows: u64 = searched_fragments
+                                .iter()
+                                .filter_map(Fragment::num_rows)
+                                .map(|rows| rows as u64)
+                                .sum();
+                            // A warning must never fail the query.
+                            let bytes_per_row = (infer_vector_dim(&vector_type).unwrap_or_default()
+                                * element_type.primitive_width().unwrap_or_default())
+                                as u64;
+                            let estimated_bytes = num_rows.saturating_mul(bytes_per_row);
+                            if estimated_bytes > FLAT_SEARCH_WARN_BYTES {
+                                log::warn!(
+                                    "No vector index on column '{}', falling back to brute-force search over {} rows (~{} MiB of vectors); create a vector index on this column to speed up nearest-neighbor queries",
+                                    q.column,
+                                    num_rows,
+                                    estimated_bytes / (1024 * 1024)
+                                );
+                            }
                         }
                         None
                     }

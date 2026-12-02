@@ -14,7 +14,10 @@ from lance.torch import preferred_device  # noqa: E402
 from lance.torch.distance import dot_distance, l2_distance  # noqa: E402
 from lance.torch.kmeans import KMeans  # noqa: E402
 from lance.util import validate_vector_index  # noqa: E402
-from lance.vector import train_ivf_centroids_on_accelerator  # noqa: E402
+from lance.vector import (  # noqa: E402
+    compute_partitions,
+    train_ivf_centroids_on_accelerator,
+)
 
 
 def test_kmeans():
@@ -70,6 +73,27 @@ def test_torch_kmeans_accept_torch_device(tmp_path: Path):
         metric_type="L2",
         accelerator=torch.device("cpu"),
     )
+
+
+def test_sampled_partitions_keep_source_row_ids(tmp_path):
+    centroids = torch.arange(6, dtype=torch.float32).reshape(-1, 1)
+    vectors = pa.FixedSizeListArray.from_arrays(centroids.flatten().numpy(), 1)
+    ds = lance.write_dataset(
+        pa.table({"vector": vectors}), tmp_path / "source", max_rows_per_file=2
+    )
+    # Each source vector is its own centroid, so its partition identifies the row.
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"]
+    partitions = compute_partitions(
+        ds,
+        "vector",
+        KMeans(6, centroids=centroids, device="cpu"),
+        batch_size=2,
+        dst_dataset_uri=tmp_path / "partitions",
+        sample_size=4,
+    )
+    rows = lance.dataset(partitions).to_table()
+    assert rows.num_rows == 4
+    assert rows["row_id"].equals(row_ids.take(rows["partition"]))
 
 
 def test_torch_kmeans_nans(tmp_path: Path):
