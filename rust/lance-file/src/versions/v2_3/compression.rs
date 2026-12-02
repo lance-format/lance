@@ -3,10 +3,11 @@
 
 use std::sync::Arc;
 
+use arrow_schema::DataType;
 use lance_core::{Error, Result, datatypes::Field};
 use lance_encoding::compression::PerValueGeneralCompression;
 use lance_encoding::compression::try_packed_struct_per_value;
-use lance_encoding::constants::PCODEC_COMPRESSION;
+use lance_encoding::constants::{AXIS_DELTA_META_KEY, PCODEC_COMPRESSION};
 use lance_encoding::{
     compression::{
         BlockCompressor, CompressionStrategy, field_metadata_params, finalize_miniblock_compressor,
@@ -57,6 +58,24 @@ impl Strategy {
 impl CompressionStrategy for Strategy {
     fn minichunk_size(&self, field: &Field) -> Result<Option<u64>> {
         self.params.minichunk_size(field, None)
+    }
+
+    fn default_integer_fsl_bitpacking(&self, field: &Field) -> bool {
+        let data_type = field.data_type();
+        let DataType::FixedSizeList(child, _) = &data_type else {
+            return false;
+        };
+        let mut leaf = child.data_type();
+        while let DataType::FixedSizeList(child, _) = leaf {
+            leaf = child.data_type();
+        }
+        if !leaf.is_integer() {
+            return false;
+        }
+        let params = self.field_params(field);
+        params.compression.is_none()
+            && params.axis_delta.is_none()
+            && !field.metadata.contains_key(AXIS_DELTA_META_KEY)
     }
 
     fn allows_byte_wide_fsl_booleans(&self) -> bool {
@@ -190,7 +209,7 @@ impl CompressionStrategy for Strategy {
 mod tests {
     use super::*;
 
-    use arrow_schema::{DataType, Field as ArrowField};
+    use arrow_schema::Field as ArrowField;
     use lance_encoding::buffer::LanceBuffer;
     use lance_encoding::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
     use lance_encoding::statistics::ComputeStat;

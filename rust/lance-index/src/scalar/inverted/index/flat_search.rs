@@ -778,7 +778,7 @@ pub(in super::super) fn tokenize_blend_and_score_multi(
     doc_col_indices: Arc<Vec<usize>>,
     weights: Arc<Vec<f32>>,
     emit_mask: Option<Arc<RowAddrMask>>,
-    require_all_terms: bool,
+    scoring: super::super::query::CombinedFieldsScoring,
     scorer: Arc<super::super::scorer::CombinedFieldsBM25Scorer>,
     target_batch_size: usize,
     elapsed_compute: Option<Time>,
@@ -846,7 +846,7 @@ pub(in super::super) fn tokenize_blend_and_score_multi(
                             *tf += weight * row_counts[base + term] as f32;
                         }
                     }
-                    let matches = if require_all_terms {
+                    let matches = if scoring.operator == super::super::query::Operator::And {
                         term_freqs.iter().all(|tf| *tf > 0.0)
                     } else {
                         term_freqs.iter().any(|tf| *tf > 0.0)
@@ -863,7 +863,7 @@ pub(in super::super) fn tokenize_blend_and_score_multi(
                         .sum();
                     if score > 0.0 {
                         row_ids.append_value(row_id);
-                        scores.append_value(score);
+                        scores.append_value(scoring.scale_score(score)?);
                     }
                 }
 

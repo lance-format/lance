@@ -243,14 +243,9 @@ impl FtsIndexExec {
         // to translate here.
         let query_expr = self.query.expr.clone();
 
-        let all_rows_visible = self.batch_ranges.last().is_none_or(|last| {
-            self.max_readable_row
-                .map(|max_readable| max_readable + 1 >= last.end as u64)
-                .unwrap_or(last.end == 0)
-        });
         let pk_recency_is_noop = self.pk_columns.is_none()
             || (self.indexes.has_pk_index() && !self.indexes.pk_has_overrides());
-        let can_prune_in_index = self.filter.is_none() && pk_recency_is_noop && all_rows_visible;
+        let can_prune_in_index = self.filter.is_none() && pk_recency_is_noop;
 
         // Search the index using the query expression. WAND pruning is only
         // safe when the index search itself sees the final candidate set.
@@ -744,6 +739,7 @@ fn declined(column: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::mem_wal::index::FtsMemIndex;
     use arrow::array::AsArray;
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::{Array, Int32Array, StringArray, record_batch};
@@ -945,6 +941,69 @@ mod tests {
         assert_eq!(text.value(0), "two elements");
         assert_eq!(text.value(1), "newest");
         assert_eq!(text.value(2), "two elements");
+    }
+
+    #[rstest::rstest]
+    #[case::mutable_tail(100)]
+    #[case::partitions(1)]
+    #[tokio::test]
+    async fn test_fts_top_k_keeps_visible_hit_after_append(#[case] freeze_threshold: usize) {
+        let first = record_batch!(
+            ("id", Int32, [1]),
+            ("text", Utf8, ["alpha with some unrelated words"])
+        )
+        .unwrap();
+        let second = record_batch!(("id", Int32, [2]), ("text", Utf8, ["alpha beta"])).unwrap();
+        let schema = first.schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(2));
+        let mut indexes = IndexStore::new();
+        indexes.add_index(
+            "text_idx".to_string(),
+            Arc::new(
+                FtsMemIndex::new(1, "text".to_string())
+                    .with_freeze_threshold_rows(freeze_threshold),
+            ),
+        );
+        let indexes = Arc::new(indexes);
+        indexes.insert(&first, 0).unwrap();
+        batch_store.append(first).unwrap();
+
+        let plan = |readable_count| {
+            FtsIndexExec::new(
+                batch_store.clone(),
+                indexes.clone(),
+                FtsQuery::match_query("text", "alpha beta").with_limit(Some(1)),
+                readable_count,
+                None,
+                schema.clone(),
+                false,
+            )
+            .unwrap()
+        };
+        let old = plan(1);
+        indexes.insert(&second, 1).unwrap();
+        batch_store.append(second).unwrap();
+        let fresh = plan(2);
+
+        for (exec, expected) in [(fresh, 2), (old, 1)] {
+            let batches: Vec<_> = exec
+                .execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let ids: Vec<_> = batches
+                .iter()
+                .flat_map(|b| {
+                    b["id"]
+                        .as_primitive::<arrow::datatypes::Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(ids, [expected]);
+        }
     }
 
     #[tokio::test]

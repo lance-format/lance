@@ -255,8 +255,7 @@ impl TableView<'_> {
         }
 
         let transaction = self
-            .state
-            .read_transaction_from_storage(self.manifest, &self.state.manifest_location)
+            .read_transaction_by_version(self.manifest.version)
             .await?;
 
         if let Some(tx) = transaction.as_ref() {
@@ -271,14 +270,11 @@ impl TableView<'_> {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// When `version` is the version this handle is checked out at, the
-    /// in-memory manifest is used and the transaction is read directly from
-    /// storage, so no manifest download is needed. Otherwise the version's
-    /// manifest is read transiently: no historical `Table` is constructed,
-    /// no `IndexSection` is decoded, and no session cache is written, so
-    /// scanning many historical versions does not fill the shared caches. A
-    /// manifest that the session cache already holds (for example after
-    /// `checkout_version`) is reused instead of being downloaded again.
+    /// On the main branch, the held version uses the in-memory manifest without
+    /// looking up its location. On a named branch, even the held version is
+    /// resolved again. A manifest cached with that location's ETag can be reused.
+    /// On a cache miss the manifest is read transiently. A lookup constructs no
+    /// `Table`, decodes no `IndexSection`, and writes no session cache entries.
     ///
     /// Neither path consults or populates the session's transaction cache
     /// (unlike [`Self::read_transaction`]): that cache is keyed only by
@@ -286,10 +282,10 @@ impl TableView<'_> {
     /// and recreated at the same URI within the same session (see #8916).
     ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up).
+    /// been cleaned up) or the handle's branch has been deleted and recreated.
     ///
     pub async fn read_version_transaction(&self, version: u64) -> Result<VersionTransaction> {
-        if version == self.manifest.version {
+        if version == self.manifest.version && self.manifest.branch.is_none() {
             let transaction = self
                 .state
                 .read_transaction_from_storage(self.manifest, &self.state.manifest_location)
@@ -301,17 +297,18 @@ impl TableView<'_> {
             });
         }
 
-        // Resolve against this dataset's current branch.
+        // A fresh handle may have loaded its manifest before binding the branch
+        // registration. Verify even the held manifest against the live location.
+        self.ensure_branch_exists().await?;
         let manifest_location = self
             .state
             .commit_handler
             .resolve_version_location(&self.state.base, version, &self.state.object_store.inner)
             .await?;
 
-        // Mirror `get_manifest`: only a location with a known size (and hence
-        // a trustworthy e_tag) identifies a cache entry precisely enough to
-        // reuse without re-reading the manifest body.
-        let cached_manifest = if manifest_location.size.is_some() {
+        let cached_manifest = if manifest_location.size.is_some()
+            && (self.manifest.branch.is_none() || manifest_location.e_tag.is_some())
+        {
             let manifest_key = ManifestKey {
                 version: manifest_location.version,
                 e_tag: manifest_location.e_tag.as_deref(),
@@ -360,6 +357,7 @@ impl TableView<'_> {
             .state
             .read_transaction_from_storage(&manifest, &manifest_location)
             .await?;
+        self.ensure_branch_exists().await?;
 
         Ok(VersionTransaction {
             version: manifest.version,
