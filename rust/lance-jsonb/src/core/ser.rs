@@ -21,6 +21,20 @@ use crate::number::Number;
 use crate::value::Object;
 use crate::value::Value;
 
+impl RawJsonb<'_> {
+    /// The payload a JEntry describes, for `serialize`. A range that runs past
+    /// the end of the data is malformed, and is reported as the error that
+    /// lets `to_string` take its fallback instead of a slicing panic.
+    fn serialize_payload<S: serde::Serializer>(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> core::result::Result<&[u8], S::Error> {
+        self.slice(start..end)
+            .map_err(|e| ser::Error::custom(format!("{e}")))
+    }
+}
+
 impl Serialize for RawJsonb<'_> {
     #[inline]
     fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
