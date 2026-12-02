@@ -105,6 +105,7 @@ use super::v2::IVFIndex;
 use super::{
     has_unowned_fragment_rows,
     ivf::load_precomputed_partitions_if_available,
+    partition_artifact::PartitionArtifactShuffleReader,
     remap_for_owned_fragments, resolve_shared_remap,
     utils::{self, get_vector_type},
 };
@@ -720,13 +721,20 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
         // step 2. shuffle the dataset
         if self.shuffle_reader.is_none() {
-            let num_rows = self.num_rows_to_shuffle().await?;
-            progress.stage_start("shuffle", num_rows, "rows").await?;
-            let input = self.shuffle_data_input.lock().unwrap().take();
-            if let Some(input) = input {
-                self.shuffle_data(Some(input)).boxed().await?;
+            if let Some(reader) = self.open_precomputed_partition_artifact().boxed().await? {
+                progress
+                    .stage_start("shuffle", Some(reader.num_rows() as u64), "rows")
+                    .await?;
+                self.shuffle_reader = Some(Arc::new(reader));
             } else {
-                self.shuffle_dataset().boxed().await?;
+                let num_rows = self.num_rows_to_shuffle().await?;
+                progress.stage_start("shuffle", num_rows, "rows").await?;
+                let input = self.shuffle_data_input.lock().unwrap().take();
+                if let Some(input) = input {
+                    self.shuffle_data(Some(input)).boxed().await?;
+                } else {
+                    self.shuffle_dataset().boxed().await?;
+                }
             }
             progress.stage_complete("shuffle").await?;
         }
@@ -1033,6 +1041,52 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             start.elapsed().as_secs_f32()
         );
         Ok(quantizer)
+    }
+
+    async fn open_precomputed_partition_artifact(
+        &self,
+    ) -> Result<Option<PartitionArtifactShuffleReader>> {
+        let Some(params) = &self.ivf_params else {
+            return Ok(None);
+        };
+        let Some(uri) = params.precomputed_partition_artifact_uri.as_deref() else {
+            return Ok(None);
+        };
+        let (Some(dataset), Some(ivf), Some(quantizer)) =
+            (&self.dataset, &self.ivf, &self.quantizer)
+        else {
+            return Err(Error::internal(
+                "dataset, IVF model, and quantizer must be set before opening a partition artifact",
+            ));
+        };
+        if self.shuffle_data_input.lock().unwrap().is_some() {
+            return Err(Error::invalid_input(
+                "precomputed_partition_artifact_uri cannot be combined with an input stream",
+            ));
+        }
+        // Use the quantizer's physical code width, including packed 4-bit codes.
+        let code_field = quantizer.field();
+        let code_width = match code_field.data_type() {
+            DataType::FixedSizeList(_, width)
+                if Q::quantization_type() == QuantizationType::Product && *width > 0 =>
+            {
+                *width
+            }
+            _ => {
+                return Err(Error::invalid_input(
+                    "precomputed_partition_artifact_uri requires product quantization with a positive code width",
+                ));
+            }
+        };
+        let reader = PartitionArtifactShuffleReader::try_open(
+            dataset.session().store_registry(),
+            uri,
+            params.storage_options.as_ref(),
+            ivf.num_partitions(),
+            code_width,
+        )
+        .await?;
+        Ok(Some(reader))
     }
 
     async fn num_rows_to_shuffle(&self) -> Result<Option<u64>> {

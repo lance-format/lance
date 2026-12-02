@@ -1542,7 +1542,17 @@ impl ObjectStore {
     pub fn io_parallelism(&self) -> usize {
         self.io_parallelism
             .override_value()
-            .unwrap_or(self.io_parallelism.default)
+            .unwrap_or(self.default_io_parallelism())
+    }
+
+    /// Return the provider's default I/O parallelism before store and environment overrides.
+    ///
+    /// ```
+    /// # use lance_io::object_store::{ObjectStore, DEFAULT_LOCAL_IO_PARALLELISM};
+    /// assert_eq!(ObjectStore::local().default_io_parallelism(), DEFAULT_LOCAL_IO_PARALLELISM);
+    /// ```
+    pub fn default_io_parallelism(&self) -> usize {
+        self.io_parallelism.default
     }
 
     pub(crate) fn scheduler_error_mode(&self) -> SchedulerErrorMode {
