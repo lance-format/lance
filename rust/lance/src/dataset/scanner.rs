@@ -47,7 +47,9 @@ use datafusion_expr::ExprSchemable;
 use futures::stream::{Stream, StreamExt};
 use lance_core::datatypes::BlobHandling;
 use lance_datafusion::aggregate::Aggregate;
-use lance_datafusion::projection::{ProjectionPlan, inline_derived_columns};
+use lance_datafusion::projection::{
+    ProjectionPlan, inline_derived_columns, parse_schema_with_derived_columns,
+};
 use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::DocumentGranularity;
@@ -376,7 +378,10 @@ impl ExprFilter {
                 let filter = if derived_columns.is_empty() {
                     planner.parse_filter_with_schema(sql, full_schema)?
                 } else {
-                    let parsed = planner.parse_filter_with_schema(sql, full_schema)?;
+                    let parse_schema =
+                        parse_schema_with_derived_columns(full_schema, derived_columns)?;
+                    let parse_planner = Planner::new(Arc::new(ArrowSchema::from(&parse_schema)));
+                    let parsed = parse_planner.parse_filter_with_schema(sql, &parse_schema)?;
                     let inlined = inline_derived_columns(parsed, derived_columns)?;
                     lance_datafusion::logical_expr::resolve_expr(&inlined, full_schema)?
                 };

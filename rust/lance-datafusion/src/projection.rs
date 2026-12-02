@@ -6,7 +6,8 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::{
     common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     logical_expr::{
-        Expr, Volatility, expr::ScalarFunction, physical_planning_context::PhysicalPlanningContext,
+        Expr, ExprSchemable, Volatility, expr::ScalarFunction,
+        physical_planning_context::PhysicalPlanningContext,
     },
     physical_plan::projection::ProjectionExec,
 };
@@ -305,6 +306,30 @@ pub fn inline_derived_columns(expr: Expr, definitions: &HashMap<String, Expr>) -
         Ok(Transformed::no(node))
     })?;
     Ok(rewritten.data)
+}
+
+pub fn parse_schema_with_derived_columns(
+    full_schema: &Schema,
+    derived_columns: &HashMap<String, Expr>,
+) -> Result<Schema> {
+    let mut parse_schema = full_schema.clone();
+    if derived_columns.is_empty() {
+        return Ok(parse_schema);
+    }
+
+    let df_schema = Arc::new(DFSchema::try_from(ArrowSchema::from(full_schema))?);
+    let mut fields = Vec::with_capacity(derived_columns.len());
+    for (name, expr) in derived_columns {
+        if let Ok((_, field)) = expr.to_field(df_schema.as_ref()) {
+            fields.push(ArrowField::new(
+                name.clone(),
+                field.data_type().clone(),
+                field.is_nullable(),
+            ));
+        }
+    }
+    parse_schema.extend(&fields)?;
+    Ok(parse_schema)
 }
 
 impl ProjectionPlan {

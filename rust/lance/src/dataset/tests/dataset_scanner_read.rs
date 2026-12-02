@@ -3114,6 +3114,8 @@ async fn test_batch_readahead_bounds_decode_concurrency() {
 #[case::disjunction("y > 100 OR double_y > 10", vec![12])]
 #[case::negation("NOT (double_y <= 10)", vec![12])]
 #[case::less_than("double_y < 5", vec![2])]
+#[case::scalar_function("abs(double_y) > 10", vec![12])]
+#[case::nested_function("abs(double_y) + 1 > 11", vec![12])]
 #[tokio::test]
 async fn test_filter_on_derived_projection_column(
     #[case] predicate: &str,
@@ -3268,4 +3270,42 @@ async fn test_filter_on_unknown_column_is_still_rejected() {
         "{error}"
     );
     assert!(error.to_string().contains("missing_column"), "{error}");
+}
+
+#[tokio::test]
+async fn test_filter_on_decimal_derived_alias() {
+    let prices = arrow_array::Decimal128Array::from(vec![Some(1055_i128), Some(2000_i128)])
+        .with_precision_and_scale(15, 2)
+        .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "price",
+        DataType::Decimal128(15, 2),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(prices)]).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("p", "price")])
+        .unwrap()
+        .filter("p = 10.55")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(
+        result["p"]
+            .as_primitive::<arrow_array::types::Decimal128Type>()
+            .values(),
+        &[1055]
+    );
 }

@@ -480,6 +480,8 @@ def test_filter_depth_limit():
         ("y > 100 OR double_y > 10", [12]),
         ("NOT (double_y <= 10)", [12]),
         ("double_y < 5", [2]),
+        ("abs(double_y) > 10", [12]),
+        ("abs(double_y) + 1 > 11", [12]),
     ],
 )
 def test_filter_on_derived_projection_column(tmp_path: Path, predicate, expected):
@@ -495,3 +497,18 @@ def test_filter_on_derived_column_with_nulls(tmp_path: Path):
     )
     result = ds.to_table(columns={"double_y": "y * 2"}, filter="double_y > 10")
     assert result["double_y"].to_pylist() == [12, 14]
+
+
+def test_filter_on_decimal_derived_alias(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "price": pa.array(
+                    [Decimal("10.55"), Decimal("20.00")], type=pa.decimal128(15, 2)
+                )
+            }
+        ),
+        tmp_path,
+    )
+    result = ds.to_table(columns={"p": "price"}, filter="p = 10.55")
+    assert result["p"].to_pylist() == [Decimal("10.55")]
