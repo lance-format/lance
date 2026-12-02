@@ -3,6 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+use arrow_schema::DataType;
 use async_trait::async_trait;
 use bytes::Bytes;
 use lance_core::{
@@ -26,7 +27,7 @@ use crate::{
     writer::PAGE_BUFFER_ALIGNMENT,
 };
 
-fn fetch_encoding<M: Default + Name + Sized>(encoding: &pbfile::Encoding) -> Result<M> {
+pub fn fetch_encoding<M: Default + Name + Sized>(encoding: &pbfile::Encoding) -> Result<M> {
     match &encoding.location {
         Some(pbfile::encoding::Location::Indirect(_)) => Err(Error::invalid_input_source(
             "Indirect file encodings are not supported".into(),
@@ -75,7 +76,7 @@ pub fn build_page_info(
     column_index: u32,
     page_index: usize,
     page: &pbfile::column_metadata::Page,
-    page_layout: pb21::PageLayout,
+    page_layout: impl Into<PageEncoding>,
 ) -> Result<PageInfo> {
     if page.buffer_offsets.len() != page.buffer_sizes.len() {
         return Err(Error::invalid_input_source(
@@ -109,7 +110,7 @@ pub fn build_page_info(
     );
     Ok(PageInfo {
         buffer_offsets_and_sizes,
-        encoding: PageEncoding::Structural(page_layout),
+        encoding: page_layout.into(),
         num_rows: page.length,
         priority: page.priority,
     })
@@ -186,19 +187,13 @@ pub fn physical_column_count(field: &Field) -> usize {
     }
 }
 
-fn append_physical_fields(
-    fields: &[Field],
-    field_ids: &mut Vec<i32>,
-    column_indices: &mut Vec<i32>,
-    next_column: &mut i32,
-) {
+fn visit_physical_fields<'a>(fields: &'a [Field], visit: &mut impl FnMut(&'a Field)) {
     for field in fields {
-        if field.children.is_empty() || field.is_blob() || field.is_packed_struct() {
-            field_ids.push(field.id);
-            column_indices.push(*next_column);
-            *next_column += 1;
+        let (_, recurse) = field_column_shape(field);
+        if recurse {
+            visit_physical_fields(&field.children, visit);
         } else {
-            append_physical_fields(&field.children, field_ids, column_indices, next_column);
+            visit(field);
         }
     }
 }
@@ -207,8 +202,84 @@ fn append_physical_fields(
 pub fn data_file_columns(schema: &Schema) -> (Vec<i32>, Vec<i32>) {
     let mut field_ids = Vec::new();
     let mut column_indices = Vec::new();
-    append_physical_fields(&schema.fields, &mut field_ids, &mut column_indices, &mut 0);
+    visit_physical_fields(&schema.fields, &mut |field| {
+        column_indices.push(field_ids.len() as i32);
+        field_ids.push(field.id);
+    });
     (field_ids, column_indices)
+}
+
+impl ReaderProjection {
+    /// A packed Blob descriptor occupies one physical column. Its decoder consumes
+    /// children in physical order, even when only a subset is requested by name.
+    /// Return the requested schema for projection after decoding if expansion was needed.
+    pub(super) fn expand_blob_descriptors(
+        &mut self,
+        file_schema: &Schema,
+    ) -> Result<Option<Arc<arrow_schema::Schema>>> {
+        fn is_partial_descriptor(field: &Field) -> bool {
+            field.is_packed_struct() && field.is_blob() && !field.is_blob_v2()
+        }
+        if !self.schema.fields_pre_order().any(is_partial_descriptor) {
+            return Ok(None);
+        }
+
+        // ReaderProjection selects physical columns by index. A caller can supply
+        // its own output field IDs, so use the footer to resolve the source field.
+        fn expand(
+            fields: &mut [Field],
+            indices: &mut std::slice::Iter<'_, u32>,
+            stored_fields: &[&Field],
+        ) -> Result<()> {
+            for field in fields {
+                let (_, recurse) = field_column_shape(field);
+                if recurse {
+                    expand(&mut field.children, indices, stored_fields)?;
+                    continue;
+                }
+                let index = indices.next().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Missing physical column index for projected field '{}'",
+                        field.name
+                    ))
+                })?;
+                if is_partial_descriptor(field) {
+                    let stored = stored_fields
+                        .get(*index as usize)
+                        .filter(|f| f.is_blob_v2() && f.is_packed_struct())
+                        .ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "Expected a Blob v2 descriptor in physical column {index} for '{}'",
+                                field.name
+                            ))
+                        })?;
+                    for child in &field.children {
+                        if !stored
+                            .child(&child.name)
+                            .is_some_and(|source| source.data_type() == child.data_type())
+                        {
+                            return Err(Error::invalid_input(format!(
+                                "Unknown or incompatible Blob descriptor child '{}' in physical column {index}",
+                                child.name
+                            )));
+                        }
+                    }
+                    field.children.clone_from(&stored.children);
+                }
+            }
+            Ok(())
+        }
+
+        let requested = Arc::new(arrow_schema::Schema::from(self.schema.as_ref()));
+        let mut stored_fields = Vec::new();
+        visit_physical_fields(&file_schema.fields, &mut |field| stored_fields.push(field));
+        expand(
+            &mut Arc::make_mut(&mut self.schema).fields,
+            &mut self.column_indices.iter(),
+            &stored_fields,
+        )?;
+        Ok(Some(requested))
+    }
 }
 
 /// Build the field-id lookup for the v2.1+ leaf layout.
@@ -223,35 +294,17 @@ pub fn field_id_to_column_index(schema: &Schema) -> BTreeMap<u32, u32> {
         .collect()
 }
 
-fn append_field_ids(
-    fields: &[Field],
-    field_id_to_column_index: &BTreeMap<u32, u32>,
-    column_indices: &mut Vec<u32>,
-) {
-    for field in fields {
-        let (contributes, recurse) = field_column_shape(field);
-        if contributes
-            && let Some(column_index) = field_id_to_column_index.get(&(field.id as u32)).copied()
-        {
-            column_indices.push(column_index);
-        }
-        if recurse {
-            append_field_ids(&field.children, field_id_to_column_index, column_indices);
-        }
-    }
-}
-
 /// Build the leaf-column projection selected by a v2.1+ exact reader.
 pub fn projection_from_field_ids(
     schema: &Schema,
     field_id_to_column_index: &BTreeMap<u32, u32>,
 ) -> ReaderProjection {
     let mut column_indices = Vec::new();
-    append_field_ids(
-        &schema.fields,
-        field_id_to_column_index,
-        &mut column_indices,
-    );
+    visit_physical_fields(&schema.fields, &mut |field| {
+        if let Some(&index) = field_id_to_column_index.get(&(field.id as u32)) {
+            column_indices.push(index);
+        }
+    });
     ReaderProjection {
         schema: Arc::new(schema.clone()),
         column_indices,
@@ -275,9 +328,10 @@ fn children_share_parent_length(field: &Field) -> bool {
     field.logical_type.is_struct()
 }
 
-fn validate_field_length<F: Fn(usize) -> Result<u64>>(
+fn validate_field_length<F: Fn(usize, u64) -> Result<u64>>(
     field: &Field,
     comparable: bool,
+    row_scale: u64,
     column_indices: &[u32],
     cursor: &mut usize,
     column_len: &F,
@@ -292,13 +346,31 @@ fn validate_field_length<F: Fn(usize) -> Result<u64>>(
             ))
         })?;
         *cursor += 1;
-        field_rows = Some(column_len(column as usize)?);
+        field_rows = Some(column_len(column as usize, row_scale)?);
     }
     if recurse {
+        let child_row_scale = match field.data_type() {
+            DataType::FixedSizeList(_, dimension) => row_scale
+                .checked_mul(dimension as u64)
+                .filter(|scale| *scale > 0)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "fixed-size-list row scale is invalid for field '{}'",
+                        field.name
+                    ))
+                })?,
+            _ => row_scale,
+        };
         let enforce_children = comparable && children_share_parent_length(field);
         for child in &field.children {
-            let child_rows =
-                validate_field_length(child, enforce_children, column_indices, cursor, column_len)?;
+            let child_rows = validate_field_length(
+                child,
+                enforce_children,
+                child_row_scale,
+                column_indices,
+                cursor,
+                column_len,
+            )?;
             let expected = *field_rows.get_or_insert(child_rows);
             if enforce_children && child_rows != expected {
                 return Err(Error::invalid_input(format!(
@@ -318,7 +390,7 @@ fn validate_field_length<F: Fn(usize) -> Result<u64>>(
 
 /// Determine the normalized logical read length for a structural projection.
 pub fn prepared_read_length(prepared: &PreparedProjection) -> Result<u64> {
-    let column_len = |column: usize| {
+    let column_len = |column: usize, row_scale: u64| {
         let info = prepared.column_infos.get(column).ok_or_else(|| {
             Error::invalid_input(format!(
                 "projection references column index {} but only {} columns are available",
@@ -326,7 +398,7 @@ pub fn prepared_read_length(prepared: &PreparedProjection) -> Result<u64> {
                 prepared.column_infos.len()
             ))
         })?;
-        normalized_column_num_rows(info)
+        normalized_column_num_rows(info, row_scale)
     };
     projection_length(
         &prepared.decoder_projection.schema,
@@ -335,7 +407,7 @@ pub fn prepared_read_length(prepared: &PreparedProjection) -> Result<u64> {
     )
 }
 
-fn projection_length<F: Fn(usize) -> Result<u64>>(
+fn projection_length<F: Fn(usize, u64) -> Result<u64>>(
     schema: &Schema,
     column_indices: &[u32],
     column_len: &F,
@@ -343,7 +415,7 @@ fn projection_length<F: Fn(usize) -> Result<u64>>(
     let mut cursor = 0;
     let mut field_lengths = Vec::with_capacity(schema.fields.len());
     for field in &schema.fields {
-        let rows = validate_field_length(field, true, column_indices, &mut cursor, column_len)?;
+        let rows = validate_field_length(field, true, 1, column_indices, &mut cursor, column_len)?;
         field_lengths.push((field.name.as_str(), rows));
     }
     if cursor != column_indices.len() {
@@ -437,9 +509,13 @@ pub fn test_projection_length(
     column_indices: &[u32],
     column_lengths: &[u64],
 ) -> Result<u64> {
-    projection_length(schema, column_indices, &|column| {
-        column_lengths.get(column).copied().ok_or_else(|| {
-            Error::invalid_input(format!("missing synthetic length for column {column}"))
-        })
+    projection_length(schema, column_indices, &|column, row_scale| {
+        column_lengths
+            .get(column)
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid_input(format!("missing synthetic length for column {column}"))
+            })
+            .and_then(|rows| super::normalize_dense_page_rows(rows, row_scale))
     })
 }

@@ -9,7 +9,9 @@ use std::task::{Context, Poll};
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema as ArrowSchema, SchemaRef};
 use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -30,20 +32,28 @@ use lance_core::{
     ROW_LAST_UPDATED_AT_VERSION_FIELD,
 };
 use lance_file::reader::FileReaderOptions;
+use lance_file::version::ConcreteFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::Fragment;
+use lance_table::utils::stream::ReadBatchFut;
 use log::debug;
 use tracing::Instrument;
 
+use lance_table_runtime::fragment::read_defaults::fragment_readahead_for_budget;
+
 use crate::dataset::Dataset;
-use crate::dataset::fragment::{FileFragment, FragReadConfig, FragmentReader};
+use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, FragmentReader};
 use crate::dataset::scanner::{
-    BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, DEFAULT_IO_BUFFER_SIZE,
-    LEGACY_DEFAULT_FRAGMENT_READAHEAD,
+    BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, LEGACY_DEFAULT_FRAGMENT_READAHEAD,
+    default_io_buffer_size,
 };
 use crate::datatypes::Schema;
 
-use super::utils::{IoMetrics, buffered_fragment_opens};
+use super::FragmentIdColumn;
+use super::column_width::{self, MeasuredWidths};
+use super::utils::{
+    IoMetrics, buffered_fragment_opens, estimated_bytes_per_row, estimated_total_byte_size,
+};
 
 async fn open_file(
     file_fragment: FileFragment,
@@ -131,6 +141,7 @@ pub struct LanceStream {
     projection: Arc<Schema>,
 
     config: LanceScanConfig,
+    fragment_id_column: Option<FragmentIdColumn>,
 
     scan_metrics: ScanMetrics,
 
@@ -167,10 +178,19 @@ impl LanceStream {
         config: LanceScanConfig,
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
+        fragment_id_column: Option<FragmentIdColumn>,
     ) -> Result<Self> {
         let version = dataset.manifest().data_storage_format.lance_file_format();
         crate::dataset::versions::create_scan_stream(
-            version, dataset, fragments, offsets, projection, config, metrics, partition,
+            version,
+            dataset,
+            fragments,
+            offsets,
+            projection,
+            config,
+            metrics,
+            partition,
+            fragment_id_column,
         )
     }
 
@@ -216,21 +236,11 @@ impl LanceStream {
         } else {
             projection.clone()
         };
-        let io_parallelism = dataset.object_store.io_parallelism();
-        // First, use the value specified by the user in the call
-        // Second, use the default from the environment variable, if specified
-        // Finally, use a default based on the io_parallelism
-        //
-        // Opening a fragment is pretty cheap so we can open a lot of them at once
-        // Scheduling a fragment is also pretty cheap
-        // The scheduler backpressure will control fragment priority and total data
-        //
-        // As a result, we don't really need to worry too much about fragment readahead.  We also want this
-        // to be pretty high.  While we are reading one set of fragments we should be scheduling the next set
-        // this should help ensure that we don't have breaks in I/O
+        let io_parallelism = dataset.table_state.object_store.io_parallelism();
         let frag_parallelism = config
             .fragment_readahead
-            .unwrap_or((*DEFAULT_FRAGMENT_READAHEAD).unwrap_or(io_parallelism * 2))
+            .or(*DEFAULT_FRAGMENT_READAHEAD)
+            .unwrap_or_else(|| fragment_readahead_for_budget(config.io_buffer_size))
             // fragment_readhead=0 doesn't make sense so we just bump it to 1
             .max(1);
         debug!(
@@ -240,11 +250,15 @@ impl LanceStream {
             frag_parallelism
         );
 
+        let table = Arc::new(dataset.table_view().to_table());
         let mut file_fragments = fragments
             .iter()
-            .map(|fragment| FileFragment::new(dataset.clone(), fragment.clone()))
             .map(|fragment| FragmentWithRange {
-                fragment,
+                fragment: FileFragment::from_table(
+                    dataset.clone(),
+                    table.clone(),
+                    fragment.clone(),
+                ),
                 range: None,
             })
             .collect::<Vec<_>>();
@@ -292,24 +306,32 @@ impl LanceStream {
         }
 
         let scan_scheduler = ScanScheduler::new(
-            dataset.object_store.clone(),
+            dataset.table_state.object_store.clone(),
             SchedulerConfig::new(config.io_buffer_size),
         );
+        // Shared for this scan so every base file reuses one scheduler per base
+        // at the scan's own io_buffer_size, matching the primary scheduler.
+        let base_schedulers = BaseSchedulers::new(config.io_buffer_size);
 
         let scan_scheduler_clone = scan_scheduler.clone();
 
         let materialize_dataset = dataset;
+        let materialization_context = crate::dataset::blob::BlobMaterializationContext::new(
+            Some(config.io_buffer_size),
+            config.materialization_readahead_bytes,
+        );
         let config_for_stream = config.clone();
         let batches = stream::iter(file_fragments.into_iter().enumerate())
             .map(move |(priority, file_fragment)| {
                 let project_schema = project_schema.clone();
                 let scan_scheduler = scan_scheduler.clone();
+                let base_schedulers = base_schedulers.clone();
                 let config = config_for_stream.clone();
                 let force_row_address = materialize_blob_v2_binary;
                 #[allow(clippy::type_complexity)]
                 let frag_task: BoxFuture<
                     Result<BoxStream<Result<BoxFuture<Result<RecordBatch>>>>>,
-                > = tokio::spawn(
+                > = lance_core::utils::tokio::spawn(
                     (async move {
                         let mut frag_config = FragReadConfig::default()
                             .with_row_id(config.with_row_id)
@@ -321,6 +343,7 @@ impl LanceStream {
                         if let Some(file_reader_options) = config.file_reader_options {
                             frag_config = frag_config.with_file_reader_options(file_reader_options);
                         }
+                        frag_config = frag_config.with_base_schedulers(base_schedulers);
                         let reader = open_file(
                             file_fragment.fragment,
                             project_schema,
@@ -374,21 +397,41 @@ impl LanceStream {
             )
             .stream_in_current_span()
             .boxed();
+        let batch_size_bytes = config
+            .file_reader_options
+            .as_ref()
+            .and_then(|o| o.batch_size_bytes);
         let inner_stream = if materialize_blob_v2_binary {
             inner_stream
-                .and_then(move |batch| {
+                .map_ok(move |batch| {
                     let dataset = materialize_dataset.clone();
                     let output_projection = output_projection.clone();
+                    let materialization_context = materialization_context.clone();
+                    let admission = materialization_context.admission();
                     async move {
-                        crate::dataset::blob::materialize_blob_v2_binary_batch(
+                        crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
                             &dataset,
                             output_projection.as_ref(),
                             batch,
+                            &materialization_context,
+                            admission,
                         )
                         .await
                         .map_err(DataFusionError::from)
                     }
                 })
+                .try_buffered(config.batch_readahead)
+                .map_ok(|batch| batch.into_batch())
+                .and_then(move |batch| {
+                    futures::future::ready(if let Some(budget) = batch_size_bytes {
+                        crate::dataset::blob::split_batch_by_bytes(batch, (budget * 2) as usize)
+                            .map_err(DataFusionError::from)
+                    } else {
+                        Ok(vec![batch])
+                    })
+                })
+                .map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)))
+                .try_flatten()
                 .boxed()
         } else {
             inner_stream
@@ -399,6 +442,7 @@ impl LanceStream {
             inner_stream,
             projection,
             config,
+            fragment_id_column: None,
             scan_metrics,
             scan_scheduler: Some(scan_scheduler_clone),
         })
@@ -413,6 +457,7 @@ impl LanceStream {
         config: LanceScanConfig,
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
+        fragment_id_column: Option<FragmentIdColumn>,
     ) -> Result<Self> {
         let scan_metrics = ScanMetrics::new(metrics, partition);
         let timer = scan_metrics.baseline_metrics.elapsed_compute().timer();
@@ -429,38 +474,57 @@ impl LanceStream {
             fragment_readahead, batch_readahead
         );
 
+        let table = Arc::new(dataset.table_view().to_table());
         let file_fragments = fragments
             .iter()
-            .map(|fragment| FileFragment::new(dataset.clone(), fragment.clone()))
+            .map(|fragment| {
+                FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone())
+            })
             .collect::<Vec<_>>();
 
+        let readers = buffered_fragment_opens(
+            stream::iter(file_fragments),
+            fragment_readahead,
+            move |file_fragment| {
+                let fragment_id = file_fragment.id();
+                let reader = open_file(
+                    file_fragment,
+                    project_schema.clone(),
+                    FragReadConfig::default()
+                        .with_row_id(config.with_row_id)
+                        .with_row_address(config.with_row_address)
+                        .with_row_last_updated_at_version(config.with_row_last_updated_at_version)
+                        .with_row_created_at_version(config.with_row_created_at_version),
+                    config.with_make_deletions_null,
+                    None,
+                );
+                async move { Ok((reader.await?, fragment_id)) }
+            },
+        );
+        let source_column = fragment_id_column.clone();
+        let tasks = readers.and_then(move |(reader, fragment_id)| {
+            let source_column = source_column.clone();
+            async move {
+                let tasks = reader.read_all(config.batch_size as u32).await?;
+                let tasks: BoxStream<'static, lance_core::Result<ReadBatchFut>> =
+                    if let Some(column) = source_column {
+                        tasks
+                            .map(move |task| {
+                                let column = column.clone();
+                                Ok(task
+                                    .and_then(move |batch| async move {
+                                        column.add_to_batch(&batch, fragment_id)
+                                    })
+                                    .boxed())
+                            })
+                            .boxed()
+                    } else {
+                        tasks.map(Ok).boxed()
+                    };
+                Ok(tasks)
+            }
+        });
         let batches = if config.ordered_output {
-            let readers = buffered_fragment_opens(
-                stream::iter(file_fragments),
-                fragment_readahead,
-                move |file_fragment| {
-                    open_file(
-                        file_fragment,
-                        project_schema.clone(),
-                        FragReadConfig::default()
-                            .with_row_id(config.with_row_id)
-                            .with_row_address(config.with_row_address)
-                            .with_row_last_updated_at_version(
-                                config.with_row_last_updated_at_version,
-                            )
-                            .with_row_created_at_version(config.with_row_created_at_version),
-                        config.with_make_deletions_null,
-                        None,
-                    )
-                },
-            );
-            let tasks = readers.and_then(move |reader| async move {
-                reader
-                    .read_all(config.batch_size as u32)
-                    .await
-                    .map(|task_stream| task_stream.map(Ok))
-                    .map_err(DataFusionError::from)
-            });
             tasks
                 // We must be waiting to finish a file before moving onto thenext. That's an issue.
                 .try_flatten()
@@ -469,32 +533,6 @@ impl LanceStream {
                 .stream_in_current_span()
                 .boxed()
         } else {
-            let readers = buffered_fragment_opens(
-                stream::iter(file_fragments),
-                fragment_readahead,
-                move |file_fragment| {
-                    open_file(
-                        file_fragment,
-                        project_schema.clone(),
-                        FragReadConfig::default()
-                            .with_row_id(config.with_row_id)
-                            .with_row_address(config.with_row_address)
-                            .with_row_last_updated_at_version(
-                                config.with_row_last_updated_at_version,
-                            )
-                            .with_row_created_at_version(config.with_row_created_at_version),
-                        config.with_make_deletions_null,
-                        None,
-                    )
-                },
-            );
-            let tasks = readers.and_then(move |reader| async move {
-                reader
-                    .read_all(config.batch_size as u32)
-                    .await
-                    .map(|task_stream| task_stream.map(Ok))
-                    .map_err(DataFusionError::from)
-            });
             // When we flatten the streams (one stream per fragment), we allow
             // `fragment_readahead` stream to be read concurrently.
             tasks
@@ -513,6 +551,7 @@ impl LanceStream {
             inner_stream,
             projection,
             config,
+            fragment_id_column,
             scan_metrics,
             scan_scheduler: None,
         })
@@ -550,6 +589,9 @@ impl RecordBatchStream for LanceStream {
                 .try_with_column((*lance_core::ROW_CREATED_AT_VERSION_FIELD).clone())
                 .unwrap();
         }
+        if let Some(column) = &self.fragment_id_column {
+            schema = column.add_to_schema(&schema);
+        }
         Arc::new(schema)
     }
 }
@@ -560,6 +602,7 @@ pub struct LanceScanConfig {
     pub batch_readahead: usize,
     pub fragment_readahead: Option<usize>,
     pub io_buffer_size: u64,
+    pub materialization_readahead_bytes: Option<u64>,
     pub with_row_id: bool,
     pub with_row_address: bool,
     pub with_row_last_updated_at_version: bool,
@@ -580,7 +623,8 @@ impl Default for LanceScanConfig {
             batch_size: BATCH_SIZE_FALLBACK,
             batch_readahead: get_num_compute_intensive_cpus(),
             fragment_readahead: None,
-            io_buffer_size: *DEFAULT_IO_BUFFER_SIZE,
+            io_buffer_size: default_io_buffer_size(),
+            materialization_readahead_bytes: None,
             with_row_id: false,
             with_row_address: false,
             with_row_last_updated_at_version: false,
@@ -594,6 +638,12 @@ impl Default for LanceScanConfig {
 }
 
 /// DataFusion [ExecutionPlan] for scanning one Lance dataset
+///
+/// Deprecation: This node is being replaced by FilteredReadExec. It remains in use
+/// for v1 files and whole-fragment fallback scans on modern datasets, including
+/// index coverage gaps and ordinary full scans.
+///
+/// Prefer targeted correctness fixes over general optimization or refactoring.
 #[derive(Debug)]
 pub struct LanceScanExec {
     dataset: Arc<Dataset>,
@@ -601,8 +651,11 @@ pub struct LanceScanExec {
     range: Option<Range<u64>>,
     projection: Arc<Schema>,
     output_schema: Arc<ArrowSchema>,
+    /// Cached from the output schema and dataset blob metadata at construction.
+    bytes_per_row: Option<f64>,
     properties: Arc<PlanProperties>,
     config: LanceScanConfig,
+    fragment_id_column: Option<FragmentIdColumn>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -646,12 +699,48 @@ impl DisplayAs for LanceScanExec {
 
 impl LanceScanExec {
     #[allow(clippy::too_many_arguments)]
+    /// Returns this node with widths measured by earlier scans folded in.
+    ///
+    /// Separate from [`Self::new`] because reading them is async. A caller that
+    /// does not call this keeps the schema-only estimate.
+    pub fn with_measured_widths(&self, measured: &MeasuredWidths) -> Self {
+        Self {
+            dataset: self.dataset.clone(),
+            fragments: self.fragments.clone(),
+            range: self.range.clone(),
+            projection: self.projection.clone(),
+            bytes_per_row: estimated_bytes_per_row(
+                self.output_schema.as_ref(),
+                self.dataset.schema(),
+                measured,
+            ),
+            output_schema: self.output_schema.clone(),
+            properties: self.properties.clone(),
+            config: self.config.clone(),
+            fragment_id_column: self.fragment_id_column.clone(),
+            // Shared: the rewritten node stands in for this one, so execution
+            // must report through the metrics handle the caller already holds.
+            metrics: self.metrics.clone(),
+        }
+    }
+
     pub fn new(
         dataset: Arc<Dataset>,
         fragments: Arc<Vec<Fragment>>,
         range: Option<Range<u64>>,
         projection: Arc<Schema>,
         config: LanceScanConfig,
+    ) -> Self {
+        Self::new_with_fragment_id(dataset, fragments, range, projection, config, None)
+    }
+
+    pub(crate) fn new_with_fragment_id(
+        dataset: Arc<Dataset>,
+        fragments: Arc<Vec<Fragment>>,
+        range: Option<Range<u64>>,
+        projection: Arc<Schema>,
+        config: LanceScanConfig,
+        fragment_id_column: Option<FragmentIdColumn>,
     ) -> Self {
         let output_projection =
             crate::dataset::blob::public_blob_v2_binary_output_schema(projection.as_ref());
@@ -675,7 +764,15 @@ impl LanceScanExec {
                 .try_with_column((*lance_core::ROW_CREATED_AT_VERSION_FIELD).clone())
                 .unwrap();
         }
+        if let Some(column) = &fragment_id_column {
+            output_schema = column.add_to_schema(&output_schema);
+        }
         let output_schema = Arc::new(output_schema);
+        let bytes_per_row = estimated_bytes_per_row(
+            output_schema.as_ref(),
+            dataset.schema(),
+            &MeasuredWidths::default(),
+        );
 
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(output_schema.clone()),
@@ -689,8 +786,10 @@ impl LanceScanExec {
             range,
             projection,
             output_schema,
+            bytes_per_row,
             properties,
             config,
+            fragment_id_column,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -735,6 +834,13 @@ impl ExecutionPlan for LanceScanExec {
         vec![]
     }
 
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>,
+    ) -> datafusion::error::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
@@ -763,20 +869,71 @@ impl ExecutionPlan for LanceScanExec {
             ..self.config.clone()
         };
         let metrics = self.metrics.clone();
+        let fragment_id_column = self.fragment_id_column.clone();
 
         let lance_fut_stream = stream::once(async move {
             LanceStream::try_new(
-                dataset, fragments, range, projection, config, &metrics, partition,
+                dataset,
+                fragments,
+                range,
+                projection,
+                config,
+                &metrics,
+                partition,
+                fragment_id_column,
             )
         });
         let lance_stream = lance_fut_stream.try_flatten();
+
+        // Measure what the scan decodes and record it when the scan finishes.
+        // Only a scan over the dataset's own current fragment list measures the
+        // column rather than a slice of it. A matching count or matching ids is
+        // not enough: callers can pass duplicates or stale fragments that happen
+        // to have the same shape.
+        let representative = self.range.is_none()
+            && Arc::ptr_eq(&self.fragments, self.dataset.fragments())
+            && !self.config.with_make_deletions_null;
+        let measured_stream = column_width::measuring(
+            lance_stream.boxed(),
+            self.dataset.table_state.metadata_cache.clone(),
+            self.dataset.manifest().version,
+            self.dataset
+                .table_state
+                .manifest_location
+                .e_tag
+                .clone()
+                .map(Arc::<str>::from),
+            self.schema(),
+            representative,
+        );
+
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
-            lance_stream,
+            measured_stream,
         )))
     }
 
     fn partition_statistics(&self, _partition: Option<usize>) -> Result<Arc<Statistics>> {
+        if self.config.with_make_deletions_null {
+            // Ranges use visible-row offsets. Trust `physical_rows` only with a writer version.
+            if self.range.is_some() || self.dataset.manifest().writer_version.is_none() {
+                return Ok(Arc::new(Statistics {
+                    num_rows: Precision::Absent,
+                    ..Statistics::new_unknown(self.schema().as_ref())
+                }));
+            }
+            let num_rows = self
+                .fragments
+                .iter()
+                .map(|fragment| fragment.physical_rows)
+                .sum::<Option<usize>>()
+                .map_or(Precision::Absent, Precision::Exact);
+            return Ok(Arc::new(Statistics {
+                num_rows,
+                total_byte_size: estimated_total_byte_size(num_rows, self.bytes_per_row),
+                ..Statistics::new_unknown(self.schema().as_ref())
+            }));
+        }
         // Some fragments from older datasets might have the row count stats missing.
         let (row_count, is_exact) =
             self.fragments
@@ -788,13 +945,33 @@ impl ExecutionPlan for LanceScanExec {
                         None => (row_count, false),
                     },
                 );
+        // Only the v2 scan honors `range`. `LanceStream::try_new_v1` takes `_offsets`
+        // and reads every fragment, leaving the limit to a node above it.
+        let honors_range = !matches!(
+            self.dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format(),
+            ConcreteFileVersion::V1
+        );
+
         let num_rows = match is_exact {
-            true => Precision::Exact(row_count),
+            true => Precision::Exact(match self.range.as_ref().filter(|_| honors_range) {
+                // The range slices the fragments concatenated end to end, so the scan
+                // emits the part of it overlapping rows that exist. A range reaching
+                // past the last row yields the rows up to it, not its full width.
+                Some(range) => {
+                    let end = range.end.min(row_count as u64);
+                    end.saturating_sub(range.start) as usize
+                }
+                None => row_count,
+            }),
             false => Precision::Absent,
         };
 
         Ok(Arc::new(Statistics {
             num_rows,
+            total_byte_size: estimated_total_byte_size(num_rows, self.bytes_per_row),
             ..Statistics::new_unknown(self.schema().as_ref())
         }))
     }
@@ -814,12 +991,19 @@ impl ExecutionPlan for LanceScanExec {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::types::Int32Type;
     use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::StatisticsArgs;
+    use datafusion::physical_plan::StatisticsContext;
     use datafusion::prelude::SessionConfig;
     use futures::TryStreamExt;
-    use lance_datagen::gen_batch;
+    use lance_datagen::{array, gen_batch};
+    use lance_file::version::LanceFileVersion;
+    use rstest::rstest;
 
-    use crate::utils::test::NoContextTestFixture;
+    use crate::dataset::WriteParams;
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, NoContextTestFixture};
 
     use super::*;
 
@@ -839,6 +1023,549 @@ mod tests {
         );
 
         scan.execute(0, Arc::new(TaskContext::default())).unwrap();
+    }
+
+    const FRAGMENTS: u32 = 4;
+    const ROWS_PER_FRAGMENT: u32 = 100;
+    const TOTAL_ROWS: usize = (FRAGMENTS * ROWS_PER_FRAGMENT) as usize;
+
+    async fn ranged_scan_dataset(version: LanceFileVersion) -> Arc<Dataset> {
+        let dataset = gen_batch()
+            .col("x", array::step::<Int32Type>())
+            .col(
+                "v",
+                array::rand_vec::<arrow_array::types::Float32Type>(lance_datagen::Dimension::from(
+                    4,
+                )),
+            )
+            .into_ram_dataset_with_params(
+                FragmentCount::from(FRAGMENTS),
+                FragmentRowCount::from(ROWS_PER_FRAGMENT),
+                Some(WriteParams {
+                    max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+                    data_storage_version: Some(version),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        Arc::new(dataset)
+    }
+
+    async fn scanned_rows(scan: &LanceScanExec) -> usize {
+        let batches = scan
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        batches.iter().map(|batch| batch.num_rows()).sum()
+    }
+
+    /// The reported count must match what the scan emits: DataFusion reads it back as a
+    /// result, not just as a plan hint. See `partition_statistics` for the consumers.
+    #[rstest]
+    #[case::no_range(None, TOTAL_ROWS)]
+    #[case::from_the_start(Some(0..10), 10)]
+    #[case::with_an_offset(Some(350..400), 50)]
+    #[case::spanning_fragments(Some(50..250), 200)]
+    #[case::past_the_last_row(Some(390..500), 10)]
+    #[case::starting_past_the_last_row(Some(500..600), 0)]
+    #[case::empty_range(Some(0..0), 0)]
+    #[tokio::test]
+    async fn statistics_follow_the_scan_range(
+        #[case] range: Option<Range<u64>>,
+        #[case] expected_rows: usize,
+    ) {
+        let dataset = ranged_scan_dataset(LanceFileVersion::Stable).await;
+        let scan = LanceScanExec::new(
+            dataset.clone(),
+            dataset.fragments().clone(),
+            range,
+            Arc::new(dataset.schema().clone()),
+            LanceScanConfig::default(),
+        );
+
+        let stats = StatisticsContext::new()
+            .compute(&scan, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(stats.num_rows, Precision::Exact(expected_rows));
+        // Nullable int32 plus a four-float vector, including estimated validity.
+        assert_eq!(
+            stats.total_byte_size,
+            Precision::Inexact((expected_rows as f64 * 20.75).ceil() as usize)
+        );
+
+        // The estimate is only worth anything if it matches what the scan emits.
+        assert_eq!(scanned_rows(&scan).await, expected_rows);
+    }
+
+    /// v1 ignores `range` -- `LanceStream::try_new_v1` takes `_offsets` and reads every
+    /// fragment -- so the full count is the honest answer and the limit stays with the
+    /// node above. Clamping here would hand DataFusion the exact zero that lets it
+    /// delete that node, and `limit(0)` over a legacy dataset would return every row.
+    #[rstest]
+    #[case::no_range(None)]
+    #[case::from_the_start(Some(0..10))]
+    #[case::empty_range(Some(0..0))]
+    #[tokio::test]
+    async fn legacy_statistics_ignore_the_scan_range(#[case] range: Option<Range<u64>>) {
+        let dataset = ranged_scan_dataset(LanceFileVersion::Legacy).await;
+        let scan = LanceScanExec::new(
+            dataset.clone(),
+            dataset.fragments().clone(),
+            range,
+            Arc::new(dataset.schema().clone()),
+            LanceScanConfig::default(),
+        );
+
+        let stats = StatisticsContext::new()
+            .compute(&scan, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(stats.num_rows, Precision::Exact(TOTAL_ROWS));
+        assert_eq!(stats.total_byte_size, Precision::Inexact(8300));
+        assert_eq!(scanned_rows(&scan).await, TOTAL_ROWS);
+    }
+
+    #[rstest]
+    #[case::known(None, false, Precision::Exact(TOTAL_ROWS))]
+    #[case::missing_rows(None, true, Precision::Absent)]
+    #[case::ranged(Some(0..10), false, Precision::Absent)]
+    #[tokio::test]
+    async fn deletion_null_statistics(
+        #[case] range: Option<Range<u64>>,
+        #[case] has_missing_row_counts: bool,
+        #[case] expected: Precision<usize>,
+    ) {
+        let mut dataset = ranged_scan_dataset(LanceFileVersion::Stable)
+            .await
+            .as_ref()
+            .clone();
+        dataset.delete("x = 0").await.unwrap();
+        let mut fragments = dataset.fragments().clone();
+        if has_missing_row_counts {
+            Arc::make_mut(&mut fragments)[0].physical_rows = None;
+        }
+        let dataset = Arc::new(dataset);
+        let scan = LanceScanExec::new(
+            dataset.clone(),
+            fragments,
+            range.clone(),
+            Arc::new(dataset.schema().clone()),
+            LanceScanConfig {
+                with_row_id: true,
+                with_make_deletions_null: true,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(&scan, &StatisticsArgs::new())
+                .unwrap()
+                .num_rows,
+            expected
+        );
+        if range.is_none() {
+            assert_eq!(scanned_rows(&scan).await, TOTAL_ROWS);
+        }
+    }
+
+    #[derive(Debug)]
+    enum PhysicalRowMetadata {
+        Present,
+        Untrusted,
+        Missing,
+    }
+
+    #[rstest]
+    #[case::legacy(
+        LanceFileVersion::Legacy,
+        "LanceScan:",
+        PhysicalRowMetadata::Present,
+        true,
+        Precision::Exact(8)
+    )]
+    #[case::stable(
+        LanceFileVersion::Stable,
+        "LanceRead:",
+        PhysicalRowMetadata::Present,
+        true,
+        Precision::Exact(8)
+    )]
+    #[case::legacy_untrusted(
+        LanceFileVersion::Legacy,
+        "LanceScan:",
+        PhysicalRowMetadata::Untrusted,
+        false,
+        Precision::Absent
+    )]
+    #[case::stable_untrusted(
+        LanceFileVersion::Stable,
+        "LanceRead:",
+        PhysicalRowMetadata::Untrusted,
+        false,
+        Precision::Absent
+    )]
+    #[case::legacy_missing_physical_rows(
+        LanceFileVersion::Legacy,
+        "LanceScan:",
+        PhysicalRowMetadata::Missing,
+        false,
+        Precision::Absent
+    )]
+    #[case::stable_missing_physical_rows(
+        LanceFileVersion::Stable,
+        "LanceRead:",
+        PhysicalRowMetadata::Missing,
+        false,
+        Precision::Absent
+    )]
+    #[tokio::test]
+    async fn include_deleted_rows_statistics(
+        #[case] version: LanceFileVersion,
+        #[case] scan_node: &str,
+        #[case] metadata: PhysicalRowMetadata,
+        #[case] deleted: bool,
+        #[case] expected: Precision<usize>,
+    ) {
+        let mut dataset = gen_batch()
+            .col("x", array::step::<Int32Type>())
+            .into_ram_dataset_with_params(
+                FragmentCount::from(2),
+                FragmentRowCount::from(4),
+                Some(WriteParams {
+                    max_rows_per_file: 4,
+                    data_storage_version: Some(version),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        if deleted {
+            dataset.delete("x = 0").await.unwrap();
+        }
+        let mut fragments = dataset.fragments().as_ref().clone();
+        match metadata {
+            PhysicalRowMetadata::Present => {}
+            PhysicalRowMetadata::Untrusted => {
+                Arc::make_mut(&mut dataset.manifest).writer_version = None;
+                fragments[0].physical_rows = Some(999);
+            }
+            PhysicalRowMetadata::Missing => {
+                fragments[0].physical_rows = None;
+            }
+        }
+        let mut scanner = dataset.scan();
+        scanner
+            .with_fragments(fragments)
+            .with_row_id()
+            .include_deleted_rows();
+        let plan = scanner.create_plan().await.unwrap();
+        let description = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(description.contains(scan_node), "{description}");
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+                .unwrap()
+                .num_rows,
+            expected
+        );
+        let batch = scanner.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), 8);
+        assert_eq!(batch["_rowid"].null_count(), usize::from(deleted));
+    }
+
+    /// Keeping deleted rows means emitting them, so the statistics have to count
+    /// the fragment's physical rows. `num_rows` reports the live ones, which
+    /// understates both the count and the byte size scaled from it -- and an
+    /// `Exact` count that is wrong is what `AggregateStatistics` folds `COUNT(*)`
+    /// to.
+    #[rstest]
+    #[case::deletions_dropped(false, 60)]
+    #[case::deletions_kept_as_null(true, 100)]
+    #[tokio::test]
+    async fn test_partition_statistics_count_the_rows_a_scan_emits(
+        #[case] with_make_deletions_null: bool,
+        #[case] expected_rows: usize,
+    ) {
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_datagen::array;
+
+        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+        let tmp = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("x", array::step::<arrow_array::types::Int32Type>())
+            .into_dataset(
+                tmp.as_str(),
+                FragmentCount::from(1),
+                FragmentRowCount::from(100),
+            )
+            .await
+            .unwrap();
+        dataset.delete("x < 40").await.unwrap();
+        let dataset = Arc::new(dataset);
+
+        let exec = LanceScanExec::new(
+            dataset.clone(),
+            dataset.fragments().clone(),
+            None,
+            Arc::new(dataset.schema().clone()),
+            LanceScanConfig {
+                with_row_id: true,
+                with_make_deletions_null,
+                ..Default::default()
+            },
+        );
+
+        let stats = StatisticsContext::new()
+            .compute(&exec, &StatisticsArgs::new())
+            .unwrap();
+        let emitted = scanned_rows(&exec).await;
+
+        assert_eq!(
+            emitted, expected_rows,
+            "fixture no longer emits what it claims"
+        );
+        assert_eq!(stats.num_rows, Precision::Exact(emitted));
+        // 4 bytes of int32 and a validity bit, plus 8 of nullable row id and a bit
+        // of its own: 12.25 bytes per row.
+        assert_eq!(
+            stats.total_byte_size,
+            Precision::Inexact((expected_rows as f64 * 12.25).ceil() as usize)
+        );
+    }
+
+    /// Execution is the only place that sees a string column's real width, so a
+    /// completed scan has to leave it behind.
+    #[tokio::test]
+    async fn executing_a_scan_records_a_measured_width() {
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_datagen::array;
+
+        use super::super::column_width::MeasuredWidthKey;
+        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+        let tmp = TempStrDir::default();
+        let written = gen_batch()
+            .col("name", array::cycle_utf8_literals(&["alpha", "bb", "c"]))
+            .into_dataset(
+                tmp.as_str(),
+                FragmentCount::from(1),
+                FragmentRowCount::from(100),
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(
+            DatasetBuilder::from_uri(written.uri())
+                .with_session(written.session())
+                .load()
+                .await
+                .unwrap(),
+        );
+        let schema = dataset.schema().into();
+        let name: &arrow_schema::Schema = &schema;
+        let name = name.field_with_name("name").unwrap();
+        let generation = dataset
+            .table_state
+            .manifest_location
+            .e_tag
+            .as_deref()
+            .expect("a local dataset has an e-tag");
+        let key = MeasuredWidthKey {
+            generation,
+            version: dataset.version().version,
+            column: name.name(),
+            layout: name.data_type(),
+        };
+
+        assert!(
+            dataset
+                .table_state
+                .metadata_cache
+                .get_with_key(&key)
+                .await
+                .is_none(),
+            "nothing is measured before the scan runs"
+        );
+
+        let exec = LanceScanExec::new(
+            dataset.clone(),
+            dataset.fragments().clone(),
+            None,
+            Arc::new(dataset.schema().clone()),
+            LanceScanConfig::default(),
+        );
+        let stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let emitted: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(emitted, 100, "fixture no longer emits what it claims");
+
+        let measured = dataset.table_state.metadata_cache.get_with_key(&key).await;
+        let width = measured.expect("the drained scan must record a width").0;
+        assert!(
+            width > 0.0,
+            "a string column cannot measure as free, got {width}"
+        );
+    }
+
+    /// A fragment list with the dataset's fragment count is not necessarily the
+    /// dataset's fragment set. Publishing a width from one would let a later
+    /// unrestricted scan believe a subset speaks for the whole column.
+    #[tokio::test]
+    async fn a_same_count_fragment_subset_does_not_publish_a_width() {
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_datagen::array;
+
+        use super::super::column_width;
+        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+        let tmp = TempStrDir::default();
+        let written = gen_batch()
+            .col("name", array::cycle_utf8_literals(&["alpha", "bb", "c"]))
+            .into_dataset(
+                tmp.as_str(),
+                FragmentCount::from(2),
+                FragmentRowCount::from(10),
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(
+            DatasetBuilder::from_uri(written.uri())
+                .with_session(written.session())
+                .load()
+                .await
+                .unwrap(),
+        );
+        let arrow_schema: arrow_schema::Schema = dataset.schema().into();
+        let name = arrow_schema.field_with_name("name").unwrap();
+        let projection = Arc::new(dataset.schema().clone());
+        let build = |fragments| {
+            LanceScanExec::new(
+                dataset.clone(),
+                fragments,
+                None,
+                projection.clone(),
+                LanceScanConfig::default(),
+            )
+        };
+        let resolve = || {
+            column_width::resolve(
+                &dataset.table_state.metadata_cache,
+                dataset.version().version,
+                dataset.table_state.manifest_location.e_tag.as_deref(),
+                [name].into_iter(),
+            )
+        };
+
+        // Same count as the dataset, but fragment 0 twice instead of both
+        // fragments. The scan still drains successfully; it just must not speak
+        // for the column.
+        let duplicate = Arc::new(vec![
+            dataset.fragments()[0].clone(),
+            dataset.fragments()[0].clone(),
+        ]);
+        assert_eq!(duplicate.len(), dataset.fragments().len());
+        let subset = build(duplicate);
+        let _: Vec<_> = subset
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(
+            resolve().await.get(name).is_none(),
+            "a same-count fragment subset must not publish a version-wide width"
+        );
+
+        let full = build(dataset.fragments().clone());
+        let _: Vec<_> = full
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(
+            resolve().await.get(name).is_some(),
+            "the dataset's own fragment list must still publish a width"
+        );
+    }
+
+    /// A scan over a string column reports no byte size until one has measured it.
+    #[tokio::test]
+    async fn a_scan_reports_a_byte_size_once_a_width_has_been_measured() {
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_datagen::array;
+
+        use super::super::column_width;
+        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+        let tmp = TempStrDir::default();
+        let written = gen_batch()
+            .col("name", array::cycle_utf8_literals(&["alpha", "bb", "c"]))
+            .into_dataset(
+                tmp.as_str(),
+                FragmentCount::from(1),
+                FragmentRowCount::from(100),
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(
+            DatasetBuilder::from_uri(written.uri())
+                .with_session(written.session())
+                .load()
+                .await
+                .unwrap(),
+        );
+        let version = dataset.version().version;
+        let build = || {
+            LanceScanExec::new(
+                dataset.clone(),
+                dataset.fragments().clone(),
+                None,
+                Arc::new(dataset.schema().clone()),
+                LanceScanConfig::default(),
+            )
+        };
+
+        let uninformed = build();
+        // Unmeasured, the string column reports the decoder's 64-byte seed.
+        let Precision::Inexact(seeded) = StatisticsContext::new()
+            .compute(&uninformed, &StatisticsArgs::new())
+            .unwrap()
+            .total_byte_size
+        else {
+            panic!("an unmeasured string column still reports the seed");
+        };
+
+        let stream = uninformed
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap();
+        let _: Vec<_> = stream.try_collect().await.unwrap();
+
+        let measured = column_width::resolve(
+            &dataset.table_state.metadata_cache,
+            version,
+            dataset.table_state.manifest_location.e_tag.as_deref(),
+            build().schema().fields().iter().map(|f| f.as_ref()),
+        )
+        .await;
+        let informed = build().with_measured_widths(&measured);
+        let stats = StatisticsContext::new()
+            .compute(&informed, &StatisticsArgs::new())
+            .unwrap();
+
+        let Precision::Inexact(measured) = stats.total_byte_size else {
+            panic!("expected a byte size, got {:?}", stats.total_byte_size);
+        };
+        assert!(measured > 0, "100 rows of text cannot cost nothing");
+        assert!(
+            measured < seeded,
+            "the measurement must replace the seed: seeded={seeded}, measured={measured}"
+        );
     }
 
     /// Verify that executing with target_partitions=1 produces the same row count as the
