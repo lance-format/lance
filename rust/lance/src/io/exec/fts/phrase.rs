@@ -418,6 +418,32 @@ impl PhraseQueryExec {
     pub fn explicit_segment_uuids(&self) -> Option<Vec<Uuid>> {
         self.segment_selection.explicit_segment_uuids()
     }
+
+    /// Re-cut this scorer at `limit`, keeping its segment selection, scorers
+    /// and masks. See [`super::CompoundQueryExec::with_limit`].
+    ///
+    /// A shared scorer is kept by identity, so the result still binds to the
+    /// enclosing corpus node and its flat producer.
+    pub fn with_limit(&self, limit: usize) -> Self {
+        let mut params = self.params.clone();
+        params.limit = Some(limit);
+        Self {
+            dataset: self.dataset.clone(),
+            query: self.query.clone(),
+            tokenized_query: self.tokenized_query.clone(),
+            params,
+            prefilter_source: self.prefilter_source.clone(),
+            base_scorer: self.base_scorer.clone(),
+            shared_scorer: self.shared_scorer.clone(),
+            segment_selection: self.segment_selection.clone(),
+            overlay_block: self.overlay_block.clone(),
+            document_granularity: self.document_granularity,
+            schema: self.schema.clone(),
+            external_mask: self.external_mask.clone(),
+            properties: self.properties.clone(),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
 }
 
 impl ExecutionPlan for PhraseQueryExec {
@@ -892,5 +918,44 @@ mod tests {
             execute_row_ids(&wrong_column).await.unwrap_err(),
             "does not index column other",
         );
+    }
+
+    /// Widening the limit must not widen the search past the planned segments,
+    /// or drop the scorer binding a corpus node checks at execution.
+    #[tokio::test]
+    async fn test_phrase_query_exec_with_limit_keeps_domain() {
+        let (dataset, segments, fragment_ids) = create_segment_selection_fixture().await;
+        let query = PhraseQuery::new("quick brown".to_string())
+            .with_column(Some("text".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let params = FtsSearchParams::default().with_limit(Some(1));
+        let selected_fragment = fragment_ids[1];
+        let selected_uuid = segment_uuid_for_fragment(&segments, selected_fragment);
+
+        let narrow = PhraseQueryExec::new_with_segment_uuids(
+            dataset.clone(),
+            query.clone(),
+            params.clone(),
+            PreFilterSource::None,
+            vec![selected_uuid],
+        )
+        .unwrap();
+        assert_eq!(execute_row_ids(&narrow).await.unwrap().len(), 1);
+
+        // Every fragment matches, so only the segment selection keeps the
+        // widened leaf to the selected fragment's two rows.
+        let widened = narrow.with_limit(20);
+        assert_eq!(widened.params().limit, Some(20));
+        assert_eq!(widened.explicit_segment_uuids(), Some(vec![selected_uuid]));
+        assert_eq!(
+            execute_row_ids(&widened).await.unwrap(),
+            expected_row_ids(&[selected_fragment])
+        );
+
+        let shared = Arc::new(SharedFtsScorer::new());
+        let bound = PhraseQueryExec::new(dataset, query, params, PreFilterSource::None)
+            .unwrap()
+            .with_shared_scorer(shared.clone());
+        assert!(bound.with_limit(20).uses_shared_scorer(&shared));
     }
 }
