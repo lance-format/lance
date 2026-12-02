@@ -318,21 +318,17 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
             }
         }
         Expr::InList(in_list) => {
-            if matches!(in_list.expr.as_ref(), Expr::Column(_)) {
-                if let Some(resolved_type) = resolve_column_type(in_list.expr.as_ref(), schema) {
-                    let resolved_values = in_list
-                        .list
-                        .iter()
-                        .map(|val| coerce_expr(val, &resolved_type))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(Expr::in_list(
-                        in_list.expr.as_ref().clone(),
-                        resolved_values,
-                        in_list.negated,
-                    ))
-                } else {
-                    Ok(expr.clone())
-                }
+            if let Some(resolved_type) = resolve_column_type(in_list.expr.as_ref(), schema) {
+                let resolved_values = in_list
+                    .list
+                    .iter()
+                    .map(|val| coerce_expr(val, &resolved_type))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Expr::in_list(
+                    in_list.expr.as_ref().clone(),
+                    resolved_values,
+                    in_list.negated,
+                ))
             } else {
                 Ok(expr.clone())
             }
@@ -584,6 +580,41 @@ mod tests {
             true,
         );
         assert_eq!(resolved, expected);
+    }
+
+    /// An `IN` list on a `Float32` field of a struct is coerced to the field
+    /// type, as on a top-level column, so 0.3 matches the stored 0.3f32.
+    #[rstest::rstest]
+    #[case::in_list("s.x IN (0.3, 0.4)", vec![Some(true), Some(false), None])]
+    #[case::not_in_list("s.x NOT IN (0.3, 0.4)", vec![Some(false), Some(true), None])]
+    #[case::with_null("s.x IN (0.3, NULL)", vec![Some(true), None, None])]
+    #[case::top_level("x IN (0.3, 0.4)", vec![Some(true), Some(false), None])]
+    fn test_resolve_in_list_on_nested_float32(
+        #[case] sql: &str,
+        #[case] expected: Vec<Option<bool>>,
+    ) {
+        use arrow_array::{
+            Array, ArrayRef, BooleanArray, Float32Array, RecordBatch, StructArray, cast::AsArray,
+        };
+        let values: ArrayRef = Arc::new(Float32Array::from(vec![Some(0.3), Some(0.5), None]));
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Float32, true)),
+            values.clone(),
+        )]);
+        let batch =
+            RecordBatch::try_from_iter([("s", Arc::new(nested) as ArrayRef), ("x", values)])
+                .unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner.parse_filter(sql).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(result.as_boolean(), &BooleanArray::from(expected), "{sql}");
     }
 
     #[rstest::rstest]
