@@ -12,6 +12,7 @@ import time
 import uuid
 from concurrent import futures
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 
 import lance
@@ -419,6 +420,39 @@ def test_list_unicode_tags_across_s3_adapters(s3_bucket, writer, reader, prefix)
     assert {name: tag["version"] for name, tag in reopened.tags.list().items()} == {
         "release": 1,
         "é": 2,
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "use_opendal,expected,other", [("false", 1, 2), ("true", 2, 1)]
+)
+def test_list_historical_unicode_tag_collision(s3_bucket, use_opendal, expected, other):
+    fixture = (
+        Path(__file__).resolve().parents[3]
+        / "test_data/v14.0.3/unicode_tags/tags.lance"
+    )
+    s3 = get_boto3_client("s3", endpoint_url=CONFIG["aws_endpoint"])
+    prefix = f"historical-tags-{use_opendal}.lance"
+    for path in fixture.rglob("*"):
+        if path.is_file():
+            s3.put_object(
+                Bucket=s3_bucket,
+                Key=f"{prefix}/{path.relative_to(fixture).as_posix()}",
+                Body=path.read_bytes(),
+            )
+    ds = lance.dataset(
+        f"s3://{s3_bucket}/{prefix}",
+        storage_options={**CONFIG, "use_opendal": use_opendal},
+    )
+    listed = {name: tag["version"] for name, tag in ds.tags.list().items()}
+    assert ds.tags.get_version("é") == listed["é"] == expected
+    assert listed["release"] == 3
+    assert sorted(listed.values()) == [1, 2, 3]
+    ds.tags.delete("é")
+    assert {name: tag["version"] for name, tag in ds.tags.list().items()} == {
+        "release": 3,
+        "é": other,
     }
 
 

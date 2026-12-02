@@ -1061,6 +1061,10 @@ async fn test_list_tags_keeps_records_with_the_same_decoded_name() {
 
     assert_eq!(listed.len(), 3);
     assert_eq!(listed["release"].version, 3);
+    assert_eq!(
+        listed["é"].version,
+        dataset.tags().get_version("é").await.unwrap()
+    );
     let versions: Vec<_> = ordered
         .iter()
         .map(|(name, tag)| {

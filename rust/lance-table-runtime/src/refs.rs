@@ -195,11 +195,20 @@ impl Tags<'_> {
             records.push((stem.to_owned(), name, file.location));
         }
 
-        // Datasets written before the logical name was recovered can hold several records
-        // that decode to one name. Dropping any of them would hide a tagged version from
-        // cleanup, so those records keep the stored name they were listed under.
+        // Historical S3 adapters could write the same tag at different locations.
+        // Keep every version visible to cleanup. Only the object addressed by get/update/delete
+        // may claim the logical name when there is a collision.
         let tags = records.into_iter().map(|(stem, name, location)| {
-            let key = if name_counts[&name] == 1 { name } else { stem };
+            let key = if name_counts[&name] == 1 || location == tag_path(&root_location.path, &name)
+            {
+                name
+            } else if stem == name {
+                // The raw spelling needs an alias. Its once-escaped spelling is available
+                // because the canonical object uses the logical name above.
+                PathPart::from(stem.as_str()).as_ref().to_owned()
+            } else {
+                stem
+            };
             (key, location)
         });
 
@@ -213,6 +222,11 @@ impl Tags<'_> {
             .await
     }
 
+    /// List tag names and the contents of their stored records.
+    ///
+    /// If historical records decode to the same name, the record addressed by
+    /// [`Self::get`] takes that name. Other records use percent-escaped listing keys
+    /// so that all tagged versions remain visible to cleanup.
     pub async fn list(&self) -> Result<HashMap<String, TagContents>> {
         self.fetch_tags()
             .await
