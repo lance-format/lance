@@ -9,7 +9,7 @@
 //! rest is released once the unit is decoded. Units are admitted in the
 //! order the scan consumes them.
 //!
-//! Page metadata gives the decoded size of fixed-width and dictionary pages.
+//! Page metadata gives the decoded size of fixed-width pages.
 //! For the other bytes, a scan assumes `UNMEASURED_DECODED_PER_RAW` until it
 //! has decoded a batch, then uses what its batches decoded to.
 

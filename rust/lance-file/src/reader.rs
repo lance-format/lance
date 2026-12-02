@@ -39,7 +39,7 @@ use lance_core::{
     datatypes::{BLOB_V2_DESC_LANCE_FIELD, Field, Schema},
 };
 use lance_encoding::encodings::logical::primitive::MiniBlockBuffers;
-use lance_encoding::format::metadata::{MiniBlockLayout, page_layout};
+use lance_encoding::format::metadata::page_layout;
 use lance_encoding::format::pb as pbenc;
 use lance_encoding::format::pb21 as pbenc21;
 use lance_io::{
@@ -2041,12 +2041,12 @@ impl FileMetadataProvider {
 pub struct ReadEstimate {
     /// Bytes on disk.
     pub bytes: u64,
-    /// Bytes the rows take once decoded. Fixed-width values take their width,
-    /// and dictionary pages their average item per value; other pages count
-    /// their bytes on disk.
+    /// Bytes the rows take once decoded. Fixed-width values take their width;
+    /// other pages count their bytes on disk.
     pub decoded_bytes: u64,
     /// The part of `bytes` whose decoded size the metadata does not give, such
-    /// as compressed strings, counted at its size on disk in `decoded_bytes`.
+    /// as compressed or dictionary-encoded strings, counted at its size on
+    /// disk in `decoded_bytes`.
     pub unknown_bytes: u64,
 }
 
@@ -2979,10 +2979,9 @@ fn estimate_read_in_ranges<'a>(
             let loaded = (fixed + units).min(page_bytes);
             bytes += loaded;
             let rows: f64 = overlapping.iter().map(|(from, to)| to - from).sum();
-            decoded_bytes += match (row_width, dictionary_item_bytes(page)) {
-                (Some(row_width), _) => rows * row_width,
-                (None, Some(item_bytes)) => rows * values_per_row * item_bytes,
-                (None, None) => {
+            decoded_bytes += match row_width {
+                Some(row_width) => rows * row_width,
+                None => {
                     unknown_bytes += loaded;
                     loaded
                 }
@@ -2996,33 +2995,22 @@ fn estimate_read_in_ranges<'a>(
     }
 }
 
-/// The average size of a dictionary-encoded mini-block page's dictionary
-/// items, which every value decodes to. A few distinct wide values can store
-/// in a few bytes per row and decode to megabytes.
-fn dictionary_item_bytes(page: &PageInfo) -> Option<f64> {
-    let (buffers, layout) = mini_block_buffers(page)?;
-    let (_, dictionary_bytes) = buffers.dictionary?;
-    (layout.num_dictionary_items > 0)
-        .then(|| dictionary_bytes as f64 / layout.num_dictionary_items as f64)
-}
-
 /// The number of chunks of a mini-block page and the size of its chunk data,
 /// or `None` for other layouts.
 fn mini_block_chunks(page: &PageInfo) -> Option<(u64, u64)> {
-    let (buffers, _) = mini_block_buffers(page)?;
+    let buffers = mini_block_buffers(page)?;
     Some((buffers.num_chunks(), buffers.chunk_data.1))
 }
 
 /// A mini-block page's buffers, read as its scheduler reads them.
-fn mini_block_buffers(page: &PageInfo) -> Option<(MiniBlockBuffers, &MiniBlockLayout)> {
+fn mini_block_buffers(page: &PageInfo) -> Option<MiniBlockBuffers> {
     let PageEncoding::Structural(layout) = &page.encoding else {
         return None;
     };
     let Some(page_layout::Layout::MiniBlockLayout(mini_block)) = &layout.layout else {
         return None;
     };
-    let buffers = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, mini_block).ok()?;
-    Some((buffers, mini_block))
+    MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, mini_block).ok()
 }
 
 /// Inspects a page and returns a String describing the page's encoding
@@ -4122,14 +4110,20 @@ mod tests {
         write_lance_file(reader, fs, version, FileWriterOptions::default()).await
     }
 
-    /// A few wide values repeated store as a small dictionary and decode to
-    /// every row's full width, which the estimate reads from the page.
+    /// A dictionary's stored bytes say nothing reliable about what its values
+    /// decode to: the dictionary can be compressed, and values repeat unevenly.
+    /// So a dictionary page's decoded size is left unknown, for the scan to
+    /// measure.
+    #[rstest]
     #[tokio::test]
-    async fn test_estimate_read_decodes_dictionary_pages() {
+    async fn test_estimate_read_leaves_dictionary_pages_unknown(
+        #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)]
+        version: ConcreteFileVersion,
+    ) {
         const ROWS: usize = 8192;
-        const VALUE_BYTES: usize = 1024;
+        // 100 distinct compressible 512-byte strings.
         let values: Vec<String> = (0..ROWS)
-            .map(|row| ["a", "b"][row % 2].repeat(VALUE_BYTES))
+            .map(|row| format!("{:03}", row % 100).repeat(171)[..512].to_string())
             .collect();
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "text",
@@ -4140,37 +4134,29 @@ mod tests {
             .unwrap();
         let fs = FsFixture::default();
         let data = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        write_lance_file(
-            data,
-            &fs,
-            ConcreteFileVersion::V2_1,
-            FileWriterOptions::default(),
-        )
-        .await;
+        write_lance_file(data, &fs, version, FileWriterOptions::default()).await;
         let file_reader = open_lance_file(
             &fs,
             Arc::<DecoderPlugins>::default(),
             FileReaderOptions::default(),
         )
         .await;
+        assert!(
+            file_reader.metadata().column_infos[0]
+                .page_infos
+                .iter()
+                .any(|page| super::mini_block_buffers(page)
+                    .is_some_and(|buffers| buffers.dictionary.is_some())),
+            "{version:?}: the column is not dictionary encoded"
+        );
         let estimate = file_reader
             .estimate_read(&[0..ROWS as u64], None)
             .await
             .unwrap();
-        let decoded = (ROWS * VALUE_BYTES) as u64;
-        assert!(estimate.bytes < decoded / 20, "{estimate:?}");
-        assert!(
-            (decoded * 9 / 10..decoded * 11 / 10).contains(&estimate.decoded_bytes),
-            "{estimate:?}"
-        );
-        // Half the rows decode to half the bytes.
-        let half = file_reader
-            .estimate_read(&[0..ROWS as u64 / 2], None)
-            .await
-            .unwrap();
-        assert!(
-            (decoded * 9 / 20..decoded * 11 / 20).contains(&half.decoded_bytes),
-            "{half:?}"
+        assert!(estimate.unknown_bytes > 0, "{version:?} {estimate:?}");
+        assert_eq!(
+            estimate.unknown_bytes, estimate.decoded_bytes,
+            "{version:?} {estimate:?}"
         );
     }
 
