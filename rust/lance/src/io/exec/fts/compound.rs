@@ -153,6 +153,13 @@ impl CompoundQueryExec {
         )
     }
 
+    /// Bind an exact ordered UUID selection from one logical FTS index.
+    ///
+    /// UUIDs are resolved against the dataset snapshot when the output stream is
+    /// polled, preserving first-occurrence order and removing duplicates. The
+    /// index must support the query column and row document granularity, but
+    /// need not be the index selected by an unnamed query. Empty selections,
+    /// uncommitted UUIDs, and incompatible segments fail during execution.
     pub fn new_with_segment_uuids(
         dataset: Arc<Dataset>,
         query: FtsQuery,
@@ -1141,7 +1148,7 @@ impl ExecutionPlan for CompoundQueryExec {
                 && preset_base_scorer.is_some();
             let scorer_override_covers_all = if scorer_only_fuzzy {
                 segment_selection
-                    .covers_all_committed(&dataset, column, DocumentGranularity::Row, &segments)
+                    .covers_all_committed(&dataset, &segments)
                     .await?
             } else {
                 true
