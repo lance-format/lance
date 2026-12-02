@@ -1429,9 +1429,9 @@ impl LsmFtsSearchPlanner {
                 visible_batch_count,
                 ..
             } => {
-                // A filtered, multi-column or partially visible memtable already
-                // materializes every hit before truncating. Read it once when
-                // the block list requires an exact answer.
+                // Keep exact cross-generation blocking on the single-pass
+                // path for filters, multi-column queries, or a suffix
+                // already known to be outside the requested prefix.
                 let can_prune = self.filter.is_none()
                     && columns.len() == 1
                     && batch_store.len() <= *visible_batch_count;
