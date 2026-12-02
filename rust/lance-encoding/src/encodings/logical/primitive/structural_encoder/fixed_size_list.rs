@@ -12,7 +12,7 @@ use crate::format::{
     planar::{from_dense_execution, sparse_values_from_execution},
 };
 
-pub(crate) enum IntegerListLayouts {
+pub enum IntegerListLayouts {
     Auto { flat_is_chunked: bool },
     Chunked,
     Zipped,
@@ -45,7 +45,7 @@ impl IntegerListLayouts {
     }
 }
 
-pub(crate) struct IntegerListPage<'a> {
+pub struct IntegerListPage<'a> {
     pub(crate) column_idx: u32,
     pub(crate) field: &'a Field,
     pub(crate) strategy: &'a dyn CompressionStrategy,
