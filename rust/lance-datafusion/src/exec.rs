@@ -37,11 +37,9 @@ pub use lance_datafusion_exec::exec::{
     ExecutionMetricValue, ExecutionOutcome, ExecutionStatsCallback, ExecutionSummaryCounts,
     HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec, OperatorMetrics, RecordBatchExec,
     StrictBatchSizeExec, collect_execution_metrics, collect_operator_metrics,
-    execute_plan_with_diagnostics,
+    execute_plan_with_context, execute_plan_with_diagnostics, into_single_partition,
 };
-use lance_datafusion_exec::exec::{
-    execute_plan_with_context, new_runtime_env, new_session_config, track_execution_memory,
-};
+use lance_datafusion_exec::exec::{new_runtime_env, new_session_config, track_execution_memory};
 
 use crate::udf::register_functions;
 
@@ -233,7 +231,7 @@ pub fn get_session_context(options: &LanceExecutionOptions) -> SessionContext {
 /// Every execution needs its own context: Lance operators treat a task
 /// context's identity as the identity of one plan execution, for example to
 /// share a MultiMatch prefilter mask only between the fields of one query.
-fn get_task_context(
+pub fn get_task_context(
     session_ctx: &SessionContext,
     options: &LanceExecutionOptions,
 ) -> Result<Arc<TaskContext>> {

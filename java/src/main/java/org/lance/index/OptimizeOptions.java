@@ -60,10 +60,13 @@ public class OptimizeOptions {
    * Whether IVF partitions may split and join when {@link #getNumIndicesToMerge()} is set. Default:
    * false.
    *
-   * <p>Rebalancing is restricted to the latest {@code numIndicesToMerge} segments, which are merged
-   * with new data even when no partition needs adjustment. With no merge count set, partitions are
-   * always rebalanced. A merge count of zero, {@link #getMaxRowsPerTask()} and {@link
-   * #getMaxRowsPerSegment()} cannot be combined with this option.
+   * <p>With a positive merge count, rebalancing is restricted to the latest {@code
+   * numIndicesToMerge} segments, which are merged with new data even when no partition needs
+   * adjustment. With a merge count of zero, new data is still appended as a delta segment unless a
+   * partition of the newest segments that share a model outgrows (or shrinks well below) the
+   * index's target partition size; only then are those segments merged with the new data and
+   * rebalanced. With no merge count set, partitions are always rebalanced. {@link
+   * #getMaxRowsPerTask()} and {@link #getMaxRowsPerSegment()} cannot be combined with this option.
    */
   public boolean isEnablePartitionRebalancing() {
     return enablePartitionRebalancing;
