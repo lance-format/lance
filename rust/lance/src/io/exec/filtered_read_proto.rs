@@ -1759,6 +1759,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_preplanned_vector_read_coalesces_after_roundtrip() {
+        let dataset = Arc::new(
+            gen_batch()
+                .col("i", array::step::<UInt32Type>())
+                .col(
+                    "vec",
+                    array::cycle_vec(array::step::<Float32Type>(), Dimension::from(4)),
+                )
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(16))
+                .await
+                .unwrap(),
+        );
+        let projection = dataset
+            .empty_projection()
+            .union_column("vec", OnMissing::Error)
+            .unwrap()
+            .with_row_id();
+        let i = datafusion_expr::col("i");
+        let predicate = i
+            .clone()
+            .eq(datafusion_expr::lit(2_u32))
+            .or(i.eq(datafusion_expr::lit(7_u32)));
+        let options = FilteredReadOptions::new(projection)
+            .with_filter(None, Some(predicate))
+            .unwrap()
+            .with_fragments(dataset.fragments().clone());
+        let read = FilteredReadExec::try_new(dataset.clone(), options, None)
+            .unwrap()
+            .with_plan(FilteredReadPlan {
+                rows: RowAddrTreeMap::from_iter([2, 7]),
+                filters: HashMap::new(),
+                scan_range_after_filter: None,
+            })
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        let proto = filtered_read_exec_to_proto(&read, &ctx.state())
+            .await
+            .unwrap();
+        let decoded = Arc::new(
+            filtered_read_exec_from_proto(
+                pb::FilteredReadExecProto::decode(proto.encode_to_vec().as_slice()).unwrap(),
+                Some(dataset),
+                None,
+                &ctx.state(),
+            )
+            .await
+            .unwrap(),
+        );
+        let batches = collect(decoded.clone(), ctx.task_ctx()).await.unwrap();
+        let batch = arrow_select::concat::concat_batches(&decoded.schema(), &batches).unwrap();
+        assert_eq!(
+            batch[lance_core::ROW_ID]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .as_ref(),
+            &[2, 7]
+        );
+        assert!(batch.column_by_name(lance_core::ROW_ADDR).is_none());
+        let metrics = decoded.metrics().unwrap();
+        assert_eq!(metrics.sum_by_name("ranges_scanned").unwrap().as_usize(), 1);
+        assert_eq!(metrics.sum_by_name("rows_scanned").unwrap().as_usize(), 6);
+    }
+
+    #[tokio::test]
     async fn test_exec_to_proto_rejects_fixed_size_list_filter() {
         let dataset = Arc::new(
             gen_batch()

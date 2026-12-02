@@ -41,7 +41,7 @@ use crate::system_index::mem_wal::{
     CompactedSsTable, MEM_WAL_INDEX_NAME, update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::manifest_build::{apply_range_segments, check_blob_nesting};
-use crate::transaction::validate::schema_fragments_valid;
+use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragments_valid};
 use crate::transaction::{FragReuseUpdate, LogicalIndexSegments, ReadVersionState, Transaction};
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result, is_system_column};
@@ -240,6 +240,10 @@ pub(super) struct ApplyState<'a> {
     /// tombstoned.
     tombstoned_fields: HashMap<(u64, i32), TombstonedField>,
 
+    /// Whether a [`ConfigUpdate`](super::ConfigUpdate) changed field metadata,
+    /// the only way an operation can change how a committed field decodes.
+    updates_field_metadata: bool,
+
     /// Committed fragments whose values a data-changing action changed in
     /// place, which on a stable row id table leaves their row versions stale,
     /// and the committed fragments a
@@ -319,6 +323,7 @@ impl<'a> ApplyState<'a> {
             reserved_row_ids: 0,
             touched_index_names: BTreeSet::new(),
             tombstoned_fields: HashMap::new(),
+            updates_field_metadata: false,
             value_changed_fragments: BTreeSet::new(),
             restamped_fragments: BTreeSet::new(),
             removed_fragments: HashMap::new(),
@@ -363,6 +368,7 @@ impl<'a> ApplyState<'a> {
             config: dataset_config,
             table_metadata,
             zone_write_seeds_version_written,
+            updates_field_metadata,
             ..
         } = self;
 
@@ -393,6 +399,15 @@ impl<'a> ApplyState<'a> {
             )?;
         }
 
+        // Compared before assembly, which may promote a blob to v2 on its own,
+        // and raised after the blob nesting check, which has the more specific
+        // error. Against the current manifest, so a field that was empty when
+        // the edit began but that a concurrent append filled is still covered.
+        let decoding_check = if updates_field_metadata {
+            check_field_decoding_unchanged(&current_manifest.schema, &schema)
+        } else {
+            Ok(())
+        };
         let mut manifest = transaction.assemble_manifest(
             Some(current_manifest),
             schema,
@@ -406,6 +421,7 @@ impl<'a> ApplyState<'a> {
         )?;
         // After assembly, which may promote a blob to v2.
         check_blob_nesting(&manifest, Some(current_manifest))?;
+        decoding_check?;
         // Checked on the final schema because several actions shape the key: a
         // ConfigUpdate declares it, an AlterField can loosen a key column's
         // nullability. A table whose key was invalid before this check existed
@@ -588,6 +604,13 @@ impl<'a> ApplyState<'a> {
 
     pub(super) fn schema_mut(&mut self) -> &mut Schema {
         &mut self.schema
+    }
+
+    /// Record that a [`ConfigUpdate`](super::ConfigUpdate) changed field
+    /// metadata, so the commit checks that no committed field decodes
+    /// differently.
+    pub(super) fn note_field_metadata_update(&mut self) {
+        self.updates_field_metadata = true;
     }
 
     /// Check that a field may take `name` under `parent_id` (or at the top

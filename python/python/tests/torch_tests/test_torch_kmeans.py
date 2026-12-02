@@ -10,9 +10,14 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from lance.torch import preferred_device  # noqa: E402
 from lance.torch.distance import dot_distance, l2_distance  # noqa: E402
 from lance.torch.kmeans import KMeans  # noqa: E402
-from lance.vector import train_ivf_centroids_on_accelerator  # noqa: E402
+from lance.util import validate_vector_index  # noqa: E402
+from lance.vector import (  # noqa: E402
+    compute_partitions,
+    train_ivf_centroids_on_accelerator,
+)
 
 
 def test_kmeans():
@@ -70,6 +75,27 @@ def test_torch_kmeans_accept_torch_device(tmp_path: Path):
     )
 
 
+def test_sampled_partitions_keep_source_row_ids(tmp_path):
+    centroids = torch.arange(6, dtype=torch.float32).reshape(-1, 1)
+    vectors = pa.FixedSizeListArray.from_arrays(centroids.flatten().numpy(), 1)
+    ds = lance.write_dataset(
+        pa.table({"vector": vectors}), tmp_path / "source", max_rows_per_file=2
+    )
+    # Each source vector is its own centroid, so its partition identifies the row.
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"]
+    partitions = compute_partitions(
+        ds,
+        "vector",
+        KMeans(6, centroids=centroids, device="cpu"),
+        batch_size=2,
+        dst_dataset_uri=tmp_path / "partitions",
+        sample_size=4,
+    )
+    rows = lance.dataset(partitions).to_table()
+    assert rows.num_rows == 4
+    assert rows["row_id"].equals(row_ids.take(rows["partition"]))
+
+
 def test_torch_kmeans_nans(tmp_path: Path):
     kmeans = KMeans(4, centroids=torch.rand(4, 8), device="cpu")
     values = np.arange(64).astype(np.float32)
@@ -106,3 +132,20 @@ def test_kmeans_random_init_is_seeded():
     first, second = init(7), init(7)
     assert torch.equal(first, second)
     assert not torch.equal(first, init(8))
+
+
+@pytest.mark.gpu
+def test_create_ivf_pq_float64_on_accelerator(tmp_path: Path):
+    values = pa.array(np.random.default_rng(0).standard_normal(512 * 16))
+    arr = pa.FixedSizeListArray.from_arrays(values, 16)
+    ds = lance.write_dataset(pa.Table.from_arrays([arr], ["vector"]), tmp_path)
+
+    ds = ds.create_index(
+        "vector",
+        index_type="IVF_PQ",
+        num_partitions=4,
+        num_sub_vectors=4,
+        accelerator=preferred_device().type,
+    )
+
+    validate_vector_index(ds, "vector", sample_size=16)

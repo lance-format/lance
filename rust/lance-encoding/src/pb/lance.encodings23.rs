@@ -148,7 +148,9 @@ pub struct ChunkedValues {
     /// Number of value buffers per chunk, excluding repetition and definition.
     #[prost(uint64, tag = "5")]
     pub num_buffers: u64,
-    /// Dense structural event count. Sparse counts are derived from its domains.
+    /// Number of dense value-plane slots, including visible nulls. A fixed-size
+    /// list in the value plane occupies one slot. Must be zero for sparse
+    /// structure, which supplies the terminal slot count including nulls.
     #[prost(uint64, tag = "6")]
     pub num_items: u64,
 }
@@ -196,10 +198,12 @@ pub struct ZippedValues {
     /// Present only with dense structure; sparse values contain no control words.
     #[prost(message, optional, tag = "2")]
     pub levels: ::core::option::Option<DenseZipLevels>,
-    /// Dense event count or sparse materialized value count.
+    /// Dense control event count, or sparse materialized value count.
     #[prost(uint64, tag = "5")]
     pub num_items: u64,
-    /// Leaf slots for dense pages; equal to num_items for sparse pages.
+    /// Visible value-plane slots (including visible nulls) for dense structure.
+    /// For sparse structure, both counts are the number of materialized slots.
+    /// A value-plane fixed-size list occupies one slot regardless of its shape.
     #[prost(uint64, tag = "6")]
     pub num_visible_items: u64,
     #[prost(oneof = "zipped_values::Addressing", tags = "3, 4")]
@@ -209,8 +213,12 @@ pub struct ZippedValues {
 pub mod zipped_values {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Addressing {
+        /// Width in bits of one fixed-width value frame, excluding dense control
+        /// words. Must be positive, byte-aligned, and match the compression
+        /// descriptor, including any fixed-size list child validity bytes.
         #[prost(uint32, tag = "3")]
         BitsPerValue(u32),
+        /// Width in bits of the variable-width length prefixes.
         #[prost(uint32, tag = "4")]
         BitsPerOffset(u32),
     }
@@ -646,8 +654,9 @@ impl ::prost::Name for OutOfLineBitpacking {
 ///
 /// This is an opaque encoding.
 ///
-/// In mini-block positions, uncompressed_bits_per_value must be 8, 16, 32, or
-/// 64. In mini-block and generic unsigned block positions, values must be absent.
+/// In mini-block positions, uncompressed_bits_per_value must be 8, 16, 32, 64,
+/// or 128. In mini-block and generic unsigned block positions, values must be
+/// absent.
 ///
 /// The input is a fixed-width data block.
 /// The output is a single buffer.
@@ -767,23 +776,28 @@ impl ::prost::Name for Rle {
         "/lance.encodings23.Rle".into()
     }
 }
-/// Converts a fixed-size-list of values into a flattened list of values
-///
-/// This encoding does not actually compress the data, it just flattens out the FSL layers.
-///
-/// This is a transparent encoding.
-///
-/// The input is a single block of fixed-width data (with a wide width and few items)
-/// The output is a single block of fixed-width data (with a narrow width and many items)
+/// Preserves one fixed-size list layer in the unstable 2.3 value plane.
+/// These dimensions match the fixed-size list shape of the leaf column. A
+/// sparse terminal slot is a complete list value. The structure plane holds
+/// validity of that slot, and the descriptors below hold child validity.
+/// In ChunkedValues, chunks contain whole rows. Child validity buffers appear
+/// outermost first, followed by the leaf codec's buffers. The leaf is plain
+/// Flat, null Constant, OutOfLineBitpacking, InlineBitpacking, Rle,
+/// ByteStreamSplit, Alp, or General wrapping one of those payload codecs.
+/// InlineBitpacking holds consecutive 1024-item segments within each chunk.
+/// In fixed ZippedValues, OutOfLineBitpacking restarts at each row, with a
+/// raw tail when raw and padded sizes are equal. Child validity bytes precede
+/// the leaf frame in each row. Bitmaps are least-significant-bit first.
+/// Outer General compression of these rows requires bits_per_offset.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FixedSizeList {
-    /// The number of items in this layer of FSL
+    /// The positive number of children per value at this layer.
     #[prost(uint64, tag = "1")]
     pub items_per_value: u64,
-    /// Whether or not there is a validity buffer
+    /// Whether this layer stores a validity bitmap for its children.
     #[prost(bool, tag = "3")]
     pub has_validity: bool,
-    /// The compression used to store the flattened values data block
+    /// The next FixedSizeList layer or the flattened leaf codec.
     #[prost(message, optional, boxed, tag = "2")]
     pub values: ::core::option::Option<::prost::alloc::boxed::Box<CompressiveEncoding>>,
 }
@@ -1027,12 +1041,34 @@ impl ::prost::Name for Pcodec {
         "/lance.encodings23.Pcodec".into()
     }
 }
+/// Unstable 2.3 frame-of-reference and delta bitpacking for integer and
+/// temporal mini-block values. Use only as the direct ChunkedValues compression
+/// with one value buffer per chunk and no dictionary. Each buffer begins with
+/// a little-endian word holding the mode in the low two bits and packed width
+/// above it, followed by the mode's reference words and residual bits.
+/// See Integer Bitpacking in the file encoding specification for the layout.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IntegerBitpacking {
+    /// The physical width of the leaf values. Must be 8, 16, 32 or 64.
+    #[prost(uint32, tag = "1")]
+    pub bits_per_value: u32,
+}
+impl ::prost::Name for IntegerBitpacking {
+    const NAME: &'static str = "IntegerBitpacking";
+    const PACKAGE: &'static str = "lance.encodings23";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.encodings23.IntegerBitpacking".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.encodings23.IntegerBitpacking".into()
+    }
+}
 /// An encoding that compresses a data block into buffers
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompressiveEncoding {
     #[prost(
         oneof = "compressive_encoding::Compression",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19"
     )]
     pub compression: ::core::option::Option<compressive_encoding::Compression>,
 }
@@ -1076,6 +1112,8 @@ pub mod compressive_encoding {
         Alp(super::Alp),
         #[prost(message, tag = "18")]
         Pcodec(::prost::alloc::boxed::Box<super::Pcodec>),
+        #[prost(message, tag = "19")]
+        IntegerBitpacking(super::IntegerBitpacking),
     }
 }
 impl ::prost::Name for CompressiveEncoding {

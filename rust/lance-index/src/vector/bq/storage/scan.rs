@@ -163,8 +163,8 @@ impl RabitQuantizationStorage {
     ///
     /// This does not decode or allocate ex codes. The result supplies bounds
     /// through [`RabitDistCalculator::full_sign_stage_with_scratch`] and scores
-    /// gathered rows through [`Self::dist_calculator_with_ex_rows`]. It must
-    /// not be passed to a whole-partition distance scan.
+    /// gathered rows through [`Self::dist_calculator_with_ex_rows`]. Only
+    /// [`ApproxMode::Fast`] can score this storage without gathering ex rows.
     pub fn try_from_sign_plane_for_full(
         batch: RecordBatch,
         metadata: &RabitQuantizationMetadata,
@@ -237,6 +237,7 @@ impl RabitQuantizationStorage {
             packed_ex_codes: None,
             ex_add_factors: None,
             ex_scale_factors: None,
+            sign_rows_may_have_tombstones: true,
             walk_signs: None,
             pairs: None,
         })
@@ -354,6 +355,10 @@ impl<'a> RabitDistCalculator<'a> {
     }
 
     /// Prepare scalar-precision sign bounds only for rows selected by a prefilter.
+    ///
+    /// The calculator uses the layout of its storage: FastScan-packed signs
+    /// (including the column-major tail) or row-major signs shared with graph
+    /// traversal. Both produce the same scalar LUT scores.
     pub fn filtered_partition_sign_stage_for_mask(
         &self,
         out: &mut SignStage,
@@ -376,8 +381,7 @@ impl<'a> RabitDistCalculator<'a> {
         out.lower_bounds.resize(n, f32::INFINITY);
         for (id, &accepted) in accept.iter().enumerate() {
             if accepted {
-                let binary_ip =
-                    compute_single_rq_distance(self.codes, id, n, code_len, &self.dist_table);
+                let binary_ip = self.binary_ip(id, code_len);
                 out.binary_ips[id] = binary_ip;
                 out.lower_bounds[id] = self.raw_query_binary_distance(id, binary_ip)
                     - error_factors[id] * self.query_error;
@@ -409,9 +413,8 @@ impl<'a> RabitDistCalculator<'a> {
         }
         if scalar {
             out.binary_ips.clear();
-            out.binary_ips.extend((0..n).map(|id| {
-                compute_single_rq_distance(self.codes, id, n, code_len, &self.dist_table)
-            }));
+            out.binary_ips
+                .extend((0..n).map(|id| self.binary_ip(id, code_len)));
         } else {
             self.binary_distances_with_scratch(
                 n,

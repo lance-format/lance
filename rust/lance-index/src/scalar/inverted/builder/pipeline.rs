@@ -16,9 +16,9 @@
 //! merge, independently of its working-memory reservation. By default it matches
 //! the in-memory output target so full first-level partitions are retained
 //! without an extra persisted rewrite, while undersized partitions are still
-//! consolidated. A valid input larger than this target is retained. Merge workers
-//! are a maximum concurrency: memory admission can reduce the active count,
-//! rather than reducing partition size to accommodate more workers.
+//! consolidated. A valid input larger than this target is retained. The memory
+//! budget and the current operation's compute limit can reduce the configured
+//! merge worker count while preserving the output target.
 //! The working set includes a conservative allocation-growth allowance and
 //! decoded positions scratch, so its reservation exceeds the output target.
 //! Input Arrow batches, tokenization temporaries, allocator retention and object
@@ -31,7 +31,9 @@ use std::time::Instant;
 use arrow_array::RecordBatch;
 use async_channel::{Receiver, Sender};
 use futures::TryStreamExt;
-use lance_core::utils::tokio::{spawn, spawn_cpu};
+use lance_core::utils::tokio::{
+    capture_compute_concurrency, limit_compute_concurrency, spawn, spawn_cpu,
+};
 use lance_core::{Error, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -146,7 +148,7 @@ pub(super) async fn build(
             let stop = stop.clone();
             let progress = progress.clone();
             let tokenized = tokenized.clone();
-            tasks.spawn(async move {
+            tasks.spawn(capture_compute_concurrency(async move {
                 let mut worker = IndexWorker::new(tokenizer, store, ids, worker_config).await?;
                 worker.run_sender = Some(runs);
                 loop {
@@ -170,21 +172,23 @@ pub(super) async fn build(
                     tokio::task::yield_now().await;
                 }
                 worker.finish().await
-            });
+            }));
         }
         drop(receiver);
         drop(runs);
         for worker in 0..config.merge_workers {
-            let receiver = run_receiver.clone();
-            let store = store.clone();
-            let stop = stop.clone();
-            tasks.spawn(async move {
-                consume_worker(receiver, store, target, config, worker, stop).await
-            });
+            tasks.spawn(capture_compute_concurrency(consume_worker(
+                run_receiver.clone(),
+                store.clone(),
+                target,
+                config,
+                worker,
+                stop.clone(),
+            )));
         }
         drop(run_receiver);
         let dispatch_stop = stop.clone();
-        tasks.spawn(async move {
+        tasks.spawn(capture_compute_concurrency(async move {
             loop {
                 let batch = tokio::select! {
                     biased;
@@ -201,7 +205,7 @@ pub(super) async fn build(
                 }
             }
             Result::Ok(WorkerOutput::default())
-        });
+        }));
 
         let (output, tails) = finish_workers(tasks, &stop).await?;
         let output = finish_tails(output, tails, store, target, config, &stop).await?;
@@ -382,7 +386,8 @@ impl Config {
             .checked_mul(minimum_run_bytes)
             .and_then(|bytes| total_budget.checked_sub(bytes))
             .unwrap_or(0);
-        let effective_workers = (available / per_merger).min(merge_workers as u64) as usize;
+        let max_merge_workers = limit_compute_concurrency(merge_workers);
+        let effective_workers = (available / per_merger).min(max_merge_workers as u64) as usize;
         if effective_workers == 0 || minimum_run_bytes > output_target_bytes / 4 {
             return Err(Error::invalid_input(format!(
                 "FTS pipeline output target {output_target_bytes} and run reservation {minimum_run_bytes} exceed total budget {total_budget} with workers={workers}, requested_merge_workers={merge_workers}, queue_runs={queue_runs:?}"

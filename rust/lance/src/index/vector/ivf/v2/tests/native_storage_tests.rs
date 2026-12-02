@@ -36,6 +36,7 @@ pub(super) fn lazy_test_query(key: ArrayRef, k: usize, nprobes: usize) -> Query 
         query_parallelism: DEFAULT_QUERY_PARALLELISM,
         dist_q_c: 0.0,
         approx_mode: ApproxMode::Normal,
+        segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
     }
 }
@@ -80,6 +81,13 @@ pub(super) fn result_bits(batch: &RecordBatch) -> (Vec<u64>, Vec<u32>) {
 /// A real current native index in four fragments, with explicit centroids so
 /// the fixture spends no time training IVF clusters.
 pub(super) async fn native_fixture(uri: &str) -> (Dataset, RecordBatch) {
+    native_fixture_with_stable_ids(uri, false).await
+}
+
+pub(super) async fn native_fixture_with_stable_ids(
+    uri: &str,
+    enable_stable_row_ids: bool,
+) -> (Dataset, RecordBatch) {
     let batch = gen_batch()
         .with_seed(Seed::from(42))
         .col(
@@ -94,6 +102,7 @@ pub(super) async fn native_fixture(uri: &str) -> (Dataset, RecordBatch) {
         reader,
         uri,
         Some(WriteParams {
+            enable_stable_row_ids,
             max_rows_per_file: 64,
             ..Default::default()
         }),
