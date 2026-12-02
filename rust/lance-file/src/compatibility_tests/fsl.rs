@@ -1587,6 +1587,53 @@ async fn integer_fsl_writer_inside_variable_list() {
 }
 
 #[tokio::test]
+async fn integer_fsl_writer_inline_inside_variable_list() {
+    const DIMENSION: i32 = 1500;
+    // Three 17-bit vectors take five segments in two mini-blocks, versus
+    // six segments in fixed zip. The last list contains vectors from both chunks.
+    let words: Vec<u64> = (0..3 * DIMENSION as u64)
+        .map(|index| (1 << 16) + index)
+        .collect();
+    let vectors = integer_fsl_array(&[DIMENSION], Arc::new(UInt64Array::from(words)), &[]);
+    let list = ListArray::new(
+        Arc::new(Field::new("item", vectors.data_type().clone(), true)),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 1, 1, 3])),
+        vectors,
+        Some(NullBuffer::from(vec![true, false, true, true])),
+    );
+    let batch = integer_fsl_batch(Arc::new(list), HashMap::new());
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let [page] = reader.metadata().column_infos[0].page_infos.as_ref() else {
+        panic!("expected one page containing both chunks");
+    };
+    let (layout, values) = planar_values(page);
+    assert!(layout.sparse().is_none());
+    let pb23::value_plane::Codec::Chunked(chunked) = values else {
+        panic!("expected dense mini-blocks for FSL list items, got {values:?}");
+    };
+    assert_eq!(chunked.num_items, 3);
+    assert_eq!(
+        chunked.compression,
+        Some(EncodingUtils::fsl(
+            DIMENSION as u64,
+            false,
+            EncodingUtils::inline_bitpacking(64, None)
+        ))
+    );
+    let levels = chunked.levels.as_ref().unwrap();
+    assert!(levels.repetition.is_some() && levels.definition.is_some());
+    assert_eq!(levels.repetition_index_depth, 1);
+    // The chunk directory holds two u32 entries, so the three vectors are split 2 + 1.
+    assert_eq!(
+        page.buffer_offsets_and_sizes[0].1,
+        2 * size_of::<u32>() as u64
+    );
+    assert_reader_selections(&reader, &batch, 1..4, &[1, 3]).await;
+}
+
+#[tokio::test]
 async fn integer_fsl_writer_keeps_dictionary_precedence() {
     let words = (0..128).flat_map(|row| (0..768).map(move |item| (row % 2) * 101 + item));
     let items = Arc::new(UInt64Array::from_iter_values(words));
