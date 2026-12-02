@@ -56,6 +56,23 @@ impl<'a> ArrayIterator<'a> {
         jentry_to_jsonb_item(jentry, data)
     }
 
+    /// Moves to `position` without decoding the elements passed over. Their
+    /// bounds are still checked, so a truncated value fails as a read would.
+    pub(crate) fn skip_to(&mut self, position: usize) -> Result<()> {
+        while self.index < position {
+            let jentry = self.raw_jsonb.read_jentry(self.jentry_offset)?;
+            let item_range = Range {
+                start: self.item_offset,
+                end: self.item_offset + jentry.length as usize,
+            };
+            self.raw_jsonb.slice(item_range)?;
+            self.index += 1;
+            self.jentry_offset += 4;
+            self.item_offset += jentry.length as usize;
+        }
+        Ok(())
+    }
+
     fn remaining(&self) -> usize {
         self.length - self.index
     }

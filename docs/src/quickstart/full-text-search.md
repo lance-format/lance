@@ -105,6 +105,14 @@ This query returns documents that contain either "umbrella" or "train" (or both)
 --8<-- "snippets/quickstart/outputs/fts_quickstart.py.basic-search.txt"
 ```
 
+Pass `ordered_results=False` when consuming the top matches as a set. Lance can
+then read the matching rows in storage order. Equal BM25 scores at the cutoff
+use the same tie handling as the default search.
+
+```python
+hits = ds.to_table(full_text_query="umbrella train", limit=100, ordered_results=False)
+```
+
 ## Combining Full-Text Search with Metadata
 
 It can be useful to combine FTS with metadata filtering in a single query to find more relevant results.
