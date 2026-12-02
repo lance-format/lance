@@ -3,7 +3,11 @@
 
 //! Frame-of-reference and delta bitpacking for Lance 2.3 integer mini-blocks.
 
-use std::{borrow::Cow, mem::size_of, ops::Range};
+use std::{
+    borrow::Cow,
+    mem::{size_of, size_of_val},
+    ops::Range,
+};
 
 use arrow_array::{cast::AsArray, types::UInt64Type};
 use arrow_buffer::ArrowNativeType;
@@ -31,7 +35,7 @@ use super::{bitpacking::ELEMS_PER_CHUNK, value::ValueEncoder};
 const LANES_VALUES: usize = ELEMS_PER_CHUNK as usize;
 const CODEC: &str = "integer_bitpacking";
 
-pub(crate) fn physical_width(data_type: &DataType) -> Option<u32> {
+pub fn physical_width(data_type: &DataType) -> Option<u32> {
     match data_type {
         DataType::Int8 | DataType::UInt8 => Some(8),
         DataType::Int16 | DataType::UInt16 => Some(16),
@@ -46,7 +50,7 @@ pub(crate) fn physical_width(data_type: &DataType) -> Option<u32> {
     }
 }
 
-pub(crate) fn validate_leaf_type(encoding: &CompressiveEncoding, ty: &DataType) -> Result<()> {
+pub fn validate_leaf_type(encoding: &CompressiveEncoding, ty: &DataType) -> Result<()> {
     if let Some(pb23::compressive_encoding::Compression::IntegerBitpacking(desc)) =
         encoding.compression.as_ref()
         && physical_width(ty) != Some(desc.bits_per_value)
@@ -362,7 +366,7 @@ impl<T: Word> PagePlan<T> {
 }
 
 #[derive(Debug)]
-pub(crate) struct IntegerMiniBlockCompressor {
+pub struct IntegerMiniBlockCompressor {
     pub(crate) fallback: Box<dyn MiniBlockCompressor>,
 }
 
@@ -398,7 +402,7 @@ impl IntegerMiniBlockCompressor {
             flat_values as usize,
             values
                 .chunks(flat_values as usize)
-                .map(|chunk| (chunk.len() * word_bytes) as u64),
+                .map(|chunk| size_of_val(chunk) as u64),
         );
         let inline_widths = data.expect_stat(Stat::BitWidth);
         let inline = PageSizes::new(
@@ -708,7 +712,7 @@ fn append_delta<T: Word>(
 }
 
 #[derive(Debug)]
-pub(crate) struct IntegerMiniBlockDecompressor {
+pub struct IntegerMiniBlockDecompressor {
     bits_per_value: u32,
 }
 
