@@ -3121,7 +3121,7 @@ mod tests {
         .unwrap();
         for page in reader.metadata().column_infos[0].page_infos.iter() {
             let layout = match &page.encoding {
-                PageEncoding::Structural(layout) => layout.clone(),
+                PageEncoding::Structural(layout) => layout.as_ref().clone(),
                 PageEncoding::Planar(layout) => layout.dense_execution_layout().unwrap(),
                 PageEncoding::Legacy(_) => panic!("expected current-format fixture"),
             };

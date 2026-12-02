@@ -448,20 +448,26 @@ pub enum PageEncoding {
     /// The frozen 2.0 array grammar.
     Legacy(pb::ArrayEncoding),
     /// Execution metadata decoded from or destined for the stable 2.1/2.2 grammar.
-    Structural(metadata::PageLayout),
+    Structural(Box<metadata::PageLayout>),
     /// The unstable 2.3 independent structure and value planes.
-    Planar(crate::format::pb23::PlanarLayout),
+    Planar(Box<crate::format::pb23::PlanarLayout>),
 }
 
 impl From<metadata::PageLayout> for PageEncoding {
     fn from(layout: metadata::PageLayout) -> Self {
-        Self::Structural(layout)
+        Self::Structural(Box::new(layout))
     }
 }
 
 impl From<crate::format::pb21::PageLayout> for PageEncoding {
     fn from(layout: crate::format::pb21::PageLayout) -> Self {
-        Self::Structural(layout.into())
+        Self::Structural(Box::new(layout.into()))
+    }
+}
+
+impl From<crate::format::pb23::PlanarLayout> for PageEncoding {
+    fn from(layout: crate::format::pb23::PlanarLayout) -> Self {
+        Self::Planar(Box::new(layout))
     }
 }
 
@@ -470,7 +476,10 @@ impl DeepSizeOf for PageEncoding {
         match self {
             Self::Legacy(encoding) => encoding.encoded_len() * 4,
             Self::Structural(encoding) => encoding.estimated_size(),
-            Self::Planar(encoding) => encoding.encoded_len() * 4,
+            Self::Planar(encoding) => {
+                std::mem::size_of::<crate::format::pb23::PlanarLayout>()
+                    + encoding.encoded_len() * 4
+            }
         }
     }
 }
@@ -991,10 +1000,12 @@ impl CoreFieldDecoderStrategy {
                     let column_info = column_infos.peek();
                     if column_info.page_infos.iter().any(|page| {
                         matches!(
-                            page.encoding,
-                            PageEncoding::Structural(metadata::PageLayout {
-                                layout: Some(metadata::page_layout::Layout::BlobLayout(_))
-                            })
+                            &page.encoding,
+                            PageEncoding::Structural(layout)
+                                if matches!(
+                                    layout.layout,
+                                    Some(metadata::page_layout::Layout::BlobLayout(_))
+                                )
                         )
                     }) {
                         let column_info = column_infos.expect_next()?;
@@ -5294,5 +5305,28 @@ mod tests {
             error.to_string().contains("start is after end"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn page_encoding_keeps_inline_size_bounded() {
+        // PageEncoding sits inline inside PageInfo, EncodedPage, and async
+        // read/write futures across all file versions. Keep large layout
+        // payloads boxed so adding fields to format metadata does not bloat
+        // stack frames (for example on 1 MiB JVM threads driving lance-jni).
+        let page_encoding_size = std::mem::size_of::<super::PageEncoding>();
+        let legacy_size = std::mem::size_of::<crate::format::pb::ArrayEncoding>();
+        let structural_size = std::mem::size_of::<crate::format::metadata::PageLayout>();
+        let planar_size = std::mem::size_of::<crate::format::pb23::PlanarLayout>();
+        assert!(
+            page_encoding_size
+                <= legacy_size + std::mem::align_of::<crate::format::pb::ArrayEncoding>(),
+            "PageEncoding inline size ({page_encoding_size} B) should stay bounded by Legacy ({legacy_size} B), not Structural ({structural_size} B) or Planar ({planar_size} B)",
+        );
+        assert!(page_encoding_size < structural_size);
+        assert!(page_encoding_size < planar_size);
+        let structural = super::PageEncoding::from(crate::format::metadata::PageLayout::default());
+        assert!(structural.deep_size_of() >= structural_size);
+        let planar = super::PageEncoding::from(crate::format::pb23::PlanarLayout::default());
+        assert!(planar.deep_size_of() >= planar_size);
     }
 }
