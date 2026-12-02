@@ -57,9 +57,8 @@ message ChunkedValues {
    * and contain only independently compressed value buffers.
    */
   DenseChunkLevels levels = 2;
-  // Optional dictionary shared by the value chunks.
-  CompressiveEncoding dictionary = 3;
-  uint64 num_dictionary_items = 4;
+  // Present when the value chunks share a page dictionary.
+  ChunkedDictionary dictionary = 3;
   // Number of value buffers per chunk, excluding repetition and definition.
   uint64 num_buffers = 5;
   /* Number of dense value-plane slots, including visible nulls. A fixed-size
@@ -67,6 +66,13 @@ message ChunkedValues {
    * structure, which supplies the terminal slot count including nulls.
    */
   uint64 num_items = 6;
+}
+
+message ChunkedDictionary {
+  // Encoding of the dictionary items in the shared buffer.
+  CompressiveEncoding compression = 1;
+  // Number of items in the dictionary. Must be positive.
+  uint64 num_items = 2;
 }
 
 message DenseChunkLevels {
@@ -351,8 +357,8 @@ message MonotonicDelta {
 message OutOfLineBitpacking {
   // the number of bits of the uncompressed value. e.g. for a u32, this will be 32
   uint64 uncompressed_bits_per_value = 1;
-  // The compression used to store the bitpacked values data block
-  CompressiveEncoding values = 3;
+  // Number of packed bits per value, shared by all blocks in the buffer.
+  uint64 compressed_bits_per_value = 3;
 }
 
 /* Bitpacking variant where the bits per value are stored inline in the chunks themselves
@@ -544,8 +550,8 @@ message General {
  * The output is a single fixed-width data block
  */
 message ByteStreamSplit {
-  // The compression used to store the values
-  CompressiveEncoding values = 1;
+  // Width of each input value in bits. Must be 32 or 64.
+  uint64 bits_per_value = 1;
 }
 
 /* ALP (Adaptive Lossless floating-Point) mini-block compression.

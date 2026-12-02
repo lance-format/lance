@@ -140,11 +140,9 @@ pub struct ChunkedValues {
     /// and contain only independently compressed value buffers.
     #[prost(message, optional, tag = "2")]
     pub levels: ::core::option::Option<DenseChunkLevels>,
-    /// Optional dictionary shared by the value chunks.
+    /// Present when the value chunks share a page dictionary.
     #[prost(message, optional, tag = "3")]
-    pub dictionary: ::core::option::Option<CompressiveEncoding>,
-    #[prost(uint64, tag = "4")]
-    pub num_dictionary_items: u64,
+    pub dictionary: ::core::option::Option<ChunkedDictionary>,
     /// Number of value buffers per chunk, excluding repetition and definition.
     #[prost(uint64, tag = "5")]
     pub num_buffers: u64,
@@ -162,6 +160,25 @@ impl ::prost::Name for ChunkedValues {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.encodings23.ChunkedValues".into()
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ChunkedDictionary {
+    /// Encoding of the dictionary items in the shared buffer.
+    #[prost(message, optional, tag = "1")]
+    pub compression: ::core::option::Option<CompressiveEncoding>,
+    /// Number of items in the dictionary. Must be positive.
+    #[prost(uint64, tag = "2")]
+    pub num_items: u64,
+}
+impl ::prost::Name for ChunkedDictionary {
+    const NAME: &'static str = "ChunkedDictionary";
+    const PACKAGE: &'static str = "lance.encodings23";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.encodings23.ChunkedDictionary".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.encodings23.ChunkedDictionary".into()
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -628,14 +645,14 @@ impl ::prost::Name for MonotonicDelta {
 ///
 /// The input is a fixed-width data block.
 /// The output is a single fixed-width data block.
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OutOfLineBitpacking {
     /// the number of bits of the uncompressed value. e.g. for a u32, this will be 32
     #[prost(uint64, tag = "1")]
     pub uncompressed_bits_per_value: u64,
-    /// The compression used to store the bitpacked values data block
-    #[prost(message, optional, boxed, tag = "3")]
-    pub values: ::core::option::Option<::prost::alloc::boxed::Box<CompressiveEncoding>>,
+    /// Number of packed bits per value, shared by all blocks in the buffer.
+    #[prost(uint64, tag = "3")]
+    pub compressed_bits_per_value: u64,
 }
 impl ::prost::Name for OutOfLineBitpacking {
     const NAME: &'static str = "OutOfLineBitpacking";
@@ -945,11 +962,11 @@ impl ::prost::Name for General {
 ///
 /// The input is a fixed-width data block
 /// The output is a single fixed-width data block
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ByteStreamSplit {
-    /// The compression used to store the values
-    #[prost(message, optional, boxed, tag = "1")]
-    pub values: ::core::option::Option<::prost::alloc::boxed::Box<CompressiveEncoding>>,
+    /// Width of each input value in bits. Must be 32 or 64.
+    #[prost(uint64, tag = "1")]
+    pub bits_per_value: u64,
 }
 impl ::prost::Name for ByteStreamSplit {
     const NAME: &'static str = "ByteStreamSplit";
@@ -1083,7 +1100,7 @@ pub mod compressive_encoding {
         #[prost(message, tag = "3")]
         Constant(super::Constant),
         #[prost(message, tag = "4")]
-        OutOfLineBitpacking(::prost::alloc::boxed::Box<super::OutOfLineBitpacking>),
+        OutOfLineBitpacking(super::OutOfLineBitpacking),
         #[prost(message, tag = "5")]
         InlineBitpacking(super::InlineBitpacking),
         #[prost(message, tag = "6")]
@@ -1093,7 +1110,7 @@ pub mod compressive_encoding {
         #[prost(message, tag = "8")]
         Rle(::prost::alloc::boxed::Box<super::Rle>),
         #[prost(message, tag = "9")]
-        ByteStreamSplit(::prost::alloc::boxed::Box<super::ByteStreamSplit>),
+        ByteStreamSplit(super::ByteStreamSplit),
         #[prost(message, tag = "10")]
         General(::prost::alloc::boxed::Box<super::General>),
         #[prost(message, tag = "11")]

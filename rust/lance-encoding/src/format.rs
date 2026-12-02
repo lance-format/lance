@@ -388,16 +388,16 @@ impl EncodingUtils {
 
     pub fn out_of_line_bitpacking(
         uncompressed_bits_per_value: u64,
-        values: metadata::CompressiveEncoding,
+        compressed_bits_per_value: u64,
     ) -> metadata::CompressiveEncoding {
         metadata::CompressiveEncoding {
             compression: Some(
-                metadata::compressive_encoding::Compression::OutOfLineBitpacking(Box::new(
+                metadata::compressive_encoding::Compression::OutOfLineBitpacking(
                     metadata::OutOfLineBitpacking {
                         uncompressed_bits_per_value,
-                        values: Some(Box::new(values)),
+                        compressed_bits_per_value,
                     },
-                )),
+                ),
             ),
         }
     }
@@ -439,16 +439,12 @@ impl EncodingUtils {
         }
     }
 
-    pub fn byte_stream_split(
-        values: metadata::CompressiveEncoding,
-    ) -> metadata::CompressiveEncoding {
+    pub fn byte_stream_split(bits_per_value: u64) -> metadata::CompressiveEncoding {
         metadata::CompressiveEncoding {
             compression: Some(
-                metadata::compressive_encoding::Compression::ByteStreamSplit(Box::new(
-                    metadata::ByteStreamSplit {
-                        values: Some(Box::new(values)),
-                    },
-                )),
+                metadata::compressive_encoding::Compression::ByteStreamSplit(
+                    metadata::ByteStreamSplit { bits_per_value },
+                ),
             ),
         }
     }

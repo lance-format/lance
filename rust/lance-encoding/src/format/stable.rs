@@ -8,20 +8,10 @@ use super::{metadata, pb21};
 use lance_core::{Error, Result};
 
 macro_rules! message {
-    ($old:path, $new:path, direct: [$($direct:ident),*], optional: [$($optional:ident),*], boxed: [$($boxed:ident),*], repeated: [$($repeated:ident),*]) => {
-        impl From<$old> for $new {
-            fn from(value: $old) -> Self {
-                Self {
-                    $($direct: value.$direct,)*
-                    $($optional: value.$optional.map(Into::into),)*
-                    $($boxed: value.$boxed.map(|v| Box::new((*v).into())),)*
-                    $($repeated: value.$repeated.into_iter().map(Into::into).collect(),)*
-                }
-            }
-        }
-        impl TryFrom<$new> for $old {
+    (@convert $from:path, $to:path, direct: [$($direct:ident),*], optional: [$($optional:ident),*], boxed: [$($boxed:ident),*], repeated: [$($repeated:ident),*]) => {
+        impl TryFrom<$from> for $to {
             type Error = Error;
-            fn try_from(value: $new) -> Result<Self> {
+            fn try_from(value: $from) -> Result<Self> {
                 Ok(Self {
                     $($direct: value.$direct,)*
                     $($optional: value.$optional.map(TryInto::try_into).transpose()?,)*
@@ -31,14 +21,19 @@ macro_rules! message {
             }
         }
     };
+    ($old:path, $new:path, $($fields:tt)*) => {
+        message!(@convert $old, $new, $($fields)*);
+        message!(@convert $new, $old, $($fields)*);
+    };
 }
 
 macro_rules! scalar_variants {
     ($old:path, $new:path, [$($variant:ident),*]) => {
-        impl From<$old> for $new {
-            fn from(value: $old) -> Self {
+        impl TryFrom<$old> for $new {
+            type Error = Error;
+            fn try_from(value: $old) -> Result<Self> {
                 use $old as Old;
-                match value { $(Old::$variant(v) => Self::$variant(v),)* }
+                Ok(match value { $(Old::$variant(v) => Self::$variant(v),)* })
             }
         }
         impl TryFrom<$new> for $old {
@@ -53,10 +48,11 @@ macro_rules! scalar_variants {
 
 macro_rules! variants {
     ($old:path, $new:path, [$($variant:ident),*] $(, unsupported: [$($unsupported:ident),*])?) => {
-        impl From<$old> for $new {
-            fn from(value: $old) -> Self {
+        impl TryFrom<$old> for $new {
+            type Error = Error;
+            fn try_from(value: $old) -> Result<Self> {
                 use $old as Old;
-                match value { $(Old::$variant(v) => Self::$variant(v.into()),)* }
+                match value { $(Old::$variant(v) => Ok(Self::$variant(v.try_into()?)),)* }
             }
         }
         impl TryFrom<$new> for $old {
@@ -75,9 +71,10 @@ macro_rules! variants {
 // Recursive protobuf variants carry boxes; convert their contents explicitly.
 macro_rules! boxed {
     ($old:path, $new:path) => {
-        impl From<Box<$old>> for Box<$new> {
-            fn from(value: Box<$old>) -> Self {
-                Box::new((*value).into())
+        impl TryFrom<Box<$old>> for Box<$new> {
+            type Error = Error;
+            fn try_from(value: Box<$old>) -> Result<Self> {
+                (*value).try_into().map(Box::new)
             }
         }
         impl TryFrom<Box<$new>> for Box<$old> {
@@ -120,14 +117,46 @@ message!(
     boxed: [],
     repeated: []
 );
-message!(
-    pb21::OutOfLineBitpacking,
-    metadata::OutOfLineBitpacking,
-    direct: [uncompressed_bits_per_value],
-    optional: [],
-    boxed: [values],
-    repeated: []
-);
+// The stable wire grammar stores these widths as a plain Flat child.
+fn flat_width(values: Option<&pb21::CompressiveEncoding>, codec: &str) -> Result<u64> {
+    match values.and_then(|v| v.compression.as_ref()) {
+        Some(pb21::compressive_encoding::Compression::Flat(flat)) if flat.data.is_none() => {
+            Ok(flat.bits_per_value)
+        }
+        _ => Err(Error::invalid_input(format!(
+            "{codec} values must be Flat with no buffer compression"
+        ))),
+    }
+}
+
+fn flat_values(bits_per_value: u64) -> Box<pb21::CompressiveEncoding> {
+    Box::new(pb21::CompressiveEncoding {
+        compression: Some(pb21::compressive_encoding::Compression::Flat(pb21::Flat {
+            bits_per_value,
+            data: None,
+        })),
+    })
+}
+
+impl TryFrom<Box<pb21::OutOfLineBitpacking>> for metadata::OutOfLineBitpacking {
+    type Error = Error;
+    fn try_from(value: Box<pb21::OutOfLineBitpacking>) -> Result<Self> {
+        Ok(Self {
+            uncompressed_bits_per_value: value.uncompressed_bits_per_value,
+            compressed_bits_per_value: flat_width(value.values.as_deref(), "OutOfLineBitpacking")?,
+        })
+    }
+}
+
+impl TryFrom<metadata::OutOfLineBitpacking> for Box<pb21::OutOfLineBitpacking> {
+    type Error = Error;
+    fn try_from(value: metadata::OutOfLineBitpacking) -> Result<Self> {
+        Ok(Box::new(pb21::OutOfLineBitpacking {
+            uncompressed_bits_per_value: value.uncompressed_bits_per_value,
+            values: Some(flat_values(value.compressed_bits_per_value)),
+        }))
+    }
+}
 message!(
     pb21::InlineBitpacking,
     metadata::InlineBitpacking,
@@ -192,14 +221,23 @@ message!(
     boxed: [values],
     repeated: []
 );
-message!(
-    pb21::ByteStreamSplit,
-    metadata::ByteStreamSplit,
-    direct: [],
-    optional: [],
-    boxed: [values],
-    repeated: []
-);
+impl TryFrom<Box<pb21::ByteStreamSplit>> for metadata::ByteStreamSplit {
+    type Error = Error;
+    fn try_from(value: Box<pb21::ByteStreamSplit>) -> Result<Self> {
+        Ok(Self {
+            bits_per_value: flat_width(value.values.as_deref(), "ByteStreamSplit")?,
+        })
+    }
+}
+
+impl TryFrom<metadata::ByteStreamSplit> for Box<pb21::ByteStreamSplit> {
+    type Error = Error;
+    fn try_from(value: metadata::ByteStreamSplit) -> Result<Self> {
+        Ok(Box::new(pb21::ByteStreamSplit {
+            values: Some(flat_values(value.bits_per_value)),
+        }))
+    }
+}
 message!(
     pb21::CompressiveEncoding,
     metadata::CompressiveEncoding,
@@ -257,14 +295,12 @@ message!(
     repeated: []
 );
 boxed!(pb21::Variable, metadata::Variable);
-boxed!(pb21::OutOfLineBitpacking, metadata::OutOfLineBitpacking);
 boxed!(pb21::Fsst, metadata::Fsst);
 boxed!(pb21::Dictionary, metadata::Dictionary);
 boxed!(pb21::Rle, metadata::Rle);
 boxed!(pb21::FixedSizeList, metadata::FixedSizeList);
 boxed!(pb21::PackedStruct, metadata::PackedStruct);
 boxed!(pb21::General, metadata::General);
-boxed!(pb21::ByteStreamSplit, metadata::ByteStreamSplit);
 boxed!(pb21::BlobLayout, metadata::BlobLayout);
 variants!(
     pb21::compressive_encoding::Compression,
@@ -288,3 +324,48 @@ scalar_variants!(
     metadata::variable_packed_struct::field_encoding::Layout,
     [BitsPerValue, BitsPerLength]
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::EncodingUtils;
+    use prost::Message;
+
+    // Stable descriptors carry the packed or split width in values.flat.bits_per_value.
+    #[rstest::rstest]
+    #[case::split32(&[0x4a, 6, 0x0a, 4, 0x0a, 2, 8, 32], EncodingUtils::byte_stream_split(32))]
+    #[case::split64(&[0x4a, 6, 0x0a, 4, 0x0a, 2, 8, 64], EncodingUtils::byte_stream_split(64))]
+    #[case::packed(&[0x22, 8, 8, 32, 0x1a, 4, 0x0a, 2, 8, 7], EncodingUtils::out_of_line_bitpacking(32, 7))]
+    #[case::zero_packed_width(&[0x22, 6, 8, 64, 0x1a, 2, 0x0a, 0], EncodingUtils::out_of_line_bitpacking(64, 0))]
+    fn stable_width_descriptors_round_trip(
+        #[case] wire: &[u8],
+        #[case] expected: metadata::CompressiveEncoding,
+    ) {
+        let stable = pb21::CompressiveEncoding::decode(wire).unwrap();
+        assert_eq!(
+            metadata::CompressiveEncoding::try_from(stable).unwrap(),
+            expected
+        );
+        assert_eq!(
+            pb21::CompressiveEncoding::try_from(expected)
+                .unwrap()
+                .encode_to_vec(),
+            wire
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_values(&[0x4a, 0], "ByteStreamSplit")]
+    #[case::constant_values(&[0x22, 6, 8, 32, 0x1a, 2, 0x1a, 0], "OutOfLineBitpacking")]
+    #[case::compressed_flat(&[0x4a, 8, 0x0a, 6, 0x0a, 4, 8, 32, 0x12, 0], "ByteStreamSplit")]
+    fn stable_width_descriptors_require_plain_flat(#[case] wire: &[u8], #[case] codec: &str) {
+        let stable = pb21::CompressiveEncoding::decode(wire).unwrap();
+        let error = metadata::CompressiveEncoding::try_from(stable).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{codec} values must be Flat"))
+        );
+    }
+}

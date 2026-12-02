@@ -459,9 +459,10 @@ impl From<metadata::PageLayout> for PageEncoding {
     }
 }
 
-impl From<crate::format::pb21::PageLayout> for PageEncoding {
-    fn from(layout: crate::format::pb21::PageLayout) -> Self {
-        Self::Structural(Box::new(layout.into()))
+impl TryFrom<crate::format::pb21::PageLayout> for PageEncoding {
+    type Error = Error;
+    fn try_from(layout: crate::format::pb21::PageLayout) -> Result<Self> {
+        Ok(Self::Structural(Box::new(layout.try_into()?)))
     }
 }
 

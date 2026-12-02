@@ -1049,9 +1049,7 @@ fn child(c: &Compression) -> Option<Vec<&CompressiveEncoding>> {
 
     match c {
         Variable(v) => v.offsets.as_ref().map(|b| vec![b.as_ref()]),
-        OutOfLineBitpacking(o) => o.values.as_ref().map(|b| vec![b.as_ref()]),
         Fsst(f) => f.values.as_ref().map(|b| vec![b.as_ref()]),
-        ByteStreamSplit(b) => b.values.as_ref().map(|b| vec![b.as_ref()]),
         General(g) => g.values.as_ref().map(|b| vec![b.as_ref()]),
         Dictionary(d) => {
             let mut children = Vec::new();

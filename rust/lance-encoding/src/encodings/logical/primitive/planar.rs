@@ -369,11 +369,6 @@ pub(super) fn validate_page(
                     decoder.num_buffers()
                 )));
             }
-            if v.dictionary.is_some() != (v.num_dictionary_items > 0) {
-                return Err(Error::invalid_input(
-                    "Planar dictionary count does not match its encoding",
-                ));
-            }
             if let Some(levels) = &v.levels
                 && levels.repetition_index_depth > u16::MAX as u32
             {

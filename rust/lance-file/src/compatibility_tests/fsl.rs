@@ -283,7 +283,7 @@ fn compress_general(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn bitpacking() -> metadata::CompressiveEncoding {
-    EncodingUtils::out_of_line_bitpacking(64, EncodingUtils::flat(PACKED_WIDTH, None))
+    EncodingUtils::out_of_line_bitpacking(64, PACKED_WIDTH)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -336,10 +336,7 @@ impl ChunkLeaf {
                         split[byte * words.len() + idx] = value;
                     }
                 }
-                (
-                    EncodingUtils::byte_stream_split(EncodingUtils::flat(64, None)),
-                    vec![split],
-                )
+                (EncodingUtils::byte_stream_split(64), vec![split])
             }
             Self::Alp => {
                 // Division mode with both exponents and the base zero preserves the

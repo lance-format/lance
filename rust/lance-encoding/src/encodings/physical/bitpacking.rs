@@ -1696,30 +1696,21 @@ impl OutOfLineBitpacking {
         }
     }
 
+    pub(crate) fn from_description(description: &metadata::OutOfLineBitpacking) -> Result<Self> {
+        let packed = description.compressed_bits_per_value;
+        let width = description.uncompressed_bits_per_value;
+        out_of_line_payload_byte_lengths(0, width, packed)?;
+        Ok(Self::new(packed, width))
+    }
+
     pub(crate) fn from_fsl(description: &metadata::OutOfLineBitpacking) -> Result<Self> {
-        use metadata::compressive_encoding::Compression;
-        let Some(Compression::Flat(flat)) = description
-            .values
-            .as_deref()
-            .and_then(|v| v.compression.as_ref())
-        else {
-            return Err(Error::invalid_input(
-                "FSL out-of-line bitpacking requires a Flat width descriptor",
-            ));
-        };
-        if flat.data.is_some() {
-            return Err(Error::invalid_input(
-                "FSL out-of-line bitpacking width descriptor must have no data compression",
-            ));
-        }
         let width = description.uncompressed_bits_per_value;
         if !matches!(width, 8 | 16 | 32 | 64) {
             return Err(Error::invalid_input(format!(
                 "FSL out-of-line bitpacking requires an 8, 16, 32, or 64-bit word, got {width}"
             )));
         }
-        out_of_line_payload_byte_lengths(0, width, flat.bits_per_value)?;
-        Ok(Self::new(flat.bits_per_value, width))
+        Self::from_description(description)
     }
 
     pub(crate) fn decoded_bits_per_item(&self) -> u64 {
@@ -1848,7 +1839,7 @@ impl BlockCompressor for OutOfLineBitpacking {
             Some(compressed),
             EncodingUtils::out_of_line_bitpacking(
                 self.uncompressed_bit_width,
-                EncodingUtils::flat(self.compressed_bit_width, None),
+                self.compressed_bit_width,
             ),
         ))
     }
