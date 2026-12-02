@@ -1032,7 +1032,17 @@ mod tests {
                     .downcast_ref::<UInt8Array>()
                     .unwrap()
                     .values();
-                for (&id, code) in ids.iter().zip(codes.chunks_exact(2)) {
+                let (code_pairs, remainder) = codes.as_chunks::<2>();
+                assert!(
+                    remainder.is_empty(),
+                    "partition {partition} has an incomplete PQ code"
+                );
+                assert_eq!(
+                    code_pairs.len(),
+                    ids.len(),
+                    "partition {partition} must have one PQ code pair per row"
+                );
+                for (&id, &code) in ids.iter().zip(code_pairs) {
                     assert_eq!(code, codes_for_row(id));
                     output.push(id);
                 }
