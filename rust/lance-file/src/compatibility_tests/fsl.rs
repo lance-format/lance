@@ -1436,14 +1436,15 @@ async fn integer_fsl_writer_inline_wide(#[case] has_outlier: bool) {
             page.buffer_offsets_and_sizes
         );
     };
+    let metadata = &bytes[*metadata_offset as usize..(*metadata_offset + *metadata_size) as usize];
+    let (metadata_words, remainder) = metadata.as_chunks::<4>();
+    assert!(remainder.is_empty(), "incomplete mini-block metadata word");
     let mut cursor = *values_offset as usize;
     let mut widths = Vec::new();
     let mut rows_left = ROWS;
     let mut chunk_sizes = Vec::new();
-    for word in bytes[*metadata_offset as usize..(*metadata_offset + *metadata_size) as usize]
-        .chunks_exact(4)
-    {
-        let word = u32::from_le_bytes(word.try_into().unwrap());
+    for &word in metadata_words {
+        let word = u32::from_le_bytes(word);
         let size = (((word >> 4) + 1) * 8) as usize;
         let row_log = word & 15;
         let rows = if row_log == 0 {
