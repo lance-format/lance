@@ -169,7 +169,13 @@ pub(super) fn prepare_reader(
                         })
                         .boxed())
                 });
-                async move { open.await? }
+                // Spawned tasks outlive their handles, so a dropped rewrite
+                // would leave this fragment waiting for read memory.
+                let abort = AbortOnDrop(open.abort_handle());
+                async move {
+                    let _abort = abort;
+                    open.await?
+                }
             }
         })
         .buffered(fragment_readahead)
@@ -200,4 +206,13 @@ pub(super) fn prepare_reader(
         row_ids,
         has_blob_v2,
     })
+}
+
+/// Aborts a spawned task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

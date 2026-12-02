@@ -346,18 +346,27 @@ pub(super) async fn read_all(
 pub(super) fn assert_released(dataset: &Dataset) {
     let budget = dataset.session.read_budget().unwrap();
     assert_eq!(budget.reserved_bytes(), 0, "a read kept a reservation");
+    assert_eq!(
+        budget.waiting_readers(),
+        0,
+        "a read left an admission waiting"
+    );
 }
 
 /// Waits for spawned reads of dropped streams to wind down and release.
 pub(super) async fn assert_released_eventually(dataset: &Dataset) {
     let budget = dataset.session.read_budget().unwrap();
     for _ in 0..1000 {
-        if budget.reserved_bytes() == 0 {
+        if budget.reserved_bytes() == 0 && budget.waiting_readers() == 0 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("{} bytes stayed reserved", budget.reserved_bytes());
+    panic!(
+        "{} bytes stayed reserved and {} admissions waiting",
+        budget.reserved_bytes(),
+        budget.waiting_readers()
+    );
 }
 
 /// Every read path, run at once, returns exactly what it returns without a
@@ -452,6 +461,47 @@ async fn test_budgeted_compaction(#[values(1, 4 * 1024 * 1024)] limit: u64) {
     );
     let dataset = Arc::new(dataset);
     assert_eq!(read(&dataset, Read::Scan, 1024, rows).await, expected);
+    assert_released(&dataset);
+}
+
+/// Compaction cancelled while its reads wait for memory leaves no admission
+/// waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_cancelled_compaction_stops_waiting() {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let dir = TempStrDir::default();
+    write(&dir, LanceFileVersion::V2_2, Shape::VarBinary, 8, None).await;
+    let dataset = open(&dir, Some(LIMIT)).await;
+    let budget = dataset.session.read_budget().unwrap().clone();
+    // Another query holds the overdraft and the whole limit.
+    let held = budget
+        .reader(QueryId::unique())
+        .admission()
+        .reserve(LIMIT + 1)
+        .await;
+    let mut compacted = (*dataset).clone();
+    let compaction = tokio::spawn(async move {
+        compact_files(&mut compacted, CompactionOptions::default(), None).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!compaction.is_finished(), "compaction read without room");
+    assert!(budget.waiting_readers() > 0);
+    compaction.abort();
+    let _ = compaction.await;
+    // The overdraft is still held, so a waiting read could only have left
+    // by being dropped.
+    for _ in 0..100 {
+        if budget.waiting_readers() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        budget.waiting_readers(),
+        0,
+        "cancelled compaction still waits"
+    );
+    drop(held);
     assert_released(&dataset);
 }
 
