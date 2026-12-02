@@ -1139,6 +1139,16 @@ impl MergeInsertJob {
     }
 
     async fn create_plan(self, provider: Arc<dyn TableProvider>) -> Result<Arc<dyn ExecutionPlan>> {
+        self.create_plan_with_source(provider, SourceProviderMode::Rescannable, None)
+            .await
+    }
+
+    async fn create_plan_with_source(
+        self,
+        provider: Arc<dyn TableProvider>,
+        source_mode: SourceProviderMode,
+        prepared_source: Option<&PreparedSource>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         // Goal: we shouldn't manually have to specify which columns to scan.
         //       DataFusion's optimizer should be able to automatically perform
         //       projection pushdown for us.
@@ -1163,6 +1173,13 @@ impl MergeInsertJob {
             target_provider = target_provider.with_row_created_at_version()?;
         }
         let scan = session_ctx.read_table(Arc::new(target_provider))?;
+        let dataset_schema: Schema = self.dataset.schema().into();
+        // Parse conditions before probing a reader that can only be consumed once.
+        let update_condition = parse_update_condition(&self.params, &dataset_schema)?;
+        let delete_condition = parse_delete_condition(&self.params)?;
+        let provider = self
+            .prepare_streaming_source(provider, source_mode, prepared_source)
+            .await?;
         // Wrap column names in double quotes to preserve case (DataFusion lowercases unquoted identifiers)
         let on_cols = self
             .params
@@ -1223,7 +1240,6 @@ impl MergeInsertJob {
         let source_df_aliased = source_df.alias("source")?;
         let scan_aliased = scan.alias("target")?;
         let join_type = self.create_plan_join_type();
-        let dataset_schema: Schema = self.dataset.schema().into();
         // A condition that reads target columns is evaluated after the join
         // on the rows it gates (`MergeConditionExec`), which takes only the
         // columns its input lacks; folded into `__action` it would pull them
@@ -1234,9 +1250,8 @@ impl MergeInsertJob {
             }
             condition => (condition, None),
         };
-        let (update_condition, deferred_update_if) =
-            split(parse_update_condition(&self.params, &dataset_schema)?);
-        let (delete_condition, deferred_delete_if) = split(parse_delete_condition(&self.params)?);
+        let (update_condition, deferred_update_if) = split(update_condition);
+        let (delete_condition, deferred_delete_if) = split(delete_condition);
         let delete_unmatched = self.params.deletes_only_unmatched_targets();
         let mut df = scan_aliased.join(
             source_df_aliased,
@@ -1329,13 +1344,17 @@ impl MergeInsertJob {
     async fn execute_uncommitted_v2(
         self,
         provider: Arc<dyn TableProvider>,
+        source_mode: SourceProviderMode,
+        prepared_source: Option<&PreparedSource>,
     ) -> Result<(
         Transaction,
         MergeStats,
         Option<RowAddrTreeMap>,
         Option<KeyExistenceFilter>,
     )> {
-        let plan = self.create_plan(provider).await?;
+        let plan = self
+            .create_plan_with_source(provider, source_mode, prepared_source)
+            .await?;
 
         // Execute the plan
         // Assert that we have exactly one partition since we're designed for single-partition execution
@@ -1650,11 +1669,9 @@ impl MergeInsertJob {
         let can_use_fast_path = self.can_use_create_plan(provider.schema().as_ref()).await?;
 
         if can_use_fast_path {
-            let provider = self
-                .prepare_streaming_source(provider, source_mode, prepared_source)
+            let (transaction, stats, affected_rows, inserted_rows_filter) = self
+                .execute_uncommitted_v2(provider, source_mode, prepared_source)
                 .await?;
-            let (transaction, stats, affected_rows, inserted_rows_filter) =
-                self.execute_uncommitted_v2(provider).await?;
             return Ok(UncommittedMergeInsert {
                 transaction,
                 affected_rows,
@@ -2269,10 +2286,10 @@ impl MergeInsertJob {
             if source_mode == SourceProviderMode::OneShot {
                 job.validate_source(provider.schema().as_ref())?;
             }
-            let provider = job
-                .prepare_streaming_source(provider, source_mode, None)
+            let plan = job
+                .create_plan_with_source(provider, source_mode, None)
+                .instrument(span.clone())
                 .await?;
-            let plan = job.create_plan(provider).instrument(span.clone()).await?;
             let mode = if plan.is::<exec::DeleteOnlyMergeInsertExec>() {
                 MergeInsertWriteStrategy::DeleteOnly
             } else if plan.is::<exec::InPlaceMergeInsertExec>() {
@@ -2548,11 +2565,10 @@ impl MergeInsertJob {
         if source_mode == SourceProviderMode::OneShot {
             self.validate_source(provider.schema().as_ref())?;
         }
-        let provider = self
-            .prepare_streaming_source(provider, source_mode, None)
+        let plan = self
+            .clone()
+            .create_plan_with_source(provider, source_mode, None)
             .await?;
-        let cloned_job = self.clone();
-        let plan = cloned_job.create_plan(provider).await?;
 
         // Use the analyze_plan function from lance_datafusion, but strip out the wrapper lines
         let options = LanceExecutionOptions::default();

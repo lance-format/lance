@@ -230,6 +230,45 @@ async fn test_plan_join_build_side_follows_source_statistics() {
 }
 
 #[tokio::test]
+async fn test_source_stats_invalid_update_condition_leaves_reader_unpolled() {
+    let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS;
+    let target = record_batch!(
+        ("key", UInt32, UInt32Array::from_iter_values(0..rows as u32)),
+        ("value", UInt32, UInt32Array::from_value(9, rows))
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new([Ok(target.clone())], target.schema());
+    let dataset = Arc::new(Dataset::write(reader, "memory://", None).await.unwrap());
+    let job = MergeInsertBuilder::try_new(dataset, vec!["key".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateIf("source.value >".into()))
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .spill_for_retry(false)
+        .try_build()
+        .unwrap();
+
+    let source = record_batch!(("key", UInt32, [0]), ("value", UInt32, [7])).unwrap();
+    let schema = source.schema();
+    let polls = Arc::new(AtomicU32::new(0));
+    let source_polls = polls.clone();
+    let reader = RecordBatchIterator::new(
+        std::iter::once_with(move || {
+            source_polls.fetch_add(1, Ordering::Relaxed);
+            Ok(source)
+        }),
+        schema,
+    );
+    let error = job.execute_reader(reader).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Failed to parse UpdateIf condition"),
+        "{error}"
+    );
+    assert_eq!(polls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn test_source_stats_preserve_unmatched_actions() {
     let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS;
     let keys = UInt32Array::from_iter((0..rows as u32 - 1).map(Some).chain([None]));
@@ -282,13 +321,15 @@ async fn test_source_stats_preserve_unmatched_actions() {
 }
 
 #[rstest::rstest]
-#[case::replay(true, None)]
-#[case::one_shot(false, None)]
-#[case::retry_deadline(true, Some(Duration::from_millis(20)))]
+#[case::replay(true, None, 1)]
+#[case::one_shot(false, None, 1)]
+#[case::retry_deadline(true, Some(Duration::from_millis(20)), 1)]
+#[case::fallback_replay(true, None, 34)]
 #[tokio::test]
 async fn test_source_stats_conflict_retry(
     #[case] spill_for_retry: bool,
     #[case] retry_timeout: Option<Duration>,
+    #[case] source_batches: u32,
 ) {
     let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS as u32;
     let key = Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
@@ -325,10 +366,12 @@ async fn test_source_stats_conflict_retry(
         .unwrap();
     let reads = Arc::new(AtomicU32::new(0));
     let source_reads = reads.clone();
-    let source = batch(UInt32Array::from(vec![0]));
+    let sources: Vec<_> = (0..source_batches)
+        .map(|key| batch(UInt32Array::from(vec![key])))
+        .collect();
     let reader = RecordBatchIterator::new(
-        std::iter::once_with(move || {
-            source_reads.fetch_add(1, Ordering::Relaxed);
+        sources.into_iter().enumerate().map(move |(index, source)| {
+            assert_eq!(source_reads.fetch_add(1, Ordering::Relaxed) as usize, index);
             if retry_timeout.is_some() {
                 std::thread::sleep(Duration::from_millis(80));
             }
@@ -337,12 +380,19 @@ async fn test_source_stats_conflict_retry(
         schema,
     );
     let result = job.execute_reader(reader).await;
-    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert_eq!(reads.load(Ordering::Relaxed), source_batches);
     if spill_for_retry && retry_timeout.is_none() {
         let (latest, stats) = result.unwrap();
         assert_eq!(stats.num_attempts, 2);
-        assert_eq!(latest.count_rows(None).await.unwrap(), 1);
-        assert_eq!(latest.count_rows(Some("id = 0".into())).await.unwrap(), 1);
+        let result = latest.scan().try_into_batch().await.unwrap();
+        let keys = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let mut keys = keys.values().to_vec();
+        keys.sort_unstable();
+        assert_eq!(keys, (0..source_batches).collect::<Vec<_>>());
     } else {
         let error = result.unwrap_err();
         let expected = if retry_timeout.is_some() {
