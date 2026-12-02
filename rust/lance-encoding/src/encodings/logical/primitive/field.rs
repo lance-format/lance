@@ -379,16 +379,10 @@ impl StructuralPrimitiveFieldScheduler {
                 let mut scheduler = MiniBlockScheduler::try_new(
                     &page_info.buffer_offsets_and_sizes,
                     page_info.priority,
-                    mini_block.num_items,
+                    page_info.num_rows,
                     mini_block,
                     decompressors,
                 )?;
-                if let PageEncoding::Planar(planar) = &page_info.encoding
-                    && let Some(encoding) = planar.dense_repetition_index()
-                {
-                    scheduler =
-                        scheduler.with_repetition_index_encoding(encoding, page_info.num_rows)?;
-                }
                 scheduler.structural_projection = list_read_mode.map(|mode| StructuralProjection {
                     mode,
                     data_type: target_field.data_type(),
@@ -2415,7 +2409,7 @@ mod tests {
             .map(|page_index| PageInfo {
                 num_rows: ROWS_PER_PAGE,
                 priority: page_index * ROWS_PER_PAGE,
-                encoding: PageEncoding::Structural(metadata::PageLayout {
+                encoding: PageEncoding::from(metadata::PageLayout {
                     layout: Some(metadata::page_layout::Layout::ConstantLayout(
                         metadata::ConstantLayout {
                             layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],

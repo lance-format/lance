@@ -549,6 +549,7 @@ impl EncodingUtils {
                     rep_compression: rep_encoding,
                     value_compression: Some(value_encoding),
                     repetition_index_depth,
+                    repetition_index: None,
                     num_buffers,
                     dictionary,
                     num_dictionary_items,

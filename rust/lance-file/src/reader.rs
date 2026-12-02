@@ -3122,7 +3122,7 @@ mod tests {
         .unwrap();
         for page in reader.metadata().column_infos[0].page_infos.iter() {
             let layout = match &page.encoding {
-                PageEncoding::Structural(layout) => layout.clone(),
+                PageEncoding::Structural(layout) => layout.as_ref().clone(),
                 PageEncoding::Planar(layout) => layout.dense_execution_layout().unwrap(),
                 PageEncoding::Legacy(_) => panic!("expected current-format fixture"),
             };
@@ -3278,6 +3278,16 @@ mod tests {
                 let levels = chunked.levels.as_ref().unwrap();
                 assert_eq!(levels.repetition_index_depth, 1);
                 assert_eq!(levels.repetition_index.is_some(), is_packed);
+                let execution = layout.dense_execution_layout().unwrap();
+                let Some(metadata::page_layout::Layout::MiniBlockLayout(miniblock)) =
+                    execution.layout
+                else {
+                    panic!("expected dense MiniBlock execution metadata");
+                };
+                assert_eq!(
+                    miniblock.repetition_index.as_deref(),
+                    levels.repetition_index.as_ref()
+                );
             }
             PageEncoding::Structural(layout) => {
                 let Some(metadata::page_layout::Layout::MiniBlockLayout(levels)) =
@@ -3286,6 +3296,7 @@ mod tests {
                     panic!("expected stable MiniBlock");
                 };
                 assert_eq!(levels.repetition_index_depth, 1);
+                assert!(levels.repetition_index.is_none());
             }
             _ => panic!("expected a mini-block page"),
         }

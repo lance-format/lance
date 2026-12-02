@@ -18,7 +18,7 @@ use crate::constants::{
     STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
 };
 use crate::decoder::{PageEncoding, PageInfo};
-use crate::format::{pb23, planar::from_dense_execution};
+use crate::format::planar::from_dense_execution;
 use crate::repdef::NormalizedStructuralPlan;
 use arrow_array::{Array, ArrayRef, cast::AsArray};
 use lance_arrow::DataTypeExt;
@@ -260,7 +260,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 // scalar wire representation in the planar format.
                 if matches!(&layout.layout, Some(metadata::page_layout::Layout::ConstantLayout(c)) if c.inline_value.is_some())
                 {
-                    page.description = PageEncoding::Planar(from_dense_execution(layout)?);
+                    page.description = PageEncoding::from(from_dense_execution(*layout)?);
                     return Ok(PrimitiveEncodeAttempt::Encoded(page));
                 }
                 return Err(Error::internal(
@@ -317,31 +317,26 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 return Ok(PrimitiveEncodeAttempt::FullZip(request));
             }
         };
-        let PageEncoding::Structural(layout) = encoded.description else {
+        let PageEncoding::Structural(mut layout) = encoded.description else {
             return Err(Error::internal(
                 "Dense encoder returned unexpected metadata",
             ));
         };
-        let mut layout = from_dense_execution(layout)?;
-        if let Some(pb23::value_plane::Codec::Chunked(values)) = layout
-            .values
-            .as_mut()
-            .and_then(|values| values.codec.as_mut())
-            && let Some(levels) = values.levels.as_mut()
-            && levels.repetition_index_depth != 0
+        if let Some(metadata::page_layout::Layout::MiniBlockLayout(miniblock)) = &mut layout.layout
+            && miniblock.repetition_index_depth != 0
         {
-            let buffer_index = 2 + usize::from(values.dictionary.is_some());
+            let buffer_index = 2 + usize::from(miniblock.dictionary.is_some());
             let index = encoded.data.get_mut(buffer_index).ok_or_else(|| {
                 Error::internal("Dense mini-block writer omitted its repetition index")
             })?;
             if let Some((buffer, codec)) =
-                compress_repetition_index(index, levels.repetition_index_depth)?
+                compress_repetition_index(index, miniblock.repetition_index_depth)?
             {
                 *index = buffer;
-                levels.repetition_index = Some(codec);
+                miniblock.repetition_index = Some(Box::new(codec));
             }
         }
-        encoded.description = PageEncoding::Planar(layout);
+        encoded.description = PageEncoding::from(from_dense_execution(*layout)?);
         Ok(PrimitiveEncodeAttempt::Encoded(encoded))
     }
 }

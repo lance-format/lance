@@ -21,14 +21,6 @@ impl pb23::PlanarLayout {
         }
     }
 
-    pub(crate) fn dense_repetition_index(&self) -> Option<&pb23::CompressiveEncoding> {
-        let pb23::value_plane::Codec::Chunked(chunked) = self.values.as_ref()?.codec.as_ref()?
-        else {
-            return None;
-        };
-        chunked.levels.as_ref()?.repetition_index.as_ref()
-    }
-
     /// Build the execution description for dense mini-block, zipped, or constant values.
     /// Sparse structure is scheduled independently of its value engine.
     pub fn dense_execution_layout(&self) -> Result<metadata::PageLayout> {
@@ -90,6 +82,7 @@ impl pb23::PlanarLayout {
                     rep_compression: levels.repetition.clone(),
                     def_compression: levels.definition.clone(),
                     repetition_index_depth: levels.repetition_index_depth,
+                    repetition_index: levels.repetition_index.clone().map(Box::new),
                     value_compression: values.compression.clone(),
                     dictionary: values.dictionary.clone(),
                     num_dictionary_items: values.num_dictionary_items,
@@ -200,7 +193,7 @@ pub(crate) fn from_dense_execution(layout: metadata::PageLayout) -> Result<pb23:
                     repetition: m.rep_compression,
                     definition: m.def_compression,
                     repetition_index_depth: m.repetition_index_depth,
-                    repetition_index: None,
+                    repetition_index: m.repetition_index.map(|encoding| *encoding),
                 }),
                 dictionary: m.dictionary,
                 num_dictionary_items: m.num_dictionary_items,

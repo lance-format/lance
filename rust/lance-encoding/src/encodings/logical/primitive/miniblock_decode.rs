@@ -1539,7 +1539,7 @@ impl MiniBlockScheduler {
     pub(super) fn try_new(
         buffer_offsets_and_sizes: &[(u64, u64)],
         priority: u64,
-        items_in_page: u64,
+        num_rows: u64,
         layout: &metadata::MiniBlockLayout,
         decompressors: &dyn DecompressionStrategy,
     ) -> Result<Self> {
@@ -1619,11 +1619,17 @@ impl MiniBlockScheduler {
         };
 
         let repetition_index_depth = layout.repetition_index_depth as u16;
-        let repetition_index = if repetition_index_depth > 0 {
+        let repetition_index = if repetition_index_depth > 0 || layout.repetition_index.is_some() {
             let buffer = buffer_offsets_and_sizes.last().copied().ok_or_else(|| {
                 Error::corrupt_file_named("miniblock", "repetition index buffer is missing")
             })?;
-            Some(RepetitionIndex::flat(buffer, repetition_index_depth)?)
+            let index = RepetitionIndex::flat(buffer, repetition_index_depth)?;
+            Some(match layout.repetition_index.as_deref() {
+                Some(encoding) => {
+                    index.with_encoding(encoding, buffer_offsets_and_sizes[0].1, num_rows)?
+                }
+                None => index,
+            })
         } else {
             None
         };
@@ -1638,25 +1644,12 @@ impl MiniBlockScheduler {
             repetition_index,
             num_buffers: layout.num_buffers,
             priority,
-            items_in_page,
+            items_in_page: layout.num_items,
             dictionary,
             def_meaning: def_meaning.into(),
             page_meta: None,
             has_large_chunk: layout.has_large_chunk,
         })
-    }
-
-    pub(super) fn with_repetition_index_encoding(
-        mut self,
-        encoding: &metadata::CompressiveEncoding,
-        num_rows: u64,
-    ) -> Result<Self> {
-        let index = self.repetition_index.take().ok_or_else(|| {
-            Error::corrupt_file_named("miniblock", "packed repetition index buffer is missing")
-        })?;
-        self.repetition_index =
-            Some(index.with_encoding(encoding, self.buffer_offsets_and_sizes[0].1, num_rows)?);
-        Ok(self)
     }
 
     fn lookup_chunks(&self, chunk_indices: &[usize]) -> Vec<LoadedChunk> {
@@ -4222,6 +4215,7 @@ mod tests {
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
             num_buffers: 1,
             repetition_index_depth: 0,
+            repetition_index: None,
             num_items: rows,
             has_large_chunk: false,
         };
@@ -4230,7 +4224,7 @@ mod tests {
         let scheduler = super::MiniBlockScheduler::try_new(
             &buffer_offsets_and_sizes,
             /*priority=*/ 0,
-            /*items_in_page=*/ rows,
+            /*num_rows=*/ rows,
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4263,6 +4257,7 @@ mod tests {
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
             num_buffers: 1,
             repetition_index_depth: 0,
+            repetition_index: None,
             num_items: rows,
             has_large_chunk: false,
         };
@@ -4271,7 +4266,7 @@ mod tests {
         let scheduler = super::MiniBlockScheduler::try_new(
             &buffer_offsets_and_sizes,
             /*priority=*/ 0,
-            /*items_in_page=*/ rows,
+            /*num_rows=*/ rows,
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4303,13 +4298,14 @@ mod tests {
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
             num_buffers: 1,
             repetition_index_depth: 0,
+            repetition_index: None,
             num_items: 3,
             has_large_chunk: false,
         };
         let scheduler = super::MiniBlockScheduler::try_new(
             &[(0, 0), (0, 0), (0, 0)],
             /*priority=*/ 0,
-            /*items_in_page=*/ 3,
+            /*num_rows=*/ 3,
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
