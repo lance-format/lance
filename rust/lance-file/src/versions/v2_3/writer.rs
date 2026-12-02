@@ -24,6 +24,9 @@ use crate::{
 
 use super::encoding_strategy;
 
+// Bound both the owned page-buffer bytes and their relocation entries per file.
+const PAGE_BUFFER_TAIL_BUDGET: usize = 1024 * 1024;
+
 /// A writer for the Lance v2.3 file grammar.
 ///
 /// The concrete writer owns the v2.3 encoding composition, finish ordering,
@@ -69,7 +72,8 @@ impl Writer {
         compression: CompressionParams,
     ) -> Self {
         Self {
-            sink: StructuralFileSink::new(object_writer),
+            sink: StructuralFileSink::new(object_writer)
+                .with_page_buffer_tail(PAGE_BUFFER_TAIL_BUDGET),
             encoding: EncodingPipeline::new(options),
             compression,
         }
@@ -160,6 +164,7 @@ impl Writer {
         self.encoding.finish_encoders(&mut self.sink).await?;
 
         let descriptor = self.encoding.make_file_descriptor()?;
+        self.sink.flush_page_buffer_tail().await?;
         let global_buffer_offsets = self.sink.write_global_buffers(descriptor).await?;
         let num_global_buffers = global_buffer_offsets.len() as u32;
 
@@ -199,6 +204,10 @@ impl Writer {
         self.sink.tell().await
     }
 
+    pub(crate) fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        self.sink.pending_encoded_bytes(position)
+    }
+
     /// Return the field-id to physical-column mapping selected by v2.3.
     pub fn field_id_to_column_indices(&self) -> &[(u32, u32)] {
         self.encoding.field_id_to_column_indices()
@@ -225,4 +234,227 @@ pub fn concat_lance_footer(batch: &EncodedBatch, write_schema: bool) -> Result<B
     data.put_u16_le(3);
     data.extend_from_slice(MAGIC);
     Ok(data.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use arrow_array::{Array, Int32Array, ListArray, StringArray, types::Int32Type};
+    use arrow_schema::{Field, Schema as ArrowSchema};
+    use futures::TryStreamExt;
+    use lance_core::cache::LanceCache;
+    use lance_encoding::{
+        constants::{
+            STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+            STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
+        },
+        decoder::{DecoderPlugins, FilterExpression, PageEncoding},
+        format::pb23::value_plane::Codec,
+    };
+    use lance_io::{
+        ReadBatchParams,
+        scheduler::{ScanScheduler, SchedulerConfig},
+        utils::CachedFileSize,
+    };
+    use rstest::rstest;
+
+    use crate::{reader::FileReader, version::ConcreteFileVersion, writer::PAGE_BUFFER_ALIGNMENT};
+
+    use super::*;
+
+    #[rstest]
+    #[case::resident(false, None)]
+    #[case::spilled(true, None)]
+    #[case::budget_exhausted(true, Some(128))]
+    #[tokio::test]
+    async fn clusters_chunked_page_initialization_buffers(
+        #[case] spill: bool,
+        #[case] tail_budget_override: Option<usize>,
+    ) {
+        const ROWS_PER_PAGE: usize = 128;
+        let rows = 2 * ROWS_PER_PAGE;
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+                (0..rows).map(|row| Some((0..=row % 3).map(|item| Some((row * 4 + item) as i32)))),
+            )),
+            Arc::new(Int32Array::from_iter(
+                (0..rows).map(|row| (row % 5 == 1 || row % 7 == 0).then_some(row as i32)),
+            )),
+            Arc::new(StringArray::from_iter_values((0..rows).map(|row| {
+                ["one dictionary entry", "another dictionary entry"][row % 2]
+            }))),
+            Arc::new(Int32Array::from_iter_values(
+                (0..rows).map(|row| row as i32),
+            )),
+        ];
+        let fields = [
+            ("list", STRUCTURAL_ENCODING_MINIBLOCK),
+            ("sparse", STRUCTURAL_ENCODING_SPARSE),
+            ("dictionary", STRUCTURAL_ENCODING_MINIBLOCK),
+            ("zipped", STRUCTURAL_ENCODING_FULLZIP),
+        ]
+        .into_iter()
+        .zip(&arrays)
+        .map(|((name, encoding), array)| {
+            Field::new(name, array.data_type().clone(), array.null_count() != 0).with_metadata(
+                HashMap::from([(
+                    STRUCTURAL_ENCODING_META_KEY.to_string(),
+                    encoding.to_string(),
+                )]),
+            )
+        })
+        .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays).unwrap();
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("clustered.lance");
+        let mut writer = Writer::new_lazy(
+            store.create(&path).await.unwrap(),
+            FileWriterOptions {
+                data_cache_bytes: Some(4),
+                ..Default::default()
+            },
+        );
+        if let Some(byte_budget) = tail_budget_override {
+            writer.sink = writer.sink.with_page_buffer_tail(byte_budget);
+        }
+        if spill {
+            writer = writer.with_page_metadata_spill(store.clone(), Path::from("pages.spill"));
+        }
+        let global = Bytes::from_static(b"user global buffer");
+        assert_eq!(writer.pending_encoded_bytes(0), 0);
+        writer
+            .write_batch(&batch.slice(0, ROWS_PER_PAGE))
+            .await
+            .unwrap();
+        let global_position = writer.tell().await.unwrap();
+        let pending_before_global = writer.pending_encoded_bytes(global_position);
+        assert!(pending_before_global > 0);
+        assert_eq!(writer.add_global_buffer(global.clone()).await.unwrap(), 1);
+        let after_global = writer.tell().await.unwrap();
+        assert_eq!(after_global, global_position + PAGE_BUFFER_ALIGNMENT as u64);
+        assert_eq!(
+            writer.pending_encoded_bytes(after_global),
+            pending_before_global
+        );
+        writer
+            .write_batch(&batch.slice(ROWS_PER_PAGE, ROWS_PER_PAGE))
+            .await
+            .unwrap();
+
+        // The external buffer starts at the physical cursor. Its short payload
+        // leaves the writer unaligned when the deferred page buffers are flushed.
+        let external = b"external bytes";
+        let external_position = writer.tell().await.unwrap();
+        assert_eq!(
+            writer.write_external_buffer(external).await.unwrap(),
+            (external_position, external.len() as u64)
+        );
+        let data_end = writer.tell().await.unwrap();
+        assert_eq!(data_end, external_position + external.len() as u64);
+        let pending_bytes = writer.pending_encoded_bytes(data_end);
+        writer.finish().await.unwrap();
+
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let external_data = file
+            .submit_single(external_position..data_end, 0)
+            .await
+            .unwrap();
+        assert_eq!(external_data.as_ref(), external);
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let metadata = reader.metadata();
+        assert_eq!(metadata.version(), ConcreteFileVersion::V2_3);
+        assert_eq!(metadata.file_buffers[1].position, global_position);
+        assert_eq!(reader.read_global_buffer(1).await.unwrap(), global);
+        let mut tail_position = data_end.next_multiple_of(PAGE_BUFFER_ALIGNMENT as u64);
+        for (column_index, column) in metadata.column_infos.iter().enumerate() {
+            assert_eq!(column.page_infos.len(), 2);
+            for (page_index, page) in column.page_infos.iter().enumerate() {
+                let PageEncoding::Planar(layout) = &page.encoding else {
+                    panic!("expected a planar page");
+                };
+                assert_eq!(layout.sparse().is_some(), column_index == 1);
+                match (
+                    column_index,
+                    layout.values.as_ref().unwrap().codec.as_ref().unwrap(),
+                ) {
+                    (0, Codec::Chunked(chunked)) => {
+                        assert!(chunked.levels.as_ref().unwrap().repetition_index_depth > 0);
+                        assert_eq!(page.buffer_offsets_and_sizes.len(), 3);
+                        assert!(page.buffer_offsets_and_sizes[2].1 > 0);
+                    }
+                    (1, Codec::Chunked(chunked)) => assert!(chunked.levels.is_none()),
+                    (2, Codec::Chunked(chunked)) => {
+                        assert!(chunked.dictionary.is_some());
+                        assert_eq!(page.buffer_offsets_and_sizes.len(), 3);
+                        assert!(page.buffer_offsets_and_sizes[2].1 > 0);
+                    }
+                    (3, Codec::Zipped(_)) => (),
+                    _ => panic!("unexpected codec for column {column_index}"),
+                }
+                for (buffer_index, &(position, size)) in
+                    page.buffer_offsets_and_sizes.iter().enumerate()
+                {
+                    let clustered = if tail_budget_override.is_none() {
+                        (column_index < 3 && buffer_index == 0)
+                            || (column_index == 0 && buffer_index == 2)
+                    } else {
+                        (column_index, page_index, buffer_index) == (0, 0, 0)
+                    };
+                    if clustered {
+                        assert!(size > 0);
+                        assert_eq!(
+                            position, tail_position,
+                            "column {column_index} page {page_index} buffer {buffer_index}"
+                        );
+                        tail_position += size.next_multiple_of(PAGE_BUFFER_ALIGNMENT as u64);
+                    } else {
+                        assert!(position + size <= data_end);
+                    }
+                }
+            }
+        }
+        assert_eq!(tail_position, metadata.file_buffers[0].position);
+        assert_eq!(data_end + pending_bytes, tail_position);
+
+        let take = vec![
+            2_u32,
+            ROWS_PER_PAGE as u32 - 1,
+            ROWS_PER_PAGE as u32,
+            rows as u32 - 1,
+        ]
+        .into();
+        let taken = arrow_select::take::take_record_batch(&batch, &take).unwrap();
+        for (selection, expected) in [
+            (
+                ReadBatchParams::Range(ROWS_PER_PAGE - 1..ROWS_PER_PAGE + 2),
+                batch.slice(ROWS_PER_PAGE - 1, 3),
+            ),
+            (ReadBatchParams::Indices(take), taken),
+            (ReadBatchParams::RangeFull, batch),
+        ] {
+            let batches = reader
+                .read_stream(selection, 64, 1, FilterExpression::no_filter())
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let actual =
+                arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 }
