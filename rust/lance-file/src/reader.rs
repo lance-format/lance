@@ -6957,7 +6957,7 @@ mod tests {
             Field::new("blob", DataType::LargeBinary, true).with_metadata(metadata),
         ]);
         let mut schema = Schema::try_from(&arrow).unwrap();
-        schema.fields[0].unloaded_mut();
+        schema.fields[0].unload();
         let projection = ReaderProjection {
             schema: Arc::new(schema),
             column_indices: vec![0],
