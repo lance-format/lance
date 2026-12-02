@@ -988,7 +988,7 @@ pub async fn resolve_commit_handler(
     }
 }
 
-pub(crate) fn validate_commit_handler_override(
+pub fn validate_commit_handler_override(
     uri: &str,
     commit_handler: Option<Arc<dyn CommitHandler>>,
     store_options: &Option<ObjectStoreParams>,
