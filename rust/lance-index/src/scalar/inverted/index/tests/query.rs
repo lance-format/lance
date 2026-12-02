@@ -221,6 +221,7 @@ async fn test_single_partition_merge_preserves_remapping_and_filtering(
         TokenSetFormat::default(),
         "hit",
         100,
+        true,
     )
     .await?;
     let remapper =
@@ -235,7 +236,7 @@ async fn test_single_partition_merge_preserves_remapping_and_filtering(
             RowAddrTreeMap::new()
         })
     });
-    let batch = arrow_array::record_batch!(("doc", Utf8, ["hit"]), ("_rowid", UInt64, [200]))?;
+    let batch = arrow_array::record_batch!(("doc", Utf8, ["hit"]), ("_rowaddr", UInt64, [200]))?;
     let input = Box::pin(RecordBatchStreamAdapter::new(
         batch.schema(),
         stream::iter([Ok(batch)]),
@@ -287,6 +288,7 @@ async fn translated_fts_snapshot_rebinds_current_store_and_releases_request_reso
         TokenSetFormat::default(),
         "hit",
         100,
+        true,
     )
     .await
     .unwrap();
@@ -2205,6 +2207,7 @@ async fn test_exact_single_term_phrase_still_requires_positional_index() {
         TokenSetFormat::default(),
         "hit",
         100,
+        true,
     )
     .await
     .unwrap();
