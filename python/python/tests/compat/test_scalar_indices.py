@@ -1577,9 +1577,23 @@ def test_v15_update_with_row_address_fts_covering(
         assert expected["_rowid"].to_pylist() == [1]
         assert result.select(expected.column_names).equals(expected)
 
-    verify(None, "after" if update_payload else "before")
+    value = "after" if update_payload else "before"
+    verify(None, value)
+    updated_version = lance.dataset(case.path).version
     old.execute_method(case, "compact")
-    verify(None, "after" if update_payload else "before")
+    verify(None, value)
+    # A current writer copying the v15 index metadata into another manifest
+    # must not certify coverage of fragments the index never searched.
+    latest = lance.dataset(case.path, session=lance.Session())
+    latest.update_metadata({"checkpoint": "after_v15_compact"})
+    verify(None, value)
+    # Restore the old writer's post-update version, where the moved fragment
+    # can still be listed as covered by the original postings.
+    restored = lance.dataset(case.path, version=updated_version, session=lance.Session())
+    restored.restore()
+    verify(None, value)
+    restored.optimize.optimize_indices(index_names=["text_idx"])
+    verify(None, value)
     verify(original_version, "before")
 
 
