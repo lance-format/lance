@@ -685,7 +685,8 @@ impl FtsQueryNode for MultiMatchQuery {
 /// node and is scored once over the blended statistics.
 ///
 /// Per-column weights follow Lucene's `CombinedFieldQuery`; see
-/// [`Self::try_with_boosts`] for the accepted range.
+/// [`Self::try_with_boosts`] for the accepted range. To multiply the final
+/// blended score, use [`Self::try_with_boost`].
 ///
 /// Each column is stored together with its weight and every field is private, so
 /// the pairing cannot go out of sync: [`Self::try_new`] and
@@ -699,8 +700,36 @@ pub struct CombinedFieldsQuery {
     weighted_columns: Vec<(String, f32)>,
     /// The query string, tokenized once and matched against every target column.
     terms: String,
-    /// How to combine terms: `And` (all terms must match) or `Or` (default).
-    operator: Operator,
+    scoring: CombinedFieldsScoring,
+}
+
+/// Term matching and final score scaling for a BM25F scan.
+/// Passing an [`Operator`] alone uses the default multiplier of one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CombinedFieldsScoring {
+    pub(crate) operator: Operator,
+    pub(crate) boost: f32,
+}
+
+impl From<Operator> for CombinedFieldsScoring {
+    fn from(operator: Operator) -> Self {
+        Self {
+            operator,
+            boost: 1.0,
+        }
+    }
+}
+
+impl From<&CombinedFieldsQuery> for CombinedFieldsScoring {
+    fn from(query: &CombinedFieldsQuery) -> Self {
+        query.scoring
+    }
+}
+
+impl CombinedFieldsScoring {
+    pub(crate) fn scale_score(self, score: f32) -> Result<f32> {
+        super::compound::checked_score(score * self.boost, "CombinedFieldsQuery boost")
+    }
 }
 
 impl CombinedFieldsQuery {
@@ -745,7 +774,7 @@ impl CombinedFieldsQuery {
                 .map(|column| (column, Self::MIN_BOOST))
                 .collect(),
             terms,
-            operator: Operator::Or,
+            scoring: Operator::Or.into(),
         })
     }
 
@@ -783,9 +812,34 @@ impl CombinedFieldsQuery {
         Ok(self)
     }
 
+    /// Multiply the final BM25F score by a finite, non-negative factor.
+    /// Zero preserves matching rows with a score of zero. The default is one.
+    /// JSON stores this multiplier as `query_boost` and per-column weights as `boost`.
+    ///
+    /// ```
+    /// # use lance_index::scalar::inverted::query::CombinedFieldsQuery;
+    /// let query = CombinedFieldsQuery::try_new("mysql".into(), vec!["title".into(), "body".into()])?
+    ///     .try_with_boost(3.0)?;
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn try_with_boost(mut self, boost: f32) -> Result<Self> {
+        if !boost.is_finite() || boost < 0.0 {
+            return Err(Error::invalid_input(format!(
+                "CombinedFieldsQuery boost must be finite and non-negative, got {boost}"
+            )));
+        }
+        self.scoring.boost = if boost == 0.0 { 0.0 } else { boost };
+        Ok(self)
+    }
+
+    /// The multiplier applied after blending and scoring the fields.
+    pub fn boost(&self) -> f32 {
+        self.scoring.boost
+    }
+
     /// Set the operator used to combine terms.
     pub fn with_operator(mut self, operator: Operator) -> Self {
-        self.operator = operator;
+        self.scoring.operator = operator;
         self
     }
 
@@ -796,7 +850,7 @@ impl CombinedFieldsQuery {
 
     /// How the query terms are combined.
     pub fn operator(&self) -> Operator {
-        self.operator
+        self.scoring.operator
     }
 
     /// The target columns in query order.
@@ -823,7 +877,8 @@ impl Serialize for CombinedFieldsQuery {
     where
         S: serde::Serializer,
     {
-        let mut map = serializer.serialize_map(Some(4))?;
+        let has_boost = self.boost() != 1.0;
+        let mut map = serializer.serialize_map(Some(4 + usize::from(has_boost)))?;
         map.serialize_entry("query", &self.terms)?;
         map.serialize_entry("columns", &self.column_names().collect::<Vec<_>>())?;
         map.serialize_entry(
@@ -833,7 +888,10 @@ impl Serialize for CombinedFieldsQuery {
                 .map(|(_, weight)| weight)
                 .collect::<Vec<_>>(),
         )?;
-        map.serialize_entry("operator", &self.operator)?;
+        map.serialize_entry("operator", &self.operator())?;
+        if has_boost {
+            map.serialize_entry("query_boost", &self.boost())?;
+        }
         map.end()
     }
 }
@@ -848,6 +906,8 @@ impl<'de> Deserialize<'de> for CombinedFieldsQuery {
             query: String,
             columns: Vec<String>,
             boost: Option<Vec<f32>>,
+            #[serde(default = "MatchQuery::default_boost")]
+            query_boost: f32,
             #[serde(default)]
             operator: Operator,
         }
@@ -860,7 +920,10 @@ impl<'de> Deserialize<'de> for CombinedFieldsQuery {
                 .map_err(serde::de::Error::custom)?,
             None => query,
         };
-        Ok(query.with_operator(data.operator))
+        query
+            .with_operator(data.operator)
+            .try_with_boost(data.query_boost)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -1792,6 +1855,12 @@ mod tests {
 
         let deserialized: CombinedFieldsQuery = serde_json::from_value(serialized).unwrap();
         assert_eq!(deserialized, query);
+        assert_eq!(deserialized.boost(), 1.0);
+
+        let query = query.try_with_boost(0.5).unwrap();
+        let serialized = serde_json::to_value(&query).unwrap();
+        assert_eq!(serialized["boost"], json!([2.0, 1.0]));
+        assert_eq!(serialized["query_boost"], json!(0.5));
 
         // Round-trips as a wrapped FtsQuery variant under the "combined_fields" tag.
         let wrapped = FtsQuery::CombinedFields(query);
@@ -1949,6 +2018,21 @@ mod tests {
         )
         .unwrap();
 
+        for boost in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_invalid_input(
+                query.clone().try_with_boost(boost),
+                "finite and non-negative",
+            );
+        }
+        assert_eq!(
+            query
+                .clone()
+                .try_with_boost(-0.0)
+                .unwrap()
+                .boost()
+                .to_bits(),
+            0
+        );
         // A boost count that does not match the column count is rejected in both
         // directions, and the message names both lengths.
         assert_invalid_input(

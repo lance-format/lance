@@ -11,7 +11,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array};
+use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::Field;
 use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
@@ -204,9 +204,8 @@ pub struct Query {
     /// 0.1 and 0.25 select profiles targeting 80% and 90% mean partition-routing
     /// recall; 0.5 retains Auto's nominal 95% target. These are empirical targets,
     /// not per-query guarantees or end-to-end Recall@k guarantees. Intermediate
-    /// budgets interpolate geometrically between these anchors. Hamming and
-    /// larger k interpolate around their existing Auto budget without calibrated
-    /// targets. Later candidate-count expansion is unchanged.
+    /// budgets interpolate geometrically between these anchors. Larger k extrapolates
+    /// float-metric probe budgets. Hamming uses its legacy heuristic. Later candidate-count expansion is unchanged.
     /// Caller options are resolved by [`ProbeParams`] before execution: an explicit
     /// effort ignores fixed `nprobes`, while explicit minimum/maximum bounds remain.
     /// This does not control quantization accuracy, HNSW ef, or refinement.
@@ -808,6 +807,21 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     ///
     /// Return `None` if this handle does not expose an IVF layout.
     fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
+    /// Return exact encoded payload bytes in IVF partition order.
+    ///
+    /// Returns `None` if the layout cannot attribute all payload ranges to
+    /// individual partitions. File-wide metadata is excluded.
+    fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
+    /// Stream stored IVF row IDs in the query handle's row-ID domain.
+    ///
+    /// Returns `None` if the index cannot enumerate its stored membership.
+    async fn ivf_row_ids(&self) -> Result<Option<stream::BoxStream<'static, Result<UInt64Array>>>> {
         Ok(None)
     }
 

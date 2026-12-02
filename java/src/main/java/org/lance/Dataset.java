@@ -44,6 +44,7 @@ import org.lance.memwal.ShardWriterConfig;
 import org.lance.merge.MergeInsertAnalysis;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.MergeInsertResult;
+import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.namespace.LanceNamespace;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
@@ -779,6 +780,31 @@ public class Dataset implements Closeable {
   }
 
   /**
+   * Commit a prepared merge insert and return a new dataset at the committed version.
+   *
+   * @param result the result of {@link #mergeInsertUncommitted}
+   * @return the committed dataset
+   */
+  public Dataset commitTransaction(UncommittedMergeInsertResult result) {
+    return commitTransaction(result, false, true);
+  }
+
+  /**
+   * Commit a prepared merge insert with the options of {@link #commitTransaction(Transaction,
+   * boolean, boolean)}.
+   *
+   * @param result the result of {@link #mergeInsertUncommitted}
+   * @param detached whether to commit outside the main dataset lineage
+   * @param enableV2ManifestPaths whether to use v2 manifest paths when creating a dataset
+   * @return the committed dataset
+   */
+  public Dataset commitTransaction(
+      UncommittedMergeInsertResult result, boolean detached, boolean enableV2ManifestPaths) {
+    Preconditions.checkNotNull(result, "Merge insert result must not be null");
+    return commitTransaction(result.transaction(), detached, enableV2ManifestPaths);
+  }
+
+  /**
    * Drop a Dataset, deleting everything under {@code path} recursively.
    *
    * <p>To limit the damage a mistyped or misconfigured path can do, {@code path} must be a dataset
@@ -816,6 +842,39 @@ public class Dataset implements Closeable {
   private native void nativeMigrateManifestPathsV2();
 
   /**
+   * Register additional base paths on this dataset.
+   *
+   * <p>The base paths are added to the manifest in a new version and can be targeted by later
+   * writes through {@link WriteParams.Builder#withTargetBases(List)}. See {@link #getBasePaths()}
+   * for the registered bases.
+   *
+   * @param newBases the base paths to register
+   * @throws IllegalArgumentException if {@code newBases} is null or the dataset is closed
+   */
+  public void addBases(List<BasePath> newBases) {
+    addBases(newBases, null);
+  }
+
+  /**
+   * Register additional base paths on this dataset.
+   *
+   * @param newBases the base paths to register
+   * @param transactionProperties optional key-value pairs recorded on the transaction, may be null
+   * @throws IllegalArgumentException if {@code newBases} is null or the dataset is closed
+   * @see #addBases(List)
+   */
+  public void addBases(List<BasePath> newBases, Map<String, String> transactionProperties) {
+    Preconditions.checkArgument(newBases != null, "newBases can not be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeAddBases(newBases, Optional.ofNullable(transactionProperties));
+    }
+  }
+
+  private native void nativeAddBases(
+      List<BasePath> newBases, Optional<Map<String, String>> transactionProperties);
+
+  /**
    * Enable stable row IDs on an existing dataset.
    *
    * <p>Passing {@code enableStableRowIds} to a later write does not migrate an existing dataset;
@@ -849,6 +908,35 @@ public class Dataset implements Closeable {
   }
 
   private native void nativeMigrateToStableRowIds();
+
+  /**
+   * Stop reusing field IDs in this dataset.
+   *
+   * <p>By default, the highest field ID can be reused after its column is dropped. The migration
+   * records the largest currently referenced field ID as a persistent high-water mark. Later schema
+   * changes assign new IDs above this mark and advance it as needed.
+   *
+   * <p>Activation commits a new version and updates this dataset handle. The migration is one-way
+   * and idempotent.
+   *
+   * <p>WARNING: before running this, make sure every client that writes to the dataset enforces
+   * writer feature flags. A client that ignores them may discard the high-water mark and reuse
+   * field IDs.
+   *
+   * <pre>{@code
+   * try (Dataset dataset = Dataset.open(path)) {
+   *   dataset.migrateToNonReusableFieldIds();
+   * }
+   * }</pre>
+   */
+  public void migrateToNonReusableFieldIds() {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeMigrateToNonReusableFieldIds();
+    }
+  }
+
+  private native void nativeMigrateToNonReusableFieldIds();
 
   /**
    * Add columns to the dataset.
@@ -1362,6 +1450,12 @@ public class Dataset implements Closeable {
   private void initializeSession() {
     session = Session.fromHandle(nativeGetSessionHandle());
     ownsSession = true;
+  }
+
+  private Dataset initializeIndependentDataset(Dataset result) {
+    result.initializeDerivedAllocator(this, true);
+    result.initializeSession();
+    return result;
   }
 
   /**
@@ -2891,6 +2985,36 @@ public class Dataset implements Closeable {
       MergeInsertParams mergeInsert, long arrowStreamMemoryAddress);
 
   /**
+   * Execute a merge insert and prepare its transaction for a later commit.
+   *
+   * <p>Preparation consumes the source stream and may write data and deletion files. The prepared
+   * transaction publishes a new version when committed. Use the returned transaction with {@link
+   * CommitBuilder#execute(Transaction)} or {@link #commitTransaction(Transaction)} to retain the
+   * row information needed for conflict resolution. In case of a conflict, prepare again against
+   * the latest version with a new source stream.
+   *
+   * <pre>{@code
+   * try (UncommittedMergeInsertResult result = dataset.mergeInsertUncommitted(params, source);
+   *     Dataset committed = dataset.commitTransaction(result.transaction())) {
+   *   // Read the committed dataset.
+   * }
+   * }</pre>
+   *
+   * @param mergeInsert merge insert options
+   * @param source source data, consumed by this call
+   * @return the prepared transaction and execution statistics
+   */
+  public UncommittedMergeInsertResult mergeInsertUncommitted(
+      MergeInsertParams mergeInsert, ArrowArrayStream source) {
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      return nativeMergeInsertUncommitted(mergeInsert, source.memoryAddress());
+    }
+  }
+
+  private native UncommittedMergeInsertResult nativeMergeInsertUncommitted(
+      MergeInsertParams mergeInsert, long arrowStreamMemoryAddress);
+
+  /**
    * Analyze one streaming merge without committing a dataset version.
    *
    * <p>The stream has no materialized statistics and is consumed once. Analysis can write temporary
@@ -3056,6 +3180,46 @@ public class Dataset implements Closeable {
   }
 
   private native Dataset nativeShallowClone(
+      String targetPath, Ref ref, Optional<Map<String, String>> storageOptions);
+
+  /**
+   * Deep clone the specified version into a new dataset at the target path, using default store
+   * parameters.
+   *
+   * @param targetPath the URI to clone the dataset into
+   * @param ref the referred version of the current dataset
+   * @return a new Dataset instance at the target path
+   * @see #deepClone(String, Ref, Map)
+   */
+  public Dataset deepClone(String targetPath, Ref ref) {
+    return deepClone(targetPath, ref, null);
+  }
+
+  /**
+   * Deep clone the specified version into a new dataset at the target path.
+   *
+   * <p>Unlike {@link #shallowClone(String, Ref, Map)}, this copies the data files, so the new
+   * dataset does not depend on the source. The target can live in a different object store. Other
+   * reads on this handle can continue during the copy. The returned handle can be used after the
+   * source is closed.
+   *
+   * @param targetPath the URI to clone the dataset into
+   * @param ref the referred version of the current dataset
+   * @param storageOptions Optional object store options for the destination dataset; empty uses
+   *     default store parameters
+   * @return a new Dataset instance at the target path
+   */
+  public Dataset deepClone(String targetPath, Ref ref, Map<String, String> storageOptions) {
+    Preconditions.checkArgument(targetPath != null, "Target path can not be null");
+    Preconditions.checkArgument(ref != null, "ref can not be null");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return initializeIndependentDataset(
+          nativeDeepClone(targetPath, ref, Optional.ofNullable(storageOptions)));
+    }
+  }
+
+  private native Dataset nativeDeepClone(
       String targetPath, Ref ref, Optional<Map<String, String>> storageOptions);
 
   /**

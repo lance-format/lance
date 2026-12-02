@@ -21,6 +21,8 @@ use futures::{StreamExt, TryFutureExt};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
+use lance_index::vector::kmeans::KMeansAlgorithm;
+use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
 use pyo3::exceptions::{PyAttributeError, PyStopIteration, PyTypeError};
@@ -34,6 +36,7 @@ use pyo3::{
     pyclass,
     types::{IntoPyDict, PyDict},
 };
+use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
@@ -89,8 +92,8 @@ use crate::file::object_store_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
 use crate::indices::{
-    PyIndexConfig, PyIndexDescription, PyIndexScanStatistics, extract_index_segments,
-    parse_index_segment_ids,
+    PyIndexConfig, PyIndexDescription, PyIndexScanStatistics, PyIndexTermStatistics,
+    extract_index_segments, parse_index_segment_ids,
 };
 use crate::namespace::extract_namespace_arc;
 use crate::rt;
@@ -549,6 +552,13 @@ fn tag_to_py(py: Python<'_>, tag: TagContents) -> PyResult<Py<PyAny>> {
     dict.into_py_any(py)
 }
 
+fn tag_update_result(result: lance::Result<()>) -> PyResult<()> {
+    match result {
+        Err(err @ Error::RefConflict { .. }) => Err(PyValueError::new_err(err.to_string())),
+        result => result.infer_error(),
+    }
+}
+
 fn file_reader_options_from_read_params(
     read_params: Option<&Bound<PyDict>>,
 ) -> Option<FileReaderOptions> {
@@ -582,7 +592,36 @@ fn file_reader_options_from_read_params(
 /// Exact values become Python scalars. ``as_py()`` truncates ``time64[ns]`` to
 /// microseconds, and a truncated maximum can sit below every live value. Keep
 /// the PyArrow scalar when the conversion does not round-trip.
-fn scalar_value_to_py(py: Python<'_>, value: ScalarValue) -> PyResult<Py<PyAny>> {
+fn index_scan_options(
+    include_segment_stats: bool,
+    resolve_data_file_sizes: bool,
+    include_scalar_stats: bool,
+    include_fts_stats: bool,
+    include_hnsw_stats: bool,
+    include_partition_bytes: bool,
+    include_coverage_gaps: bool,
+) -> IndexScanStatisticsOptions {
+    IndexScanStatisticsOptions::default()
+        .with_segment_stats(include_segment_stats)
+        .with_data_file_size_resolution(resolve_data_file_sizes)
+        .with_scalar_stats(include_scalar_stats)
+        .with_fts_stats(include_fts_stats)
+        .with_hnsw_stats(include_hnsw_stats)
+        .with_partition_bytes(include_partition_bytes)
+        .with_coverage_gaps(include_coverage_gaps)
+}
+
+fn scan_statistics_error<T>(result: lance::Result<T>) -> PyResult<T> {
+    match result {
+        Err(lance::Error::IndexNotFound { identity, .. }) => {
+            let name = identity.strip_prefix("name=").unwrap_or(&identity);
+            Err(PyKeyError::new_err(format!("Index \"{name}\" not found")))
+        }
+        result => result.infer_error(),
+    }
+}
+
+pub(crate) fn scalar_value_to_py(py: Python<'_>, value: ScalarValue) -> PyResult<Py<PyAny>> {
     if value.is_null() {
         return Ok(py.None());
     }
@@ -760,7 +799,7 @@ impl Dataset {
 
         match dataset {
             Ok(ds) => Ok(Self {
-                uri,
+                uri: ds.uri().to_string(),
                 ds: Arc::new(ds),
             }),
             Err(err) => Err(PyValueError::new_err(err.to_string())),
@@ -939,20 +978,72 @@ impl Dataset {
         self.ds.manifest().uses_stable_row_ids()
     }
 
-    #[pyo3(signature = (index_name, *, include_segment_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (index_name, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false, include_partition_bytes = false, include_coverage_gaps = false))]
     fn index_scan_statistics(
         &self,
         index_name: &str,
         include_segment_stats: bool,
+        resolve_data_file_sizes: bool,
+        include_scalar_stats: bool,
+        include_fts_stats: bool,
+        include_hnsw_stats: bool,
+        include_partition_bytes: bool,
+        include_coverage_gaps: bool,
     ) -> PyResult<PyIndexScanStatistics> {
-        let options =
-            IndexScanStatisticsOptions::default().with_segment_stats(include_segment_stats);
-        match rt().block_on(None, self.ds.index_scan_statistics(index_name, options))? {
-            Err(lance::Error::IndexNotFound { .. }) => Err(PyKeyError::new_err(format!(
-                "Index \"{index_name}\" not found"
-            ))),
-            result => result.map(Into::into).infer_error(),
-        }
+        let options = index_scan_options(
+            include_segment_stats,
+            resolve_data_file_sizes,
+            include_scalar_stats,
+            include_fts_stats,
+            include_hnsw_stats,
+            include_partition_bytes,
+            include_coverage_gaps,
+        );
+        scan_statistics_error(
+            rt().block_on(None, self.ds.index_scan_statistics(index_name, options))?,
+        )
+        .map(Into::into)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (index_names, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false, include_partition_bytes = false, include_coverage_gaps = false))]
+    fn index_scan_statistics_many(
+        &self,
+        index_names: Vec<String>,
+        include_segment_stats: bool,
+        resolve_data_file_sizes: bool,
+        include_scalar_stats: bool,
+        include_fts_stats: bool,
+        include_hnsw_stats: bool,
+        include_partition_bytes: bool,
+        include_coverage_gaps: bool,
+    ) -> PyResult<Vec<PyIndexScanStatistics>> {
+        let options = index_scan_options(
+            include_segment_stats,
+            resolve_data_file_sizes,
+            include_scalar_stats,
+            include_fts_stats,
+            include_hnsw_stats,
+            include_partition_bytes,
+            include_coverage_gaps,
+        );
+        scan_statistics_error(rt().block_on(
+            None,
+            self.ds.index_scan_statistics_many(&index_names, options),
+        )?)
+        .map(|results| results.into_iter().map(Into::into).collect())
+    }
+
+    fn index_term_statistics(
+        &self,
+        index_name: &str,
+        terms: Vec<String>,
+    ) -> PyResult<Vec<PyIndexTermStatistics>> {
+        scan_statistics_error(
+            rt().block_on(None, self.ds.index_term_statistics(index_name, &terms))?,
+        )
+        .map(|results| results.into_iter().map(Into::into).collect())
     }
 
     /// Get index statistics
@@ -1043,7 +1134,7 @@ impl Dataset {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(columns=None, columns_with_transform=None, filter=None, search_filter=None, prefilter=None, limit=None, offset=None, nearest=None, batch_size=None, batch_size_bytes=None, io_buffer_size=None, batch_readahead=None, fragment_readahead=None, scan_in_order=None, fragments=None, index_segments=None, with_row_id=None, with_row_address=None, use_stats=None, substrait_filter=None, fast_search=None, full_text_query=None, late_materialization=None, blob_handling=None, use_scalar_index=None, ignored_scalar_indices=None, include_deleted_rows=None, scan_stats_callback=None, strict_batch_size=None, order_by=None, disable_scoring_autoprojection=None, substrait_aggregate=None, row_addr_allowlist=None, row_addr_blocklist=None, minhash_query=None))]
+    #[pyo3(signature=(columns=None, columns_with_transform=None, filter=None, search_filter=None, prefilter=None, limit=None, offset=None, nearest=None, batch_size=None, batch_size_bytes=None, io_buffer_size=None, batch_readahead=None, fragment_readahead=None, scan_in_order=None, fragments=None, index_segments=None, with_row_id=None, with_row_address=None, use_stats=None, substrait_filter=None, fast_search=None, full_text_query=None, late_materialization=None, blob_handling=None, use_scalar_index=None, ignored_scalar_indices=None, include_deleted_rows=None, scan_stats_callback=None, strict_batch_size=None, order_by=None, disable_scoring_autoprojection=None, substrait_aggregate=None, row_addr_allowlist=None, row_addr_blocklist=None, minhash_query=None, ordered_results=None))]
     fn scanner(
         self_: PyRef<'_, Self>,
         columns: Option<Vec<String>>,
@@ -1081,8 +1172,12 @@ impl Dataset {
         row_addr_allowlist: Option<Vec<u8>>,
         row_addr_blocklist: Option<Vec<u8>>,
         minhash_query: Option<&Bound<PyDict>>,
+        ordered_results: Option<bool>,
     ) -> PyResult<Scanner> {
         let mut scanner: LanceScanner = self_.ds.scan();
+        if let Some(ordered) = ordered_results {
+            scanner.ordered_results(ordered);
+        }
 
         if with_row_id.unwrap_or(false) {
             scanner.with_row_id();
@@ -2423,8 +2518,9 @@ impl Dataset {
         let new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.tags().delete(tag.as_str()))?
             .map_err(|err| match err {
-                lance::Error::NotFound { .. } => PyValueError::new_err(err.to_string()),
-                lance::Error::RefNotFound { .. } => PyValueError::new_err(err.to_string()),
+                Error::NotFound { .. } | Error::RefNotFound { .. } | Error::RefConflict { .. } => {
+                    PyValueError::new_err(err.to_string())
+                }
                 _ => PyIOError::new_err(err.to_string()),
             })?;
         Ok(())
@@ -2432,21 +2528,17 @@ impl Dataset {
 
     fn update_tag(&self, tag: String, reference: Option<Bound<PyAny>>) -> PyResult<()> {
         let reference = self.transform_ref(reference)?;
-        rt().block_on(
+        tag_update_result(rt().block_on(
             None,
             self.ds.as_ref().tags().update(tag.as_str(), reference),
-        )?
-        .infer_error()?;
-        Ok(())
+        )?)
     }
 
     fn replace_tag_metadata(&self, tag: String, metadata: HashMap<String, String>) -> PyResult<()> {
-        rt().block_on(
+        tag_update_result(rt().block_on(
             None,
             self.ds.as_ref().tags().replace_metadata(&tag, metadata),
-        )?
-        .infer_error()?;
-        Ok(())
+        )?)
     }
 
     /// Check out the latest version of the current branch
@@ -2980,8 +3072,22 @@ impl Dataset {
         self.ds.count_fragments()
     }
 
-    fn fragment_ids(&self) -> crate::bitmap::PyBitmap {
-        crate::bitmap::PyBitmap(self.ds.fragment_bitmap().clone())
+    #[pyo3(signature = (filter=None))]
+    fn fragment_ids(&self, filter: Option<&Bound<'_, PyAny>>) -> PyResult<crate::bitmap::PyBitmap> {
+        let Some(filter) = filter else {
+            return Ok(crate::bitmap::PyBitmap(self.ds.fragment_bitmap().clone()));
+        };
+        let filter = if let Ok(sql) = filter.cast::<PyString>() {
+            ExprFilter::Sql(sql.to_str()?.to_owned())
+        } else if let Ok(bytes) = filter.cast::<PyBytes>() {
+            ExprFilter::Substrait(bytes.as_bytes().to_vec())
+        } else {
+            return Err(PyTypeError::new_err("filter must be a string or bytes"));
+        };
+        let candidates = rt()
+            .block_on(None, self.ds.candidate_fragment_ids(filter))?
+            .infer_error()?;
+        Ok(crate::bitmap::PyBitmap::new(candidates))
     }
 
     fn num_small_files(&self, max_rows_per_group: usize) -> PyResult<usize> {
@@ -3027,14 +3133,23 @@ impl Dataset {
         batch.to_pyarrow(py)
     }
 
-    fn get_fragments(self_: PyRef<'_, Self>) -> PyResult<Vec<FileFragment>> {
-        let core_fragments = self_.ds.get_fragments();
-
-        let fragments: Vec<FileFragment> = core_fragments
-            .iter()
-            .map(|f| FileFragment::new(f.clone()))
-            .collect::<Vec<_>>();
-        Ok(fragments)
+    #[pyo3(signature = (filter=None))]
+    fn get_fragments(&self, filter: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<FileFragment>> {
+        let candidates = filter
+            .map(|filter| self.fragment_ids(Some(filter)))
+            .transpose()?;
+        Ok(self
+            .ds
+            .iter_fragments()
+            .filter(|fragment| {
+                candidates
+                    .as_ref()
+                    .is_none_or(|ids| ids.0.contains(fragment.id as u32))
+            })
+            .map(|fragment| {
+                FileFragment::new(LanceFileFragment::new(self.ds.clone(), fragment.clone()))
+            })
+            .collect())
     }
 
     fn get_fragment(self_: PyRef<'_, Self>, fragment_id: usize) -> PyResult<Option<FileFragment>> {
@@ -3405,6 +3520,14 @@ impl Dataset {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.migrate_to_stable_row_ids())?
             .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    fn migrate_to_non_reusable_field_ids(&mut self) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.migrate_to_non_reusable_field_ids())?
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4365,7 +4488,7 @@ impl IndexProgressEventType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct IndexProgressEvent {
     event: IndexProgressEventType,
     stage: String,
@@ -4373,6 +4496,9 @@ struct IndexProgressEvent {
     total: Option<u64>,
     unit: String,
     memory: Option<MemorySnapshot>,
+    /// Signaled once the callback has returned without raising, for a producer
+    /// that must not continue before then.
+    ack: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -4386,6 +4512,9 @@ struct ActiveIndexProgressStage {
 #[derive(Debug)]
 struct PyIndexBuildProgress {
     sender: SyncSender<IndexProgressEvent>,
+    /// Wakes the dispatching thread, which otherwise drains the queue only
+    /// every `SIGNAL_CHECK_INTERVAL`.
+    wake: Notify,
     active_stage: Mutex<ActiveIndexProgressStage>,
 }
 
@@ -4393,6 +4522,7 @@ impl PyIndexBuildProgress {
     fn new(sender: SyncSender<IndexProgressEvent>) -> Self {
         Self {
             sender,
+            wake: Notify::new(),
             active_stage: Mutex::new(ActiveIndexProgressStage::default()),
         }
     }
@@ -4455,6 +4585,10 @@ impl IndexBuildProgress for PyIndexBuildProgress {
             };
         }
 
+        // Waiting for the callback means a callback that raises aborts the
+        // build at this stage, before it can finish or commit, however fast
+        // the remaining work would be.
+        let (ack, acked) = oneshot::channel();
         self.send_event(IndexProgressEvent {
             event: IndexProgressEventType::Start,
             stage: stage.to_string(),
@@ -4462,6 +4596,13 @@ impl IndexBuildProgress for PyIndexBuildProgress {
             total,
             unit: unit.to_string(),
             memory,
+            ack: Some(ack),
+        })?;
+        self.wake.notify_one();
+        acked.await.map_err(|_| {
+            Error::invalid_input(format!(
+                "Index progress callback did not acknowledge the start of stage '{stage}'"
+            ))
         })
     }
 
@@ -4484,6 +4625,7 @@ impl IndexBuildProgress for PyIndexBuildProgress {
                 total: active_stage.total,
                 unit: active_stage.unit.clone(),
                 memory,
+                ack: None,
             }
         };
 
@@ -4508,6 +4650,7 @@ impl IndexBuildProgress for PyIndexBuildProgress {
                 total,
                 unit,
                 memory,
+                ack: None,
             }
         };
 
@@ -4540,8 +4683,11 @@ impl IndexProgressDispatcher {
     }
 
     fn drain(&mut self) -> PyResult<()> {
-        while let Ok(event) = self.receiver.try_recv() {
+        while let Ok(mut event) = self.receiver.try_recv() {
             let is_complete = event.event == IndexProgressEventType::Complete;
+            // Dropped unsent when the callback raises, which fails the waiting
+            // producer instead of releasing it.
+            let ack = event.ack.take();
             if let Err(err) = self.dispatch(event) {
                 if is_complete {
                     // Complete events are purely informational — the stage's work
@@ -4554,6 +4700,9 @@ impl IndexProgressDispatcher {
                 } else {
                     return Err(err);
                 }
+            } else if let Some(ack) = ack {
+                // A closed ack means the producer was dropped and waits no more.
+                ack.send(()).ok();
             }
         }
         Ok(())
@@ -4636,8 +4785,8 @@ impl Dataset {
             })?;
 
         Ok(Self {
+            uri: ds.uri().to_string(),
             ds: Arc::new(ds),
-            uri: self.uri.clone(),
         })
     }
 
@@ -4740,7 +4889,9 @@ impl Dataset {
         F::Output: Send,
     {
         if let Some(progress_handler) = progress_handler {
-            rt().block_on_pumping(None, future, || progress_handler.dispatcher.drain())
+            rt().block_on_pumping(None, future, &progress_handler.progress.wake, || {
+                progress_handler.dispatcher.drain()
+            })
         } else {
             rt().block_on(None, future)
         }
@@ -4812,6 +4963,20 @@ fn prepare_vector_index_params(
         }
         if let Some(streaming_refine_passes) = kwargs.get_item("streaming_refine_passes")? {
             ivf_params.streaming_refine_passes = streaming_refine_passes.extract()?;
+        }
+        if let Some(kmeans_algorithm) = kwargs.get_item("kmeans_algorithm")? {
+            let kmeans_algorithm: String = kmeans_algorithm.extract()?;
+            let kmeans_algorithm = match kmeans_algorithm.to_lowercase().as_str() {
+                "emeans" => KMeansAlgorithm::EMeans(EMeansParams::default()),
+                "lloyd" => KMeansAlgorithm::Lloyd,
+                _ => {
+                    return Err(PyValueError::new_err(format!(
+                        "kmeans_algorithm must be 'emeans' or 'lloyd', got '{kmeans_algorithm}'"
+                    )));
+                }
+            };
+            ivf_params.kmeans_algorithm = kmeans_algorithm.clone();
+            pq_params.kmeans_algorithm = kmeans_algorithm;
         }
 
         // Parse IVF params
@@ -5008,13 +5173,64 @@ fn prepare_vector_index_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::types::PyDictMethods;
+    use std::ffi::CStr;
+    use std::time::Instant;
 
-    #[tokio::test]
-    async fn test_index_progress_queue_preserves_snapshots() {
-        let (sender, receiver) = mpsc::sync_channel(16);
-        let progress = PyIndexBuildProgress::new(sender);
-        assert!(progress.wants_memory_snapshots());
+    use pyo3::exceptions::PyRuntimeError;
+    use pyo3::types::{PyCFunction, PyDictMethods};
+
+    use crate::executor::SIGNAL_CHECK_INTERVAL;
+
+    /// Builds a handler that passes `callback` each event as converted by the
+    /// `progress_cls` expression, with memory readings converted to tuples.
+    fn progress_handler(callback: Bound<'_, PyAny>, progress_cls: &CStr) -> IndexProgressHandler {
+        let py = callback.py();
+        let eval = |expr| py.eval(expr, None, None).unwrap().unbind();
+        let (sender, receiver) = mpsc::sync_channel(INDEX_PROGRESS_QUEUE_SIZE);
+        IndexProgressHandler {
+            progress: Arc::new(PyIndexBuildProgress::new(sender)),
+            dispatcher: IndexProgressDispatcher {
+                callback: callback.unbind(),
+                index_progress_cls: eval(progress_cls),
+                // Constructors require all fields, including absent readings. The
+                // dispatcher must convert the payload, never read process memory.
+                memory_snapshot_cls: eval(
+                    c"lambda rss, cgroup, limit, peak: (rss, cgroup, limit, peak)",
+                ),
+                receiver,
+            },
+        }
+    }
+
+    /// Builds a progress handler whose callback records each event as an
+    /// `event:stage` tag and raises on `fail_on_tag`.
+    fn recording_progress_handler(
+        fail_on_tag: Option<&'static str>,
+    ) -> (IndexProgressHandler, Arc<Mutex<Vec<String>>>) {
+        Python::initialize();
+        let tags = Arc::new(Mutex::new(Vec::new()));
+        let recorded = tags.clone();
+        let handler = Python::attach(|py| {
+            let record = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let tag: String = args.get_item(0)?.extract()?;
+                let fail = fail_on_tag == Some(tag.as_str());
+                recorded.lock().unwrap().push(tag);
+                if fail {
+                    return Err(PyRuntimeError::new_err("progress callback failed"));
+                }
+                Ok(())
+            })
+            .unwrap();
+            progress_handler(
+                record.into_any(),
+                c"lambda event, stage, completed, total, unit, memory: f'{event}:{stage}'",
+            )
+        });
+        (handler, tags)
+    }
+
+    #[test]
+    fn test_index_progress_queue_preserves_snapshots() {
         let snapshots = [
             None,
             Some(MemorySnapshot {
@@ -5030,42 +5246,40 @@ mod tests {
                 peak_bytes: Some(999),
             }),
         ];
-        for memory in snapshots {
-            progress
-                .stage_start_with_memory("shuffle", Some(4), "rows", memory)
-                .await
-                .unwrap();
-            progress
-                .stage_progress_with_memory("shuffle", 2, memory)
-                .await
-                .unwrap();
-            progress
-                .stage_complete_with_memory("shuffle", memory)
-                .await
-                .unwrap();
-        }
-
         Python::initialize();
-        Python::attach(|py| {
+        let (received, mut handler) = Python::attach(|py| {
             let received = PyList::empty(py);
-            // Constructors require all fields, including absent readings. The
-            // dispatcher must convert the payload, never read process memory.
-            let snapshot_cls = py
-                .eval(
-                    c"lambda rss, cgroup, limit, peak: (rss, cgroup, limit, peak)",
-                    None,
-                    None,
-                )
-                .unwrap()
-                .unbind();
-            let progress_cls = py.eval(c"lambda event, stage, completed, total, unit, memory: (event, stage, completed, total, unit, memory)", None, None).unwrap().unbind();
-            let mut dispatcher = IndexProgressDispatcher {
-                callback: received.getattr("append").unwrap().unbind(),
-                index_progress_cls: progress_cls,
-                memory_snapshot_cls: snapshot_cls,
-                receiver,
-            };
-            dispatcher.drain().unwrap();
+            let handler = progress_handler(
+                received.getattr("append").unwrap(),
+                c"lambda event, stage, completed, total, unit, memory: (event, stage, completed, total, unit, memory)",
+            );
+            (received.unbind(), handler)
+        });
+        let progress = handler.progress.clone();
+        assert!(progress.wants_memory_snapshots());
+        // Each start waits for its callback, so events are drained while the
+        // stages run.
+        Dataset::run_index_future(
+            async {
+                for memory in snapshots {
+                    progress
+                        .stage_start_with_memory("shuffle", Some(4), "rows", memory)
+                        .await?;
+                    progress
+                        .stage_progress_with_memory("shuffle", 2, memory)
+                        .await?;
+                    progress
+                        .stage_complete_with_memory("shuffle", memory)
+                        .await?;
+                }
+                Ok::<_, lance::Error>(())
+            },
+            Some(&mut handler),
+        )
+        .unwrap()
+        .unwrap();
+
+        Python::attach(|py| {
             type Readings = (Option<u64>, Option<u64>, Option<u64>, Option<u64>);
             type Event = (
                 String,
@@ -5075,7 +5289,7 @@ mod tests {
                 String,
                 Option<Readings>,
             );
-            let events: Vec<Event> = received.extract().unwrap();
+            let events: Vec<Event> = received.bind(py).extract().unwrap();
             let expected: Vec<Event> = snapshots
                 .into_iter()
                 .flat_map(|memory| {
@@ -5101,6 +5315,81 @@ mod tests {
                 .collect();
             assert_eq!(events, expected);
         });
+    }
+
+    /// The build continues past a stage start only after the callback has
+    /// returned, so a callback that raises on it stops the build there.
+    #[test]
+    fn test_index_progress_start_callback_error_aborts_build() {
+        let (mut handler, tags) = recording_progress_handler(Some("start:train"));
+        let progress = handler.progress.clone();
+        let mut delivered_when_continuing = Vec::new();
+        let result = Dataset::run_index_future(
+            async {
+                for stage in ["load", "train", "write"] {
+                    progress.stage_start(stage, None, "rows").await?;
+                    delivered_when_continuing.push(tags.lock().unwrap().len());
+                }
+                Ok::<_, lance::Error>(())
+            },
+            Some(&mut handler),
+        );
+
+        assert_eq!(delivered_when_continuing, [1]);
+        assert_eq!(*tags.lock().unwrap(), ["start:load", "start:train"]);
+        let err = result.unwrap_err();
+        Python::attach(|py| {
+            assert!(err.is_instance_of::<PyRuntimeError>(py));
+            assert_eq!(err.value(py).to_string(), "progress callback failed");
+        });
+    }
+
+    /// A `progress` event queued in the poll that finishes the build is only
+    /// delivered after it, so a callback raising on it leaves the result as is.
+    #[test]
+    fn test_index_progress_late_callback_error_keeps_result() {
+        for output in [Ok(42), Err("commit failed")] {
+            let (mut handler, tags) = recording_progress_handler(Some("progress:train"));
+            let progress = handler.progress.clone();
+            let result = Dataset::run_index_future(
+                async move {
+                    progress.stage_progress("train", 1).await.unwrap();
+                    output
+                },
+                Some(&mut handler),
+            )
+            .unwrap();
+            assert_eq!(*tags.lock().unwrap(), ["progress:train"]);
+            assert_eq!(result, output);
+        }
+    }
+
+    /// A stage start wakes the dispatcher, so the build does not wait up to
+    /// `SIGNAL_CHECK_INTERVAL` at every stage.
+    #[test]
+    fn test_index_progress_start_wakes_dispatcher() {
+        const STAGES: u32 = 20;
+        let (mut handler, tags) = recording_progress_handler(None);
+        let progress = handler.progress.clone();
+        let started = Instant::now();
+        Dataset::run_index_future(
+            async {
+                for _ in 0..STAGES {
+                    progress.stage_start("stage", None, "rows").await?;
+                }
+                Ok::<_, lance::Error>(())
+            },
+            Some(&mut handler),
+        )
+        .unwrap()
+        .unwrap();
+
+        let elapsed = started.elapsed();
+        assert_eq!(tags.lock().unwrap().len(), STAGES as usize);
+        assert!(
+            elapsed < SIGNAL_CHECK_INTERVAL * STAGES / 2,
+            "{STAGES} stage starts took {elapsed:?}"
+        );
     }
 
     #[test]

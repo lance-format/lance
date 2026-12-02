@@ -245,6 +245,6 @@ impl CompactionTask {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 use tests::rewrite_files;
