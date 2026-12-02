@@ -1899,7 +1899,7 @@ mod tests {
     ) {
         async fn largest_original_batch(dataset: &Dataset) -> usize {
             let mut scan = dataset.scan();
-            scan.project(&["content"]).unwrap();
+            scan.project(&["content"]).unwrap().batch_size(40);
             scan.try_into_stream()
                 .await
                 .unwrap()

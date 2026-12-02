@@ -50,7 +50,7 @@ use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
 use crate::io::exec::column_width;
 use crate::io::exec::knn::QUERY_INDEX_COL;
 use crate::io::exec::utils::{
-    estimated_batching_bytes_per_row, estimated_bytes_per_row, schema_fixes_width,
+    contains_dictionary, estimated_batching_bytes_per_row, schema_fixes_width,
 };
 use crate::{Error, Result};
 
@@ -1631,31 +1631,31 @@ impl Scanner {
             if !self.filter.is_none() {
                 return None;
             }
-            // Reader options are synchronous. A deferred cache read takes the cold path.
-            let measured = column_width::resolve(
-                &self.dataset.table_state.metadata_cache,
-                self.dataset.manifest().version,
-                self.dataset.table_state.manifest_location.e_tag.as_deref(),
-                variable_fields.clone(),
-            )
-            .now_or_never()
-            .unwrap_or_default();
-            // Dictionary values are shared. Keep estimating a cold dictionary by its keys.
-            if variable_fields.any(|field| {
-                !matches!(field.data_type(), DataType::Dictionary(..))
-                    && measured.get(field).is_none()
-            }) {
-                return Some(TARGET_BYTES);
+            // Dictionary values are shared across rows; size them by keys whether cold or warm.
+            let mut measurable_fields = variable_fields
+                .filter(|field| !contains_dictionary(field.data_type()))
+                .peekable();
+            if measurable_fields.peek().is_some() {
+                // Reader options are synchronous. A deferred cache read takes the cold path.
+                let measured = column_width::resolve(
+                    &self.dataset.table_state.metadata_cache,
+                    self.dataset.manifest().version,
+                    self.dataset.table_state.manifest_location.e_tag.as_deref(),
+                    measurable_fields.clone(),
+                )
+                .now_or_never()
+                .unwrap_or_default();
+                if measurable_fields.any(|field| measured.get(field).is_none()) {
+                    return Some(TARGET_BYTES);
+                }
+                measured
+            } else {
+                Default::default()
             }
-            measured
         } else {
             Default::default()
         };
-        let row_width = if measured.is_empty() {
-            estimated_batching_bytes_per_row(&schema, self.dataset.schema())
-        } else {
-            estimated_bytes_per_row(&schema, self.dataset.schema(), &measured)
-        };
+        let row_width = estimated_batching_bytes_per_row(&schema, self.dataset.schema(), &measured);
         // A materialized blob has no reliable width.
         let rows = self.get_batch_size() as f64;
         row_width
@@ -1789,8 +1789,9 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, UInt64Type};
     use arrow_array::{
-        ArrayRef, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int32Array,
-        LargeStringArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt8Array,
+        ArrayRef, DictionaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array,
+        Int32Array, LargeStringArray, ListArray, RecordBatch, RecordBatchIterator, StringArray,
+        UInt8Array,
     };
     use arrow_schema::{Field as ArrowField, Fields};
     use arrow_select::concat::concat_batches;
@@ -1944,6 +1945,74 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await?;
         assert_eq!(sizes, [200, ROWS - 200, 200, ROWS - 200]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_dictionary_keeps_key_width_batching() -> Result<()> {
+        let values = Arc::new(StringArray::from_iter_values(
+            (0..32).map(|i| format!("{i:02}{}", "x".repeat(1 << 20))),
+        ));
+        let keys: Int32Array = (0..512).map(|row| row % 32).collect();
+        let dictionary = DictionaryArray::<Int32Type>::try_new(keys, values)?;
+        let narrow = StringArray::from_iter_values(std::iter::repeat_n("short", 512));
+        let batch = RecordBatch::try_from_iter([
+            ("tag", Arc::new(dictionary) as ArrayRef),
+            ("narrow", Arc::new(narrow) as ArrayRef),
+        ])?;
+        let dir = TempStrDir::default();
+        let written = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                max_rows_per_file: 512,
+                max_rows_per_group: 512,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let ds = DatasetBuilder::from_uri(written.uri())
+            .with_session(written.session())
+            .load()
+            .await?;
+
+        let mut dict_scan = ds.scan();
+        dict_scan.project(&["tag"])?;
+        assert_eq!(dict_scan.automatic_batch_size_bytes(), None);
+        let cold_counts = dict_scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(cold_counts, [512]);
+        assert_eq!(dict_scan.automatic_batch_size_bytes(), None);
+        let warm_counts = dict_scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(warm_counts, [512]);
+
+        let mut narrow_scan = ds.scan();
+        narrow_scan.project(&["narrow"])?;
+        assert_eq!(narrow_scan.automatic_batch_size_bytes(), Some(16 << 20));
+        assert_eq!(narrow_scan.try_into_batch().await?.num_rows(), 512);
+        assert_eq!(narrow_scan.automatic_batch_size_bytes(), None);
+
+        // A mixed projection with cached dictionary and narrow string widths still uses keys.
+        let mut mixed_scan = ds.scan();
+        mixed_scan.project(&["tag", "narrow"])?;
+        assert_eq!(mixed_scan.automatic_batch_size_bytes(), None);
+        let mixed_counts = mixed_scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(mixed_counts, [512]);
         Ok(())
     }
 
