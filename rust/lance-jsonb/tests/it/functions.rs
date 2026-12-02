@@ -343,18 +343,29 @@ fn test_select_by_index_union_is_one_pass() {
     assert!(texts("$[5 to 3]".to_string()).is_empty());
     assert!(texts("$[0 to -1]".to_string()).is_empty());
 
-    let repeated = format!("$[{}]", vec!["0"; 500].join(", "));
+    // 500 spread positions across a 10,000-element array: each named once,
+    // stride 20, so the one-pass algorithm reads 500 jentries instead of
+    // 10,000. The old per-member full scan would have read 500 × 10,000.
+    let spread = format!(
+        "$[{}]",
+        (0..500usize)
+            .map(|i| i * 20)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let start = Instant::now();
-    assert_eq!(texts(repeated).len(), 500);
+    assert_eq!(texts(spread).len(), 500);
     let union_elapsed = start.elapsed();
 
     let start = Instant::now();
     assert_eq!(texts("$[*]".to_string()).len(), 10_000);
     let single_pass = start.elapsed();
 
-    // Reading the union once costs a fraction of the pass over the array.
+    // The union reads 500 jentries; the star pass reads 10,000 — a 20:1 ratio.
+    // Allow 10:1 slack for CI noise; even under heavy load the guard should hold.
     assert!(
-        union_elapsed < single_pass * 20,
+        union_elapsed * 2 < single_pass,
         "union {union_elapsed:?} vs one pass {single_pass:?}"
     );
 }
