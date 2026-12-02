@@ -22,6 +22,9 @@ use crate::data::{
 };
 use crate::format::metadata::{self, compressive_encoding::Compression};
 
+#[cfg(feature = "bitpacking")]
+pub(crate) mod bitpacking;
+
 #[derive(Debug)]
 pub(super) struct FixedSizeListLayer {
     pub(super) dimension: u64,

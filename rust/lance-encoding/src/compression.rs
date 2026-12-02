@@ -175,6 +175,12 @@ pub trait CompressionStrategy: Send + Sync + std::fmt::Debug {
         self.create_miniblock_compressor(field, data)
     }
 
+    /// Whether planar pages may consider integer bitpacking for fixed-size lists.
+    /// The default is disabled. An overriding strategy should defer to explicit codecs.
+    fn default_integer_fsl_bitpacking(&self, _field: &Field) -> bool {
+        false
+    }
+
     /// Whether a full-zip page may store the boolean items of a fixed-size list
     /// as one byte each.
     ///
