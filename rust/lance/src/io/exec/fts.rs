@@ -1535,6 +1535,72 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn flat_combined_fields_accepts_utf8_view() {
+        let title = [Some("quick brown fox"), None, Some("bird"), None];
+        let body = [Some("fox"), Some("a different fox"), None, None];
+        let stored = record_batch!(
+            ("title", Utf8, title.to_vec()),
+            ("body", Utf8, body.to_vec())
+        )
+        .unwrap();
+        let schema = stored.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(stored)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["title"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let fragment = dataset.get_fragments()[0].id() as u32;
+        let dataset = Arc::new(dataset);
+        let row_ids = (0..4)
+            .map(|offset| u64::from(RowAddress::new_from_parts(fragment, offset)))
+            .collect::<Vec<_>>();
+        let query = CombinedFieldsQuery::try_new("fox".into(), vec!["title".into(), "body".into()])
+            .unwrap();
+        let search = |batch| {
+            FlatCombinedFieldsExec::try_new(
+                dataset.clone(),
+                query.clone(),
+                FtsSearchParams::default(),
+                memory_input(batch),
+                roaring::RoaringBitmap::from_iter([fragment]),
+                FlatStatsScope::WholeCorpus,
+                PreFilterSource::None,
+            )
+            .unwrap()
+        };
+        let ordinary = record_batch!(
+            (ROW_ID, UInt64, row_ids.clone()),
+            ("title", Utf8, title.to_vec()),
+            ("body", Utf8, body.to_vec())
+        )
+        .unwrap();
+        let view = record_batch!(
+            (ROW_ID, UInt64, row_ids.clone()),
+            ("title", Utf8View, title.to_vec()),
+            ("body", Utf8View, body.to_vec())
+        )
+        .unwrap();
+        let expected = execute_results(&search(ordinary)).await.unwrap();
+        assert_eq!(
+            expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            row_ids[..2],
+        );
+        assert_eq!(execute_results(&search(view)).await.unwrap(), expected);
+    }
+
     // Check the indexed leaf separately: the full scanner's fallback can hide stale
     // postings even when the addresses passed from the leaf to Take are invalid.
     async fn assert_partial_fts_results(
