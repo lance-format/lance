@@ -422,6 +422,10 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     format_version: ConcreteFileVersion,
 
     progress: Arc<dyn IndexBuildProgress>,
+
+    /// Storage batches whose page writes `merge_partitions` may leave pending behind the next
+    /// batch's encodes (see `FileWriter::write_batch_deferred`); 0 writes each batch first.
+    merge_write_pipeline_depth: usize,
 }
 
 type BuildStream = Pin<Box<dyn Stream<Item = Result<Budgeted<PartitionBuildResult>>> + Send>>;
@@ -632,6 +636,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             transpose_codes: true,
             format_version,
             progress: Arc::new(NoopIndexBuildProgress),
+            merge_write_pipeline_depth: 0,
         })
     }
 
@@ -700,6 +705,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             transpose_codes: true,
             format_version,
             progress: Arc::new(NoopIndexBuildProgress),
+            merge_write_pipeline_depth: 0,
         })
     }
 
@@ -933,6 +939,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     pub fn with_progress(&mut self, progress: Arc<dyn IndexBuildProgress>) -> &mut Self {
         self.progress = progress;
+        self
+    }
+
+    /// Let the merge step leave up to `depth` storage batches' page writes pending while the
+    /// next batches are encoded. The default, 0, writes each batch before starting the next.
+    /// A deeper pipeline holds roughly `depth` partitions of encoded pages in memory.
+    pub fn with_merge_write_pipeline_depth(&mut self, depth: usize) -> &mut Self {
+        self.merge_write_pipeline_depth = depth;
         self
     }
 
@@ -1798,7 +1812,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .shuffle_reader
                 .as_ref()
                 .map(|reader| reader.total_loss()),
-            write_pipeline_depth: 0,
+            write_pipeline_depth: self.merge_write_pipeline_depth,
         };
         merge_partitions(ivf, target, layout, build_stream).await
     }
@@ -6420,6 +6434,68 @@ mod tests {
             .await
             .unwrap();
         (start.elapsed(), files[0].size_bytes as usize)
+    }
+
+    /// Deferring the storage file's page writes in `merge_partitions` writes the same page data.
+    /// Nine partitions of about 1 MB each are enough for a page to be emitted before the last one.
+    #[rstest::rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_merge_partitions_deferred_writes_match_inline(
+        #[case] version: ConcreteFileVersion,
+    ) {
+        let mut outputs = Vec::new();
+        // The first two runs are both depth 0: a control for nondeterministic output.
+        for depth in [0_usize, 0, 1, 4, 100] {
+            let dir = lance_core::utils::tempfile::TempStdDir::default();
+            let path = Path::from_filesystem_path(dir.as_ref()).unwrap();
+            run_synthetic_merge(&path, 9, 3_700, 0, 4, depth, version).await;
+            let storage = std::fs::read(dir.as_ref().join(INDEX_AUXILIARY_FILE_NAME)).unwrap();
+            let index = std::fs::read(dir.as_ref().join(INDEX_FILE_NAME)).unwrap();
+            outputs.push((storage, index));
+        }
+        // The global buffers hold the schema metadata in a HashMap, so their byte order varies
+        // from run to run even at depth 0. Compare everything else: the page data before the
+        // first global buffer, and the column metadata, offsets and footer after the global
+        // buffers (the 40-byte footer starts with `column_meta_start`, and its third field
+        // locates the table of global buffer offsets).
+        let comparable = |file: &[u8]| -> (Vec<u8>, usize) {
+            let footer = &file[file.len() - 40..];
+            let column_meta_start = u64::from_le_bytes(footer[..8].try_into().unwrap()) as usize;
+            let global_offsets = u64::from_le_bytes(footer[16..24].try_into().unwrap()) as usize;
+            let first_global =
+                u64::from_le_bytes(file[global_offsets..global_offsets + 8].try_into().unwrap())
+                    as usize;
+            assert!(first_global <= column_meta_start && column_meta_start <= file.len());
+            let mut bytes = file[..first_global].to_vec();
+            bytes.extend_from_slice(&file[column_meta_start..]);
+            (bytes, column_meta_start - first_global)
+        };
+        let (expected, expected_globals_len) = comparable(&outputs[0].0);
+        assert!(
+            expected.len() > 1_000,
+            "page data should hold the written codes"
+        );
+        for (i, output) in outputs.iter().enumerate().skip(1) {
+            let depth = [0_usize, 0, 1, 4, 100][i];
+            let (actual, globals_len) = comparable(&output.0);
+            let first_diff = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            assert!(
+                actual == expected && globals_len == expected_globals_len,
+                "storage file differs at depth {depth} outside the global buffers: lengths {} vs {}, first difference {first_diff:?}",
+                actual.len(),
+                expected.len()
+            );
+            // The index file only carries empty partitions here, so just check its size.
+            assert_eq!(
+                output.1.len(),
+                outputs[0].1.len(),
+                "index file length differs at depth {depth}"
+            );
+        }
     }
 
     /// Benchmark, not a test: `cargo test -p lance --release --lib synthetic_merge -- --ignored
