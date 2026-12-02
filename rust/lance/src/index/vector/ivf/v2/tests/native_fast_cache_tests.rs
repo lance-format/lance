@@ -45,6 +45,8 @@ use crate::index::vector::VectorIndex;
 use crate::session::{ResidentColumnsSetting, Session};
 use crate::{Dataset, DatasetBuilder, Result};
 
+mod resident_fast_cache_contracts;
+
 const CACHE_BYTES: usize = 64 * 1024;
 const DEADLINE: Duration = Duration::from_secs(10);
 

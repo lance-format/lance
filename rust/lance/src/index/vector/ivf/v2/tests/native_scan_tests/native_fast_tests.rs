@@ -2,14 +2,20 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::BinaryHeap;
+use std::iter::repeat_n;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use lance_core::cache::{CacheBackend, CacheCodecImpl};
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, with_compute_concurrency};
 use lance_index::metrics::MetricsCollector;
+use lance_index::vector::bq::planes::{EntryColumns, PlaneBatch};
 use lance_index::vector::graph::{OrderedFloat, OrderedNode};
-use lance_index::vector::storage::{QueryScratch, QueryScratchPool, RabitRawQueryContext};
+use lance_index::vector::storage::{
+    QueryScratch, QueryScratchPool, RabitRawQueryContext, ResidentAttach,
+};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
@@ -18,7 +24,9 @@ use super::super::super::partition_search::{
     self, BatchPartition, PartitionSearchRequest, PartitionSearchSource, PreparedPartition,
 };
 use super::super::super::rabit_scan::{RabitScan, RabitScanContext, RabitScanFactory};
+use super::super::{PartitionCoverageTestFilter, row_ids_matching};
 use super::*;
+use crate::session::ResidentColumnsSetting;
 
 #[derive(Debug, Clone, Copy)]
 enum Dispatch {
@@ -50,14 +58,23 @@ impl ProbeStrategy {
         uri: &str,
         dataset: &Dataset,
     ) -> (Dataset, Arc<dyn VectorIndex>) {
-        let uuid = dataset.load_indices().await.unwrap()[0].uuid;
-        let configured = open_with_session(
+        self.open_in_session(
             uri,
-            Session::default()
-                .with_index_resident_columns(crate::session::ResidentColumnsSetting::Off)
-                .with_rabit_scan_factory(self.clone()),
+            dataset,
+            Session::default().with_index_resident_columns(ResidentColumnsSetting::Off),
         )
-        .await;
+        .await
+    }
+
+    async fn open_in_session(
+        self: &Arc<Self>,
+        uri: &str,
+        dataset: &Dataset,
+        session: Session,
+    ) -> (Dataset, Arc<dyn VectorIndex>) {
+        let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+        let configured =
+            open_with_session(uri, session.with_rabit_scan_factory(self.clone())).await;
         let index = configured
             .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
             .await
@@ -800,5 +817,515 @@ async fn native_fast_fallback_respects_filter_refinement_and_bounds(
             *trace.chunks.lock().unwrap(),
             *baseline.chunks.lock().unwrap()
         );
+    }
+}
+
+fn resident_session(backend: Arc<dyn CacheBackend>) -> Session {
+    Session::with_index_cache_backend(backend, LAZY_METADATA_CACHE_BYTES, Arc::default())
+}
+
+fn assert_default_resident(index: &Arc<dyn VectorIndex>) {
+    let native = lazy_index(index);
+    assert!(native.resident_columns_enabled());
+    assert_eq!(native.entry_columns(), EntryColumns::Codes);
+    assert_eq!(native.resident_attach(), ResidentAttach::Share);
+}
+
+async fn traced_global(
+    index: &Arc<dyn VectorIndex>,
+    probes: &Probes,
+    query: &Query,
+    filter: Arc<dyn PreFilter>,
+    trace: &Arc<SearchTrace>,
+) -> (Vec<u64>, Vec<u32>) {
+    let batches = trace
+        .scope(probes.search(index, query, filter, None))
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    result_bits(&batches[0])
+}
+
+fn assert_resident_schedule(eager: &SearchTrace, signs: &SearchTrace, scoring_cap: usize) {
+    let eager_chunks = eager.chunks.lock().unwrap();
+    let sign_chunks = signs.chunks.lock().unwrap();
+    assert_eq!(eager_chunks.len(), sign_chunks.len());
+    let mut max_chunk_bytes = 0;
+    let mut max_entry_bytes = 0;
+    let mut max_chunk_probes = 0;
+    for (eager, sign) in eager_chunks.iter().zip(sign_chunks.iter()) {
+        assert_eq!(eager.ranges, sign.ranges);
+        assert_eq!(eager.probes.len(), sign.probes.len());
+        assert!(sign.ranges.len() <= scoring_cap);
+        max_chunk_probes = max_chunk_probes.max(sign.probes.len());
+        let mut chunk_bytes = 0;
+        for (eager, sign) in eager.probes.iter().zip(&sign.probes) {
+            assert_eq!(eager.partition, sign.partition);
+            assert_eq!(
+                eager.scheduling_bytes, sign.scheduling_bytes,
+                "partition {}",
+                sign.partition
+            );
+            assert_eq!(eager.scheduling_bytes, eager.pinned_bytes);
+            assert!(
+                sign.pinned_bytes < sign.scheduling_bytes,
+                "partition {} should use signs",
+                sign.partition
+            );
+            max_entry_bytes = max_entry_bytes.max(sign.pinned_bytes);
+            chunk_bytes += sign.pinned_bytes;
+        }
+        max_chunk_bytes = max_chunk_bytes.max(chunk_bytes);
+    }
+
+    let prepare_window = get_num_compute_intensive_cpus();
+    assert!(signs.pins.peak.load(Ordering::Relaxed) <= prepare_window + 2 * max_chunk_probes);
+    assert!(
+        signs.pinned_bytes.peak.load(Ordering::Relaxed)
+            <= prepare_window * max_entry_bytes + 2 * max_chunk_bytes
+    );
+    assert!(signs.prepared_bytes.peak.load(Ordering::Relaxed) > 0);
+    assert!(signs.scoring_bytes.peak.load(Ordering::Relaxed) > 0);
+    assert_eq!(signs.pins.current.load(Ordering::Relaxed), 0);
+    assert_eq!(signs.pinned_bytes.current.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
+#[case::serial(1)]
+#[case::capped_two(2)]
+#[case::auto(0)]
+#[tokio::test]
+async fn default_resident_fast_preserves_schedule(#[case] parallelism: i32) {
+    with_compute_concurrency(NonZeroUsize::new(4).unwrap(), async {
+        let dir = TempStrDir::default();
+        let (dataset, batch) = native_fixture(dir.as_str()).await;
+        let strategy = ProbeStrategy::new(Dispatch::Decline, RabitCacheLayout::Planes);
+        let (_calibration_dataset, calibrated) = strategy
+            .open_in_session(dir.as_str(), &dataset, Session::default())
+            .await;
+        let (_eager_dataset, eager) = strategy
+            .open_in_session(dir.as_str(), &dataset, Session::default())
+            .await;
+        let (_sign_dataset, signs) = strategy
+            .open_in_session(dir.as_str(), &dataset, Session::default())
+            .await;
+        assert_default_resident(&eager);
+        assert_default_resident(&signs);
+
+        let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 4);
+        query.approx_mode = ApproxMode::Fast;
+        query.refine_factor = Some(2);
+        query.query_parallelism = parallelism;
+        let nearest = Probes::nearest(&eager, &query);
+        let rows: Vec<_> = nearest
+            .0
+            .values()
+            .iter()
+            .map(|&partition| eager.partition_size(partition as usize))
+            .collect();
+        assert!(rows.iter().all(|&size| size > 0));
+        assert_ne!(rows.iter().min(), rows.iter().max());
+
+        let calibration = Arc::new(SearchTrace {
+            force_whole: true,
+            chunk_bytes: Some(usize::MAX),
+            task_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        traced_global(
+            &calibrated,
+            &nearest,
+            &query,
+            Arc::new(NoFilter),
+            &calibration,
+        )
+        .await;
+        let (cycle_bytes, first_bytes, smallest) = {
+            let chunks = calibration.chunks.lock().unwrap();
+            let eager_sizes = &chunks[0].probes;
+            (
+                eager_sizes
+                    .iter()
+                    .map(|probe| probe.scheduling_bytes)
+                    .sum::<usize>(),
+                eager_sizes[0].scheduling_bytes,
+                eager_sizes
+                    .iter()
+                    .map(|probe| probe.scheduling_bytes)
+                    .min()
+                    .unwrap(),
+            )
+        };
+        let probes = Probes(
+            Arc::new(UInt32Array::from(nearest.0.values().repeat(16))),
+            Arc::new(Float32Array::from(nearest.1.values().repeat(16))),
+        );
+        let allowed = row_ids_matching(&dataset, "i % 2 = 0").await;
+        let filter = Arc::new(PartitionCoverageTestFilter {
+            needs_partition_rows: true,
+            selected_rows: Arc::new(RowAddrMask::from_allowed(allowed.iter().copied().collect())),
+            ..Default::default()
+        });
+        let cpus = get_num_compute_intensive_cpus();
+        let scoring_cap = if parallelism == 0 {
+            cpus
+        } else {
+            cpus.min(parallelism as usize)
+        };
+        let chunk_bytes = 2 * cycle_bytes + smallest / 2;
+        let task_bytes = cycle_bytes / 3;
+        let mut expected = None;
+        let mut cold_schedule: Option<Arc<SearchTrace>> = None;
+        for warm in [false, true] {
+            for index in [&eager, &signs] {
+                for &partition in nearest.0.values() {
+                    let native = lazy_index(index);
+                    assert_eq!(
+                        native
+                            .raw_cache
+                            .peek_resident_with_key(
+                                &native.storage.plane_key(partition as usize, 0)
+                            )
+                            .await,
+                        warm,
+                    );
+                    assert_eq!(
+                        native
+                            .index_cache
+                            .peek_resident_with_key(&super::super::super::IVFPartitionRowsKey(
+                                partition as usize
+                            ))
+                            .await,
+                        warm,
+                    );
+                }
+            }
+            let whole = Arc::new(SearchTrace {
+                force_whole: true,
+                chunk_bytes: Some(chunk_bytes),
+                task_bytes: Some(task_bytes),
+                ..Default::default()
+            });
+            let fast = Arc::new(SearchTrace {
+                chunk_bytes: Some(chunk_bytes),
+                task_bytes: Some(task_bytes),
+                ..Default::default()
+            });
+            let baseline = traced_global(&eager, &probes, &query, filter.clone(), &whole).await;
+            let actual = traced_global(&signs, &probes, &query, filter.clone(), &fast).await;
+            assert_eq!(actual, baseline);
+            assert_eq!(&actual, expected.get_or_insert_with(|| actual.clone()));
+            assert_eq!(actual.0.len(), 16);
+            assert!(actual.0.iter().all(|id| allowed.contains(id)));
+            assert_resident_schedule(&whole, &fast, scoring_cap);
+            let chunks = fast.chunks.lock().unwrap();
+            assert!(chunks.len() > 2);
+            assert_eq!(
+                chunks.iter().map(|chunk| chunk.ranges.len()).max(),
+                Some(scoring_cap)
+            );
+            if let Some(cold) = cold_schedule.as_ref() {
+                assert_eq!(*chunks, *cold.chunks.lock().unwrap());
+            } else {
+                cold_schedule = Some(fast.clone());
+            }
+        }
+        assert_eq!(
+            filter.coverage_checks.load(Ordering::Relaxed),
+            4 * probes.0.len()
+        );
+
+        // The true eager charge puts probe zero alone. Using the bytes held by
+        // sign storage pulls at least one additional probe into that chunk.
+        let normal = Arc::new(SearchTrace {
+            chunk_bytes: Some(first_bytes),
+            ..Default::default()
+        });
+        let shortened = Arc::new(SearchTrace {
+            chunk_bytes: Some(first_bytes),
+            use_pinned_bytes_for_scheduling: true,
+            ..Default::default()
+        });
+        traced_global(&signs, &nearest, &query, Arc::new(NoFilter), &normal).await;
+        traced_global(&signs, &nearest, &query, Arc::new(NoFilter), &shortened).await;
+        assert_eq!(normal.chunks.lock().unwrap()[0].probes.len(), 1);
+        assert!(shortened.chunks.lock().unwrap()[0].probes.len() > 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn default_resident_fast_restores_scheduling_weights_from_codec() {
+    let dir = TempStrDir::default();
+    let (dataset, batch) = native_fixture(dir.as_str()).await;
+    let strategy = ProbeStrategy::new(Dispatch::Decline, RabitCacheLayout::Planes);
+    let eager_backend = Arc::new(SerializingCacheBackend::new());
+    let sign_backend = Arc::new(SerializingCacheBackend::new());
+    let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 4);
+    query.approx_mode = ApproxMode::Fast;
+    let mut expected = None;
+    let mut origin_schedule: Option<Arc<SearchTrace>> = None;
+    for restored in [false, true] {
+        let make_session = |backend: &Arc<SerializingCacheBackend>| {
+            resident_session(if restored {
+                Arc::new(backend.restart())
+            } else {
+                backend.clone()
+            })
+        };
+        let (_eager_dataset, eager) = strategy
+            .open_in_session(dir.as_str(), &dataset, make_session(&eager_backend))
+            .await;
+        let (_sign_dataset, signs) = strategy
+            .open_in_session(dir.as_str(), &dataset, make_session(&sign_backend))
+            .await;
+        assert_default_resident(&eager);
+        assert_default_resident(&signs);
+        let probes = Probes::nearest(&eager, &query);
+        let before = sign_backend
+            .serialized_insert_count(PlaneBatch::TYPE_ID)
+            .await;
+        let whole = Arc::new(SearchTrace {
+            force_whole: true,
+            ..Default::default()
+        });
+        let fast = Arc::new(SearchTrace::default());
+        let baseline = traced_global(&eager, &probes, &query, Arc::new(NoFilter), &whole).await;
+        let actual = traced_global(&signs, &probes, &query, Arc::new(NoFilter), &fast).await;
+        assert_eq!(actual, baseline);
+        assert_eq!(&actual, expected.get_or_insert_with(|| actual.clone()));
+        assert_resident_schedule(&whole, &fast, get_num_compute_intensive_cpus());
+        let inserts = sign_backend
+            .serialized_insert_count(PlaneBatch::TYPE_ID)
+            .await;
+        if restored {
+            assert!(before > 0);
+            assert_eq!(inserts, before);
+            assert_eq!(
+                *fast.chunks.lock().unwrap(),
+                *origin_schedule.as_ref().unwrap().chunks.lock().unwrap(),
+            );
+        } else {
+            assert_eq!(before, 0);
+            assert_eq!(inserts, probes.0.len());
+            origin_schedule = Some(fast);
+        }
+    }
+}
+
+#[rstest]
+#[case::copy(false)]
+#[case::remap(true)]
+#[tokio::test]
+async fn default_resident_fast_falls_back_to_eager_weights(#[case] remap: bool) {
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = native_fixture(dir.as_str()).await;
+    let strategy = ProbeStrategy::new(Dispatch::Decline, RabitCacheLayout::Planes);
+    if remap {
+        dataset.delete("i % 11 = 0").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let (_configured, index) = if remap {
+        strategy
+            .open_in_session(dir.as_str(), &dataset, Session::default())
+            .await
+    } else {
+        let meta = dataset.load_indices().await.unwrap()[0].clone();
+        let native = IVFIndex::<FlatIndex, RabitQuantizer>::try_new(
+            dataset.table_state.object_store.clone(),
+            dataset.indice_files_dir(&meta).unwrap(),
+            meta.uuid,
+            None,
+            &dataset.table_state.metadata_cache,
+            dataset.index_cache.for_index(&meta.uuid, None),
+            meta.file_size_map(),
+            super::super::super::IvfOpenContext {
+                rabit_scan_factory: Some(strategy.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .with_resident_attach_for_test(ResidentAttach::Copy);
+        let native: Arc<dyn VectorIndex> = Arc::new(native);
+        (dataset.clone(), native)
+    };
+    let native = lazy_index(&index);
+    assert!(native.resident_columns_enabled());
+    assert_eq!(native.entry_columns(), EntryColumns::Codes);
+    assert_eq!(
+        native.resident_attach(),
+        if remap {
+            ResidentAttach::Share
+        } else {
+            ResidentAttach::Copy
+        }
+    );
+    if remap {
+        let mut has_tombstone = false;
+        for partition in 0..index.total_partitions() {
+            let stage = native
+                .storage
+                .load_sign_stage(partition, &native.raw_cache, None)
+                .await
+                .unwrap();
+            has_tombstone |= stage.row_ids().any(|&id| id == RowAddress::TOMBSTONE_ROW);
+        }
+        assert!(
+            has_tombstone,
+            "deferred remapping must retain deleted slots in the sign view"
+        );
+    }
+    let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 4);
+    query.approx_mode = ApproxMode::Fast;
+    let probes = Probes::nearest(&index, &query);
+    let filter = Arc::new(DatasetPreFilter::new(
+        Arc::new(dataset.clone()),
+        &dataset.load_indices().await.unwrap(),
+        None,
+    ));
+    let whole = Arc::new(SearchTrace {
+        force_whole: true,
+        ..Default::default()
+    });
+    let fast = Arc::new(SearchTrace::default());
+    let baseline = traced_global(&index, &probes, &query, filter.clone(), &whole).await;
+    let actual = traced_global(&index, &probes, &query, filter, &fast).await;
+    assert_eq!(actual, baseline);
+    assert_eq!(actual.0.len(), query.k);
+    assert_eq!(*whole.chunks.lock().unwrap(), *fast.chunks.lock().unwrap());
+    assert_eq!(strategy.global_calls.load(Ordering::Relaxed), 2);
+}
+
+#[rstest]
+#[case::serial(1)]
+#[case::capped_two(2)]
+#[case::auto(0)]
+#[tokio::test]
+async fn default_resident_fast_keeps_cutoff_ties_across_chunks(#[case] parallelism: i32) {
+    const DIM: usize = 32;
+    let dir = TempStrDir::default();
+    let vectors = |rows: Vec<f32>| {
+        let values: Vec<_> = rows
+            .into_iter()
+            .flat_map(|value| std::iter::once(value).chain(repeat_n(0.0, DIM - 1)))
+            .collect();
+        FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32).unwrap()
+    };
+    // Mirrored vectors and centroids have identical L2 estimates at zero.
+    // Both sides contain enough distinct row IDs to reach the heap cutoff.
+    let values = vectors([vec![-2.0; 21], vec![2.0; 11]].concat());
+    let batch = RecordBatch::try_from_iter([("vector", Arc::new(values) as ArrayRef)]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 16,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(3, Arc::new(vectors(vec![-1.0, 1.0, 32.0]))).unwrap(),
+        RQBuildParams::with_rotation_type(7, RQRotationType::Matrix),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let strategy = ProbeStrategy::new(Dispatch::Decline, RabitCacheLayout::Planes);
+    let (_eager_dataset, eager) = strategy
+        .open_in_session(dir.as_str(), &dataset, Session::default())
+        .await;
+    let (_sign_dataset, signs) = strategy
+        .open_in_session(dir.as_str(), &dataset, Session::default())
+        .await;
+    assert_default_resident(&eager);
+    assert_default_resident(&signs);
+    assert_eq!(
+        (
+            eager.partition_size(0),
+            eager.partition_size(1),
+            eager.partition_size(2)
+        ),
+        (21, 11, 0)
+    );
+
+    let mut query = lazy_test_query(Arc::new(Float32Array::from(vec![0.0; DIM])), 2, 3);
+    query.approx_mode = ApproxMode::Fast;
+    query.query_parallelism = parallelism;
+    let mut cutoff_bits = None;
+    let mut first_rows = Vec::new();
+    let mut first_weight = 0;
+    for partition in [0, 1] {
+        let single = Probes(
+            Arc::new(UInt32Array::from(vec![partition])),
+            Arc::new(Float32Array::from(vec![1.0])),
+        );
+        let trace = Arc::new(SearchTrace {
+            force_whole: true,
+            ..Default::default()
+        });
+        let (rows, bits) = traced_global(&eager, &single, &query, Arc::new(NoFilter), &trace).await;
+        assert_eq!(rows.len(), query.k);
+        assert!(f32::from_bits(bits[0]).is_finite());
+        assert_eq!(bits[0], bits[1]);
+        if let Some(cutoff_bits) = cutoff_bits {
+            assert_eq!(bits[0], cutoff_bits);
+            assert!(rows.iter().all(|row| !first_rows.contains(row)));
+        } else {
+            cutoff_bits = Some(bits[0]);
+            first_rows = rows;
+            first_weight = trace.chunks.lock().unwrap()[0].probes[0].scheduling_bytes;
+        }
+    }
+    let probes = Probes(
+        Arc::new(UInt32Array::from(vec![0, 1, 2])),
+        Arc::new(Float32Array::from(vec![1.0, 1.0, 1024.0])),
+    );
+    let whole = Arc::new(SearchTrace {
+        force_whole: true,
+        chunk_bytes: Some(first_weight),
+        task_bytes: Some(1),
+        ..Default::default()
+    });
+    let fast = Arc::new(SearchTrace {
+        chunk_bytes: Some(first_weight),
+        task_bytes: Some(1),
+        ..Default::default()
+    });
+    let baseline = traced_global(&eager, &probes, &query, Arc::new(NoFilter), &whole).await;
+    let actual = traced_global(&signs, &probes, &query, Arc::new(NoFilter), &fast).await;
+    assert_eq!(actual, baseline);
+    assert_eq!(actual.0, first_rows);
+    let eager_chunks = whole.chunks.lock().unwrap();
+    let sign_chunks = fast.chunks.lock().unwrap();
+    assert_eq!(eager_chunks.len(), sign_chunks.len());
+    assert_eq!(sign_chunks[0].probes.len(), 1);
+    for (full, sign) in eager_chunks.iter().zip(sign_chunks.iter()) {
+        assert_eq!(full.ranges, sign.ranges);
+        assert_eq!(full.probes.len(), sign.probes.len());
+        for (full, sign) in full.probes.iter().zip(&sign.probes) {
+            assert_eq!(
+                (full.partition, full.scheduling_bytes),
+                (sign.partition, sign.scheduling_bytes)
+            );
+            if sign.partition == 2 {
+                assert_eq!(sign.pinned_bytes, full.pinned_bytes);
+            } else {
+                assert!(sign.pinned_bytes < full.pinned_bytes);
+            }
+        }
     }
 }

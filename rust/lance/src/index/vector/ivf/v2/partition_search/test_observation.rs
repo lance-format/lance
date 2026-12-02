@@ -16,6 +16,7 @@ tokio::task_local! {
 #[derive(Default)]
 pub(in crate::index::vector::ivf::v2) struct SearchTrace {
     pub force_whole: bool,
+    pub use_pinned_bytes_for_scheduling: bool,
     pub chunk_bytes: Option<usize>,
     pub task_bytes: Option<usize>,
     pub prepare_gate: Option<(usize, Arc<Semaphore>)>,
@@ -98,10 +99,15 @@ pub(super) fn observe_prepare(
             let _ = gate.acquire().await;
         }
         let prepared = prepared.await?;
+        let pinned_bytes = prepared.pinned_size_bytes();
         let probe = PreparedProbe {
             partition,
-            scheduling_bytes: prepared.size_bytes(),
-            pinned_bytes: prepared.pinned_size_bytes(),
+            scheduling_bytes: if trace.use_pinned_bytes_for_scheduling {
+                pinned_bytes
+            } else {
+                prepared.size_bytes()
+            },
+            pinned_bytes,
         };
         trace.prepared.lock().unwrap().push(probe);
         trace.pins.add(1);
@@ -152,7 +158,7 @@ impl Drop for PinTrace {
 
 impl PreparedPartition for ObservedPartition {
     fn size_bytes(&self) -> usize {
-        self.prepared.size_bytes()
+        self.pin.probe.scheduling_bytes
     }
 
     fn observation(&self) -> Option<PreparedProbe> {

@@ -1660,15 +1660,27 @@ impl IvfQuantizationStorage<RabitQuantizer> {
     #[doc(hidden)]
     pub fn fast_sign_eager_extra_bytes(&self, part_id: usize) -> Option<usize> {
         if cfg!(target_endian = "big")
-            || self.resident_columns_enabled()
-            || self.entry_columns() != EntryColumns::All
             || self.frag_reuse_index.is_some()
             || self.batch_remapper.is_some()
         {
-            // Resident attaches can view or copy buffers. Remapping can rebuild
-            // or compact the eager batch even when every row in the sign view
-            // survives. Neither is covered by the exact file-read allocation.
+            // Remapping can rebuild the eager batch even when the sign rows survive.
             return None;
+        }
+        if self.resident_columns_enabled() {
+            if self.entry_columns() != EntryColumns::Codes
+                || self.resident_attach() != ResidentAttach::Share
+            {
+                return None;
+            }
+            // The index normally loads this store on open. Inspect only its
+            // existing buffers; a scheduling decision must not initiate I/O.
+            let store = self.resident_columns.loaded_store()?;
+            let rows = self.ivf.row_range(part_id);
+            for factor in &plane_columns(1)[1..] {
+                if !store.column(factor)?.can_share_f32_rows(rows.clone()) {
+                    return None;
+                }
+            }
         }
         (*self.exact_rabit_ex_row_bytes.get_or_init(|| {
             let file = self.reader.metadata();
