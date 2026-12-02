@@ -12,6 +12,7 @@
 
 mod aggregate;
 mod builder;
+mod filter_schema;
 pub(crate) mod fts;
 mod fts_metadata;
 mod list_structure;
@@ -23,6 +24,8 @@ mod source;
 #[cfg(test)]
 pub mod test_dataset;
 mod vector;
+
+pub(crate) use filter_schema::TableFilterSchema;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use metadata::{
@@ -360,11 +363,24 @@ impl ExprFilter {
     #[allow(unused)]
     #[instrument(level = "trace", name = "filter_to_df", skip_all)]
     pub fn to_datafusion(&self, dataset_schema: &Schema, full_schema: &Schema) -> Result<Expr> {
+        self.to_datafusion_with_arrow(dataset_schema, || {
+            Ok(Arc::new(ArrowSchema::from(full_schema)))
+        })
+    }
+
+    /// Like [`Self::to_datafusion`], with the full schema in Arrow form.
+    /// `full_arrow_schema` is only called for SQL filters.
+    #[allow(unused)]
+    pub(crate) fn to_datafusion_with_arrow(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+    ) -> Result<Expr> {
         match self {
             Self::Sql(sql) => {
-                let schema = Arc::new(ArrowSchema::from(full_schema));
+                let schema = full_arrow_schema()?;
                 let planner = Planner::new(schema.clone());
-                let filter = planner.parse_filter_with_schema(sql, full_schema)?;
+                let filter = planner.parse_filter_with_schema(sql, schema.as_ref())?;
 
                 let df_schema = DFSchema::try_from(schema)?;
                 let ret_field = filter.to_field(&df_schema)?.1;
@@ -1386,5 +1402,25 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn test_only_sql_filters_build_the_full_schema() {
+        let arrow = ArrowSchema::new(vec![arrow_schema::Field::new("a", DataType::Int32, true)]);
+        let schema = Schema::try_from(&arrow).unwrap();
+        let expr = datafusion_expr::col("a").gt(datafusion_expr::lit(0));
+
+        ExprFilter::Datafusion(expr)
+            .to_datafusion_with_arrow(&schema, || panic!("built the full schema"))
+            .unwrap();
+
+        let mut built = false;
+        ExprFilter::Sql("a > 0".to_string())
+            .to_datafusion_with_arrow(&schema, || {
+                built = true;
+                Ok(Arc::new(arrow.clone()))
+            })
+            .unwrap();
+        assert!(built);
     }
 }
