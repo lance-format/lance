@@ -182,56 +182,62 @@ pub fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
 /// Rebuild the postings and their payload from exactly the same pinned population.
 /// Remap and incremental recovery both need a *committed* segment, whereas a
 /// fragment-restricted inverted build initially emits distributed staging files.
-pub async fn rebuild_segment(
-    dataset: &Dataset,
-    reference: &IndexMetadata,
+pub fn rebuild_segment<'a>(
+    dataset: &'a Dataset,
+    reference: &'a IndexMetadata,
     fragments: RoaringBitmap,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
-) -> Result<IndexMetadata> {
-    let (path, _) = super::append::index_field_path(dataset, reference).await?;
-    if reference.base_id.is_none()
-        && reference.files.as_ref().is_none_or(|files| {
-            files
-                .iter()
-                .any(|file| lance_index::scalar::inverted::builder::is_staged_path(&file.path))
-        })
-    {
-        super::scalar::inverted::finalize_segment_files_if_needed(dataset, reference).await?;
-    }
-    let params = super::scalar::load_scalar_segment_params(dataset, reference).await?;
-    let uuid = Uuid::new_v4();
-    let ids = fragments.iter().collect::<Vec<_>>();
-    let built = super::scalar::build_scalar_index(
-        dataset,
-        &path,
-        uuid,
-        &params,
-        true,
-        Some(ids),
-        None,
-        progress,
-    )
-    .await?;
-    let mut segment = IndexMetadata {
-        uuid,
-        base_id: None,
-        clustering_id: None,
-        created_at: Some(chrono::Utc::now()),
-        dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(fragments),
-        index_details: Some(Arc::new(built.index_details)),
-        index_version: built.index_version as i32,
-        files: None,
-        ..reference.clone()
-    };
-    let files =
-        match super::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment).await? {
-            Some(finalized) => finalized,
-            None => built.files,
+) -> futures::future::BoxFuture<'a, Result<IndexMetadata>> {
+    // Keep the FTS rebuild state off the caller's stack. Vector maintenance
+    // shares the same async callers and can run on a JVM thread.
+    Box::pin(async move {
+        let (path, _) = super::append::index_field_path(dataset, reference).await?;
+        if reference.base_id.is_none()
+            && reference.files.as_ref().is_none_or(|files| {
+                files
+                    .iter()
+                    .any(|file| lance_index::scalar::inverted::builder::is_staged_path(&file.path))
+            })
+        {
+            super::scalar::inverted::finalize_segment_files_if_needed(dataset, reference).await?;
+        }
+        let params = super::scalar::load_scalar_segment_params(dataset, reference).await?;
+        let uuid = Uuid::new_v4();
+        let ids = fragments.iter().collect::<Vec<_>>();
+        let built = super::scalar::build_scalar_index(
+            dataset,
+            &path,
+            uuid,
+            &params,
+            true,
+            Some(ids),
+            None,
+            progress,
+        )
+        .await?;
+        let mut segment = IndexMetadata {
+            uuid,
+            base_id: None,
+            clustering_id: None,
+            created_at: Some(chrono::Utc::now()),
+            dataset_version: dataset.manifest.version,
+            fragment_bitmap: Some(fragments),
+            index_details: Some(Arc::new(built.index_details)),
+            index_version: built.index_version as i32,
+            files: None,
+            ..reference.clone()
         };
-    segment.files = Some(lance_index::scalar::index_files_to_table(files));
-    record_population(&mut segment, dataset);
-    Ok(segment)
+        let files =
+            match super::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment)
+                .await?
+            {
+                Some(finalized) => finalized,
+                None => built.files,
+            };
+        segment.files = Some(lance_index::scalar::index_files_to_table(files));
+        record_population(&mut segment, dataset);
+        Ok(segment)
+    })
 }
 
 struct PayloadKey(String);
