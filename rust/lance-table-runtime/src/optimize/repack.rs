@@ -442,6 +442,6 @@ pub(super) async fn commit_repacked_files(
     .build();
     // Like a rewrite's, a repack result can be retried after an ambiguous
     // success, so its files are left for cleanup rather than deleted here.
-    *dataset = publish_compaction(&base, transaction, hooks).await?;
+    *dataset = publish_compaction(&base, transaction, hooks, Default::default()).await?;
     Ok(metrics)
 }

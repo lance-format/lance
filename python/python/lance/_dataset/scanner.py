@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     QueryVectorLike = Union[
         pd.Series,
         pa.Array,
+        pa.ChunkedArray,
         pa.Scalar,
         np.ndarray,
         Iterable[Union[float, Iterable[float]]],
@@ -418,11 +419,57 @@ def serialize_row_addrs(addrs: Iterable[int]) -> bytes:
     return _serialize_row_addrs(list(addrs))
 
 
-def _coerce_query_vector(query: QueryVectorLike) -> tuple[pa.Array, int]:
-    # if the query is a multivector, convert it to pa.ListArray
-    if hasattr(query, "__getitem__") and (
-        isinstance(query[0], (list, tuple, pa.Array))
-        or (_check_for_numpy(query[0]) and isinstance(query[0], np.ndarray))
+def _coerce_query_vector(
+    query: QueryVectorLike, *, target_element_type: Optional[pa.DataType] = None
+) -> tuple[pa.Array, int]:
+    if isinstance(query, pa.ChunkedArray):
+        query = query.combine_chunks()
+
+    if isinstance(query, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)):
+        value_type = query.type.value_type
+        if not (
+            pa.types.is_floating(value_type)
+            or pa.types.is_integer(value_type)
+            or pa.types.is_null(value_type)
+        ):
+            raise TypeError(f"Query vectors must contain numbers, got {value_type}")
+        value_field = query.type.value_field
+        if value_type != target_element_type:
+            value_field = value_field.with_type(pa.float32())
+        if isinstance(query, pa.FixedSizeListArray):
+            dim = query.type.list_size
+            if value_type == value_field.type:
+                return query, dim
+            # The child array includes values outside the query slice.
+            values = query.values.slice(query.offset * dim, len(query) * dim)
+            values = values.cast(value_field.type)
+            null_count = query.null_count
+            validity = query.is_valid().buffers()[1] if null_count else None
+            result = pa.Array.from_buffers(
+                pa.list_(value_field, dim),
+                len(query),
+                [validity],
+                null_count=null_count,
+                children=[values],
+            )
+            return result, dim
+        dim = query.offsets[1].as_py() - query.offsets[0].as_py() if len(query) else 0
+        query_type = (
+            pa.large_list(value_field)
+            if isinstance(query, pa.LargeListArray)
+            else pa.list_(value_field)
+        )
+        return query.cast(query_type), dim
+
+    # Convert nested Python inputs to a ListArray.
+    if (
+        hasattr(query, "__getitem__")
+        and hasattr(query, "__len__")
+        and len(query)
+        and (
+            isinstance(query[0], (list, tuple, pa.Array))
+            or (_check_for_numpy(query[0]) and isinstance(query[0], np.ndarray))
+        )
     ):
         dim = len(query[0])
         multivector_query = []
@@ -502,9 +549,11 @@ def _build_vector_search_query(
         The name of the vector column to search.
     q: QueryVectorLike
         The query vector. For fixed-size vector columns, this may be a 2-D
-        array-like or list-shaped batch of query vectors. Batch queries return up to
-        ``k`` rows per query vector and include Int32 non-null ``query_index`` as
-        the first output column.
+        array-like or an Arrow list, large-list, or fixed-size-list array of query
+        vectors. Arrow inputs may be chunked. Nested Arrow inputs keep their
+        element type when it matches the search column and use Float32 otherwise.
+        Batch queries return up to ``k`` rows per query vector and include a
+        non-null Int32 ``query_index`` as the first output column.
         Flattened 1-D inputs whose length is a multiple of the vector dimension are
         rejected. Datasets with an existing ``query_index`` column cannot be used for
         batch search. When ``use_index`` is true and a vector index is available,
@@ -534,7 +583,7 @@ def _build_vector_search_query(
         Whether to use the index for the search.
     ef: int, optional
         Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
-        floored at 256.
+        with a partition-size dependent floor, up to 256 for million-row graphs.
     query_parallelism: int, optional
         Maximum partition-search concurrency for a single vector query.
         The default is 0. Value 0 uses the automatic policy, which currently
@@ -610,15 +659,7 @@ def _build_vector_search_query(
     ScannerBuilder
         The scanner builder for method chaining.
     """
-    q, q_dim = _coerce_query_vector(q)
-    refine_args = (refine_column, refine_q, refine_metric)
-    if any(value is not None for value in refine_args):
-        if not all(value is not None for value in refine_args):
-            raise ValueError(
-                "refine_column, refine_q, and refine_metric must be provided together"
-            )
-        refine_q, _ = _coerce_query_vector(cast("QueryVectorLike", refine_q))
-
+    vector_type = None
     if dataset is not None:
         lance_field = dataset._ds.lance_schema.field_case_insensitive(column)
         if lance_field is None:
@@ -629,20 +670,37 @@ def _build_vector_search_query(
         if hasattr(column_type, "storage_type"):
             column_type = column_type.storage_type
         if pa.types.is_fixed_size_list(column_type):
-            dim = column_type.list_size
+            vector_type = column_type
         elif pa.types.is_list(column_type) and pa.types.is_fixed_size_list(
             column_type.value_type
         ):
-            dim = column_type.value_type.list_size
+            vector_type = column_type.value_type
         else:
             raise TypeError(
                 f"Query column {column} must be a vector. Got {column_field.type}."
             )
 
-        if q_dim != dim:
+    q, q_dim = _coerce_query_vector(
+        q,
+        target_element_type=vector_type.value_type if vector_type is not None else None,
+    )
+    refine_args = (refine_column, refine_q, refine_metric)
+    if any(value is not None for value in refine_args):
+        if not all(value is not None for value in refine_args):
             raise ValueError(
-                f"Query vector size {len(q)} does not match index column size {dim}"
+                "refine_column, refine_q, and refine_metric must be provided together"
             )
+        refine_q, _ = _coerce_query_vector(cast("QueryVectorLike", refine_q))
+
+    if (
+        vector_type is not None
+        and not pa.types.is_nested(q.type)
+        and q_dim != vector_type.list_size
+    ):
+        raise ValueError(
+            f"Query vector size {q_dim} does not match index column size "
+            f"{vector_type.list_size}"
+        )
 
     if k is not None and int(k) <= 0:
         raise ValueError(f"Nearest-K must be > 0 but got {k}")
@@ -1120,7 +1178,7 @@ class ScannerBuilder:
             is used.
         ef: int, optional
             Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
-            floored at 256.
+            with a partition-size dependent floor, up to 256 for million-row graphs.
         query_parallelism: int, optional
             Maximum partition-search concurrency for a single vector query.
             The default is 0. Value 0 uses the automatic policy, which
@@ -1392,7 +1450,9 @@ class ScannerBuilder:
         return self
 
     def to_scanner(self) -> LanceScanner:
-        scanner = self.ds._ds.scanner(
+        # Blob exports replay the scan and resolve row addresses on this snapshot.
+        dataset = copy.copy(self.ds)
+        scanner = dataset._ds.scanner(
             self._columns,
             self._columns_with_transform,
             self._filter,
@@ -1429,7 +1489,7 @@ class ScannerBuilder:
             self._row_addr_blocklist,
             self._minhash_query,
         )
-        return LanceScanner(scanner, self.ds, _snapshot_scanner_builder(self))
+        return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
 
 class LanceScanner(pa.dataset.Scanner):
@@ -1605,30 +1665,20 @@ class LanceScanner(pa.dataset.Scanner):
         # Collect the rows at the requested filtered-relative positions. Rows
         # are gathered in scan order first and re-ordered to the caller's
         # index order at the end, so repeated and unsorted indices work.
-        max_index = max(indices)
-        sorted_unique = sorted(set(indices))
-        batches = []
-        matched = 0  # number of matching rows consumed so far
-        exhausted = False
-        for batch in self.to_batches():
-            batch_end = matched + batch.num_rows
-            positions = [i - matched for i in sorted_unique if matched <= i < batch_end]
-            if positions:
-                batches.append(batch.take(positions))
-            matched = batch_end
-            if matched > max_index:
-                exhausted = True
-                break
-        if not exhausted:
-            # The stream ended before covering max_index, so matched is the
+        sorted_unique = sorted({operator.index(i) for i in indices})
+        max_index = sorted_unique[-1]
+        # An index beyond the native integer range still needs the scan's row
+        # count for the bounds error. An empty native selection only counts rows.
+        positions = sorted_unique if max_index < 2**64 else []
+        batches, matched = self._scanner.take_sorted_positions(positions)
+        if max_index >= matched:
+            # The stream ended before covering the largest index, so matched is the
             # full row count of the scan output. (count_rows is unavailable
             # here anyway when the scanner has a limit/offset.)
             raise IndexError(
                 f"index {max_index} is out of bounds for a scan with {matched} rows"
             )
 
-        # Reaching here means max_index was covered by the scan, so at least
-        # one row was collected.
         table = pa.Table.from_batches(batches)
         # rows are in sorted-unique index order; map back to the caller's order.
         row_lookup = {idx: i for i, idx in enumerate(sorted_unique)}
