@@ -300,17 +300,16 @@ async fn try_read_manifest_at(
 }
 
 /// Write a transaction to a file and return the relative path.
+///
+/// Each call writes a new file. The same transaction can be submitted more
+/// than once, and a failed attempt deletes its file, so sharing a name would
+/// let it delete a committed version's transaction record.
 pub async fn write_transaction_file(
     object_store: &ObjectStore,
     base_path: &Path,
     transaction: &pb::Transaction,
-    attempt_id: Option<uuid::Uuid>,
 ) -> Result<String> {
-    let file_name = if let Some(attempt_id) = attempt_id {
-        format!("{}-{attempt_id}.txn", transaction.read_version)
-    } else {
-        format!("{}-{}.txn", transaction.read_version, transaction.uuid)
-    };
+    let file_name = format!("{}-{}.txn", transaction.read_version, uuid::Uuid::new_v4());
     let path = base_path
         .clone()
         .join(TRANSACTIONS_DIR)

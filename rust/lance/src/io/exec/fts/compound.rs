@@ -153,6 +153,14 @@ impl CompoundQueryExec {
         )
     }
 
+    /// Bind an exact ordered selection of committed FTS segment UUIDs.
+    ///
+    /// Resolution is deferred until the output stream is polled and searches
+    /// all logical indices. Duplicate UUIDs are removed while preserving their
+    /// first-occurrence order.
+    /// The selection must be nonempty and belong to one FTS index compatible
+    /// with the query column, document granularity, and index settings; it never
+    /// falls back to another index. See [`Self`] for an example.
     pub fn new_with_segment_uuids(
         dataset: Arc<Dataset>,
         query: FtsQuery,
@@ -1141,7 +1149,7 @@ impl ExecutionPlan for CompoundQueryExec {
                 && preset_base_scorer.is_some();
             let scorer_override_covers_all = if scorer_only_fuzzy {
                 segment_selection
-                    .covers_all_committed(&dataset, column, DocumentGranularity::Row, &segments)
+                    .covers_all_committed(&dataset, &segments)
                     .await?
             } else {
                 true
@@ -1308,6 +1316,7 @@ impl ExecutionPlan for CompoundQueryExec {
                         prefilter.clone(),
                         metrics.clone(),
                         None,
+                        false,
                     )
                     .await?;
                     documents.iter_mut().for_each(|document| {
@@ -1348,6 +1357,7 @@ impl ExecutionPlan for CompoundQueryExec {
                                     prefilter.clone(),
                                     metrics.clone(),
                                     raw_score_floor,
+                                    false,
                                 )
                                 .await?;
                                 completion.iter_mut().for_each(|document| {

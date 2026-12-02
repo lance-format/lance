@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
+mod read_schemas;
+mod row_stream;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::sync::Mutex;
@@ -84,6 +87,7 @@ use crate::dataset::scanner::{
     get_default_io_buffer_size_override,
 };
 use crate::dataset::versions;
+use read_schemas::FragmentReadSchemas;
 
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
@@ -100,6 +104,16 @@ fn public_blob_v2_binary_projection_schema(projection: &Projection) -> SchemaRef
     let schema = crate::dataset::blob::public_blob_v2_binary_output_schema(&schema);
     let schema: ArrowSchema = (&schema).into();
     Arc::new(schema)
+}
+
+fn scan_output_schema(projection: &Projection, materialize_blob_v2_binary: bool) -> SchemaRef {
+    if materialize_blob_v2_binary {
+        public_blob_v2_binary_projection_schema(projection)
+    } else {
+        Arc::new(ArrowSchema::from(
+            &crate::dataset::blob::blob_v2_descriptor_schema(&projection.to_schema()),
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -186,10 +200,11 @@ struct ScopedFragmentRead {
     // Physical offsets selected before coalescing reads across small holes.
     selected_offsets: Option<Arc<RoaringBitmap>>,
     ranges: Vec<Range<u64>>,
-    projection: Arc<Projection>,
-    // `projection` plus the columns the filter needs
+    // The scan's projection plus the columns the filter needs
     read_projection: Arc<Projection>,
+    schemas: Arc<FragmentReadSchemas>,
     with_deleted_rows: bool,
+    ignore_deletions: bool,
     fragment_id_column: Option<FragmentIdColumn>,
     batch_size: u32,
     file_reader_options: Option<FileReaderOptions>,
@@ -204,6 +219,7 @@ struct ScopedFragmentRead {
 impl ScopedFragmentRead {
     fn frag_read_config(&self) -> FragReadConfig {
         let mut config = FragReadConfig::default()
+            .with_ignore_deletions(self.ignore_deletions)
             .with_row_id(self.with_deleted_rows || self.read_projection.with_row_id)
             .with_row_address(self.read_projection.with_row_addr)
             .with_row_last_updated_at_version(self.read_projection.with_row_last_updated_at_version)
@@ -211,6 +227,9 @@ impl ScopedFragmentRead {
             .with_scan_scheduler(self.scan_scheduler.clone())
             .with_base_schedulers(self.base_schedulers.clone())
             .with_reader_priority(self.priority);
+        if self.schemas.has_blob_v2_binary {
+            config = config.with_row_address(true);
+        }
         if let Some(file_reader_options) = &self.file_reader_options {
             config = config.with_file_reader_options(file_reader_options.clone());
         }
@@ -687,14 +706,10 @@ impl FilteredReadStream {
             .clone()
             .unwrap_or_else(|| dataset.fragments().clone());
 
-        let output_schema = if materialize_blob_v2_binary {
-            public_blob_v2_binary_projection_schema(&options.projection)
-        } else {
-            Arc::new(ArrowSchema::from(
-                &crate::dataset::blob::blob_v2_descriptor_schema(&options.projection.to_schema()),
-            ))
-        };
-        let output_schema = options.with_fragment_id_schema(output_schema);
+        let output_schema = options.with_fragment_id_schema(scan_output_schema(
+            &options.projection,
+            materialize_blob_v2_binary,
+        ));
         // Get scan_range_after_filter from the plan
         let scan_range_after_filter = plan.scan_range_after_filter.clone();
 
@@ -706,6 +721,7 @@ impl FilteredReadStream {
             &options,
             scan_scheduler.clone(),
             base_schedulers,
+            materialize_blob_v2_binary,
         )?;
         let fragment_readahead = options.fragment_window(
             *DEFAULT_FRAGMENT_READAHEAD,
@@ -751,7 +767,6 @@ impl FilteredReadStream {
                             metrics,
                             limit,
                             materialization_context,
-                            materialize_blob_v2_binary,
                         )
                         .in_current_span(),
                     )
@@ -760,6 +775,13 @@ impl FilteredReadStream {
             })
             .buffered(fragment_readahead);
         let task_stream = fragment_streams.try_flatten().boxed();
+        #[cfg(test)]
+        let task_stream = match options.decode_probe {
+            Some(probe) => task_stream
+                .map_ok(move |task| probe.clone().observe(task))
+                .boxed(),
+            None => task_stream,
+        };
 
         // A batch never spans fragments, so a plan touching many fragments
         // with few rows each emits one tiny batch per fragment. Fragments
@@ -1103,6 +1125,7 @@ impl FilteredReadStream {
         };
 
         Ok(FilteredReadInternalPlan {
+            ranges_exclude_deletions: options.fragments.is_none() && !options.with_deleted_rows,
             rows: fragments_to_read,
             filters,
             scan_range_after_filter,
@@ -1121,6 +1144,7 @@ impl FilteredReadStream {
         options: &FilteredReadOptions,
         scan_scheduler: Arc<ScanScheduler>,
         base_schedulers: BaseSchedulers,
+        materialize_blob_v2_binary: bool,
     ) -> Result<Vec<ScopedFragmentRead>> {
         let default_batch_size = options.batch_size.unwrap_or_else(|| {
             get_default_batch_size().unwrap_or_else(|| {
@@ -1139,6 +1163,10 @@ impl FilteredReadStream {
         // `Arc` identity since fragments share their filter's `Arc`
         let mut planned_filters: HashMap<*const Expr, (Arc<Projection>, Arc<dyn PhysicalExpr>)> =
             HashMap::new();
+        // Keyed by `Arc` identity like `planned_filters`; `projection` and
+        // `planned_filters` keep every key alive for the loop
+        let mut read_schemas: HashMap<*const Projection, Arc<FragmentReadSchemas>> = HashMap::new();
+        let output_schema = scan_output_schema(&options.projection, materialize_blob_v2_binary);
 
         for (priority, fragment) in fragments.iter().enumerate() {
             let fragment_id = fragment.id as u32;
@@ -1182,6 +1210,20 @@ impl FilteredReadStream {
                     None
                 };
 
+                let schemas = read_schemas
+                    .entry(Arc::as_ptr(&read_projection))
+                    .or_insert_with(|| {
+                        Arc::new(FragmentReadSchemas::new(
+                            dataset,
+                            &read_projection,
+                            output_schema.clone(),
+                            materialize_blob_v2_binary,
+                        ))
+                    })
+                    .clone();
+
+                // Coalescing can widen the physical ranges across deleted rows.
+                let ignore_deletions = plan.ranges_exclude_deletions && selected_offsets.is_none();
                 scoped_fragments.push(ScopedFragmentRead {
                     fragment: Arc::new(FileFragment::from_table(
                         dataset.clone(),
@@ -1190,9 +1232,10 @@ impl FilteredReadStream {
                     )),
                     ranges,
                     selected_offsets,
-                    projection: projection.clone(),
                     read_projection,
+                    schemas,
                     with_deleted_rows: options.with_deleted_rows,
+                    ignore_deletions,
                     fragment_id_column: options.fragment_id_column.clone(),
                     batch_size: default_batch_size,
                     file_reader_options: options.file_reader_options.clone(),
@@ -1797,42 +1840,29 @@ impl FilteredReadStream {
         global_metrics: Arc<FilteredReadGlobalMetrics>,
         fragment_soft_limit: Option<u64>,
         materialization_context: Arc<BlobMaterializationContext>,
-        materialize_blob_v2_binary: bool,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
         let batch_size_bytes = fragment_read_task
             .file_reader_options
             .as_ref()
             .and_then(|o| o.batch_size_bytes);
-        let output_schema = if materialize_blob_v2_binary {
-            public_blob_v2_binary_projection_schema(fragment_read_task.projection.as_ref())
-        } else {
-            Arc::new(ArrowSchema::from(
-                &crate::dataset::blob::blob_v2_descriptor_schema(
-                    &fragment_read_task.projection.to_schema(),
-                ),
-            ))
-        };
-
-        let output_read_schema = Arc::new(fragment_read_task.read_projection.to_schema());
-        let bare_read_schema = fragment_read_task.read_projection.to_bare_schema();
-        let has_blob_v2_binary =
-            crate::dataset::blob::schema_has_blob_v2_binary_view(&bare_read_schema);
-        let materialize_blob_v2_binary = materialize_blob_v2_binary && has_blob_v2_binary;
-        let read_schema = if has_blob_v2_binary {
-            crate::dataset::blob::blob_v2_descriptor_schema(&bare_read_schema)
-        } else {
-            bare_read_schema
-        };
-        let mut frag_read_config = fragment_read_task.frag_read_config();
+        let schemas = fragment_read_task.schemas.clone();
+        let output_schema = schemas.output_schema.clone();
+        let output_read_schema = schemas.output_read_schema.clone();
+        let materialize_blob_v2_binary = schemas.materialize_blob_v2_binary;
         let selected_offsets = fragment_read_task.selected_offsets.take();
         let drop_row_addr =
-            !fragment_read_task.read_projection.with_row_addr && !has_blob_v2_binary;
-        if has_blob_v2_binary || selected_offsets.is_some() {
+            !fragment_read_task.read_projection.with_row_addr && !schemas.has_blob_v2_binary;
+        let mut frag_read_config = fragment_read_task.frag_read_config();
+        if selected_offsets.is_some() {
             frag_read_config = frag_read_config.with_row_address(true);
         }
         let mut fragment_reader = fragment_read_task
             .fragment
-            .open(&read_schema, frag_read_config)
+            .open_with_open_cache(
+                schemas.read_schema.as_ref(),
+                frag_read_config,
+                &schemas.open_cache,
+            )
             .await?;
 
         if fragment_read_task.with_deleted_rows {
@@ -2147,6 +2177,12 @@ fn projected_column_names(projection: &Projection) -> Vec<String> {
 /// Options for a filtered read.
 #[derive(Debug, Clone)]
 pub struct FilteredReadOptions {
+    /// A terminal ranked page may attach columns in storage or completion order.
+    pub(crate) unordered_row_stream: bool,
+    /// Upper bound on already selected, reorderable search hits, when known.
+    pub(crate) selected_page_rows: Option<usize>,
+    #[cfg(test)]
+    decode_probe: Option<Arc<row_stream::DecodeProbe>>,
     /// The range of rows to read before applying the filter.
     pub scan_range_before_filter: Option<Range<u64>>,
     /// The range of rows to read after applying the filter.
@@ -2248,6 +2284,10 @@ impl FilteredReadOptions {
 
     pub fn new(projection: Projection) -> Self {
         Self {
+            unordered_row_stream: false,
+            selected_page_rows: None,
+            #[cfg(test)]
+            decode_probe: None,
             scan_range_before_filter: None,
             scan_range_after_filter: None,
             with_deleted_rows: false,
@@ -2689,6 +2729,9 @@ pub struct FilteredReadPlan {
 /// This avoids expensive range↔bitmap conversion
 #[derive(Clone, Debug)]
 struct FilteredReadInternalPlan {
+    /// Only internal scans over manifest descriptors guarantee live physical ranges.
+    /// Imported and row-stream plans must keep the reader's deletion check.
+    ranges_exclude_deletions: bool,
     /// Fragment ID to ranges to read (BTreeMap for deterministic order with scan_range_after_filter)
     rows: BTreeMap<u32, Vec<Range<u64>>>,
     /// Filter to apply per fragment (fragments not here don't need filtering)
@@ -2887,6 +2930,7 @@ impl FilteredReadExec {
             .equivalence_properties()
             .oeq_class()
             .iter()
+            .filter(|_| !options.unordered_row_stream)
             .filter_map(|ordering| project_ordering(ordering, &output_schema));
         let equivalence_properties =
             EquivalenceProperties::new_with_orderings(output_schema.clone(), orderings);
@@ -3114,6 +3158,7 @@ impl FilteredReadExec {
             }
         }
         let internal_plan = FilteredReadInternalPlan {
+            ranges_exclude_deletions: false,
             rows,
             filters: plan.filters,
             scan_range_after_filter: plan.scan_range_after_filter,
@@ -3597,6 +3642,7 @@ impl RowStreamRead {
         }
         Ok((
             FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3773,6 +3819,7 @@ impl RowStreamRead {
         else {
             // Every key is null
             return Ok(FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3817,6 +3864,7 @@ impl RowStreamRead {
             }
         }
         Ok(FilteredReadInternalPlan {
+            ranges_exclude_deletions: false,
             rows,
             filters: HashMap::new(),
             scan_range_after_filter: None,
@@ -3881,12 +3929,12 @@ impl RowStreamRead {
     /// Read the batch's planned ranges through the same executor as a scan,
     /// returning the rows in storage order, deduplicated, with the key
     /// column included
-    async fn read_batch(
+    fn planned_read(
         &self,
         internal_plan: FilteredReadInternalPlan,
         options: FilteredReadOptions,
         batch_index: u32,
-    ) -> DataFusionResult<MaterializedBlobBatch> {
+    ) -> DataFusionResult<FilteredReadStream> {
         let fragment_count = self
             .source
             .read_options
@@ -3896,7 +3944,7 @@ impl RowStreamRead {
             .len();
         // Use the full scope as the stride even when this batch reads a subset.
         let priority_offset = batch_index.saturating_mul(fragment_count as u32);
-        let read = FilteredReadStream::try_new(
+        Ok(FilteredReadStream::try_new(
             self.dataset.clone(),
             options,
             self.global_metrics.clone(),
@@ -3907,16 +3955,15 @@ impl RowStreamRead {
             false,
             self.materialization_context.clone(),
             false,
-        )?;
-        let decode_parallelism = match self.source.read_options.threading_mode {
+        )?)
+    }
+
+    fn decode_parallelism(&self) -> usize {
+        match self.source.read_options.threading_mode {
             FilteredReadThreadingMode::OnePartitionMultipleThreads(n) => n,
             FilteredReadThreadingMode::MultiplePartitions(n) => n,
-        };
-        let read_batches = read.collect_all(decode_parallelism.max(1)).await?;
-        Ok(MaterializedBlobBatch::concat(
-            &read.output_schema,
-            read_batches,
-        )?)
+        }
+        .max(1)
     }
 
     /// Align the read rows back to the batch's row order and merge the
@@ -3946,6 +3993,7 @@ impl RowStreamRead {
         batch: RecordBatch,
         batch_index: u32,
         admission: crate::dataset::blob::BlobMaterializationAdmission,
+        decode_parallelism: usize,
     ) -> DataFusionResult<Vec<MaterializedBlobBatch>> {
         if batch.num_rows() == 0 {
             return Ok(vec![MaterializedBlobBatch::unreserved(
@@ -3953,7 +4001,9 @@ impl RowStreamRead {
             )]);
         }
         let (internal_plan, options) = self.plan_batch(self.key_array(&batch, "input")?).await?;
-        let read_data = self.read_batch(internal_plan, options, batch_index).await?;
+        let read = self.planned_read(internal_plan, options, batch_index)?;
+        let read_batches = read.collect_all(decode_parallelism).await?;
+        let read_data = MaterializedBlobBatch::concat(&read.output_schema, read_batches)?;
         let attached = self.attach_columns(batch, read_data)?;
         let batch_size_bytes = self
             .source
@@ -3979,72 +4029,6 @@ impl RowStreamRead {
         } else {
             Ok(vec![result])
         }
-    }
-
-    fn apply(
-        self: Arc<Self>,
-        input: SendableRecordBatchStream,
-        fixed_row_limit: Option<usize>,
-    ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
-        let batch_target_rows = self
-            .source
-            .read_options
-            .batch_size
-            .map(|batch_size| batch_size as usize)
-            .unwrap_or_else(|| get_default_batch_size().unwrap_or(BATCH_SIZE_FALLBACK));
-        let on_result = self.clone();
-        let on_done = self.clone();
-        // Bound the number of input keys before fetching and concatenating their
-        // columns. A row-only coalescer passes large input batches through whole.
-        let batches = if let Some(rows) = fixed_row_limit.filter(|&rows| rows < batch_target_rows) {
-            StrictBatchSizeStream::new(input, rows).left_stream()
-        } else {
-            coalesce_batches(input, batch_target_rows).right_stream()
-        };
-        batches
-            .enumerate()
-            .map(move |(batch_index, batch)| {
-                let batch = batch?;
-                let this = self.clone();
-                let admission = this.materialization_context.admission();
-                DataFusionResult::Ok(
-                    // SpawnedTask aborts on drop: cancelling the query
-                    // cancels in-flight batches
-                    SpawnedTask::spawn(
-                        this.execute_batch(batch, batch_index as u32, admission)
-                            .in_current_span(),
-                    )
-                    .map(|res| match res {
-                        Ok(result) => result,
-                        Err(join_error) => Err(DataFusionError::External(Box::new(join_error))),
-                    }),
-                )
-            })
-            .boxed()
-            .try_buffered(ROW_STREAM_CONCURRENT_BATCHES)
-            .map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)))
-            .try_flatten()
-            .map_ok(MaterializedBlobBatch::into_batch)
-            .map(move |result| {
-                on_result
-                    .global_metrics
-                    .io_metrics
-                    .record(&on_result.scan_scheduler);
-                match on_result
-                    .baseline_metrics
-                    .record_poll(Poll::Ready(Some(result)))
-                {
-                    Poll::Ready(Some(result)) => result,
-                    _ => unreachable!("record_poll returned a different poll state"),
-                }
-            })
-            .finally(move || {
-                on_done.baseline_metrics.done();
-                on_done
-                    .global_metrics
-                    .io_metrics
-                    .record(&on_done.scan_scheduler);
-            })
     }
 }
 
@@ -4121,11 +4105,16 @@ impl DisplayAs for FilteredReadExec {
                 .map(|f| f.name().as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let order = if self.options.unordered_row_stream {
+                ", output_order=unspecified"
+            } else {
+                ""
+            };
             return match t {
                 DisplayFormatType::Default | DisplayFormatType::Verbose => {
                     write!(
                         f,
-                        "LanceRead: uri={}, projection=[{}], source=stream({})",
+                        "LanceRead: uri={}, projection=[{}], source=stream({}){order}",
                         self.dataset.data_dir(),
                         columns,
                         source.key_column,
@@ -4134,7 +4123,7 @@ impl DisplayAs for FilteredReadExec {
                 DisplayFormatType::TreeRender => {
                     write!(
                         f,
-                        "LanceRead\nuri={}\nprojection=[{}]\nsource=stream({})",
+                        "LanceRead\nuri={}\nprojection=[{}]\nsource=stream({}){order}",
                         self.dataset.data_dir(),
                         columns,
                         source.key_column,
@@ -4228,7 +4217,10 @@ impl ExecutionPlan for FilteredReadExec {
     fn maintains_input_order(&self) -> Vec<bool> {
         // Row-stream reads realign fetched rows to the incoming keys and emit
         // concurrent batches in input order. Row-set inputs only select scan rows.
-        vec![self.row_stream_input().is_some(); self.children().len()]
+        vec![
+            self.row_stream_input().is_some() && !self.options.unordered_row_stream;
+            self.children().len()
+        ]
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -4607,15 +4599,19 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::index::DatasetIndexExt;
+    use arrow::datatypes::{Int32Type, Int64Type};
     use arrow::{
         compute::concat_batches,
         datatypes::{Float32Type, UInt32Type, UInt64Type},
     };
     use arrow_array::{
-        Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, UInt32Array, cast::AsArray,
+        Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
+        LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator, StructArray, UInt32Array,
+        cast::AsArray,
     };
-    use arrow_schema::DataType;
+    use arrow_schema::{DataType, Field as ArrowField, Fields as ArrowFields};
     use itertools::Itertools;
+    use lance_arrow::BLOB_META_KEY;
     use lance_core::datatypes::OnMissing;
     use lance_core::utils::address::RowAddress;
     use lance_core::utils::tempfile::TempStrDir;
@@ -4635,7 +4631,10 @@ mod tests {
     };
 
     use crate::{
-        dataset::{InsertBuilder, WriteDestination, WriteMode, WriteParams},
+        dataset::{
+            ColumnAlteration, InsertBuilder, NewColumnTransform, WriteDestination, WriteMode,
+            WriteParams,
+        },
         index::loading::DatasetIndexInternalExt,
         io::exec::scalar_index::ScalarIndexExec,
         utils::test::{DatagenExt, FragmentCount, FragmentRowCount},
@@ -5962,6 +5961,7 @@ mod tests {
             &options,
             FilteredReadStream::make_scan_scheduler(&fixture.dataset, &options),
             FilteredReadStream::make_base_schedulers(&options),
+            true,
         )
         .unwrap();
         assert_eq!(scoped.len(), 3);
@@ -6521,41 +6521,6 @@ mod tests {
                 .collect();
             assert_eq!(actual.iter().collect::<Vec<_>>(), expected);
         }
-    }
-
-    #[test]
-    fn test_trim_ranges() {
-        let ranges = vec![0..10, 15..25, 30..40];
-
-        assert_eq!(
-            FilteredReadStream::trim_ranges(ranges.clone(), 0..25, &(0..10)),
-            vec![0..10]
-        );
-
-        assert_eq!(
-            FilteredReadStream::trim_ranges(ranges.clone(), 0..25, &(10..15)),
-            vec![15..20]
-        );
-
-        assert_eq!(
-            FilteredReadStream::trim_ranges(ranges.clone(), 0..25, &(15..20)),
-            vec![20..25]
-        );
-
-        assert_eq!(
-            FilteredReadStream::trim_ranges(ranges, 0..25, &(15..25)),
-            vec![20..25, 30..35]
-        );
-    }
-
-    #[test]
-    fn test_full_frag_range() {
-        let dv = Arc::new(DeletionVector::Set(HashSet::from_iter([
-            13, 52, 51, 51, 17,
-        ])));
-        let ranges = FilteredReadStream::full_frag_range(53, &Some(dv));
-        let expected = vec![0..13, 14..17, 18..51];
-        assert_eq!(ranges, expected);
     }
 
     #[rstest]
@@ -8028,6 +7993,53 @@ mod tests {
         }
 
         #[rstest]
+        #[case::unique(vec![Some(14_u64), None, Some(2), Some(13)], vec![(2, 2), (14, 0)])]
+        #[case::duplicate(vec![Some(14_u64), None, Some(2), Some(13), Some(2)], vec![(2, 2), (2, 4), (14, 0)])]
+        #[tokio::test]
+        async fn unordered_row_stream_keeps_occurrence_payload(
+            #[case] keys: Vec<Option<u64>>,
+            #[case] expected: Vec<(i32, u32)>,
+        ) {
+            let (_dir, dataset) = row_id_fixture(true).await;
+            let dataset = Arc::new(dataset);
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new(ROW_ID, DataType::UInt64, true),
+                ArrowField::new("occurrence", DataType::UInt32, false),
+            ]));
+            let input = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(UInt64Array::from(keys.clone())),
+                    Arc::new(UInt32Array::from_iter_values(0..keys.len() as u32)),
+                ],
+            )
+            .unwrap();
+            let mut options = FilteredReadOptions::basic_full_read(&dataset);
+            options.unordered_row_stream = true;
+            let read =
+                FilteredReadExec::try_new(dataset, options, Some(rows_input(vec![input]))).unwrap();
+            assert_eq!(read.maintains_input_order(), [false]);
+            assert!(read.properties().output_ordering().is_none());
+            let batches = run(&read).await;
+            let result = concat_batches(&read.schema(), &batches).unwrap();
+            let mut pairs: Vec<_> = result["i"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+                .zip(
+                    result["occurrence"]
+                        .as_primitive::<arrow_array::types::UInt32Type>()
+                        .values()
+                        .iter()
+                        .copied(),
+                )
+                .collect();
+            pairs.sort_unstable();
+            assert_eq!(pairs, expected);
+        }
+
+        #[rstest]
         #[case::retain_ordering(true, false)]
         #[case::remap_and_keep_prefix(false, false)]
         #[case::retain_key_ordering(true, true)]
@@ -8165,6 +8177,7 @@ mod tests {
             let mut rows = BTreeMap::new();
             rows.insert(2u32, vec![0u64..5]);
             let plan = FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -8180,6 +8193,7 @@ mod tests {
                 &options,
                 scheduler,
                 base_schedulers,
+                true,
             )
             .unwrap();
             assert_eq!(scoped.len(), 1);
@@ -8219,6 +8233,7 @@ mod tests {
                 .map(|frag| (frag.id as u32, vec![0u64..10]))
                 .collect::<BTreeMap<_, _>>();
             let plan = FilteredReadInternalPlan {
+                ranges_exclude_deletions: false,
                 rows,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -8233,6 +8248,7 @@ mod tests {
                 &options,
                 scheduler,
                 base_schedulers.clone(),
+                true,
             )
             .unwrap();
             assert_eq!(scoped.len(), 3);
@@ -9670,4 +9686,7 @@ mod tests {
                 });
         });
     }
+
+    mod deletion_scan;
+    mod open_cache;
 }
