@@ -396,9 +396,13 @@ impl Scanner {
             FilteredReadThreadingMode::OnePartitionMultipleThreads(self.batch_readahead),
         );
 
-        if let Some(batch_size) = self.batch_size {
+        if self.strict_batch_memory_accounting {
+            read_options =
+                read_options.with_batch_size(validate_batch_size(self.get_batch_size())?);
+        } else if let Some(batch_size) = self.batch_size {
             read_options = read_options.with_batch_size(validate_batch_size(batch_size)?);
         }
+        read_options.keep_batch_size = self.keep_batch_size;
 
         if let Some(file_reader_options) = self.resolved_file_reader_options() {
             read_options = read_options.with_file_reader_options(file_reader_options);
@@ -1189,14 +1193,17 @@ impl Scanner {
         } else {
             None
         };
-        Arc::new(LanceScanExec::new_with_fragment_id(
-            self.dataset.clone(),
-            fragments,
-            range,
-            projection,
-            config,
-            fragment_id_column,
-        ))
+        Arc::new(
+            LanceScanExec::new_with_fragment_id(
+                self.dataset.clone(),
+                fragments,
+                range,
+                projection,
+                config,
+                fragment_id_column,
+            )
+            .with_keep_batch_size(self.keep_batch_size),
+        )
     }
 
     fn pushdown_scan(

@@ -15,6 +15,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_index::IndexType;
 use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::spill::{LocalSpillStore, SpillStore};
 
 pub use lance_core::utils::request_planner::{
@@ -116,6 +117,8 @@ pub struct Session {
     /// See [`Self::with_datafusion_session`]. Held type-erased so that proving
     /// `Session: Send + Sync` does not walk DataFusion's plan types.
     datafusion_session: Option<Arc<dyn Any + Send + Sync>>,
+    /// Shared session read-admission policy.
+    read_budget: Option<Arc<ReadMemoryBudget>>,
 }
 
 impl DeepSizeOf for Session {
@@ -404,6 +407,46 @@ impl Session {
             .and_then(|session| session.downcast_ref())
     }
 
+    /// Enable soft read admission for datasets sharing this session. It
+    /// applies to the budgeted paths in `FilteredReadExec` (including
+    /// row-stream reads) and `LanceScanExec`. Direct `Dataset::take` calls
+    /// and the independently configured index and metadata caches are outside
+    /// this policy.
+    ///
+    /// Reads reserve their next chunk and wait if read-ahead would exceed the
+    /// limit. A reader holding no reservation can overdraw when its next chunk
+    /// would take total reservations over the limit. Only one query can hold
+    /// the overdraft at a time, and its readers share it.
+    ///
+    /// Experimental strict-batch accounting separately enforces the execution
+    /// pool's hard limit on accounted local reads and retained batch backing.
+    /// That guarantee excludes decoder workspace, general sorting, and full
+    /// index builds.
+    ///
+    /// ```
+    /// use lance::session::Session;
+    ///
+    /// let session = Session::default().with_read_memory_limit(64 * 1024 * 1024);
+    /// assert!(session.read_budget().is_some());
+    /// ```
+    pub fn with_read_memory_limit(self, limit_bytes: u64) -> Self {
+        self.with_read_memory_budget(ReadMemoryBudget::new(limit_bytes))
+    }
+
+    /// Enable the read admission described by [`Self::with_read_memory_limit`]
+    /// with an explicitly configured budget, such as a custom chunk size.
+    pub fn with_read_memory_budget(mut self, budget: ReadMemoryBudget) -> Self {
+        self.read_budget = Some(Arc::new(budget));
+        self
+    }
+
+    /// The configured soft admission budget shared by this session's datasets,
+    /// if enabled with [`Self::with_read_memory_limit`] or
+    /// [`Self::with_read_memory_budget`].
+    pub fn read_budget(&self) -> Option<&Arc<ReadMemoryBudget>> {
+        self.read_budget.as_ref()
+    }
+
     /// Return a reference to the session's spill store.
     ///
     /// Callers use this to obtain reclaimable scratch space for intermediate
@@ -476,6 +519,7 @@ impl Session {
             ivf_request_planner: None,
             rabit_scan_factory: None,
             datafusion_session: None,
+            read_budget: None,
         }
     }
 

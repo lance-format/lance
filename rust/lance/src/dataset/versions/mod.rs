@@ -18,6 +18,7 @@ use lance_core::{
     datatypes::{Field, Projection, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
+use lance_io::read_budget::BudgetReader;
 use lance_table::format::Fragment;
 
 use super::Dataset;
@@ -44,6 +45,8 @@ pub fn create_scan_stream(
     offsets: Option<Range<u64>>,
     projection: Arc<Schema>,
     config: LanceScanConfig,
+    keep_batch_size: bool,
+    read_budget: Option<BudgetReader>,
     metrics: &ExecutionPlanMetricsSet,
     partition: usize,
     fragment_id_column: Option<crate::io::exec::FragmentIdColumn>,
@@ -63,7 +66,15 @@ pub fn create_scan_stream(
         | ConcreteFileVersion::V2_1
         | ConcreteFileVersion::V2_2
         | ConcreteFileVersion::V2_3 => LanceStream::try_new_v2(
-            dataset, fragments, offsets, projection, config, metrics, partition,
+            dataset,
+            fragments,
+            offsets,
+            projection,
+            config,
+            keep_batch_size,
+            read_budget,
+            metrics,
+            partition,
         ),
     }
 }
