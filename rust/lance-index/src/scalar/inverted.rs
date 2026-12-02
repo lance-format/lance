@@ -50,7 +50,7 @@ pub use cross_column::cross_column_compound_search;
 use datafusion_execution::SendableRecordBatchStream;
 use documents::DocumentRemapping;
 pub use index::*;
-use lance_core::{Result, cache::LanceCache};
+use lance_core::{ROW_ADDR, ROW_ID, Result, cache::LanceCache};
 pub use lance_tokenizer::Language;
 pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};
 pub use tokenizer::*;
@@ -493,12 +493,50 @@ use super::IndexStore;
 pub struct InvertedIndexPlugin;
 
 impl InvertedIndexPlugin {
+    /// Train a segment in the row-address domain, at
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`].
+    ///
+    /// The training data must carry [`ROW_ADDR`], which is also the column the
+    /// segment stores its document identities under. A caller on a dataset
+    /// without stable row ids -- where a row id and a row address are the same
+    /// value, so an older reader can still be served -- passes
+    /// [`Self::legacy_index_version`] to
+    /// [`Self::train_inverted_index_at_version`] instead.
     pub async fn train_inverted_index(
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         params: InvertedIndexParams,
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        Self::train_inverted_index_at_version(
+            data,
+            index_store,
+            params,
+            fragment_ids,
+            progress,
+            INVERTED_ROW_ADDR_DOMAIN_VERSION,
+        )
+        .await
+    }
+
+    /// Like [`Self::train_inverted_index`], committing the finished segment at
+    /// `index_version`.
+    ///
+    /// The version is the single input that decides the stored layout: the
+    /// document identity column follows from it through
+    /// [`Self::identity_column_for_version`], so a segment can never be
+    /// labelled one way and written the other. `index_version` must be one
+    /// this build writes for `params` -- either
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] or the pre-migration
+    /// [`Self::legacy_index_version`] for them.
+    pub async fn train_inverted_index_at_version(
+        data: SendableRecordBatchStream,
+        index_store: &dyn IndexStore,
+        params: InvertedIndexParams,
+        fragment_ids: Option<Vec<u32>>,
+        progress: Arc<dyn IndexBuildProgress>,
+        index_version: u32,
     ) -> Result<CreatedIndex> {
         let fragment_mask = fragment_ids.as_ref().and_then(|frag_ids| {
             if !frag_ids.is_empty() {
@@ -512,22 +550,59 @@ impl InvertedIndexPlugin {
         });
 
         params.validate_format_version()?;
-        let format_version = params.resolved_format_version();
-        let is_element_document = params.get_document_granularity().is_list_element();
+        let legacy_version = Self::legacy_index_version(&params);
+        if index_version != INVERTED_ROW_ADDR_DOMAIN_VERSION && index_version != legacy_version {
+            return Err(Error::invalid_input(format!(
+                "cannot train an FTS segment at index_version {index_version}: this build \
+                 writes {INVERTED_ROW_ADDR_DOMAIN_VERSION} (the row-address domain) or \
+                 {legacy_version} (the pre-migration version for these parameters)"
+            )));
+        }
         let details = pbold::InvertedIndexDetails::try_from(&params)?;
         let mut inverted_index =
             InvertedIndexBuilder::new_with_fragment_mask(params, fragment_mask)
-                .with_progress(progress);
+                .with_progress(progress)
+                .at_index_version(index_version);
         let files = inverted_index.update(data, index_store, None).await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&details).unwrap(),
-            index_version: if is_element_document {
-                INVERTED_INDEX_VERSION_V3
-            } else {
-                format_version.index_version()
-            },
+            index_version,
             files,
         })
+    }
+
+    /// The column a segment committed at `index_version` stores its document
+    /// identities under.
+    ///
+    /// The two are one decision, never two: from
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] a segment holds physical row
+    /// addresses and names the column [`ROW_ADDR`]; below it the column holds
+    /// row ids under [`ROW_ID`], the name an older reader looks for. Deriving
+    /// the name here is what keeps a v4 segment from being written with a
+    /// `_rowid` column, which the format does not allow.
+    pub fn identity_column_for_version(index_version: u32) -> &'static str {
+        if index_version >= INVERTED_ROW_ADDR_DOMAIN_VERSION {
+            ROW_ADDR
+        } else {
+            ROW_ID
+        }
+    }
+
+    /// The version a freshly trained segment takes on a dataset without stable
+    /// row ids, where a row id and a row address are the same value so the
+    /// trained data is identical in either domain.
+    ///
+    /// Writing that version instead of [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]
+    /// keeps the segment readable by builds predating the migration. It is the
+    /// version implied by the posting format, except that
+    /// list-element-granularity documents require the V3 reader capability
+    /// (element-document coordinates) whatever the posting format.
+    pub fn legacy_index_version(params: &InvertedIndexParams) -> u32 {
+        if params.get_document_granularity().is_list_element() {
+            INVERTED_INDEX_VERSION_V3
+        } else {
+            params.resolved_format_version().index_version()
+        }
     }
 
     /// Return true if the query can be used to speed up contains_tokens queries
@@ -542,18 +617,39 @@ impl InvertedIndexPlugin {
 struct InvertedIndexTrainingRequest {
     parameters: InvertedIndexParams,
     criteria: TrainingCriteria,
+    /// The `index_version` the trained segment will be committed with, which
+    /// also decides the column it writes document identities under (see
+    /// [`InvertedIndexPlugin::identity_column_for_version`]). Defaults to the
+    /// row-address domain the training data is always scanned in;
+    /// [`TrainingRequest::set_stable_row_ids`] lowers it where an older reader
+    /// can still be served.
+    index_version: u32,
 }
 
 impl InvertedIndexTrainingRequest {
     pub fn new(parameters: InvertedIndexParams) -> Self {
         Self {
             parameters,
-            criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_id(),
+            index_version: INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
         }
     }
 }
 
 impl TrainingRequest for InvertedIndexTrainingRequest {
+    fn set_stable_row_ids(&mut self, stable_row_ids: bool) {
+        // Training always scans row addresses. Without stable row ids a row id
+        // is that same value, so the segment can be committed in the
+        // pre-migration format an older reader still understands -- and
+        // naming the version here, before training, is what makes it write
+        // that format's `ROW_ID` column too.
+        self.index_version = if stable_row_ids {
+            INVERTED_ROW_ADDR_DOMAIN_VERSION
+        } else {
+            InvertedIndexPlugin::legacy_index_version(&self.parameters)
+        };
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -614,12 +710,13 @@ impl BasicTrainer for InvertedIndexPlugin {
                     "must provide training request created by new_training_request".into(),
                 )
             })?;
-        Self::train_inverted_index(
+        Self::train_inverted_index_at_version(
             data,
             index_store,
             request.parameters.clone(),
             fragment_ids,
             progress,
+            request.index_version,
         )
         .await
     }
@@ -644,7 +741,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
     }
 
     fn version(&self) -> u32 {
-        INVERTED_INDEX_VERSION_V3
+        INVERTED_ROW_ADDR_DOMAIN_VERSION
     }
 
     fn new_query_parser(
@@ -675,11 +772,13 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         &self,
         index_store: Arc<dyn IndexStore>,
         index_details: &prost_types::Any,
-        _index_version: u32,
+        index_version: u32,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index = InvertedIndex::load(index_store, frag_reuse_index, cache).await?;
+        let index = InvertedIndex::load(index_store, frag_reuse_index, cache)
+            .in_domain_of_version(index_version)
+            .await?;
         let details = decode_inverted_details(index_details)?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
@@ -699,12 +798,13 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         &self,
         index_store: Arc<dyn IndexStore>,
         index_details: &prost_types::Any,
-        _index_version: u32,
+        index_version: u32,
         frag_reuse_index: Option<Arc<dyn BatchRowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index =
-            InvertedIndex::load_with_remapping(index_store, frag_reuse_index, cache).await?;
+        let index = InvertedIndex::load_with_remapping(index_store, frag_reuse_index, cache)
+            .in_domain_of_version(index_version)
+            .await?;
         let details = decode_inverted_details(index_details)?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
@@ -916,9 +1016,9 @@ mod tests {
     }
 
     #[test]
-    fn test_plugin_version_tracks_v3_capability_gate() {
+    fn test_plugin_version_tracks_row_addr_domain_gate() {
         let plugin = InvertedIndexPlugin;
-        assert_eq!(plugin.version(), INVERTED_INDEX_VERSION_V3);
+        assert_eq!(plugin.version(), INVERTED_ROW_ADDR_DOMAIN_VERSION);
     }
 
     fn list_documents<Offset: OffsetSizeTrait>(values: ArrayRef) -> ArrayRef {
@@ -956,15 +1056,22 @@ mod tests {
         ] {
             let docs = documents(values);
             let rows = Arc::new(UInt64Array::from_iter_values(0..docs.len() as u64)) as ArrayRef;
-            let batch = RecordBatch::try_from_iter([("text", docs), (ROW_ID, rows)]).unwrap();
+            let batch =
+                RecordBatch::try_from_iter([("text", docs.clone()), (ROW_ID, rows.clone())])
+                    .unwrap();
             assert_eq!(
                 flat_full_text_search(&[&batch], "text", "alpha", None).unwrap(),
                 expected_rows,
             );
 
-            let schema = batch.schema();
+            // The flat path reads `ROW_ID`; training scans row addresses
+            // (`InvertedIndexTrainingRequest`). This fixture has no stable row
+            // ids, so the two are the same values under either name.
+            let training = RecordBatch::try_from_iter([("text", docs), (ROW_ADDR, rows)]).unwrap();
+            let schema = training.schema();
             let request = plugin.new_training_request("{}", schema.field(0)).unwrap();
-            let input = RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(batch)]));
+            let input =
+                RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(training)]));
             let cache = Arc::new(LanceCache::no_cache());
             let directory = TempDir::default();
             let store = Arc::new(LanceIndexStore::new(

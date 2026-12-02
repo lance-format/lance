@@ -2,13 +2,18 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use arrow_array::{FixedSizeListArray, Float64Array, StructArray, UInt64Array};
+use arrow_array::types::{Int16Type, Int64Type, UInt8Type, UInt16Type, UInt32Type};
+use arrow_array::{
+    FixedSizeListArray, Float64Array, Int64Array, PrimitiveArray, StructArray, UInt64Array,
+};
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use lance_core::{Error, Result};
 use lance_encoding::format::pb23::sparse_structural_layer::Layer as SparseLayer;
 use lance_encoding::{
     buffer::LanceBuffer,
     compression::BlockCompressor,
+    compression_config::{CompressionFieldParams, CompressionParams},
+    constants::{AXIS_DELTA_META_KEY, COMPRESSION_META_KEY, STRUCTURAL_ENCODING_META_KEY},
     data::{BlockInfo, DataBlock, FixedWidthDataBlock},
     decoder::{ColumnInfo, PageEncoding, PageInfo},
     encodings::physical::{
@@ -18,6 +23,7 @@ use lance_encoding::{
     format::{EncodingUtils, metadata, pb, pb23},
     statistics::ComputeStat,
 };
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::ops::Range;
 
 const ROWS: usize = 11;
@@ -522,16 +528,26 @@ async fn read_selection(
 async fn assert_selections(bytes: &[u8], expected: &RecordBatch) {
     let fs = FsFixture::default();
     let reader = open_current_fixture(&fs, bytes).await.unwrap();
-    let indices = UInt32Array::from(vec![2, 3, 5, 8, 10]);
+    assert_reader_selections(&reader, expected, 3..9, &[2, 3, 5, 8, 10]).await;
+}
+
+async fn assert_reader_selections(
+    reader: &FileReader,
+    expected: &RecordBatch,
+    range: Range<usize>,
+    indices: &[u32],
+) {
+    let slice = expected.slice(range.start, range.len());
+    let indices = UInt32Array::from(indices.to_vec());
     for (selection, expected) in [
         (ReadBatchParams::RangeFull, expected.clone()),
-        (ReadBatchParams::Range(3..9), expected.slice(3, 6)),
+        (ReadBatchParams::Range(range), slice),
         (
             ReadBatchParams::Indices(indices.clone()),
             arrow_select::take::take_record_batch(expected, &indices).unwrap(),
         ),
     ] {
-        let batches = read_selection(&reader, selection).await.unwrap();
+        let batches = read_selection(reader, selection).await.unwrap();
         let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
         assert_record_batch_eq(&actual, &expected);
     }
@@ -782,18 +798,19 @@ async fn sparse_structural_fsl_ancestor_of_fsl_value(#[case] duplicate: bool) {
 async fn dense_chunked_fsl_inside_variable_list_counts_values() {
     let rows = ListRows::new(&[3], true, false, false);
     let values = rows.batch.column(0).clone();
-    let item =
-        Field::new("item", values.data_type().clone(), false).with_metadata(HashMap::from([(
-            "lance-encoding:structural-encoding".into(),
-            "miniblock".into(),
-        )]));
+    let item = Field::new("item", values.data_type().clone(), false).with_metadata(HashMap::from(
+        [(COMPRESSION_META_KEY.into(), "none".into())],
+    ));
     let list = ListArray::new(
         Arc::new(item),
         OffsetBuffer::new(ScalarBuffer::from(LIST_OFFSETS.to_vec())),
         values,
         None,
     );
-    let expected = RecordBatch::try_from_iter([("value", Arc::new(list) as ArrayRef)]).unwrap();
+    let expected = integer_fsl_batch(
+        Arc::new(list),
+        HashMap::from([(STRUCTURAL_ENCODING_META_KEY.into(), "miniblock".into())]),
+    );
     let schema = LanceSchema::try_from(expected.schema().as_ref()).unwrap();
     let bytes = write_current_fixture(ConcreteFileVersion::V2_3, &expected, &schema).await;
     let fs = FsFixture::default();
@@ -1180,4 +1197,653 @@ async fn all_null_fsl_children_keep_valid_rows(
         }
     }
     assert_selections(&bytes, &batch).await;
+}
+
+fn integer_fsl_array(
+    dimensions: &[i32],
+    mut children: ArrayRef,
+    validity: &[Option<NullBuffer>],
+) -> ArrayRef {
+    for (layer, &dimension) in dimensions.iter().enumerate().rev() {
+        let field = Arc::new(Field::new("item", children.data_type().clone(), true));
+        let validity = validity.get(layer).cloned().flatten();
+        children = Arc::new(FixedSizeListArray::new(
+            field, dimension, children, validity,
+        ));
+    }
+    children
+}
+
+fn integer_fsl_batch(array: ArrayRef, metadata: HashMap<String, String>) -> RecordBatch {
+    let field = Field::new("value", array.data_type().clone(), array.null_count() != 0)
+        .with_metadata(metadata);
+    RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap()
+}
+
+async fn write_integer_fsl_file(batch: &RecordBatch, params: CompressionParams) -> Vec<u8> {
+    let fs = FsFixture::default();
+    let schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
+    let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+    let options = FileWriterOptions {
+        data_cache_bytes: Some(4 * 1024 * 1024),
+        max_page_bytes: Some(4 * 1024 * 1024),
+        ..Default::default()
+    };
+    let mut writer =
+        versions::v2_3::create_writer_with_compression(object_writer, schema, options, params)
+            .unwrap();
+    for offset in (0..batch.num_rows()).step_by(128) {
+        let slice = batch.slice(offset, (batch.num_rows() - offset).min(128));
+        writer.write_batch(&slice).await.unwrap();
+    }
+    let summary = writer.finish().await.unwrap();
+    fs.object_store
+        .open(&fs.tmp_path)
+        .await
+        .unwrap()
+        .get_range(0..summary.size_bytes as usize)
+        .await
+        .unwrap()
+        .to_vec()
+}
+
+fn integer_words(count: usize, width: u32) -> Vec<u64> {
+    let mut rng = StdRng::seed_from_u64(413);
+    let mask = u64::MAX >> (64 - width);
+    (0..count).map(|_| rng.random::<u64>() & mask).collect()
+}
+
+fn fsl_leaf<'a>(
+    mut encoding: &'a metadata::CompressiveEncoding,
+    dimensions: &[i32],
+) -> &'a Compression {
+    for &dimension in dimensions {
+        let Some(Compression::FixedSizeList(list)) = encoding.compression.as_ref() else {
+            panic!("expected FSL of dimension {dimension}, got {encoding:?}");
+        };
+        assert_eq!(list.items_per_value, dimension as u64);
+        encoding = list.values.as_deref().unwrap();
+    }
+    encoding.compression.as_ref().unwrap()
+}
+
+fn planar_values(page: &PageInfo) -> (&pb23::PlanarLayout, &pb23::value_plane::Codec) {
+    let PageEncoding::Planar(layout) = &page.encoding else {
+        panic!("expected a planar page, got {:?}", page.encoding);
+    };
+    (
+        layout,
+        layout.values.as_ref().unwrap().codec.as_ref().unwrap(),
+    )
+}
+
+fn assert_zipped_integer_leaf(
+    zipped: &pb23::ZippedValues,
+    dimensions: &[i32],
+    original_width: u64,
+    packed_width: u64,
+    validity_bytes: u64,
+) {
+    let leaf = fsl_leaf(zipped.compression.as_ref().unwrap(), dimensions);
+    let Compression::OutOfLineBitpacking(leaf) = leaf else {
+        panic!("expected out-of-line FSL leaf, got {leaf:?}");
+    };
+    assert_eq!(leaf.uncompressed_bits_per_value, original_width);
+    assert_eq!(
+        leaf.values.as_deref(),
+        Some(&EncodingUtils::flat(packed_width, None))
+    );
+    let items = dimensions.iter().map(|&dim| dim as u64).product::<u64>();
+    let full_block_bytes = 128 * packed_width;
+    let tail_bytes = (items % 1024 * (original_width / 8)).min(full_block_bytes);
+    let row_bytes = items / 1024 * full_block_bytes + tail_bytes + validity_bytes;
+    assert_eq!(
+        zipped.addressing,
+        Some(pb23::zipped_values::Addressing::BitsPerValue(
+            (row_bytes * 8) as u32
+        ))
+    );
+}
+
+#[rstest]
+#[case::u8_narrow(DataType::UInt8, &[3], 4, None, true)]
+#[case::i8_padded(DataType::Int8, &[768], 4, None, false)]
+#[case::u16_nested(DataType::UInt16, &[3, 256], 9, None, false)]
+#[case::i16_chunked(DataType::Int16, &[1296], 4, None, true)]
+#[case::u32_raw_tail(DataType::UInt32, &[1296], 17, None, false)]
+#[case::i32_padded_tail(DataType::Int32, &[1500], 4, Some("fullzip"), false)]
+#[case::u64_raw_tail_on_tie(DataType::UInt64, &[1296], 17, Some("fullzip"), false)]
+#[case::i64_wide(DataType::Int64, &[2048], 17, None, false)]
+#[tokio::test]
+async fn integer_fsl_writer_layouts(
+    #[case] data_type: DataType,
+    #[case] dimensions: &[i32],
+    #[case] width: u32,
+    #[case] structural: Option<&str>,
+    #[case] expect_chunked: bool,
+) {
+    let dimension = dimensions.iter().product::<i32>() as usize;
+    let rows = if dimension == 3 { 768 } else { ROWS };
+    let words = if dimension == 3 {
+        // Distinct rows of 4-bit values so the dictionary still has first refusal.
+        (0..rows as u64)
+            .flat_map(|row| [row % 16, row / 16 % 16, row / 256])
+            .collect()
+    } else {
+        integer_words(rows * dimension, width)
+    };
+    macro_rules! integer_array {
+        ($native:ty, $arrow:ty) => {
+            Arc::new(PrimitiveArray::<$arrow>::from(
+                words
+                    .into_iter()
+                    .map(|word| word as $native)
+                    .collect::<Vec<_>>(),
+            ))
+        };
+    }
+    let items: ArrayRef = match data_type {
+        DataType::Int8 => integer_array!(i8, Int8Type),
+        DataType::UInt8 => integer_array!(u8, UInt8Type),
+        DataType::Int16 => integer_array!(i16, Int16Type),
+        DataType::UInt16 => integer_array!(u16, UInt16Type),
+        DataType::Int32 => integer_array!(i32, Int32Type),
+        DataType::UInt32 => integer_array!(u32, UInt32Type),
+        DataType::Int64 => integer_array!(i64, Int64Type),
+        DataType::UInt64 => Arc::new(UInt64Array::from(words)),
+        _ => unreachable!(),
+    };
+    let metadata = structural
+        .into_iter()
+        .map(|layout| (STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned()))
+        .collect();
+    let batch = integer_fsl_batch(integer_fsl_array(dimensions, items, &[]), metadata);
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let original_width = data_type.primitive_width().unwrap() as u64 * 8;
+    for page in reader.metadata().column_infos[0].page_infos.iter() {
+        let (layout, values) = planar_values(page);
+        assert!(layout.sparse().is_none());
+        match values {
+            pb23::value_plane::Codec::Chunked(values) if expect_chunked => {
+                assert!(values.dictionary.is_none());
+                assert_eq!(values.num_items, page.num_rows);
+                assert_eq!(values.num_buffers, 1);
+                let leaf = fsl_leaf(values.compression.as_ref().unwrap(), dimensions);
+                assert!(
+                    matches!(leaf, Compression::InlineBitpacking(bits) if bits.uncompressed_bits_per_value == original_width && bits.values.is_none()),
+                    "{leaf:?}"
+                );
+            }
+            pb23::value_plane::Codec::Zipped(values) if !expect_chunked => {
+                assert_zipped_integer_leaf(values, dimensions, original_width, u64::from(width), 0);
+            }
+            other => panic!("unexpected integer FSL value plane {other:?}"),
+        }
+    }
+    if dimension == 3 {
+        assert_reader_selections(&reader, &batch, 510..518, &[2, 511, 512, 767]).await;
+    } else {
+        assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
+    }
+}
+
+#[rstest]
+#[case::zero(false)]
+#[case::negative_outlier(true)]
+#[tokio::test]
+async fn integer_fsl_writer_inline_wide(#[case] has_outlier: bool) {
+    const DIMENSION: usize = 2048;
+    let mut words = if has_outlier {
+        integer_words(ROWS * DIMENSION, 17)
+    } else {
+        vec![0; ROWS * DIMENSION]
+    };
+    if has_outlier {
+        words[1024 + 70] = u64::MAX;
+    }
+    let items = Arc::new(Int64Array::from(
+        words
+            .into_iter()
+            .map(|word| word as i64)
+            .collect::<Vec<_>>(),
+    ));
+    let batch = integer_fsl_batch(
+        integer_fsl_array(&[DIMENSION as i32], items, &[]),
+        HashMap::new(),
+    );
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let page = &reader.metadata().column_infos[0].page_infos[0];
+    let (_, values) = planar_values(page);
+    let pb23::value_plane::Codec::Chunked(chunked) = values else {
+        panic!("expected multi-segment mini-blocks, got {values:?}");
+    };
+    assert!(matches!(
+        fsl_leaf(chunked.compression.as_ref().unwrap(), &[DIMENSION as i32]),
+        Compression::InlineBitpacking(_)
+    ));
+    let [(metadata_offset, metadata_size), (values_offset, _)] =
+        page.buffer_offsets_and_sizes.as_ref()
+    else {
+        panic!(
+            "unexpected mini-block buffers: {:?}",
+            page.buffer_offsets_and_sizes
+        );
+    };
+    let metadata = &bytes[*metadata_offset as usize..(*metadata_offset + *metadata_size) as usize];
+    let (metadata_words, remainder) = metadata.as_chunks::<4>();
+    assert!(remainder.is_empty(), "incomplete mini-block metadata word");
+    let mut cursor = *values_offset as usize;
+    let mut widths = Vec::new();
+    let mut rows_left = ROWS;
+    let mut chunk_sizes = Vec::new();
+    for &word in metadata_words {
+        let word = u32::from_le_bytes(word);
+        let size = (((word >> 4) + 1) * 8) as usize;
+        let row_log = word & 15;
+        let rows = if row_log == 0 {
+            rows_left
+        } else {
+            1 << row_log
+        };
+        rows_left -= rows;
+        chunk_sizes.push(size);
+        // With no level or validity buffers, the payload starts after the aligned 8-byte header.
+        let encoded_len =
+            u32::from_le_bytes(bytes[cursor + 2..cursor + 6].try_into().unwrap()) as usize;
+        let mut position = cursor + 8;
+        for _ in 0..rows * DIMENSION / 1024 {
+            let width =
+                u64::from_le_bytes(bytes[position..position + 8].try_into().unwrap()) as usize;
+            widths.push(width);
+            position += 8 + 128 * width;
+        }
+        assert_eq!(position, cursor + 8 + encoded_len);
+        cursor += size;
+    }
+    assert_eq!(rows_left, 0);
+    if has_outlier {
+        assert!(chunk_sizes.iter().any(|&size| size > 8192));
+        assert_eq!(widths[1], 64);
+        assert!(
+            widths
+                .iter()
+                .enumerate()
+                .all(|(index, &width)| index == 1 || width == 17),
+            "{widths:?}"
+        );
+    } else {
+        assert!(widths.iter().all(|&width| width == 0), "{widths:?}");
+    }
+    assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
+}
+
+#[rstest]
+#[case::dense_zipped(&[3, 256], Some("fullzip"), false, false)]
+#[case::dense_chunked(&[3, 256], Some("miniblock"), false, true)]
+#[case::sparse_compact(&[2048], None, true, false)]
+#[case::sparse_all_slots(&[1500], Some("sparse"), true, true)]
+#[tokio::test]
+async fn integer_fsl_writer_nulls(
+    #[case] dimensions: &[i32],
+    #[case] structural: Option<&str>,
+    #[case] sparse: bool,
+    #[case] chunked: bool,
+) {
+    let dimension = dimensions.iter().product::<i32>() as usize;
+    let is_wide_sparse = sparse && !chunked;
+    // At 19 slots, compact Zipped buffers are smaller than full-slot MiniBlock
+    // buffers even though MiniBlock can store row 5's all-null items at zero bits.
+    let num_rows = if is_wide_sparse { 19 } else { ROWS };
+    let row_validity = NullBuffer::from_iter((0..num_rows).map(|row| {
+        if is_wide_sparse {
+            [2, 5, 10].contains(&row)
+        } else {
+            row != 1 && row != 7
+        }
+    }));
+    let inner_validity = (dimensions.len() == 2).then(|| {
+        NullBuffer::from_iter((0..num_rows * dimensions[0] as usize).map(|child| child % 5 != 1))
+    });
+    let leaf_validity = NullBuffer::from_iter(
+        (0..num_rows * dimension).map(|item| item / dimension != 5 && item % 13 != 2),
+    );
+    let mut words = integer_words(num_rows * dimension, 17);
+    for (item, word) in words.iter_mut().enumerate() {
+        if !leaf_validity.is_valid(item)
+            || !row_validity.is_valid(item / dimension)
+            || inner_validity
+                .as_ref()
+                .is_some_and(|validity| !validity.is_valid(item / dimensions[1] as usize))
+        {
+            *word = u64::MAX;
+        }
+    }
+    let items = Arc::new(UInt64Array::new(words.into(), Some(leaf_validity)));
+    let array = integer_fsl_array(dimensions, items, &[Some(row_validity), inner_validity]);
+    let metadata = structural
+        .into_iter()
+        .map(|layout| (STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned()))
+        .collect();
+    let batch = integer_fsl_batch(array, metadata);
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let page = &reader.metadata().column_infos[0].page_infos[0];
+    let (layout, values) = planar_values(page);
+    assert_eq!(layout.sparse().is_some(), sparse);
+    match values {
+        pb23::value_plane::Codec::Chunked(values) if chunked => {
+            assert!(matches!(
+                fsl_leaf(values.compression.as_ref().unwrap(), dimensions),
+                Compression::InlineBitpacking(_)
+            ));
+            assert_eq!(values.num_buffers, dimensions.len() as u64 + 1);
+            assert_eq!(values.num_items, if sparse { 0 } else { num_rows as u64 });
+        }
+        pb23::value_plane::Codec::Zipped(values) if !chunked => {
+            let validity_bytes = dimension.div_ceil(8) + usize::from(dimensions.len() == 2);
+            assert_zipped_integer_leaf(values, dimensions, 64, 17, validity_bytes as u64);
+            let visible = if sparse { 3 } else { num_rows as u64 };
+            assert_eq!(values.num_items, visible);
+            assert_eq!(values.num_visible_items, visible);
+        }
+        other => panic!("unexpected integer FSL value plane {other:?}"),
+    }
+    assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
+}
+
+#[tokio::test]
+async fn integer_fsl_writer_inside_variable_list() {
+    let items = Arc::new(Int64Array::from(
+        integer_words(ROWS * 2048, 17)
+            .into_iter()
+            .map(|word| word as i64)
+            .collect::<Vec<_>>(),
+    ));
+    let vectors = integer_fsl_array(&[2048], items, &[]);
+    let list = ListArray::new(
+        Arc::new(Field::new("item", vectors.data_type().clone(), true)),
+        OffsetBuffer::new(ScalarBuffer::from(LIST_OFFSETS.to_vec())),
+        vectors,
+        Some(NullBuffer::from_iter((0..ROWS).map(|row| row != 1))),
+    );
+    let batch = integer_fsl_batch(Arc::new(list), HashMap::new());
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let page = &reader.metadata().column_infos[0].page_infos[0];
+    let (layout, values) = planar_values(page);
+    assert!(layout.sparse().is_none());
+    let pb23::value_plane::Codec::Zipped(values) = values else {
+        panic!("expected zipped FSL list items, got {values:?}");
+    };
+    assert_zipped_integer_leaf(values, &[2048], 64, 17, 0);
+    assert_eq!(values.num_visible_items, ROWS as u64);
+    assert!(values.num_items > values.num_visible_items);
+    assert_eq!(page.buffer_offsets_and_sizes.len(), 2);
+    assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
+}
+
+#[tokio::test]
+async fn integer_fsl_writer_inline_inside_variable_list() {
+    const DIMENSION: i32 = 1500;
+    // Three 17-bit vectors take five segments in two mini-blocks, versus
+    // six segments in fixed zip. The last list contains vectors from both chunks.
+    let words: Vec<u64> = (0..3 * DIMENSION as u64)
+        .map(|index| (1 << 16) + index)
+        .collect();
+    let vectors = integer_fsl_array(&[DIMENSION], Arc::new(UInt64Array::from(words)), &[]);
+    let list = ListArray::new(
+        Arc::new(Field::new("item", vectors.data_type().clone(), true)),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 1, 1, 3])),
+        vectors,
+        Some(NullBuffer::from(vec![true, false, true, true])),
+    );
+    let batch = integer_fsl_batch(Arc::new(list), HashMap::new());
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let [page] = reader.metadata().column_infos[0].page_infos.as_ref() else {
+        panic!("expected one page containing both chunks");
+    };
+    let (layout, values) = planar_values(page);
+    assert!(layout.sparse().is_none());
+    let pb23::value_plane::Codec::Chunked(chunked) = values else {
+        panic!("expected dense mini-blocks for FSL list items, got {values:?}");
+    };
+    assert_eq!(chunked.num_items, 3);
+    assert_eq!(
+        chunked.compression,
+        Some(EncodingUtils::fsl(
+            DIMENSION as u64,
+            false,
+            EncodingUtils::inline_bitpacking(64, None)
+        ))
+    );
+    let levels = chunked.levels.as_ref().unwrap();
+    assert!(levels.repetition.is_some() && levels.definition.is_some());
+    assert_eq!(levels.repetition_index_depth, 1);
+    // The chunk directory holds two u32 entries, so the three vectors are split 2 + 1.
+    assert_eq!(
+        page.buffer_offsets_and_sizes[0].1,
+        2 * size_of::<u32>() as u64
+    );
+    assert_reader_selections(&reader, &batch, 1..4, &[1, 3]).await;
+}
+
+#[tokio::test]
+async fn integer_fsl_writer_keeps_dictionary_precedence() {
+    let words = (0..128).flat_map(|row| (0..768).map(move |item| (row % 2) * 101 + item));
+    let items = Arc::new(UInt64Array::from_iter_values(words));
+    let batch = integer_fsl_batch(integer_fsl_array(&[768], items, &[]), HashMap::new());
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let (_, values) = planar_values(&reader.metadata().column_infos[0].page_infos[0]);
+    let pb23::value_plane::Codec::Chunked(values) = values else {
+        panic!("expected dictionary mini-blocks, got {values:?}");
+    };
+    assert!(values.dictionary.is_some());
+    assert_eq!(values.num_dictionary_items, 2);
+    assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 127]).await;
+}
+
+#[rstest]
+#[case::none(Some("none"), None)]
+#[case::lz4(Some("lz4"), Some("off"))]
+#[case::zstd(Some("zstd"), Some("off"))]
+#[case::axis_delta(None, Some("on:0"))]
+#[tokio::test]
+async fn integer_fsl_writer_explicit_codec(
+    #[case] compression: Option<&str>,
+    #[case] axis: Option<&str>,
+) {
+    let items = Arc::new(Int64Array::from_iter_values(
+        (0..ROWS * 2048).map(|item| item as i64),
+    ));
+    let metadata = [
+        (COMPRESSION_META_KEY, compression),
+        (AXIS_DELTA_META_KEY, axis),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
+    .collect();
+    let batch = integer_fsl_batch(integer_fsl_array(&[2048], items, &[]), metadata);
+    let bytes = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let (_, values) = planar_values(&reader.metadata().column_infos[0].page_infos[0]);
+    let pb23::value_plane::Codec::Zipped(zipped) = values else {
+        panic!("expected explicit zipped compression, got {values:?}");
+    };
+    let encoding = zipped.compression.as_ref().unwrap();
+    match compression {
+        Some("none") => assert_eq!(
+            encoding,
+            &EncodingUtils::fsl(2048, false, EncodingUtils::flat(64, None))
+        ),
+        Some("lz4" | "zstd") => {
+            assert!(
+                matches!(encoding.compression.as_ref(), Some(Compression::General(general)) if general.values.as_deref() == Some(&EncodingUtils::fsl(2048, false, EncodingUtils::flat(64, None)))),
+                "{encoding:?}"
+            );
+        }
+        None => assert!(
+            matches!(
+                encoding.compression.as_ref(),
+                Some(Compression::AxisDelta(_))
+            ),
+            "{encoding:?}"
+        ),
+        _ => unreachable!(),
+    }
+    assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
+}
+
+#[tokio::test]
+async fn integer_fsl_writer_preserves_pcodec_type_error() {
+    let items = Arc::new(UInt64Array::from(integer_words(ROWS * 2048, 17)));
+    let batch = integer_fsl_batch(
+        integer_fsl_array(&[2048], items, &[]),
+        HashMap::from([(COMPRESSION_META_KEY.to_owned(), "pcodec".to_owned())]),
+    );
+    let schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
+    let fs = FsFixture::default();
+    let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+    let mut writer =
+        versions::v2_3::create_writer(object_writer, schema, Default::default()).unwrap();
+    let error = async {
+        writer.write_batch(&batch).await?;
+        writer.finish().await
+    }
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("pcodec compression requires float16, float32 or float64"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::v2_1(ConcreteFileVersion::V2_1)]
+#[case::v2_2(ConcreteFileVersion::V2_2)]
+#[tokio::test]
+async fn stable_integer_fsl_writer_bytes(#[case] version: ConcreteFileVersion) {
+    let words = integer_words(ROWS * 2048, 17);
+    let items = Arc::new(UInt64Array::from(words.clone()));
+    let batch = integer_fsl_batch(integer_fsl_array(&[2048], items, &[]), HashMap::new());
+    let schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
+    let bytes = write_current_fixture(version, &batch, &schema).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    assert_eq!(reader.metadata().version(), version);
+    let mut payload = Vec::new();
+    for page in reader.metadata().column_infos[0].page_infos.iter() {
+        let PageEncoding::Structural(layout) = &page.encoding else {
+            panic!("expected a stable page");
+        };
+        let Some(Layout::FullZipLayout(zipped)) = layout.layout.as_ref() else {
+            panic!("expected stable full zip");
+        };
+        assert_eq!(
+            zipped.value_compression,
+            Some(EncodingUtils::fsl(
+                2048,
+                false,
+                EncodingUtils::flat(64, None)
+            ))
+        );
+        let (offset, size) = page.buffer_offsets_and_sizes[0];
+        payload.extend_from_slice(&bytes[offset as usize..(offset + size) as usize]);
+    }
+    assert_eq!(
+        payload,
+        words
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
+}
+
+#[rstest]
+#[case::vocabulary_128k(17)]
+#[case::high_entropy(64)]
+#[test_log::test(tokio::test)]
+async fn integer_fsl_writer_file_size(#[case] width: u32) {
+    const ROWS: usize = 512;
+    const DIMENSION: usize = 2048;
+    let items = Arc::new(UInt64Array::from(integer_words(ROWS * DIMENSION, width)));
+    let batch = integer_fsl_batch(
+        integer_fsl_array(&[DIMENSION as i32], items, &[]),
+        HashMap::new(),
+    );
+    let mut flat = CompressionParams::default();
+    flat.columns.insert(
+        "value".into(),
+        CompressionFieldParams {
+            compression: Some("none".into()),
+            ..Default::default()
+        },
+    );
+    let baseline = write_integer_fsl_file(&batch, flat).await;
+    let file = write_integer_fsl_file(&batch, CompressionParams::default()).await;
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &file).await.unwrap();
+    let mut page_bytes = 0;
+    let pages = &reader.metadata().column_infos[0].page_infos;
+    assert!(pages.len() > 1);
+    for page in pages.iter() {
+        let (_, values) = planar_values(page);
+        let pb23::value_plane::Codec::Zipped(values) = values else {
+            panic!("expected zipped token rows, got {values:?}");
+        };
+        if width == 17 {
+            assert_zipped_integer_leaf(values, &[DIMENSION as i32], 64, 17, 0);
+        } else {
+            assert_eq!(
+                values.compression,
+                Some(EncodingUtils::fsl(
+                    DIMENSION as u64,
+                    false,
+                    EncodingUtils::flat(64, None)
+                ))
+            );
+        }
+        page_bytes += page.buffer_offsets_and_sizes[0].1;
+    }
+    let bytes_per_token = file.len() as f64 / (ROWS * DIMENSION) as f64;
+    let flat_bytes_per_token = baseline.len() as f64 / (ROWS * DIMENSION) as f64;
+    log::info!(
+        "UInt64[{DIMENSION}] {width}-bit workload: {} bytes written ({bytes_per_token:.6} B/token, {page_bytes} bytes of value buffers); Flat {} bytes ({flat_bytes_per_token:.6} B/token)",
+        file.len(),
+        baseline.len()
+    );
+    if width == 17 {
+        assert_eq!(page_bytes, (ROWS * DIMENSION * 17 / 8) as u64);
+        assert!(
+            (2.125..=2.2).contains(&bytes_per_token),
+            "{bytes_per_token} bytes/token"
+        );
+        assert!(
+            (8.0..=8.1).contains(&flat_bytes_per_token),
+            "{flat_bytes_per_token} bytes/token"
+        );
+    } else {
+        assert_wire_bytes_equal(&file, &baseline);
+    }
+    let indices = UInt32Array::from(vec![2, 130, 257, 510]);
+    let batches = read_selection(&reader, ReadBatchParams::Indices(indices.clone()))
+        .await
+        .unwrap();
+    let expected = arrow_select::take::take_record_batch(&batch, &indices).unwrap();
+    let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+    assert_record_batch_eq(&actual, &expected);
 }

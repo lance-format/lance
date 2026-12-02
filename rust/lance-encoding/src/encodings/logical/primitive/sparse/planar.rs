@@ -3,9 +3,11 @@
 
 //! Sparse structure composed with independently scheduled value storage.
 
+#[cfg(feature = "bitpacking")]
+use super::super::structural_encoder::{IntegerListLayouts, IntegerListPage};
 use super::*;
 use crate::compression::PlanarDecompressionStrategy;
-use crate::format::pb23;
+use crate::format::{pb23, planar::sparse_values_from_execution};
 use arrow_array::new_null_array;
 use arrow_data::transform::MutableArrayData;
 
@@ -326,87 +328,112 @@ pub(in crate::encodings::logical::primitive) fn encode(
         let (indices, items) =
             dictionary.ok_or_else(|| Error::internal("Missing indexed dictionary"))?;
         super::dictionary::encode(ctx, indices, items, compression.as_ref(), row_number)?
-    } else if dictionary.is_some()
-        || data.as_ref().is_some_and(|data| {
+    } else {
+        let flat_is_chunked = data.as_ref().is_some_and(|data| {
             (PrimitiveStructuralEncoder::is_narrow(data)
                 && !matches!(data, DataBlock::Struct(s) if s.has_variable_width_child()))
                 || matches!(data, DataBlock::Dictionary(_))
-        })
-    {
-        let data = data.ok_or_else(|| Error::internal("Chunked planar values are missing"))?;
-        let (data, dictionary) = if let Some((indices, dictionary)) = dictionary {
-            (indices, Some(dictionary))
-        } else if let DataBlock::Dictionary(dictionary) = data {
-            let (mut indices, values) = dictionary.into_parts();
-            indices.compute_stat();
-            (indices, Some(values))
+        });
+        let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
+        #[cfg(feature = "bitpacking")]
+        let (packed, compact) =
+            if dictionary.is_none() && compression.default_integer_fsl_bitpacking(&ctx.field) {
+                let all_slots;
+                let slots = if let Some(data) = data.as_ref() {
+                    data
+                } else {
+                    all_slots = DataBlock::from_arrays(&arrays, plan.num_visible_items)
+                        .remove_outer_validity();
+                    &all_slots
+                };
+                let (compact, validity) = if positions.len() == plan.num_visible_items {
+                    (None, None)
+                } else {
+                    let mut validity = BooleanBufferBuilder::new(usize_from_u64(
+                        plan.num_visible_items,
+                        "FSL terminal slots",
+                    )?);
+                    SparseValiditySet {
+                        meaning: SparseValidityMeaning::ValidPositions,
+                        positions: positions.clone(),
+                    }
+                    .append_to(&mut validity, plan.num_visible_items)?;
+                    let materialized = gather_materialized_values(&arrays, &positions)?;
+                    (
+                        Some(DataBlock::from(materialized).remove_outer_validity()),
+                        Some(validity.finish()),
+                    )
+                };
+                let packed = IntegerListPage {
+                    column_idx: ctx.column_idx,
+                    field: &ctx.field,
+                    strategy: compression.as_ref(),
+                    repdef: &repdef,
+                    row_number,
+                    num_rows,
+                    buffer_alignment: ctx.buffer_alignment,
+                    layouts: IntegerListLayouts::Auto { flat_is_chunked },
+                    is_sparse: true,
+                }
+                .try_encode(slots, compact.as_ref(), validity.as_ref())?;
+                (packed, compact)
+            } else {
+                (None, None)
+            };
+        #[cfg(not(feature = "bitpacking"))]
+        let (packed, compact) = (None, None);
+
+        let encoded = if let Some(packed) = packed {
+            packed
+        } else if dictionary.is_some() || flat_is_chunked {
+            let data = data.ok_or_else(|| Error::internal("Chunked planar values are missing"))?;
+            let (data, dictionary) = if let Some((indices, dictionary)) = dictionary {
+                (indices, Some(dictionary))
+            } else if let DataBlock::Dictionary(dictionary) = data {
+                let (mut indices, values) = dictionary.into_parts();
+                indices.compute_stat();
+                (indices, Some(values))
+            } else {
+                (data, None)
+            };
+            PrimitiveStructuralEncoder::encode_miniblock(
+                ctx.column_idx,
+                &ctx.field,
+                compression.as_ref(),
+                data,
+                repdef,
+                row_number,
+                dictionary,
+                plan.num_visible_items,
+                MiniblockChunkSize::U32,
+            )?
         } else {
-            (data, None)
+            let compact = match data {
+                Some(DataBlock::VariableWidth(data)) => compact_variable_offsets(data, &positions)?,
+                _ => compact,
+            };
+            let data = if let Some(data) = compact {
+                data
+            } else {
+                let array = gather_materialized_values(&arrays, &positions)?;
+                DataBlock::from(array).remove_outer_validity()
+            };
+            PrimitiveStructuralEncoder::encode_full_zip(
+                ctx.column_idx,
+                &ctx.field,
+                compression.as_ref(),
+                data,
+                repdef,
+                row_number,
+                positions.len(),
+            )?
         };
-        let encoded = PrimitiveStructuralEncoder::encode_miniblock(
-            ctx.column_idx,
-            &ctx.field,
-            compression.as_ref(),
-            data,
-            SerializedRepDefs::new(None, None, vec![DefinitionInterpretation::AllValidItem]),
-            row_number,
-            dictionary,
-            plan.num_visible_items,
-            MiniblockChunkSize::U32,
-        )?;
         let PageEncoding::Structural(layout) = encoded.description else {
             return Err(Error::internal(
-                "Chunked value encoder returned unexpected metadata",
+                "Sparse value encoder returned unexpected metadata",
             ));
         };
-        let planar = crate::format::planar::from_dense_execution(*layout)?;
-        let Some(pb23::ValuePlane {
-            codec: Some(pb23::value_plane::Codec::Chunked(mut values)),
-        }) = planar.values
-        else {
-            return Err(Error::internal(
-                "Chunked value encoder returned a different value plane",
-            ));
-        };
-        values.levels = None;
-        values.num_items = 0;
-        (pb23::value_plane::Codec::Chunked(values), encoded.data)
-    } else {
-        let compact = match data {
-            Some(DataBlock::VariableWidth(data)) => compact_variable_offsets(data, &positions)?,
-            _ => None,
-        };
-        let data = if let Some(data) = compact {
-            data
-        } else {
-            let array = gather_materialized_values(&arrays, &positions)?;
-            DataBlock::from(array).remove_outer_validity()
-        };
-        let encoded = PrimitiveStructuralEncoder::encode_full_zip(
-            ctx.column_idx,
-            &ctx.field,
-            compression.as_ref(),
-            data,
-            SerializedRepDefs::new(None, None, vec![DefinitionInterpretation::AllValidItem]),
-            row_number,
-            positions.len(),
-        )?;
-        let PageEncoding::Structural(layout) = encoded.description else {
-            return Err(Error::internal(
-                "Zipped encoder returned unexpected metadata",
-            ));
-        };
-        let planar = crate::format::planar::from_dense_execution(*layout)?;
-        let Some(pb23::ValuePlane {
-            codec: Some(pb23::value_plane::Codec::Zipped(mut values)),
-        }) = planar.values
-        else {
-            return Err(Error::internal(
-                "Zipped encoder returned a different value plane",
-            ));
-        };
-        values.levels = None;
-        (pb23::value_plane::Codec::Zipped(values), encoded.data)
+        (sparse_values_from_execution(*layout)?, encoded.data)
     };
     let structural = writer::encode_structural_plan(&plan)?;
     buffers.extend(structural.buffers);
@@ -1272,6 +1299,8 @@ mod tests {
             encoding_metadata: Arc::new(HashMap::new()),
             is_simple_validity: true,
             has_repdef_info: true,
+            #[cfg(feature = "bitpacking")]
+            buffer_alignment: crate::encoder::MIN_PAGE_BUFFER_ALIGNMENT,
         };
         // Primitive leaf extraction already moved outer validity into the plan.
         let array = make_array(array.to_data().into_builder().nulls(None).build().unwrap());

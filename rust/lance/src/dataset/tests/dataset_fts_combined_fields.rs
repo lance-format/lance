@@ -2746,3 +2746,804 @@ async fn test_fts_combined_fields_nested_columns() {
         );
     }
 }
+
+/// Rebuild `index_name`'s single committed segment the way a pre-
+/// `INVERTED_ROW_ADDR_DOMAIN_VERSION` writer would have written it: its stored
+/// identities are remapped from row addresses back to row ids, and its
+/// `index_version` is relabeled down to match. `addr_to_row_id` supplies that
+/// remapping for every row whose address differs from its id.
+///
+/// Unlike the relabel-only pattern the migration guard tests use, the returned
+/// segment's contents really are row-id domain, so a query reading it is
+/// reading the same bytes an index written before the migration holds.
+async fn legacy_row_id_segment(
+    ds: &Dataset,
+    index_name: &str,
+    column: &str,
+    addr_to_row_id: HashMap<u64, Option<u64>>,
+) -> lance_table::format::IndexMetadata {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use crate::index::DatasetIndexInternalExt;
+    use lance_core::utils::row_addr_remap::RowAddrRemap;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::scalar::index_files_to_table;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    let meta = ds.load_index_by_name(index_name).await.unwrap().unwrap();
+    let index = ds
+        .open_scalar_index(column, &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::new_v4();
+    let store = LanceIndexStore::from_dataset_for_new(ds, &uuid).unwrap();
+    let created = index
+        .remap(&RowAddrRemap::direct(addr_to_row_id), &store)
+        .await
+        .unwrap();
+    // The remap inherits the source segment's identity column along with its
+    // version; relabelling to 3 also means naming that version's column, or
+    // the segment is rejected at load for contradicting itself.
+    crate::utils::test::rewrite_fts_docs_to_row_id_column(ds, &uuid)
+        .await
+        .unwrap();
+    let segment = lance_table::format::IndexMetadata {
+        uuid,
+        index_version: 3,
+        index_details: Some(Arc::new(created.index_details)),
+        files: Some(index_files_to_table(created.files)),
+        ..meta
+    };
+    // The rewrite changed the files, so the recorded sizes have to follow.
+    match crate::index::scalar::inverted::finalize_segment_files_if_needed(ds, &segment)
+        .await
+        .unwrap()
+    {
+        Some(files) => lance_table::format::IndexMetadata {
+            files: Some(index_files_to_table(files)),
+            ..segment
+        },
+        None => segment,
+    }
+}
+
+/// Two fragments of two rows each under stable row ids, both text columns
+/// indexed. Row id 2 lives at the head of fragment 1, so its row address
+/// (`1 << 32`) differs from its row id -- the gap the identity domain has to
+/// agree about.
+async fn two_fragment_domain_fixture(dir: &TempStrDir) -> Dataset {
+    let mut ds = write_fts_dataset(
+        dir,
+        combined_fields_batch(
+            vec![0, 1, 2, 3],
+            vec!["other", "other", "alpha", "other"],
+            vec!["other", "other", "beta", "other"],
+        ),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+    ds
+}
+
+/// The second fragment's address -> row id remapping for the fixture above.
+fn second_fragment_addr_to_row_id() -> HashMap<u64, Option<u64>> {
+    HashMap::from([(1u64 << 32, Some(2)), ((1u64 << 32) | 1, Some(3))])
+}
+
+async fn fts_query_error(ds: &Dataset, query: FtsQuery) -> String {
+    let result = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap()
+        .limit(Some(10), None)
+        .unwrap()
+        .try_into_batch()
+        .await;
+    match result {
+        Ok(batch) => panic!(
+            "expected a mixed-domain query to be rejected, got {} rows",
+            batch.num_rows()
+        ),
+        Err(err) => err.to_string(),
+    }
+}
+
+/// Rebuilding one column's FTS index after the row-address migration leaves
+/// its sibling column on the older domain. A multi-column query merges the two
+/// columns' postings on the stored identifier alone, so row id `2` from one
+/// index and row address `1 << 32` from the other would score as two unrelated
+/// documents and an AND query would silently return nothing. Both query shapes
+/// that span columns have to reject the mix instead.
+#[rstest]
+#[case::combined_fields(false)]
+#[case::cross_column_compound(true)]
+#[tokio::test]
+async fn test_fts_mixed_domain_across_columns_is_rejected(#[case] compound: bool) {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    let legacy =
+        legacy_row_id_segment(&ds, "title_idx", "title", second_fragment_addr_to_row_id()).await;
+    ds.commit_existing_index_segments("title_idx", "title", vec![legacy])
+        .await
+        .unwrap();
+
+    let query = if compound {
+        use lance_index::scalar::inverted::query::{BooleanQuery, Occur};
+        BooleanQuery::new([
+            (
+                Occur::Must,
+                MatchQuery::new("alpha".into())
+                    .with_column(Some("title".into()))
+                    .into(),
+            ),
+            (
+                Occur::Must,
+                MatchQuery::new("beta".into())
+                    .with_column(Some("body".into()))
+                    .into(),
+            ),
+        ])
+        .into()
+    } else {
+        combined_query("alpha beta", Operator::And)
+    };
+
+    let err = fts_query_error(&ds, query).await;
+    assert!(
+        err.contains("disagree on the identity domain"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.contains("title_idx") && err.contains("body_idx"),
+        "error should name both disagreeing indexes: {err}"
+    );
+}
+
+/// `optimize_indices` refuses to merge segments whose domains disagree. This
+/// pins the other half: publishing one named index that holds both is refused
+/// at commit time too, so a mixed *within-index* set is not a state Lance's
+/// own writer can leave behind for a reader to puzzle over.
+#[tokio::test]
+async fn test_fts_mixed_domain_within_one_index_is_rejected_at_commit() {
+    let dir = TempStrDir::default();
+    let ds = two_fragment_domain_fixture(&dir).await;
+    let current = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
+    let legacy =
+        legacy_row_id_segment(&ds, "title_idx", "title", second_fragment_addr_to_row_id()).await;
+
+    // Segments in one index must cover disjoint fragments, so split the
+    // fixture's two fragments between the address-domain original and the
+    // row-id-domain copy.
+    let address_segment = lance_table::format::IndexMetadata {
+        fragment_bitmap: Some(roaring::RoaringBitmap::from_iter([0u32])),
+        ..current
+    };
+    let row_id_segment = lance_table::format::IndexMetadata {
+        fragment_bitmap: Some(roaring::RoaringBitmap::from_iter([1u32])),
+        ..legacy
+    };
+    let mut ds = ds;
+    let error = ds
+        .commit_existing_index_segments("title_idx", "title", vec![address_segment, row_id_segment])
+        .await
+        .expect_err("a mixed-domain index should not be committable");
+    assert!(
+        error.to_string().contains("mixes row-ID and row-address"),
+        "unexpected error: {error}"
+    );
+}
+
+/// The same pagination guarantee for a tie larger than the re-rank budget.
+/// Equal scores across many short documents are an ordinary FTS case, so a
+/// fixed margin is not enough on its own: 131 identical rows exceed it, and
+/// truncating them at an arbitrary address made the one-row pages return
+/// `[1, 2, 2]`. The cutoff tie has to be completed exactly instead.
+#[rstest]
+#[case::within_budget(8)]
+#[case::exceeds_budget(131)]
+#[tokio::test]
+async fn test_fts_combined_fields_tied_pagination_completes_large_ties(#[case] rows: i32) {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(
+            (0..rows).collect(),
+            vec!["alpha"; rows as usize],
+            vec!["beta"; rows as usize],
+        ),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    // Moves row id 0's address behind every other row's, while its row id
+    // still sorts first.
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+    let ds = append_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![rows], vec!["alpha"], vec!["beta"]),
+        None,
+    )
+    .await;
+
+    let mut pages = Vec::new();
+    for offset in 0..3 {
+        let batch = ds
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(combined_query(
+                "alpha beta",
+                Operator::And,
+            )))
+            .unwrap()
+            .limit(Some(1), Some(offset))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        pages.extend(
+            batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied(),
+        );
+    }
+    assert_eq!(
+        pages,
+        vec![0, 1, 2],
+        "one-row pages over a {rows}-row tie must walk every row once, in row-id order"
+    );
+}
+
+/// Top-k selection ranks ties by the identifier the index stores, which is now
+/// a row address, while the plan above sorts by `_rowid`. An update moves a
+/// row's address without moving its row id, so the two orders disagree and
+/// paging through a tie skipped row 0 and returned row 1 twice. Each page must
+/// be the page the plan's own `(score DESC, _rowid ASC)` order implies.
+#[tokio::test]
+async fn test_fts_combined_fields_tied_pagination_follows_row_id_order() {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1], vec!["alpha", "alpha"], vec!["beta", "beta"]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    // Rewrites row id 0 into a new fragment, so its address now sorts after
+    // row id 1's while its row id still sorts before.
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+    let ds = append_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![2], vec!["alpha"], vec!["beta"]),
+        None,
+    )
+    .await;
+
+    let page = async |offset: i64| -> Vec<i32> {
+        let batch = ds
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(combined_query(
+                "alpha beta",
+                Operator::And,
+            )))
+            .unwrap()
+            .limit(Some(1), Some(offset))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        batch["id"].as_primitive::<Int32Type>().values().to_vec()
+    };
+
+    let mut pages = Vec::new();
+    for offset in 0..3 {
+        pages.extend(page(offset).await);
+    }
+    assert_eq!(
+        pages,
+        vec![0, 1, 2],
+        "one-row pages over a tie must walk every row once, in row-id order"
+    );
+
+    // The same rows, unpaginated, in the same order.
+    let all = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), Some(10))
+        .await
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(all, vec![0, 1, 2]);
+}
+
+/// The same large-tie guarantee for the query shapes that do not go through
+/// `combined_fields`: a cross-column MUST query, a single-column boolean, and
+/// a bare Match. Each reaches a different collector, and `cross_column`'s
+/// rejects an unbounded limit outright -- so completing its cutoff tie needs a
+/// bound no result set can exceed rather than "no limit".
+#[rstest]
+#[case::cross_column_must(true, false)]
+#[case::single_column_boolean(false, true)]
+#[case::bare_match(false, false)]
+#[tokio::test]
+async fn test_fts_large_tie_pagination_across_query_shapes(
+    #[case] cross_column: bool,
+    #[case] single_boolean: bool,
+) {
+    use lance_index::scalar::inverted::query::{BooleanQuery, Occur};
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch((0..131).collect(), vec!["alpha"; 131], vec!["beta"; 131]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+
+    let mut pages = Vec::new();
+    for offset in 0..3 {
+        let title: FtsQuery = MatchQuery::new("alpha".into())
+            .with_column(Some("title".into()))
+            .into();
+        let query: FtsQuery = if cross_column {
+            BooleanQuery::new([
+                (Occur::Must, title),
+                (
+                    Occur::Must,
+                    MatchQuery::new("beta".into())
+                        .with_column(Some("body".into()))
+                        .into(),
+                ),
+            ])
+            .into()
+        } else if single_boolean {
+            BooleanQuery::new([(Occur::Must, title.clone()), (Occur::Should, title)]).into()
+        } else {
+            title
+        };
+        let batch = ds
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(query))
+            .unwrap()
+            .limit(Some(1), Some(offset))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        pages.extend(
+            batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied(),
+        );
+    }
+    assert_eq!(pages, vec![0, 1, 2]);
+}
+
+/// The identity column in `docs.lance` has to be named for the domain the
+/// segment is committed with: `_rowaddr` when it keeps
+/// `INVERTED_ROW_ADDR_DOMAIN_VERSION`, `_rowid` when `build_scalar_index`
+/// relabels it down for older readers. The reader resolves whichever name is
+/// present, so only an assertion on the written file catches a build path that
+/// was never told which to write.
+#[rstest]
+#[case::stable_row_ids(true, "_rowaddr")]
+#[case::without_stable_row_ids(false, "_rowid")]
+#[tokio::test]
+async fn test_fts_docs_identity_column_matches_index_version(
+    #[case] stable_row_ids: bool,
+    #[case] expected_column: &str,
+) {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1, 2, 3], vec!["alpha"; 4], vec!["beta"; 4]),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title"], &combined_fields_test_params()).await;
+
+    let meta = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
+    // With stable row ids the segment keeps the row-address-domain version;
+    // without them `build_scalar_index` relabels it down to whichever legacy
+    // version its posting format implies.
+    assert_eq!(
+        meta.results_are_row_addrs(),
+        stable_row_ids,
+        "index_version {} does not match the expected domain",
+        meta.index_version
+    );
+
+    // Read the committed docs file's schema straight off disk.
+    let store = LanceIndexStore::from_dataset_for_existing(&ds, &meta)
+        .await
+        .unwrap();
+    let mut docs = None;
+    let mut tried = Vec::new();
+    for id in 0..4u64 {
+        for candidate in [format!("part_{id}_docs.lance"), "docs.lance".to_string()] {
+            match store.open_index_file(&candidate).await {
+                Ok(reader) => {
+                    docs = Some(reader);
+                    break;
+                }
+                Err(err) => tried.push(format!("{candidate}: {err}")),
+            }
+        }
+        if docs.is_some() {
+            break;
+        }
+    }
+    let docs = docs.unwrap_or_else(|| panic!("no docs file; tried:\n{}", tried.join("\n")));
+    let columns = docs
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.name.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        columns.iter().any(|name| name == expected_column),
+        "docs.lance for index_version {} must name its identity column \
+         {expected_column}, got {columns:?}",
+        meta.index_version
+    );
+    let unexpected = if expected_column == "_rowaddr" {
+        "_rowid"
+    } else {
+        "_rowaddr"
+    };
+    assert!(
+        !columns.iter().any(|name| name == unexpected),
+        "docs.lance must not also carry {unexpected}: {columns:?}"
+    );
+
+    // Optimizing rewrites the segment but keeps its version, so the column has
+    // to survive a merge too.
+    ds.append(
+        RecordBatchIterator::new(
+            vec![Ok(combined_fields_batch(
+                vec![4, 5],
+                vec!["alpha"; 2],
+                vec!["beta"; 2],
+            ))],
+            combined_fields_batch(vec![4], vec!["alpha"], vec!["beta"]).schema(),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let merged = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
+    let merged_store = LanceIndexStore::from_dataset_for_existing(&ds, &merged)
+        .await
+        .unwrap();
+    let mut merged_docs = None;
+    for id in 0..6u64 {
+        if let Ok(reader) = merged_store
+            .open_index_file(&format!("part_{id}_docs.lance"))
+            .await
+        {
+            merged_docs = Some(reader);
+            break;
+        }
+    }
+    let merged_columns = merged_docs
+        .expect("merged index must have a docs file")
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.name.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        merged_columns.iter().any(|name| name == expected_column)
+            && !merged_columns.iter().any(|name| name == unexpected),
+        "a merge must keep the identity column name, got {merged_columns:?} \
+         (merged index_version {}, addr-domain {})",
+        merged.index_version,
+        merged.results_are_row_addrs()
+    );
+
+    // And the index still answers, read back through the resolved name.
+    let ids = fts_result_ids(
+        &ds,
+        MatchQuery::new("alpha".into())
+            .with_column(Some("title".into()))
+            .into(),
+    )
+    .await;
+    assert_eq!(unique_ids(ids), HashSet::from([0, 1, 2, 3, 4, 5]));
+}
+
+/// Without stable row ids a logical row id *is* a physical row address, so a
+/// whole-fragment (`Full`) allow or block mask is a legitimate shape rather
+/// than the mislabelled one `translate_treemap_to_row_addr_domain` reports.
+/// Forcing it through translation regressed these queries, which pass on the
+/// base commit.
+#[rstest]
+#[case::allow_list(true)]
+#[case::block_list(false)]
+#[tokio::test]
+async fn test_fts_whole_fragment_mask_without_stable_row_ids(#[case] allow: bool) {
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1, 2, 3], vec!["alpha"; 4], vec!["beta"; 4]),
+        Some(WriteParams {
+            enable_stable_row_ids: false,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title"], &combined_fields_test_params()).await;
+
+    // A mask naming whole fragments, not individual rows.
+    let mut fragments = RowAddrTreeMap::new();
+    fragments.insert_fragment(0);
+    let mask = if allow {
+        RowAddrMask::from_allowed(fragments)
+    } else {
+        RowAddrMask::from_block(fragments)
+    };
+
+    let mut scan = ds.scan();
+    scan.project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(
+            MatchQuery::new("alpha".into())
+                .with_column(Some("title".into()))
+                .into(),
+        ))
+        .unwrap()
+        .with_row_id_prefilter(mask);
+    let batch = scan
+        .try_into_batch()
+        .await
+        .expect("a whole-fragment mask must not fail the query");
+    let ids = batch["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    // Fragment 0 holds ids 0 and 1 (two rows per file).
+    let expected: HashSet<i32> = if allow {
+        HashSet::from([0, 1])
+    } else {
+        HashSet::from([2, 3])
+    };
+    assert_eq!(ids, expected);
+}
+
+/// `HybridCompoundQueryExec` widens its limit for tie re-ranking, so its final
+/// truncation has to use the limit the caller asked for. With a mixed
+/// indexed/residual plan and no outer scanner limit, truncating to the widened
+/// bound returned up to the whole tie margin past `k`.
+#[tokio::test]
+async fn test_fts_hybrid_compound_respects_requested_limit() {
+    use lance_index::scalar::inverted::query::{BooleanQuery, Occur};
+
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch((0..40).collect(), vec!["alpha"; 40], vec!["beta"; 40]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 20,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+    // Unindexed rows force the residual side, making this the hybrid plan.
+    let ds = append_fts_dataset(
+        &dir,
+        combined_fields_batch((40..45).collect(), vec!["alpha"; 5], vec!["beta"; 5]),
+        None,
+    )
+    .await;
+
+    let query: FtsQuery = BooleanQuery::new([(
+        Occur::Must,
+        MatchQuery::new("alpha".into())
+            .with_column(Some("title".into()))
+            .into(),
+    )])
+    .into();
+    // No outer scanner limit: the FTS node's own `k` is the only bound.
+    let batch = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query).limit(Some(1)))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        batch.num_rows(),
+        1,
+        "a k=1 hybrid query must return one row, got {}",
+        batch.num_rows()
+    );
+}
+
+/// A rewrite keeps its source's `index_version`, so it has to keep the column
+/// that version names. `DocSet::load_with_remapping` detected the column but
+/// dropped it on the returned set, so a batch-remapped merge wrote `_rowid`
+/// while still committing version 4 -- readable only because the reader
+/// resolves either name, and unreadable to a strict v4 reader.
+#[tokio::test]
+async fn test_fts_identity_column_survives_a_batch_remapped_merge() {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use lance_core::cache::LanceCache;
+    use lance_index::progress::noop_progress;
+    use lance_index::scalar::BatchRowIdRemapper;
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::inverted::{InvertedIndex, InvertedIndexPlugin};
+    use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_index::scalar::registry::ScalarIndexPlugin;
+
+    #[derive(Debug)]
+    struct IdentityRemapper;
+    #[async_trait::async_trait]
+    impl BatchRowIdRemapper for IdentityRemapper {
+        async fn remap_row_ids(&self, ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
+            Ok(ids.iter().copied().map(Some).collect())
+        }
+    }
+
+    /// Every `docs.lance` file an index committed, by name.
+    async fn docs_columns(ds: &Dataset, meta: &lance_table::format::IndexMetadata) -> Vec<String> {
+        let store = LanceIndexStore::from_dataset_for_existing(ds, meta)
+            .await
+            .unwrap();
+        let mut columns = Vec::new();
+        for file in meta
+            .files
+            .as_ref()
+            .expect("committed index records its files")
+            .iter()
+            .filter(|file| file.path.ends_with("docs.lance"))
+        {
+            let reader = store.open_index_file(&file.path).await.unwrap();
+            columns.extend(reader.schema().fields.iter().map(|f| f.name.clone()));
+        }
+        columns
+    }
+
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1, 2, 3], vec!["alpha"; 4], vec!["beta"; 4]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title"], &combined_fields_test_params()).await;
+    let meta = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
+    assert!(
+        docs_columns(&ds, &meta)
+            .await
+            .iter()
+            .any(|c| c == "_rowaddr"),
+        "the source index should already be _rowaddr"
+    );
+
+    // Open through the batch-remapping loader, then rewrite via a merge.
+    let store = LanceIndexStore::from_dataset_for_existing(&ds, &meta)
+        .await
+        .unwrap();
+    let opened = InvertedIndexPlugin
+        .load_index_with_remapping(
+            Arc::new(store),
+            meta.index_details.as_ref().unwrap().as_ref(),
+            meta.index_version as u32,
+            Some(Arc::new(IdentityRemapper)),
+            &LanceCache::no_cache(),
+        )
+        .await
+        .unwrap();
+    let source = Arc::new(
+        opened
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .unwrap()
+            .clone(),
+    );
+
+    let uuid = uuid::Uuid::new_v4();
+    let dest = LanceIndexStore::from_dataset_for_new(&ds, &uuid).unwrap();
+    let empty = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("title", DataType::Utf8, false),
+        ArrowField::new("_rowaddr", DataType::UInt64, false),
+    ]));
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        empty,
+        futures::stream::empty(),
+    ));
+    let created = InvertedIndex::merge_segments(&[source], stream, &dest, &[None], noop_progress())
+        .await
+        .unwrap();
+    assert_eq!(
+        created.index_version, 4,
+        "the rewrite keeps the source's version"
+    );
+
+    let rewritten = lance_table::format::IndexMetadata {
+        uuid,
+        index_details: Some(Arc::new(created.index_details)),
+        files: Some(lance_index::scalar::index_files_to_table(created.files)),
+        ..meta
+    };
+    let columns = docs_columns(&ds, &rewritten).await;
+    assert!(
+        columns.iter().any(|c| c == "_rowaddr") && !columns.iter().any(|c| c == "_rowid"),
+        "a version-4 rewrite must write _rowaddr, got {columns:?}"
+    );
+}

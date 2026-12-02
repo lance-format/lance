@@ -191,6 +191,30 @@ impl pb23::ZippedValues {
     }
 }
 
+/// Extract a value plane written with no rep/def levels for a sparse page.
+pub(crate) fn sparse_values_from_execution(
+    layout: metadata::PageLayout,
+) -> Result<pb23::value_plane::Codec> {
+    use pb23::value_plane::Codec;
+    match from_dense_execution(layout)?
+        .values
+        .and_then(|values| values.codec)
+    {
+        Some(Codec::Chunked(mut values)) => {
+            values.levels = None;
+            values.num_items = 0;
+            Ok(Codec::Chunked(values))
+        }
+        Some(Codec::Zipped(mut values)) => {
+            values.levels = None;
+            Ok(Codec::Zipped(values))
+        }
+        _ => Err(Error::internal(
+            "Sparse value encoder must produce chunked or zipped values",
+        )),
+    }
+}
+
 /// Translate a newly encoded dense page without changing its physical buffers.
 pub(crate) fn from_dense_execution(layout: metadata::PageLayout) -> Result<pb23::PlanarLayout> {
     use metadata::page_layout::Layout;
