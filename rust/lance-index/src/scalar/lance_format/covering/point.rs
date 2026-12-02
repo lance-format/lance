@@ -130,7 +130,7 @@ impl CoveringPoints {
                 continue;
             }
             let layout = match &page.encoding {
-                PageEncoding::Structural(layout) => Cow::Borrowed(layout),
+                PageEncoding::Structural(layout) => Cow::Borrowed(layout.as_ref()),
                 PageEncoding::Planar(layout) if layout.sparse().is_none() => {
                     Cow::Owned(layout.dense_execution_layout()?)
                 }
