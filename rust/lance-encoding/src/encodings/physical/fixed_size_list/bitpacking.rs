@@ -19,7 +19,7 @@ use crate::encodings::physical::bitpacking::{
     ELEMS_PER_CHUNK, InlineBitpacking, OutOfLineBitpacking, bitpack_out_of_line_slice_into,
 };
 use crate::format::{EncodingUtils, metadata::CompressiveEncoding};
-use crate::statistics::{GetStat, Stat};
+use crate::statistics::{ComputeStat, GetStat, Stat};
 
 pub(crate) struct IntegerListValues<'a> {
     shape: FixedSizeListShape,
@@ -119,7 +119,9 @@ impl<'a> IntegerListValues<'a> {
                 );
             }
             leaf.data = LanceBuffer::from(values);
+            // The cloned leaf shares the source block's statistics.
             leaf.block_info = BlockInfo::new();
+            leaf.compute_stat();
         }
         Ok(Some(Self {
             shape,

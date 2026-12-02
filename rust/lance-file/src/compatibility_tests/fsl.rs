@@ -801,18 +801,19 @@ async fn sparse_structural_fsl_ancestor_of_fsl_value(#[case] duplicate: bool) {
 async fn dense_chunked_fsl_inside_variable_list_counts_values() {
     let rows = ListRows::new(&[3], true, false, false);
     let values = rows.batch.column(0).clone();
-    let item =
-        Field::new("item", values.data_type().clone(), false).with_metadata(HashMap::from([(
-            "lance-encoding:structural-encoding".into(),
-            "miniblock".into(),
-        )]));
+    let item = Field::new("item", values.data_type().clone(), false).with_metadata(HashMap::from(
+        [(COMPRESSION_META_KEY.into(), "none".into())],
+    ));
     let list = ListArray::new(
         Arc::new(item),
         OffsetBuffer::new(ScalarBuffer::from(LIST_OFFSETS.to_vec())),
         values,
         None,
     );
-    let expected = RecordBatch::try_from_iter([("value", Arc::new(list) as ArrayRef)]).unwrap();
+    let expected = integer_fsl_batch(
+        Arc::new(list),
+        HashMap::from([(STRUCTURAL_ENCODING_META_KEY.into(), "miniblock".into())]),
+    );
     let schema = LanceSchema::try_from(expected.schema().as_ref()).unwrap();
     let bytes = write_current_fixture(ConcreteFileVersion::V2_3, &expected, &schema).await;
     let fs = FsFixture::default();
@@ -1496,7 +1497,10 @@ async fn integer_fsl_writer_nulls(
 ) {
     let dimension = dimensions.iter().product::<i32>() as usize;
     let is_wide_sparse = sparse && !chunked;
-    let row_validity = NullBuffer::from_iter((0..ROWS).map(|row| {
+    // At 19 slots, compact Zipped buffers are smaller than full-slot MiniBlock
+    // buffers even though MiniBlock can store row 5's all-null items at zero bits.
+    let num_rows = if is_wide_sparse { 19 } else { ROWS };
+    let row_validity = NullBuffer::from_iter((0..num_rows).map(|row| {
         if is_wide_sparse {
             [2, 5, 10].contains(&row)
         } else {
@@ -1504,12 +1508,12 @@ async fn integer_fsl_writer_nulls(
         }
     }));
     let inner_validity = (dimensions.len() == 2).then(|| {
-        NullBuffer::from_iter((0..ROWS * dimensions[0] as usize).map(|child| child % 5 != 1))
+        NullBuffer::from_iter((0..num_rows * dimensions[0] as usize).map(|child| child % 5 != 1))
     });
     let leaf_validity = NullBuffer::from_iter(
-        (0..ROWS * dimension).map(|item| item / dimension != 5 && item % 13 != 2),
+        (0..num_rows * dimension).map(|item| item / dimension != 5 && item % 13 != 2),
     );
-    let mut words = integer_words(ROWS * dimension, 17);
+    let mut words = integer_words(num_rows * dimension, 17);
     for (item, word) in words.iter_mut().enumerate() {
         if !leaf_validity.is_valid(item)
             || !row_validity.is_valid(item / dimension)
@@ -1540,12 +1544,12 @@ async fn integer_fsl_writer_nulls(
                 Compression::InlineBitpacking(_)
             ));
             assert_eq!(values.num_buffers, dimensions.len() as u64 + 1);
-            assert_eq!(values.num_items, if sparse { 0 } else { ROWS as u64 });
+            assert_eq!(values.num_items, if sparse { 0 } else { num_rows as u64 });
         }
         pb23::value_plane::Codec::Zipped(values) if !chunked => {
             let validity_bytes = dimension.div_ceil(8) + usize::from(dimensions.len() == 2);
             assert_zipped_integer_leaf(values, dimensions, 64, 17, validity_bytes as u64);
-            let visible = if sparse { 3 } else { ROWS as u64 };
+            let visible = if sparse { 3 } else { num_rows as u64 };
             assert_eq!(values.num_items, visible);
             assert_eq!(values.num_visible_items, visible);
         }
