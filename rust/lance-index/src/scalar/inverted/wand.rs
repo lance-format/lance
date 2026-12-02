@@ -36,7 +36,7 @@ mod phrase;
 mod posting;
 
 pub(super) use bounds::{
-    CompetitiveFloorMode, outward_f32_upper_bound, score_sum_cannot_compete, score_sum_upper_bound,
+    CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,
     score_sum_upper_bound_factor,
 };
 pub(super) use cursor::WandCursor;
