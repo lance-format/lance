@@ -6,6 +6,10 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
 use ethnum::I256;
 use lance_jsonb::Date;
@@ -73,6 +77,45 @@ fn test_path_exists() {
         let res = Selector::new(raw_jsonb).exists(&json_path);
         assert_eq!(res, Ok(expect));
     }
+}
+
+/// A slice whose end resolves before its start, or that is applied to an empty
+/// array, selects nothing, and an index past either end of the `i32` range is
+/// clamped like any other. Resolving the bounds in `i32` and clamping only the
+/// upper one used to wrap the end index to `usize::MAX` and never return.
+#[test]
+fn test_select_by_path_slice_out_of_range() {
+    let sources = [
+        (r#"{"a":[]}"#, r#"$.a[1 to last]"#, 0),
+        (r#"{"a":[]}"#, r#"$.a[0 to 5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to -1]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last-5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last+2147483647]"#, 3),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[last+2147483647]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[1 to last]"#, 2),
+    ];
+    let expected: Vec<usize> = sources.iter().map(|(_, _, count)| *count).collect();
+    // The selection runs on a helper thread so that a regression fails after
+    // the timeout instead of hanging the test binary.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let counts: Vec<usize> = sources
+            .iter()
+            .map(|(json, path, _)| {
+                let owned_jsonb = json.parse::<OwnedJsonb>().unwrap();
+                let json_path = parse_json_path(path.as_bytes()).unwrap();
+                Selector::new(owned_jsonb.as_raw())
+                    .select_values(&json_path)
+                    .unwrap()
+                    .len()
+            })
+            .collect();
+        tx.send(counts).unwrap();
+    });
+    let counts = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("slice selection did not return");
+    assert_eq!(counts, expected);
 }
 
 #[test]
@@ -269,6 +312,63 @@ fn test_select_by_path() {
             assert_eq!(owned_jsonb.as_raw(), RawJsonb::new(&expected_buf));
         }
     }
+}
+
+/// An index union is read in one pass that stops at the highest position it
+/// names, in the order and with the multiplicity the indices are written.
+#[test]
+fn test_select_by_index_union_is_one_pass() {
+    let source = Value::Array(
+        (0..10_000u64)
+            .map(|i| Value::Number(Number::UInt64(i)))
+            .collect(),
+    );
+    let source = source.to_vec();
+    let raw_jsonb = RawJsonb::new(&source);
+    let texts = |path: String| {
+        let json_path = parse_json_path(path.as_bytes()).unwrap();
+        let values = Selector::new(raw_jsonb).select_values(&json_path).unwrap();
+        values
+            .iter()
+            .map(|value| value.as_raw().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(texts("$[0, 5, 3]".to_string()), ["0", "5", "3"]);
+    assert_eq!(texts("$[2, 2]".to_string()), ["2", "2"]);
+    assert_eq!(texts("$[0 to 2, 1]".to_string()), ["0", "1", "2", "1"]);
+    assert_eq!(texts("$[last - 1 to last]".to_string()), ["9998", "9999"]);
+    assert_eq!(texts("$[0 to last]".to_string()).len(), 10_000);
+    assert!(texts("$[100000]".to_string()).is_empty());
+    assert!(texts("$[5 to 3]".to_string()).is_empty());
+    assert!(texts("$[0 to -1]".to_string()).is_empty());
+
+    // 500 spread positions across a 10,000-element array: each named once,
+    // stride 20, so the one-pass algorithm reads 500 jentries instead of
+    // 10,000. The old per-member full scan would have read 500 × 10,000.
+    let spread = format!(
+        "$[{}]",
+        (0..500usize)
+            .map(|i| i * 20)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let start = Instant::now();
+    assert_eq!(texts(spread).len(), 500);
+    let union_elapsed = start.elapsed();
+
+    let start = Instant::now();
+    assert_eq!(texts("$[*]".to_string()).len(), 10_000);
+    let single_pass = start.elapsed();
+
+    // skip_to reads each jentry it passes over but does not construct a JsonbItem
+    // or push to the queue, so ~9,500 pushes are saved vs the star pass. In practice
+    // the union runs in roughly one-third of the star-pass time.
+    assert!(
+        union_elapsed * 2 < single_pass,
+        "union {union_elapsed:?} vs one pass {single_pass:?}"
+    );
 }
 
 #[test]
@@ -953,5 +1053,50 @@ fn test_to_string() {
 
         let res = raw_jsonb.to_string();
         assert_eq!(res, expect);
+    }
+}
+
+/// serde skips any value it is not given a type for: the unknown keys of a
+/// derived struct, `#[serde(skip_deserializing)]` fields, and `IgnoredAny`.
+#[test]
+fn test_deserialize_skips_unknown_keys() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Person {
+        name: String,
+        age: u32,
+    }
+
+    let owned = r#"{"name":"Alice","age":20,"extra":[1,{"k":null}]}"#
+        .parse::<OwnedJsonb>()
+        .unwrap();
+    assert_eq!(
+        from_raw_jsonb::<Person>(&owned.as_raw()).unwrap(),
+        Person {
+            name: "Alice".to_string(),
+            age: 20,
+        }
+    );
+    let skipped = from_raw_jsonb::<serde::de::IgnoredAny>(&owned.as_raw()).unwrap();
+    assert_eq!(skipped, serde::de::IgnoredAny);
+}
+
+/// A persisted value whose payload is cut short still has JEntries that claim
+/// the full length. `RawJsonb::new` takes such bytes, so the decoders have to
+/// fail with an error rather than panic.
+#[test]
+fn test_truncated_payload_is_rejected() {
+    // A scalar header and its JEntry occupy the first eight bytes.
+    for json in [r#""abcdef""#, "1.5"] {
+        let full = json.parse::<OwnedJsonb>().unwrap().to_vec();
+        for cut in 8..full.len() {
+            let raw = RawJsonb::new(&full[..cut]);
+            assert!(
+                matches!(
+                    from_raw_jsonb::<serde_json::Value>(&raw),
+                    Err(Error::InvalidJsonb)
+                ),
+                "{json} cut to {cut} bytes"
+            );
+        }
     }
 }

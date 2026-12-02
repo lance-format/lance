@@ -28,7 +28,7 @@ use lance_core::ROW_ADDR;
 use roaring::RoaringTreemap;
 
 use crate::Dataset;
-use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::transaction::{Operation, Transaction, UpdateMode};
 use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilterBuilder;
 use crate::dataset::write::merge_insert::{
@@ -371,7 +371,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
                     .iter()
                     .map(|f| f.id as u32)
                     .collect(),
-                update_mode: None,
+                update_mode: Some(UpdateMode::RewriteRows),
                 inserted_rows_filter,
                 updated_fragment_offsets: None,
             };

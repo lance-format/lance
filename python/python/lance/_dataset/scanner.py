@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import operator
+import sys
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -814,6 +815,7 @@ class ScannerBuilder:
         self._include_deleted_rows = None
         self._scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None
         self._strict_batch_size = False
+        self._ordered_results = True
         self._orderings = None
         self._disable_scoring_autoprojection = False
         self._substrait_aggregate = None
@@ -1437,6 +1439,11 @@ class ScannerBuilder:
         self._orderings = normalized_orderings
         return self
 
+    def ordered_results(self, ordered: bool) -> ScannerBuilder:
+        """Require score-ordered results for vector or full-text searches."""
+        self._ordered_results = ordered
+        return self
+
     def disable_scoring_autoprojection(self, disable: bool = True) -> ScannerBuilder:
         self._disable_scoring_autoprojection = disable
         return self
@@ -1502,6 +1509,7 @@ class ScannerBuilder:
             self._row_addr_allowlist,
             self._row_addr_blocklist,
             self._minhash_query,
+            self._ordered_results,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
@@ -1771,7 +1779,17 @@ class LanceScanner(pa.dataset.Scanner):
         -------
         Table
         """
-        return self.to_table()[:num_rows]
+        if type(self) is not LanceScanner:
+            # Subclasses can customize the table or reader used by head.
+            return self.to_table()[:num_rows]
+        if num_rows is None:
+            return self.to_table()
+        stop = operator.index(num_rows)
+        if stop < 0:
+            return self.to_table()[:stop]
+        if stop >= sys.maxsize:
+            return self.to_table()
+        return self._scanner.to_pyarrow(stop).read_all()
 
     def count_rows(self) -> int:
         """Count rows matching the scanner filter.
