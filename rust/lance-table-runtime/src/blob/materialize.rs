@@ -263,6 +263,9 @@ impl MaterializedBlobBatch {
         &self.batch
     }
 
+    /// Replaces the batch, keeping its reservations unchanged. They are not
+    /// resized, so a caller whose new batch retains more memory charges the
+    /// difference.
     #[doc(hidden)]
     pub fn with_batch(self, batch: RecordBatch) -> Self {
         Self {
@@ -307,6 +310,7 @@ impl MaterializedBlobBatch {
             .collect())
     }
 
+    /// The batch, releasing its reservations: called when it is emitted.
     #[doc(hidden)]
     pub fn into_batch(self) -> RecordBatch {
         self.batch

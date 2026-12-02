@@ -415,6 +415,29 @@ impl Session {
     /// be exceeded by what that query needs at once. [`Dataset::take`] is
     /// charged without waiting, since its caller may hold a paused scan.
     ///
+    /// It limits what reads admit, not the process's memory. It does not
+    /// count index loads, operators after the scan such as sorts and joins,
+    /// or output a read has handed on. Datasets share one limit when they are
+    /// opened with the same session:
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::dataset::builder::DatasetBuilder;
+    /// # use lance::session::Session;
+    /// # async fn open(first: &str, second: &str) -> lance::Result<()> {
+    /// let session = Arc::new(Session::default().with_read_memory_limit(2 << 30));
+    /// let first = DatasetBuilder::from_uri(first)
+    ///     .with_session(session.clone())
+    ///     .load()
+    ///     .await?;
+    /// let second = DatasetBuilder::from_uri(second)
+    ///     .with_session(session)
+    ///     .load()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// [`Dataset::take`]: crate::Dataset::take
     pub fn with_read_memory_limit(self, limit_bytes: u64) -> Self {
         self.with_read_memory_budget(ReadMemoryBudget::new(limit_bytes))
