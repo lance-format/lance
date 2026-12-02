@@ -296,6 +296,12 @@ impl ScanBudget {
         self.whole_read
     }
 
+    /// Charges memory the scan adds after reading, such as copies of
+    /// repeated rows, without waiting.
+    pub fn charge(&self, bytes: u64) -> Reservation {
+        self.reader.charge(bytes)
+    }
+
     /// A reader for blob payloads the scan reads after their descriptors.
     pub fn payload_reader(&self) -> BudgetReader {
         self.reader.sibling()
@@ -441,8 +447,10 @@ impl UnitBudget {
     /// Charges an output batch of the unit until the batch is dropped, taken
     /// from the unit's decoded share so it is not counted twice. Never waits.
     pub fn charge_output(&self, bytes: u64) -> Reservation {
-        let pages = self.loaded.lock().unwrap().reserved_pages;
-        self.reservation.split_off(bytes, pages)
+        // Held through the split, so a request recorded meanwhile cannot
+        // raise the page share after it was read.
+        let loaded = self.loaded.lock().unwrap();
+        self.reservation.split_off(bytes, loaded.reserved_pages)
     }
 
     /// A reader for the blob payloads of the unit's batches, which are
@@ -687,6 +695,33 @@ mod tests {
         assert_eq!(budget.reserved_bytes(), output.bytes());
         drop(output);
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    /// Output charged while the unit's requests grow its page share never
+    /// takes page bytes the unit still holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_charge_output_keeps_pages_requested_meanwhile() {
+        let (_budget, scan) = scan_budget();
+        for _ in 0..200 {
+            let unit = scan.admission().reserve(100, estimate(1000, 1000, 0)).await;
+            let requests = {
+                let unit = unit.clone();
+                std::thread::spawn(move || {
+                    for offset in 0..200 {
+                        unit.record_request(&[1000 + offset * 10..1000 + (offset + 1) * 10]);
+                    }
+                })
+            };
+            let outputs: Vec<_> = (0..200).map(|_| unit.charge_output(10)).collect();
+            requests.join().unwrap();
+            drop(outputs);
+            let pages = unit.loaded.lock().unwrap().reserved_pages;
+            assert!(
+                unit.reservation.bytes() >= pages,
+                "the unit holds {} bytes for {pages} bytes of pages",
+                unit.reservation.bytes()
+            );
+        }
     }
 
     /// A larger decoded size replaces the learned one at once; a smaller one
