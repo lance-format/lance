@@ -429,6 +429,17 @@ fn test_select_by_filter_wildcard_compare() {
             r#"$.a == 1 || $.b == 2"#,
             vec![r#"null"#],
         ),
+        // unknown || false is still unknown, and true && unknown is too.
+        (
+            r#"{"a":0,"b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"null"#],
+        ),
     ];
 
     for (source, path, expects) in sources {
