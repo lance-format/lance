@@ -28,6 +28,9 @@ use super::super::{PartitionCoverageTestFilter, row_ids_matching};
 use super::*;
 use crate::session::ResidentColumnsSetting;
 
+#[path = "native_fast_config_tests.rs"]
+mod native_fast_config_tests;
+
 #[derive(Debug, Clone, Copy)]
 enum Dispatch {
     Accept,
