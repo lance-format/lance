@@ -1443,7 +1443,7 @@ impl BlobHandling {
             return field;
         }
         if self.should_unload(&field) {
-            field.unloaded_mut();
+            field.unload();
             return field;
         }
         field.children = field

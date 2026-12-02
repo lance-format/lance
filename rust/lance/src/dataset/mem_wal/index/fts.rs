@@ -73,7 +73,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use lance_index::IndexType;
 use lance_index::pbold;
-use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V3;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use prost::Message as _;
@@ -2270,7 +2269,13 @@ impl FtsMemIndex {
     pub fn search(&self, term: &str) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.analyze_for_search(term);
-        self.search_match(&st, &tokens, Operator::Or, None, true, true)
+        self.search_match(
+            &st,
+            &tokens,
+            Operator::Or,
+            &SearchOptions::new(),
+            RowPosition::MAX,
+        )
     }
 
     /// Search for documents containing an exact phrase, optionally allowing
@@ -2337,15 +2342,18 @@ impl FtsMemIndex {
         st: &IndexState,
         query_tokens: &Tokens,
         operator: Operator,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         if operator == Operator::And && has_grouped_terms(query_tokens) {
-            return self.search_grouped_and(st, query_tokens, limit, include_tail, tail_skip);
+            let groups = query_position_groups(query_tokens, false)
+                .into_iter()
+                .map(|group| group.tokens)
+                .collect();
+            return self.search_groups_and(st, groups, options.include_tail);
         }
         let tokens = query_tokens_to_vec(query_tokens);
-        self.search_match_strings(st, &tokens, operator, limit, include_tail, tail_skip)
+        self.search_match_strings(st, &tokens, operator, options, max_visible)
     }
 
     fn search_match_strings(
@@ -2353,9 +2361,8 @@ impl FtsMemIndex {
         st: &IndexState,
         tokens: &[String],
         operator: Operator,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         if tokens.is_empty() {
             return Vec::new();
@@ -2363,14 +2370,14 @@ impl FtsMemIndex {
         // Snapshot the tail once so the scorer's stats and the scanned tail
         // postings are from the same visibility point.
         let tail_snap = st.tail.snapshot();
-        let scan_tail = include_tail && tail_snap.visible_count > 0;
-        let scorer = build_scorer(st, &tail_snap, tokens, include_tail);
+        let scan_tail = options.include_tail && tail_snap.visible_count > 0;
+        let scorer = build_scorer(st, &tail_snap, tokens, options.include_tail);
         if scorer.num_docs() == 0 {
             return Vec::new();
         }
-        match (operator, limit) {
+        match (operator, options.limit) {
             (Operator::Or, Some(k)) if k > 0 => {
-                let mut topk = TopK::new(k);
+                let mut topk = TopK::new(k, max_visible);
                 // Scan the block-max partitions first to warm the shared
                 // threshold, then the (un-skippable) tail last — so the tail
                 // scan can be skipped wholesale when its score bound can't beat
@@ -2379,7 +2386,7 @@ impl FtsMemIndex {
                     p.or_topk_into(tokens, &scorer, &mut topk);
                 }
                 if scan_tail {
-                    let theta = if tail_skip {
+                    let theta = if options.tail_skip {
                         topk.threshold()
                     } else {
                         f32::NEG_INFINITY
@@ -2489,41 +2496,19 @@ impl FtsMemIndex {
         results
     }
 
-    /// Conjunction over the query's logical term groups; see [`Self::search_groups_and`].
-    fn search_grouped_and(
-        &self,
-        st: &IndexState,
-        query_tokens: &Tokens,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
-    ) -> Vec<FtsEntry> {
-        self.search_groups_and(
-            st,
-            query_position_groups(query_tokens, false)
-                .into_iter()
-                .map(|group| group.tokens)
-                .collect(),
-            limit,
-            include_tail,
-            tail_skip,
-        )
-    }
-
     /// Conjunction over term groups: a document must match at least one term of
     /// every group, and its score is the sum of the per-group OR scores.
     fn search_groups_and(
         &self,
         st: &IndexState,
         groups: Vec<Vec<String>>,
-        limit: Option<usize>,
         include_tail: bool,
-        tail_skip: bool,
     ) -> Vec<FtsEntry> {
         let mut result_map: Option<HashMap<DocumentKey, f32>> = None;
+        let options = SearchOptions::new().with_include_tail(include_tail);
         for group in groups {
             let group_results =
-                self.search_match_strings(st, &group, Operator::Or, None, include_tail, tail_skip);
+                self.search_match_strings(st, &group, Operator::Or, &options, RowPosition::MAX);
             let group_map = group_results
                 .into_iter()
                 .map(|entry| (entry.key(), entry.score))
@@ -2545,7 +2530,7 @@ impl FtsMemIndex {
             }
         }
 
-        let mut results = result_map
+        result_map
             .unwrap_or_default()
             .into_iter()
             .map(|(key, score)| FtsEntry {
@@ -2553,16 +2538,7 @@ impl FtsMemIndex {
                 doc_index: public_doc_index(&key.doc_index),
                 score,
             })
-            .collect::<Vec<_>>();
-        if let Some(limit) = limit {
-            results.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            results.truncate(limit);
-        }
-        results
+            .collect()
     }
 
     fn search_phrase_tokens(
@@ -2585,9 +2561,8 @@ impl FtsMemIndex {
                 st,
                 &groups[0].tokens,
                 Operator::Or,
-                None,
-                include_tail,
-                true,
+                &SearchOptions::new().with_include_tail(include_tail),
+                RowPosition::MAX,
             );
         }
         // A multi-token phrase needs token positions; without them (the index
@@ -2729,7 +2704,7 @@ impl FtsMemIndex {
             groups.push(group);
         }
         match operator {
-            Operator::And => self.search_groups_and(st, groups, None, include_tail, true),
+            Operator::And => self.search_groups_and(st, groups, include_tail),
             Operator::Or => {
                 let mut seen: HashSet<String> = HashSet::new();
                 let expanded: Vec<String> = groups
@@ -2740,7 +2715,13 @@ impl FtsMemIndex {
                 if expanded.is_empty() {
                     return Vec::new();
                 }
-                self.search_match_strings(st, &expanded, Operator::Or, None, include_tail, true)
+                self.search_match_strings(
+                    st,
+                    &expanded,
+                    Operator::Or,
+                    &SearchOptions::new().with_include_tail(include_tail),
+                    RowPosition::MAX,
+                )
             }
         }
     }
@@ -2848,22 +2829,19 @@ impl FtsMemIndex {
     /// per-batch monotonic visibility contract for compound queries.
     pub fn search_query(&self, query: &FtsQueryExpr) -> Vec<FtsEntry> {
         let st = self.state.load_full();
-        self.search_query_with_state(query, &st, None, true, true)
+        self.search_query_with_state(query, &st, &SearchOptions::new(), RowPosition::MAX)
     }
 
-    /// `limit` is the caller's top-k, threaded down so a top-level `Match`
+    /// The caller's top-k is threaded down so a top-level `Match`
     /// leaf can prune with WAND. Compound branches (`Boolean`/`Boost`/
     /// `MultiMatch`) need their children's full result sets, so they pass
-    /// `None` downward.
-    /// `include_tail` selects read-your-writes vs immutable-only (see
-    /// [`SearchOptions::include_tail`]) and is threaded uniformly to every leaf.
+    /// unlimited options downward while preserving the tail policy.
     fn search_query_with_state(
         &self,
         query: &FtsQueryExpr,
         st: &IndexState,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         match query {
             FtsQueryExpr::Boolean { .. }
@@ -2871,11 +2849,12 @@ impl FtsMemIndex {
             | FtsQueryExpr::MultiMatch { .. } => {
                 // Every leaf of this subtree searches this index, so the leaf
                 // evaluator ignores the binding and keeps the one snapshot.
+                let options = SearchOptions::new().with_include_tail(options.include_tail);
                 combine_compound(query, &|leaf| {
-                    self.search_leaf_with_state(leaf, st, None, include_tail, true)
+                    self.search_leaf_with_state(leaf, st, &options, max_visible)
                 })
             }
-            leaf => self.search_leaf_with_state(leaf, st, limit, include_tail, tail_skip),
+            leaf => self.search_leaf_with_state(leaf, st, options, max_visible),
         }
     }
 
@@ -2887,9 +2866,8 @@ impl FtsMemIndex {
         &self,
         leaf: &FtsQueryExpr,
         st: &IndexState,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         match leaf {
             FtsQueryExpr::Match {
@@ -2899,8 +2877,7 @@ impl FtsMemIndex {
                 ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let mut results =
-                    self.search_match(st, &tokens, *operator, limit, include_tail, tail_skip);
+                let mut results = self.search_match(st, &tokens, *operator, options, max_visible);
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -2908,7 +2885,8 @@ impl FtsMemIndex {
                 query, slop, boost, ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let mut results = self.search_phrase_tokens(st, &tokens, *slop, include_tail);
+                let mut results =
+                    self.search_phrase_tokens(st, &tokens, *slop, options.include_tail);
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -2929,7 +2907,7 @@ impl FtsMemIndex {
                     *fuzziness,
                     *prefix_length,
                     *max_expansions,
-                    include_tail,
+                    options.include_tail,
                 );
                 apply_boost(&mut results, *boost);
                 results
@@ -2948,18 +2926,25 @@ impl FtsMemIndex {
         query: &FtsQueryExpr,
         options: SearchOptions,
     ) -> Vec<FtsEntry> {
+        self.search_with_options_at(query, options, RowPosition::MAX)
+    }
+
+    fn search_with_options_at(
+        &self,
+        query: &FtsQueryExpr,
+        options: SearchOptions,
+        max_visible: RowPosition,
+    ) -> Vec<FtsEntry> {
         if options.limit == Some(0) {
             return Vec::new();
         }
 
         let st = self.state.load_full();
-        let mut results = self.search_query_with_state(
-            query,
-            &st,
-            options.limit,
-            options.include_tail,
-            options.tail_skip,
-        );
+        let mut results = self.search_query_with_state(query, &st, &options, max_visible);
+        if max_visible != RowPosition::MAX {
+            // Collected query paths have yet to apply any score cutoff or limit.
+            results.retain(|entry| entry.row_position <= max_visible);
+        }
         results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -3018,6 +3003,14 @@ impl FtsMemIndex {
     /// Stored documents are kept in insert order and retain their positions in
     /// the forward-written flush data file. `total_rows` is used only to
     /// validate positions.
+    /// The `index_version` a flushed segment is committed at, and so also the
+    /// column it writes document identities under. A flushed mem-WAL segment
+    /// stays in the pre-migration domain, which
+    /// [`InvertedIndexPlugin::legacy_index_version`] defines for these params.
+    pub(crate) fn flushed_index_version(&self) -> u32 {
+        lance_index::scalar::inverted::InvertedIndexPlugin::legacy_index_version(&self.params)
+    }
+
     pub fn to_index_builder(
         &self,
         partition_id: u64,
@@ -3032,6 +3025,13 @@ impl FtsMemIndex {
         let format_version = self.params.resolved_format_version();
         let posting_tail_codec = format_version.posting_tail_codec();
         let total_rows_u64 = total_rows as u64;
+        // The column follows the version this segment will be committed at, so
+        // the two cannot disagree -- `InvertedIndex::load` rejects a segment
+        // where they do.
+        let identity_column =
+            lance_index::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+                self.flushed_index_version(),
+            );
 
         // Step 1: collect (document key, num_tokens) for every doc across all
         // immutable partitions and the visible tail.
@@ -3054,7 +3054,8 @@ impl FtsMemIndex {
                 Default::default(),
                 format_version,
                 block_size,
-            ));
+            )
+            .with_identity_column(identity_column));
         }
 
         // Step 2: assign doc_ids in ascending insert-position order while
@@ -3171,7 +3172,8 @@ impl FtsMemIndex {
             Default::default(),
             format_version,
             block_size,
-        );
+        )
+        .with_identity_column(identity_column);
         builder.set_tokens(tokens);
         builder.set_docs(docs);
         builder.set_posting_lists(posting_lists);
@@ -5100,13 +5102,15 @@ impl Ord for ScoredEntry {
 /// the WAND pruning bound — and rises monotonically as entries are offered.
 struct TopK {
     k: usize,
+    max_visible: RowPosition,
     heap: BinaryHeap<Reverse<ScoredEntry>>,
 }
 
 impl TopK {
-    fn new(k: usize) -> Self {
+    fn new(k: usize, max_visible: RowPosition) -> Self {
         Self {
             k,
+            max_visible,
             heap: BinaryHeap::with_capacity(k + 1),
         }
     }
@@ -5121,6 +5125,10 @@ impl TopK {
     }
 
     fn offer(&mut self, score: f32, key: DocumentKey) {
+        // An out-of-prefix hit cannot fill a slot or raise the pruning threshold.
+        if key.row_position > self.max_visible {
+            return;
+        }
         if self.heap.len() < self.k {
             self.heap.push(Reverse(ScoredEntry { score, key }));
         } else if score > self.heap.peek().unwrap().0.score {
@@ -5351,17 +5359,13 @@ impl MemIndex for FtsMemIndex {
         Self::resident_bytes(self)
     }
 
-    /// A limit in the query's options applies before rows past
-    /// [`SearchContext::max_visible`] are dropped; set one only when every row
-    /// is visible.
     fn search(&self, query: &dyn MemQuery, ctx: &SearchContext) -> Result<Option<MemMatches>> {
         let Some(query) = self.text_query(query) else {
             return Ok(None);
         };
         Ok(Some(MemMatches::Ranked(
-            self.search_with_options(&query.expr, query.options.clone())
+            self.search_with_options_at(&query.expr, query.options.clone(), ctx.max_visible)
                 .into_iter()
-                .filter(|entry| entry.row_position <= ctx.max_visible)
                 .map(RankedMatch::from)
                 .collect(),
         )))
@@ -5388,11 +5392,7 @@ impl MemIndex for FtsMemIndex {
         let details =
             prost_types::Any::from_msg(&pbold::InvertedIndexDetails::try_from(&self.params)?)
                 .map_err(|e| Error::internal(format!("failed to encode index details: {e}")))?;
-        let index_version = if self.params.get_document_granularity().is_list_element() {
-            INVERTED_INDEX_VERSION_V3
-        } else {
-            self.params.resolved_format_version().index_version()
-        };
+        let index_version = self.flushed_index_version();
         Ok(FlushOutcome::Wrote(Box::new(generation.index_metadata(
             uuid,
             vec![self.field_id],
@@ -6032,6 +6032,44 @@ mod tests {
             .collect::<Vec<_>>();
         rows.sort_unstable();
         assert_eq!(rows, vec![0, 1]);
+    }
+
+    #[test]
+    fn test_grouped_and_top_k_keeps_visible_hit() {
+        let index = FtsMemIndex::with_params(
+            1,
+            "description".to_string(),
+            InvertedIndexParams::code().split_identifiers(true),
+        );
+        let batch = arrow_array::record_batch!((
+            "description",
+            Utf8,
+            vec![
+                "get user name alpha beta gamma delta epsilon zeta theta omega",
+                "get user name",
+            ]
+        ))
+        .unwrap();
+        index.insert(&batch, 0).unwrap();
+        let terms = "getUserName";
+        assert!(has_grouped_terms(&index.analyze_for_search(terms)));
+        let query = FtsQueryExpr::match_query_with_operator(terms, Operator::And);
+        let options = SearchOptions::new().with_limit(1).with_wand_factor(0.8);
+        assert_eq!(
+            index.search_with_options(&query, options.clone())[0].row_position,
+            1
+        );
+        let query = FtsMemQuery {
+            expr: query,
+            options,
+            granularity: index.document_granularity(),
+        };
+        let matches = MemIndex::search(&index, &query, &SearchContext::new(0))
+            .unwrap()
+            .unwrap();
+        let hits = matches.as_ranked().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].position, 0);
     }
 
     #[rstest]

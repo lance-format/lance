@@ -3,13 +3,13 @@
 
 //! Term-at-a-time MAXSCORE for `combined_fields`.
 
+use super::super::query::{CombinedFieldsScoring, Operator};
+use lance_core::Result;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::super::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, CombinedFieldsBM25Scorer};
-use super::super::wand::{
-    CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound_factor,
-};
+use super::super::wand::{score_sum_upper_bound, score_sum_upper_bound_factor};
 use super::cursor::MaterializedTerm;
 use super::search::RankedDoc;
 
@@ -61,9 +61,10 @@ pub(super) fn combined_maxscore(
     cursors: &mut [MaterializedTerm],
     dl_prime: impl Fn(u64) -> f32,
     limit: usize,
-    require_all_terms: bool,
+    scoring: CombinedFieldsScoring,
     scorer: &CombinedFieldsBM25Scorer,
-) -> (BinaryHeap<Reverse<RankedDoc>>, MaxscoreStats) {
+) -> Result<(BinaryHeap<Reverse<RankedDoc>>, MaxscoreStats)> {
+    let require_all_terms = scoring.operator == Operator::And;
     let num_terms = cursors.len();
     // Index tiebreak keeps the essential split deterministic.
     let mut order: Vec<usize> = (0..num_terms).collect();
@@ -76,6 +77,10 @@ pub(super) fn combined_maxscore(
     });
 
     let bound_factor = score_sum_upper_bound_factor(num_terms);
+    // Round the raw ceiling outwards before applying the final score multiplier.
+    let upper_bound = |partial, remaining| {
+        score_sum_upper_bound(partial, remaining, bound_factor) * scoring.boost
+    };
 
     let mut top: BinaryHeap<Reverse<RankedDoc>> = BinaryHeap::new();
     let mut stats = MaxscoreStats::default();
@@ -91,13 +96,7 @@ pub(super) fn combined_maxscore(
         if top.len() >= limit {
             while split < num_terms {
                 let bound = f64::from(cursors[order[split]].upper_bound());
-                if !score_sum_cannot_compete(
-                    0.0,
-                    nonessential_upper_bound + bound,
-                    threshold,
-                    bound_factor,
-                    CompetitiveFloorMode::Exclusive,
-                ) {
+                if upper_bound(0.0, nonessential_upper_bound + bound) > threshold {
                     break;
                 }
                 nonessential_upper_bound += bound;
@@ -134,14 +133,7 @@ pub(super) fn combined_maxscore(
         if require_all_terms && missing_term {
             continue;
         }
-        if top.len() >= limit
-            && score_sum_cannot_compete(
-                essential_score,
-                nonessential_upper_bound,
-                threshold,
-                bound_factor,
-                CompetitiveFloorMode::Exclusive,
-            )
+        if top.len() >= limit && upper_bound(essential_score, nonessential_upper_bound) <= threshold
         {
             stats.pruned += 1;
             continue;
@@ -157,7 +149,7 @@ pub(super) fn combined_maxscore(
         }
         stats.scored += 1;
 
-        let score: f32 = contrib.iter().sum();
+        let score = scoring.scale_score(contrib.iter().sum())?;
         // Strict `<`: a tie never displaces an incumbent, matching the prune.
         if top.len() < limit {
             top.push(Reverse(RankedDoc::new(doc, score)));
@@ -171,7 +163,7 @@ pub(super) fn combined_maxscore(
         }
     }
 
-    (top, stats)
+    Ok((top, stats))
 }
 
 #[cfg(test)]
@@ -217,7 +209,9 @@ mod tests {
         let build = || [term(5.0, &tied)];
 
         for limit in [1usize, 3, 5] {
-            let (top, stats) = combined_maxscore(&mut build(), dl_of, limit, false, &scorer);
+            let (top, stats) =
+                combined_maxscore(&mut build(), dl_of, limit, Operator::Or.into(), &scorer)
+                    .unwrap();
             let hits: Vec<u64> = top
                 .into_sorted_vec()
                 .into_iter()

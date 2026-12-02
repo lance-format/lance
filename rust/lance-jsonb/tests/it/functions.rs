@@ -405,6 +405,41 @@ fn test_select_by_filter_wildcard_compare() {
             r#"$.items[*]?(@.x[*] == 1)"#,
             vec![],
         ),
+        // The connectives follow the same SQL three-valued logic: a true
+        // disjunct selects the item even when the other one is unknown.
+        (
+            r#"{"items":[{"a":1,"b":{"x":1}},{"a":0,"b":2}]}"#,
+            r#"$.items[*]?(@.a == 1 || @.b == 2)"#,
+            vec![r#"{"a":1,"b":{"x":1}}"#, r#"{"a":0,"b":2}"#],
+        ),
+        // The standalone form reports unknown as null, so the same shape is
+        // true under `||` and false under `&&`.
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"true"#],
+        ),
+        (
+            r#"{"a":0,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"false"#],
+        ),
+        (
+            r#"{"a":"x","b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        // unknown || false is still unknown, and true && unknown is too.
+        (
+            r#"{"a":0,"b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"null"#],
+        ),
     ];
 
     for (source, path, expects) in sources {
@@ -420,6 +455,34 @@ fn test_select_by_filter_wildcard_compare() {
             assert_eq!(owned_jsonb.as_raw(), RawJsonb::new(&expected_buf));
         }
     }
+}
+
+/// Arithmetic is not a predicate. Inside a filter it can only be a mistake,
+/// so it is rejected like every other non-boolean operand is, instead of
+/// parsing and then selecting nothing.
+#[test]
+fn test_filter_rejects_arithmetic() {
+    for path in [
+        r#"$.items[*]?(@.a + 1)"#,
+        r#"$.items[*]?(@.a == 1 || @.b + 1)"#,
+        r#"$.items[*]?(-@.a)"#,
+        r#"$.items[*]?(@.a)"#,
+        r#"$.items[*]?(@.a && @.b)"#,
+    ] {
+        assert_eq!(
+            parse_json_path(path.as_bytes()),
+            Err(Error::InvalidJsonPath),
+            "path: {path}"
+        );
+    }
+    // At the root of the expression arithmetic stays a computation.
+    let owned_jsonb = r#"{"items":[{"a":1}]}"#.parse::<OwnedJsonb>().unwrap();
+    let json_path = parse_json_path(br#"$.items[0].a + 1"#).unwrap();
+    let values = Selector::new(owned_jsonb.as_raw())
+        .select_values(&json_path)
+        .unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].as_raw().to_string(), "2");
 }
 
 #[test]
@@ -1026,6 +1089,28 @@ fn test_to_string() {
         let res = raw_jsonb.to_string();
         assert_eq!(res, expect);
     }
+}
+
+/// The three type bits of a JEntry name seven kinds; the eighth code is
+/// malformed input, not an unreachable case.
+#[test]
+fn test_undefined_jentry_type_is_rejected() {
+    // An array of one element whose JEntry has type code 0b111.
+    let array = OwnedJsonb::from(vec![0x80, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00]);
+    let raw = array.as_raw();
+    assert!(matches!(raw.get_by_index(0), Err(Error::InvalidJsonb)));
+    assert!(serde_json::to_string(&raw).is_err());
+
+    // An object of one entry: header, key JEntry, value JEntry, then the key.
+    let object = OwnedJsonb::from(vec![
+        0x40, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00, b'a',
+    ]);
+    let raw = object.as_raw();
+    assert!(matches!(
+        raw.get_by_name("a", false),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(serde_json::to_string(&raw).is_err());
 }
 
 /// serde skips any value it is not given a type for: the unknown keys of a
