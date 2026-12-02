@@ -662,6 +662,51 @@ mod tests {
         assert_eq!(reopened.schema().field("c").unwrap().id, 2);
     }
 
+    /// A clone copies its source's manifest rather than building one, so it
+    /// cannot take the opt-in; the commit is refused before anything is
+    /// written instead of creating a clone that reuses field IDs.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_clone_rejects_non_reusable_field_ids(#[values(false, true)] is_shallow: bool) {
+        use crate::dataset::CommitBuilder;
+        use crate::dataset::transaction::{Operation, TransactionBuilder};
+
+        let source_dir = TempStrDir::default();
+        let data = gen_batch()
+            .col("id", array::step::<arrow_array::types::Int32Type>())
+            .into_reader_rows(RowCount::from(3), BatchCount::from(1));
+        let source = Dataset::write(data, source_dir.as_str(), None)
+            .await
+            .unwrap();
+
+        let clone_dir = TempStrDir::default();
+        let clone_uri = clone_dir.as_str();
+        let transaction = TransactionBuilder::new(
+            source.manifest().version,
+            Operation::Clone {
+                is_shallow,
+                ref_name: None,
+                ref_version: source.manifest().version,
+                ref_path: source.uri().to_string(),
+                branch_name: None,
+            },
+        )
+        .build();
+        let mut builder = CommitBuilder::new(clone_uri).use_non_reusable_field_ids(true);
+        if !is_shallow {
+            // Gets the deep clone past its own check, so the refusal under
+            // test is the one that fires.
+            builder = builder.with_deep_clone_files_copied();
+        }
+        let err = builder.execute(transaction).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. })
+                && err.to_string().contains("use_non_reusable_field_ids"),
+            "{err}"
+        );
+        assert!(Dataset::open(clone_uri).await.is_err());
+    }
+
     #[tokio::test]
     async fn test_disable_transaction_file_applies_to_its_commit_only() {
         use crate::dataset::transaction::Operation;

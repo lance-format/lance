@@ -179,7 +179,8 @@ impl<'a> CommitBuilder<'a> {
     ///
     /// This is only used for new datasets, which have no older writers that
     /// could discard the high-water mark. Existing datasets keep their setting;
-    /// to enable it later, use `migrate_to_non_reusable_field_ids`.
+    /// to enable it later, use `migrate_to_non_reusable_field_ids`. A clone
+    /// keeps its source's setting, so setting this on a clone is an error.
     ///
     /// **Default is false.**
     pub fn use_non_reusable_field_ids(mut self, use_non_reusable_field_ids: bool) -> Self {
@@ -748,6 +749,19 @@ impl<'a> CommitBuilder<'a> {
         // after the caller's preflight; never rebase a clone onto its winner.
         if dest.table().is_some() && matches!(transaction.operation, Operation::Clone { .. }) {
             return Err(Error::dataset_already_exists(dest.uri()));
+        }
+
+        // A clone copies its source's manifest instead of building one, so the
+        // activation below would never reach it. Refuse rather than create a
+        // clone that silently reuses field IDs.
+        if self.use_non_reusable_field_ids
+            && matches!(transaction.operation, Operation::Clone { .. })
+        {
+            return Err(Error::invalid_input(
+                "use_non_reusable_field_ids does not apply to a clone, which keeps its \
+                 source's field ID setting; call migrate_to_non_reusable_field_ids on the \
+                 clone instead",
+            ));
         }
 
         if dest.table().is_none()

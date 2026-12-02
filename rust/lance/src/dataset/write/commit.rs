@@ -67,6 +67,8 @@ impl<'a> CommitBuilder<'a> {
     /// This is only used for new datasets, which have no older writers that
     /// could discard the high-water mark. Existing datasets keep their setting;
     /// to enable it later, use [`Dataset::migrate_to_non_reusable_field_ids`].
+    /// A clone keeps its source's setting, so setting this on a clone is an
+    /// error.
     /// Set this when committing a create staged with
     /// [`super::InsertBuilder::execute_uncommitted`].
     ///
