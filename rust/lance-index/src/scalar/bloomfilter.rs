@@ -841,6 +841,54 @@ pub async fn read_bloomfilter_file_info(store: &dyn IndexStore) -> Result<BloomF
     })
 }
 
+/// Physical Bloom filter block count and the build parameters recorded in its footer.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BloomFilterScanSummary {
+    pub num_blocks: u64,
+    pub expected_items_per_block: Option<u64>,
+    pub target_false_positive_probability: Option<f64>,
+}
+
+/// Inspect the Bloom filter footer without loading filter blocks or null membership.
+pub async fn read_bloomfilter_scan_summary(
+    store: &dyn IndexStore,
+) -> Result<BloomFilterScanSummary> {
+    let reader = store.open_index_file(BLOOMFILTER_FILENAME).await?;
+    let metadata = &reader.schema().metadata;
+    let expected_items_per_block = metadata
+        .get(BLOOMFILTER_ITEM_META_KEY)
+        .map(|value| {
+            value.parse::<u64>().map_err(|error| {
+                Error::corrupt_file_named(
+                    BLOOMFILTER_FILENAME,
+                    format!("invalid {BLOOMFILTER_ITEM_META_KEY}: {error}"),
+                )
+            })
+        })
+        .transpose()?;
+    let target_false_positive_probability = metadata
+        .get(BLOOMFILTER_PROBABILITY_META_KEY)
+        .map(|value| {
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|value| (0.0..1.0).contains(value) && *value > 0.0)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        BLOOMFILTER_FILENAME,
+                        format!("invalid {BLOOMFILTER_PROBABILITY_META_KEY}: {value}"),
+                    )
+                })
+        })
+        .transpose()?;
+    Ok(BloomFilterScanSummary {
+        num_blocks: reader.num_rows() as u64,
+        expected_items_per_block,
+        target_false_positive_probability,
+    })
+}
+
 /// Read the fragments the zones of a stored BloomFilter index belong to, from
 /// the `fragment_id` column of its zones, without loading the filters. The
 /// ids are as stored, untranslated by any fragment reuse index, so they may

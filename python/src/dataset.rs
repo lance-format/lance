@@ -91,8 +91,8 @@ use crate::file::object_store_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
 use crate::indices::{
-    PyIndexConfig, PyIndexDescription, PyIndexScanStatistics, extract_index_segments,
-    parse_index_segment_ids,
+    PyIndexConfig, PyIndexDescription, PyIndexScanStatistics, PyIndexTermStatistics,
+    extract_index_segments, parse_index_segment_ids,
 };
 use crate::namespace::extract_namespace_arc;
 use crate::rt;
@@ -551,6 +551,13 @@ fn tag_to_py(py: Python<'_>, tag: TagContents) -> PyResult<Py<PyAny>> {
     dict.into_py_any(py)
 }
 
+fn tag_update_result(result: lance::Result<()>) -> PyResult<()> {
+    match result {
+        Err(err @ Error::RefConflict { .. }) => Err(PyValueError::new_err(err.to_string())),
+        result => result.infer_error(),
+    }
+}
+
 fn file_reader_options_from_read_params(
     read_params: Option<&Bound<PyDict>>,
 ) -> Option<FileReaderOptions> {
@@ -584,7 +591,34 @@ fn file_reader_options_from_read_params(
 /// Exact values become Python scalars. ``as_py()`` truncates ``time64[ns]`` to
 /// microseconds, and a truncated maximum can sit below every live value. Keep
 /// the PyArrow scalar when the conversion does not round-trip.
-fn scalar_value_to_py(py: Python<'_>, value: ScalarValue) -> PyResult<Py<PyAny>> {
+fn index_scan_options(
+    include_segment_stats: bool,
+    resolve_data_file_sizes: bool,
+    include_scalar_stats: bool,
+    include_fts_stats: bool,
+    include_hnsw_stats: bool,
+    include_partition_bytes: bool,
+) -> IndexScanStatisticsOptions {
+    IndexScanStatisticsOptions::default()
+        .with_segment_stats(include_segment_stats)
+        .with_data_file_size_resolution(resolve_data_file_sizes)
+        .with_scalar_stats(include_scalar_stats)
+        .with_fts_stats(include_fts_stats)
+        .with_hnsw_stats(include_hnsw_stats)
+        .with_partition_bytes(include_partition_bytes)
+}
+
+fn scan_statistics_error<T>(result: lance::Result<T>) -> PyResult<T> {
+    match result {
+        Err(lance::Error::IndexNotFound { identity, .. }) => {
+            let name = identity.strip_prefix("name=").unwrap_or(&identity);
+            Err(PyKeyError::new_err(format!("Index \"{name}\" not found")))
+        }
+        result => result.infer_error(),
+    }
+}
+
+pub(crate) fn scalar_value_to_py(py: Python<'_>, value: ScalarValue) -> PyResult<Py<PyAny>> {
     if value.is_null() {
         return Ok(py.None());
     }
@@ -941,20 +975,68 @@ impl Dataset {
         self.ds.manifest().uses_stable_row_ids()
     }
 
-    #[pyo3(signature = (index_name, *, include_segment_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (index_name, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false, include_partition_bytes = false))]
     fn index_scan_statistics(
         &self,
         index_name: &str,
         include_segment_stats: bool,
+        resolve_data_file_sizes: bool,
+        include_scalar_stats: bool,
+        include_fts_stats: bool,
+        include_hnsw_stats: bool,
+        include_partition_bytes: bool,
     ) -> PyResult<PyIndexScanStatistics> {
-        let options =
-            IndexScanStatisticsOptions::default().with_segment_stats(include_segment_stats);
-        match rt().block_on(None, self.ds.index_scan_statistics(index_name, options))? {
-            Err(lance::Error::IndexNotFound { .. }) => Err(PyKeyError::new_err(format!(
-                "Index \"{index_name}\" not found"
-            ))),
-            result => result.map(Into::into).infer_error(),
-        }
+        let options = index_scan_options(
+            include_segment_stats,
+            resolve_data_file_sizes,
+            include_scalar_stats,
+            include_fts_stats,
+            include_hnsw_stats,
+            include_partition_bytes,
+        );
+        scan_statistics_error(
+            rt().block_on(None, self.ds.index_scan_statistics(index_name, options))?,
+        )
+        .map(Into::into)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (index_names, *, include_segment_stats = false, resolve_data_file_sizes = false, include_scalar_stats = false, include_fts_stats = false, include_hnsw_stats = false, include_partition_bytes = false))]
+    fn index_scan_statistics_many(
+        &self,
+        index_names: Vec<String>,
+        include_segment_stats: bool,
+        resolve_data_file_sizes: bool,
+        include_scalar_stats: bool,
+        include_fts_stats: bool,
+        include_hnsw_stats: bool,
+        include_partition_bytes: bool,
+    ) -> PyResult<Vec<PyIndexScanStatistics>> {
+        let options = index_scan_options(
+            include_segment_stats,
+            resolve_data_file_sizes,
+            include_scalar_stats,
+            include_fts_stats,
+            include_hnsw_stats,
+            include_partition_bytes,
+        );
+        scan_statistics_error(rt().block_on(
+            None,
+            self.ds.index_scan_statistics_many(&index_names, options),
+        )?)
+        .map(|results| results.into_iter().map(Into::into).collect())
+    }
+
+    fn index_term_statistics(
+        &self,
+        index_name: &str,
+        terms: Vec<String>,
+    ) -> PyResult<Vec<PyIndexTermStatistics>> {
+        scan_statistics_error(
+            rt().block_on(None, self.ds.index_term_statistics(index_name, &terms))?,
+        )
+        .map(|results| results.into_iter().map(Into::into).collect())
     }
 
     /// Get index statistics
@@ -2429,8 +2511,9 @@ impl Dataset {
         let new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.tags().delete(tag.as_str()))?
             .map_err(|err| match err {
-                lance::Error::NotFound { .. } => PyValueError::new_err(err.to_string()),
-                lance::Error::RefNotFound { .. } => PyValueError::new_err(err.to_string()),
+                Error::NotFound { .. } | Error::RefNotFound { .. } | Error::RefConflict { .. } => {
+                    PyValueError::new_err(err.to_string())
+                }
                 _ => PyIOError::new_err(err.to_string()),
             })?;
         Ok(())
@@ -2438,21 +2521,17 @@ impl Dataset {
 
     fn update_tag(&self, tag: String, reference: Option<Bound<PyAny>>) -> PyResult<()> {
         let reference = self.transform_ref(reference)?;
-        rt().block_on(
+        tag_update_result(rt().block_on(
             None,
             self.ds.as_ref().tags().update(tag.as_str(), reference),
-        )?
-        .infer_error()?;
-        Ok(())
+        )?)
     }
 
     fn replace_tag_metadata(&self, tag: String, metadata: HashMap<String, String>) -> PyResult<()> {
-        rt().block_on(
+        tag_update_result(rt().block_on(
             None,
             self.ds.as_ref().tags().replace_metadata(&tag, metadata),
-        )?
-        .infer_error()?;
-        Ok(())
+        )?)
     }
 
     /// Check out the latest version of the current branch
@@ -3438,6 +3517,14 @@ impl Dataset {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.migrate_to_stable_row_ids())?
             .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    fn migrate_to_non_reusable_field_ids(&mut self) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.migrate_to_non_reusable_field_ids())?
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4764,13 +4851,14 @@ impl Dataset {
         Self::make_index_progress_handler(callback.py(), callback.clone().unbind()).map(Some)
     }
 
-    fn run_index_future<F>(
+    fn run_index_future<F, T, E>(
         future: F,
         progress_handler: Option<&mut IndexProgressHandler>,
-    ) -> PyResult<F::Output>
+    ) -> PyResult<Result<T, E>>
     where
-        F: std::future::Future + Send,
-        F::Output: Send,
+        F: std::future::Future<Output = Result<T, E>> + Send,
+        T: Send,
+        E: Send,
     {
         if let Some(progress_handler) = progress_handler {
             rt().block_on_pumping(None, future, || progress_handler.dispatcher.drain())

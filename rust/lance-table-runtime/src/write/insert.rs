@@ -15,14 +15,14 @@ use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
 use lance_table::format::Fragment;
-use lance_table::io::commit::CommitHandler;
+use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
 use object_store::path::Path;
 use tracing::info;
 
 use crate::blob::prepared_to_logical_blob_schema;
 use crate::commit::{
-    CommitDestination, CommitIndexHook, CommitLifecycleHook, resolve_commit_handler,
+    CommitDestination, CommitIndexHook, CommitLifecycleHook, validate_commit_handler_override,
 };
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
@@ -556,12 +556,17 @@ impl<'a> InsertBuilder<'a> {
                     &params.store_params.clone().unwrap_or_default(),
                 )
                 .await?;
-                let commit_handler = resolve_commit_handler(
+                let commit_handler = match validate_commit_handler_override(
                     uri,
                     params.commit_handler.clone(),
                     &params.store_params,
-                )
-                .await?;
+                )? {
+                    Some(handler) => handler,
+                    None => {
+                        commit_handler_from_url_and_store(uri, &params.store_params, &object_store)
+                            .await?
+                    }
+                };
                 (object_store, base_path, commit_handler)
             }
         };

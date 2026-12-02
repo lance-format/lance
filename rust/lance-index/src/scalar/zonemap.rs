@@ -175,6 +175,16 @@ pub struct ZoneSummary {
     pub nan_count: u32,
 }
 
+/// Physical totals from a segment's persisted ZoneMap summaries.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ZoneMapScanSummary {
+    pub zone_count: u64,
+    pub bounds: Option<(ScalarValue, ScalarValue)>,
+    pub null_count: u64,
+    pub nan_count: u64,
+}
+
 /// Basic stats about zonemap index
 #[derive(Debug, PartialEq, Clone)]
 pub(crate) struct ZoneMapStatistics {
@@ -500,16 +510,26 @@ impl ZoneMapIndex {
     pub fn value_range_over<'a>(
         segments: impl IntoIterator<Item = &'a Self>,
     ) -> Option<(ScalarValue, ScalarValue)> {
+        Self::zone_value_range(
+            segments
+                .into_iter()
+                .map(|segment| (&segment.data_type, segment.zones.as_slice())),
+        )
+    }
+
+    fn zone_value_range<'a>(
+        segments: impl Iterator<Item = (&'a DataType, &'a [ZoneMapStatistics])>,
+    ) -> Option<(ScalarValue, ScalarValue)> {
         let mut min: Option<&ScalarValue> = None;
         let mut max: Option<&ScalarValue> = None;
-        for seg in segments.into_iter() {
-            // Nested types have no meaningful ordering
-            if seg.data_type.is_nested() {
+        for (data_type, zones) in segments {
+            if data_type.is_nested() {
                 return None;
             }
-            for zone in seg.zones.iter() {
-                // Legacy Decimal zones can contain comparable values even though their
-                // extrema were never written, so skipping them would produce a subset.
+            for zone in zones {
+                // Legacy Decimal and FixedSizeBinary zones can contain comparable values
+                // even though their extrema were never written, so skipping them would
+                // produce a subset.
                 if Self::zone_has_missing_extrema(zone) && Self::zone_has_comparable_values(zone) {
                     return None;
                 }
@@ -897,13 +917,54 @@ impl ZoneMapIndex {
         store: &dyn IndexStore,
         version: ZoneMapIndexVersion,
     ) -> Result<RecordBatch> {
+        let (data_type, zones, rows_per_zone) = Self::read_zone_summaries(store, version).await?;
+        zone_statistics_batch(&zones, &data_type, rows_per_zone)
+    }
+
+    async fn read_zone_summaries(
+        store: &dyn IndexStore,
+        version: ZoneMapIndexVersion,
+    ) -> Result<(DataType, Vec<ZoneMapStatistics>, u64)> {
         let index_file = store.open_index_file(ZONEMAP_FILENAME).await?;
         let zone_maps = index_file
             .read_range(0..index_file.num_rows(), None)
             .await?;
         let rows_per_zone = rows_per_zone_from_schema(index_file.schema());
         let (data_type, zones) = parse_zones(&zone_maps, version)?;
-        zone_statistics_batch(&zones, &data_type, rows_per_zone)
+        Ok((data_type, zones, rows_per_zone))
+    }
+
+    /// Aggregate stored zone summaries without reading the null bitmap.
+    pub async fn read_scan_summary(
+        store: &dyn IndexStore,
+        version: ZoneMapIndexVersion,
+        key_type: &DataType,
+    ) -> Result<Option<ZoneMapScanSummary>> {
+        let (data_type, zones, _) = Self::read_zone_summaries(store, version).await?;
+        if &data_type != key_type {
+            return Ok(None);
+        }
+        let bounds = Self::zone_value_range(std::iter::once((&data_type, zones.as_slice())));
+        let mut null_count = 0u64;
+        let mut nan_count = 0u64;
+        for zone in &zones {
+            null_count = null_count
+                .checked_add(u64::from(zone.null_count))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(ZONEMAP_FILENAME, "zone null count overflows u64")
+                })?;
+            nan_count = nan_count
+                .checked_add(u64::from(zone.nan_count))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(ZONEMAP_FILENAME, "zone NaN count overflows u64")
+                })?;
+        }
+        Ok(Some(ZoneMapScanSummary {
+            zone_count: zones.len() as u64,
+            bounds,
+            null_count,
+            nan_count,
+        }))
     }
 
     /// Load the scalar index from storage, decoding the file under the

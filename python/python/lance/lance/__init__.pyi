@@ -69,6 +69,7 @@ from .fragment import (
 from .indices import IndexDescription as IndexDescription
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
+from .indices import IndexTermStatistics as IndexTermStatistics
 from .lance import PySearchFilter
 from .optimize import (
     Compaction as Compaction,
@@ -509,8 +510,30 @@ class _Dataset:
     def has_stable_row_ids(self) -> bool: ...
     def index_statistics(self, index_name: str) -> str: ...
     def index_scan_statistics(
-        self, index_name: str, *, include_segment_stats: bool = False
+        self,
+        index_name: str,
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
     ) -> IndexScanStatistics: ...
+    def index_scan_statistics_many(
+        self,
+        index_names: Sequence[str],
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
+    ) -> list[IndexScanStatistics]: ...
+    def index_term_statistics(
+        self, index_name: str, terms: Sequence[str]
+    ) -> list[IndexTermStatistics]: ...
     def serialized_manifest(self) -> bytes: ...
     def base_paths(self) -> Dict[int, DatasetBasePath]: ...
     def describe_indices(self) -> List[IndexDescription]: ...
@@ -790,6 +813,7 @@ class _Dataset:
     def validate(self): ...
     def migrate_manifest_paths_v2(self): ...
     def migrate_to_stable_row_ids(self) -> None: ...
+    def migrate_to_non_reusable_field_ids(self) -> None: ...
     def drop_columns(self, columns: List[str]): ...
     def add_columns_from_reader(
         self, reader: pa.RecordBatchReader, batch_size: Optional[int] = None
@@ -899,7 +923,7 @@ class _Scanner:
         self, positions: list[int]
     ) -> tuple[list[pa.RecordBatch], int]: ...
     def _with_fragment_id(self) -> tuple[_Scanner, str]: ...
-    def to_pyarrow(self) -> pa.RecordBatchReader: ...
+    def to_pyarrow(self, output_limit: int | None = None) -> pa.RecordBatchReader: ...
 
 class _Fragment:
     @staticmethod

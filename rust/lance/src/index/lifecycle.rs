@@ -564,10 +564,8 @@ impl Dataset {
         self.derive_index_listing(indices).await
     }
 
-    /// [`Self::derived_index_listing`] for a raw listing the caller already
-    /// loaded, so a caller that must inspect the raw listing first does not
-    /// load it twice.
-    async fn derive_index_listing(
+    /// [`Self::derived_index_listing`] for a commit listing the caller already loaded.
+    pub(super) async fn derive_index_listing(
         &self,
         indices: Arc<Vec<IndexMetadata>>,
     ) -> Result<DerivedIndexListing> {

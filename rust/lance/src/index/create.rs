@@ -156,8 +156,8 @@ impl<'a> CreateIndexBuilder<'a> {
     }
 
     /// Train from rows already in the B-tree's shape: sorted by value, each
-    /// with its row address. An index that trains from another shape is
-    /// refused.
+    /// with its row address. An index that needs another order or other id
+    /// columns is refused; one that accepts any order takes these rows as is.
     pub fn preprocessed_data(self, reader: Box<dyn RecordBatchReader + Send + 'static>) -> Self {
         self.preprocessed_stream(
             reader_to_stream(reader),
@@ -3032,6 +3032,96 @@ mod tests {
                 .contains("preprocessed data for index type 'zonemap'"),
             "{error}"
         );
+    }
+
+    /// Value-sorted rows still train a Boolean bitmap index, which itself
+    /// accepts unordered input.
+    #[tokio::test]
+    async fn test_preprocessed_sorted_data_trains_boolean_bitmap() {
+        use crate::dataset::scanner::ColumnOrdering;
+        use futures::TryStreamExt;
+
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "flag",
+            DataType::Boolean,
+            true,
+        )]));
+        let flags = arrow_array::BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+            Some(false),
+            None,
+            Some(true),
+        ]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(flags)]).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+
+        let sorted_batches: Vec<RecordBatch> = {
+            let mut scan = dataset.scan();
+            scan.order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "flag".to_string(),
+            )]))
+            .unwrap();
+            scan.with_row_address();
+            scan.project_with_transform(&[("value", "flag")]).unwrap();
+            scan.try_into_stream()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap()
+        };
+        let train_schema = sorted_batches[0].schema();
+        let sorted_reader =
+            RecordBatchIterator::new(sorted_batches.into_iter().map(Ok), train_schema);
+
+        let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Bitmap);
+        let segment = CreateIndexBuilder::new(&mut dataset, &["flag"], IndexType::Bitmap, &params)
+            .name("flag_bitmap".to_string())
+            .preprocessed_data(Box::new(sorted_reader))
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("flag_bitmap", "flag", vec![segment])
+            .await
+            .unwrap();
+
+        let logical = crate::index::scalar_logical::open_named_scalar_index(
+            &dataset,
+            "flag",
+            "flag_bitmap",
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        for (query, expected) in [
+            (
+                SargableQuery::Equals(ScalarValue::Boolean(Some(true))),
+                vec![0, 3, 6],
+            ),
+            (
+                SargableQuery::Equals(ScalarValue::Boolean(Some(false))),
+                vec![2, 4],
+            ),
+            (SargableQuery::IsNull(), vec![1, 5]),
+        ] {
+            let mut matched: Vec<u64> =
+                match logical.search(&query, &NoOpMetricsCollector).await.unwrap() {
+                    SearchResult::Exact(rows) => rows
+                        .true_rows()
+                        .row_addrs()
+                        .unwrap()
+                        .map(u64::from)
+                        .collect(),
+                    other => panic!("expected exact result, got {other:?}"),
+                };
+            matched.sort_unstable();
+            assert_eq!(matched, expected, "{query:?}");
+        }
     }
 
     #[tokio::test]

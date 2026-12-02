@@ -77,9 +77,9 @@ async fn test_reader_drop_closes_files(
         let path = object_store::path::Path::from_filesystem_path(&file_path)?;
         let tracker = Arc::new(IOTracker::default());
         let reader = if is_current_thread {
-            UringCurrentThreadReader::open(&path, 4096, None, tracker).await?
+            UringCurrentThreadReader::open(&path, 4096, None, tracker, None).await?
         } else {
-            UringReader::open(&path, 4096, None, tracker).await?
+            UringReader::open(&path, 4096, None, tracker, None).await?
         };
         assert_eq!(open_files_in_dir(directory.path()), 1);
         if is_deleted {
@@ -498,7 +498,8 @@ async fn test_queued_read_keeps_its_file_open() -> Result<()> {
     let (_, path) = ObjectStore::from_uri(&uri).await?;
 
     let reader =
-        UringCurrentThreadReader::open(&path, 4096, None, Arc::new(IOTracker::default())).await?;
+        UringCurrentThreadReader::open(&path, 4096, None, Arc::new(IOTracker::default()), None)
+            .await?;
     // The read is queued here and submitted only when the future is first polled.
     let read = reader.get_range(0..4096);
     drop(reader);
