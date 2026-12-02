@@ -1776,8 +1776,11 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
     }
 
     fn provides_exact_answer(&self) -> bool {
-        // TODO: Need to lookup target plugin via details to figure this out correctly
-        true
+        // It answers equality on the value at a path, not on the whole
+        // document, which is what a merge-insert join on the column asks for.
+        // No target plugin changes that, so the target's own answer is not
+        // consulted.
+        false
     }
 
     fn attach_registry(&self, registry: Arc<IndexPluginRegistry>) {
