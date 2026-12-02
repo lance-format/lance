@@ -15,10 +15,12 @@ use lance_table::format::{
 };
 use lance_table::io::commit::{
     CommitConfig, CommitHandler, ManifestNamingScheme, commit_handler_from_url,
+    commit_handler_from_url_and_store,
 };
 use lance_table::transaction::{Operation, Transaction};
 use object_store::path::Path;
 use tracing::info;
+use url::Url;
 
 use crate::branch_location::BranchLocation;
 use crate::refs::Refs;
@@ -99,6 +101,7 @@ impl<'a> From<&'a Path> for CommitDestination<'a> {
 #[derive(Clone)]
 pub struct CommitBuilder<'a> {
     dest: CommitDestination<'a>,
+    pub(crate) reclaim_on_loss: super::ReclaimOnLoss,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     use_stable_row_ids: Option<bool>,
     use_non_reusable_field_ids: bool,
@@ -132,6 +135,7 @@ impl<'a> CommitBuilder<'a> {
     pub fn new(dest: impl Into<CommitDestination<'a>>) -> Self {
         Self {
             dest: dest.into(),
+            reclaim_on_loss: Default::default(),
             index_hook: None,
             use_stable_row_ids: None,
             use_non_reusable_field_ids: false,
@@ -230,7 +234,7 @@ impl<'a> CommitBuilder<'a> {
     ///
     /// Takes precedence over the destination dataset's own handler. If not
     /// set, a `Dataset` destination commits through its own handler and a
-    /// `Uri` destination resolves one from the uri.
+    /// `Uri` destination resolves one using the selected store and URI.
     pub fn with_commit_handler(mut self, commit_handler: Arc<dyn CommitHandler>) -> Self {
         self.commit_handler = Some(commit_handler);
         self
@@ -645,6 +649,11 @@ impl<'a> CommitBuilder<'a> {
                  Use deep_clone instead.",
             ));
         }
+        // Also reached by Clone transactions built outside `shallow_clone`,
+        // `deep_clone` and `create_branch`, which check their source earlier.
+        if let Operation::Clone { ref_version, .. } = &transaction.operation {
+            crate::refs::ensure_clone_source_attached(*ref_version)?;
+        }
 
         let session = self
             .session
@@ -663,13 +672,25 @@ impl<'a> CommitBuilder<'a> {
                     .unwrap_or_else(|| dataset.state.commit_handler.clone()),
             ),
             CommitDestination::Uri(uri) => {
-                let commit_handler = if let (Some(_), Some(commit_handler)) =
-                    (&self.object_store, &self.commit_handler)
-                {
-                    commit_handler.clone()
-                } else {
-                    resolve_commit_handler(uri, self.commit_handler.clone(), &self.store_params)
-                        .await?
+                let commit_handler = match (&self.object_store, &self.commit_handler) {
+                    // Insert supplies a store and its already resolved handler.
+                    (Some(_), Some(handler)) => Some(handler.clone()),
+                    (_, handler) => {
+                        let handler = validate_commit_handler_override(
+                            uri,
+                            handler.clone(),
+                            &self.store_params,
+                        )?;
+                        if handler.is_none()
+                            && Url::parse(uri).is_ok_and(|url| url.scheme() == "s3+ddb")
+                        {
+                            // Preserve the URI's coordinator and its validation before
+                            // looking up a data store, even without the AWS provider.
+                            Some(commit_handler_from_url(uri, &self.store_params).await?)
+                        } else {
+                            handler
+                        }
+                    }
                 };
                 let (object_store, base_path) = if let Some(passed_store) = self.object_store {
                     (
@@ -683,6 +704,13 @@ impl<'a> CommitBuilder<'a> {
                         &self.store_params.clone().unwrap_or_default(),
                     )
                     .await?
+                };
+                let commit_handler = match commit_handler {
+                    Some(handler) => handler,
+                    None => {
+                        commit_handler_from_url_and_store(uri, &self.store_params, &object_store)
+                            .await?
+                    }
                 };
                 (object_store, base_path, commit_handler)
             }
@@ -798,6 +826,7 @@ impl<'a> CommitBuilder<'a> {
                         manifest_naming_scheme,
                     )
                     .with_retry_timeout(self.retry_timeout)
+                    .with_reclaim_on_loss(self.reclaim_on_loss)
                     .with_affected_rows(self.affected_rows.as_ref())
                     .with_inserted_row_count(self.inserted_row_count)
                     .with_append_idempotency_key(append_idempotency_key),
@@ -974,6 +1003,17 @@ pub async fn resolve_commit_handler(
     commit_handler: Option<Arc<dyn CommitHandler>>,
     store_options: &Option<ObjectStoreParams>,
 ) -> Result<Arc<dyn CommitHandler>> {
+    match validate_commit_handler_override(uri, commit_handler, store_options)? {
+        Some(handler) => Ok(handler),
+        None => commit_handler_from_url(uri, store_options).await,
+    }
+}
+
+pub fn validate_commit_handler_override(
+    uri: &str,
+    commit_handler: Option<Arc<dyn CommitHandler>>,
+    store_options: &Option<ObjectStoreParams>,
+) -> Result<Option<Arc<dyn CommitHandler>>> {
     match commit_handler {
         None => {
             #[allow(deprecated)]
@@ -986,7 +1026,7 @@ pub async fn resolve_commit_handler(
                     "when creating a dataset with a custom object store the commit_handler must also be specified",
                 ));
             }
-            commit_handler_from_url(uri, store_options).await
+            Ok(None)
         }
         Some(commit_handler) => {
             if uri.starts_with("s3+ddb") {
@@ -994,7 +1034,7 @@ pub async fn resolve_commit_handler(
                     "`s3+ddb://` scheme and custom commit handler are mutually exclusive",
                 ))
             } else {
-                Ok(commit_handler)
+                Ok(Some(commit_handler))
             }
         }
     }

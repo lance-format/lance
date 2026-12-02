@@ -169,8 +169,15 @@ pub const FLAG_DELETION_FILE_PATHS: u64 = 1 << 21;
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to write a table that sets it.
 pub const FLAG_BTREE_KEY_LAYOUT: u64 = 1 << 22;
+/// The schema contains, or a snapshot this one derives from contained, a
+/// `decimal:32` or `decimal:64` field, or a `fixed_size_list` of them. Both
+/// feature words must carry it.
+///
+/// Reserved ahead of its implementation. This build masks the bit out in
+/// `supported_flags_when`, so it refuses to read or write a table that sets it.
+pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 23;
+pub const FLAG_UNKNOWN: u64 = 1 << 24;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -198,6 +205,9 @@ const _: () = assert!(FLAG_DELETION_FILE_PATHS < FLAG_UNKNOWN);
 // Same fence for this bit: v15.0.0-beta.7 refuses bit 19 and up.
 const _: () = assert!(FLAG_BTREE_KEY_LAYOUT >= 1 << 19);
 const _: () = assert!(FLAG_BTREE_KEY_LAYOUT < FLAG_UNKNOWN);
+// Same fence for this bit: v16.0.0-beta.5 refuses bit 23 and up.
+const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 >= 1 << 23);
+const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -255,6 +265,8 @@ impl CoveringContract {
 /// overlay files before the feature is generally released.
 pub const ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV: &str = "LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES";
 
+pub(crate) const AUTO_CLEANUP_INTERVAL_KEY: &str = "lance.auto_cleanup.interval";
+
 /// Validate a change to automatic cleanup configuration.
 ///
 /// Retention rules use `lance.auto_cleanup.policy_interval`; the legacy interval
@@ -283,7 +295,7 @@ pub fn validate_auto_cleanup_config(manifest: &Manifest) -> Result<()> {
         .config
         .contains_key("lance.auto_cleanup.policy_interval");
     if (has_retention_config || has_policy_interval)
-        && manifest.config.contains_key("lance.auto_cleanup.interval")
+        && manifest.config.contains_key(AUTO_CLEANUP_INTERVAL_KEY)
     {
         return Err(Error::invalid_input(
             "retention rules require lance.auto_cleanup.policy_interval; remove lance.auto_cleanup.interval and lance.auto_cleanup.older_than before activating retention cleanup",
@@ -317,6 +329,22 @@ pub fn validate_auto_cleanup_config(manifest: &Manifest) -> Result<()> {
         return Err(Error::invalid_input(
             "lance.auto_cleanup.policy_interval requires a cleanup policy or keep_one rules",
         ));
+    }
+    Ok(())
+}
+
+/// Validate the final legacy interval when a transaction writes the key.
+/// Inherited values may be malformed and must remain repairable.
+pub(crate) fn validate_written_auto_cleanup_interval(
+    manifest: &Manifest,
+    written: bool,
+) -> Result<()> {
+    if written && let Some(value) = manifest.config.get(AUTO_CLEANUP_INTERVAL_KEY) {
+        value.parse::<u64>().map_err(|_| {
+            Error::invalid_input(format!(
+                "{AUTO_CLEANUP_INTERVAL_KEY} must be an unsigned 64-bit integer, got {value:?}. Set a valid interval or remove the key to disable legacy automatic cleanup."
+            ))
+        })?;
     }
     Ok(())
 }
@@ -699,6 +727,7 @@ fn supported_flags_when(
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
+    mark_supported(&mut supported, FLAG_DECIMAL32_AND_DECIMAL64, false);
     supported
 }
 
@@ -791,6 +820,7 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
         (FLAG_MANAGED_BLOBS, "Managed Blob"),
         (FLAG_ZONE_WRITE_SEEDS, "zone write seed"),
         (FLAG_LOCAL_FRAGMENT_ALIASES, "local fragment aliases"),
+        (FLAG_DECIMAL32_AND_DECIMAL64, "Decimal32/Decimal64"),
     ] {
         let reader = manifest.reader_feature_flags & flag != 0;
         let writer = manifest.writer_feature_flags & flag != 0;
@@ -1000,6 +1030,32 @@ mod tests {
     }
 
     #[test]
+    fn test_decimal32_and_decimal64_flag_is_reserved() {
+        assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
+        assert!(!can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
+        assert!(!can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
+        let mut manifest = empty_manifest();
+        manifest.reader_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
+        manifest.writer_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
+        let error = ensure_can_read_manifest(&manifest).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        let error = ensure_can_write_manifest(&manifest).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+
+        for (reader, writer) in [
+            (FLAG_DECIMAL32_AND_DECIMAL64, 0),
+            (0, FLAG_DECIMAL32_AND_DECIMAL64),
+        ] {
+            let mut manifest = empty_manifest();
+            manifest.reader_feature_flags = reader;
+            manifest.writer_feature_flags = writer;
+            let error = validate_paired_feature_flags(&manifest).unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+            assert!(error.to_string().contains("Decimal32/Decimal64"), "{error}");
+        }
+    }
+
+    #[test]
     fn test_btree_key_layout_flag_fences_writes_without_blocking_reads() {
         let mut manifest = empty_manifest();
         manifest.writer_feature_flags = FLAG_BTREE_KEY_LAYOUT;
@@ -1020,7 +1076,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 23);
+        assert_eq!(FLAG_UNKNOWN, 1 << 24);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1827,7 +1883,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 23);
+        assert_eq!(FLAG_UNKNOWN, 1 << 24);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

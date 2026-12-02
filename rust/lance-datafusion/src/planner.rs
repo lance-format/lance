@@ -26,11 +26,11 @@ use arrow_schema::{
 use arrow_select::concat::concat;
 use datafusion::catalog::Session;
 use datafusion::common::DFSchema;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DFResult;
 use datafusion::execution::context::{SessionContext, SessionState};
-use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawFieldAccessExpr};
 use datafusion::logical_expr::{
@@ -42,10 +42,10 @@ use datafusion::sql::planner::{
     ContextProvider, NullOrdering, ParserOptions, PlannerContext, SqlToRel,
 };
 use datafusion::sql::sqlparser::ast::{
-    AccessExpr, Array as SQLArray, BinaryOperator, CeilFloorKind, DataType as SQLDataType,
-    DateTimeField, ExactNumberInfo, Expr as SQLExpr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, ObjectNamePart, Subscript, TimezoneInfo, TypedString, UnaryOperator,
-    Value, ValueWithSpan,
+    AccessExpr, Array as SQLArray, BinaryOperator, CaseWhen, CeilFloorKind,
+    DataType as SQLDataType, DateTimeField, ExactNumberInfo, Expr as SQLExpr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Subscript,
+    TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan,
 };
 use datafusion::{
     common::Column,
@@ -111,6 +111,14 @@ fn parse_decimal(number: &str, negative: bool) -> Option<ScalarValue> {
     } else {
         Some(ScalarValue::Decimal256(Some(value), precision, scale))
     }
+}
+
+/// The error for a simple CASE whose operand is volatile: lowering it to
+/// `operand = value` per WHEN would evaluate it once per WHEN.
+fn volatile_case_operand(operand: impl std::fmt::Display) -> Error {
+    Error::invalid_input(format!(
+        "CASE operand '{operand}' is volatile and would be evaluated once per WHEN; use the searched form CASE WHEN ... THEN ... END instead"
+    ))
 }
 
 // The escape in `LIKE/ILIKE ... ESCAPE '<char>'` must be exactly one character.
@@ -762,9 +770,29 @@ impl Planner {
 
         let mut planner_context = PlannerContext::default();
         let schema = DFSchema::try_from(self.schema.as_ref().clone())?;
-        sql_to_rel
+        let expr = sql_to_rel
             .sql_to_expr(function, &schema, &mut planner_context)
-            .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))
+            .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))?;
+        // DataFusion keeps the operand of a simple CASE in an argument, which
+        // resolution lowers to one equality per WHEN, so reject a volatile
+        // operand as `parse_sql_expr` does.
+        let mut volatile_operand = None;
+        expr.apply(|e| {
+            if let Expr::Case(Case {
+                expr: Some(operand),
+                ..
+            }) = e
+                && operand.is_volatile()
+            {
+                volatile_operand = Some(operand.clone());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        match volatile_operand {
+            Some(operand) => Err(volatile_case_operand(operand)),
+            None => Ok(expr),
+        }
     }
 
     fn parse_type(&self, data_type: &SQLDataType) -> Result<ArrowDataType> {
@@ -1079,6 +1107,40 @@ impl Planner {
                     "CEIL with datetime or scale is not supported",
                 )),
             },
+            SQLExpr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                if let Some(operand) = operand
+                    && self.parse_sql_expr(operand)?.is_volatile()
+                {
+                    return Err(volatile_case_operand(operand));
+                }
+                let when_then_expr = conditions
+                    .iter()
+                    .map(|CaseWhen { condition, result }| {
+                        // A simple CASE is lowered to `operand = value` so each
+                        // comparison gets the same literal narrowing, exact
+                        // decimals and signed-zero handling as a plain filter,
+                        // which the operand form of `Expr::Case` would skip.
+                        let when = match operand {
+                            Some(operand) => {
+                                self.binary_expr(operand, &BinaryOperator::Eq, condition)?
+                            }
+                            None => self.parse_sql_expr(condition)?,
+                        };
+                        Ok((Box::new(when), Box::new(self.parse_sql_expr(result)?)))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let else_expr = else_result
+                    .as_deref()
+                    .map(|expr| self.parse_sql_expr(expr))
+                    .transpose()?
+                    .map(Box::new);
+                Ok(Expr::Case(Case::new(None, when_then_expr, else_expr)))
+            }
             SQLExpr::Function(_) => self.parse_function(expr.clone()),
             SQLExpr::ILike {
                 negated,
@@ -2418,23 +2480,386 @@ mod tests {
         }
     }
 
-    #[rstest::rstest]
-    #[case("CASE WHEN value > 1 THEN TRUE ELSE FALSE END")]
-    #[case("CASE value WHEN 1 THEN TRUE ELSE FALSE END")]
-    fn test_case_filters_remain_unsupported(#[case] filter: &str) {
+    #[rstest]
+    #[case::searched_float32_literal(
+        "CASE WHEN value = 1.2 THEN 1 ELSE 0 END = 1",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_float32_literal(
+        "CASE value WHEN 1.2 THEN 1 ELSE 0 END = 1",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::literal_operand(
+        "CASE 1.2 WHEN value THEN TRUE ELSE FALSE END",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::under_is_true(
+        "(CASE WHEN value = 1.2 THEN TRUE ELSE FALSE END) IS TRUE",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::not_predicate(
+        "CASE WHEN NOT (value != 1.2) THEN TRUE ELSE FALSE END",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_signed_zero(
+        "CASE value WHEN 0.0 THEN 'z' ELSE 'n' END = 'z'",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::searched_signed_zero(
+        "CASE WHEN value = 0.0 THEN 'z' ELSE 'n' END = 'z'",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::zero_operand(
+        "CASE 0.0 WHEN value THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::negative_zero_value(
+        "CASE value WHEN -0.0 THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::first_matching_zero(
+        "CASE value WHEN 0.0 THEN 'first' WHEN -0.0 THEN 'second' ELSE 'n' END = 'first'",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::nested(
+        "CASE WHEN value = 1.2 THEN CASE value WHEN 0.0 THEN 'zero' ELSE 'pos' END ELSE 'n' END = 'pos'",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::no_else(
+        "CASE WHEN value = 1.2 THEN TRUE END",
+        vec![Some(true), None, None, None]
+    )]
+    #[case::no_else_is_null(
+        "CASE WHEN value = 1.2 THEN 1 END IS NULL",
+        vec![Some(false), Some(true), Some(true), Some(true)]
+    )]
+    #[case::null_operand_row(
+        "CASE value WHEN 1.2 THEN 'a' ELSE 'other' END = 'other'",
+        vec![Some(false), Some(true), Some(true), Some(true)]
+    )]
+    #[case::when_null(
+        "CASE value WHEN NULL THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::null_operand(
+        "CASE NULL WHEN NULL THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::string_result(
+        "CASE WHEN i > 1 THEN 'high' ELSE 'low' END = 'high'",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::boolean_column_result(
+        "CASE WHEN i > 1 THEN b ELSE FALSE END",
+        vec![Some(false), Some(false), None, Some(false)]
+    )]
+    #[case::numeric_result(
+        "CASE WHEN i > 1 THEN i * 10 ELSE 0 END >= 20",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::compared_to_column(
+        "CASE WHEN s = 'a' THEN 1 ELSE 3 END = i",
+        vec![Some(true), Some(false), Some(true), None]
+    )]
+    #[case::in_list_item(
+        "i IN (CASE WHEN value = 1.2 THEN 1 ELSE 2 END)",
+        vec![Some(true), Some(true), Some(false), None]
+    )]
+    #[case::between_bound(
+        "i BETWEEN CASE WHEN value = 1.2 THEN 1 ELSE 2 END AND 3",
+        vec![Some(true), Some(true), Some(true), None]
+    )]
+    #[case::under_cast(
+        "i = CAST(CASE WHEN value = 1.2 THEN 1 ELSE 2 END AS INT)",
+        vec![Some(true), Some(true), Some(false), None]
+    )]
+    #[case::under_cast_swapped(
+        "CAST(CASE WHEN value = 1.2 THEN 1 ELSE 2 END AS INT) = i",
+        vec![Some(true), Some(true), Some(false), None]
+    )]
+    #[case::simple_strings(
+        "CASE s WHEN 'a' THEN 1 WHEN 'b' THEN 2 ELSE 0 END = 2",
+        vec![Some(false), Some(true), Some(false), Some(false)]
+    )]
+    #[case::under_and(
+        "CASE WHEN i > 1 THEN 'high' ELSE 'low' END = 'high' AND s != 'c'",
+        vec![Some(false), Some(true), Some(false), Some(false)]
+    )]
+    fn test_case_filters(#[case] filter: &str, #[case] expected: Vec<Option<bool>>) {
+        let batch = arrow_array::record_batch!(
+            ("value", Float32, [Some(1.2), Some(-0.0), Some(0.0), None]),
+            ("i", Int32, [Some(1), Some(2), Some(3), None]),
+            ("s", Utf8, [Some("a"), Some("b"), Some("c"), None]),
+            ("b", Boolean, [Some(true), Some(false), None, Some(true)])
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_filter(filter).unwrap())
+            .unwrap();
+        // A cast on the column would mean the WHEN literals were not narrowed,
+        // and the comparison could no longer use an index on `value`.
+        assert!(!expr.to_string().contains("CAST(value"), "{expr}");
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(result.as_ref(), &BooleanArray::from(expected), "{filter}");
+    }
+
+    #[test]
+    fn test_case_result_type_mismatch() {
         let planner = Planner::new(Arc::new(Schema::new(vec![Field::new(
             "value",
-            DataType::Int32,
+            DataType::Float32,
             true,
         )])));
-        let error = planner.parse_filter(filter).unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("not supported SQL"));
+        let expr = planner
+            .parse_filter("CASE WHEN value > 1 THEN TRUE ELSE 1 END")
+            .unwrap();
+        let error = planner.optimize_expr(expr).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to coerce then (Boolean) and else (Int64)"),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    #[case::then("CASE WHEN flag THEN value = 1.2 ELSE FALSE END", vec![true, false, false])]
+    #[case::else_branch("CASE WHEN flag THEN FALSE ELSE value = 1.2 END", vec![false, true, true])]
+    #[case::simple_then(
+        "CASE flag WHEN TRUE THEN value = 1.2 ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::nested(
+        "CASE WHEN flag THEN CASE WHEN value > 1 THEN value = 1.2 ELSE FALSE END ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::and_not(
+        "CASE WHEN flag THEN FALSE ELSE value = 1.2 AND NOT (value != 1.2) END",
+        vec![false, true, true]
+    )]
+    #[case::in_list(
+        "CASE WHEN flag THEN value IN (1.2) ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::simple_when_value(
+        "CASE TRUE WHEN value = 1.2 THEN TRUE ELSE FALSE END",
+        vec![true, true, true]
+    )]
+    #[case::simple_operand(
+        "CASE value = 1.2 WHEN TRUE THEN TRUE ELSE FALSE END",
+        vec![true, true, true]
+    )]
+    #[case::simple_column_operand(
+        "CASE flag WHEN value = 1.2 THEN TRUE ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::compared_result(
+        "CASE WHEN flag THEN (value = 1.2) = TRUE ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::distinct_result(
+        "CASE WHEN flag THEN (value = 1.2) IS NOT DISTINCT FROM TRUE ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::function_result(
+        "CASE WHEN flag THEN coalesce(value = 1.2, FALSE) ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    fn test_case_result_predicates(
+        #[case] sql: &str,
+        #[case] expected: Vec<bool>,
+        #[values(true, false)] is_filter: bool,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("value", Float32, [Some(1.2), Some(1.2), Some(1.2)]),
+            ("flag", Boolean, [Some(true), Some(false), None])
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let parsed = if is_filter {
+            planner.parse_filter(sql)
+        } else {
+            planner.parse_expr(sql)
+        };
+        let expr = planner.optimize_expr(parsed.unwrap()).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(expected),
+            "{sql}: {expr}"
+        );
+        assert!(!expr.to_string().contains("CAST(value"), "{expr}");
+    }
+
+    /// DataFusion parses function arguments itself, so a comparison there can
+    /// hold a literal Lance would have typed differently, such as a double
+    /// compared with a decimal or a string compared with a date. Narrowing such
+    /// a comparison is best effort: one whose literal does not convert is left
+    /// for DataFusion to coerce. A simple CASE in a function argument is
+    /// lowered to equalities like one at the top level.
+    #[rstest]
+    #[case::decimal_eq("coalesce(d = 0.06, FALSE)", vec![Some(true), Some(false), Some(false), Some(false), Some(false)])]
+    #[case::decimal_gt("coalesce(d > 0.051, FALSE)", vec![Some(true), Some(true), Some(false), Some(true), Some(false)])]
+    #[case::decimal_between_units("coalesce(d = 0.055, FALSE)", vec![Some(false); 5])]
+    #[case::decimal_in("coalesce(d IN (0.06, 0.055), FALSE)", vec![Some(true), Some(false), Some(false), Some(false), Some(false)])]
+    #[case::decimal_nullif("nullif(d = 0.06, FALSE)", vec![Some(true), None, None, None, None])]
+    #[case::int_string("coalesce(i = '2', FALSE)", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
+    #[case::date_string("coalesce(dt = '2024-01-02', FALSE)", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
+    #[case::date_string_compared("(dt = '2024-01-02') = TRUE", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
+    #[case::timestamp_string("coalesce(ts > '2024-01-01T12:00:00Z', FALSE)", vec![Some(false), Some(true), Some(false), Some(true), Some(false)])]
+    #[case::case_in_function(
+        "coalesce(CASE WHEN d = 0.06 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_case_float32(
+        "coalesce(CASE f32 WHEN 1.2 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_case_signed_zero(
+        "coalesce(CASE f64 WHEN 0.0 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(false), Some(true), Some(true), Some(false), Some(false)]
+    )]
+    #[case::simple_case_arithmetic(
+        "abs(CASE f32 WHEN 1.2 THEN 1 ELSE 0 END) = 1",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_case_decimal(
+        "coalesce(CASE d WHEN 0.06 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    fn test_comparisons_in_function_arguments(
+        #[case] sql: &str,
+        #[case] expected: Vec<Option<bool>>,
+        #[values(true, false)] is_filter: bool,
+    ) {
+        use arrow_array::{Date32Array, Decimal128Array, Float64Array};
+
+        const DAY: i32 = 19_723; // 2024-01-01
+        const HOUR_US: i64 = 3_600_000_000;
+        let ts0 = DAY as i64 * 24 * HOUR_US;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "d",
+                Arc::new(
+                    Decimal128Array::from(vec![Some(6), Some(120), None, Some(500), Some(5)])
+                        .with_precision_and_scale(15, 2)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "i",
+                Arc::new(Int32Array::from(vec![
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    None,
+                    Some(5),
+                ])),
+            ),
+            ("dt", Arc::new(Date32Array::from_iter_values(DAY..DAY + 5))),
+            (
+                "ts",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(ts0),
+                    Some(ts0 + 24 * HOUR_US),
+                    None,
+                    Some(ts0 + 48 * HOUR_US),
+                    Some(ts0 + 6 * HOUR_US),
+                ])),
+            ),
+            (
+                "f32",
+                Arc::new(Float32Array::from(vec![
+                    Some(1.2),
+                    Some(-0.0),
+                    Some(0.0),
+                    None,
+                    Some(5.0),
+                ])),
+            ),
+            (
+                "f64",
+                Arc::new(Float64Array::from(vec![
+                    Some(1.2),
+                    Some(-0.0),
+                    Some(0.0),
+                    None,
+                    Some(5.0),
+                ])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let planner = Planner::new(batch.schema());
+        let parsed = if is_filter {
+            planner.parse_filter(sql)
+        } else {
+            planner.parse_expr(sql)
+        };
+        let expr = planner.optimize_expr(parsed.unwrap()).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(expected),
+            "{sql}: {expr}"
+        );
+        assert!(!expr.to_string().contains("CAST(f32"), "{expr}");
     }
 
     #[rstest::rstest]
     #[case("id + 0.5 > 1.0", vec![Some(false), Some(true), Some(true), None])]
     #[case("id + 300 = 300", vec![Some(true), Some(false), Some(false), None])]
+    #[case(
+        "CASE WHEN id + 0.5 > 1.0 THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case(
+        "CASE WHEN id + 300 = 300 THEN TRUE ELSE FALSE END",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case(
+        "CASE WHEN id = 1 THEN id + 300 ELSE 0 END = 301",
+        vec![Some(false), Some(true), Some(false), Some(false)]
+    )]
+    #[case(
+        "CASE WHEN id > 0 THEN id + 300 > 301 ELSE FALSE END",
+        vec![Some(false), Some(false), Some(true), Some(false)]
+    )]
+    #[case(
+        "CASE WHEN id > 0 THEN FALSE ELSE NOT (id + 300 > 300) END",
+        vec![Some(true), Some(false), Some(false), None]
+    )]
+    #[case(
+        "CASE WHEN id > 0 THEN (id + 300 > 301) = TRUE ELSE FALSE END",
+        vec![Some(false), Some(false), Some(true), Some(false)]
+    )]
+    #[case(
+        "CASE TRUE WHEN id + 300 > 301 THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(false), Some(true), Some(false)]
+    )]
+    #[case(
+        "coalesce(id + 300 > 301, FALSE)",
+        vec![Some(false), Some(false), Some(true), Some(false)]
+    )]
     fn test_arithmetic_filter_preserves_numeric_promotion(
         #[case] filter: &str,
         #[case] expected: Vec<Option<bool>>,
@@ -2459,6 +2884,11 @@ mod tests {
     #[case("floor(value TO DAY)", "FLOOR with datetime or scale is not supported")]
     #[case("ceil(value, 2)", "CEIL with datetime or scale is not supported")]
     #[case("substring(text)", "SUBSTRING requires a FROM or FOR clause")]
+    #[case("CASE random() WHEN 0.5 THEN TRUE ELSE FALSE END", "is volatile")]
+    #[case(
+        "coalesce(CASE random() WHEN 0.5 THEN TRUE ELSE FALSE END, FALSE)",
+        "is volatile"
+    )]
     fn test_unsupported_scalar_expression_forms(#[case] filter: &str, #[case] message: &str) {
         let planner = Planner::new(Arc::new(Schema::new(vec![
             Field::new("value", DataType::Float32, true),
@@ -2484,6 +2914,33 @@ mod tests {
             predicates.into_array(0).unwrap().as_ref(),
             &BooleanArray::from(vec![false, true])
         );
+
+        // Since a negative literal on an unsigned column folds to a constant
+        // comparison, the second WHEN never matches instead of failing.
+        for (filter, expected) in [
+            (
+                format!("CASE id WHEN {value} THEN 1 ELSE 0 END = 1"),
+                vec![false, true],
+            ),
+            (
+                "CASE id WHEN -1 THEN 1 ELSE 0 END = 1".to_string(),
+                vec![false, false],
+            ),
+        ] {
+            let expr = planner
+                .optimize_expr(planner.parse_filter(&filter).unwrap())
+                .unwrap();
+            let predicates = planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap();
+            assert_eq!(
+                predicates.into_array(0).unwrap().as_ref(),
+                &BooleanArray::from(expected),
+                "{filter}"
+            );
+        }
 
         let expr = planner
             .parse_expr("arrow_cast(NULL, 'Time32(Second)')")
@@ -3607,20 +4064,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_columns_in_expr() {
+    #[rstest]
+    #[case::plain("st", "st.s1", "st.st.s2")]
+    #[case::backtick("st`x", "`st``x`.s1", "`st``x`.st.s2")]
+    fn test_columns_in_expr(#[case] root: &str, #[case] child: &str, #[case] nested: &str) {
         let expr = col("s0").gt(lit("value")).and(
-            col("st")
+            Expr::Column(Column::from_name(root))
                 .field("st")
                 .field("s2")
                 .eq(lit("value"))
-                .or(col("st")
+                .or(Expr::Column(Column::from_name(root))
                     .field("s1")
                     .in_list(vec![lit("value 1"), lit("value 2")], false)),
         );
 
         let columns = Planner::column_names_in_expr(&expr);
-        assert_eq!(columns, vec!["s0", "st.s1", "st.st.s2"]);
+        let mut expected = vec!["s0", child, nested];
+        expected.sort_unstable();
+        assert_eq!(columns, expected);
     }
 
     #[test]

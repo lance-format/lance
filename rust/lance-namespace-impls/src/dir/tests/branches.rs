@@ -2306,6 +2306,66 @@ async fn test_delete_unknown_branch() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn test_delete_branch_retry_after_alias_conflict() {
+    let (namespace, _temp) = create_test_namespace().await;
+    create_scalar_table(&namespace, "users").await;
+    create_branch_with_commits(&namespace, "users", "dev", 1).await;
+    let main = open_dataset(&namespace, "users").await;
+    let tree = uri_to_url(main.uri())
+        .unwrap()
+        .to_file_path()
+        .unwrap()
+        .join("tree");
+    std::os::unix::fs::symlink("dev", tree.join("route")).unwrap();
+    let reservation = main.reserve_branch("route/child", 1).await.unwrap();
+    let id = Some(vec!["users".into()]);
+    let request = DeleteTableBranchRequest {
+        id: id.clone(),
+        name: "dev".into(),
+        ..Default::default()
+    };
+
+    let error = namespace
+        .delete_table_branch(request.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(namespace_code(&error), Some(ErrorCode::InvalidInput));
+    assert!(error.to_string().contains("route/child"), "{error}");
+    let branch = DescribeTableRequest {
+        id: id.clone(),
+        branch: Some("dev".into()),
+        load_detailed_metadata: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(
+        namespace
+            .describe_table(branch.clone())
+            .await
+            .unwrap()
+            .version,
+        Some(2)
+    );
+
+    std::fs::remove_file(tree.join("route")).unwrap();
+    namespace.delete_table_branch(request).await.unwrap();
+    namespace
+        .create_table_branch(CreateTableBranchRequest {
+            id,
+            name: "dev".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        namespace.describe_table(branch).await.unwrap().version,
+        Some(1)
+    );
+    let child = main.complete_branch(reservation, None).await.unwrap();
+    assert_eq!(scan_id_column(&child).await, vec![1, 2, 3]);
+}
+
 #[tokio::test]
 async fn test_delete_referenced_branch_conflict() {
     let (namespace, _temp_dir, table_id) = create_tagged_test_table(2).await;
@@ -2483,24 +2543,41 @@ async fn test_create_branch_nonexistent_from_version() {
 
 #[tokio::test]
 async fn test_create_and_list_tags() {
-    let (namespace, _temp_dir, table_id) = create_tagged_test_table(3).await;
+    let (namespace, _temp_dir, table_id) = create_tagged_test_table(2).await;
 
-    let mut req = CreateTableTagRequest::new("v1".to_string(), 1);
+    let mut req = CreateTableTagRequest::new("release".to_string(), 1);
     req.id = Some(table_id.clone());
     namespace.create_table_tag(req).await.unwrap();
 
-    let mut req = CreateTableTagRequest::new("v2".to_string(), 2);
+    let mut req = CreateTableTagRequest::new("é".to_string(), 2);
     req.id = Some(table_id.clone());
     namespace.create_table_tag(req).await.unwrap();
 
     let mut list_req = ListTableTagsRequest::new();
-    list_req.id = Some(table_id);
-    let resp = namespace.list_table_tags(list_req).await.unwrap();
+    list_req.id = Some(table_id.clone());
+    let resp = namespace.list_table_tags(list_req.clone()).await.unwrap();
 
     assert_eq!(resp.tags.len(), 2, "expected 2 tags, got: {:?}", resp.tags);
-    assert_eq!(resp.tags.get("v1").unwrap().version, 1);
-    assert_eq!(resp.tags.get("v2").unwrap().version, 2);
+    assert_eq!(resp.tags["release"].version, 1);
+    assert_eq!(resp.tags["é"].version, 2);
     assert!(resp.page_token.is_none());
+
+    let mut delete_req = DeleteTableTagRequest::new("é".to_string());
+    delete_req.id = Some(table_id.clone());
+    namespace.delete_table_tag(delete_req).await.unwrap();
+    let remaining = namespace.list_table_tags(list_req).await.unwrap().tags;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining["release"].version, 1);
+    let mut get_req = GetTableTagVersionRequest::new("release".to_string());
+    get_req.id = Some(table_id);
+    assert_eq!(
+        namespace
+            .get_table_tag_version(get_req)
+            .await
+            .unwrap()
+            .version,
+        1
+    );
 }
 
 #[tokio::test]
@@ -2514,10 +2591,59 @@ async fn test_create_existing_tag_conflict() {
     let mut req = CreateTableTagRequest::new("v1".to_string(), 2);
     req.id = Some(table_id);
     let err = namespace.create_table_tag(req).await.unwrap_err();
+    assert_eq!(namespace_code(&err), Some(ErrorCode::TableTagAlreadyExists));
     assert!(
         err.to_string().to_lowercase().contains("already exists"),
         "expected already-exists error, got: {}",
         err
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_tag_mutation_conflict() {
+    let (namespace, _temp_dir, table_id) = create_tagged_test_table(2).await;
+    let id = Some(table_id);
+    let mut create = CreateTableTagRequest::new("rolling".into(), 1);
+    create.id = id.clone();
+    namespace.create_table_tag(create).await.unwrap();
+
+    let location = namespace.resolve_table_location(&id).await.unwrap();
+    let (store, base) = lance_io::object_store::ObjectStore::from_uri(&location)
+        .await
+        .unwrap();
+    let tag_path = base.join("_refs").join("tags").join("rolling.json");
+    if store
+        .open_local_mutation(&tag_path)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        return;
+    }
+    let table = uri_to_url(&location).unwrap().to_file_path().unwrap();
+    let tag = std::fs::File::open(table.join("_refs/tags/rolling.json")).unwrap();
+    tag.try_lock().unwrap();
+
+    let mut update = UpdateTableTagRequest::new("rolling".into(), 2);
+    update.id = id.clone();
+    let mut delete = DeleteTableTagRequest::new("rolling".into());
+    delete.id = id.clone();
+    for error in [
+        namespace.update_table_tag(update).await.unwrap_err(),
+        namespace.delete_table_tag(delete).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            namespace_code(&error),
+            Some(ErrorCode::ConcurrentModification)
+        );
+        assert!(error.to_string().contains("rolling"), "{error}");
+    }
+    let mut get = GetTableTagVersionRequest::new("rolling".into());
+    get.id = id;
+    assert_eq!(
+        namespace.get_table_tag_version(get).await.unwrap().version,
+        1
     );
 }
 
