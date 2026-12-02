@@ -11,11 +11,13 @@ use jni::{
 use lance::dataset::{
     index::DatasetIndexRemapperOptions,
     optimize::{
-        CompactionMetrics, CompactionMode, CompactionOptions, CompactionPlan, CompactionScope,
-        CompactionTask, CompactionTaskKind, IndexRemapperOptions, RepackedFiles, RewriteResult,
-        SourceBudgetMode, TaskData, commit_compaction, plan_compaction,
+        CompactionGroup, CompactionMetrics, CompactionMode, CompactionOptions, CompactionPlan,
+        CompactionScope, CompactionTask, CompactionTaskKind, DefaultCompactionPlanner,
+        IndexRemapperOptions, RepackedFiles, RewriteResult, SourceBudgetMode, TaskData,
+        commit_compaction, plan_compaction,
     },
 };
+use lance::table::format::Fragment;
 
 use crate::{
     block_on,
@@ -57,6 +59,7 @@ pub extern "system" fn Java_org_lance_compaction_Compaction_nativePlanCompaction
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    groups: JObject, // List<CompactionGroup>, null to plan the whole dataset
 ) -> JObject<'local> {
     ok_or_throw_with_return!(
         env,
@@ -82,7 +85,8 @@ pub extern "system" fn Java_org_lance_compaction_Compaction_nativePlanCompaction
             source_budget_mode,
             max_data_files_per_fragment,
             scope,
-            data_cache_bytes
+            data_cache_bytes,
+            groups
         ),
         JObject::null()
     )
@@ -112,7 +116,13 @@ fn inner_plan_compaction<'local>(
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    groups: JObject, // List<CompactionGroup>, null to plan the whole dataset
 ) -> Result<JObject<'local>> {
+    let groups = if groups.is_null() {
+        None
+    } else {
+        Some(import_compaction_groups(env, &groups)?)
+    };
     let config = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(&java_dataset, NATIVE_DATASET) }?;
@@ -150,9 +160,42 @@ fn inner_plan_compaction<'local>(
     let plan = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
-        block_on(plan_compaction(&dataset.inner, &compaction_options))?
+        match groups {
+            None => block_on(plan_compaction(&dataset.inner, &compaction_options))?,
+            Some(groups) => block_on(
+                DefaultCompactionPlanner::new(compaction_options)?
+                    .plan_groups(&dataset.inner, groups),
+            )?,
+        }
     };
     plan.into_java(env)
+}
+
+/// The Java groups hold fragment ids. The planner reads each fragment from the
+/// manifest, so an id is all a group member needs; the Java task has no fields
+/// for output properties, so the groups carry none.
+fn import_compaction_groups(env: &mut JNIEnv, groups: &JObject) -> Result<Vec<CompactionGroup>> {
+    import_vec_to_rust(env, groups, |env, group| {
+        let ids = env
+            .call_method(&group, "getFragmentIds", "()Ljava/util/List;", &[])?
+            .l()?;
+        let fragments = env
+            .get_integers(&ids)?
+            .into_iter()
+            .map(|id| {
+                u64::try_from(id).map(Fragment::new).map_err(|_| {
+                    crate::Error::input_error(format!(
+                        "compaction group fragment ids must be non-negative, got {id}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(CompactionGroup {
+            fragments,
+            output_clustering_id: None,
+            output_metadata: Default::default(),
+        })
+    })
 }
 
 #[unsafe(no_mangle)]

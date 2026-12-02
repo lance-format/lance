@@ -14,6 +14,7 @@
 package org.lance;
 
 import org.lance.compaction.Compaction;
+import org.lance.compaction.CompactionGroup;
 import org.lance.compaction.CompactionMetrics;
 import org.lance.compaction.CompactionMode;
 import org.lance.compaction.CompactionOptions;
@@ -398,6 +399,60 @@ public class CompactionTest {
         CompactionTask task = serializeAndDeserialize(plan.getCompactionTasks().get(0));
         assertEquals(
             Arrays.asList(1L, 1L, 999L), task.getCompactionOptions().getExcludedFragmentIds());
+      }
+    }
+  }
+
+  @Test
+  public void testPlanCompactionGroups(@TempDir Path tempDir) throws Exception {
+    String datasetPath = tempDir.resolve("test_plan_compaction_groups").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      testDataset.write(1, 10).close();
+      testDataset.write(2, 10).close();
+      testDataset.write(3, 10).close();
+      try (Dataset dataset = testDataset.write(4, 10)) {
+        CompactionOptions options =
+            CompactionOptions.builder().withTargetRowsPerFragment(100).build();
+
+        IllegalArgumentException refused =
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    Compaction.planCompactionGroups(
+                        dataset,
+                        Arrays.asList(
+                            new CompactionGroup(Collections.singletonList(0)),
+                            new CompactionGroup(Arrays.asList(0, 1))),
+                        options));
+        assertTrue(refused.getMessage().contains("more than one compaction group"));
+
+        // Groups need not be adjacent, and fragments of different groups never share a task.
+        CompactionPlan plan =
+            Compaction.planCompactionGroups(
+                dataset,
+                Arrays.asList(
+                    new CompactionGroup(Arrays.asList(0, 2)),
+                    new CompactionGroup(Arrays.asList(1, 3))),
+                options);
+        List<List<Integer>> planned = new ArrayList<>();
+        List<RewriteResult> results = new ArrayList<>();
+        for (CompactionTask task : plan.getCompactionTasks()) {
+          List<Integer> ids = new ArrayList<>();
+          for (FragmentMetadata fragment : task.getTaskData().getFragments()) {
+            ids.add(fragment.getId());
+          }
+          planned.add(ids);
+          results.add(serializeAndDeserialize(task).execute(dataset));
+        }
+        assertEquals(Arrays.asList(Arrays.asList(0, 2), Arrays.asList(1, 3)), planned);
+
+        Compaction.commitCompaction(dataset, results, plan.getCompactionOptions());
+        dataset.checkoutLatest();
+        assertEquals(2, dataset.getFragments().size());
+        assertEquals(40, dataset.countRows());
       }
     }
   }
