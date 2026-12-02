@@ -1150,6 +1150,7 @@ async fn default_resident_fast_falls_back_to_eager_weights(#[case] remap: bool) 
             meta.file_size_map(),
             super::super::super::IvfOpenContext {
                 rabit_scan_factory: Some(strategy.clone()),
+                file_cache: Some(dataset.session.index_cache.with_key_prefix("ivf-file")),
                 ..Default::default()
             },
         )
