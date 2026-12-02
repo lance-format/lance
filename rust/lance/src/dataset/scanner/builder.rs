@@ -24,6 +24,7 @@ use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::projection::ProjectionExec;
+use futures::FutureExt;
 use lance_arrow::floats::{FloatType, coerce_float_vector};
 use lance_core::datatypes::{BlobHandling, escape_field_path_for_project};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -46,8 +47,11 @@ use crate::dataset::fragment_slice::FragmentSlice;
 use crate::dataset::{Dataset, versions};
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
+use crate::io::exec::column_width;
 use crate::io::exec::knn::QUERY_INDEX_COL;
-use crate::io::exec::utils::{estimated_batching_bytes_per_row, schema_fixes_width};
+use crate::io::exec::utils::{
+    estimated_batching_bytes_per_row, estimated_bytes_per_row, schema_fixes_width,
+};
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
@@ -598,6 +602,7 @@ impl Scanner {
     ///
     /// Without an explicit batching setting, V2.1+ scans target 16 MiB for
     /// projections estimated to exceed that size at the default row count.
+    /// Unfiltered scans also use this target to probe unmeasured variable-width values.
     ///
     /// When set, the scanner will produce batches whose total size in bytes
     /// is approximately this value. When a row-based `batch_size` is also set,
@@ -1615,17 +1620,42 @@ impl Scanner {
         if schema.fields().is_empty() {
             return None;
         }
-        // A filtered scan may gather its projected values after reading the
-        // matching keys. Seeded variable widths cannot size those gathers.
-        if !self.filter.is_none()
-            && schema
-                .fields()
-                .iter()
-                .any(|field| !schema_fixes_width(field.data_type()))
-        {
-            return None;
-        }
-        let row_width = estimated_batching_bytes_per_row(&schema, self.dataset.schema());
+        let mut variable_fields = schema
+            .fields()
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|field| !schema_fixes_width(field.data_type()))
+            .peekable();
+        let measured = if variable_fields.peek().is_some() {
+            // Filtered scans can gather their variable-width values after reading the keys.
+            if !self.filter.is_none() {
+                return None;
+            }
+            // Reader options are synchronous. A deferred cache read takes the cold path.
+            let measured = column_width::resolve(
+                &self.dataset.table_state.metadata_cache,
+                self.dataset.manifest().version,
+                self.dataset.table_state.manifest_location.e_tag.as_deref(),
+                variable_fields.clone(),
+            )
+            .now_or_never()
+            .unwrap_or_default();
+            // Dictionary values are shared. Keep estimating a cold dictionary by its keys.
+            if variable_fields.any(|field| {
+                !matches!(field.data_type(), DataType::Dictionary(..))
+                    && measured.get(field).is_none()
+            }) {
+                return Some(TARGET_BYTES);
+            }
+            measured
+        } else {
+            Default::default()
+        };
+        let row_width = if measured.is_empty() {
+            estimated_batching_bytes_per_row(&schema, self.dataset.schema())
+        } else {
+            estimated_bytes_per_row(&schema, self.dataset.schema(), &measured)
+        };
         // A materialized blob has no reliable width.
         let rows = self.get_batch_size() as f64;
         row_width
@@ -1760,7 +1790,7 @@ mod tests {
     use arrow_array::types::{Float32Type, UInt64Type};
     use arrow_array::{
         ArrayRef, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int32Array,
-        ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt8Array,
+        LargeStringArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt8Array,
     };
     use arrow_schema::{Field as ArrowField, Fields};
     use arrow_select::concat::concat_batches;
@@ -1768,13 +1798,20 @@ mod tests {
     use futures::TryStreamExt;
     use half::f16;
     use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
+    use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_ADDR, ROW_ID};
+    use lance_datagen::{array, gen_batch};
+    use lance_encoding::constants::{
+        COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+    };
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::vector::DIST_COL;
     use lance_linalg::distance::DistanceType;
     use rstest::rstest;
 
+    use crate::dataset::WriteParams;
+    use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::scanner::test_dataset::{
         TestVectorDataset, batch_knn_two_queries, limit_offset_equivalency_test,
         make_binary_vector_dataset,
@@ -1782,6 +1819,133 @@ mod tests {
     use crate::index::DatasetIndexExt;
     use crate::index::vector::VectorIndexParams;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    #[tokio::test]
+    async fn cold_and_warm_narrow_scan_batch_sizes() -> Result<()> {
+        let dir = TempStrDir::default();
+        let written = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("text", array::fill_utf8("a".repeat(32)))
+            .into_dataset(
+                &dir,
+                FragmentCount::from(1),
+                FragmentRowCount::from(500_000),
+            )
+            .await?;
+        let ds = DatasetBuilder::from_uri(written.uri())
+            .with_session(written.session())
+            .load()
+            .await?;
+        let mut scan = ds.scan();
+        scan.batch_readahead(62);
+        for probe_rows in [128, 0] {
+            let counts = scan
+                .try_into_stream()
+                .await?
+                .map_ok(|batch| batch.num_rows())
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut expected = Vec::new();
+            if probe_rows > 0 {
+                expected.push(probe_rows);
+            }
+            expected.extend(std::iter::repeat_n(8192, (500_000 - probe_rows) / 8192));
+            expected.push((500_000 - probe_rows) % 8192);
+            assert_eq!(counts, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automatic_variable_width_batches() -> Result<()> {
+        const TARGET: u64 = 16 << 20;
+        const ROWS: usize = 272;
+        let wide = "x".repeat(180_000);
+        let field = ArrowField::new("wide", DataType::LargeUtf8, false).with_metadata(
+            [
+                (
+                    STRUCTURAL_ENCODING_META_KEY.into(),
+                    STRUCTURAL_ENCODING_FULLZIP.into(),
+                ),
+                (COMPRESSION_META_KEY.into(), "zstd".into()),
+            ]
+            .into(),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            field,
+            ArrowField::new("narrow", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(LargeStringArray::from_iter_values(std::iter::repeat_n(
+                    wide.as_str(),
+                    ROWS,
+                ))),
+                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                    "short", ROWS,
+                ))),
+            ],
+        )?;
+        let dir = TempStrDir::default();
+        let written = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone()), Ok(batch)], schema),
+            &dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                max_rows_per_file: ROWS,
+                max_rows_per_group: ROWS,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let ds = DatasetBuilder::from_uri(written.uri())
+            .with_session(written.session())
+            .load()
+            .await?;
+        let mut scan = ds.scan();
+        scan.project(&["narrow"])?;
+        let cold_narrow = scan.automatic_batch_size_bytes();
+        assert_eq!(scan.try_into_batch().await?.num_rows(), 2 * ROWS);
+        assert_eq!(scan.automatic_batch_size_bytes(), None);
+        scan.project(&["narrow", "wide"])?;
+        let partially_measured = scan.automatic_batch_size_bytes();
+
+        scan.project(&["wide"])?.batch_readahead(62);
+        let mut batches = scan.try_into_stream().await?;
+        let mut rows = 0;
+        while let Some(batch) = batches.try_next().await? {
+            let bytes = batch["wide"].get_buffer_memory_size();
+            let fragment_row = rows % ROWS;
+            let logical_bytes =
+                batch.num_rows() * wide.len() + (batch.num_rows() + 1) * size_of::<i64>();
+            assert!(logical_bytes <= TARGET as usize, "{logical_bytes}");
+            if fragment_row < 128 {
+                // The returned slices of the first probe share its entire Arrow buffer.
+                assert!(bytes < 23 << 20, "row {fragment_row}, {bytes} bytes");
+            } else {
+                assert!(bytes <= 17 << 20, "row {fragment_row}, {bytes} bytes");
+                if fragment_row + batch.num_rows() < ROWS {
+                    assert!(bytes >= 15 << 20, "row {fragment_row}, {bytes} bytes");
+                }
+            }
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 2 * ROWS);
+        assert_eq!(cold_narrow, Some(TARGET));
+        assert_eq!(partially_measured, Some(TARGET));
+        assert_eq!(scan.automatic_batch_size_bytes(), Some(TARGET));
+        scan.batch_size(200);
+        assert_eq!(scan.automatic_batch_size_bytes(), None);
+        let sizes = scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(sizes, [200, ROWS - 200, 200, ROWS - 200]);
+        Ok(())
+    }
 
     #[rstest]
     #[case::missing_fragment(42, 0, 1, "not present")]
