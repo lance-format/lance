@@ -117,7 +117,7 @@ pub struct IvfBuildParams {
     ///
     /// ```
     /// # use std::sync::Arc;
-    /// # use arrow_array::FixedSizeListArray;
+    /// # use arrow_array::{Array, FixedSizeListArray};
     /// # use lance_index::vector::ivf::IvfBuildParams;
     /// # fn example(centroids: Arc<FixedSizeListArray>) -> lance_core::Result<IvfBuildParams> {
     /// let mut ivf = IvfBuildParams::try_with_centroids(centroids.len(), centroids)?;
