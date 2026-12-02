@@ -18,7 +18,7 @@ use crate::{
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
         memory_progress::{ObservedBuild, index_type_label},
         scalar::{build_bitmap_index_segment, build_scalar_index},
-        vector::details::{vector_index_details, vector_index_details_default},
+        vector::details::{built_vector_index_details, vector_index_details_default},
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
             build_empty_vector_index, build_filtered_vector_index, build_vector_index,
@@ -601,17 +601,16 @@ impl<'a> CreateIndexBuilder<'a> {
                     .ok_or_else(|| {
                         Error::index("Vector index type must take a VectorIndexParams".to_string())
                     })?;
-                let index_version = vec_params.index_type().version() as u32;
 
                 let effective_fragments =
                     effective_vector_fragments(self.dataset, self.fragments.as_deref());
-                let (files, built_target) = if train {
+                let (files, built_target, padded_rq) = if train {
                     // Check if this is distributed indexing (fragment-level)
                     if let Some(fragments) = effective_fragments.as_deref() {
                         if vector_params_have_precomputed_ivf(vec_params) {
                             // For distributed indexing, build only on specified fragments
                             // This creates temporary index metadata without committing
-                            let (segment_uuid, files) = Box::pin(build_distributed_vector_index(
+                            let (segment_uuid, files, padded_rq) = Box::pin(build_distributed_vector_index(
                                 self.dataset,
                                 column,
                                 &index_name,
@@ -623,7 +622,7 @@ impl<'a> CreateIndexBuilder<'a> {
                             ))
                             .await?;
                             output_index_uuid = segment_uuid;
-                            (files, None)
+                            (files, None, padded_rq)
                         } else {
                             let built = Box::pin(build_filtered_vector_index(
                                 self.dataset,
@@ -636,7 +635,7 @@ impl<'a> CreateIndexBuilder<'a> {
                                 progress.clone(),
                             ))
                             .await?;
-                            (built.files, built.target_partition_size)
+                            (built.files, built.target_partition_size, built.padded_rq)
                         }
                     } else {
                         // Standard full dataset indexing
@@ -650,7 +649,7 @@ impl<'a> CreateIndexBuilder<'a> {
                             progress.clone(),
                         ))
                         .await?;
-                        (built.files, built.target_partition_size)
+                        (built.files, built.target_partition_size, built.padded_rq)
                     }
                 } else {
                     // Create empty vector index
@@ -662,11 +661,13 @@ impl<'a> CreateIndexBuilder<'a> {
                         vec_params,
                     )
                     .await?;
-                    (files, None)
+                    (files, None, false)
                 };
+                let (index_details, index_version) =
+                    built_vector_index_details(vec_params, built_target, padded_rq);
                 CreatedIndex {
-                    index_details: vector_index_details(vec_params, built_target),
-                    index_version,
+                    index_details,
+                    index_version: index_version as u32,
                     files: table_files_to_index(files),
                 }
             }
@@ -772,6 +773,12 @@ impl<'a> CreateIndexBuilder<'a> {
             .instrument(tracing::info_span!("execute_uncommitted"))
             .await?;
         let index_uuid = new_idx.uuid;
+        let built_native_unpadded = if self.index_type.is_vector() {
+            self.params.index_name() == LANCE_VECTOR_INDEX
+                && new_idx.index_version < lance_table::format::PADDED_RQ_INDEX_VERSION as i32
+        } else {
+            lance_index::scalar::BuiltinIndexType::try_from(self.index_type).is_ok()
+        };
         let removed_indices = if self.replace {
             load_all_indices(self.dataset)
                 .await?
@@ -803,6 +810,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     transaction,
                     &Default::default(),
                     &Default::default(),
+                    built_native_unpadded,
                 )
                 .await?;
         }
@@ -972,6 +980,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     transaction,
                     &Default::default(),
                     &Default::default(),
+                    false,
                 )
                 .await?;
 
@@ -1063,6 +1072,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 transaction,
                 &Default::default(),
                 &Default::default(),
+                false,
             )
             .await?;
 
@@ -1253,6 +1263,7 @@ mod tests {
 
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
+    use crate::index::vector::details::vector_index_details;
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::covering;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
@@ -5785,7 +5796,10 @@ mod tests {
     #[case::ivf_rq(IndexType::IvfRq)]
     #[case::ivf_hnsw_rq(IndexType::IvfHnswRq)]
     #[tokio::test]
-    async fn test_create_index_ivf_rq_preserves_index_version(#[case] index_type: IndexType) {
+    async fn test_create_index_ivf_rq_preserves_index_version(
+        #[case] index_type: IndexType,
+        #[values(16, 17)] dim: u32,
+    ) {
         let tmpdir = TempStrDir::default();
         let dataset_uri = format!("file://{}", tmpdir.as_str());
 
@@ -5793,7 +5807,13 @@ mod tests {
             .col("id", lance_datagen::array::step::<Int32Type>())
             .col(
                 "vector",
-                lance_datagen::array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(16)),
+                lance_datagen::array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(dim)),
+            )
+            .col(
+                "source",
+                lance_datagen::array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(
+                    if dim == 16 { 17 } else { 24 },
+                )),
             )
             .into_reader_rows(
                 lance_datagen::RowCount::from(128),
@@ -5816,11 +5836,59 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(committed.index_version, index_type.version());
+        let padded = dim == 17;
+        let expected_version = if padded { 4 } else { index_type.version() };
+        assert_eq!(committed.index_version, expected_version);
 
         let loaded = dataset.load_indices_by_name(&committed.name).await.unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].index_version, index_type.version());
+        assert_eq!(loaded[0].index_version, expected_version);
+        let details = loaded[0].index_details.as_ref().unwrap();
+        assert_eq!(
+            details.type_url.rsplit('/').next(),
+            Some("lance.index.pb.VectorIndexDetails")
+        );
+        use crate::index::vector::details::{
+            infer_vector_index_details, is_padded_rq_details, needs_vector_details_inference,
+            vector_params_from_details,
+        };
+        assert_eq!(is_padded_rq_details(details), padded);
+        assert_eq!(
+            vector_params_from_details(details).unwrap().index_type(),
+            index_type
+        );
+
+        // An older manifest may point at a source whose width differs from the stored centroids.
+        let mut segment = committed;
+        segment.fields = vec![dataset.schema().field("source").unwrap().id];
+        segment.index_details = None;
+        if padded {
+            assert!(!needs_vector_details_inference(&segment, dataset.schema()));
+            let err = infer_vector_index_details(&dataset, &segment)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("requires explicit format details"));
+            // Mislabeling its version must not upgrade the physical payload to a padded v4.
+            segment.index_version = index_type.version();
+            let err = infer_vector_index_details(&dataset, &segment)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("requires explicit manifest details")
+            );
+        } else {
+            assert!(needs_vector_details_inference(&segment, dataset.schema()));
+            let inferred = infer_vector_index_details(&dataset, &segment)
+                .await
+                .unwrap();
+            assert_eq!(inferred.type_url, details.type_url);
+            assert!(!is_padded_rq_details(&inferred));
+            assert_eq!(
+                vector_params_from_details(&inferred).unwrap().index_type(),
+                index_type
+            );
+        }
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ use datafusion_common::ScalarValue;
 use futures::{StreamExt, TryFutureExt};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::bq::RQBuildParams;
-use lance_index::vector::bq::storage::RabitQuantizationMetadata;
+use lance_index::vector::bq::{RabitRotationModel, validate_rq_model_input_dim};
 use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
@@ -56,7 +56,7 @@ use lance::dataset::{
     scanner::Scanner as LanceScanner,
     transaction::{Operation, Transaction},
 };
-use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::utils::{get_vector_type, infer_vector_dim};
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
 };
@@ -4935,6 +4935,15 @@ fn prepare_vector_index_params(
     let mut skip_transpose = false;
 
     if let Some(kwargs) = kwargs {
+        if matches!(index_type, "IVF_RQ" | "IVF_HNSW_RQ") {
+            for key in ["pca", "pca_dimension"] {
+                if kwargs.get_item(key)?.is_some_and(|value| !value.is_none()) {
+                    return Err(PyValueError::new_err(
+                        "Building an RQ index with a PCA projection is unsupported",
+                    ));
+                }
+            }
+        }
         // Parse metric type
         if let Some(mt) = kwargs.get_item("metric_type")? {
             m_type = MetricType::try_from(mt.to_string().to_lowercase().as_str())
@@ -5094,9 +5103,15 @@ fn prepare_vector_index_params(
 
         if let Some(r) = kwargs.get_item("rabitq_model")? {
             let json: String = r.extract()?;
-            let meta: RabitQuantizationMetadata = serde_json::from_str(&json)
+            let model: RabitRotationModel = serde_json::from_str(&json)
                 .map_err(|e| PyValueError::new_err(format!("Invalid rabitq_model JSON: {e}")))?;
-            rq_params.rotation = Some(meta);
+            let vector_dim =
+                infer_vector_dim(column_type).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            model
+                .input_dim()
+                .and_then(|model_dim| validate_rq_model_input_dim(model_dim, vector_dim))
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            rq_params.rotation = Some(model.rotation);
         };
 
         if let Some(version) = kwargs.get_item("index_file_version")? {

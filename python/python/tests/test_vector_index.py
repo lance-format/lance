@@ -29,6 +29,7 @@ from conftest import (
 from lance import LanceDataset, LanceFragment
 from lance._dataset.index import VectorIndexReader
 from lance._dataset.scanner import ScannerBuilder, VectorSearchQuery
+from lance.file import LanceFileReader
 from lance.indices import IndexFileVersion, IndexScanStatistics, IndicesBuilder
 from lance.query import MatchQuery, PhraseQuery
 from lance.util import (  # noqa: E402
@@ -2196,6 +2197,81 @@ def test_build_rq_model_default_num_bits():
     assert model["num_bits"] == 5
 
 
+@pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.parametrize("multivector", [False, True])
+def test_ivf_rq_shared_model_input_dimension(tmp_path, distributed, multivector):
+    from lance.lance import indices
+
+    vectors = np.random.default_rng(42).standard_normal((32, 513), dtype=np.float32)
+    model = indices.build_rq_model(dimension=513, num_bits=1)
+    for dim in [513, 514]:
+        data = np.pad(vectors, ((0, 0), (0, dim - 513)))
+        values = pa.FixedSizeListArray.from_arrays(data.ravel(), dim)
+        if multivector:
+            values = pa.ListArray.from_arrays(np.arange(len(values) + 1), values)
+        ds = lance.write_dataset(pa.table({"v": values}), tmp_path / str(dim))
+        options = dict(
+            num_partitions=1,
+            num_bits=1,
+            metric="cosine",
+            ivf_centroids=data[:1],
+            rabitq_model=model,
+        )
+        if distributed:
+            build = ds.create_index_uncommitted
+            options["fragment_ids"] = [ds.get_fragments()[0].fragment_id]
+        else:
+            build = ds.create_index
+
+        if dim == 513:
+            assert build("v", "IVF_RQ", **options) is not None
+        else:
+            with pytest.raises(
+                ValueError, match="dimension=513 .*vector dimension=514"
+            ):
+                build("v", "IVF_RQ", **options)
+            assert not ds.describe_indices()
+
+
+def test_ivf_rq_shared_model_manual_padding(tmp_path):
+    from lance.lance import indices
+
+    vectors = np.random.default_rng(22).standard_normal((64, 513), dtype=np.float32)
+    native = json.loads(indices.build_rq_model(513, num_bits=5))
+    padded = json.loads(indices.build_rq_model(520, num_bits=5))
+    assert (
+        "input_dim" not in padded
+    )  # Legacy aligned models only carry the rotation width.
+    padded["fast_rotation_signs"] = native["fast_rotation_signs"]
+    results = []
+    for dim, model in [(513, native), (520, padded)]:
+        data = np.pad(vectors, ((0, 0), (0, dim - 513)))
+        ds = lance.write_dataset(
+            vec_to_table(data).append_column("id", pa.array(range(len(data)))),
+            tmp_path / str(dim),
+        )
+        options = dict(num_partitions=1, num_bits=5, ivf_centroids=data[:1])
+        if dim == 513:
+            with pytest.raises(
+                ValueError, match="dimension=520 .*vector dimension=513"
+            ):
+                ds.create_index(
+                    "vector", "IVF_RQ", rabitq_model=json.dumps(padded), **options
+                )
+        ds.create_index("vector", "IVF_RQ", rabitq_model=json.dumps(model), **options)
+        results.append(
+            ds.to_table(
+                columns=["id", "_distance"],
+                nearest={"column": "vector", "q": data[3], "k": 10},
+                fast_search=True,
+            )
+        )
+    assert results[0]["id"].equals(results[1]["id"])
+    np.testing.assert_allclose(
+        results[0]["_distance"], results[1]["_distance"], atol=1e-5
+    )
+
+
 def test_create_ivf_rq_skip_transpose():
     ds = lance.write_dataset(create_table(), "memory://")
     ds = ds.create_index(
@@ -2273,22 +2349,182 @@ def test_create_ivf_rq_multi_bit_searches_l2_and_cosine():
     assert cosine_stats["indices"][0]["sub_index"]["query_estimator"] == "raw_query"
 
 
-def test_create_ivf_rq_requires_dim_divisible_by_8():
-    vectors = np.zeros((1000, 30), dtype=np.float32).tolist()
-    tbl = pa.Table.from_pydict(
-        {"vector": pa.array(vectors, type=pa.list_(pa.float32(), 30))}
-    )
-    ds = lance.write_dataset(tbl, "memory://", mode="overwrite")
+@pytest.mark.parametrize(
+    ("dim", "bits", "metric"),
+    [
+        (513, 1, "dot"),
+        (30, 2, "l2"),
+        (769, 3, "cosine"),
+        (300, 4, "dot"),
+        (1025, 5, "l2"),
+    ],
+)
+def test_ivf_rq_unaligned_dimension(tmp_path, dim, bits, metric):
+    rng = np.random.default_rng(42)
+    vectors = rng.normal(0, 0.1 / np.sqrt(dim), (128, dim)).astype(np.float32)
+    # Only the last coordinate distinguishes the eight closest vectors.
+    vectors[::16, -1] += 1.0
+    query = np.zeros(dim, dtype=np.float32)
+    query[-1] = 1.0
+    table = vec_to_table(vectors).append_column("id", pa.array(range(len(vectors))))
+    ds = lance.write_dataset(table, tmp_path / "rq.lance", max_rows_per_file=32)
+    ds.create_index("vector", "IVF_RQ", metric=metric, num_partitions=2, num_bits=bits)
+    ds = lance.dataset(ds.uri)
+    assert ds.schema.field("vector").type == pa.list_(pa.float32(), dim)
+    nearest = {"column": "vector", "q": query, "k": 8, "metric": metric, "nprobes": 2}
+    truth = set(range(0, len(vectors), 16))
+    result = ds.to_table(columns=["id"], nearest=nearest, fast_search=True)
+    assert len(truth.intersection(result["id"].to_pylist())) / len(truth) >= 0.75
 
-    with pytest.raises(
-        ValueError, match="vector dimension must be divisible by 8 for IVF_RQ"
-    ):
-        ds.create_index(
-            "vector",
-            index_type="IVF_RQ",
-            num_partitions=4,
-            num_bits=1,
+    # Exercise both index and flat branches with a deleted neighbor, a prefilter
+    # and a newly appended exact match. Optimize then searches all rows via RQ.
+    ds.delete("id = 0")
+    tail = vec_to_table(query[None, :]).append_column("id", pa.array([128]))
+    ds = lance.write_dataset(tail, ds.uri, mode="append")
+    options = {"columns": ["id"], "filter": "id % 32 = 0", "prefilter": True}
+    nearest = {**nearest, "k": 4}
+    expected = ds.to_table(nearest={**nearest, "use_index": False}, **options)
+    assert set(expected["id"].to_pylist()) == {32, 64, 96, 128}
+    nearest["refine_factor"] = 2
+    mixed = ds.to_table(nearest=nearest, **options)
+    ds.optimize.optimize_indices()
+    indexed = ds.to_table(nearest=nearest, fast_search=True, **options)
+    for result in [mixed, indexed]:
+        assert result["id"].to_pylist() == expected["id"].to_pylist()
+        np.testing.assert_allclose(
+            result["_distance"].to_numpy(), expected["_distance"].to_numpy(), atol=1e-5
         )
+
+
+def _assert_ivf_rq_segments(ds, num_segments):
+    dim = ds.schema.field("vector").type.list_size
+    padded = dim % 8 != 0
+    version = 4 if padded else 2
+    (index,) = ds.describe_indices()
+    assert index.type_url == "/lance.index.pb.VectorIndexDetails"
+    assert index.details["compression"].get("zero_pad", False) is padded
+    assert len(index.segments) == num_segments
+    # A fresh reader can infer missing details. Check the metadata that the
+    # writer actually committed, since that's what an old reader can use.
+    operation = ds.read_transaction(ds.version).operation
+    if isinstance(operation, lance.LanceOperation.CreateIndex):
+        assert operation.new_indices
+        for created in operation.new_indices:
+            assert created.index_details[0] == index.type_url
+            assert created.index_version == version
+    else:
+        assert isinstance(operation, lance.LanceOperation.Rewrite)
+        for rewritten in operation.rewritten_indices:
+            assert rewritten.new_details_type_url == index.type_url
+            assert rewritten.new_index_version == version
+    covered = []
+    for segment in index.segments:
+        assert segment.index_version == version
+        expected_rows = []
+        for fragment_id in segment.fragment_ids:
+            covered.append(fragment_id)
+            rows = ds.get_fragment(fragment_id).to_table(columns=[], with_row_id=True)
+            expected_rows.extend(rows["_rowid"].to_pylist())
+        # Read the postings directly: a query can translate row addresses or use
+        # the flat tail, hiding a change in what was actually persisted.
+        path = Path(ds.uri) / "_indices" / segment.uuid / "auxiliary.idx"
+        stored = LanceFileReader(path, columns=["_rowid"]).read_all().to_table()
+        assert sorted(stored["_rowid"].to_pylist()) == sorted(expected_rows)
+    assert sorted(covered) == sorted(f.fragment_id for f in ds.get_fragments())
+
+
+@pytest.mark.parametrize("dim", [32, 33])
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_ivf_rq_segment_lifecycle(tmp_path, dim, stable_row_ids):
+    vectors = np.random.default_rng(21).standard_normal((96, dim), dtype=np.float32)
+    table = vec_to_table(vectors).append_column("id", pa.array(range(len(vectors))))
+    ds = lance.write_dataset(
+        table.slice(0, 64),
+        tmp_path,
+        max_rows_per_file=16,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    ds.create_index("vector", "IVF_RQ", num_partitions=2, num_bits=5)
+    ds = lance.dataset(tmp_path)
+    rows = ds.to_table(columns=[], with_row_id=True, with_row_address=True)
+    assert rows["_rowid"].equals(rows["_rowaddr"]) == (not stable_row_ids)
+    _assert_ivf_rq_segments(ds, 1)
+
+    ds = lance.write_dataset(table.slice(64), tmp_path, mode="append")
+    ds.optimize.optimize_indices(num_indices_to_merge=0)
+    _assert_ivf_rq_segments(lance.dataset(tmp_path), 2)
+    ds.optimize.optimize_indices(num_indices_to_merge=2)
+    ds = lance.dataset(tmp_path)
+    _assert_ivf_rq_segments(ds, 1)
+
+    old_addresses = ds.to_table(columns=[], with_row_address=True)["_rowaddr"]
+    old_segment = ds.describe_indices()[0].segments[0].uuid
+    metrics = ds.optimize.compact_files(
+        target_rows_per_fragment=128, defer_index_remap=False
+    )
+    assert metrics.fragments_removed > metrics.fragments_added
+    ds = lance.dataset(tmp_path)
+    _assert_ivf_rq_segments(ds, 1)
+    assert not ds.to_table(columns=[], with_row_address=True)["_rowaddr"].equals(
+        old_addresses
+    )
+    if not stable_row_ids:
+        assert ds.describe_indices()[0].segments[0].uuid != old_segment
+
+    # The nearest vector is from the appended fragment. The rewritten index
+    # must return it with its new address even with the flat tail disabled.
+    nearest = {"column": "vector", "q": vectors[-1], "k": 5, "nprobes": 2}
+    columns = ["id", "_distance"]
+    flat = ds.to_table(columns=columns, nearest={**nearest, "use_index": False})
+    scan = ds.scanner(
+        columns=columns, nearest={**nearest, "refine_factor": 20}, fast_search=True
+    )
+    assert "ANNSubIndex" in scan.explain_plan()
+    result = scan.to_table()
+    assert result["id"].equals(flat["id"])
+    np.testing.assert_allclose(result["_distance"], flat["_distance"], atol=1e-5)
+    assert flat["id"][0].as_py() == 95
+
+
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_ivf_hnsw_rq_padding_preserves_stored_row_domain(tmp_path, stable_row_ids):
+    vectors = np.random.default_rng(32).standard_normal((64, 33), dtype=np.float32)
+    padded = vec_to_table(np.pad(vectors, ((0, 0), (0, 7))))["vector"]
+    ds = lance.write_dataset(
+        vec_to_table(vectors).append_column("padded", padded),
+        tmp_path,
+        max_rows_per_file=16,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    for column in ["vector", "padded"]:
+        ds.create_index(column, "IVF_HNSW_RQ", num_partitions=2, num_bits=5)
+
+    postings = {}
+    for index in lance.dataset(tmp_path).describe_indices():
+        (column,) = index.field_names
+        (segment,) = index.segments
+        # The "padded" table column is already aligned to 40 dimensions.
+        padded_by_index = column == "vector"
+        assert segment.index_version == (4 if padded_by_index else 3)
+        assert index.type_url == "/lance.index.pb.VectorIndexDetails"
+        assert index.details["compression"].get("zero_pad", False) is padded_by_index
+        path = tmp_path / "_indices" / segment.uuid / "auxiliary.idx"
+        rows = LanceFileReader(path, columns=["_rowid"]).read_all().to_table()
+        postings[column] = sorted(rows["_rowid"].to_pylist())
+    assert len(postings["vector"]) == len(vectors)
+    assert postings["vector"] == postings["padded"]
+
+
+@pytest.mark.parametrize("source_dim,projected_dim", [(513, 512), (520, 513)])
+def test_ivf_rq_rejects_unsupported_pca(tmp_path, source_dim, projected_dim):
+    ds = _make_sample_dataset_base(tmp_path, "pca", n_rows=32, dim=source_dim)
+    for options in [
+        {"pca": {"dimension": projected_dim}},
+        {"pca_dimension": projected_dim},
+    ]:
+        with pytest.raises(ValueError, match="PCA projection is unsupported"):
+            ds.create_index("vector", "IVF_RQ", num_partitions=1, **options)
+    assert not ds.describe_indices()
 
 
 def test_create_ivf_rq_mostly_null():
@@ -2420,7 +2656,8 @@ def test_multivec_falls_back_to_xtr(tmp_path: Path, monkeypatch):
             dataset.to_table(nearest={**nearest, "refine_factor": refine_factor})
 
 
-def test_multivec_search_paths(tmp_path: Path):
+@pytest.mark.parametrize("index_type", ["IVF_FLAT", "IVF_RQ"])
+def test_multivec_search_paths(tmp_path: Path, index_type):
     vector_type = pa.list_(pa.list_(pa.float32(), 2))
     query = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
     uri = tmp_path / "multivec_distance.lance"
@@ -2440,7 +2677,7 @@ def test_multivec_search_paths(tmp_path: Path):
     dataset = lance.write_dataset(indexed_rows, uri)
     dataset = dataset.create_index(
         "vector",
-        index_type="IVF_FLAT",
+        index_type=index_type,
         metric="cosine",
         num_partitions=1,
     )
@@ -2461,6 +2698,8 @@ def test_multivec_search_paths(tmp_path: Path):
 
     nearest = {"column": "vector", "q": query, "k": 4, "metric": "cosine"}
     flat = dataset.to_table(columns=["id"], nearest={**nearest, "use_index": False})
+    if index_type == "IVF_RQ":
+        nearest["refine_factor"] = 2
     mixed = dataset.to_table(columns=["id"], nearest=nearest)
 
     dataset.optimize.optimize_indices()
@@ -4749,6 +4988,7 @@ def _make_sample_dataset_base(
     n_rows: int = 1000,
     dim: int = 128,
     max_rows_per_file: int = 500,
+    enable_stable_row_ids: bool = False,
 ):
     """Common helper to construct sample datasets for distributed index tests."""
     mat = np.random.default_rng(42).random((n_rows, dim), dtype=np.float32)
@@ -4756,7 +4996,10 @@ def _make_sample_dataset_base(
     arr = pa.FixedSizeListArray.from_arrays(pa.array(mat.reshape(-1)), dim)
     tbl = pa.table({"id": ids, "vector": arr})
     return lance.write_dataset(
-        tbl, tmp_path / name, max_rows_per_file=max_rows_per_file
+        tbl,
+        tmp_path / name,
+        max_rows_per_file=max_rows_per_file,
+        enable_stable_row_ids=enable_stable_row_ids,
     )
 
 
@@ -4872,16 +5115,22 @@ def test_commit_existing_index_segments_accepts_index_metadata(tmp_path):
     assert 0 < len(results) <= 5
 
 
-def test_distributed_ivf_rq_shared_rotation(tmp_path):
+@pytest.mark.parametrize("dim", [32, 33])
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_distributed_ivf_rq_shared_rotation(tmp_path, dim, stable_row_ids):
     """Two IVF_RQ segments built on separate fragments with one shared RaBitQ rotation
     merge into a single committed, queryable index. The shared ``rabitq_model`` (from
     ``lance.lance.indices.build_rq_model``) is what makes the independently built
     segments mergeable."""
     from lance.lance import indices
 
-    dim = 32
     ds = _make_sample_dataset_base(
-        tmp_path, "dist_rq_merge", n_rows=512, dim=dim, max_rows_per_file=256
+        tmp_path,
+        "dist_rq_merge",
+        n_rows=512,
+        dim=dim,
+        max_rows_per_file=256,
+        enable_stable_row_ids=stable_row_ids,
     )
     frags = ds.get_fragments()
     assert len(frags) == 2
@@ -4913,9 +5162,15 @@ def test_distributed_ivf_rq_shared_rotation(tmp_path):
     merged = ds.merge_existing_index_segments([first, second])
     ds = ds.commit_existing_index_segments("vector_idx", "vector", [merged])
 
-    q = np.random.rand(dim).astype(np.float32)
-    results = ds.to_table(nearest={"column": "vector", "q": q, "k": 5})
-    assert 0 < len(results) <= 5
+    ds = lance.dataset(ds.uri)
+    _assert_ivf_rq_segments(ds, 1)
+    q = np.random.default_rng(27).normal(size=dim).astype(np.float32)
+    nearest = {"column": "vector", "q": q, "k": 5, "nprobes": 2}
+    expected = ds.to_table(columns=["id"], nearest={**nearest, "use_index": False})
+    results = ds.to_table(
+        columns=["id"], nearest={**nearest, "refine_factor": 128}, fast_search=True
+    )
+    assert results["id"].to_pylist() == expected["id"].to_pylist()
 
 
 def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(tmp_path):

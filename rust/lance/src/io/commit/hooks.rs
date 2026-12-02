@@ -26,13 +26,22 @@ use crate::index::vector::ivf::validate_committed_vector_segments;
 use crate::utils::temporal::timestamp_to_nanos;
 use crate::{Dataset, session::Session};
 
-pub struct LanceCommitHook {
+pub struct LanceCommitHook<'a> {
     session: Arc<Session>,
+    locally_built: Option<&'a IndexMetadata>,
 }
 
-impl LanceCommitHook {
+impl<'a> LanceCommitHook<'a> {
     pub(crate) fn new(session: Arc<Session>) -> Self {
-        Self { session }
+        Self {
+            session,
+            locally_built: None,
+        }
+    }
+
+    pub(super) fn with_local_build(mut self, segment: Option<&'a IndexMetadata>) -> Self {
+        self.locally_built = segment;
+        self
     }
 
     pub(crate) fn hooks(&self) -> CommitHooks<'_> {
@@ -48,7 +57,7 @@ impl LanceCommitHook {
 }
 
 #[async_trait]
-impl CommitIndexHook for LanceCommitHook {
+impl CommitIndexHook for LanceCommitHook<'_> {
     fn usability_predicate(&self) -> fn(&IndexMetadata) -> bool {
         index_is_usable
     }
@@ -97,8 +106,14 @@ impl CommitIndexHook for LanceCommitHook {
         candidate: &Manifest,
         indices: &[IndexMetadata],
     ) -> Result<()> {
-        validate_committed_vector_segments(&self.dataset(table), operation, candidate, indices)
-            .await
+        validate_committed_vector_segments(
+            &self.dataset(table),
+            operation,
+            candidate,
+            indices,
+            self.locally_built,
+        )
+        .await
     }
 
     async fn supports_batch_remapping(
@@ -123,7 +138,7 @@ impl CommitIndexHook for LanceCommitHook {
 }
 
 #[async_trait]
-impl CommitLifecycleHook for LanceCommitHook {
+impl CommitLifecycleHook for LanceCommitHook<'_> {
     async fn copy_managed_blobs(
         &self,
         source: Table,

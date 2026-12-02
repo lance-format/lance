@@ -353,6 +353,9 @@ fn train_pq_model<'py>(
 
 /// Mint one RaBitQ rotation and return it as a JSON string.
 ///
+/// Set `dimension` to the width of a vector in the indexed column, including for
+/// multivector columns. The model handles any required rotation padding internally.
+///
 /// Distributed IVF_RQ builds must pin a single rotation across all workers so that
 /// independently built per-fragment segments rotate vectors identically and their
 /// binary codes remain comparable when merged. A driver calls this once and broadcasts
@@ -383,15 +386,11 @@ fn train_pq_model<'py>(
 #[pyo3(signature = (dimension, num_bits=5, dtype="float32"))]
 pub fn build_rq_model(dimension: usize, num_bits: u8, dtype: &str) -> PyResult<String> {
     use arrow::datatypes::{Float16Type, Float32Type, Float64Type};
-    use lance_index::vector::bq::RQRotationType;
     use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::bq::{RQRotationType, validate_rq_dimension};
     use lance_index::vector::quantizer::Quantization;
 
-    if !dimension.is_multiple_of(u8::BITS as usize) {
-        return Err(PyValueError::new_err(
-            "dimension must be divisible by 8 for IVF_RQ",
-        ));
-    }
+    validate_rq_dimension(dimension).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let dim = dimension as i32;
     let rotation = RQRotationType::Fast;
     let quantizer = match dtype.to_lowercase().as_str() {
@@ -402,8 +401,11 @@ pub fn build_rq_model(dimension: usize, num_bits: u8, dtype: &str) -> PyResult<S
             return Err(PyValueError::new_err(format!("unsupported dtype: {other}")));
         }
     };
-    serde_json::to_string(&quantizer.metadata(None))
-        .map_err(|e| PyValueError::new_err(format!("failed to serialize RQ model: {e}")))
+    serde_json::to_string(&lance_index::vector::bq::RabitRotationModel::new(
+        quantizer.metadata(None),
+        dimension as u32,
+    ))
+    .map_err(|e| PyValueError::new_err(format!("failed to serialize RQ model: {e}")))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -8,25 +8,36 @@ use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jbyte, jbyteArray, jint, jintArray};
 use lance_index::vector::bq::builder::RabitQuantizer;
-use lance_index::vector::bq::storage::RabitQuantizationMetadata;
-use lance_index::vector::bq::{RQBuildParams, RQRotationType, validate_rq_num_bits};
+use lance_index::vector::bq::{
+    RQBuildParams, RQRotationType, RabitRotationModel, validate_rq_dimension, validate_rq_num_bits,
+};
 use lance_index::vector::quantizer::Quantization;
 
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 
-pub(crate) fn extract_rq_build_params(env: &mut JNIEnv, rq_obj: JObject) -> Result<RQBuildParams> {
+pub(crate) fn extract_rq_build_params(
+    env: &mut JNIEnv,
+    rq_obj: JObject,
+) -> Result<(RQBuildParams, Option<usize>)> {
     let num_bits = env.get_u8_from_method(&rq_obj, "getNumBits")?;
     let rotation_type = extract_rq_rotation_type(env, &rq_obj)?;
-    let rotation = env.get_optional_from_method(&rq_obj, "getModel", |env, model| {
+    let model = env.get_optional_from_method(&rq_obj, "getModel", |env, model| {
         let bytes = env.get_vec_u8_from_method(&model, "toBytes")?;
         parse_rq_model(&bytes)
     })?;
-    Ok(RQBuildParams {
-        num_bits,
-        rotation_type,
-        rotation,
-    })
+    let model_dim = model
+        .as_ref()
+        .map(RabitRotationModel::input_dim)
+        .transpose()?;
+    Ok((
+        RQBuildParams {
+            num_bits,
+            rotation_type,
+            rotation: model.map(|model| model.rotation),
+        },
+        model_dim,
+    ))
 }
 
 fn extract_rq_rotation_type(env: &mut JNIEnv, rq_obj: &JObject) -> Result<RQRotationType> {
@@ -42,24 +53,19 @@ fn extract_rq_rotation_type(env: &mut JNIEnv, rq_obj: &JObject) -> Result<RQRota
         .map_err(|e| Error::input_error(e.to_string()))
 }
 
-pub(crate) fn parse_rq_model(bytes: &[u8]) -> Result<RabitQuantizationMetadata> {
-    let mut model: RabitQuantizationMetadata = serde_json::from_slice(bytes)
+pub(crate) fn parse_rq_model(bytes: &[u8]) -> Result<RabitRotationModel> {
+    let mut model: RabitRotationModel = serde_json::from_slice(bytes)
         .map_err(|e| Error::input_error(format!("Invalid RQ model: {e}")))?;
-    let dimension = model.rotated_dim();
-    if dimension == 0 || dimension > i32::MAX as usize || !dimension.is_multiple_of(8) {
-        return Err(Error::input_error(format!(
-            "RQ model dimension must be positive and divisible by 8, got {dimension}"
-        )));
-    }
-    if model.rotation_type != RQRotationType::Fast {
+    model.input_dim()?;
+    if model.rotation.rotation_type != RQRotationType::Fast {
         return Err(Error::input_error(format!(
             "RQ model rotation type {:?} cannot be restored from serialized bytes; expected Fast",
-            model.rotation_type
+            model.rotation.rotation_type
         )));
     }
-    model.validate_for_build()?;
-    model.packed = false;
-    model.rotate_mat_position = None;
+    model.rotation.validate_for_build()?;
+    model.rotation.packed = false;
+    model.rotation.rotate_mat_position = None;
     Ok(model)
 }
 
@@ -82,18 +88,21 @@ fn inner_build<'local>(
     dimension: jint,
     num_bits: jbyte,
 ) -> Result<JByteArray<'local>> {
-    if dimension <= 0 || dimension % 8 != 0 {
-        return Err(Error::input_error(format!(
-            "IVF_RQ dimension must be positive and divisible by 8, got {dimension}"
-        )));
-    }
+    validate_rq_dimension(usize::try_from(dimension).map_err(|_| {
+        Error::input_error(format!(
+            "IVF_RQ dimension must be positive, got {dimension}"
+        ))
+    })?)?;
     validate_rq_num_bits(num_bits as u8)?;
     let quantizer = RabitQuantizer::new_with_rotation::<Float32Type>(
         num_bits as u8,
         dimension,
         RQRotationType::Fast,
     );
-    let bytes = serde_json::to_vec(&quantizer.metadata(None))?;
+    let bytes = serde_json::to_vec(&RabitRotationModel::new(
+        quantizer.metadata(None),
+        dimension as u32,
+    ))?;
     Ok(env.byte_array_from_slice(&bytes)?)
 }
 
@@ -120,7 +129,7 @@ fn inner_inspect<'local>(
     env.set_int_array_region(
         &result,
         0,
-        &[model.rotated_dim() as jint, model.num_bits as jint],
+        &[model.input_dim()? as jint, model.rotation.num_bits as jint],
     )?;
     Ok(result)
 }

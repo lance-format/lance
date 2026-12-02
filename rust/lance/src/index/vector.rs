@@ -888,7 +888,7 @@ pub(crate) async fn build_distributed_vector_index(
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     fragment_ids: &[u32],
     progress: Arc<dyn IndexBuildProgress>,
-) -> Result<(Uuid, Vec<IndexFile>)> {
+) -> Result<(Uuid, Vec<IndexFile>, bool)> {
     let (element_type, index_type, ivf_params, shuffler) = prepare_vector_segment_build(
         dataset,
         column,
@@ -979,7 +979,7 @@ pub(crate) async fn build_distributed_vector_index(
                 .with_progress(progress.clone())
                 .build()
                 .await?;
-                return Ok((segment_uuid, summary.files));
+                return Ok((segment_uuid, summary.files, false));
             }
             DataType::UInt8 => {
                 let ivf_model = make_ivf_model();
@@ -1000,7 +1000,7 @@ pub(crate) async fn build_distributed_vector_index(
                 .with_progress(progress.clone())
                 .build()
                 .await?;
-                return Ok((segment_uuid, summary.files));
+                return Ok((segment_uuid, summary.files, false));
             }
             _ => {
                 return Err(Error::index(format!(
@@ -1049,7 +1049,7 @@ pub(crate) async fn build_distributed_vector_index(
                     .with_progress(progress.clone())
                     .build()
                     .await?;
-                    return Ok((segment_uuid, summary.files));
+                    return Ok((segment_uuid, summary.files, false));
                 }
             }
         }
@@ -1076,7 +1076,7 @@ pub(crate) async fn build_distributed_vector_index(
             .with_progress(progress.clone())
             .build()
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary.files, false));
         }
 
         IndexType::IvfHnswFlat => {
@@ -1104,7 +1104,7 @@ pub(crate) async fn build_distributed_vector_index(
                     .with_progress(progress.clone())
                     .build()
                     .await?;
-                    return Ok((segment_uuid, summary.files));
+                    return Ok((segment_uuid, summary.files, false));
                 }
                 _ => {
                     let summary = IvfIndexBuilder::<HNSW, FlatQuantizer>::new(
@@ -1122,7 +1122,7 @@ pub(crate) async fn build_distributed_vector_index(
                     .with_progress(progress.clone())
                     .build()
                     .await?;
-                    return Ok((segment_uuid, summary.files));
+                    return Ok((segment_uuid, summary.files, false));
                 }
             }
         }
@@ -1164,7 +1164,7 @@ pub(crate) async fn build_distributed_vector_index(
             .with_progress(progress.clone())
             .build()
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary.files, false));
         }
 
         IndexType::IvfHnswSq => {
@@ -1195,7 +1195,7 @@ pub(crate) async fn build_distributed_vector_index(
             .with_progress(progress.clone())
             .build()
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary.files, false));
         }
 
         IndexType::IvfHnswRq => {
@@ -1210,7 +1210,7 @@ pub(crate) async fn build_distributed_vector_index(
                 )));
             };
             let ivf_model = make_ivf_model();
-            let summary = IvfIndexBuilder::<HNSW, RabitQuantizer>::new(
+            let (summary, padded_rq) = IvfIndexBuilder::<HNSW, RabitQuantizer>::new(
                 filtered_dataset,
                 column.to_owned(),
                 index_dir.clone(),
@@ -1225,9 +1225,9 @@ pub(crate) async fn build_distributed_vector_index(
             .with_transpose(false)
             .with_fragment_filter(fragment_filter)
             .with_progress(progress.clone())
-            .build()
+            .build_with_layout()
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary.files, padded_rq));
         }
 
         IndexType::IvfRq => {
@@ -1240,7 +1240,7 @@ pub(crate) async fn build_distributed_vector_index(
 
             let ivf_model = make_ivf_model();
 
-            let summary = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
+            let (summary, padded_rq) = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
                 filtered_dataset,
                 column.to_owned(),
                 index_dir.clone(),
@@ -1257,9 +1257,9 @@ pub(crate) async fn build_distributed_vector_index(
             .with_transpose(false)
             .with_fragment_filter(fragment_filter)
             .with_progress(progress.clone())
-            .build()
+            .build_with_layout()
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary.files, padded_rq));
         }
 
         _ => {
@@ -1276,6 +1276,7 @@ pub(crate) async fn build_distributed_vector_index(
 /// optimize reads it back to decide splits and joins.
 pub(crate) struct BuiltVectorSegment {
     pub(crate) files: Vec<IndexFile>,
+    pub(crate) padded_rq: bool,
     /// `None` when the build was neither given a target nor derived one (a
     /// fragment subset, a multivector column, or a build that shuffled no
     /// vectors), so optimize falls back to the index type's default.
@@ -1390,6 +1391,7 @@ async fn build_vector_index_impl(
 
     let explicit_target = ivf_params.target_partition_size;
     let num_partitions = ivf_params.num_partitions.unwrap_or(0);
+    let mut padded_rq = false;
     let summary = match index_type {
         IndexType::IvfFlat => match element_type {
             DataType::Float16 | DataType::Float32 | DataType::Float64 => {
@@ -1547,13 +1549,14 @@ async fn build_vector_index_impl(
                 frag_reuse_index,
             )?;
 
-            let summary = builder
+            let (summary, padded) = builder
                 .with_transpose(!params.skip_transpose)
                 .with_optional_fragment_filter(fragment_ids)
                 .with_train_only(train_only)
                 .with_progress(progress.clone())
-                .build()
+                .build_with_layout()
                 .await?;
+            padded_rq = padded;
             Ok(summary)
         }
         IndexType::IvfHnswFlat => {
@@ -1677,7 +1680,7 @@ async fn build_vector_index_impl(
                     "Build Vector Index: invalid stages: {stages:?}"
                 )));
             };
-            let summary = IvfIndexBuilder::<HNSW, RabitQuantizer>::new(
+            let (summary, padded) = IvfIndexBuilder::<HNSW, RabitQuantizer>::new(
                 dataset.clone(),
                 column.to_owned(),
                 dataset.indices_dir().clone().join(uuid.to_string()),
@@ -1691,8 +1694,9 @@ async fn build_vector_index_impl(
             .with_optional_fragment_filter(fragment_ids)
             .with_train_only(train_only)
             .with_progress(progress.clone())
-            .build()
+            .build_with_layout()
             .await?;
+            padded_rq = padded;
             Ok(summary)
         }
         _ => Err(Error::index(format!(
@@ -1727,6 +1731,7 @@ async fn build_vector_index_impl(
     });
     Ok(BuiltVectorSegment {
         files: summary.files,
+        padded_rq,
         target_partition_size,
     })
 }

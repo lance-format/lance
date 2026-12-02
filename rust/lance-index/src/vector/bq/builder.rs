@@ -27,7 +27,7 @@ use crate::vector::bq::transform::{
 use crate::vector::bq::{
     RABIT_DEFAULT_NUM_BITS, RQBuildParams, RQRotationType, rabit_binary_code_bytes, rabit_ex_bits,
     rotation::{apply_fast_rotation, random_fast_rotation_signs},
-    validate_rq_num_bits,
+    validate_rq_dimension, validate_rq_num_bits,
 };
 use crate::vector::quantizer::{Quantization, Quantizer, QuantizerBuildParams};
 
@@ -465,6 +465,7 @@ impl RabitQuantizer {
             .ok_or_else(|| Error::invalid_input("RQ vector value type mismatch"))?;
         let values = values.as_slice();
         let dim = self.code_dim();
+        let width = self.input_width(vectors)?;
         let ex_bits = rabit_ex_bits(self.num_bits())?;
         let code_bytes = rabit_binary_code_bytes(dim);
         let ex_code_bytes = if ex_bits == 0 {
@@ -478,7 +479,7 @@ impl RabitQuantizer {
         let mut ex_codes = vec![0; vectors.len() * ex_stride];
         let matrix_rotated = match self.rotation_type() {
             RQRotationType::Matrix => {
-                let input = ndarray::ArrayView2::from_shape((vectors.len(), self.dim()), values)
+                let input = ndarray::ArrayView2::from_shape((vectors.len(), width), values)
                     .map_err(|error| Error::invalid_input(error.to_string()))?;
                 Some(self.rotate_vectors::<T>(input.t()))
             }
@@ -491,7 +492,7 @@ impl RabitQuantizer {
             .par_chunks_mut(code_bytes)
             .zip(ex_codes.par_chunks_mut(ex_stride))
             .zip(destinations)
-            .zip(values.par_chunks_exact(self.dim()))
+            .zip(values.par_chunks_exact(width))
             .enumerate()
             .with_min_len(quantization_min_len(vectors.len()))
             .for_each_init(
@@ -561,7 +562,9 @@ impl RabitQuantizer {
         rotation_type: RQRotationType,
     ) -> Self {
         debug_assert!(dim >= 0, "RabitQ dimension should be non-negative");
-        let code_dim = dim as usize;
+        // Pad before rotating, so the sign stream and FastScan LUT always use whole bytes.
+        let code_dim = (dim as usize).next_multiple_of(8);
+
         let metadata = match rotation_type {
             RQRotationType::Matrix => {
                 // we don't need to calculate the inverse of P, just take generated Q as P^{-1}
@@ -581,6 +584,7 @@ impl RabitQuantizer {
                     fast_rotation_signs: None,
                     rotation_type,
                     code_dim: code_dim as u32,
+
                     num_bits,
                     packed: false,
                     query_estimator: RabitQueryEstimator::RawQuery,
@@ -592,6 +596,7 @@ impl RabitQuantizer {
                 fast_rotation_signs: Some(random_fast_rotation_signs(code_dim)),
                 rotation_type,
                 code_dim: code_dim as u32,
+
                 num_bits,
                 packed: false,
                 query_estimator: RabitQueryEstimator::RawQuery,
@@ -632,7 +637,7 @@ impl RabitQuantizer {
         }
 
         let rotated_dim = metadata.rotated_dim();
-        if rotated_dim != dim {
+        if rotated_dim != dim.next_multiple_of(8) {
             return Err(Error::invalid_input(format!(
                 "rabitq_model dimension={} does not match vector dimension={}",
                 rotated_dim, dim
@@ -730,14 +735,7 @@ impl RabitQuantizer {
     where
         T::Native: AsPrimitive<f32> + Sync,
     {
-        let dim = self.dim();
-        if vectors.value_length() as usize != dim {
-            return Err(Error::invalid_input(format!(
-                "Vector dimension mismatch: {} != {}",
-                vectors.value_length(),
-                dim
-            )));
-        }
+        let dim = self.input_width(vectors)?;
         let values = vectors
             .values()
             .as_any()
@@ -765,8 +763,20 @@ impl RabitQuantizer {
         Ok(row_major)
     }
 
+    /// Width of the rotation space, including any zero-padding.
     pub fn dim(&self) -> usize {
         self.code_dim()
+    }
+
+    fn input_width(&self, vectors: &FixedSizeListArray) -> Result<usize> {
+        let width = vectors.value_length() as usize;
+        if width == 0 || width.next_multiple_of(8) != self.code_dim() {
+            return Err(Error::invalid_input(format!(
+                "Vector dimension mismatch: input width {width} does not fit RQ rotation width {}",
+                self.code_dim()
+            )));
+        }
+        Ok(width)
     }
 
     // compute the dot product of v_q * v_r
@@ -777,16 +787,9 @@ impl RabitQuantizer {
     where
         T::Native: AsPrimitive<f32> + Sync,
     {
-        let dim = self.dim();
-        if residual_vectors.value_length() as usize != dim {
-            return Err(Error::invalid_input(format!(
-                "Vector dimension mismatch: {} != {}",
-                residual_vectors.value_length(),
-                dim
-            )));
-        }
+        let dim = self.input_width(residual_vectors)?;
 
-        let sqrt_dim = (dim as f32).sqrt();
+        let sqrt_dim = (self.code_dim() as f32).sqrt();
         let values = residual_vectors
             .values()
             .as_any()
@@ -835,7 +838,7 @@ impl RabitQuantizer {
         // we don't need to normalize the residual vectors,
         // because the sign of P^{-1} * v_r is the same as P^{-1} * v_r / ||v_r||
         let n = residual_vectors.len();
-        let dim = self.dim();
+        let dim = self.input_width(residual_vectors)?;
         debug_assert_eq!(residual_vectors.values().len(), n * dim);
         let values = residual_vectors
             .values()
@@ -910,7 +913,7 @@ impl RabitQuantizer {
     {
         let ex_bits = rabit_ex_bits(self.metadata.num_bits)?;
         let n = residual_vectors.len();
-        let dim = self.dim();
+        let dim = self.input_width(residual_vectors)?;
         debug_assert_eq!(residual_vectors.values().len(), n * dim);
         let values = residual_vectors
             .values()
@@ -1033,11 +1036,7 @@ impl Quantization for RabitQuantizer {
         validate_rq_num_bits(params.num_bits)?;
 
         let dim = data.as_fixed_size_list().value_length() as usize;
-        if !dim.is_multiple_of(u8::BITS as usize) {
-            return Err(Error::invalid_input(
-                "vector dimension must be divisible by 8 for IVF_RQ",
-            ));
-        }
+        validate_rq_dimension(dim)?;
         if let Some(q) = Self::from_supplied_rotation(params, dim)? {
             return Ok(q);
         }
@@ -1073,15 +1072,7 @@ impl Quantization for RabitQuantizer {
     }
 
     fn code_dim(&self) -> usize {
-        if self.metadata.code_dim > 0 {
-            self.metadata.code_dim as usize
-        } else {
-            self.metadata
-                .rotate_mat
-                .as_ref()
-                .map(|rotate_mat| rotate_mat.len())
-                .unwrap_or(0)
-        }
+        self.metadata.rotated_dim()
     }
 
     fn column(&self) -> &'static str {
@@ -1626,18 +1617,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_rabit_quantizer_requires_dim_divisible_by_8() {
-        let vectors = Float32Array::from(vec![0.0f32; 4 * 30]);
-        let fsl = FixedSizeListArray::try_new_from_values(vectors, 30).unwrap();
-        let params = RQBuildParams::new(1);
-
-        let err = RabitQuantizer::build(&fsl, DistanceType::L2, &params).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("vector dimension must be divisible by 8 for IVF_RQ"),
-            "{}",
-            err
+    #[rstest]
+    fn test_rabit_quantizer_matches_explicit_zero_padding(
+        #[values(RQRotationType::Fast, RQRotationType::Matrix)] rotation: RQRotationType,
+        #[values(1, 5, 9)] bits: u8,
+    ) {
+        const DIM: usize = 17;
+        const PADDED: usize = 24;
+        // Distinct, exactly representable single-coordinate inputs keep the dense
+        // rotations bit-identical even if the GEMM kernels use different tiling.
+        let vectors = |width: usize| {
+            let mut values = vec![0.0; 3 * width];
+            values[0] = 2.0;
+            values[width + DIM - 1] = -1.0;
+            values[2 * width + 3] = 0.5;
+            FixedSizeListArray::try_new_from_values(Float32Array::from(values), width as i32)
+                .unwrap()
+        };
+        let input = vectors(DIM);
+        let padded = vectors(PADDED);
+        let q = RabitQuantizer::build(
+            &input,
+            DistanceType::L2,
+            &RQBuildParams::with_rotation_type(bits, rotation),
+        )
+        .unwrap();
+        assert_eq!(q.dim(), PADDED);
+        assert_eq!(q.code_dim(), PADDED);
+        let model = q.metadata(None);
+        let mut params = RQBuildParams::with_rotation_type(bits, rotation);
+        params.rotation = Some(model);
+        let reference = RabitQuantizer::build(&padded, DistanceType::L2, &params).unwrap();
+        let actual = q.quantize_split(&input).unwrap();
+        let expected = reference.quantize_split(&padded).unwrap();
+        assert_eq!(actual.binary_codes.as_ref(), expected.binary_codes.as_ref());
+        assert_eq!(actual.ex_codes.as_deref(), expected.ex_codes.as_deref());
+        assert_eq!(
+            q.codes_res_dot_dists::<Float32Type>(&input).unwrap(),
+            reference
+                .codes_res_dot_dists::<Float32Type>(&padded)
+                .unwrap()
         );
     }
 

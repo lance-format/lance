@@ -408,6 +408,13 @@ pub fn get_vector_index_params(
     env: &mut JNIEnv,
     index_params_obj: JObject,
 ) -> Result<Box<dyn IndexParams>> {
+    Ok(get_vector_index_params_with_model_dim(env, index_params_obj)?.0)
+}
+
+pub(crate) fn get_vector_index_params_with_model_dim(
+    env: &mut JNIEnv,
+    index_params_obj: JObject,
+) -> Result<(Box<dyn IndexParams>, Option<usize>)> {
     let vector_index_params_option = env.get_optional_from_method(
         &index_params_obj,
         "getVectorIndexParams",
@@ -596,22 +603,23 @@ pub fn get_vector_index_params(
                 extract_rq_build_params,
             )?;
 
-            if let Some(rq_params) = rq_params {
-                stages.push(StageParams::RQ(rq_params));
-            }
+            let model_dim = rq_params.and_then(|(params, dim)| {
+                stages.push(StageParams::RQ(params));
+                dim
+            });
 
-            Ok(VectorIndexParams {
+            Ok((VectorIndexParams {
                 metric_type: distance_type,
                 stages,
                 version: IndexFileVersion::V3,
                 skip_transpose: false,
                 runtime_hints: Default::default(),
-            })
+            }, model_dim))
         },
     )?;
 
     match vector_index_params_option {
-        Some(params) => Ok(Box::new(params) as Box<dyn IndexParams>),
+        Some((params, model_dim)) => Ok((Box::new(params), model_dim)),
         None => Err(Error::input_error(
             "VectorIndexParams not present".to_string(),
         )),

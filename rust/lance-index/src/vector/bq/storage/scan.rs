@@ -180,11 +180,7 @@ impl RabitQuantizationStorage {
             )));
         }
         let dim = metadata.rotated_dim();
-        if dim == 0 || !dim.is_multiple_of(8) {
-            return Err(Error::invalid_input(format!(
-                "sign preparation requires a positive rotated_dim divisible by 8, got {dim}"
-            )));
-        }
+        metadata.validate_dimensions()?;
         let row_ids = batch
             .column_by_name(ROW_ID)
             .and_then(|column| column.as_primitive_opt::<UInt64Type>())

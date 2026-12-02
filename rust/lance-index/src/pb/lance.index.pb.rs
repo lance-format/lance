@@ -367,6 +367,9 @@ pub mod vector_index_details {
         pub num_bits: u32,
         #[prost(enumeration = "rabit_quantization::RotationType", tag = "2")]
         pub rotation_type: i32,
+        /// True for a version 4 segment that appends zero coordinates before RaBitQ rotation.
+        #[prost(bool, tag = "3")]
+        pub zero_pad: bool,
     }
     /// Nested message and enum types in `RabitQuantization`.
     pub mod rabit_quantization {

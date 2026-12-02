@@ -5,7 +5,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -33,7 +33,7 @@ use crate::{
         frag_reuse::{OpenPurpose, SegmentRemappingPlan},
         vector::{
             open_index_file,
-            utils::{get_vector_type, infer_vector_dim},
+            utils::{get_vector_type, infer_vector_dim, infer_vector_element_type},
         },
     },
 };
@@ -88,6 +88,45 @@ impl std::fmt::Display for VectorQueryContract {
     }
 }
 
+fn is_padded_rq(segment: &TableIndexMetadata) -> bool {
+    segment.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32
+        && segment
+            .index_details
+            .as_deref()
+            .is_some_and(crate::index::vector::details::is_padded_rq_details)
+}
+
+/// Check the declared key before scalar columns can skip physical vector validation.
+fn validate_padded_rq_key(dataset: &Dataset, segment: &TableIndexMetadata) -> Result<()> {
+    let field = segment
+        .keyed_field()
+        .and_then(|id| dataset.schema().field_by_id(id))
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Padded RQ segment {} must be keyed on exactly one existing field, got {:?}",
+                segment.uuid,
+                segment.keyed_fields()
+            ))
+        })?;
+    let data_type = field.data_type();
+    if !infer_vector_element_type(&data_type).is_ok_and(|ty| ty.is_floating()) {
+        return Err(Error::invalid_input(format!(
+            "Padded RQ segment {} requires a floating-point vector field, got '{}' ({data_type})",
+            segment.uuid, field.name
+        )));
+    }
+    if matches!(data_type, arrow_schema::DataType::List(_))
+        && crate::index::vector::details::metric_type_from_index_metadata(segment)
+            != Some(DistanceType::Cosine)
+    {
+        return Err(Error::invalid_input(format!(
+            "Padded RQ multivector field '{}' requires cosine distance",
+            field.name
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses an index addition that would leave the segments of one index name
 /// keyed on different columns, or its vector segments under different query
 /// contracts. The index APIs compare the contracts of opened segments with
@@ -110,21 +149,29 @@ pub async fn validate_committed_vector_segments(
     operation: &Operation,
     proposed_manifest: &Manifest,
     proposed_indices: &[TableIndexMetadata],
+    locally_built: Option<&TableIndexMetadata>,
 ) -> Result<()> {
-    let mut segments_by_name: BTreeMap<&str, Vec<&TableIndexMetadata>> = match operation {
-        Operation::CreateIndex { new_indices, .. } => new_indices
-            .iter()
-            .map(|index| (index.name.as_str(), Vec::new()))
-            .collect(),
+    let published: HashSet<Uuid> = match operation {
+        Operation::CreateIndex { new_indices, .. } => {
+            new_indices.iter().map(|index| index.uuid).collect()
+        }
         Operation::CompositeOperation(composite) => composite
             .iter_actions()
             .filter_map(|action| match action {
-                Action::AddIndexSegment(segment) => Some((segment.name.as_str(), Vec::new())),
+                Action::AddIndexSegment(segment) => Some(segment.uuid),
                 _ => None,
             })
             .collect(),
+        Operation::Rewrite {
+            rewritten_indices, ..
+        } => rewritten_indices.iter().map(|index| index.new_id).collect(),
         _ => return Ok(()),
     };
+    let mut segments_by_name: BTreeMap<&str, Vec<&TableIndexMetadata>> = proposed_indices
+        .iter()
+        .filter(|segment| published.contains(&segment.uuid))
+        .map(|segment| (segment.name.as_str(), Vec::new()))
+        .collect();
     if segments_by_name.is_empty() {
         return Ok(());
     }
@@ -133,24 +180,32 @@ pub async fn validate_committed_vector_segments(
     let proposed_dataset = matches!(operation, Operation::CompositeOperation(_))
         .then(|| dataset.with_manifest_view(Arc::new(proposed_manifest.clone())));
     let dataset = proposed_dataset.as_ref().unwrap_or(dataset);
+    let is_rewrite = matches!(operation, Operation::Rewrite { .. });
     let operation = operation.name();
     for segment in proposed_indices {
         if let Some(segments) = segments_by_name.get_mut(segment.name.as_str()) {
+            if is_rewrite && !published.contains(&segment.uuid) {
+                continue;
+            }
+            if segment.index_version == lance_table::format::PADDED_RQ_INDEX_VERSION as i32
+                && segment.declares_rabit_padding()
+            {
+                validate_padded_rq_key(dataset, segment)?;
+            }
             segments.push(segment);
         }
     }
 
     for (name, segments) in segments_by_name {
-        // A search picks a name by a segment keyed on the queried vector
-        // column, then merges the other segments of that name with it.
+        TableIndexMetadata::validate_vector_row_domains(segments.iter().copied())?;
         let keyed_on_a_vector_column = segments.iter().any(|segment| {
             segment
                 .fields
                 .first()
-                .and_then(|&field_id| dataset.schema().field_by_id(field_id))
+                .and_then(|&id| dataset.schema().field_by_id(id))
                 .is_some_and(|field| infer_vector_dim(&field.data_type()).is_ok())
         });
-        if segments.len() < 2 || !keyed_on_a_vector_column {
+        if is_rewrite || segments.len() < 2 || !keyed_on_a_vector_column {
             continue;
         }
         let first = segments[0];
@@ -210,6 +265,12 @@ pub async fn validate_committed_vector_segments(
         while let Some((segment, contract)) = contracts.try_next().await? {
             match contract {
                 None => {
+                    if is_padded_rq(segment) {
+                        return Err(Error::invalid_input(format!(
+                            "Padded RQ segment {} has no physical vector index",
+                            segment.uuid
+                        )));
+                    }
                     without_index_file.get_or_insert(segment);
                 }
                 Some(contract) => match &reference {
@@ -236,6 +297,32 @@ pub async fn validate_committed_vector_segments(
             }
         }
     }
+    // Verify each newly published object once, including when several rewrite
+    // sources share its replacement. Legacy comparison below also considers
+    // retained segments, but a rewrite only needs to validate its new files.
+    let inspections = proposed_indices
+        .iter()
+        .filter(|segment| published.contains(&segment.uuid))
+        .filter(|segment| {
+            !locally_built.is_some_and(|built| {
+                segment.uuid == built.uuid
+                    && segment.base_id.is_none()
+                    && segment.index_version == built.index_version
+                    && segment.index_details == built.index_details
+                    && segment.fields == built.fields
+            })
+        })
+        .map(|segment| {
+            async move {
+                crate::index::vector::details::validate_stored_rq_layout(dataset, segment).await
+            }
+            .boxed()
+        })
+        .collect::<Vec<_>>();
+    stream::iter(inspections)
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .try_collect::<Vec<_>>()
+        .await?;
     Ok(())
 }
 
@@ -404,7 +491,7 @@ pub(super) async fn vector_segment_contract(
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(error),
     };
-    if matches!(version, (0, 3) | (2, _)) {
+    if !is_padded_rq(segment) && matches!(version, (0, 3) | (2, _)) {
         let metadata = dataset
             .read_vector_index_metadata(&object_store, &index_file, &file_sizes)
             .await?;

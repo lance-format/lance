@@ -323,8 +323,7 @@ mod tests {
     }
 
     // Power-of-two dimensions use plain FWHT rounds; the others exercise the
-    // truncated FWHT plus Kac path. RaBitQ only accepts dimensions divisible
-    // by 8.
+    // truncated FWHT plus Kac path. The internal rotation width is byte-aligned.
     #[rstest]
     #[case::dim8(8)]
     #[case::dim16(16)]

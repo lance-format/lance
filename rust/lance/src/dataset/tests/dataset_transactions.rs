@@ -5273,6 +5273,370 @@ mod composite {
         })
     }
 
+    fn commit_file_names(
+        dir: &TempStrDir,
+        subdir: &str,
+    ) -> std::collections::BTreeSet<std::ffi::OsString> {
+        match std::fs::read_dir(format!("{dir}/{subdir}")) {
+            Ok(files) => files.map(|entry| entry.unwrap().file_name()).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => panic!("Reading {subdir}: {e}"),
+        }
+    }
+
+    /// Move the centroid tensor before the partition arrays in a builder-written
+    /// RQ root. Protobuf permits this ordering and the global buffer length is
+    /// unchanged, so all the other Lance file bytes stay in place.
+    async fn reorder_staged_ivf(dataset: &Dataset, uuid: Uuid) {
+        use lance_index::{INDEX_FILE_NAME, pb::Ivf, vector::ivf::storage::IVF_METADATA_KEY};
+        use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use prost::Message;
+
+        let path = dataset
+            .indices_dir()
+            .join(uuid.to_string())
+            .join(INDEX_FILE_NAME);
+        let store = &dataset.table_state.object_store;
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
+        let (_, schema, buffers) = lance_table_runtime::commit::read_index_root(&scheduler, &path)
+            .await
+            .unwrap()
+            .unwrap();
+        let buffer = &buffers[schema.metadata[IVF_METADATA_KEY].parse::<usize>().unwrap()];
+        let mut file = store.read_one_all(&path).await.unwrap().to_vec();
+        let ivf_bytes =
+            &mut file[buffer.position as usize..(buffer.position + buffer.size) as usize];
+        let mut ivf = Ivf::decode(&*ivf_bytes).unwrap();
+        let mut reordered = Ivf {
+            centroids_tensor: Some(ivf.centroids_tensor.take().unwrap()),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        ivf.encode(&mut reordered).unwrap();
+        assert_ne!(&*ivf_bytes, reordered.as_slice());
+        ivf_bytes.copy_from_slice(&reordered);
+        store.put(&path, &file).await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::create("create", false)]
+    #[case::composite("composite", false)]
+    #[case::merge_rewrite("merge", false)]
+    #[case::single_remap("remap", false)]
+    #[case::hookless_aligned("aligned", true)]
+    #[case::hookless_reordered_aligned("reordered_aligned", true)]
+    #[case::hookless_reordered_padded("reordered_padded", true)]
+    #[case::hookless_create("create", true)]
+    #[case::hookless_composite("composite", true)]
+    #[case::hookless_merge("merge", true)]
+    #[tokio::test]
+    async fn test_raw_physical_rq_publication(
+        #[case] operation: &str,
+        #[case] hookless: bool,
+        #[values(false, true)] detached: bool,
+    ) {
+        use lance_table::transaction::RewrittenIndex;
+
+        let dir = TempStrDir::default();
+        let dimension = match operation {
+            "aligned" => 32,
+            "reordered_aligned" => 512,
+            "reordered_padded" => 513,
+            _ => 33,
+        };
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values((0..64 * dimension).map(|i| (i % 101) as f32)),
+            dimension,
+        )
+        .unwrap();
+        let batch =
+            RecordBatch::try_from_iter([("vector", Arc::new(vectors) as arrow_array::ArrayRef)])
+                .unwrap();
+        let mut dataset = InsertBuilder::new(dir.as_str())
+            .with_params(&WriteParams {
+                max_rows_per_file: 32,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        // Three centroids extend the reordered message beyond the 4 KiB probe.
+        let partitions = if operation.starts_with("reordered_") {
+            3
+        } else {
+            1
+        };
+        let rq = VectorIndexParams::ivf_rq(partitions, 1, DistanceType::L2);
+        let flat = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+        let mut source_ids = Vec::new();
+        if operation == "merge" || operation == "remap" {
+            let mut sources = Vec::new();
+            if operation == "merge" {
+                for frag in [0, 1] {
+                    let segment = dataset
+                        .create_index_builder(&["vector"], IndexType::Vector, &flat)
+                        .name("shared".into())
+                        .fragments(vec![frag])
+                        .execute_uncommitted()
+                        .await
+                        .unwrap();
+                    sources.push(segment);
+                }
+            } else {
+                sources.push(
+                    dataset
+                        .create_index_builder(&["vector"], IndexType::Vector, &rq)
+                        .name("shared".into())
+                        .execute_uncommitted()
+                        .await
+                        .unwrap(),
+                );
+            }
+            source_ids.extend(sources.iter().map(|s| s.uuid));
+            let txn = Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: sources,
+                    removed_indices: vec![],
+                },
+                None,
+            );
+            dataset = CommitBuilder::new(Arc::new(dataset))
+                .execute(txn)
+                .await
+                .unwrap();
+        }
+
+        let mut staged = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &rq)
+            .name("replacement".into())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let padded = dimension % 8 != 0;
+        let expected_version = if padded { 4 } else { 2 };
+        if operation.starts_with("reordered_") {
+            reorder_staged_ivf(&dataset, staged.uuid).await;
+        }
+        assert_eq!(staged.index_version, expected_version);
+        assert_eq!(staged.declares_rabit_padding(), padded);
+        let replacement_id = staged.uuid;
+        let valid = matches!(operation, "remap" | "aligned" | "reordered_aligned");
+        if !valid {
+            staged.index_version = 2;
+            staged.index_details = Some(Arc::new(
+                prost_types::Any::from_msg(&VectorIndexDetails {
+                    metric_type: VectorMetricType::L2.into(),
+                    compression: Some(Compression::Flat(FlatCompression {})),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ));
+        }
+        let version = dataset.version_id();
+        let transaction = match operation {
+            "create" | "aligned" | "reordered_aligned" | "reordered_padded" => Transaction::new(
+                version,
+                Operation::CreateIndex {
+                    new_indices: vec![staged],
+                    removed_indices: vec![],
+                },
+                None,
+            ),
+            "composite" => composite_txn(version, vec![add_built_segment(staged)]),
+            "merge" | "remap" => Transaction::new(
+                version,
+                Operation::Rewrite {
+                    groups: vec![],
+                    rewritten_indices: source_ids
+                        .iter()
+                        .map(|id| RewrittenIndex {
+                            old_id: *id,
+                            new_id: replacement_id,
+                            new_index_version: staged.index_version as u32,
+                            new_index_details: staged.index_details.as_deref().unwrap().clone(),
+                            new_index_files: staged.files.clone(),
+                        })
+                        .collect(),
+                    frag_reuse_index: None,
+                },
+                None,
+            ),
+            _ => unreachable!(),
+        };
+        let transactions = commit_file_names(&dir, "_transactions");
+        let manifests = commit_file_names(&dir, "_versions");
+        let result = if hookless {
+            lance_table_runtime::CommitBuilder::new(dir.as_str())
+                .with_detached(detached)
+                .with_experimental_composite_operations(operation == "composite")
+                .execute(transaction)
+                .await
+                .map(|table| Dataset::from_committed_table(table, dataset.session.clone()))
+        } else {
+            CommitBuilder::new(Arc::new(dataset))
+                .with_detached(detached)
+                .with_experimental_composite_operations(operation == "composite")
+                .execute(transaction)
+                .await
+        };
+        if valid {
+            let ds = result.unwrap();
+            let indices = load_all_indices(&ds).await.unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices[0].uuid, replacement_id);
+            assert_eq!(indices[0].index_version, expected_version);
+            assert_eq!(indices[0].declares_rabit_padding(), padded);
+            if operation == "reordered_aligned" {
+                assert_eq!(
+                    ds.ivf_partition_shape(&replacement_id).await.unwrap(),
+                    (partitions, 512)
+                );
+            }
+            return;
+        }
+        let error = result.expect_err("a padded RQ file cannot publish as v2 Flat");
+        assert!(
+            error.to_string().to_ascii_lowercase().contains("pad")
+                || (hookless && error.to_string().contains("commit index hook")),
+            "{error}"
+        );
+        assert_eq!(commit_file_names(&dir, "_transactions"), transactions);
+        assert_eq!(commit_file_names(&dir, "_versions"), manifests);
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.version_id(), version);
+        let mut retained: Vec<_> = load_all_indices(&reopened)
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.uuid)
+            .collect();
+        retained.sort_unstable();
+        source_ids.sort_unstable();
+        assert_eq!(retained, source_ids);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_raw_padded_rq_validates_key_before_publication(
+        #[values(false, true)] composite: bool,
+        #[values(false, true)] detached: bool,
+    ) {
+        use lance_index::pb::vector_index_details::RabitQuantization;
+
+        let dir = TempStrDir::default();
+        let vector = DataType::new_fixed_size_list(DataType::Float32, 9, true);
+        let binary = DataType::new_fixed_size_list(DataType::UInt8, 9, true);
+        let multi = DataType::new_list(vector.clone(), true);
+        let data = RecordBatch::try_from_iter([
+            (
+                "scalar",
+                Arc::new(Int32Array::from(vec![42])) as arrow_array::ArrayRef,
+            ),
+            ("vector", arrow_array::new_null_array(&vector, 1)),
+            ("binary", arrow_array::new_null_array(&binary, 1)),
+            ("multi", arrow_array::new_null_array(&multi, 1)),
+        ])
+        .unwrap();
+        let dataset = InsertBuilder::new(dir.as_str())
+            .execute(vec![data])
+            .await
+            .unwrap();
+        let version = dataset.version_id();
+        let transactions = commit_file_names(&dir, "_transactions");
+        let manifests = commit_file_names(&dir, "_versions");
+
+        for (keys, metric, mismatch) in [
+            (
+                &["scalar"][..],
+                VectorMetricType::L2,
+                "requires a floating-point vector field",
+            ),
+            (
+                &["binary"][..],
+                VectorMetricType::L2,
+                "requires a floating-point vector field",
+            ),
+            (
+                &["vector", "scalar"][..],
+                VectorMetricType::L2,
+                "exactly one existing field",
+            ),
+            (
+                &["multi"][..],
+                VectorMetricType::Dot,
+                "requires cosine distance",
+            ),
+            // These valid declarations proceed to the physical-file check.
+            (
+                &["multi"][..],
+                VectorMetricType::Cosine,
+                "has no physical vector index",
+            ),
+            (
+                &["vector"][..],
+                VectorMetricType::Dot,
+                "has no physical vector index",
+            ),
+        ] {
+            let details = VectorIndexDetails {
+                metric_type: metric.into(),
+                compression: Some(Compression::Rq(RabitQuantization {
+                    num_bits: 1,
+                    zero_pad: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let segment = IndexMetadata {
+                uuid: Uuid::new_v4(),
+                fields: keys
+                    .iter()
+                    .map(|column| dataset.schema().field_id(column).unwrap())
+                    .collect(),
+                covering_fields: Vec::new(),
+                name: "rq".into(),
+                dataset_version: version,
+                fragment_bitmap: Some([0].into_iter().collect()),
+                index_details: Some(Arc::new(prost_types::Any::from_msg(&details).unwrap())),
+                index_version: 4,
+                created_at: None,
+                base_id: None,
+                files: Some(Vec::new()),
+                clustering_id: None,
+                metadata: Default::default(),
+            };
+            let transaction = if composite {
+                composite_txn(version, vec![add_built_segment(segment)])
+            } else {
+                Transaction::new(
+                    version,
+                    Operation::CreateIndex {
+                        new_indices: vec![segment],
+                        removed_indices: Vec::new(),
+                    },
+                    None,
+                )
+            };
+            let error = CommitBuilder::new(Arc::new(dataset.clone()))
+                .with_experimental_composite_operations(composite)
+                .with_detached(detached)
+                .execute(transaction)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains(mismatch),
+                "{keys:?} {metric:?}: {error}"
+            );
+            assert_eq!(commit_file_names(&dir, "_transactions"), transactions);
+            assert_eq!(commit_file_names(&dir, "_versions"), manifests);
+        }
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(latest.version_id(), version);
+        assert!(load_all_indices(&latest).await.unwrap().is_empty());
+    }
+
     /// Two segments under one name keyed on different columns would have the
     /// query path union values from the wrong column.
     #[tokio::test]

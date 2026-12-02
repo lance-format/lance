@@ -28,7 +28,7 @@ use crate::{Dataset, Result};
 use super::{IndexRemapper, IndexRemapperOptions};
 
 pub(super) struct LanceCompactionHooks<'a> {
-    commit: Arc<LanceCommitHook>,
+    commit: Arc<LanceCommitHook<'static>>,
     write_seeds: Arc<LanceWriteSeedHook>,
     remapper: Option<&'a dyn IndexRemapperOptions>,
 }

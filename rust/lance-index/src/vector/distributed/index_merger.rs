@@ -31,6 +31,7 @@ use crate::vector::bq::transform::{
 use crate::vector::bq::validate_rq_num_bits;
 use crate::vector::flat::index::FlatMetadata;
 use crate::vector::ivf::storage::{IVF_METADATA_KEY, IvfModel as IvfStorageModel};
+use crate::vector::pca::PCA_METADATA_KEY;
 use crate::vector::pq::storage::{PQ_METADATA_KEY, ProductQuantizationMetadata, transpose};
 use crate::vector::quantizer::QuantizerMetadata;
 use crate::vector::sq::storage::{SQ_METADATA_KEY, ScalarQuantizationMetadata};
@@ -877,8 +878,7 @@ pub async fn merge_partial_vector_auxiliary_files(
     target_dir: &object_store::path::Path,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
-    merge_partial_vector_auxiliary_files_inner(object_store, aux_paths, target_dir, None, progress)
-        .await
+    merge_vector_auxiliary_files(object_store, aux_paths, target_dir, None, None, progress).await
 }
 
 /// Merge auxiliary files while retaining only rows owned by each source segment.
@@ -889,35 +889,96 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
     row_filters: &[OldIndexDataFilter],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
-    if aux_paths.len() != row_filters.len() {
-        return Err(Error::invalid_input(format!(
-            "Expected one row filter per auxiliary file, got {} files and {} filters",
-            aux_paths.len(),
-            row_filters.len()
-        )));
-    }
-    merge_partial_vector_auxiliary_files_inner(
+    merge_vector_auxiliary_files(
         object_store,
         aux_paths,
         target_dir,
         Some(row_filters),
+        None,
         progress,
     )
     .await
 }
 
-async fn merge_partial_vector_auxiliary_files_inner(
+/// Check the declarations of the whole group before an output writer can open.
+fn padded_rq_declarations(
+    segments: &[lance_table::format::IndexMetadata],
+) -> Result<Option<Vec<pb::VectorIndexDetails>>> {
+    let Some(first) = segments.first() else {
+        return Ok(None);
+    };
+    if segments
+        .iter()
+        .any(|segment| segment.index_version != first.index_version)
+    {
+        return Err(Error::index(
+            "Cannot merge vector shards with different index versions",
+        ));
+    }
+    let version = first.index_version;
+    if version < crate::vector::bq::PADDED_RQ_INDEX_VERSION as i32 {
+        if segments
+            .iter()
+            .any(lance_table::format::IndexMetadata::has_unversioned_rabit_padding)
+        {
+            return Err(Error::index(
+                "RQ shard zero-padding requires index version 4",
+            ));
+        }
+        return Ok(None);
+    }
+    if version != crate::vector::bq::PADDED_RQ_INDEX_VERSION as i32 {
+        return Err(Error::index(format!(
+            "Unsupported vector shard version {version}"
+        )));
+    }
+    let mut declarations = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let declaration = segment
+            .index_details
+            .as_deref()
+            .and_then(crate::vector::bq::decode_padded_rq_details)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "Cannot merge v4 vector shard {} without a padded RQ declaration",
+                    segment.uuid
+                ))
+            })?;
+        declarations.push(declaration);
+    }
+    Ok(Some(declarations))
+}
+
+/// Merge auxiliary files and verify any supplied segment declarations against each physical shard.
+pub async fn merge_vector_auxiliary_files(
     object_store: &lance_io::object_store::ObjectStore,
     aux_paths: &[object_store::path::Path],
     target_dir: &object_store::path::Path,
     row_filters: Option<&[OldIndexDataFilter]>,
+    segments: Option<&[lance_table::format::IndexMetadata]>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
+    if let Some(filters) = row_filters
+        && aux_paths.len() != filters.len()
+    {
+        return Err(Error::invalid_input(format!(
+            "Expected one row filter per auxiliary file, got {} files and {} filters",
+            aux_paths.len(),
+            filters.len()
+        )));
+    }
+    if segments.is_some_and(|segments| segments.len() != aux_paths.len()) {
+        return Err(Error::invalid_input(
+            "Expected one index declaration per auxiliary shard",
+        ));
+    }
     if aux_paths.is_empty() {
         return Err(Error::index(
             "No partial auxiliary files were selected for merge".to_string(),
         ));
     }
+
+    let padded_declarations = padded_rq_declarations(segments.unwrap_or_default())?;
 
     // Prepare IVF model and storage metadata aggregation
     let mut distance_type: Option<DistanceType> = None;
@@ -1044,12 +1105,65 @@ async fn merge_partial_vector_auxiliary_files_inner(
         let nlist = lengths.len();
 
         let mut current_centroids = ivf_centroids_from_proto(&pb_ivf)?;
-        if current_centroids.is_none() {
-            if !idx_reader_checked {
-                idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+        let is_rq = matches!(
+            detected_index_type,
+            Some(SupportedIvfIndexType::IvfRq | SupportedIvfIndexType::IvfHnswRq)
+        );
+        if !idx_reader_checked && (is_rq || current_centroids.is_none()) {
+            idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+        }
+        let padded = padded_declarations.as_ref().map(|decls| &decls[idx]);
+        if let Some(declared) = padded {
+            let root = idx_reader
+                .as_ref()
+                .and_then(|reader| reader.schema().metadata.get(INDEX_METADATA_SCHEMA_KEY))
+                .ok_or_else(|| {
+                    Error::index("Padded RQ shard is missing its physical index metadata")
+                })?;
+            let root: IndexMetaSchema = serde_json::from_str(root)?;
+            let kind = if declared.hnsw_index_config.is_some() {
+                SupportedIvfIndexType::IvfHnswRq
+            } else {
+                SupportedIvfIndexType::IvfRq
+            };
+            let metric = DistanceType::try_from(root.distance_type.as_str())?;
+            if detected_index_type != Some(kind)
+                || root.index_type != kind.as_str()
+                || metric != dt
+                || !matches!(
+                    metric,
+                    DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot
+                )
+                || pb::VectorMetricType::from(metric) as i32 != declared.metric_type
+            {
+                return Err(Error::index(
+                    "Padded RQ declaration differs from the shard index type or metric",
+                ));
             }
-            if let Some(idx_reader) = idx_reader.as_ref()
-                && let Some(index_ivf) = try_read_ivf_proto(idx_reader).await?
+        }
+        if let Some(root) = idx_reader.as_ref() {
+            // Rewriting index.idx would discard its projection matrix and mean.
+            if is_rq && root.schema().metadata.contains_key(PCA_METADATA_KEY) {
+                return Err(Error::not_supported(format!(
+                    "Distributed RQ merge does not support PCA in source shard {idx} ({idx_path})"
+                )));
+            }
+            if padded.is_some() {
+                let ivf = try_read_ivf_proto(root)
+                    .await?
+                    .ok_or_else(|| Error::index("Padded RQ shard has no IVF model"))?;
+                let root_centroids = ivf_centroids_from_proto(&ivf)?
+                    .ok_or_else(|| Error::index("Padded RQ shard has no IVF centroids"))?;
+                if let Some(aux_centroids) = current_centroids.as_ref() {
+                    ensure_fixed_size_list_compatible(
+                        "RQ root and auxiliary centroids",
+                        &root_centroids,
+                        aux_centroids,
+                    )?;
+                }
+                current_centroids = Some(root_centroids);
+            } else if current_centroids.is_none()
+                && let Some(index_ivf) = try_read_ivf_proto(root).await?
             {
                 current_centroids = ivf_centroids_from_proto(&index_ivf)?;
             }
@@ -1208,17 +1322,35 @@ async fn merge_partial_vector_auxiliary_files_inner(
                     )));
                 }
 
-                let d0 = rq_meta_parsed.rotated_dim();
-                if d0 == 0 {
+                rq_meta_parsed.validate_dimensions()?;
+                let rotated_dim = rq_meta_parsed.rotated_dim();
+                if let Some(input_dim) = dim
+                    && input_dim.next_multiple_of(8) != rotated_dim
+                {
+                    return Err(Error::index(format!(
+                        "RQ rotation width {rotated_dim} does not match IVF centroid width {input_dim}"
+                    )));
+                }
+                if segments.is_some() && dim.is_none_or(|d| (d != rotated_dim) != padded.is_some())
+                {
                     return Err(Error::index(
-                        "Invalid RQ metadata: rotated dimension is zero".to_string(),
+                        "RQ shard padding declaration does not match its IVF centroid width",
                     ));
                 }
-                dim.get_or_insert(d0);
-                if let Some(dprev) = dim
-                    && dprev != d0
-                {
-                    return Err(Error::index("Dimension mismatch across shards".to_string()));
+                if let Some(declared) = padded {
+                    let params = crate::vector::bq::RQBuildParams::with_rotation_type(
+                        rq_meta_parsed.num_bits,
+                        rq_meta_parsed.rotation_type,
+                    );
+                    let mut physical = pb::vector_index_details::RabitQuantization::from(&params);
+                    physical.zero_pad = true;
+                    if declared.compression
+                        != Some(pb::vector_index_details::Compression::Rq(physical))
+                    {
+                        return Err(Error::index(
+                            "Padded RQ declaration differs from the shard bit width or rotation",
+                        ));
+                    }
                 }
                 if let Some(existing_rq) = rq_meta.as_ref() {
                     let mismatches = rq_shard_mismatches(existing_rq, &rq_meta_parsed);
@@ -1253,14 +1385,8 @@ async fn merge_partial_vector_auxiliary_files_inner(
                             "Distributed RQ merge: source shard {idx} has a different rotation matrix than the first shard; {RQ_SHARED_ROTATION_HINT}"
                         )));
                     }
-                }
-                if rq_meta.is_none() {
-                    rq_meta = Some(rq_meta_parsed.clone());
-                }
-                if v2w_opt.is_none() {
-                    let w =
-                        init_writer_for_rq(object_store, &aux_out, dt, &rq_meta_parsed, fv).await?;
-                    v2w_opt = Some(w);
+                } else {
+                    rq_meta = Some(rq_meta_parsed);
                 }
             }
             SupportedIvfIndexType::IvfPq => {
@@ -1610,6 +1736,12 @@ async fn merge_partial_vector_auxiliary_files_inner(
 
     // Write rows grouped by partition across all shards to ensure contiguous ranges per partition
 
+    // Check every shard's geometry and pre-transform before creating RQ output.
+    if let Some(rq) = &rq_meta {
+        let dt = distance_type.ok_or_else(|| Error::index("Missing RQ distance type"))?;
+        let fv = format_version.unwrap_or(ConcreteFileVersion::V2_0);
+        v2w_opt = Some(init_writer_for_rq(object_store, &aux_out, dt, rq, fv).await?);
+    }
     if v2w_opt.is_none() {
         return Err(Error::index(
             "Failed to initialize unified writer".to_string(),
@@ -1816,6 +1948,7 @@ mod tests {
     use crate::vector::bq::RQRotationType;
     use crate::vector::bq::storage::{RABIT_BLOCKED_EX_CODE_COLUMN, RabitQueryEstimator};
     use crate::vector::bq::transform::{EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN};
+    use crate::vector::pca::{PcaModel, PcaParams, encode_pca_model};
     lance_testing::define_stage_event_progress!(
         RecordingProgress,
         IndexBuildProgress,
@@ -2983,8 +3116,121 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::missing_marker(
+        false,
+        1,
+        false,
+        DistanceType::L2,
+        false,
+        Some("without a padded RQ declaration")
+    )]
+    #[case::wrong_bits(true, 3, false, DistanceType::L2, false, Some("bit width or rotation"))]
+    #[case::wrong_rotation(true, 1, true, DistanceType::L2, false, Some("bit width or rotation"))]
+    #[case::wrong_metric(true, 1, false, DistanceType::Dot, false, Some("index type or metric"))]
+    #[case::wrong_subindex(true, 1, false, DistanceType::L2, true, Some("index type or metric"))]
+    #[case::valid(true, 1, false, DistanceType::L2, false, None)]
     #[tokio::test]
-    async fn test_merge_ivf_rq_success() {
+    async fn test_merge_padded_rq_manifest(
+        #[case] zero_pad: bool,
+        #[case] bits: u32,
+        #[case] matrix: bool,
+        #[case] metric: DistanceType,
+        #[case] hnsw: bool,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let store = ObjectStore::memory();
+        let input = Path::from("source");
+        let aux = input.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        let target = Path::from("output");
+        let physical = RabitQuantizationMetadata {
+            rotation_type: RQRotationType::Fast,
+            fast_rotation_signs: Some(vec![0xaa; 5]),
+            code_dim: 40,
+            num_bits: 1,
+            packed: false,
+            rotate_mat: None,
+            rotate_mat_position: None,
+            query_estimator: RabitQueryEstimator::RawQuery,
+        };
+        write_rq_partial_aux(&store, &aux, &physical, &[2], 0, DistanceType::L2)
+            .await
+            .unwrap();
+        let mut root = versions::create_writer(
+            ConcreteFileVersion::V2_1,
+            store
+                .create(&input.join(crate::INDEX_FILE_NAME))
+                .await
+                .unwrap(),
+            LanceSchema::try_from(&ArrowSchema::new(vec![(*ROW_ID_FIELD).clone()])).unwrap(),
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        let centroid =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 33]), 33).unwrap();
+        let mut model = IvfStorageModel::new(centroid, None);
+        model.add_partition(2);
+        write_unified_ivf_and_index_metadata(
+            &mut root,
+            &model,
+            DistanceType::L2,
+            SupportedIvfIndexType::IvfRq,
+        )
+        .await
+        .unwrap();
+        root.finish().await.unwrap();
+
+        let details = pb::VectorIndexDetails {
+            metric_type: pb::VectorMetricType::from(metric) as i32,
+            compression: Some(pb::vector_index_details::Compression::Rq(
+                pb::vector_index_details::RabitQuantization {
+                    zero_pad,
+                    num_bits: bits,
+                    rotation_type: if matrix {
+                        pb::vector_index_details::rabit_quantization::RotationType::Matrix
+                    } else {
+                        pb::vector_index_details::rabit_quantization::RotationType::Fast
+                    } as i32,
+                },
+            )),
+            hnsw_index_config: hnsw.then(Default::default),
+            ..Default::default()
+        };
+        let segment =
+            lance_table::format::IndexMetadata::try_from(lance_table::format::pb::IndexMetadata {
+                uuid: Some((&uuid::Uuid::new_v4()).into()),
+                fields: vec![0],
+                name: "vectors".into(),
+                index_version: Some(4),
+                index_details: Some(prost_types::Any::from_msg(&details).unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        let result = merge_vector_auxiliary_files(
+            &store,
+            &[aux],
+            &target,
+            None,
+            Some(&[segment]),
+            crate::progress::noop_progress(),
+        )
+        .await;
+        let output = target.join(INDEX_AUXILIARY_FILE_NAME);
+        if let Some(expected) = expected_error {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!store.exists(&output).await.unwrap());
+        } else {
+            result.unwrap();
+            assert!(store.exists(&output).await.unwrap());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::later_shard_uses_pca(true)]
+    #[tokio::test]
+    async fn test_merge_ivf_rq(#[case] pca_on_second_shard: bool) {
         let object_store = ObjectStore::memory();
         let index_dir = Path::from("index/uuid_rq");
 
@@ -3028,16 +3274,45 @@ mod tests {
         .await
         .unwrap();
 
-        merge_partial_vector_auxiliary_files(
+        if pca_on_second_shard {
+            let path = partial1.join(crate::INDEX_FILE_NAME);
+            let mut writer = versions::create_writer(
+                ConcreteFileVersion::V2_1,
+                object_store.create(&path).await.unwrap(),
+                LanceSchema::try_from(&ArrowSchema::new(vec![(*ROW_ID_FIELD).clone()])).unwrap(),
+                V2WriterOptions::default(),
+            )
+            .unwrap();
+            let training = FixedSizeListArray::try_new_from_values(
+                Float32Array::from_iter_values((0..34 * 17).map(|i| ((i * 31 % 97) as f32).sin())),
+                17,
+            )
+            .unwrap();
+            let pca = PcaModel::train(&training, &PcaParams::new(16)).unwrap();
+            let pos = writer
+                .add_global_buffer(Bytes::from(encode_pca_model(&pca).unwrap()))
+                .await
+                .unwrap();
+            writer.add_schema_metadata(PCA_METADATA_KEY, pos.to_string());
+            writer.finish().await.unwrap();
+        }
+
+        let result = merge_partial_vector_auxiliary_files(
             &object_store,
             &[aux0.clone(), aux1.clone()],
             &index_dir,
             crate::progress::noop_progress(),
         )
-        .await
-        .unwrap();
-
+        .await;
         let aux_out = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        if pca_on_second_shard {
+            let err = result.expect_err("a merge must not discard the PCA model");
+            assert!(matches!(err, Error::NotSupported { .. }));
+            assert!(err.to_string().contains("PCA in source shard 1"), "{err}");
+            assert!(!object_store.exists(&aux_out).await.unwrap());
+            return;
+        }
+        result.unwrap();
         assert!(object_store.exists(&aux_out).await.unwrap());
 
         let sched = ScanScheduler::new(

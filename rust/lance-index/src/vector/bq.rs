@@ -37,6 +37,8 @@ pub mod storage;
 pub mod transform;
 mod walk;
 
+pub use lance_table::format::PADDED_RQ_INDEX_VERSION;
+
 pub const RABIT_MIN_NUM_BITS: u8 = 1;
 pub const RABIT_MAX_NUM_BITS: u8 = 9;
 pub const RABIT_BINARY_NUM_BITS: u8 = 1;
@@ -136,6 +138,59 @@ pub struct RQBuildParams {
     pub rotation: Option<RabitQuantizationMetadata>,
 }
 
+/// Transient SDK model. The index itself obtains its input width from the IVF centroids.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RabitRotationModel {
+    #[serde(flatten)]
+    pub rotation: RabitQuantizationMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_dim: Option<u32>,
+}
+
+impl RabitRotationModel {
+    pub fn new(rotation: RabitQuantizationMetadata, input_dim: u32) -> Self {
+        let input_dim = (input_dim as usize != rotation.rotated_dim()).then_some(input_dim);
+        Self {
+            rotation,
+            input_dim,
+        }
+    }
+
+    /// Return the requested width after checking its relation to the stored rotation.
+    pub fn input_dim(&self) -> Result<usize> {
+        let width = self
+            .input_dim
+            .map_or_else(|| self.rotation.rotated_dim(), |d| d as usize);
+        validate_rq_dimension(width)?;
+        if width.next_multiple_of(8) != self.rotation.rotated_dim() {
+            return Err(Error::invalid_input(
+                "RQ model input width does not match its rotation",
+            ));
+        }
+        Ok(width)
+    }
+}
+
+/// Check the logical width of a shared SDK rotation against the indexed vector column.
+pub fn validate_rq_model_input_dim(model_dim: usize, vector_dim: usize) -> Result<()> {
+    if model_dim != vector_dim {
+        return Err(Error::invalid_input(format!(
+            "rabitq_model dimension={model_dim} does not match vector dimension={vector_dim}"
+        )));
+    }
+    Ok(())
+}
+
+/// Check that the input and byte-aligned rotation widths fit an Arrow FixedSizeList.
+pub fn validate_rq_dimension(dim: usize) -> Result<()> {
+    if dim == 0 || dim.div_ceil(8) > i32::MAX as usize / 8 {
+        return Err(Error::invalid_input(format!(
+            "IVF_RQ dimension must be positive and fit an Arrow list after padding, got {dim}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_rq_num_bits(num_bits: u8) -> Result<()> {
     if !(RABIT_MIN_NUM_BITS..=RABIT_MAX_NUM_BITS).contains(&num_bits) {
         return Err(Error::invalid_input(format!(
@@ -148,6 +203,31 @@ pub fn validate_rq_num_bits(num_bits: u8) -> Result<()> {
 
 pub fn validate_supported_rq_num_bits(num_bits: u8) -> Result<()> {
     validate_rq_num_bits(num_bits)
+}
+
+/// Decode the canonical padding-only RQ declaration supported by this reader.
+pub fn decode_padded_rq_details(
+    details: &prost_types::Any,
+) -> Option<crate::pb::VectorIndexDetails> {
+    use crate::pb::vector_index_details::{Compression, rabit_quantization};
+    use crate::pb::{VectorIndexDetails, VectorMetricType};
+
+    let vector = details.to_msg::<VectorIndexDetails>().ok()?;
+    let Some(Compression::Rq(rq)) = &vector.compression else {
+        return None;
+    };
+    let metric = VectorMetricType::try_from(vector.metric_type).ok()?;
+    if !rq.zero_pad
+        || !matches!(
+            metric,
+            VectorMetricType::L2 | VectorMetricType::Cosine | VectorMetricType::Dot
+        )
+    {
+        return None;
+    }
+    validate_supported_rq_num_bits(u8::try_from(rq.num_bits).ok()?).ok()?;
+    rabit_quantization::RotationType::try_from(rq.rotation_type).ok()?;
+    Some(vector)
 }
 
 pub fn rabit_ex_bits(num_bits: u8) -> Result<u8> {
@@ -191,6 +271,7 @@ impl From<&RQBuildParams> for RabitQuantization {
     fn from(value: &RQBuildParams) -> Self {
         use crate::pb::vector_index_details::rabit_quantization::RotationType;
         Self {
+            zero_pad: false,
             num_bits: value.num_bits as u32,
             rotation_type: match value.rotation_type {
                 RQRotationType::Fast => RotationType::Fast as i32,

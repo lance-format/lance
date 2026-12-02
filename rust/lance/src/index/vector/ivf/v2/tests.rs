@@ -3338,8 +3338,10 @@ enum IncomingDetails {
     /// A scalar index's details, which a search does not consult once it has
     /// picked the index by name.
     Scalar,
-    /// A version newer than this build reads, which a newer build merges.
+    /// An opaque version beside a segment whose identifier domain is known.
     Newer,
+    /// Both segments declare the same future format, but their files disagree.
+    SameNewerDeclaration,
 }
 
 #[rstest]
@@ -3387,9 +3389,21 @@ enum IncomingDetails {
     false,
     "Dot"
 )]
-#[case::newer_version(
-    VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
+#[case::unknown_row_domain(
+    VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::L2),
     IncomingDetails::Newer,
+    false,
+    "cannot verify a common row-ID domain"
+)]
+#[case::detached_unknown_row_domain(
+    VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::L2),
+    IncomingDetails::Newer,
+    true,
+    "cannot verify a common row-ID domain"
+)]
+#[case::newer_version_metric(
+    VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
+    IncomingDetails::SameNewerDeclaration,
     false,
     "Dot"
 )]
@@ -3412,12 +3426,17 @@ async fn test_raw_index_commit_rejects_incompatible_vector_segment(
 
     let fragments = dataset.get_fragments();
     assert!(fragments.len() >= 2);
-    let l2_segment = build_ivf_flat_segment(
+    let mut l2_segment = build_ivf_flat_segment(
         &mut dataset,
         DistanceType::L2,
         vec![fragments[0].id() as u32],
     )
     .await;
+    let retained_is_opaque = matches!(incoming_details, IncomingDetails::SameNewerDeclaration);
+    if retained_is_opaque {
+        l2_segment.index_version = i32::MAX;
+    }
+    let retained_details = l2_segment.index_details.clone();
     let mut dataset =
         commit_raw_index_segments(&dataset, vec![("shared", l2_segment)], vec![], false)
             .await
@@ -3443,6 +3462,10 @@ async fn test_raw_index_commit_rejects_incompatible_vector_segment(
                     .unwrap(),
             ));
             incoming.index_version = 0;
+        }
+        IncomingDetails::SameNewerDeclaration => {
+            incoming.index_version = i32::MAX;
+            incoming.index_details = retained_details;
         }
         IncomingDetails::Newer => {
             incoming.index_version = i32::MAX;
@@ -3481,7 +3504,7 @@ async fn test_raw_index_commit_rejects_incompatible_vector_segment(
     assert_eq!(latest.manifest.version, version_before);
     assert_eq!(
         latest.load_indices_by_name("shared").await.unwrap().len(),
-        1
+        usize::from(!retained_is_opaque)
     );
 }
 
@@ -4039,9 +4062,8 @@ enum MixedIndexCommit {
     AddUnderAnotherName,
 }
 
-/// Loading infers one set of details for every segment of a name and the
-/// next commit saves it, so the details of a mixed index cannot tell its
-/// segments apart. The commit reads each segment's index file.
+/// Older writers could leave details blank or save one segment's inferred
+/// details for the entire index. Raw commits must inspect the physical segments.
 #[rstest]
 #[case::adding_to_a_mixed_index(MixedIndexCommit::Add(1))]
 #[case::adding_the_first_listed_metric(MixedIndexCommit::Add(0))]
@@ -4067,8 +4089,18 @@ async fn test_raw_index_commit_reads_each_segment_of_a_mixed_index(
         mixed.push(segment);
     }
     let last_uuid = mixed[1].uuid;
+    let legacy_details = matches!(commit, MixedIndexCommit::AddAfterACommit);
+    if legacy_details {
+        let representative =
+            crate::index::vector::details::infer_vector_index_details(&dataset, &mixed[1])
+                .await
+                .unwrap();
+        for segment in &mut mixed {
+            segment.index_details = Some(Arc::new(representative.clone()));
+        }
+    }
     crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, mixed).await;
-    if matches!(commit, MixedIndexCommit::AddAfterACommit) {
+    if legacy_details {
         dataset.delete("false").await.unwrap();
         let saved = lance_table::io::manifest::read_manifest_indexes(
             &dataset.table_state.object_store,
@@ -4086,7 +4118,18 @@ async fn test_raw_index_commit_reads_each_segment_of_a_mixed_index(
     }
     let loaded = dataset.load_indices_by_name("shared").await.unwrap();
     assert_eq!(loaded.len(), 2);
-    assert_eq!(loaded[0].index_details, loaded[1].index_details);
+    for segment in &loaded {
+        let expected = if legacy_details || segment.uuid == last_uuid {
+            DistanceType::L2
+        } else {
+            DistanceType::Dot
+        };
+        let params = crate::index::vector::details::vector_params_from_details(
+            segment.index_details.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(params.metric_type, expected);
+    }
 
     let (name, metric, removed) = match commit {
         MixedIndexCommit::Add(position) => ("shared", listed[position], vec![]),
@@ -4469,6 +4512,71 @@ async fn test_vector_segment_contract_read_from_file_metadata(
     assert_eq!(read, VectorQueryContract::of_index(opened.as_ref()));
     assert_eq!(opened.index_type(), index_type);
     assert_eq!(opened.metric_type(), params.metric_type);
+}
+
+#[tokio::test]
+async fn test_rq_padding_declaration_on_staged_and_cached_open() {
+    use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
+
+    let mut dataset = write_small_vector_dataset("memory://").await;
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(2),
+        RQBuildParams::default(),
+    );
+    let aligned = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &params)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let mut false_claim = aligned.clone();
+    false_claim.index_version = lance_table::format::PADDED_RQ_INDEX_VERSION as i32;
+    assert!(!crate::index::segment::index_is_usable(&false_claim));
+    let mut details = aligned
+        .index_details
+        .as_ref()
+        .unwrap()
+        .to_msg::<VectorIndexDetails>()
+        .unwrap();
+    let Some(Compression::Rq(rq)) = &mut details.compression else {
+        panic!("expected RQ");
+    };
+    rq.zero_pad = true;
+    false_claim.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
+    assert!(crate::index::segment::index_is_usable(&false_claim));
+    for cached in [false, true] {
+        if cached {
+            vector_segment_contract(&dataset, &aligned).await.unwrap();
+            dataset
+                .open_vector_index_from_metadata_with_plan(
+                    "vector",
+                    &aligned,
+                    Some(&crate::index::frag_reuse::SegmentRemappingPlan::Identity),
+                    crate::index::frag_reuse::OpenPurpose::Maintenance,
+                    &NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+        }
+        let error = vector_segment_contract(&dataset, &false_claim)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("physical centroid width"),
+            "{error}"
+        );
+    }
+    let error = crate::index::vector::ivf::merge_segments(&dataset, vec![false_claim.clone()])
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("physical centroid width"),
+        "{error}"
+    );
+    false_claim.index_version = aligned.index_version;
+    assert!(!crate::index::segment::index_is_usable(&false_claim));
+    false_claim.index_version = lance_table::format::PADDED_RQ_INDEX_VERSION as i32 + 1;
+    assert!(!crate::index::segment::index_is_usable(&false_claim));
 }
 
 #[tokio::test]

@@ -1760,15 +1760,26 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     }
 
     fn use_query_residual(
+        reader: &FileReader,
+        ivf: &IvfModel,
         storage: &IvfQuantizationStorage<Q>,
         distance_type: DistanceType,
-    ) -> bool {
-        if Q::quantization_type() == QuantizationType::Rabit
-            && let Ok(Quantizer::Rabit(rq)) = storage.quantizer()
-        {
-            return rq.metadata_ref().query_estimator == RabitQueryEstimator::ResidualQuery;
+    ) -> Result<bool> {
+        if Q::quantization_type() == QuantizationType::Rabit {
+            if reader
+                .schema()
+                .metadata
+                .contains_key(lance_index::vector::pca::PCA_METADATA_KEY)
+            {
+                return Err(Error::index(
+                    "Reading IVF_RQ with a PCA projection is unsupported",
+                ));
+            }
+            let rq = RabitQuantizer::try_from(storage.quantizer()?)?;
+            crate::index::vector::details::uses_rq_padding(ivf.dimension(), rq.code_dim())?;
+            return Ok(rq.metadata_ref().query_estimator == RabitQueryEstimator::ResidualQuery);
         }
-        Q::use_residual(distance_type)
+        Ok(Q::use_residual(distance_type))
     }
 
     fn build_rq_search_cache(
@@ -2022,11 +2033,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             return QueryScratchCapacity::default();
         }
 
-        let dim = ivf.dimension();
         let max_partition_len = ivf.lengths.iter().copied().max().unwrap_or_default() as usize;
-        let num_bits = match storage.quantizer() {
-            Ok(Quantizer::Rabit(rq)) => rq.metadata_ref().num_bits,
-            _ => 9,
+        let (dim, num_bits) = match storage.quantizer() {
+            Ok(Quantizer::Rabit(rq)) => (rq.code_dim(), rq.metadata_ref().num_bits),
+            _ => (ivf.dimension().next_multiple_of(8), 9),
         };
 
         rabit_query_scratch_capacity(dim, max_partition_len, num_bits)
@@ -2226,7 +2236,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .await;
 
         let scratch_pool = Arc::new(Self::query_scratch_pool(&ivf, &storage));
-        let use_query_residual = Self::use_query_residual(&storage, distance_type);
+        let use_query_residual =
+            Self::use_query_residual(&index_reader, &ivf, &storage, distance_type)?;
         let use_residual_scratch = Self::use_residual_scratch(&ivf, use_query_residual);
         let rq_search_cache = Self::build_rq_search_cache(&ivf, &storage)?;
 
@@ -2295,7 +2306,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     ) -> Result<Self> {
         let storage = storage.with_origin_latency(origin_latency);
         let scratch_pool = Arc::new(Self::query_scratch_pool(&ivf, &storage));
-        let use_query_residual = Self::use_query_residual(&storage, distance_type);
+        let use_query_residual = Self::use_query_residual(&reader, &ivf, &storage, distance_type)?;
         let use_residual_scratch = Self::use_residual_scratch(&ivf, use_query_residual);
         let read_projection = Self::read_projection(&reader)?;
         Ok(Self {

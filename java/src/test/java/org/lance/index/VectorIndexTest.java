@@ -682,6 +682,41 @@ public class VectorIndexTest {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({"513,false", "514,false", "513,true", "514,true"})
+  public void testIvfRqSharedModelInputDimension(
+      int dimension, boolean distributed, @TempDir Path tempDir) throws Exception {
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("ivf_rq_model"));
+        Dataset dataset = fixture.create(dimension)) {
+      RQModel model = RQModel.fromBytes(RQModel.build(513, (byte) 1).toBytes());
+      IvfBuildParams ivf =
+          new IvfBuildParams.Builder()
+              .setNumPartitions(1)
+              .setCentroids(new float[dimension])
+              .build();
+      RQBuildParams rq = new RQBuildParams.Builder().setNumBits((byte) 1).setModel(model).build();
+      IndexParams params =
+          IndexParams.builder()
+              .setVectorIndexParams(VectorIndexParams.withIvfRqParams(DistanceType.L2, ivf, rq))
+              .build();
+      IndexOptions.Builder options =
+          IndexOptions.builder(
+              List.of(TestVectorDataset.vectorColumnName), IndexType.IVF_RQ, params);
+      if (distributed) {
+        options.withFragmentIds(List.of(dataset.getFragments().get(0).getId()));
+      }
+
+      if (dimension == model.getDimension()) {
+        assertNotNull(dataset.createIndex(options.build()));
+      } else {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class, () -> dataset.createIndex(options.build()));
+        assertTrue(causeChainContains(error, "dimension=513 does not match vector dimension=514"));
+      }
+    }
+  }
+
   @Test
   public void testIvfRqModelSettingsMismatch(@TempDir Path tempDir) throws Exception {
     try (TestVectorDataset fixture =
