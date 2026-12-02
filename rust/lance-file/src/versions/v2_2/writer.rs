@@ -123,6 +123,7 @@ impl Writer {
     /// Schedule one record batch and defer writing its pages.
     ///
     /// The batch's pages are encoded in the background while up to
+    /// (each page encode is spawned when the batch is scheduled)
     /// `max_pending` earlier batches wait to be written, always in the order
     /// the batches were given. The output is identical to [`Self::write_batch`].
     /// A batch whose encoding needs out-of-line buffers is rejected while any
@@ -137,7 +138,7 @@ impl Writer {
         let pages_pending = !self.pending.is_empty();
         if let Some(tasks) = self
             .encoding
-            .schedule_batch(batch, &mut self.sink, pages_pending)
+            .schedule_batch(batch, &mut self.sink, pages_pending, true)
             .await?
         {
             self.pending.push_back(tasks);

@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::Arc};
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{StreamExt, stream::FuturesOrdered};
+use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
@@ -654,7 +654,7 @@ impl EncodingPipeline {
         batch: &RecordBatch,
         sink: &mut StructuralFileSink,
     ) -> Result<()> {
-        match self.schedule_batch(batch, sink, false).await? {
+        match self.schedule_batch(batch, sink, false, false).await? {
             Some(encoding_tasks) => sink.write_pages(encoding_tasks).await,
             None => Ok(()),
         }
@@ -668,12 +668,18 @@ impl EncodingPipeline {
     /// from the sink's current offset, so when earlier batches are still
     /// unwritten (`pages_pending`) a batch that needs one is rejected instead
     /// of being written at a stale offset.
+    ///
+    /// Page encodes may be lazy: some encoders return futures that start their
+    /// work only when first polled. With `eager`, each encode is spawned now so it
+    /// runs while earlier batches are written, which is what deferring writes
+    /// needs; without it the encode starts when the pages are written.
     #[instrument(skip_all, level = "debug")]
     pub async fn schedule_batch(
         &mut self,
         batch: &RecordBatch,
         sink: &mut StructuralFileSink,
         pages_pending: bool,
+        eager: bool,
     ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
@@ -720,6 +726,7 @@ impl EncodingPipeline {
         let encoding_tasks = encoding_tasks
             .into_iter()
             .flatten()
+            .map(|task| if eager { spawn_eagerly(task) } else { task })
             .collect::<FuturesOrdered<_>>();
 
         if self.rows_written.checked_add(num_rows).is_none() {
@@ -1229,5 +1236,53 @@ mod tests {
                     .contains("field `item` contained null values")
             );
         }
+    }
+}
+
+/// Starts `task` on the runtime now and returns a task that waits for its result.
+///
+/// Dropping the returned task does not cancel the encode.
+fn spawn_eagerly(task: EncodeTask) -> EncodeTask {
+    let handle = lance_core::utils::tokio::spawn(task);
+    async move {
+        handle
+            .await
+            .unwrap_or_else(|err| Err(Error::internal(format!("page encode task failed: {err}"))))
+    }
+    .boxed()
+}
+
+#[cfg(test)]
+mod eager_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    /// A lazy encode task starts only when polled; `spawn_eagerly` starts it at once.
+    #[tokio::test]
+    async fn test_spawn_eagerly_starts_before_the_task_is_awaited() {
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let lazy: EncodeTask = async move {
+            flag.store(true, Ordering::SeqCst);
+            Err(Error::internal("not a real page"))
+        }
+        .boxed();
+
+        let task = spawn_eagerly(lazy);
+        for _ in 0..100 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            started.load(Ordering::SeqCst),
+            "encode did not start eagerly"
+        );
+        assert!(task.await.is_err());
     }
 }
