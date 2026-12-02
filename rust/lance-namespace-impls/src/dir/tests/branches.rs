@@ -134,6 +134,11 @@ async fn test_describe_table_snapshot_selectors(#[case] manifest_enabled: bool) 
             request(Some("missing"), None, None),
             ErrorCode::TableTagNotFound,
         ),
+        (
+            request(Some("%C3%A9"), None, None),
+            ErrorCode::TableTagNotFound,
+        ),
+        (request(Some("%FF"), None, None), ErrorCode::InvalidInput),
     ] {
         selected.id = declared_id.clone();
         let error = namespace.describe_table(selected).await.unwrap_err();
@@ -2797,10 +2802,11 @@ async fn test_get_unknown_tag() {
     let mut get_req = GetTableTagVersionRequest::new("does-not-exist".to_string());
     get_req.id = Some(table_id);
     let err = namespace.get_table_tag_version(get_req).await.unwrap_err();
+    assert_eq!(namespace_code(&err), Some(ErrorCode::TableTagNotFound));
     assert!(
-        err.to_string().to_lowercase().contains("not found"),
-        "expected not-found error, got: {}",
-        err
+        err.to_string()
+            .contains("tag does-not-exist does not exist"),
+        "{err}"
     );
 }
 
