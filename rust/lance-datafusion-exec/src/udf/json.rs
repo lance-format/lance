@@ -956,7 +956,9 @@ fn check_array_contains(
 /// * Second parameter: JSONPath to array location (Utf8)
 ///
 /// # Returns
-/// Integer length of the JSON array, or null if path doesn't point to an array
+/// Integer length of the JSON array, or null if path doesn't point to an array.
+/// A path that matches several arrays counts the matches, which is the length
+/// of the array `json_extract` returns for the same path.
 pub fn json_array_length_udf() -> ScalarUDF {
     create_udf(
         "json_array_length",
@@ -1007,6 +1009,11 @@ fn get_array_length(jsonb_bytes: &[u8], path: &str, json_path: &JsonPath) -> Res
         Ok(values) => {
             if values.is_empty() {
                 return Ok(None);
+            }
+            // A path matching several values selects them as one array, the
+            // one `json_extract` returns, so its length is the number of matches.
+            if values.len() > 1 {
+                return Ok(Some(values.len() as i64));
             }
             let first = &values[0];
             let raw = first.as_raw();
@@ -1413,6 +1420,35 @@ mod tests {
         assert!(int_array.is_null(4));
         assert!(int_array.is_null(5));
 
+        Ok(())
+    }
+
+    /// A path that matches several values selects them as one array, the one
+    /// `json_extract` returns, so its length is the number of matches.
+    #[tokio::test]
+    async fn test_json_array_length_of_a_multi_match_path() -> Result<()> {
+        let cases = [
+            (r#"{"a":[1,2,3],"b":[4]}"#, "$.*", "[[1,2,3],[4]]"),
+            (
+                r#"{"items":[{"price":1},{"price":2}]}"#,
+                "$.items[*].price",
+                "[1,2]",
+            ),
+        ];
+        for (json, path, extracted) in cases {
+            let bytes = create_test_jsonb(json);
+            let jsonb_array: ArrayRef =
+                Arc::new(LargeBinaryArray::from(vec![Some(bytes.as_slice())]));
+            let path_array: ArrayRef = Arc::new(StringArray::from(vec![Some(path)]));
+
+            let values = json_extract_impl(&[jsonb_array.clone(), path_array.clone()])?;
+            let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(values.value(0), extracted);
+
+            let lengths = json_array_length_impl(&[jsonb_array, path_array])?;
+            let lengths = lengths.as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(lengths.value(0), 2, "path: {path}");
+        }
         Ok(())
     }
 

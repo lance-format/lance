@@ -3387,8 +3387,10 @@ async fn test_index_scan_statistics_unsupported_scalar_version() {
             ..prototype.clone()
         };
     let supported = segment("future_fts", 0, 3, 3, 123);
-    let future = segment("future_fts", 1, 4, 4, 456);
-    let future_decodable = segment("future_decodable", 1, 4, 3, 456);
+    // 4 is `INVERTED_ROW_ADDR_DOMAIN_VERSION`, which this build supports, so
+    // a segment from the future has to claim 5.
+    let future = segment("future_fts", 1, 5, 4, 456);
+    let future_decodable = segment("future_decodable", 1, 5, 3, 456);
     let mut malformed = segment("malformed_fts", 1, 3, 3, 456);
     Arc::make_mut(malformed.index_details.as_mut().unwrap()).value = vec![0xff];
     persist_fixture(
@@ -3423,7 +3425,7 @@ async fn test_index_scan_statistics_unsupported_scalar_version() {
         assert!(stats.segments[0].details.is_some());
         assert_eq!(stats.segments[0].covered_fragment_live_rows, Some(4));
         assert_eq!(stats.segments[1].uuid, future.uuid);
-        assert_eq!(stats.segments[1].index_version, 4);
+        assert_eq!(stats.segments[1].index_version, 5);
         assert_eq!(stats.segments[1].size_bytes, Some(456));
         assert!(stats.segments[1].details.is_none());
         assert!(stats.segments[1].covered_fragment_ids.is_none());

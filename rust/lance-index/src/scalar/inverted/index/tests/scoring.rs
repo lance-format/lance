@@ -144,7 +144,9 @@ async fn write_test_partition_with_optional_impacts_and_positions(
     token_writer.write_record_batch(token_batch).await.unwrap();
     token_writer.finish().await.unwrap();
 
-    let doc_batch = docs.to_batch().unwrap();
+    // These fixtures are loaded in the default row-address domain, so their
+    // docs file has to name the column that domain uses.
+    let doc_batch = docs.to_batch(ROW_ADDR).unwrap();
     let mut doc_writer = store
         .new_index_file(&doc_file_path(partition_id), doc_batch.schema())
         .await

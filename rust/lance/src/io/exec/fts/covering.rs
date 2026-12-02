@@ -29,8 +29,8 @@ use uuid::Uuid;
 
 use super::{
     FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec,
-    matches::{PreparedMatch, scored_documents_batch},
-    segments::merge_ranked_segments,
+    matches::{PreparedMatch, finalize_scored_documents, scored_documents_batch},
+    segments::{RowAddrToRowId, merge_ranked_segments},
     selection::FtsIndexMetrics,
 };
 
@@ -147,8 +147,8 @@ pub fn with_fts_doc_locations(
     Ok(None)
 }
 
-struct LocatedMatch {
-    document: ScoredDoc,
+pub(super) struct LocatedMatch {
+    pub(super) document: ScoredDoc,
     location: Option<[u8; WIDTH]>,
 }
 
@@ -171,24 +171,22 @@ impl PartialEq for LocatedMatch {
 }
 impl Eq for LocatedMatch {}
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn search_with_locations(
     indices: &[Arc<InvertedIndex>],
     segments: &[IndexMetadata],
-    positions: Vec<usize>,
+    positions: &[usize],
     prepared: Arc<PreparedMatch>,
     prefilter: Arc<dyn PreFilter>,
     metrics: Arc<FtsIndexMetrics>,
-    boost: f32,
     unordered_results: bool,
-) -> Result<RecordBatch> {
+) -> Result<Vec<LocatedMatch>> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
     if indices.len() != segments.len() {
         return Err(Error::internal(
             "FTS segment inventory does not match the opened indexes",
         ));
     }
-    let searches = stream::iter(positions)
+    let searches = stream::iter(positions.iter().copied())
         .map(|i| {
             let index = &indices[i];
             let segment = segments[i].uuid;
@@ -227,15 +225,32 @@ pub(super) async fn search_with_locations(
             }
         })
         .buffer_unordered(get_num_compute_intensive_cpus());
-    let hits = merge_ranked_segments(searches, limit, unordered_results).await?;
+    merge_ranked_segments(searches, limit, unordered_results).await
+}
+
+pub(super) fn located_documents_batch(
+    mut hits: Vec<LocatedMatch>,
+    boost: f32,
+    row_addr_to_row_id: Option<&RowAddrToRowId>,
+    limit: Option<usize>,
+) -> Result<RecordBatch> {
+    for hit in &mut hits {
+        hit.document.score.0 *= boost;
+    }
+    // Keep the file ordinal attached while the stored address is replaced
+    // with its live row ID and results are reordered and truncated.
+    finalize_scored_documents(
+        &mut hits,
+        row_addr_to_row_id,
+        limit,
+        |hit| &hit.document,
+        |hit| &mut hit.document,
+    );
     let (docs, locations): (Vec<_>, Vec<_>) = hits
         .into_iter()
-        .map(|mut hit| {
-            hit.document.score.0 *= boost;
-            (hit.document, hit.location)
-        })
+        .map(|hit| (hit.document, hit.location))
         .unzip();
-    let batch = scored_documents_batch(fts_schema(DocumentGranularity::Row), docs)?;
+    let batch = scored_documents_batch(fts_schema(DocumentGranularity::Row), docs, None, None)?;
     let mut columns = batch.columns().to_vec();
     columns.push(Arc::new(
         FixedSizeBinaryArray::try_from_sparse_iter_with_size(locations.into_iter(), WIDTH as i32)?,

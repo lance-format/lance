@@ -1442,7 +1442,13 @@ impl OptimizeIndexTask {
             let tagged = tagged_segment_coverage(&dataset, &segments, None)
                 .await?
                 .is_some();
-            let selected = if tagged {
+            // Rebuilding writes addresses for stable-row-id tables, so any
+            // older row-id segments must be replaced in the same commit.
+            let migrate = dataset.manifest.uses_stable_row_ids()
+                && segments
+                    .iter()
+                    .any(|segment| !segment.results_are_row_addrs());
+            let selected = if tagged || migrate {
                 segments
             } else {
                 let mut selected = select_segments_to_merge(&dataset, &segments, &options);

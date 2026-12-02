@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::documents::docs_identity_column_of;
 
 #[derive(Debug, Clone, DeepSizeOf, Copy)]
 pub enum DocInfo {
@@ -240,6 +241,17 @@ pub struct DocSet {
     // Memoized answer to `row_ids_strictly_ascending`. Filled on first query use;
     // build-time appends happen before any query touches it.
     row_ids_ascending: Arc<std::sync::OnceLock<bool>>,
+    /// The column this set's identities were read from, carried so a builder
+    /// derived from it rewrites them under the same name. A set built from
+    /// scratch keeps the legacy default until the build is told otherwise.
+    pub(super) identity_column: &'static str,
+}
+
+impl DocSet {
+    /// The column this set's documents are (or will be) stored under.
+    pub(crate) fn identity_column(&self) -> &'static str {
+        self.identity_column
+    }
 }
 
 impl DeepSizeOf for DocSet {
@@ -448,12 +460,19 @@ impl DocSet {
         block_max_scores
     }
 
-    pub fn to_batch(&self) -> Result<RecordBatch> {
+    /// `identity_column` names the column the documents' identities are
+    /// written under: [`ROW_ADDR`](lance_core::ROW_ADDR) from
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`](crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION)
+    /// onward, [`ROW_ID`](lance_core::ROW_ID) for a segment written to be read
+    /// as a legacy one.
+    /// The name has to match the version the segment will be labelled with --
+    /// see `docs_identity_column_of`.
+    pub fn to_batch(&self, identity_column: &str) -> Result<RecordBatch> {
         let row_id_col = UInt64Array::from_iter_values(self.row_ids.iter().cloned());
         let num_tokens_col = UInt32Array::from_iter_values(self.num_tokens.iter().cloned());
 
         let mut fields = vec![
-            arrow_schema::Field::new(ROW_ID, DataType::UInt64, false),
+            arrow_schema::Field::new(identity_column, DataType::UInt64, false),
             arrow_schema::Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
         ];
         let mut columns = vec![
@@ -477,9 +496,12 @@ impl DocSet {
     }
 
     // Compaction and legacy queries can need the entire scoring DocSet.
-    // Its row IDs, lengths, and element coordinates never require stored payloads.
-    async fn read_scoring_columns(reader: &dyn IndexReader) -> Result<RecordBatch> {
-        let mut columns = vec![ROW_ID, NUM_TOKEN_COL];
+    // Its row identities, lengths, and element coordinates never require stored payloads.
+    async fn read_scoring_columns(
+        reader: &dyn IndexReader,
+        identity: &'static str,
+    ) -> Result<RecordBatch> {
+        let mut columns = vec![identity, NUM_TOKEN_COL];
         columns.extend(
             super::super::stored_document_coordinates(reader.schema())
                 .iter()
@@ -495,8 +517,9 @@ impl DocSet {
         is_legacy: bool,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Self> {
-        let batch = Self::read_scoring_columns(reader.as_ref()).await?;
-        let row_id_col = batch[ROW_ID].as_primitive::<datatypes::UInt64Type>();
+        let identity = docs_identity_column_of(reader.as_ref())?;
+        let batch = Self::read_scoring_columns(reader.as_ref(), identity).await?;
+        let row_id_col = batch[identity].as_primitive::<datatypes::UInt64Type>();
         let num_tokens_col = batch[NUM_TOKEN_COL].as_primitive::<datatypes::UInt32Type>();
         let mut doc_indices = Vec::new();
         for rank in 0.. {
@@ -506,13 +529,15 @@ impl DocSet {
             };
             doc_indices.push(column.as_primitive::<datatypes::UInt32Type>());
         }
-        Self::from_columns_with_doc_indices(
+        let mut docs = Self::from_columns_with_doc_indices(
             row_id_col,
             num_tokens_col,
             &doc_indices,
             is_legacy,
             frag_reuse_index,
-        )
+        )?;
+        docs.identity_column = identity;
+        Ok(docs)
     }
 
     /// Additive sibling of [`Self::load`] for mappings that require
@@ -523,10 +548,11 @@ impl DocSet {
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
     ) -> Result<Self> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        let batch = Self::read_scoring_columns(reader.as_ref()).await?;
+        let identity = docs_identity_column_of(reader.as_ref())?;
+        let batch = Self::read_scoring_columns(reader.as_ref(), identity).await?;
         let (batch, frag_reuse_index) = match remapping {
             Some(remapping) => {
-                let row_id_idx = batch.schema().index_of(ROW_ID)?;
+                let row_id_idx = batch.schema().index_of(identity)?;
                 let (batch, remapper) =
                     remap_row_ids_preserving_layout_async(remapping.as_ref(), batch, row_id_idx)
                         .await?;
@@ -534,7 +560,7 @@ impl DocSet {
             }
             None => (batch, None),
         };
-        let row_id_col = batch[ROW_ID].as_primitive::<datatypes::UInt64Type>();
+        let row_id_col = batch[identity].as_primitive::<datatypes::UInt64Type>();
         let num_tokens_col = batch[NUM_TOKEN_COL].as_primitive::<datatypes::UInt32Type>();
         let mut doc_indices = Vec::new();
         for rank in 0.. {
@@ -544,13 +570,17 @@ impl DocSet {
             };
             doc_indices.push(column.as_primitive::<datatypes::UInt32Type>());
         }
-        Self::from_columns_with_doc_indices(
+        let mut docs = Self::from_columns_with_doc_indices(
             row_id_col,
             num_tokens_col,
             &doc_indices,
             is_legacy,
             frag_reuse_index,
-        )
+        )?;
+        // Same as `load`: a rewrite derived from this set keeps the source's
+        // `index_version`, so it has to keep the column that version names.
+        docs.identity_column = identity;
+        Ok(docs)
     }
 
     /// Build a `DocSet` carrying only the per-doc `num_tokens` array;
@@ -579,6 +609,7 @@ impl DocSet {
             scoring_quantized: false,
             norms: Arc::new(std::sync::OnceLock::new()),
             row_ids_ascending: Arc::new(std::sync::OnceLock::new()),
+            identity_column: ROW_ID,
         }
     }
 
@@ -644,6 +675,7 @@ impl DocSet {
                 scoring_quantized: false,
                 norms: Arc::new(std::sync::OnceLock::new()),
                 row_ids_ascending: Arc::new(std::sync::OnceLock::new()),
+                identity_column: ROW_ID,
             });
         }
 
@@ -689,6 +721,7 @@ impl DocSet {
                 scoring_quantized: false,
                 norms: Arc::new(std::sync::OnceLock::new()),
                 row_ids_ascending: Arc::new(std::sync::OnceLock::new()),
+                identity_column: ROW_ID,
             });
         }
 
@@ -712,6 +745,7 @@ impl DocSet {
             scoring_quantized: false,
             norms: Arc::new(std::sync::OnceLock::new()),
             row_ids_ascending: Arc::new(std::sync::OnceLock::new()),
+            identity_column: ROW_ID,
         })
     }
 

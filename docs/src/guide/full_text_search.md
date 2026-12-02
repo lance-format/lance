@@ -160,6 +160,11 @@ cannot open that snapshot, even for an ordinary table scan. Before enabling
 it, upgrade every reader and writer that needs to open the new version.
 Earlier snapshots retain their original feature flags.
 
+On datasets with stable row IDs, a newly built FTS index stores physical row
+addresses (index version 4). Lance v15 can open a covered dataset version and
+answer searches by scanning the table. Current readers translate hits back to
+the dataset's stable row IDs.
+
 ## Run Keyword Searches
 
 Results are ranked by BM25, with higher `_score` values indicating stronger matches. In Python and Rust, passing a query string searches all indexed text columns:

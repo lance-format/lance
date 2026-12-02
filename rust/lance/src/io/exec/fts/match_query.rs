@@ -22,7 +22,7 @@ use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
@@ -34,14 +34,16 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use super::corpus::SharedFtsScorer;
-use super::covering::{FTS_DOC_LOCATION, location_schema, search_with_locations};
-use super::matches::{PreparedMatch, scored_documents_batch};
+use super::covering::{
+    FTS_DOC_LOCATION, located_documents_batch, location_schema, search_with_locations,
+};
+use super::matches::{PreparedMatch, scored_documents_batch, search_with_tie_completion};
 use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    matching_segments, open_fts_segments, search_prepared_segments,
-    segments_the_prefilter_may_match,
+    fts_row_addr_to_row_id, fts_segments_are_address_domain, matching_segments, open_fts_segments,
+    search_prepared_segments, segments_the_prefilter_may_match,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -684,12 +686,12 @@ impl ExecutionPlan for MatchQueryExec {
             } else {
                 true
             };
-            let address_domain = !ds.manifest.uses_stable_row_ids();
+            let address_domain = fts_segments_are_address_domain(&ds, &segments)?;
             let ds_for_scope = ds.clone();
             let indices =
                 open_fts_segments(&ds, &column, &segments, &metrics.index_metrics).await?;
 
-            let mut pre_filter = build_prefilter(
+            let mut pre_filter = build_prefilter_in_domain(
                 context.clone(),
                 partition,
                 &prefilter_source,
@@ -700,7 +702,9 @@ impl ExecutionPlan for MatchQueryExec {
                     external_mask,
                 },
                 &metrics_set,
-            )?;
+                address_domain,
+            )
+            .await?;
             let deleted_fragments =
                 indices
                     .iter()
@@ -772,6 +776,9 @@ impl ExecutionPlan for MatchQueryExec {
             };
 
             pre_filter.wait_for_ready().await?;
+            let row_addr_to_row_id = fts_row_addr_to_row_id(&ds_for_scope, address_domain).await?;
+            let requested_limit = prepared.params.limit;
+            let translating = row_addr_to_row_id.is_some();
             let batch = if schema.column_with_name(FTS_DOC_LOCATION).is_some() {
                 let positions = matching_segments(
                     &ds_for_scope,
@@ -783,17 +790,29 @@ impl ExecutionPlan for MatchQueryExec {
                     |position, _| position,
                 )
                 .await;
-                search_with_locations(
-                    &indices,
-                    &segments,
-                    positions,
+                let hits = search_with_tie_completion(
                     prepared,
-                    pre_filter,
-                    metrics.clone(),
-                    query.boost,
-                    unordered_results,
+                    translating,
+                    |prepared| {
+                        search_with_locations(
+                            &indices,
+                            &segments,
+                            &positions,
+                            prepared,
+                            pre_filter.clone(),
+                            metrics.clone(),
+                            unordered_results,
+                        )
+                    },
+                    |hit| &hit.document,
                 )
-                .await?
+                .await?;
+                located_documents_batch(
+                    hits,
+                    query.boost,
+                    row_addr_to_row_id.as_deref(),
+                    requested_limit,
+                )?
             } else {
                 let indices = segments_the_prefilter_may_match(
                     &ds_for_scope,
@@ -804,19 +823,31 @@ impl ExecutionPlan for MatchQueryExec {
                     &metrics,
                 )
                 .await;
-                let mut documents = search_prepared_segments(
-                    &indices,
+                let mut documents = search_with_tie_completion(
                     prepared,
-                    pre_filter,
-                    metrics.clone(),
-                    None,
-                    unordered_results,
+                    translating,
+                    |prepared| {
+                        search_prepared_segments(
+                            &indices,
+                            prepared,
+                            pre_filter.clone(),
+                            metrics.clone(),
+                            None,
+                            unordered_results,
+                        )
+                    },
+                    |document| document,
                 )
                 .await?;
                 for document in &mut documents {
                     document.score.0 *= query.boost;
                 }
-                scored_documents_batch(schema, documents)?
+                scored_documents_batch(
+                    schema,
+                    documents,
+                    row_addr_to_row_id.as_deref(),
+                    requested_limit,
+                )?
             };
             metrics.baseline_metrics.record_output(batch.num_rows());
             Ok::<_, DataFusionError>(batch)

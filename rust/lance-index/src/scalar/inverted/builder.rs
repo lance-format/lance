@@ -32,7 +32,7 @@ use lance_core::utils::tokio::{
     IO_CORE_RESERVATION, capture_compute_concurrency, get_global_num_compute_intensive_cpus,
     get_num_compute_intensive_cpus, limit_compute_concurrency, spawn_cpu,
 };
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_io::object_store::ObjectStore;
 use lance_select::RowSetOps;
@@ -225,6 +225,12 @@ pub struct InvertedIndexBuilder {
     src_store: Option<Arc<dyn IndexStore>>,
     progress: Arc<dyn IndexBuildProgress>,
     deleted_fragments: RoaringBitmap,
+    /// The column documents' identities are written under, derived from the
+    /// `index_version` the build will be committed at (see
+    /// [`Self::at_index_version`]). Defaults to the row-address domain every
+    /// fresh build is committed in, so only a build that will be labelled a
+    /// pre-migration version has to say so.
+    identity_column: &'static str,
 }
 
 impl InvertedIndexBuilder {
@@ -270,7 +276,26 @@ impl InvertedIndexBuilder {
             posting_tail_codec: format_version.posting_tail_codec(),
             progress: noop_progress(),
             deleted_fragments,
+            identity_column: ROW_ADDR,
         }
+    }
+
+    /// Build a segment that will be committed at `index_version`, which decides
+    /// the column documents' identities are written under.
+    ///
+    /// Taking the version rather than the column is what keeps the two from
+    /// being chosen in different places and disagreeing -- see
+    /// [`InvertedIndexPlugin::identity_column_for_version`](crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version).
+    pub fn at_index_version(mut self, index_version: u32) -> Self {
+        self.identity_column =
+            crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+                index_version,
+            );
+        self
+    }
+
+    pub(crate) fn identity_column(&self) -> &'static str {
+        self.identity_column
     }
 
     pub fn with_posting_tail_codec(mut self, posting_tail_codec: PostingTailCodec) -> Self {
@@ -553,6 +578,7 @@ impl InvertedIndexBuilder {
             worker_memory_limit_bytes,
             block_size: self.params.block_size,
             coordinate_rank: document_coordinate_rank(&stream.schema()),
+            identity_column: self.identity_column,
         };
         let id_alloc = self.partition_id_allocator();
         let tokenized_count = Arc::new(AtomicU64::new(0));
@@ -1187,6 +1213,12 @@ pub struct InnerBuilder {
     pub(super) tokens: TokenDictionary,
     pub(crate) posting_lists: Vec<PostingListBuilder>,
     pub(crate) docs: DocSet,
+    /// The column the documents' identities are written under, which follows
+    /// the `index_version` the build will be committed at. Defaults to
+    /// [`ROW_ADDR`] like [`InvertedIndexBuilder`]; the build sets it through
+    /// [`Self::with_identity_column`], and a partition reloaded for a rewrite
+    /// keeps the name its own file carries.
+    identity_column: &'static str,
 }
 
 impl InnerBuilder {
@@ -1250,7 +1282,16 @@ impl InnerBuilder {
             tokens: TokenDictionary::default(),
             posting_lists: Vec::new(),
             docs: DocSet::default(),
+            identity_column: ROW_ADDR,
         }
+    }
+
+    /// Write the documents' identities under `identity_column` (see
+    /// [`DocSet::to_batch`]). Must agree with the `index_version` the finished
+    /// segment is committed with.
+    pub fn with_identity_column(mut self, identity_column: &'static str) -> Self {
+        self.identity_column = identity_column;
+        self
     }
 
     pub fn new_with_posting_tail_codec(
@@ -1404,7 +1445,20 @@ impl InnerBuilder {
             tokens,
             posting_lists,
             docs,
+            identity_column,
         } = other;
+
+        // A merged partition writes one schema, and every partition in one
+        // operation is built at a single `index_version`, so the two names
+        // always agree. Checking rather than adopting one side is what stops a
+        // mismatch from being silently resolved into a segment whose column
+        // contradicts its version.
+        if self.identity_column != identity_column {
+            return Err(Error::index(format!(
+                "cannot merge partitions with mismatched document identity columns: {} vs {}",
+                self.identity_column, identity_column
+            )));
+        }
 
         if self.with_position != with_position {
             return Err(Error::index(format!(
@@ -1677,7 +1731,7 @@ impl InnerBuilder {
         carried: Option<RemappedColumns<'_>>,
     ) -> Result<IndexFile> {
         log::info!("writing docs of partition {}", self.id);
-        let batch = docs.to_batch()?;
+        let batch = docs.to_batch(self.identity_column)?;
         if let Some(carried) = carried {
             let RemappedColumns {
                 reader,
@@ -1829,6 +1883,7 @@ impl PartitionWriteTarget {
 }
 
 struct IndexWorker {
+    identity_column: &'static str,
     tokenizer: Box<dyn LanceTokenizer>,
     dest_store: Arc<dyn IndexStore>,
     id_alloc: Arc<AtomicU64>,
@@ -1872,6 +1927,7 @@ struct IndexWorkerConfig {
     worker_memory_limit_bytes: u64,
     block_size: usize,
     coordinate_rank: usize,
+    identity_column: &'static str,
 }
 
 impl IndexWorker {
@@ -1928,10 +1984,12 @@ impl IndexWorker {
             config.token_set_format,
             config.format_version,
             config.block_size,
-        );
+        )
+        .with_identity_column(config.identity_column);
         builder.docs = DocSet::with_coordinate_rank(config.coordinate_rank);
 
         Ok(Self {
+            identity_column: config.identity_column,
             tokenizer,
             dest_store,
             builder,
@@ -1960,7 +2018,7 @@ impl IndexWorker {
 
     async fn process_batch(&mut self, batch: RecordBatch) -> Result<()> {
         let doc_col = batch.column(0);
-        let row_id_col = batch[ROW_ID].as_primitive::<datatypes::UInt64Type>();
+        let row_id_col = batch[ROW_ADDR].as_primitive::<datatypes::UInt64Type>();
         let doc_index_columns = (0..self.coordinate_rank)
             .map(|rank| {
                 let column_name = doc_index_storage_column(rank);
@@ -2337,7 +2395,8 @@ impl IndexWorker {
             self.token_set_format,
             format_version,
             block_size,
-        );
+        )
+        .with_identity_column(self.identity_column);
         replacement.docs = DocSet::with_coordinate_rank(self.coordinate_rank);
         let builder = std::mem::replace(&mut self.builder, replacement);
         if let Some(sender) = &self.run_sender {
@@ -2680,7 +2739,7 @@ pub(crate) fn posting_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, INVERT_LIST_FILE)
 }
 
-pub(crate) fn doc_file_path(partition_id: u64) -> String {
+pub fn doc_file_path(partition_id: u64) -> String {
     format!("part_{}_{}", partition_id, DOCS_FILE)
 }
 
@@ -3631,7 +3690,6 @@ mod tests {
     use bytes::Bytes;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream::{self, BoxStream};
-    use lance_core::ROW_ID;
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempDir;
     use lance_core::utils::tokio::with_compute_concurrency;
@@ -3652,7 +3710,7 @@ mod tests {
     fn make_doc_batch(doc: &str, row_id: u64) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some(doc)]));
         let row_ids = Arc::new(UInt64Array::from(vec![row_id]));
@@ -3662,7 +3720,7 @@ mod tests {
     fn make_doc_batch_from_docs(docs: Vec<Option<&str>>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let num_rows = docs.len();
         let docs = Arc::new(StringArray::from(docs));
@@ -4986,6 +5044,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: params.block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5011,6 +5070,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: params.block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5115,7 +5175,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some("hello again")]));
         let row_ids = Arc::new(UInt64Array::from(vec![101u64]));
@@ -5208,7 +5268,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let docs = Arc::new(StringArray::from(vec![Some("hello hello world")]));
         let row_ids = Arc::new(UInt64Array::from(vec![0u64]));
@@ -5357,7 +5417,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
             Field::new(doc_index_storage_column(0), DataType::UInt32, false),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batch = RecordBatch::try_new(
             schema,
@@ -5412,6 +5472,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5809,6 +5870,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5842,6 +5904,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -5882,6 +5945,7 @@ mod tests {
                 worker_memory_limit_bytes: u64::MAX,
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
+                identity_column: ROW_ID,
             },
         )
         .await?;
@@ -6398,7 +6462,7 @@ mod tests {
             }));
             batches.push(arrow_array::record_batch!(
                 ("doc", Utf8, docs),
-                (ROW_ID, UInt64, rows)
+                (ROW_ADDR, UInt64, rows)
             )?);
         }
         let reference_dir = TempDir::default();
@@ -6673,7 +6737,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batches = (0..NUM_DOCS / DOCS_PER_BATCH)
             .map(|batch_idx| {
@@ -7587,7 +7651,7 @@ mod tests {
     fn consolidation_corpus(fragments: u32, docs_per_fragment: usize) -> Vec<(u64, RecordBatch)> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc", DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         (0..fragments)
             .map(|fragment| {
@@ -7702,7 +7766,7 @@ mod tests {
             let batch = arrow_array::record_batch!(
                 ("doc", Utf8, [text]),
                 (
-                    "_rowid",
+                    "_rowaddr",
                     UInt64,
                     [u64::from(RowAddress::new_from_parts(step, 0))]
                 )

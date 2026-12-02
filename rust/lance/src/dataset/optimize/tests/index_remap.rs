@@ -6,6 +6,7 @@
 use super::*;
 use crate::dataset::builder::DatasetBuilder;
 use crate::utils::test::FailingProxyStore;
+use lance_core::ROW_ADDR;
 use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_io::object_store::ObjectStoreParams;
 
@@ -1278,9 +1279,13 @@ async fn test_read_inverted_index_with_defer_index_remap() {
 /// tombstone-preserve-positions load path must keep results correct in the
 /// FRI window and after the physical remap + trim.
 #[rstest]
+#[case::plain(false, false)]
+#[case::covered(true, false)]
+#[case::covered_stable_ids(true, true)]
 #[tokio::test]
 async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
-    #[values(false, true)] covered: bool,
+    #[case] covered: bool,
+    #[case] stable: bool,
 ) {
     // Enough surviving docs for several compressed posting-list blocks
     // (BLOCK_SIZE = 128), split across several fragments so compaction has
@@ -1308,6 +1313,7 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
         stream,
         &dir,
         Some(WriteParams {
+            enable_stable_row_ids: stable,
             max_rows_per_file: 200, // 6 fragments
             ..Default::default()
         }),
@@ -1430,12 +1436,31 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
             .unwrap();
         assert_ne!(before.uuid, after.uuid);
         assert_eq!(after.covering_fields, before.covering_fields);
+        assert_eq!(after.results_are_row_addrs(), stable);
         {
             use crate::dataset::index::LanceIndexStoreExt;
             use lance_index::scalar::{IndexStore, lance_format::LanceIndexStore};
             let store = LanceIndexStore::from_dataset_for_existing(&dataset, &after)
                 .await
                 .unwrap();
+            let identity = if stable { ROW_ADDR } else { ROW_ID };
+            let mut scan = dataset.scan();
+            scan.project(&["id"]).unwrap();
+            scan.with_row_address();
+            let rows = scan.try_into_batch().await.unwrap();
+            let truth: HashMap<u64, i32> = rows[ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+                .zip(
+                    rows["id"]
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .copied(),
+                )
+                .collect();
             let mut stored = Vec::new();
             for file in after
                 .files
@@ -1456,31 +1481,15 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
                     .unwrap();
                 let name = &schema.fields[schema.fields.len() - declared.len() + position].name;
                 let batch = reader
-                    .read_range(0..reader.num_rows(), Some(&["_rowid", name.as_str()]))
+                    .read_range(0..reader.num_rows(), Some(&[identity, name.as_str()]))
                     .await
                     .unwrap();
-                let row_ids = batch
-                    .column_by_name("_rowid")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<arrow_array::UInt64Array>()
-                    .unwrap();
-                let values = batch.column_by_name(name).unwrap();
-                let truth = dataset
-                    .take_rows(
-                        row_ids.values(),
-                        Arc::new(dataset.schema().project(&["id"]).unwrap()),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(values.as_ref(), truth.column(0).as_ref());
-                stored.extend_from_slice(
-                    values
-                        .as_any()
-                        .downcast_ref::<Int32Array>()
-                        .unwrap()
-                        .values(),
-                );
+                let addresses = batch[identity].as_primitive::<UInt64Type>().values();
+                let values = batch[name].as_primitive::<Int32Type>().values();
+                for (address, value) in addresses.iter().zip(values.iter()) {
+                    assert_eq!(truth.get(address), Some(value));
+                }
+                stored.extend_from_slice(values);
             }
             stored.sort_unstable();
             assert_eq!(

@@ -6616,7 +6616,8 @@ def test_fts_covering_declared_field_missing_from_older_partition(tmp_path):
     assert hits["id"].to_pylist() == ["p"]
 
 
-def test_fts_covering_docs_are_in_document_order(tmp_path):
+@pytest.mark.parametrize("stable", [False, True], ids=["addresses", "stable"])
+def test_fts_covering_docs_are_in_document_order(tmp_path, stable):
     rows = pa.table(
         {
             "text": ["alpha", "discard", "beta", "gamma", "delta", "epsilon"],
@@ -6624,10 +6625,18 @@ def test_fts_covering_docs_are_in_document_order(tmp_path):
             "tenant": pa.array([b"14", None, b"28", b"05", None, b"19"], pa.binary(2)),
         }
     )
-    ds = lance.write_dataset(rows, tmp_path, max_rows_per_file=3)
+    ds = lance.write_dataset(
+        rows, tmp_path, max_rows_per_file=3, enable_stable_row_ids=stable
+    )
     ds.delete("text = 'discard'")
-    original = ds.to_table(columns=["id", "tenant"], with_row_id=True)
-    expected = {r["_rowid"]: (r["id"], r["tenant"]) for r in original.to_pylist()}
+    original = ds.to_table(
+        columns=["text", "id", "tenant"], with_row_id=True, with_row_address=True
+    ).to_pylist()
+    identity = "_rowaddr" if stable else "_rowid"
+    expected = {r[identity]: (r["id"], r["tenant"]) for r in original}
+    logical_ids = {r["text"]: r["_rowid"] for r in original}
+    if stable:
+        assert any(r["_rowid"] != r["_rowaddr"] for r in original)
     config = IndexConfig("inverted", {"covering_columns": ["tenant", "id"]})
     staged = ds.create_index_uncommitted(
         "text",
@@ -6658,12 +6667,12 @@ def test_fts_covering_docs_are_in_document_order(tmp_path):
             rows.schema.field("id").type,
         ]
         batch = (
-            LanceFileReader(str(path), columns=["_rowid", *columns])
+            LanceFileReader(str(path), columns=[identity, *columns])
             .read_all()
             .to_table()
         )
         for rid, tenant, doc_id in zip(
-            batch["_rowid"].to_pylist(),
+            batch[identity].to_pylist(),
             batch[columns[0]].to_pylist(),
             batch[columns[1]].to_pylist(),
             strict=True,
@@ -6680,9 +6689,12 @@ def test_fts_covering_docs_are_in_document_order(tmp_path):
     ds = lance.dataset(tmp_path, session=lance.Session(index_cache_size_bytes=0))
     for term, value in [("alpha", b"14"), ("beta", b"28"), ("delta", None)]:
         result = ds.to_table(
-            columns=["tenant"], full_text_query=MatchQuery(term, "text")
+            columns=["tenant"],
+            full_text_query=MatchQuery(term, "text"),
+            with_row_id=True,
         )
         assert result["tenant"].to_pylist() == [value]
+        assert result["_rowid"].to_pylist() == [logical_ids[term]]
     scan = ds.scanner(columns=["_score"], with_row_id=True, full_text_query="alpha")
     assert "FtsCoveringExec" not in scan.explain_plan()
     assert scan.to_table()["_rowid"].to_pylist() == [0]

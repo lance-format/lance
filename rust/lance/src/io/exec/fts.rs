@@ -194,8 +194,11 @@ mod tests {
         (Arc::new(dataset), committed, fragment_ids)
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn external_finite_pool_preserves_mixed_fts_page_and_snapshot() {
+    async fn external_finite_pool_preserves_mixed_fts_page_and_snapshot(
+        #[values(false, true)] stable_row_ids: bool,
+    ) {
         use datafusion::execution::memory_pool::GreedyMemoryPool;
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use datafusion_physical_plan::collect;
@@ -214,7 +217,10 @@ mod tests {
         let mut ds = Dataset::write(
             RecordBatchIterator::new([Ok(indexed)], rows.schema()),
             "memory://",
-            None,
+            Some(WriteParams {
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -259,23 +265,120 @@ mod tests {
         .unwrap();
         let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
         assert_eq!(actual, expected);
-        fn take_rows(plan: &dyn ExecutionPlan) -> usize {
-            let here = if plan.is::<crate::index::fts_covering::FtsCoveringExec>() {
-                metric_value(plan, "covering_take_rows")
-            } else {
-                0
-            };
-            here + plan
-                .children()
-                .iter()
-                .map(|child| take_rows(child.as_ref()))
-                .sum::<usize>()
-        }
         assert_eq!(
-            take_rows(plan.as_ref()),
+            covering_take_rows(plan.as_ref()),
             3,
             "the mixed ranked batch must use native Take"
         );
+    }
+
+    fn covering_take_rows(plan: &dyn ExecutionPlan) -> usize {
+        let rows = if plan.is::<crate::index::fts_covering::FtsCoveringExec>() {
+            metric_value(plan, "covering_take_rows")
+        } else {
+            0
+        };
+        rows + plan
+            .children()
+            .iter()
+            .map(|child| covering_take_rows(child.as_ref()))
+            .sum::<usize>()
+    }
+
+    #[tokio::test]
+    async fn covering_match_paginates_large_ties_in_stable_row_id_order() {
+        use datafusion_physical_plan::collect;
+
+        // This tie is larger than the bounded re-rank budget even after deletion.
+        let rows = record_batch!(
+            ("text", Utf8, vec!["needle"; 135]),
+            ("id", Int32, (0..135).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let schema = rows.schema();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Move the lowest stable row ID after all other rows in physical order.
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 0")
+            .unwrap()
+            .set("text", "'needle'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let mut dataset = updated.new_dataset.as_ref().clone();
+        let first = dataset
+            .scan()
+            .with_row_address()
+            .with_row_id()
+            .filter("id = 0")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(first[ROW_ID].as_primitive::<UInt64Type>().value(0), 0);
+        assert!(
+            first[lance_core::ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .value(0)
+                > 134
+        );
+
+        let mut params = InvertedIndexParams::default();
+        params.covering_columns.push("id".into());
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        dataset.delete("id = 1").await.unwrap();
+
+        for (offset, id) in [0, 2, 3].into_iter().enumerate() {
+            let query = MatchQuery::new("needle".into()).with_column(Some("text".into()));
+            let plan = dataset
+                .scan()
+                .with_row_id()
+                .project(&["id"])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new_query(query.into()))
+                .unwrap()
+                .limit(Some(1), Some(offset as i64))
+                .unwrap()
+                .create_plan()
+                .await
+                .unwrap();
+            let explanation = format!(
+                "{}",
+                datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
+            );
+            assert!(explanation.contains("FtsCoveringExec"), "{explanation}");
+            let batches = collect(plan.clone(), Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+            let result = arrow_select::concat::concat_batches(&plan.schema(), &batches).unwrap();
+            assert_eq!(
+                result["id"].as_primitive::<Int32Type>().values().as_ref(),
+                &[id]
+            );
+            assert_eq!(
+                result[ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .as_ref(),
+                &[id as u64]
+            );
+            assert_eq!(covering_take_rows(plan.as_ref()), 0);
+        }
     }
 
     async fn create_named_segment_selection_fixture() -> (
