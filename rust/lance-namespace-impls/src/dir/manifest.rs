@@ -60,9 +60,7 @@ use lance_namespace::models::{
 };
 use lance_table::feature_flags::{apply_feature_flags, ensure_can_write_manifest};
 use lance_table::format::{Fragment, IndexMetadata, Manifest};
-use lance_table::io::commit::{
-    CommitError, CommitHandler, commit_handler_from_url, write_manifest_file_to_path,
-};
+use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::transaction::validate_non_reusable_field_id_transition;
 use object_store::{Error as ObjectStoreError, path::Path};
 use roaring::RoaringBitmap;
@@ -2112,24 +2110,12 @@ impl ManifestNamespace {
         }
     }
 
-    /// Resolve the commit handler for the `__manifest` dataset's storage backend.
-    async fn manifest_commit_handler(&self) -> Result<Arc<dyn CommitHandler>> {
-        commit_handler_from_url(&self.root, &None)
-            .await
-            .map_err(|e| {
-                lance_core::Error::from(NamespaceError::Internal {
-                    message: format!("Failed to resolve manifest commit handler: {:?}", e),
-                })
-            })
-    }
-
-    /// Directly write the rewritten `__manifest` as a new version using the storage
-    /// backend's atomic put-if-not-exists. The overwrite transaction is embedded inline
-    /// (no separate transaction file) and the commit handler writes the version hint.
+    /// Publish the rewritten `__manifest` using the dataset's commit handler.
+    /// The overwrite transaction is embedded inline.
     async fn commit_manifest_overwrite(
         &self,
         dataset: &Dataset,
-        commit_handler: &dyn CommitHandler,
+        object_store: &ObjectStore,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         transaction: Transaction,
@@ -2143,23 +2129,17 @@ impl ManifestNamespace {
         manifest.set_timestamp(timestamp_nanos);
         manifest.update_max_fragment_id();
 
-        // Commit through the dataset's own object store, not `self.object_store`: for
-        // stores like `memory://` the namespace and the dataset can hold different
-        // instances, and a commit written to the wrong one is invisible to reads.
-        let object_store = dataset
-            .object_store(None)
-            .await
-            .map_err(CommitError::from)?;
         let base_path = self.base_path.clone().join(MANIFEST_TABLE_NAME);
         let naming_scheme = dataset.manifest_location().naming_scheme;
         let inline_transaction =
             lance_table::format::Transaction::try_from(&transaction).map_err(CommitError::from)?;
-        commit_handler
+        dataset
+            .commit_handler()
             .commit(
                 manifest,
                 indices,
                 &base_path,
-                &object_store,
+                object_store,
                 write_manifest_file_to_path,
                 naming_scheme,
                 Some(inline_transaction),
@@ -2246,7 +2226,6 @@ impl ManifestNamespace {
         let max_retries = self.manifest_rewrite_commit_retries();
         let mut retries = 0;
         let build_indices = self.inline_optimization_enabled;
-        let commit_handler = self.manifest_commit_handler().await?;
 
         loop {
             let dataset_guard = self.manifest_dataset.get_refreshed().await?;
@@ -2378,7 +2357,7 @@ impl ManifestNamespace {
             let commit_result = self
                 .commit_manifest_overwrite(
                     &dataset,
-                    commit_handler.as_ref(),
+                    &object_store,
                     &mut manifest,
                     indices,
                     transaction,
@@ -4430,7 +4409,9 @@ mod tests {
     use lance::dataset::cleanup::CleanupPolicyBuilder;
     use lance::dataset::{WriteMode, WriteParams};
     use lance::index::DatasetIndexExt;
+    use lance::session::Session;
     use lance_core::utils::tempfile::TempStdDir;
+    use lance_io::object_store::providers::memory::MemoryStoreProvider;
     use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
     use lance_namespace::LanceNamespace;
     use lance_namespace::error::NamespaceError;
@@ -4479,6 +4460,53 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_manifest_rewrite_uses_dataset_provider_commit_policy() {
+        let root = "cos://catalog";
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert("cos", Arc::new(MemoryStoreProvider));
+        let session = Arc::new(Session::new(0, 0, registry));
+        let (namespace_store, base_path) = ObjectStore::from_uri("memory://catalog").await.unwrap();
+        let namespace = ManifestNamespace::from_directory(
+            root.to_string(),
+            None,
+            Some(session.clone()),
+            namespace_store.clone(),
+            base_path,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let dataset = namespace.manifest_dataset.get().await.unwrap().clone();
+        assert!(!Arc::ptr_eq(
+            &namespace_store,
+            &dataset.object_store(None).await.unwrap()
+        ));
+
+        namespace
+            .insert_into_manifest_with_metadata(
+                vec![ManifestEntry {
+                    object_id: "table".to_string(),
+                    object_type: ObjectType::Table,
+                    location: Some("table.lance".to_string()),
+                    metadata: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        let reopened = DatasetBuilder::from_uri(format!("{root}/{MANIFEST_TABLE_NAME}"))
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(reopened.version().version, dataset.version().version + 1);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 1);
+        assert!(namespace.manifest_contains_object("table").await.unwrap());
     }
 
     struct CommitConflictAfterRewriteMutation {

@@ -240,8 +240,10 @@ impl PhraseQueryExec {
     ///
     /// The UUIDs are resolved from this exec's dataset snapshot when the output
     /// stream is polled. Duplicate UUIDs are removed while preserving their
-    /// first-occurrence order. Resolution fails if the list is empty or any UUID
-    /// is not committed for the query column.
+    /// first-occurrence order. Resolution searches all logical indices, not only
+    /// the unnamed query's default index. The selection must be nonempty and
+    /// belong to one committed FTS index with compatible query column, document
+    /// granularity, and index settings. It never falls back to another index.
     pub fn new_with_segment_uuids(
         dataset: Arc<Dataset>,
         query: PhraseQuery,
@@ -838,7 +840,7 @@ mod tests {
         .unwrap();
         assert_execution_error(
             execute_row_ids(&wrong_column).await.unwrap_err(),
-            "no Inverted index found",
+            "does not index column other",
         );
     }
 }
