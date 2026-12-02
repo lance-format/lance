@@ -6,6 +6,7 @@ use std::sync::Arc;
 use byteorder::{ByteOrder, LittleEndian};
 use lance_core::{Error, Result, box_error};
 use lance_io::object_store::ObjectStore;
+use lance_io::traits::Reader;
 use lance_io::utils::{read_last_block, read_message, read_metadata_offset, read_struct};
 use lance_table::feature_flags::{CoveringContract, ensure_can_read_manifest};
 use lance_table::format::{
@@ -40,6 +41,47 @@ impl Table {
             _ => e,
         })?;
 
+        let Some((manifest, transaction)) = Self::load_manifest_from_reader(
+            object_store,
+            manifest_location,
+            uri,
+            Some(session),
+            object_reader.as_ref(),
+        )
+        .await?
+        else {
+            let manifest_location = ManifestLocation {
+                size: None,
+                ..manifest_location.clone()
+            };
+            return Box::pin(Self::load_manifest(
+                object_store,
+                &manifest_location,
+                uri,
+                session,
+            ))
+            .await;
+        };
+        if let Some(transaction) = transaction {
+            let metadata_cache = session.metadata_cache().for_dataset(uri);
+            let metadata_key = TransactionKey {
+                version: manifest_location.version,
+            };
+            metadata_cache
+                .insert_with_key(&metadata_key, Arc::new(transaction))
+                .await;
+        }
+        Ok(manifest)
+    }
+
+    // A missing result tells the ordinary loader to retry with the actual size.
+    pub(crate) async fn load_manifest_from_reader(
+        object_store: &ObjectStore,
+        manifest_location: &ManifestLocation,
+        uri: &str,
+        session: Option<&TableSession>,
+        object_reader: &dyn Reader,
+    ) -> Result<Option<(Manifest, Option<Transaction>)>> {
         let manifest_size = object_reader.size().await.map_err(|err| match err {
             object_store::Error::NotFound { path, source } => {
                 Error::dataset_not_found(path, source)
@@ -51,17 +93,7 @@ impl Table {
         })?;
         if manifest_size < 16 {
             if manifest_location.size.is_some() {
-                let manifest_location = ManifestLocation {
-                    size: None,
-                    ..manifest_location.clone()
-                };
-                return Box::pin(Self::load_manifest(
-                    object_store,
-                    &manifest_location,
-                    uri,
-                    session,
-                ))
-                .await;
+                return Ok(None);
             }
             return Err(Error::corrupt_file(
                 manifest_location.path.clone(),
@@ -69,35 +101,24 @@ impl Table {
             ));
         }
 
-        let last_block =
-            read_last_block(object_reader.as_ref())
-                .await
-                .map_err(|err| match err {
-                    object_store::Error::NotFound { path, source } => {
-                        Error::dataset_not_found(path, source)
-                    }
-                    _ => Error::io(format!(
-                        "failed to read manifest {}: {}",
-                        manifest_location.path, err
-                    )),
-                })?;
+        let last_block = read_last_block(object_reader)
+            .await
+            .map_err(|err| match err {
+                object_store::Error::NotFound { path, source } => {
+                    Error::dataset_not_found(path, source)
+                }
+                _ => Error::io(format!(
+                    "failed to read manifest {}: {}",
+                    manifest_location.path, err
+                )),
+            })?;
 
         // A stale cached size yields a bogus footer offset. Detect it (the block
         // lacks the trailing magic) and retry with the true size, like
         // read_manifest. At the true size, the file itself is damaged.
         if !last_block.ends_with(MAGIC) {
             if manifest_location.size.is_some() {
-                let manifest_location = ManifestLocation {
-                    size: None,
-                    ..manifest_location.clone()
-                };
-                return Box::pin(Self::load_manifest(
-                    object_store,
-                    &manifest_location,
-                    uri,
-                    session,
-                ))
-                .await;
+                return Ok(None);
             }
             return Err(Error::corrupt_file(
                 manifest_location.path.clone(),
@@ -119,7 +140,7 @@ impl Table {
             let message_data = &last_block[offset_in_block + 4..offset_in_block + 4 + message_len];
             Manifest::try_from(lance_table::format::pb::Manifest::decode(message_data)?)
         } else {
-            let mut manifest: Manifest = read_struct(object_reader.as_ref(), offset).await?;
+            let mut manifest: Manifest = read_struct(object_reader, offset).await?;
             manifest.detach_sparse_inline_row_ids(manifest_size - offset);
             Ok(manifest)
         }?;
@@ -141,7 +162,8 @@ impl Table {
 
         // If indices were also in the last block, we can take the opportunity to
         // decode them now and cache them.
-        if let Some(index_offset) = manifest.index_section
+        if let Some(session) = session
+            && let Some(index_offset) = manifest.index_section
             && manifest_size - index_offset <= last_block.len()
         {
             let offset_in_block = last_block.len() - (manifest_size - index_offset);
@@ -171,29 +193,21 @@ impl Table {
 
         // If transaction is also in the last block, we can take the opportunity to
         // decode them now and cache them.
-        if let Some(transaction_offset) = manifest.transaction_section
+        let transaction = if let Some(transaction_offset) = manifest.transaction_section
             && manifest_size - transaction_offset <= last_block.len()
         {
             let offset_in_block = last_block.len() - (manifest_size - transaction_offset);
             let message_len =
                 LittleEndian::read_u32(&last_block[offset_in_block..offset_in_block + 4]) as usize;
             let message_data = &last_block[offset_in_block + 4..offset_in_block + 4 + message_len];
-            if let Some(transaction) =
-                decode_inline_transaction(message_data, manifest_location.version)
-            {
-                let metadata_cache = session.metadata_cache().for_dataset(uri);
-                let metadata_key = TransactionKey {
-                    version: manifest_location.version,
-                };
-                metadata_cache
-                    .insert_with_key(&metadata_key, Arc::new(transaction))
-                    .await;
-            }
-        }
+            decode_inline_transaction(message_data, manifest_location.version)
+        } else {
+            None
+        };
 
-        populate_manifest_schema_dictionaries(&mut manifest, object_reader.as_ref()).await?;
+        populate_manifest_schema_dictionaries(&mut manifest, object_reader).await?;
 
-        Ok(manifest)
+        Ok(Some((manifest, transaction)))
     }
 
     /// Fetch the manifest for `manifest_location` from the session metadata

@@ -1429,6 +1429,55 @@ async fn test_load_and_sort_new_transactions() {
     assert_eq!(versions.last(), Some(&101));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn test_catch_up_reuses_transaction_after_large_local_manifest_read() {
+    let directory = TempStrDir::default();
+    let uri = url::Url::from_directory_path(directory.as_str()).unwrap();
+    let mut writer = Arc::unwrap_or_clone(create_append_test_dataset(uri.as_str()).await);
+    writer
+        .update_config([("padding".to_owned(), "x".repeat(256 * 1024))])
+        .await
+        .unwrap();
+
+    let base = DatasetBuilder::from_uri(uri.as_str())
+        .with_metadata_cache_size_bytes(8 * 1024)
+        .load()
+        .await
+        .unwrap();
+    let store = &base.table_state.object_store;
+    assert!(store.has_direct_local_paths());
+    assert!(!Arc::ptr_eq(&writer.session, &base.session));
+
+    writer.update_config([("outside", "one")]).await.unwrap();
+    let historical = writer.manifest_location().clone();
+    assert!(historical.size.unwrap() > store.block_size() as u64);
+    writer.update_config([("outside", "two")]).await.unwrap();
+
+    for should_read_historical_manifest in [true, false] {
+        store.io_stats_incremental();
+        let (latest, transactions) =
+            load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
+                .await
+                .unwrap();
+        assert_eq!(latest.version_id(), writer.version_id());
+        assert_eq!(transactions.len(), 2);
+        assert_eq!(transactions[0].0, historical.version);
+        let reads = store.io_stats_incremental().requests;
+        let historical_bytes = reads
+            .iter()
+            .filter(|read| read.path == historical.path)
+            .filter_map(|read| read.range.as_ref())
+            .map(|range| range.end - range.start)
+            .sum::<u64>();
+        assert_eq!(
+            historical_bytes > 0,
+            should_read_historical_manifest,
+            "{reads:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_concurrent_writes() {
     // Test concurrent appends - all should succeed
@@ -1998,6 +2047,7 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
     // This leaves the original table's cached version 2 in the session.
     Arc::make_mut(new_append.transaction_properties.as_mut().unwrap())
         .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
+    let new_uuid = new_append.uuid.clone();
     let recreated = CommitBuilder::new(recreated)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
         .execute(new_append)
@@ -2019,7 +2069,8 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
         .unwrap();
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].0, 2);
-    assert_eq!(cached[0].1.uuid, old_uuid);
+    assert_eq!(cached[0].1.uuid, new_uuid);
+    assert_ne!(cached[0].1.uuid, old_uuid);
 
     let append = stage_append(base.clone(), 2, key).await;
     let result = CommitBuilder::new(base)

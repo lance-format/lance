@@ -39,7 +39,9 @@ use super::publish::{
     write_transaction_file,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
-use super::transactions::{TransactionReadSource, load_and_sort_new_transactions_with_location};
+use super::transactions::{
+    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
+};
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
 /// The build config for one commit attempt against `dataset`'s current manifest.
@@ -186,15 +188,17 @@ async fn record_successful_commit(
     indices: Vec<IndexMetadata>,
     skip_auto_cleanup: bool,
     lifecycle_hook: Option<&dyn CommitLifecycleHook>,
-) -> Result<()> {
+) -> Result<(Arc<Transaction>, Arc<Manifest>)> {
     dataset.view().ensure_branch_exists().await?;
+    let cached_transaction = Arc::new(transaction.clone());
+    let cached_manifest = Arc::new(manifest.clone());
     let tx_key = crate::caches::TransactionKey {
         version: manifest.version,
     };
     dataset
         .state
         .metadata_cache
-        .insert_with_key(&tx_key, Arc::new(transaction.clone()))
+        .insert_with_key(&tx_key, cached_transaction.clone())
         .await;
 
     let manifest_key = crate::caches::ManifestKey {
@@ -204,7 +208,7 @@ async fn record_successful_commit(
     dataset
         .state
         .metadata_cache
-        .insert_with_key(&manifest_key, Arc::new(manifest.clone()))
+        .insert_with_key(&manifest_key, cached_manifest.clone())
         .await;
     // Leave unreadable timestamps to the manifest reader. The decoder must be
     // able to narrow the stored u64 and reconstruct the timestamp.
@@ -235,7 +239,8 @@ async fn record_successful_commit(
     if !skip_auto_cleanup && let Some(hook) = lifecycle_hook {
         hook.after_commit(dataset, manifest).await;
     }
-    dataset.view().ensure_branch_exists().await
+    dataset.view().ensure_branch_exists().await?;
+    Ok((cached_transaction, cached_manifest))
 }
 
 /// Best-effort removal of `_indices/{uuid}` directories a commit call minted
@@ -1061,7 +1066,7 @@ async fn commit_transaction_inner(
         let keyed_append = append_idempotency_key.map(|key| (key, transaction_file));
         match result {
             Ok(manifest_location) => {
-                record_successful_commit(
+                let (cached_transaction, cached_manifest) = record_successful_commit(
                     &dataset,
                     &attempt_transaction,
                     &manifest,
@@ -1071,6 +1076,17 @@ async fn commit_transaction_inner(
                     hooks.lifecycle,
                 )
                 .await?;
+                if commit_handler.returns_written_manifest_etag()
+                    && Arc::ptr_eq(&object_store.inner, &dataset.state.object_store.inner)
+                {
+                    cache_catch_up_transaction(
+                        &dataset,
+                        &manifest_location,
+                        cached_transaction,
+                        Some(&cached_manifest),
+                    )
+                    .await;
+                }
                 return Ok((manifest, manifest_location));
             }
             Err(CommitError::CommitConflict) => {

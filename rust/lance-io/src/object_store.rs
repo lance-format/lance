@@ -1679,6 +1679,7 @@ impl ObjectStore {
                     None,
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
+                    None,
                 )
                 .await
             }
@@ -1759,6 +1760,7 @@ impl ObjectStore {
                     Some(known_size),
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
+                    None,
                 )
                 .await
             }
@@ -1801,6 +1803,43 @@ impl ObjectStore {
                 .with_io_parallelism(io_parallelism),
             )),
         }
+    }
+
+    /// Read an immutable published object with the generation from its listing.
+    #[doc(hidden)]
+    pub async fn open_with_expected_generation(
+        &self,
+        path: &Path,
+        size: u64,
+        etag: &str,
+    ) -> Result<Box<dyn Reader>> {
+        let known_size = usize::try_from(size).map_err(|error| {
+            Error::invalid_input(format!("invalid object size {size}: {error}"))
+        })?;
+        let io_parallelism = self.io_parallelism();
+        if self.has_direct_local_paths() {
+            return LocalObjectReader::open_with_tracker(
+                path,
+                self.block_size,
+                Some(known_size),
+                Arc::new(self.io_tracker.clone()),
+                io_parallelism,
+                Some(etag),
+            )
+            .await;
+        }
+        Ok(Box::new(
+            CloudObjectReader::new(
+                self.inner.clone(),
+                path.clone(),
+                self.block_size,
+                Some(known_size),
+                self.download_retry_count,
+            )?
+            .with_transport_stats(self.is_cloud())
+            .with_io_parallelism(io_parallelism)
+            .with_expected_generation(etag, size),
+        ))
     }
 
     /// Open a file after verifying its complete length against a checkpoint.
@@ -5003,6 +5042,34 @@ mod tests {
         let reader = ObjectStore::open_local(&file_path).await.unwrap();
         let buf = reader.get_range(0..5).await.unwrap();
         assert_eq!(buf.as_ref(), b"LOCAL");
+    }
+
+    #[tokio::test]
+    async fn test_local_expected_generation() {
+        let file = TempStdFile::default();
+        let path = Path::from_filesystem_path(&file).unwrap();
+        let store = ObjectStore::local();
+        let data = b"published";
+        write(&file, data).unwrap();
+        let metadata = std::fs::metadata(&file).unwrap();
+        let etag = crate::object_writer::get_etag(&metadata);
+        for tag in [&etag, &format!("\"{etag}\"")] {
+            let reader = store
+                .open_with_expected_generation(&path, metadata.len(), tag)
+                .await
+                .unwrap();
+            assert_eq!(reader.get_all().await.unwrap().as_ref(), data);
+        }
+        let wrong_tag = format!("{etag}x");
+        let result = store
+            .open_with_expected_generation(&path, metadata.len(), &wrong_tag)
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("generation changed")
+        );
     }
 
     #[cfg(unix)]

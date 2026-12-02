@@ -23,7 +23,7 @@ use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
-use lance_table::transaction::{Operation, Transaction};
+use lance_table::transaction::{Operation, Transaction, translate_config_updates};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
@@ -63,6 +63,64 @@ async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transa
         },
         None,
     )
+}
+
+#[tokio::test]
+async fn test_catch_up_isolates_stores_with_matching_manifest_etags() {
+    let first = test_commit_table(4, 2).await;
+    let mut second = test_commit_table(4, 2).await;
+    assert_eq!(first.state.uri, second.state.uri);
+    assert!(!Arc::ptr_eq(
+        &first.state.object_store.inner,
+        &second.state.object_store.inner,
+    ));
+    let update_config = |key: &str| {
+        Transaction::new(
+            1,
+            Operation::UpdateConfig {
+                config_updates: Some(translate_config_updates(
+                    &HashMap::from([(key.to_owned(), "value".to_owned())]),
+                    &[],
+                )),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: Default::default(),
+            },
+            None,
+        )
+    };
+    let first_update = CommitBuilder::new(Arc::new(first.clone()))
+        .execute(update_config("other"))
+        .await
+        .unwrap();
+    let second_transaction = update_config("touch");
+    let second_update = CommitBuilder::new(Arc::new(second.clone()))
+        .execute(second_transaction.clone())
+        .await
+        .unwrap();
+    let first_location = first_update.manifest_location();
+    let second_location = second_update.manifest_location();
+    assert_eq!(first_location.path, second_location.path);
+    assert_eq!(first_location.size, second_location.size);
+    assert_eq!(first_location.e_tag, second_location.e_tag);
+    assert!(first_location.e_tag.is_some());
+
+    // Both table handles are already bound to their own stores. Give them a
+    // shared metadata cache to exercise catch-up independently of table open.
+    second.state.metadata_cache = first.state.metadata_cache.clone();
+    let (_, transactions) =
+        super::load_and_sort_new_transactions(&second, super::TransactionReadSource::SessionCache)
+            .await
+            .unwrap();
+    assert_eq!(transactions.len(), 1);
+    assert_eq!(transactions[0].1.uuid, second_transaction.uuid);
+    let result = super::check_versions_since_read(
+        &second,
+        &update_config("touch"),
+        &ManifestBuildConfig::default(),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::IncompatibleTransaction { .. })));
 }
 
 #[derive(Debug, Default)]

@@ -354,6 +354,7 @@ impl LocalObjectReader {
             known_size,
             Default::default(),
             DEFAULT_LOCAL_IO_PARALLELISM,
+            None,
         )
         .await
     }
@@ -366,14 +367,32 @@ impl LocalObjectReader {
         known_size: Option<usize>,
         io_tracker: Arc<IOTracker>,
         io_parallelism: usize,
+        expected_etag: Option<&str>,
     ) -> Result<Box<dyn Reader>> {
         let path = path.clone();
         let local_path = to_local_path(&path);
+        let expected_etag = expected_etag.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let file = File::open(&local_path).map_err(|e| match e.kind() {
                 ErrorKind::NotFound => Error::not_found(path.to_string()),
                 _ => e.into(),
             })?;
+            if let Some(expected_etag) = expected_etag {
+                let metadata = file.metadata()?;
+                let etag = crate::object_writer::get_etag(&metadata);
+                // The local object_store adapter adds an outer pair of quotes.
+                let expected_etag = expected_etag
+                    .strip_prefix('"')
+                    .and_then(|tag| tag.strip_suffix('"'))
+                    .unwrap_or(&expected_etag);
+                if Some(metadata.len() as usize) != known_size || etag != expected_etag {
+                    return Err(object_store::Error::Precondition {
+                        path: path.to_string(),
+                        source: "local object generation changed before read".into(),
+                    }
+                    .into());
+                }
+            }
             let size = OnceCell::new_with(known_size);
             Ok(Box::new(Self {
                 file: Arc::new(file),
