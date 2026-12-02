@@ -469,3 +469,29 @@ def test_filter_depth_limit():
     with pytest.raises(ValueError, match="the filter expression is too long"):
         filter = " AND ".join([f"{column_name} = {i}" for i in range(501)])
         ds.to_table(filter=filter)
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("double_y > 10", [12]),
+        ("y * 2 > 10", [12]),
+        ("y > 1 AND double_y > 10", [12]),
+        ("y > 100 OR double_y > 10", [12]),
+        ("NOT (double_y <= 10)", [12]),
+        ("double_y < 5", [2]),
+    ],
+)
+def test_filter_on_derived_projection_column(tmp_path: Path, predicate, expected):
+    ds = lance.write_dataset(pa.table({"y": [1, 5, 6]}), tmp_path)
+    result = ds.to_table(columns={"double_y": "y * 2"}, filter=predicate)
+    assert result["double_y"].to_pylist() == expected
+
+
+def test_filter_on_derived_column_with_nulls(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table({"y": pa.array([1, None, 5, 6, None, 7], type=pa.int32())}),
+        tmp_path,
+    )
+    result = ds.to_table(columns={"double_y": "y * 2"}, filter="double_y > 10")
+    assert result["double_y"].to_pylist() == [12, 14]

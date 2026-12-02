@@ -30,7 +30,7 @@ pub use metadata::{
 };
 pub use source::TakeOperation;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
@@ -47,7 +47,7 @@ use datafusion_expr::ExprSchemable;
 use futures::stream::{Stream, StreamExt};
 use lance_core::datatypes::BlobHandling;
 use lance_datafusion::aggregate::Aggregate;
-use lance_datafusion::projection::ProjectionPlan;
+use lance_datafusion::projection::{ProjectionPlan, inline_derived_columns};
 use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::DocumentGranularity;
@@ -358,11 +358,28 @@ impl ExprFilter {
     #[allow(unused)]
     #[instrument(level = "trace", name = "filter_to_df", skip_all)]
     pub fn to_datafusion(&self, dataset_schema: &Schema, full_schema: &Schema) -> Result<Expr> {
+        self.to_datafusion_with_derived_columns(dataset_schema, full_schema, &HashMap::new())
+    }
+
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
+    pub fn to_datafusion_with_derived_columns(
+        &self,
+        dataset_schema: &Schema,
+        full_schema: &Schema,
+        derived_columns: &HashMap<String, Expr>,
+    ) -> Result<Expr> {
         match self {
             Self::Sql(sql) => {
                 let schema = Arc::new(ArrowSchema::from(full_schema));
                 let planner = Planner::new(schema.clone());
-                let filter = planner.parse_filter_with_schema(sql, full_schema)?;
+                let filter = if derived_columns.is_empty() {
+                    planner.parse_filter_with_schema(sql, full_schema)?
+                } else {
+                    let parsed = planner.parse_filter_with_schema(sql, full_schema)?;
+                    let inlined = inline_derived_columns(parsed, derived_columns)?;
+                    lance_datafusion::logical_expr::resolve_expr(&inlined, full_schema)?
+                };
 
                 let df_schema = DFSchema::try_from(schema)?;
                 let ret_field = filter.to_field(&df_schema)?.1;
@@ -383,7 +400,6 @@ impl ExprFilter {
                 use lance_datafusion::exec::{LanceExecutionOptions, get_session_context};
 
                 let ctx = get_session_context(&LanceExecutionOptions::default());
-                let state = ctx.state();
                 let schema = Arc::new(ArrowSchema::from(dataset_schema));
                 let expr = parse_substrait(expr, schema.clone(), &ctx.state())
                     .now_or_never()
@@ -399,7 +415,7 @@ impl ExprFilter {
             Self::Substrait(_) => Err(Error::not_supported_source(
                 "Substrait filter is not supported in this build".into(),
             )),
-            Self::Datafusion(expr) => Ok(expr.clone()),
+            Self::Datafusion(expr) => Ok(inline_derived_columns(expr.clone(), derived_columns)?),
         }
     }
 }

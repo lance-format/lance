@@ -4,7 +4,10 @@
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::{
-    logical_expr::{Expr, physical_planning_context::PhysicalPlanningContext},
+    common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+    logical_expr::{
+        Expr, Volatility, expr::ScalarFunction, physical_planning_context::PhysicalPlanningContext,
+    },
     physical_plan::projection::ProjectionExec,
 };
 use datafusion_common::{Column, DFSchema};
@@ -214,6 +217,94 @@ pub struct ProjectionPlan {
 
     /// Original SQL for scoring expressions that must be replanned against the physical schema.
     scoring_exprs: HashMap<String, String>,
+}
+
+pub fn inlinable_derived_columns(
+    plan: &ProjectionPlan,
+    filterable_schema: &ArrowSchema,
+) -> Result<HashMap<String, Expr>> {
+    let candidates: HashMap<String, Expr> = plan
+        .requested_output_expr
+        .iter()
+        .filter(|column| filterable_schema.field_with_name(&column.name).is_err())
+        .filter(|column| !plan.scoring_exprs.contains_key(&column.name))
+        .map(|column| (column.name.clone(), column.expr.clone()))
+        .collect();
+
+    let mut definitions = HashMap::with_capacity(candidates.len());
+    let mut visiting = HashSet::new();
+    let mut resolved = HashSet::new();
+    for (name, expr) in &candidates {
+        if is_inlinable_definition(name, expr, &candidates, &mut visiting, &mut resolved)? {
+            definitions.insert(name.clone(), expr.clone());
+        }
+    }
+    Ok(definitions)
+}
+
+fn is_inlinable_definition(
+    name: &str,
+    expr: &Expr,
+    candidates: &HashMap<String, Expr>,
+    visiting: &mut HashSet<String>,
+    resolved: &mut HashSet<String>,
+) -> Result<bool> {
+    if resolved.contains(name) {
+        return Ok(true);
+    }
+    if !visiting.insert(name.to_string()) {
+        return Ok(false);
+    }
+
+    let mut inlinable = is_immutable(expr)?;
+    if inlinable {
+        for referenced in Planner::column_names_in_expr(expr) {
+            if let Some(definition) = candidates.get(&referenced)
+                && !is_inlinable_definition(
+                    &referenced,
+                    definition,
+                    candidates,
+                    visiting,
+                    resolved,
+                )?
+            {
+                inlinable = false;
+                break;
+            }
+        }
+    }
+
+    visiting.remove(name);
+    if inlinable {
+        resolved.insert(name.to_string());
+    }
+    Ok(inlinable)
+}
+
+fn is_immutable(expr: &Expr) -> Result<bool> {
+    let mut immutable = true;
+    expr.apply(|node| {
+        if let Expr::ScalarFunction(ScalarFunction { func, .. }) = node
+            && func.signature().volatility != Volatility::Immutable
+        {
+            immutable = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(immutable)
+}
+
+pub fn inline_derived_columns(expr: Expr, definitions: &HashMap<String, Expr>) -> Result<Expr> {
+    let rewritten = expr.transform_down(|node| {
+        if let Expr::Column(column) = &node
+            && let Some(definition) = definitions.get(&column.name)
+        {
+            return Ok(Transformed::yes(definition.clone()));
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok(rewritten.data)
 }
 
 impl ProjectionPlan {

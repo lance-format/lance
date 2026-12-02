@@ -3106,3 +3106,166 @@ async fn test_batch_readahead_bounds_decode_concurrency() {
             .contains("batch_readahead must be greater than 0")
     );
 }
+
+#[rstest]
+#[case::derived_column("double_y > 10", vec![12])]
+#[case::inline_equivalent("y * 2 > 10", vec![12])]
+#[case::conjunction("y > 1 AND double_y > 10", vec![12])]
+#[case::disjunction("y > 100 OR double_y > 10", vec![12])]
+#[case::negation("NOT (double_y <= 10)", vec![12])]
+#[case::less_than("double_y < 5", vec![2])]
+#[tokio::test]
+async fn test_filter_on_derived_projection_column(
+    #[case] predicate: &str,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter(predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_derived_column_with_nulls_and_multiple_fragments() {
+    let batch =
+        arrow_array::record_batch!(("y", Int32, [Some(1), None, Some(5), Some(6), None, Some(7)]))
+            .unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("double_y > 10")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![12, 14];
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_complex_derived_expression() {
+    let batch =
+        arrow_array::record_batch!(("a", Int32, [1, 5, 6]), ("b", Int32, [10, 20, 30])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("total", "a + b"), ("magnitude", "abs(a - 10)")])
+        .unwrap()
+        .filter("total > 20 AND magnitude > 4")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![25];
+    assert_eq!(
+        result["total"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_derived_column_with_limit() {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6, 7, 8])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("double_y > 10")
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![12, 14];
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_unknown_column_is_still_rejected() {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let error = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("missing_column > 10")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("missing_column"), "{error}");
+}
