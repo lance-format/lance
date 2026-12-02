@@ -4365,6 +4365,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-smithy-runtime-api",
  "byteorder",
  "bytes",
  "chrono",
