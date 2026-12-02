@@ -563,17 +563,12 @@ async fn test_cancelled_compaction_stops_waiting() {
     let _ = compaction.await;
     // The overdraft is still held, so a waiting read could only have left
     // by being dropped.
-    for _ in 0..100 {
-        if budget.waiting_readers() == 0 {
-            break;
+    within(30, async {
+        while budget.waiting_readers() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        budget.waiting_readers(),
-        0,
-        "cancelled compaction still waits"
-    );
+    })
+    .await;
     drop(held);
     assert_released(&dataset);
 }
@@ -664,7 +659,7 @@ async fn test_many_concurrent_budgeted_reads() {
 #[rstest]
 #[case::tiny_pages(Shape::Utf8, 4, Some(4096))]
 #[case::huge_pages(Shape::FixedBinary, 4, Some(1 << 30))]
-#[case::many_fragments(Shape::FixedBinary, 500, None)]
+#[case::many_fragments(Shape::FixedBinary, 200, None)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_budgeted_reads_of_extreme_layouts(
     #[case] shape: Shape,

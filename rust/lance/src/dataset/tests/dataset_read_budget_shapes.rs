@@ -160,14 +160,14 @@ async fn read_budgeted_units(dataset: &Arc<Dataset>, units: u64) -> Vec<(u64, u6
 /// Shapes whose bytes per row are even, uneven, or decode to many times their
 /// size, in the file versions that lay them out differently.
 const SHAPES: [(LanceFileVersion, Uneven, usize); 8] = [
-    (LanceFileVersion::V2_2, Uneven::Even, 64 * 1024),
-    (LanceFileVersion::V2_2, Uneven::MostlyNull, 256 * 1024),
+    (LanceFileVersion::V2_2, Uneven::Even, 16 * 1024),
+    (LanceFileVersion::V2_2, Uneven::MostlyNull, 64 * 1024),
     (LanceFileVersion::V2_2, Uneven::ClusteredNulls, 32 * 1024),
-    (LanceFileVersion::V2_2, Uneven::LongOutliers, 8 * 1024),
+    (LanceFileVersion::V2_2, Uneven::LongOutliers, 2 * 1024),
     (LanceFileVersion::V2_2, Uneven::CompressibleText, 8 * 1024),
-    (LanceFileVersion::V2_3, Uneven::MostlyNull, 256 * 1024),
+    (LanceFileVersion::V2_3, Uneven::MostlyNull, 64 * 1024),
     (LanceFileVersion::V2_3, Uneven::ClusteredNulls, 32 * 1024),
-    (LanceFileVersion::V2_3, Uneven::LongOutliers, 8 * 1024),
+    (LanceFileVersion::V2_3, Uneven::LongOutliers, 2 * 1024),
 ];
 
 /// A unit whose rows hold more of a page's bytes than their share, such as

@@ -706,7 +706,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_charge_output_keeps_pages_requested_meanwhile() {
         let (_budget, scan) = scan_budget();
-        for _ in 0..200 {
+        for _ in 0..1000 {
             let unit = scan.admission().reserve(100, estimate(1000, 1000, 0)).await;
             let requests = {
                 let unit = unit.clone();
