@@ -2621,6 +2621,38 @@ def test_fts_combined_fields_query(tmp_path, operator, combined_ids, multi_ids):
     )
 
 
+@pytest.mark.parametrize("names", [("A", "a"), ("A.x", "a.x")])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fts_combined_nested_exact_paths_on_unindexed_fragments(
+    tmp_path, names, reverse
+):
+    values = pa.StructArray.from_arrays(
+        [
+            pa.array(["zz", "zz", "aa", None, "", "aa"]),
+            pa.array(["zz", "zz", None, "aa", "aa", ""]),
+        ],
+        names=list(names),
+    )
+    data = pa.table({"id": range(6), "s": values})
+    dataset = lance.write_dataset(data.slice(0, 2), tmp_path)
+    columns = [f"s.`{name}`" if "." in name else f"s.{name}" for name in names]
+    for column in columns:
+        dataset.create_scalar_index(column, "INVERTED")
+    dataset = lance.write_dataset(
+        data.slice(2), tmp_path, mode="append", max_rows_per_file=2
+    )
+    assert len(dataset.get_fragments()) == 3
+    selected = dataset.to_table(
+        columns=["id"],
+        full_text_query=CombinedFieldsQuery(
+            "aa",
+            list(reversed(columns)) if reverse else columns,
+            operator=FullTextOperator.OR,
+        ),
+    )
+    assert set(selected["id"].to_pylist()) == {2, 3, 4, 5}
+
+
 def test_fts_combined_fields_boost_validation(tmp_path):
     # Per-column boosts must be >= 1 (Lucene CombinedFieldQuery constraint), and
     # the boost count must match the column count.

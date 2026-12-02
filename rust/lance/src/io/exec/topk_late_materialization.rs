@@ -174,6 +174,7 @@ impl TopKLateMaterialization {
         let mut chain = Vec::new();
         let mut dropped_takes = Vec::new();
         let mut augmented_fields = HashSet::new();
+        let mut output_blob_handling = None;
         let mut current = sort.input().clone();
         loop {
             if let Some(read) = current.downcast_ref::<FilteredReadExec>() {
@@ -189,6 +190,10 @@ impl TopKLateMaterialization {
                 // rejects filters, scan ranges, and deleted rows, and the
                 // guard above excludes physical row selections and fragment scopes.
                 record_augmented_fields(&current, &mut augmented_fields);
+                // The scan can use descriptors for filtering while this take produces
+                // payload bytes. Keep the outermost take's requested representation.
+                output_blob_handling
+                    .get_or_insert_with(|| read.options().projection.blob_handling.clone());
                 dropped_takes.push(read.dataset().clone());
             } else if let Some(take) = current.downcast_ref::<TakeExec>() {
                 record_augmented_fields(&current, &mut augmented_fields);
@@ -287,7 +292,7 @@ impl TopKLateMaterialization {
             .empty_projection()
             .union_arrow_schema(&source_schema, OnMissing::Ignore)
             .map_err(|e| e.to_string())?
-            .with_blob_handling(full.blob_handling.clone());
+            .with_blob_handling(output_blob_handling.unwrap_or_else(|| full.blob_handling.clone()));
         let mut narrow = dataset
             .empty_projection()
             .union_columns(read_columns, OnMissing::Ignore)
@@ -490,9 +495,11 @@ fn rebuild(
     input: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>, String> {
     if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
-        // Keep the selected columns the narrowed read still has, plus the row id.
+        // Keep the original order where possible. Narrowing can move sort columns
+        // below a dropped take, so an earlier projection must also carry those
+        // newly available columns through to the sort.
         let schema = input.schema();
-        let kept = projection
+        let mut kept = projection
             .expr()
             .iter()
             .filter_map(|projected| {
@@ -500,7 +507,13 @@ fn rebuild(
                 (column.name() != ROW_ID && schema.index_of(column.name()).is_ok())
                     .then_some((column.name(), projected.alias.as_str()))
             })
-            .chain([(ROW_ID, ROW_ID)]);
+            .chain([(ROW_ID, ROW_ID)])
+            .collect::<Vec<_>>();
+        for field in schema.fields() {
+            if !kept.iter().any(|(_, alias)| *alias == field.name()) {
+                kept.push((field.name(), field.name()));
+            }
+        }
         return project(input, kept);
     }
     if let Some(filter) = node.downcast_ref::<FilterExec>() {

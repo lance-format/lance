@@ -617,6 +617,50 @@ The first non-null handle supplies default I/O parallelism and buffer size.
 Use the positive `io_parallelism` and `io_buffer_size` keyword arguments to
 override them. Empty and all-`None` inputs issue no storage requests.
 
+### Open handles from scanned descriptors
+
+An engine that already scanned Blob v2 descriptors can call `open_blob_files`
+without taking the descriptor column again. Pass the existing five-field struct,
+the original blob leaf's field ID, and one original physical fragment ID per
+descriptor. Selected elements of a blob list repeat their root row's fragment ID;
+their element positions remain the engine's output mapping.
+
+```python
+table = ds.to_table(columns=["blob"], with_row_address=True)
+descriptions = table["blob"].combine_chunks()
+field_id = ds.lance_schema.field("blob").id()
+fragment_ids = [address >> 32 for address in table["_rowaddr"].to_pylist()]
+handles = ds.open_blob_files(field_id, fragment_ids, descriptions)
+try:
+    payloads = lance.read_blob_files(handles)
+finally:
+    for handle in handles:
+        if handle is not None:
+            handle.close()
+```
+
+This returns lazy handles, preserving input order, duplicates and null versus
+empty blobs. It does not fetch payload bytes. External blobs with unknown sizes
+can require metadata requests. Descriptor layout, field type, fragment membership
+and range validation are performed in Rust.
+
+The Java equivalent is `Dataset.openBlobFiles(fieldId, fragmentIds, descriptors)`.
+Pass the scanned `StructVector` to preserve its parent null bitmap, or a
+five-column `VectorSchemaRoot` whose null descriptors have a null `kind`.
+`BlobReads.readFiles` and `BlobReads.readFileRanges` return an `AutoCloseable`
+`BlobReadStream`. Each `BlobReadResult` contains the original request index and
+caller-owned Java bytes. `Dataset.readBlobs*` and `Dataset.readBlobRanges*`
+provide the row-selector forms of the same native reader.
+Close each non-null `BlobFile` handle as well as the stream. Closing the stream
+does not close the caller's handles.
+
+The descriptors must belong to the supplied dataset version. An engine that
+transports them must preserve their source, field and fragment association and
+reopen the intended source. This API does not verify the descriptor's provenance
+or acquire retention. Keep snapshots and backing objects available until every
+consumer and retry finishes. A native `BlobFile` handle is process-local and must
+be reconstructed on the receiving worker.
+
 ### Read blob columns as Arrow binary
 
 ```python

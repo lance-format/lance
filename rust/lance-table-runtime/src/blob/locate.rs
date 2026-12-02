@@ -263,6 +263,74 @@ pub async fn collect_blob_v2_descriptor_files(
 /// `(base_id, uri)`.
 pub type ExternalBlobSizes = HashMap<(u32, String), u64>;
 
+pub(super) async fn open_blob_files(
+    table: &Table,
+    field_id: u32,
+    fragment_ids: &[u32],
+    descriptions: &StructArray,
+) -> Result<Vec<Option<BlobFile>>> {
+    if BlobV2Layout::classify(descriptions.fields()) != Some(BlobV2Layout::Descriptor) {
+        return Err(Error::invalid_input(format!(
+            "Expected Blob V2 descriptor fields (kind, position, size, blob_id, blob_uri), got {:?}",
+            descriptions.fields()
+        )));
+    }
+    if fragment_ids.len() != descriptions.len() {
+        return Err(Error::invalid_input(format!(
+            "fragment_ids length {} does not match descriptor count {}",
+            fragment_ids.len(),
+            descriptions.len()
+        )));
+    }
+    let schema_id = i32::try_from(field_id).map_err(|_| {
+        Error::invalid_input(format!(
+            "field_id {field_id} exceeds the stored field ID range"
+        ))
+    })?;
+    let field = table.schema().field_by_id(schema_id).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "Blob field_id {field_id} not found in dataset schema"
+        ))
+    })?;
+    if !field.is_blob_v2() {
+        return Err(Error::invalid_input(format!(
+            "field_id {field_id} ({}) is not a Blob V2 field",
+            field.name
+        )));
+    }
+    // Validate every descriptor and fragment before resolving external lengths.
+    // Selected list elements share their root row's fragment; no row offset is needed.
+    let stored = (0..descriptions.len())
+        .map(|row| StoredBlob::parse(descriptions, row))
+        .collect::<Result<Vec<_>>>()?;
+    let mut checked_fragments = roaring::RoaringBitmap::new();
+    for (index, (blob, &fragment_id)) in stored.iter().zip(fragment_ids).enumerate() {
+        if blob.is_none() || !checked_fragments.insert(fragment_id) {
+            continue;
+        }
+        let fragment = table.get_fragment(fragment_id as usize).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "descriptor index {index} references missing fragment_id {fragment_id}"
+            ))
+        })?;
+        if fragment.data_file_for_field(field_id).is_none() {
+            return Err(Error::invalid_input(format!(
+                "descriptor index {index}: field_id {field_id} has no data file in fragment_id {fragment_id}"
+            )));
+        }
+    }
+    let mut locator = BlobLocator::new(table, field_id);
+    locator.prefetch_external_sizes(descriptions).await?;
+    let mut files = Vec::with_capacity(stored.len());
+    for (blob, &fragment_id) in stored.iter().zip(fragment_ids) {
+        files.push(match blob {
+            Some(blob) => Some(locator.locate_in_fragment(blob, fragment_id).await?),
+            None => None,
+        });
+    }
+    Ok(files)
+}
+
 /// The data file that holds a blob field within one fragment.
 #[derive(Clone)]
 struct BlobReadLocation {
@@ -390,21 +458,34 @@ impl<'a> BlobLocator<'a> {
     /// External blobs with an unknown size issue a request for the object
     /// length unless [`Self::prefetch_external_sizes`] already resolved it.
     pub async fn locate(&mut self, blob: &StoredBlob<'_>, row_addr: u64) -> Result<BlobFile> {
+        self.locate_in_fragment(blob, RowAddress::from(row_addr).fragment_id())
+            .await
+    }
+
+    /// Resolve an already-scanned descriptor using its original fragment.
+    ///
+    /// The descriptor supplies its logical range; locating it does not require
+    /// the original row offset or another descriptor read.
+    async fn locate_in_fragment(
+        &mut self,
+        blob: &StoredBlob<'_>,
+        fragment_id: u32,
+    ) -> Result<BlobFile> {
         match *blob {
-            StoredBlob::Empty => self.locate_inline(row_addr, 0, 0).await,
+            StoredBlob::Empty => self.locate_inline(fragment_id, 0, 0).await,
             StoredBlob::Inline { position, size } => {
-                self.locate_inline(row_addr, position, size).await
+                self.locate_inline(fragment_id, position, size).await
             }
             StoredBlob::Packed {
                 blob_id,
                 position,
                 size,
             } => {
-                self.locate_sidecar(row_addr, blob_id, position, size, BlobKind::Packed)
+                self.locate_sidecar(fragment_id, blob_id, position, size, BlobKind::Packed)
                     .await
             }
             StoredBlob::Dedicated { blob_id, size } => {
-                self.locate_sidecar(row_addr, blob_id, 0, size, BlobKind::Dedicated)
+                self.locate_sidecar(fragment_id, blob_id, 0, size, BlobKind::Dedicated)
                     .await
             }
             StoredBlob::External {
@@ -433,7 +514,10 @@ impl<'a> BlobLocator<'a> {
                 position,
                 size,
             } => {
-                let base_id = self.managed_base(base_id, row_addr)?;
+                let base_id = match base_id {
+                    Some(base_id) => Some(base_id),
+                    None => self.data_file(fragment_id)?.base_id,
+                };
                 let root = self.base_root(base_id)?;
                 let store = self.store(base_id).await?;
                 let path = join_base_and_relative_path(&root, uri)?;
@@ -450,7 +534,9 @@ impl<'a> BlobLocator<'a> {
     pub fn managed_base(&mut self, explicit: Option<u32>, row_addr: u64) -> Result<Option<u32>> {
         match explicit {
             Some(base_id) => Ok(Some(base_id)),
-            None => Ok(self.data_file(row_addr)?.base_id),
+            None => Ok(self
+                .data_file(RowAddress::from(row_addr).fragment_id())?
+                .base_id),
         }
     }
 
@@ -458,7 +544,9 @@ impl<'a> BlobLocator<'a> {
     /// `row_addr`, as that data file's base and the sidecar path relative to
     /// the base root.
     pub fn sidecar(&mut self, row_addr: u64, blob_id: u32) -> Result<(Option<u32>, Path)> {
-        let location = self.data_file(row_addr)?.clone();
+        let location = self
+            .data_file(RowAddress::from(row_addr).fragment_id())?
+            .clone();
         let path = blob_path(&location.data_file_dir, &location.data_file_key, blob_id);
         let root = self.base_root(location.base_id)?;
         let relative = path
@@ -467,8 +555,13 @@ impl<'a> BlobLocator<'a> {
         Ok((location.base_id, Path::from_iter(relative)))
     }
 
-    async fn locate_inline(&mut self, row_addr: u64, position: u64, size: u64) -> Result<BlobFile> {
-        let location = self.data_file(row_addr)?.clone();
+    async fn locate_inline(
+        &mut self,
+        fragment_id: u32,
+        position: u64,
+        size: u64,
+    ) -> Result<BlobFile> {
+        let location = self.data_file(fragment_id)?.clone();
         let store = self.store(location.base_id).await?;
         Ok(self
             .file(
@@ -484,13 +577,13 @@ impl<'a> BlobLocator<'a> {
 
     async fn locate_sidecar(
         &mut self,
-        row_addr: u64,
+        fragment_id: u32,
         blob_id: u32,
         position: u64,
         size: u64,
         kind: BlobKind,
     ) -> Result<BlobFile> {
-        let location = self.data_file(row_addr)?.clone();
+        let location = self.data_file(fragment_id)?.clone();
         let store = self.store(location.base_id).await?;
         let path = blob_path(&location.data_file_dir, &location.data_file_key, blob_id);
         Ok(self
@@ -511,12 +604,11 @@ impl<'a> BlobLocator<'a> {
         BlobFile::with_source(source, position, size, kind, uri.map(str::to_string))
     }
 
-    fn data_file(&mut self, row_addr: u64) -> Result<&BlobReadLocation> {
-        let frag_id = RowAddress::from(row_addr).fragment_id();
+    fn data_file(&mut self, frag_id: u32) -> Result<&BlobReadLocation> {
         if !self.fragments.contains_key(&frag_id) {
             let frag = self.table.get_fragment(frag_id as usize).ok_or_else(|| {
                 Error::internal(format!(
-                    "Blob row address {row_addr} references missing fragment {frag_id}"
+                    "Blob descriptor references missing fragment {frag_id}"
                 ))
             })?;
             let data_file = frag.data_file_for_field(self.field_id).ok_or_else(|| {
