@@ -896,7 +896,7 @@ fn assert_resident_schedule(eager: &SearchTrace, signs: &SearchTrace, scoring_ca
 #[case::auto(0)]
 #[tokio::test]
 async fn default_resident_fast_preserves_schedule(#[case] parallelism: i32) {
-    with_compute_concurrency(NonZeroUsize::new(4).unwrap(), async {
+    let check_schedule = Box::pin(async {
         let dir = TempStrDir::default();
         let (dataset, batch) = native_fixture(dir.as_str()).await;
         let strategy = ProbeStrategy::new(Dispatch::Decline, RabitCacheLayout::Planes);
@@ -1050,8 +1050,8 @@ async fn default_resident_fast_preserves_schedule(#[case] parallelism: i32) {
         traced_global(&signs, &nearest, &query, Arc::new(NoFilter), &shortened).await;
         assert_eq!(normal.chunks.lock().unwrap()[0].probes.len(), 1);
         assert!(shortened.chunks.lock().unwrap()[0].probes.len() > 1);
-    })
-    .await;
+    });
+    with_compute_concurrency(NonZeroUsize::new(4).unwrap(), check_schedule).await;
 }
 
 #[tokio::test]
