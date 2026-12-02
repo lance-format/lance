@@ -8,6 +8,7 @@ use std::io::Write;
 use goldenfile::Mint;
 use lance_jsonb::Error;
 use lance_jsonb::Number;
+use lance_jsonb::constants::{MAX_JSON_PATH_DEPTH, MAX_JSON_PATH_LOGICAL_OPERATORS};
 use lance_jsonb::jsonpath::parse_json_path;
 use lance_jsonb::jsonpath::{Expr, Path, PathValue};
 use rstest::rstest;
@@ -192,10 +193,6 @@ fn test_json_path_empty_name(#[case] path: &str, #[case] expected: Path) {
     assert_eq!(json_path.paths[0], Path::Root);
     assert_eq!(json_path.paths[1], expected);
 }
-
-/// Mirror the crate's limits for one JSONPath expression.
-const MAX_JSON_PATH_DEPTH: usize = 64;
-const MAX_JSON_PATH_LOGICAL_OPERATORS: usize = 256;
 
 /// Every recursive rule of the grammar consumes a parenthesis, so the
 /// nesting depth bounds the parser's recursion; and every `&&` or `||` adds

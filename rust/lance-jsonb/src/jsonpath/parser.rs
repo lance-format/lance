@@ -597,7 +597,9 @@ fn fold_logical_chain<'a>(
     }
     // `separated_list1` yields at least one operand.
     let mut exprs = exprs.into_iter();
-    let mut expr = exprs.next().unwrap();
+    let mut expr = exprs
+        .next()
+        .expect("separated_list1 yields at least one operand");
     for right in exprs {
         expr = combine(Box::new(expr), Box::new(right));
     }
