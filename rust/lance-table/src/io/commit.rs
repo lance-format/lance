@@ -50,7 +50,7 @@ pub mod dynamodb;
 pub mod external_manifest;
 
 use lance_core::{Error, Result};
-use lance_io::object_store::{ObjectStore, ObjectStoreExt, ObjectStoreParams};
+use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
 use lance_io::traits::{WriteExt, Writer};
 
 use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
@@ -1275,40 +1275,62 @@ async fn build_dynamodb_external_store(
     .await
 }
 
+/// Resolve a commit handler using the URL scheme or local path.
+///
+/// Use [`commit_handler_from_url_and_store`] when operating on a resolved store.
+///
+/// ```
+/// # use lance_core::Result;
+/// # use lance_table::io::commit::commit_handler_from_url;
+/// # async fn example() -> Result<()> {
+/// let handler = commit_handler_from_url("memory://", &None).await?;
+/// # Ok(())
+/// # }
+/// ```
 pub async fn commit_handler_from_url(
     url_or_path: &str,
-    // This looks unused if dynamodb feature disabled
-    #[allow(unused_variables)] options: &Option<ObjectStoreParams>,
+    options: &Option<ObjectStoreParams>,
 ) -> Result<Arc<dyn CommitHandler>> {
-    let local_handler: Arc<dyn CommitHandler> = if cfg!(windows) {
-        Arc::new(RenameCommitHandler)
-    } else {
-        Arc::new(ConditionalPutCommitHandler)
-    };
+    resolve_commit_handler(url_or_path, options, None).await
+}
 
-    let url = match Url::parse(url_or_path) {
-        Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
-            // On Windows, the drive is parsed as a scheme
-            return Ok(local_handler);
-        }
-        Ok(url) => url,
-        Err(_) => {
-            return Ok(local_handler);
-        }
-    };
+/// Resolve the default commit handler for the store that will publish manifests.
+///
+/// A store with no bound policy uses the same defaults as
+/// [`commit_handler_from_url`]. An `s3+ddb://` URL explicitly selects DynamoDB
+/// coordination regardless of the store's policy.
+///
+/// ```
+/// # use lance_core::Result;
+/// # use lance_io::object_store::ObjectStore;
+/// # use lance_table::io::commit::commit_handler_from_url_and_store;
+/// # async fn example() -> Result<()> {
+/// let uri = "memory://";
+/// let (store, _) = ObjectStore::from_uri(uri).await?;
+/// let handler = commit_handler_from_url_and_store(uri, &None, &store).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn commit_handler_from_url_and_store(
+    url_or_path: &str,
+    options: &Option<ObjectStoreParams>,
+    object_store: &ObjectStore,
+) -> Result<Arc<dyn CommitHandler>> {
+    resolve_commit_handler(url_or_path, options, object_store.commit_handler_type()).await
+}
 
-    match url.scheme() {
-        "file" | "file-object-store" => Ok(local_handler),
-        "s3" | "gs" | "az" | "abfss" | "memory" | "oss" | "tos" | "shared-memory" | "goosefs" => {
-            Ok(Arc::new(ConditionalPutCommitHandler))
-        }
-        "cos" => Ok(Arc::new(TencentCosCommitHandler)),
+async fn resolve_commit_handler(
+    url_or_path: &str,
+    #[allow(unused_variables)] options: &Option<ObjectStoreParams>,
+    store_handler_type: Option<CommitHandlerType>,
+) -> Result<Arc<dyn CommitHandler>> {
+    match Url::parse(url_or_path) {
         #[cfg(not(feature = "dynamodb"))]
-        "s3+ddb" => Err(Error::invalid_input_source(
+        Ok(url) if url.scheme() == "s3+ddb" => Err(Error::invalid_input_source(
             "`s3+ddb://` scheme requires `dynamodb` feature to be enabled".into(),
         )),
         #[cfg(feature = "dynamodb")]
-        "s3+ddb" => {
+        Ok(url) if url.scheme() == "s3+ddb" => {
             if url.query_pairs().count() != 1 {
                 return Err(Error::invalid_input_source(
                     "`s3+ddb://` scheme and expects exactly one query `ddbTableName`".into(),
@@ -1366,15 +1388,24 @@ pub async fn commit_handler_from_url(
                 .await?,
             }))
         }
-        // Default for unrecognized schemes: prefer the conflict-safe
-        // put-if-not-exists handler over `UnsafeCommitHandler`. Most object
-        // stores (including out-of-tree providers registered at runtime) back
-        // onto storage that supports atomic create-if-not-exists, so this makes
-        // concurrent commits fail loudly with a conflict instead of silently
-        // clobbering each other's manifests. A store that genuinely lacks
-        // conditional-put support can still opt back into `UnsafeCommitHandler`
-        // explicitly (e.g. via a caller-supplied commit handler).
-        _ => Ok(Arc::new(ConditionalPutCommitHandler)),
+        url => {
+            let handler_type = store_handler_type.unwrap_or_else(|| {
+                let scheme = url.as_ref().map_or("file", Url::scheme);
+                match scheme {
+                    "cos" => CommitHandlerType::TencentCos,
+                    "file" | "file-object-store" if cfg!(windows) => CommitHandlerType::Rename,
+                    // On Windows, a drive letter parses as a one-character scheme.
+                    scheme if cfg!(windows) && scheme.len() == 1 => CommitHandlerType::Rename,
+                    _ => CommitHandlerType::ConditionalPut,
+                }
+            });
+            Ok(match handler_type {
+                CommitHandlerType::ConditionalPut => Arc::new(ConditionalPutCommitHandler),
+                CommitHandlerType::Rename => Arc::new(RenameCommitHandler),
+                CommitHandlerType::TencentCos => Arc::new(TencentCosCommitHandler),
+                CommitHandlerType::Unsafe => Arc::new(UnsafeCommitHandler),
+            })
+        }
     }
 }
 
@@ -2604,6 +2635,25 @@ mod tests {
             "ConditionalPutCommitHandler",
             "{url} should route to ConditionalPutCommitHandler",
         );
+    }
+
+    #[tokio::test]
+    async fn test_commit_handler_from_url_and_store_preserves_dynamodb_validation() {
+        let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+        let uri = "s3+ddb://example-bucket/dataset";
+        let legacy_error = commit_handler_from_url(uri, &None).await.unwrap_err();
+        let error = commit_handler_from_url_and_store(uri, &None, &store)
+            .await
+            .unwrap_err();
+        let expected = if cfg!(feature = "dynamodb") {
+            "expects exactly one query `ddbTableName`"
+        } else {
+            "requires `dynamodb` feature to be enabled"
+        };
+        for error in [legacy_error, error] {
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     /// A [CommitLock] whose lease records whether it was released, so we can

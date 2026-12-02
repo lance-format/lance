@@ -39,11 +39,21 @@ pub struct OptimizeOptions {
     /// Allow automatic IVF partition splitting and joining with an explicit merge count.
     /// Default: false.
     ///
-    /// Rebalancing is restricted to the latest `num_indices_to_merge` segments.
-    /// If no partition needs adjustment, those segments are still merged with new data.
+    /// With a positive merge count, rebalancing is restricted to the latest
+    /// `num_indices_to_merge` segments. If no partition needs adjustment, those
+    /// segments are still merged with new data.
+    ///
+    /// With a merge count of zero ([`Self::append`]), new data is still appended
+    /// as a delta segment unless the new rows and the newest segments that share
+    /// the newest segment's model leave a partition above or below the thresholds
+    /// derived from the index's `target_partition_size`. Only then are those
+    /// segments merged with the new rows into one rebalanced segment. Every
+    /// oversized partition is split in the same pass, into enough pieces to reach
+    /// the target size, so an index built on a small table keeps up as it grows.
+    /// Vector indices only; other index types append as usual.
+    ///
     /// With an unset merge count, automatic rebalancing remains enabled regardless of
-    /// this option. An explicit merge count of zero is incompatible with this option.
-    /// It also cannot be combined with [`Self::max_rows_per_task`] or
+    /// this option. It cannot be combined with [`Self::max_rows_per_task`] or
     /// [`Self::max_rows_per_segment`]: split builds must retain their reference model.
     pub enable_partition_rebalancing: bool,
 
@@ -215,6 +225,17 @@ impl OptimizeOptions {
     /// For example, `OptimizeOptions::merge(1).with_partition_rebalancing()` merges
     /// new data into the latest segment and adjusts its partitions when needed.
     /// Earlier segments keep their existing models and files.
+    ///
+    /// `OptimizeOptions::append().with_partition_rebalancing()` appends a delta
+    /// segment and rebalances only when a partition outgrows the index's target
+    /// size; see [`Self::enable_partition_rebalancing`].
+    ///
+    /// ```
+    /// use lance_index::optimize::OptimizeOptions;
+    /// let options = OptimizeOptions::append().with_partition_rebalancing();
+    /// assert_eq!(options.num_indices_to_merge, Some(0));
+    /// assert!(options.enable_partition_rebalancing);
+    /// ```
     pub fn with_partition_rebalancing(mut self) -> Self {
         self.enable_partition_rebalancing = true;
         self

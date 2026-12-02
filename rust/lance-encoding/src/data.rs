@@ -475,6 +475,18 @@ impl FixedSizeListBlock {
         self.child.num_values() / self.dimension
     }
 
+    /// The terminal child after traversing fixed-size-list layers and their validity.
+    pub(crate) fn leaf(&self) -> &DataBlock {
+        let mut child = self.child.as_ref();
+        loop {
+            child = match child {
+                DataBlock::FixedSizeList(inner) => &inner.child,
+                DataBlock::Nullable(inner) => &inner.data,
+                _ => return child,
+            };
+        }
+    }
+
     /// Try to flatten a FixedSizeListBlock into a FixedWidthDataBlock
     ///
     /// Returns None if any children are nullable or are not fixed width

@@ -1736,19 +1736,29 @@ mod tests {
             "scoped prefilter read another fragment's deletion file: {deletion_reads:?}"
         );
         // A block list's exclusions stay effective even outside the scope.
-        let blocked = load(ScalarIndexExpr::Not(Box::new(expression(
-            SargableQuery::IsIn(
-                [2, 4, 10]
-                    .into_iter()
-                    .map(|id| ScalarValue::Int64(Some(id)))
-                    .collect(),
-            ),
-        ))))
+        let negated = ScalarIndexExpr::Not(Box::new(expression(SargableQuery::IsIn(
+            [2, 4, 10]
+                .into_iter()
+                .map(|id| ScalarValue::Int64(Some(id)))
+                .collect(),
+        ))));
+        let blocked = load(negated.clone()).await.unwrap();
+        assert_eq!(
+            *blocked,
+            RowAddrMask::BlockList([2, 4, 10].into_iter().collect())
+        );
+
+        // A positive sibling can also change exclusions outside the scope.
+        let include_two = expression(SargableQuery::Equals(ScalarValue::Int64(Some(2))));
+        let blocked = load(ScalarIndexExpr::Or(
+            Box::new(negated),
+            Box::new(include_two),
+        ))
         .await
         .unwrap();
         assert_eq!(
             *blocked,
-            RowAddrMask::BlockList([2, 4, 10].into_iter().collect())
+            RowAddrMask::BlockList([4, 10].into_iter().collect())
         );
     }
 

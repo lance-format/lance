@@ -23,7 +23,9 @@ use log::{debug, trace};
 
 use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
-use crate::compression::{DecompressionStrategy, VariableWidthOffsets};
+use crate::compression::{
+    DecompressionStrategy, PlanarDecompressionStrategy, VariableWidthOffsets,
+};
 use crate::data::{
     BlockInfo, DataBlock, VariableWidthBlock, concat_decoded_arrays, dictionary_batch_limit,
 };
@@ -533,11 +535,12 @@ impl StructuralPrimitiveFieldScheduler {
                     })),
                 ) as Box<dyn StructuralPageScheduler>
             } else {
-                planar::validate_page(page_info, layout, target_field, decompressors)?;
+                let decompressors = PlanarDecompressionStrategy::new(decompressors);
+                planar::validate_page(page_info, layout, target_field, &decompressors)?;
                 Self::page_layout_to_scheduler(
                     page_info,
                     &layout.dense_execution_layout()?,
-                    decompressors,
+                    &decompressors,
                     cache_repetition_index,
                     target_field,
                     list_read_mode,
@@ -1200,6 +1203,13 @@ impl StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
+            if matches!(self.field.data_type(), DataType::Utf8) && page.dictionary_len().is_some() {
+                // A dictionary-page estimate counts the dictionary once. UTF-8
+                // output expands its values and can require many more bytes.
+                return Err(lance_core::Error::not_supported(
+                    "Cannot bound expanded UTF-8 dictionary bytes".to_string(),
+                ));
+            }
             total = total
                 .checked_add(page.decoded_bytes(take)?)
                 .ok_or_else(|| {
@@ -2409,7 +2419,7 @@ mod tests {
             .map(|page_index| PageInfo {
                 num_rows: ROWS_PER_PAGE,
                 priority: page_index * ROWS_PER_PAGE,
-                encoding: PageEncoding::Structural(metadata::PageLayout {
+                encoding: PageEncoding::from(metadata::PageLayout {
                     layout: Some(metadata::page_layout::Layout::ConstantLayout(
                         metadata::ConstantLayout {
                             layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],
