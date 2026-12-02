@@ -519,6 +519,7 @@ class _Dataset:
         include_fts_stats: bool = False,
         include_hnsw_stats: bool = False,
         include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
     ) -> IndexScanStatistics: ...
     def index_scan_statistics_many(
         self,
@@ -530,6 +531,7 @@ class _Dataset:
         include_fts_stats: bool = False,
         include_hnsw_stats: bool = False,
         include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
     ) -> list[IndexScanStatistics]: ...
     def index_term_statistics(
         self, index_name: str, terms: Sequence[str]

@@ -538,6 +538,7 @@ class LanceDataset(pa.dataset.Dataset):
         include_fts_stats: bool = False,
         include_hnsw_stats: bool = False,
         include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
     ) -> IndexScanStatistics:
         """Inspect a named data index at this dataset version.
 
@@ -568,6 +569,12 @@ class LanceDataset(pa.dataset.Dataset):
         Set ``include_hnsw_stats=True`` to read stored graph summaries from
         supported IVF-HNSW root files. This does not open graph partitions
         or enable coverage verification.
+        Set ``include_coverage_gaps=True`` to count eligible live rows missing
+        from supported single-vector IVF indices in covered fragments. This
+        scans the covered vector column and stored index row IDs, and can
+        read deletion and row-ID mapping metadata. The result is available as
+        ``coverage.missing_live_rows`` when membership can be verified.
+        Rows requiring overlay replay are reported separately.
         JSON details report ``target_index_type`` and include
         ``target_index_version`` when the wrapper recorded a version.
 
@@ -592,6 +599,7 @@ class LanceDataset(pa.dataset.Dataset):
             include_fts_stats=include_fts_stats,
             include_hnsw_stats=include_hnsw_stats,
             include_partition_bytes=include_partition_bytes,
+            include_coverage_gaps=include_coverage_gaps,
         )
 
     def index_scan_statistics_many(
@@ -604,6 +612,7 @@ class LanceDataset(pa.dataset.Dataset):
         include_fts_stats: bool = False,
         include_hnsw_stats: bool = False,
         include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
     ) -> list[IndexScanStatistics]:
         """Inspect named indices at this version in input order.
 
@@ -619,6 +628,7 @@ class LanceDataset(pa.dataset.Dataset):
             include_fts_stats=include_fts_stats,
             include_hnsw_stats=include_hnsw_stats,
             include_partition_bytes=include_partition_bytes,
+            include_coverage_gaps=include_coverage_gaps,
         )
 
     def index_term_statistics(
