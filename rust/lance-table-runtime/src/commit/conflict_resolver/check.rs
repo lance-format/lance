@@ -4,6 +4,7 @@
 mod create_index;
 mod rewrite;
 
+use super::message;
 use super::*;
 use lance_table::transaction::action::{Footprint, Verdict, Window};
 
@@ -121,25 +122,20 @@ impl<'a> TransactionRebase<'a> {
     /// committed since it read, in version order.
     ///
     /// An action set is checked once, against the change from the version the
-    /// first of them landed on to the latest (see [`Footprint`]). Anything else is checked pair
+    /// first of them landed on to the latest (see [`Footprint`]). A named
+    /// operation among them cannot state what it touched, so it conflicts,
+    /// but the change it made still says why. Anything else is checked pair
     /// by pair, as [`Self::check_txn`] does.
     pub fn check_txns(&mut self, committed: &[(u64, &Transaction)]) -> Result<()> {
-        let (Operation::CompositeOperation(_), Some((last, last_transaction))) =
-            (&self.transaction.operation, committed.last())
-        else {
+        if !matches!(self.transaction.operation, Operation::CompositeOperation(_))
+            || committed.is_empty()
+        {
             for (version, transaction) in committed {
                 self.check_txn(transaction, *version)?;
             }
             return Ok(());
-        };
-        let Some(footprints) = committed
-            .iter()
-            .map(|(_, transaction)| self.committed_footprint(transaction))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Err(self.retryable_conflict_err(last_transaction, *last));
-        };
-        self.check_window(footprints, last_transaction, *last)
+        }
+        self.check_window(committed)
     }
 
     /// Whether an action set and `other_transaction`, committed as
@@ -162,56 +158,39 @@ impl<'a> TransactionRebase<'a> {
         if !self.checks_by_footprint() {
             return Err(self.retryable_conflict_err(other_transaction, other_version));
         }
-        let Some(footprint) = self.committed_footprint(other_transaction) else {
-            return Err(self.retryable_conflict_err(other_transaction, other_version));
-        };
-        self.check_window(vec![footprint], other_transaction, other_version)
-    }
-
-    /// The footprint of `transaction`, committed: an action set's, from its
-    /// actions. A named operation's cannot be stated.
-    fn committed_footprint(&self, transaction: &Transaction) -> Option<Footprint> {
-        match &transaction.operation {
-            Operation::CompositeOperation(composite_operation) => {
-                Some(Footprint::from(composite_operation))
-            }
-            _ => None,
-        }
+        self.check_window(&[(other_version, other_transaction)])
     }
 
     /// Check this transaction against the change the commits being checked
-    /// made, by the transactions whose footprints are `committed`,
-    /// the last of which is `last` at `last_version`.
-    fn check_window(
-        &mut self,
-        committed: Vec<Footprint>,
-        last: &Transaction,
-        last_version: u64,
-    ) -> Result<()> {
+    /// made, by `committed`, in version order.
+    fn check_window(&mut self, committed: &[(u64, &Transaction)]) -> Result<()> {
+        let Some((last_version, last)) = committed.last() else {
+            return Ok(());
+        };
         let (Some(since), Some(latest)) = (
             self.window_bounds.since.clone(),
             self.window_bounds.latest.clone(),
         ) else {
-            return Err(self.retryable_conflict_err(last, last_version));
+            return Err(self.retryable_conflict_err(last, *last_version));
         };
-        match Footprint::of(&self.transaction).check(&Window::new(&since, &latest, committed)) {
-            Verdict::Compatible => Ok(()),
-            Verdict::Conflict(reason) => {
-                Err(self.window_conflict_err(since.version, last_version, &reason))
-            }
-        }
-    }
-
-    fn window_conflict_err(&self, since: u64, latest: u64, reason: &str) -> Error {
-        Error::retryable_commit_conflict_source(
-            latest,
-            format!(
-                "This {} transaction was preempted by the transactions committed after \
-                 version {since} up to version {latest}: {reason}. Please retry.",
-                self.transaction.operation
-            )
-            .into(),
-        )
+        let footprints = committed
+            .iter()
+            .map(|(_, transaction)| Footprint::of(transaction))
+            .collect();
+        let conflict = match Footprint::of(&self.transaction)
+            .check(&Window::new(&since, &latest, footprints))
+        {
+            Verdict::Compatible => return Ok(()),
+            Verdict::Conflict(conflict) => conflict,
+        };
+        let Operation::CompositeOperation(ours) = &self.transaction.operation else {
+            return Err(self.retryable_conflict_err(last, *last_version));
+        };
+        let read_schema = self.read_schema.as_ref().unwrap_or(&since.schema);
+        Err(Error::retryable_commit_conflict_source(
+            *last_version,
+            message::window_conflict_message(&conflict, ours, read_schema, committed).into(),
+        ))
     }
 
     fn check_delete_txn(

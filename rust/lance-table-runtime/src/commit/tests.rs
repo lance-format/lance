@@ -15,6 +15,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_table::format::{DeletionFile, DeletionFileType};
 use lance_table::format::{Fragment, IndexFile, IndexMetadata, Manifest, ManifestBuildConfig};
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
@@ -25,8 +26,8 @@ use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
 use lance_table::transaction::action::{
-    Action, AlterField, CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref,
-    TombstoneFieldData, UserStep,
+    Action, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref,
+    SetDeletionFile, TombstoneFieldData, UserStep,
 };
 use lance_table::transaction::{Operation, Transaction, UpdateMap};
 use object_store::path::Path;
@@ -863,7 +864,7 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
     assert!(
         error
             .to_string()
-            .contains("applies to the version it read, 1, but not to the latest, 2"),
+            .contains("no longer applies after concurrent commits (version 2 \"step\")"),
         "{error}"
     );
 }
@@ -907,10 +908,220 @@ async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits(
         "{error:?}"
     );
     assert!(
-        error
-            .to_string()
-            .contains("applies to the version it read, 1, but not to the latest, 3"),
+        error.to_string().contains(
+            "no longer applies after concurrent commits (version 2 \"step\", version 3 \"step\")"
+        ),
         "{error}"
+    );
+}
+
+/// What a retryable conflict tells the user, without the error's wrapping.
+fn conflict_message(error: &Error) -> String {
+    match error {
+        Error::RetryableCommitConflict { source, .. } => source.to_string(),
+        other => panic!("expected a retryable conflict, got {other:?}"),
+    }
+}
+
+fn deletion_file(id: u64) -> DeletionFile {
+    DeletionFile {
+        read_version: 1,
+        id,
+        file_type: DeletionFileType::Array,
+        num_deleted_rows: Some(1),
+        base_id: None,
+        inline: None,
+        path: None,
+    }
+}
+
+/// A window conflict names the step that conflicts, the commit it conflicts
+/// with, and what collided, in user terms.
+#[tokio::test]
+async fn standalone_window_conflict_names_the_step_and_the_commit() {
+    let read = test_commit_table(4, 2).await;
+    let mut fragment = read.manifest.fragments[0].clone();
+    fragment.deletion_file = Some(deletion_file(1));
+    let theirs = Transaction::new_from_version(
+        read.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![fragment],
+            deleted_fragment_ids: vec![],
+            predicate: "a = 0".into(),
+        },
+    );
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "delete rows where a = 1",
+            vec![Action::SetDeletionFile(
+                SetDeletionFile::try_new_unchecked(Ref::Committed(0), deletion_file(2), None, true)
+                    .unwrap(),
+            )],
+        )])),
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict: step \"delete rows where a = 1\" conflicts with a concurrent Delete \
+         (version 2): rows were removed from fragment 0, which this step writes. Retry the \
+         operation."
+    );
+}
+
+/// An action set the latest version rejects names the step being applied and
+/// the commits since it read.
+#[tokio::test]
+async fn standalone_replay_conflict_names_the_step_and_the_commits() {
+    let read = test_commit_table(4, 2).await;
+    let add_c = || {
+        Action::AddField(AddField::new(
+            0,
+            lance_core::datatypes::Field::try_from(ArrowField::new("c", DataType::Int32, true))
+                .unwrap(),
+        ))
+    };
+    let theirs = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "add column 'c'",
+            vec![add_c()],
+        )])),
+    );
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![
+            UserStep::new(
+                "tag the table",
+                vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+                    UpdateMap {
+                        update_entries: vec![("tag", Some("v1")).into()],
+                        replace: false,
+                    },
+                ))],
+            ),
+            UserStep::new("", vec![add_c()]),
+        ])),
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict: step 2 of 2 no longer applies after concurrent commits (version 2 \
+         \"add column 'c'\"): AddField names a field \"c\", but field 2 already has that name \
+         at the same level; field names are unique among siblings. Retry the operation."
+    );
+}
+
+/// A step that became thousands of actions is still one step to the user:
+/// the conflict names it, never the actions.
+#[tokio::test]
+async fn standalone_conflict_on_a_large_step_names_the_step_not_its_actions() {
+    let read = test_commit_table(4, 2).await;
+    let set_keys = |description: &str| {
+        Transaction::new_from_version(
+            read.version_id(),
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                description,
+                (0..10_000)
+                    .map(|key| {
+                        Action::ConfigUpdate(ConfigUpdate::default().with_config(UpdateMap {
+                            update_entries: vec![(format!("key-{key}").as_str(), Some("v")).into()],
+                            replace: false,
+                        }))
+                    })
+                    .collect(),
+            )])),
+        )
+    };
+    let theirs = set_keys("import settings");
+    let ours = set_keys("restore settings");
+
+    let error = commit_after(read.clone(), theirs, ours).await.unwrap_err();
+
+    let message = conflict_message(&error);
+    assert!(
+        message.starts_with(
+            "Commit conflict: step \"restore settings\" conflicts with a concurrent step \
+             \"import settings\" (version 2): config key 'key-"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(" was changed. Retry the operation."),
+        "{message}"
+    );
+    assert!(!message.contains("ConfigUpdate"), "{message}");
+    assert!(!message.contains("MapEntry"), "{message}");
+    assert!(message.len() < 200, "{message}");
+}
+
+/// Every conflicting step is counted, though only three are named.
+#[tokio::test]
+async fn standalone_conflict_counts_the_steps_it_does_not_name() {
+    let read = test_commit_table(4, 2).await;
+    let keys = ["a", "b", "c", "d", "e"];
+    let set_key = |key: &str| {
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![(key, Some("v")).into()],
+                replace: false,
+            },
+        ))]
+    };
+    let theirs = action_set(&read, keys.iter().flat_map(|key| set_key(key)).collect());
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(
+            keys.iter()
+                .map(|key| UserStep::new(format!("set {key}"), set_key(key)))
+                .collect(),
+        )),
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict: steps \"set a\", \"set b\", \"set c\" and 2 more conflict with a \
+         concurrent step \"step\" (version 2): config key 'a' was changed. Retry the operation."
+    );
+}
+
+/// A named operation that loses to an action set names the action set's
+/// step, not `CompositeOperation`.
+#[tokio::test]
+async fn standalone_named_operation_conflict_names_the_concurrent_step() {
+    let read = test_commit_table(4, 2).await;
+    let theirs = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "add column 'c'",
+            vec![Action::AddField(AddField::new(
+                0,
+                lance_core::datatypes::Field::try_from(ArrowField::new("c", DataType::Int32, true))
+                    .unwrap(),
+            ))],
+        )])),
+    );
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![1],
+            predicate: "a >= 2".into(),
+        },
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict: this Delete conflicts with a concurrent step \"add column 'c'\" \
+         (version 2). Retry the operation."
     );
 }
 

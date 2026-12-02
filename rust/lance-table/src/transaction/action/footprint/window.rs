@@ -4,7 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
-use super::{ConfigMap, Footprint, Part, Verdict};
+use super::{Attribution, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
@@ -12,7 +12,7 @@ use crate::transaction::action::apply::TOMBSTONED_FIELD;
 use lance_core::datatypes::{Field, LogicalType};
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// What changed between the manifest `since` and the latest one, and the
 /// footprints of the transactions committed in between.
@@ -244,40 +244,151 @@ impl Footprint {
     /// `window`.
     pub fn check(&self, window: &Window<'_>) -> Verdict {
         match self.conflict_in(window) {
-            Ok(()) => Verdict::Compatible,
-            Err(reason) => Verdict::Conflict(reason),
+            None => Verdict::Compatible,
+            Some(conflict) => Verdict::Conflict(conflict),
         }
     }
 
     /// Why this transaction cannot land at the end of `window`, if it cannot.
-    fn conflict_in(&self, window: &Window<'_>) -> Result<(), String> {
+    ///
+    /// A compatible transaction has every part and forbid checked once, as it
+    /// must anyway; a conflicting one is checked no further, so every
+    /// conflicting step is counted at no extra cost. A committed
+    /// transaction that cannot state what it touched is checked for last, so
+    /// that a change the manifests do show explains the conflict instead.
+    fn conflict_in(&self, window: &Window<'_>) -> Option<Conflict> {
         if self.did.opaque {
-            return Err("what this transaction touches cannot be stated".into());
+            return Some(Conflict {
+                steps: self.opaque_step.into_iter().collect(),
+                more_steps: 0,
+                cause: ConflictCause::Unstated,
+                committed: None,
+            });
         }
         let committed = &window.committed;
-        for theirs in committed {
-            if theirs.did.opaque {
-                return Err("a concurrent transaction touched what cannot be stated".into());
+        if let Some(index) = committed.iter().position(|theirs| theirs.did.reset_table) {
+            return Some(self.whole_conflict(
+                ConflictCause::TableReset,
+                Some(Attribution { index, step: None }),
+            ));
+        }
+
+        // Every part is checked whether or not it conflicts, as a compatible
+        // transaction must be, so counting every conflicting step costs nothing
+        // extra. Forbids of a step already counted are skipped once a cause is
+        // known.
+        let mut steps: BTreeSet<usize> = BTreeSet::new();
+        let mut changed: Option<&Part> = None;
+        for (part, step) in &self.parts {
+            if window.changed(part) {
+                steps.insert(*step);
+                if changed.is_none_or(|plainest| part < plainest) {
+                    changed = Some(part);
+                }
             }
-            if theirs.did.reset_table {
-                return Err("a concurrent transaction reset the table".into());
+        }
+        let mut cause =
+            changed.map(|part| (ConflictCause::Changed(part.clone()), window.attribute(part)));
+
+        for (index, theirs) in committed.iter().enumerate() {
+            for (forbid, step) in &self.forbids {
+                if cause.is_some() && steps.contains(step) {
+                    continue;
+                }
+                if forbid.occurs_in(&theirs.did, &window.since.schema) {
+                    steps.insert(*step);
+                    cause.get_or_insert_with(|| {
+                        (
+                            ConflictCause::Collision(forbid.collision()),
+                            Some(Attribution { index, step: None }),
+                        )
+                    });
+                }
             }
         }
 
-        if let Some(part) = self.parts.iter().find(|part| window.changed(part)) {
-            return Err(format!("{part:?} changed"));
+        if let Some((cause, committed)) = cause {
+            let named = steps.len().min(Conflict::MAX_STEPS);
+            return Some(Conflict {
+                steps: steps.iter().copied().take(named).collect(),
+                more_steps: steps.len() - named,
+                cause,
+                committed,
+            });
         }
+        committed
+            .iter()
+            .position(|theirs| theirs.did.opaque)
+            .map(|index| {
+                self.whole_conflict(
+                    ConflictCause::CommittedUnstated,
+                    Some(Attribution { index, step: None }),
+                )
+            })
+    }
 
-        for theirs in committed {
-            if let Some(forbid) = self
-                .forbids
+    /// A conflict with the whole of this transaction rather than a part of
+    /// it, which names its first steps.
+    fn whole_conflict(&self, cause: ConflictCause, committed: Option<Attribution>) -> Conflict {
+        let named = self.steps.min(Conflict::MAX_STEPS);
+        Conflict {
+            steps: (0..named).collect(),
+            more_steps: self.steps - named,
+            cause,
+            committed,
+        }
+    }
+}
+
+impl Window<'_> {
+    /// The committed transaction that changed `part`: the first whose
+    /// footprint touches it, else the first that touches the same fragment
+    /// or field. Failing that, a committed transaction whose footprint cannot
+    /// be stated, if it is the only one, or the only committed transaction.
+    fn attribute(&self, part: &Part) -> Option<Attribution> {
+        let touching = |touches: &dyn Fn(&Part) -> bool| {
+            self.committed
                 .iter()
-                .find(|forbid| forbid.occurs_in(&theirs.did, &window.since.schema))
-            {
-                return Err(forbid.describe());
-            }
-        }
-        Ok(())
+                .enumerate()
+                .find_map(|(index, theirs)| {
+                    theirs
+                        .parts
+                        .iter()
+                        .filter(|(theirs, _)| touches(theirs))
+                        .map(|(_, step)| *step)
+                        .min()
+                        .map(|step| Attribution {
+                            index,
+                            step: Some(step),
+                        })
+                })
+        };
+        touching(&|theirs| theirs == part)
+            .or_else(|| {
+                part.fragment()
+                    .and_then(|fragment| touching(&|theirs| theirs.fragment() == Some(fragment)))
+            })
+            .or_else(|| {
+                part.field()
+                    .and_then(|field| touching(&|theirs| theirs.field() == Some(field)))
+            })
+            .or_else(|| {
+                let mut opaque = self
+                    .committed
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, theirs)| theirs.did.opaque);
+                match (opaque.next(), opaque.next()) {
+                    (Some((index, _)), None) => Some(Attribution { index, step: None }),
+                    _ => None,
+                }
+            })
+            .or_else(|| {
+                (self.committed.len() == 1).then_some(Attribution {
+                    index: 0,
+                    step: None,
+                })
+            })
     }
 }
 

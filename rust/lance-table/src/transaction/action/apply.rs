@@ -77,7 +77,12 @@ pub enum ApplyError {
     /// applied to: a duplicate or unbound local token, an exhausted id
     /// counter, a wrong child count. Replaying such a set at the read version
     /// is harmless, since it fails there too.
-    Rejected(Error),
+    Rejected {
+        error: Error,
+        /// The index of the step whose action was rejected, or `None` when
+        /// the manifest the steps built together was.
+        step: Option<usize>,
+    },
     /// A capability apply lacks: the table uses a format or feature this
     /// version of Lance cannot maintain (an unknown data file or fragment
     /// reuse history version), the set hits an overlay or covering-index
@@ -94,14 +99,30 @@ impl ApplyError {
     /// A rejection reported as [`Error::InvalidInput`].
     #[track_caller]
     pub(super) fn rejected(message: impl Into<String>) -> Self {
-        Self::Rejected(Error::invalid_input(message))
+        Self::rejection(Error::invalid_input(message))
+    }
+
+    /// A rejection not yet attributed to a step.
+    pub(super) fn rejection(error: Error) -> Self {
+        Self::Rejected { error, step: None }
+    }
+
+    /// Attribute a rejection to `step`, the one being applied.
+    fn in_step(self, step: usize) -> Self {
+        match self {
+            Self::Rejected { error, step: None } => Self::Rejected {
+                error,
+                step: Some(step),
+            },
+            other => other,
+        }
     }
 }
 
 impl From<ApplyError> for Error {
     fn from(error: ApplyError) -> Self {
         match error {
-            ApplyError::Rejected(error)
+            ApplyError::Rejected { error, .. }
             | ApplyError::Unsupported(error)
             | ApplyError::Internal(error) => error,
         }
@@ -186,8 +207,12 @@ impl Transaction {
         if let FragReuseUpdate::Actions(inputs) = frag_reuse {
             state.frag_reuse_inputs = inputs.clone();
         }
-        for action in composite_operation.iter_actions() {
-            action.apply(&mut state)?;
+        for (step, user_step) in composite_operation.steps.iter().enumerate() {
+            for action in &user_step.actions {
+                action
+                    .apply(&mut state)
+                    .map_err(|error| error.in_step(step))?;
+            }
         }
 
         state.into_manifest(
@@ -453,7 +478,7 @@ impl<'a> ApplyState<'a> {
             if inherits_lost_carrier {
                 ApplyError::Internal(error)
             } else {
-                ApplyError::Rejected(error)
+                ApplyError::rejection(error)
             }
         })?;
         check_required_fields_are_stored(current_manifest, &schema, &fragments)?;
@@ -513,10 +538,10 @@ impl<'a> ApplyState<'a> {
                 None,
                 config,
             )
-            .map_err(ApplyError::Rejected)?;
+            .map_err(ApplyError::rejection)?;
         // After assembly, which may promote a blob to v2.
-        check_blob_nesting(&manifest, Some(current_manifest)).map_err(ApplyError::Rejected)?;
-        decoding_check.map_err(ApplyError::Rejected)?;
+        check_blob_nesting(&manifest, Some(current_manifest)).map_err(ApplyError::rejection)?;
+        decoding_check.map_err(ApplyError::rejection)?;
         // Checked on the final schema because several actions shape the key: a
         // ConfigUpdate declares it, an AlterField can loosen a key column's
         // nullability. A table whose key was invalid before this check existed
@@ -525,7 +550,7 @@ impl<'a> ApplyState<'a> {
             manifest
                 .schema
                 .verify_primary_key()
-                .map_err(ApplyError::Rejected)?;
+                .map_err(ApplyError::rejection)?;
         }
         // Internal: it validates the committed manifest's sticky flags, which
         // no action can change.
@@ -547,7 +572,7 @@ impl<'a> ApplyState<'a> {
         if auto_cleanup_settings(&current_manifest.config)
             != auto_cleanup_settings(&manifest.config)
         {
-            validate_auto_cleanup_config(&manifest).map_err(ApplyError::Rejected)?;
+            validate_auto_cleanup_config(&manifest).map_err(ApplyError::rejection)?;
         }
         // Both read the final schema and config, so they come after those land.
         // Range segments decode every inline row id sequence. On a stable row
@@ -556,12 +581,12 @@ impl<'a> ApplyState<'a> {
         // read.
         apply_range_segments(&mut manifest, Some(current_manifest))
             .map_err(ApplyError::Internal)?;
-        if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Rejected)? {
+        if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::rejection)? {
             manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
             manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
         }
         apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)
-            .map_err(ApplyError::Rejected)?;
+            .map_err(ApplyError::rejection)?;
 
         // The assembly derives the marks from what the manifest still holds,
         // which misses ids this operation reserved or minted and then
@@ -666,7 +691,7 @@ impl<'a> ApplyState<'a> {
     ) -> ApplyResult<()> {
         let new_version = self.new_version();
         update_mem_wal_index_compacted_sstables(&mut self.indices, new_version, compacted_sstables)
-            .map_err(ApplyError::Rejected)
+            .map_err(ApplyError::rejection)
     }
 
     /// Where the segment `uuid` lives, checking on the way that it really
@@ -1304,7 +1329,7 @@ impl<'a> ApplyState<'a> {
             .partition(|fragment| minted_ids.contains(&fragment.id));
 
         Transaction::assign_row_ids(next_row_id, minted.as_mut_slice())
-            .map_err(ApplyError::Rejected)?;
+            .map_err(ApplyError::rejection)?;
         for fragment in minted.iter_mut() {
             // An action may carry its own sequences (a squashed operation
             // does); only stamp the ones it left for apply to fill.
@@ -1352,7 +1377,7 @@ impl<'a> ApplyState<'a> {
             let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
                 continue;
             };
-            let sequence = read_row_ids(data).map_err(ApplyError::Rejected)?;
+            let sequence = read_row_ids(data).map_err(ApplyError::rejection)?;
             let row_ids = sequence.to_treemap();
             // The treemap collapses repeats, so only a shorter treemap means a
             // repeat worth paying a second pass to name.
@@ -1448,7 +1473,7 @@ fn check_required_fields_are_stored(
 ) -> ApplyResult<()> {
     if !required_field_ids(schema).is_subset(&required_field_ids(&current_manifest.schema)) {
         return schema_fragments_valid(Some(current_manifest), schema, fragments)
-            .map_err(ApplyError::Rejected);
+            .map_err(ApplyError::rejection);
     }
     let files_before: HashMap<u64, &[DataFile]> = current_manifest
         .fragments
@@ -1460,7 +1485,7 @@ fn check_required_fields_are_stored(
         .filter(|fragment| files_before.get(&fragment.id) != Some(&fragment.files.as_slice()))
         .cloned()
         .collect();
-    schema_fragments_valid(Some(current_manifest), schema, &written).map_err(ApplyError::Rejected)
+    schema_fragments_valid(Some(current_manifest), schema, &written).map_err(ApplyError::rejection)
 }
 
 /// The ids of the fields that can never be null: non-nullable, under
@@ -1558,7 +1583,7 @@ fn check_schema(schema: &Schema) -> ApplyResult<()> {
             )));
         }
     }
-    schema.validate().map_err(ApplyError::Rejected)
+    schema.validate().map_err(ApplyError::rejection)
 }
 
 fn auto_cleanup_settings(config: &HashMap<String, String>) -> BTreeMap<&str, &str> {
@@ -3130,7 +3155,7 @@ mod tests {
 
     fn variant(error: &ApplyError) -> &'static str {
         match error {
-            ApplyError::Rejected(_) => "Rejected",
+            ApplyError::Rejected { .. } => "Rejected",
             ApplyError::Unsupported(_) => "Unsupported",
             ApplyError::Internal(_) => "Internal",
         }
@@ -3277,14 +3302,14 @@ mod tests {
     #[test]
     fn test_an_apply_error_hands_over_the_error_it_wraps() {
         for error in [
-            ApplyError::Rejected(Error::invalid_input("rejected")),
+            ApplyError::rejection(Error::invalid_input("rejected")),
             ApplyError::Unsupported(Error::not_supported("unsupported")),
             ApplyError::Internal(Error::internal("internal")),
         ] {
             let expected = format!(
                 "{:?}",
                 match &error {
-                    ApplyError::Rejected(inner)
+                    ApplyError::Rejected { error: inner, .. }
                     | ApplyError::Unsupported(inner)
                     | ApplyError::Internal(inner) => inner,
                 }
