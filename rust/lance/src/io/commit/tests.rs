@@ -2027,6 +2027,7 @@ async fn test_append_idempotency_replay_after_lost_acknowledgment(
 async fn test_append_idempotency_after_recreate_at_same_uri(
     #[case] key: &str,
     #[case] is_duplicate: bool,
+    #[values(false, true)] spill: bool,
 ) {
     let tmp = TempStrDir::default();
     let uri = tmp.as_str();
@@ -2043,10 +2044,10 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
 
     let recreated = create_append_test_dataset(uri).await;
     let mut new_append = stage_append(recreated.clone(), 1, "new-job").await;
-    // A spilled transaction is not prefetched when version 2 is loaded.
-    // This leaves the original table's cached version 2 in the session.
-    Arc::make_mut(new_append.transaction_properties.as_mut().unwrap())
-        .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
+    if spill {
+        Arc::make_mut(new_append.transaction_properties.as_mut().unwrap())
+            .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
+    }
     let new_uuid = new_append.uuid.clone();
     let recreated = CommitBuilder::new(recreated)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
@@ -2054,7 +2055,7 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
         .await
         .unwrap();
     assert_eq!(recreated.version().version, 2);
-    assert!(recreated.manifest.transaction_section.is_none());
+    assert_eq!(recreated.manifest.transaction_section.is_none(), spill);
 
     let base = Arc::new(
         DatasetBuilder::from_uri(uri)
@@ -2064,13 +2065,19 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
             .await
             .unwrap(),
     );
-    let (_, cached) = load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
-        .await
-        .unwrap();
+    let (latest, cached) =
+        load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
+            .await
+            .unwrap();
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].0, 2);
     assert_eq!(cached[0].1.uuid, new_uuid);
     assert_ne!(cached[0].1.uuid, old_uuid);
+    assert_eq!(latest.version().version, 2);
+    assert_eq!(
+        latest.read_transaction().await.unwrap().unwrap().uuid,
+        new_uuid
+    );
 
     let append = stage_append(base.clone(), 2, key).await;
     let result = CommitBuilder::new(base)

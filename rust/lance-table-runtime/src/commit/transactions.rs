@@ -250,14 +250,21 @@ async fn warm_transaction_cache(
     {
         return;
     }
-    // The snapshot transaction reader still uses this cache. An existing
-    // in-process commit can carry metadata omitted from its persisted form.
-    let _ = state
+    // Preserve in-process metadata omitted from the persisted transaction
+    // when the UUID matches. A recreated table can reuse the version number.
+    if let Ok(cached) = state
         .metadata_cache
         .get_or_insert_with_key(TransactionKey { version }, || async {
             Ok((**transaction).clone())
         })
-        .await;
+        .await
+        && cached.uuid != transaction.uuid
+    {
+        state
+            .metadata_cache
+            .insert_with_key(&TransactionKey { version }, transaction.clone())
+            .await;
+    }
 }
 
 async fn finish_transaction(
