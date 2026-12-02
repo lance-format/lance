@@ -623,9 +623,15 @@ def test_maybe_sample_filtered(
 def _patch_small_torch_sampler(monkeypatch, max_takes):
     import lance.torch.data as torch_data
 
-    def sample(dataset, n, columns, batch_size=128, filt=None):
+    def sample(dataset, n, columns, batch_size=128, filt=None, with_row_id=False):
         return maybe_sample(
-            dataset, n, columns, batch_size=batch_size, max_takes=max_takes, filt=filt
+            dataset,
+            n,
+            columns,
+            batch_size=batch_size,
+            max_takes=max_takes,
+            filt=filt,
+            with_row_id=with_row_id,
         )
 
     monkeypatch.setattr(torch_data, "maybe_sample", sample)
@@ -759,6 +765,93 @@ def test_maybe_sample_coalesces_multiple_strata_per_output_batch(
     assert [batch.num_rows for batch in actual] == [6, 7, 4]
     # Three output batches coalesce the eight selected strata into three takes.
     assert dataset.take_sizes == [6, 7, 4]
+
+
+@pytest.mark.parametrize("stable_ids", [False, True])
+@pytest.mark.parametrize(
+    "n,columns,filt",
+    [
+        (2, ["id"], None),
+        (4, {"id": "id + 10"}, None),
+        (7, ["id"], None),
+        (3, ["id"], "id is not null"),
+    ],
+    ids=["uniform", "stratified", "full", "filtered"],
+)
+def test_torch_sampled_row_ids(
+    tmp_path,
+    monkeypatch,
+    preserve_numpy_state,
+    preserve_random_state,
+    stable_ids,
+    n,
+    columns,
+    filt,
+):
+    pytest.importorskip("torch")
+    from lance.torch.data import LanceDataset as TorchDataset
+
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1, None, 3, 4, 5, 6, 7]}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=stable_ids,
+    )
+    ds.delete("id = 1")
+    _patch_small_torch_sampler(monkeypatch, max_takes=3)
+    projection = columns.copy()
+    reference = ds.to_table(columns=projection, filter=filt, with_row_id=True)
+    sample = TorchDataset(
+        ds,
+        batch_size=2,
+        columns=columns,
+        filter=filt,
+        samples=n,
+        with_row_id=True,
+        to_tensor_fn=None,
+        auto_detect_rank=False,
+    )
+    rows = pa.Table.from_batches(list(sample))
+    assert rows.column_names == ["id", "_rowid"]
+    assert rows.num_rows == n
+    assert columns == projection
+    expected_ids = {r["id"]: r["_rowid"] for r in reference.to_pylist()}
+    assert rows["_rowid"].to_pylist() == [
+        expected_ids[v] for v in rows["id"].to_pylist()
+    ]
+
+
+@pytest.mark.parametrize("with_row_id", [False, True])
+def test_filtered_sample_preserves_implicit_row_ids(
+    tmp_path, preserve_random_state, with_row_id
+):
+    ds = lance.write_dataset(
+        pa.table({"value": [0, 1, None, 3, None, 5]}), tmp_path, max_rows_per_file=3
+    )
+    ds.delete("value = 0")
+    ds = lance.dataset(
+        tmp_path,
+        default_scan_options={"include_deleted_rows": True, "with_row_id": True},
+    )
+    batches = maybe_sample(
+        ds, 4, ["value"], filt="value is not null", with_row_id=with_row_id
+    )
+    rows = pa.Table.from_batches(list(batches)).to_pylist()
+    assert rows
+    assert all(row["value"] is not None and row["_rowid"] is not None for row in rows)
+
+
+def test_filtered_sample_with_expression_projection(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": [None, None, 7]}), tmp_path, max_rows_per_file=2
+    )
+    columns = {"id": "coalesce(id, 0)"}
+    filt = "id is not null"
+    assert list(maybe_sample(ds, 0, columns, filt=filt)) == []
+    with pytest.raises(NotImplementedError, match="requires column names"):
+        list(maybe_sample(ds, 2, columns, filt=filt))
+    full = pa.Table.from_batches(list(maybe_sample(ds, 3, columns, filt=filt)))
+    assert full["id"].to_pylist() == [7]
 
 
 def test_torch_dataset_preserves_prefetch_rows_and_rng(
