@@ -54,10 +54,12 @@ use crate::vector::utils::SimpleIndex;
 use lance_core::{Error, Result};
 
 pub mod emeans;
+mod membership_owner_index;
 pub mod profile;
 
 use emeans::assign::{CenteredCentroids, DotCentroids, NearestCentroid, assign_rows_dot};
 use emeans::{EMeansParams, train_emeans};
+use membership_owner_index::MembershipOwnerIndex;
 use profile::{Phase, Work};
 
 /// The clustering algorithm a k-means trainer runs.
@@ -783,27 +785,51 @@ fn sum_members_single_pass<N: Float + Send + Sync>(
         .unwrap_or_else(|| vec![0.0; k * dimension])
 }
 
-/// Sums the members of each centroid with the centroids split across workers,
-/// each scanning all of `data` for its own slice of the table.
+/// Sums the members of each centroid with the centroids split across workers.
+/// Each owner scans the memberships or uses a stable row index when indexing
+/// can amortize the repeated scans. Both visit a centroid's rows in input order.
 fn sum_members_centroid_split<N: Float + Send + Sync>(
     data: &[N],
     dimension: usize,
     k: usize,
     membership: &[Option<u32>],
+    num_cpus: usize,
 ) -> Vec<f64> {
     let mut centroids = vec![0.0; k * dimension];
 
-    let mut num_cpus = get_num_compute_intensive_cpus();
-    if k < num_cpus || k < 16 {
-        num_cpus = 1;
-    }
+    let num_cpus = if k < num_cpus || k < 16 { 1 } else { num_cpus };
     let chunk_size = k / num_cpus;
-
-    centroids
+    let centroid_chunks = centroids
         .par_chunks_mut(dimension * chunk_size)
         .enumerate()
-        .with_max_len(1)
-        .for_each(|(i, centroids)| {
+        .with_max_len(1);
+
+    // The rescan also handles a trailing partial vector. Only index whole rows.
+    if data.len().is_multiple_of(dimension)
+        && !TRAINS_ON_THIS_THREAD.get()
+        && let Some(owner_index) = MembershipOwnerIndex::for_workload::<N>(
+            &membership[..membership.len().min(data.len() / dimension)],
+            dimension,
+            k,
+            chunk_size,
+            num_cpus.min(rayon::current_num_threads()),
+        )
+    {
+        centroid_chunks.for_each(|(owner, centroids)| {
+            let _busy = profile::work(Work::Update);
+            let first_cluster = owner * chunk_size;
+            for row in owner_index.rows_for_owner(owner) {
+                let cluster_id = membership[row].expect("indexed row has a cluster") as usize;
+                let local_id = cluster_id - first_cluster;
+                let centroid = &mut centroids[local_id * dimension..][..dimension];
+                let vector = &data[row * dimension..][..dimension];
+                centroid.iter_mut().zip(vector).for_each(|(c, v)| {
+                    *c += v.to_f64().expect("Arrow floats can be represented as f64")
+                });
+            }
+        });
+    } else {
+        centroid_chunks.for_each(|(i, centroids)| {
             let _busy = profile::work(Work::Update);
             let start = i * chunk_size;
             let end = ((i + 1) * chunk_size).min(k);
@@ -823,6 +849,7 @@ fn sum_members_centroid_split<N: Float + Send + Sync>(
                     }
                 });
         });
+    }
     centroids
 }
 
@@ -1115,7 +1142,13 @@ where
             let rows_per_chunk = membership.len().div_ceil(SINGLE_PASS_MAX_CHUNKS).max(1);
             sum_members_single_pass(data, dimension, k, membership, rows_per_chunk)
         } else {
-            sum_members_centroid_split(data, dimension, k, membership)
+            sum_members_centroid_split(
+                data,
+                dimension,
+                k,
+                membership,
+                get_num_compute_intensive_cpus(),
+            )
         };
 
         centroids
@@ -3336,7 +3369,7 @@ mod tests {
         let expected = sum_members_sequential(data.values(), dim, k, &membership);
         // 50 rows in chunks of 4: 13 partial tables to merge.
         let single_pass = sum_members_single_pass(data.values(), dim, k, &membership, 4);
-        let split = sum_members_centroid_split(data.values(), dim, k, &membership);
+        let split = sum_members_centroid_split(data.values(), dim, k, &membership, 2);
         for (actual, name) in [(&single_pass, "single pass"), (&split, "centroid split")] {
             for (value, reference) in actual.iter().zip(&expected) {
                 assert!(
@@ -3345,6 +3378,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_indexed_member_sums_preserve_input_order() {
+        let (k, dim, rows, workers) = (71, 2, 2049, 12);
+        let membership: Vec<_> = (0..rows)
+            .map(|row| match row % 17 {
+                0 => None,
+                1 => Some(k as u32),
+                _ => Some((row % k) as u32),
+            })
+            .collect();
+        // These terms make summation order observable even with f64 sums.
+        let data: Vec<f64> = (0..rows)
+            .flat_map(|row| {
+                let value = match (row / k) % 3 {
+                    0 => 1e20,
+                    1 => 1.0,
+                    _ => -1e20,
+                };
+                [value, value + (row % k) as f64]
+            })
+            .collect();
+        let mut expected = vec![0.0_f64; k * dim];
+        for (row, member) in membership.iter().enumerate() {
+            if let Some(cluster_id) = member.filter(|&id| (id as usize) < k) {
+                let start = cluster_id as usize * dim;
+                expected[start] += data[row * dim];
+                expected[start + 1] += data[row * dim + 1];
+            }
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert!(
+                MembershipOwnerIndex::for_workload::<f64>(
+                    &membership,
+                    dim,
+                    k,
+                    k / workers,
+                    workers
+                )
+                .is_some(),
+                "fixture must select indexing"
+            );
+            let actual = sum_members_centroid_split(&data, dim, k, &membership, workers);
+            assert_eq!(actual, expected);
+        });
     }
 
     #[rstest]
@@ -3359,7 +3443,7 @@ mod tests {
         // Exercise both summation strategies without a large centroid table.
         for sums in [
             sum_members_single_pass(&data, 2, 1, &membership, rows.div_ceil(4)),
-            sum_members_centroid_split(&data, 2, 1, &membership),
+            sum_members_centroid_split(&data, 2, 1, &membership, 1),
         ] {
             for sum in sums {
                 assert_eq!(num_traits::ToPrimitive::to_f64(&sum).unwrap(), expected_sum);
