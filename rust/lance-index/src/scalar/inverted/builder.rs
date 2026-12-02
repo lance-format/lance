@@ -1870,8 +1870,7 @@ impl IndexWorker {
             }
             data_type => {
                 return Err(Error::index(format!(
-                    "expect data type String, LargeString, List(String), or LargeList(String) but got {}",
-                    data_type
+                    "expected Utf8, LargeUtf8, Utf8View, or a List or LargeList of these types, got {data_type}"
                 )));
             }
         }
@@ -1886,11 +1885,10 @@ impl IndexWorker {
     ) -> Result<()> {
         let docs = doc_col.as_list::<Offset>();
         match docs.value_type() {
-            datatypes::DataType::Utf8 | datatypes::DataType::LargeUtf8 => {}
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
             data_type => {
                 return Err(Error::index(format!(
-                    "expect list item data type String or LargeString but got {}",
-                    data_type
+                    "expected list items of type Utf8, LargeUtf8, or Utf8View, got {data_type}"
                 )));
             }
         }
@@ -3438,9 +3436,9 @@ async fn delete_index_files_best_effort(store: &Arc<dyn IndexStore>, paths: Vec<
 /// Convert input stream into a stream of documents.
 ///
 /// The input stream must be one of:
-/// 1. Document in Utf8 or LargeUtf8 format.
-/// 2. Document in List(Utf8) or List(LargeUtf8) format.
-/// 3. Json document, as Lance JSONB or Arrow JSON text.
+/// 1. Document in Utf8, LargeUtf8, or Utf8View format.
+/// 2. Document in a List or LargeList of those string types.
+/// 3. JSON document, as Lance JSONB or Arrow JSON text.
 pub fn document_input(
     input: SendableRecordBatchStream,
     column: &str,
@@ -3456,14 +3454,16 @@ pub fn document_input(
     match field.data_type() {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(input),
         DataType::List(field) | DataType::LargeList(field)
-            if matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) =>
+            if matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) =>
         {
             Ok(input)
         }
         _ => Err(Error::invalid_input_source(
             format!(
-                "column {} has type {}, is not utf8, large utf8 type/list, or large binary",
-                column,
+                "column {column} has type {}, expected Utf8, LargeUtf8, Utf8View, a list of these string types, or JSON",
                 field.data_type()
             )
             .into(),

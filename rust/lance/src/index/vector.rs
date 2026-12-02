@@ -15,6 +15,7 @@ pub mod builder;
 pub mod dedup;
 pub(crate) mod details;
 pub mod hamming;
+pub(super) mod hnsw_statistics;
 pub mod ivf;
 pub mod pq;
 pub mod utils;

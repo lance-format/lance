@@ -259,7 +259,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 // scalar wire representation in the planar format.
                 if matches!(&layout.layout, Some(metadata::page_layout::Layout::ConstantLayout(c)) if c.inline_value.is_some())
                 {
-                    page.description = PageEncoding::Planar(from_dense_execution(layout)?);
+                    page.description = PageEncoding::from(from_dense_execution(*layout)?);
                     return Ok(PrimitiveEncodeAttempt::Encoded(page));
                 }
                 return Err(Error::internal(
@@ -321,7 +321,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 "Dense encoder returned unexpected metadata",
             ));
         };
-        encoded.description = PageEncoding::Planar(from_dense_execution(layout)?);
+        encoded.description = PageEncoding::from(from_dense_execution(*layout)?);
         Ok(PrimitiveEncodeAttempt::Encoded(encoded))
     }
 }

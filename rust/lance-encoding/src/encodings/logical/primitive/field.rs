@@ -1200,6 +1200,13 @@ impl StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
+            if matches!(self.field.data_type(), DataType::Utf8) && page.dictionary_len().is_some() {
+                // A dictionary-page estimate counts the dictionary once. UTF-8
+                // output expands its values and can require many more bytes.
+                return Err(lance_core::Error::not_supported(
+                    "Cannot bound expanded UTF-8 dictionary bytes".to_string(),
+                ));
+            }
             total = total
                 .checked_add(page.decoded_bytes(take)?)
                 .ok_or_else(|| {
@@ -2409,7 +2416,7 @@ mod tests {
             .map(|page_index| PageInfo {
                 num_rows: ROWS_PER_PAGE,
                 priority: page_index * ROWS_PER_PAGE,
-                encoding: PageEncoding::Structural(metadata::PageLayout {
+                encoding: PageEncoding::from(metadata::PageLayout {
                     layout: Some(metadata::page_layout::Layout::ConstantLayout(
                         metadata::ConstantLayout {
                             layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],

@@ -90,6 +90,7 @@ impl Scanner {
             is_batch_nearest: false,
             use_stats: true,
             ordered: true,
+            ordered_results: true,
             fragments: None,
             scalar_index_selection: None,
             index_segments: None,
@@ -722,6 +723,28 @@ impl Scanner {
     /// always scan in parallel and any value set here will be ignored.
     pub fn scan_in_order(&mut self, ordered: bool) -> &mut Self {
         self.ordered = ordered;
+        self
+    }
+
+    /// Require vector and full-text search results in rank order (default: true).
+    ///
+    /// Set to false to allow storage or completion order after selecting the
+    /// same ranked page. Cutoff ties follow the search's existing tie handling.
+    /// Explicit column ordering and pages with a positive offset retain their order.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use arrow_array::Float32Array;
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.nearest("vector", &Float32Array::from(vec![1.0, 0.0]), 10)?;
+    /// scan.ordered_results(false);
+    /// let hits = scan.try_into_stream().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn ordered_results(&mut self, ordered: bool) -> &mut Self {
+        self.ordered_results = ordered;
         self
     }
 
