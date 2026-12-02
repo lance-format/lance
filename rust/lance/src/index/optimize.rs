@@ -571,11 +571,6 @@ fn validate_partition_rebalancing_options(options: &OptimizeOptions) -> Result<(
     if !options.enable_partition_rebalancing {
         return Ok(());
     }
-    if options.num_indices_to_merge == Some(0) {
-        return Err(Error::invalid_input(
-            "enable_partition_rebalancing requires num_indices_to_merge to be positive or unset, got Some(0)",
-        ));
-    }
     if options.max_rows_per_task.is_some() || options.max_rows_per_segment.is_some() {
         return Err(Error::invalid_input(format!(
             "enable_partition_rebalancing cannot be combined with max_rows_per_task={:?} or max_rows_per_segment={:?}; partition rebalancing requires an unbounded merge task",

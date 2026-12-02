@@ -517,17 +517,10 @@ def compute_partitions(
         progress.set_description("Assigning partitions")
 
     def _partition_assignment() -> Iterable[pa.RecordBatch]:
-        id_offset = 0
         with torch.no_grad():
             for batch in loader:
-                if sample_size is None:
-                    vecs = batch[column]
-                    ids = batch["_rowid"].reshape(-1)
-                else:
-                    # No row ids with sampling
-                    vecs = batch
-                    ids = torch.arange(id_offset, id_offset + vecs.size(0))
-                    id_offset += vecs.size(0)
+                vecs = batch[column]
+                ids = batch["_rowid"].reshape(-1)
 
                 vecs = _to_device(vecs, kmeans.device).reshape(
                     -1, kmeans.centroids.shape[1]
