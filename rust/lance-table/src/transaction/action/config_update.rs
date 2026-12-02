@@ -683,6 +683,33 @@ mod tests {
     }
 
     #[test]
+    fn test_zone_write_seeds_settings_rewritten_unchanged_do_not_block_the_commit() {
+        let mut manifest = backed_manifest();
+        manifest
+            .config
+            .insert(ZONE_WRITE_SEEDS_ENABLED_KEY.into(), "yes".into());
+
+        apply(
+            &manifest,
+            vec![set_config(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, Some("yes"))])],
+        )
+        .unwrap();
+
+        let error = apply(
+            &manifest,
+            vec![set_config(&[(
+                ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+                Some("8"),
+            )])],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(ZONE_WRITE_SEEDS_ENABLED_KEY),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
     fn test_config_update_validates_explicit_auto_cleanup_interval() {
         let mut manifest = backed_manifest();
         manifest

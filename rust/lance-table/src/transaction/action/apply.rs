@@ -27,7 +27,7 @@ use super::{CompositeOperation, FieldId, FieldRef, Ref};
 use crate::feature_flags::{
     FLAG_MANAGED_BLOBS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_object_metadata_flag,
     apply_zone_write_seeds_version_config, inherit_sticky_feature_flags, managed_blobs_enabled,
-    validate_auto_cleanup_config, validate_written_auto_cleanup_interval,
+    settings_with_prefix, validate_auto_cleanup_config, validate_written_auto_cleanup_interval,
     validate_zone_write_seeds_config,
 };
 use crate::format::overlay::staleness::field_affects_index;
@@ -48,7 +48,7 @@ use crate::transaction::{FragReuseUpdate, LogicalIndexSegments, ReadVersionState
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result, is_system_column};
 use roaring::RoaringTreemap;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -1459,17 +1459,6 @@ fn check_schema(schema: &Schema) -> Result<()> {
 }
 
 const AUTO_CLEANUP_CONFIG_PREFIX: &str = "lance.auto_cleanup.";
-
-fn settings_with_prefix<'a>(
-    config: &'a HashMap<String, String>,
-    prefix: &str,
-) -> BTreeMap<&'a str, &'a str> {
-    config
-        .iter()
-        .filter(|(key, _)| key.starts_with(prefix))
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect()
-}
 
 /// Refuse an index action naming the fragment reuse history. The history is
 /// not an index on the action path -- its own actions append to and trim it,

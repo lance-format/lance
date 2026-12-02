@@ -16,9 +16,9 @@ use crate::feature_flags::{
     FLAG_STABLE_ROW_IDS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY,
     apply_feature_flags, apply_index_object_metadata_flag, apply_row_addr_index_feature_flag,
     apply_zone_write_seeds_version_config, ensure_can_read_manifest, ensure_can_write_manifest,
-    inherit_sticky_feature_flags, managed_blobs_enabled, validate_auto_cleanup_config,
-    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
-    validate_zone_write_seeds_config,
+    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
+    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -141,27 +141,6 @@ fn changes_auto_cleanup_config(operation: &Operation) -> bool {
                     .update_entries
                     .iter()
                     .any(|entry| is_auto_cleanup_key(&entry.key))
-        }
-        _ => false,
-    }
-}
-
-fn changes_zone_write_seeds_config(operation: &Operation) -> bool {
-    let is_zone_write_seeds_key = |key: &str| key.starts_with(ZONE_WRITE_SEEDS_CONFIG_PREFIX);
-    match operation {
-        Operation::Overwrite {
-            config_upsert_values: Some(values),
-            ..
-        } => values.keys().any(|key| is_zone_write_seeds_key(key)),
-        Operation::UpdateConfig {
-            config_updates: Some(update),
-            ..
-        } => {
-            update.replace
-                || update
-                    .update_entries
-                    .iter()
-                    .any(|entry| is_zone_write_seeds_key(&entry.key))
         }
         _ => false,
     }
@@ -2157,7 +2136,12 @@ impl Transaction {
         if changes_auto_cleanup_config(&self.operation) {
             validate_auto_cleanup_config(&manifest)?;
         }
-        if changes_zone_write_seeds_config(&self.operation) {
+        let previous_zone_write_seeds = current_manifest
+            .map(|m| settings_with_prefix(&m.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX))
+            .unwrap_or_default();
+        if previous_zone_write_seeds
+            != settings_with_prefix(&manifest.config, ZONE_WRITE_SEEDS_CONFIG_PREFIX)
+        {
             validate_zone_write_seeds_config(&manifest)?;
         }
         validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
@@ -4371,6 +4355,50 @@ mod tests {
         transaction
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
+    }
+
+    #[test]
+    fn zone_write_seeds_settings_rewritten_unchanged_do_not_block_the_commit() {
+        let mut manifest = sample_manifest();
+        manifest.config.insert(
+            crate::feature_flags::ZONE_WRITE_SEEDS_ENABLED_KEY.into(),
+            "yes".into(),
+        );
+        let make_update = |key: &str, value: &str| {
+            Transaction::new(
+                manifest.version,
+                Operation::UpdateConfig {
+                    config_updates: Some(crate::transaction::UpdateMap {
+                        update_entries: vec![crate::transaction::update_map::UpdateMapEntry {
+                            key: key.into(),
+                            value: Some(value.into()),
+                        }],
+                        replace: false,
+                    }),
+                    table_metadata_updates: None,
+                    schema_metadata_updates: None,
+                    field_metadata_updates: HashMap::new(),
+                },
+                None,
+            )
+        };
+
+        make_update(crate::feature_flags::ZONE_WRITE_SEEDS_ENABLED_KEY, "yes")
+            .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
+            .unwrap();
+
+        let error = make_update(
+            crate::feature_flags::ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+            "8",
+        )
+        .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(crate::feature_flags::ZONE_WRITE_SEEDS_ENABLED_KEY),
+            "{error}"
+        );
     }
 
     #[test]

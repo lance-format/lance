@@ -3,7 +3,7 @@
 
 //! Feature flags
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::format::index_seed::ROWS_PER_ZONE_DEFAULT;
 use crate::format::{IndexMetadata, Manifest};
@@ -363,6 +363,21 @@ pub const ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY: &str = "lance.zone_write_seeds.row
 /// can serve a ZoneMap index that stores a null bitmap (`"true"` / `"false"`,
 /// absent means `"true"`).
 pub const ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY: &str = "lance.zone_write_seeds.store_null_bitmap";
+
+/// The settings in `config` whose keys start with `prefix`. A commit validates
+/// every setting under a prefix whenever it changes any of them; a commit that
+/// leaves them as they were (including rewriting an inherited value unchanged)
+/// is not blocked by a value that was already invalid.
+pub(crate) fn settings_with_prefix<'a>(
+    config: &'a HashMap<String, String>,
+    prefix: &str,
+) -> BTreeMap<&'a str, &'a str> {
+    config
+        .iter()
+        .filter(|(key, _)| key.starts_with(prefix))
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect()
+}
 
 /// Validate a change to the zone write seed configuration.
 ///

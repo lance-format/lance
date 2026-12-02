@@ -62,7 +62,11 @@ Zone write seeds are optional metadata, so an implementation that does not
 write seeds only needs to preserve the `lance.zone_write_seeds.*` keys.
 `enabled`, `rows_per_zone`, and `store_null_bitmap` only affect which seeds a
 writer collects; they never change what readers must understand and never set
-a feature flag. The seed format a writer emits and
+`FLAG_ZONE_WRITE_SEEDS`. Like any table configuration, they are covered by the
+[`FLAG_TABLE_CONFIG`](versioning.md#current-feature-flags) writer flag that a
+non-empty table config sets. No seed is collected by the write that creates
+the dataset, by an overwrite, for data files in the legacy file format, or for
+a column whose seed another index type provides. The seed format a writer emits and
 [`FLAG_ZONE_WRITE_SEEDS`](versioning.md#current-feature-flags) are governed by
 `lance.zone_write_seeds.version` alone. Setting a known key to an invalid
 value is rejected by the commit that sets it; unknown keys under the
