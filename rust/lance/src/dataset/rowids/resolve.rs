@@ -141,8 +141,9 @@ impl PreparedFragment {
 /// duplicates. Return `None` when stable row IDs are disabled; otherwise each
 /// unknown ID maps to `None`, as do deleted IDs when `with_deletions` is true.
 /// Fragment lookups share immutable source mappings across snapshots and apply
-/// the requested snapshot's deletions. Ignoring deletions or lacking a manifest
-/// e-tag uses the complete-index path instead.
+/// the requested snapshot's deletions. Ignoring deletions uses the complete-index
+/// path instead. Fragment cache identities include the source content and do not
+/// require a manifest e-tag.
 pub async fn resolve_row_ids(
     dataset: &Dataset,
     row_ids: &[u64],
@@ -159,7 +160,7 @@ pub async fn resolve_row_ids(
     if with_deletions && row_ids.iter().all(|id| *id >= dataset.manifest.next_row_id) {
         return Ok(Some(vec![None; row_ids.len()]));
     }
-    if !with_deletions || dataset.table_state.manifest_location.e_tag.is_none() {
+    if !with_deletions {
         return get_row_id_index_with(dataset, with_deletions)
             .await?
             .map(|index| index.get_many(row_ids))
@@ -1306,8 +1307,14 @@ mod tests {
     #[case::inline(false)]
     #[case::spilled(true)]
     #[tokio::test]
-    async fn repeated_overlapping_batch_keeps_fragment_only_working_set(#[case] spilled: bool) {
-        let dataset = cold_dataset(shuffled_dataset(spilled, true).await, 1 << 20, 1 << 20);
+    async fn repeated_overlapping_batch_keeps_fragment_only_working_set(
+        #[case] spilled: bool,
+        #[values(true, false)] has_etag: bool,
+    ) {
+        let mut dataset = cold_dataset(shuffled_dataset(spilled, true).await, 1 << 20, 1 << 20);
+        if !has_etag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let ids = [7, 17, 31, 7, u64::MAX];
         let expected = ids.map(|id| {
             (id < 40).then(|| {
@@ -1327,13 +1334,15 @@ mod tests {
                 expected
             );
         }
+        let (cache, e_tag) = dataset
+            .table_state
+            .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
         assert!(
-            dataset
-                .index_cache
+            cache
                 .get_with_key(&crate::session::index_caches::RowIdIndexKey {
                     version: dataset.manifest.version,
                     with_deletions: true,
-                    e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
+                    e_tag,
                 })
                 .await
                 .is_none()
