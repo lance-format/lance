@@ -12,7 +12,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::AnyQuery;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::registry::IndexOrderingCapability;
-use lance_table::format::IndexMetadata;
+use roaring::RoaringBitmap;
 
 use super::{FilterPlan, Scanner};
 use crate::index::DatasetIndexExt;
@@ -213,23 +213,31 @@ impl Scanner {
                 continue;
             }
             let segments = load_named_scalar_segments(&self.dataset, column, &index.name).await?;
-            let Ok([segment]) = <[IndexMetadata; 1]>::try_from(segments) else {
-                continue;
-            };
-            let Some(coverage) = &segment.fragment_bitmap else {
-                continue;
-            };
-            if !self
-                .dataset
-                .fragments()
+            let Some(indexed) = segments
                 .iter()
-                .all(|fragment| coverage.contains(fragment.id as u32))
+                .try_fold(RoaringBitmap::new(), |indexed, segment| {
+                    Some(indexed | segment.fragment_bitmap.as_ref()?)
+                })
+            else {
+                continue;
+            };
+            if segments.is_empty()
+                || !self
+                    .dataset
+                    .fragments()
+                    .iter()
+                    .all(|fragment| indexed.contains(fragment.id as u32))
             {
                 continue;
             }
-            let scan =
-                OrderedIndexScanExec::try_new(self.dataset.clone(), segment, query, options, None)
-                    .await?;
+            let scan = OrderedIndexScanExec::try_new_with_segments(
+                self.dataset.clone(),
+                segments,
+                query,
+                options,
+                None,
+            )
+            .await?;
             return Ok(Some(scan));
         }
         Ok(None)
@@ -255,6 +263,7 @@ mod tests {
     use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, utils::address::RowAddress};
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
+    use lance_index::optimize::OptimizeOptions;
     use lance_index::scalar::btree::BTreeParameters;
     use lance_index::scalar::{
         BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
@@ -513,11 +522,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::key_only(&["ts"], None, 16, 2, None)]
-    #[case::taken_column(&["ts", "v"], None, 16, 2, None)]
-    #[case::limit_not_a_multiple(&["ts"], None, 15, 2, None)]
-    #[case::index_filter(&["ts"], Some("ts >= 5"), 16, 2, None)]
-    #[case::larger_than_a_page(&["ts", "v"], None, 16, 8, Some(4))]
+    #[case::key_only(&["ts"], None, 16, 2, None, ONE_SEGMENT)]
+    #[case::taken_column(&["ts", "v"], None, 16, 2, None, ONE_SEGMENT)]
+    #[case::limit_not_a_multiple(&["ts"], None, 15, 2, None, ONE_SEGMENT)]
+    #[case::index_filter(&["ts"], Some("ts >= 5"), 16, 2, None, ONE_SEGMENT)]
+    #[case::larger_than_a_page(&["ts", "v"], None, 16, 8, Some(4), ONE_SEGMENT)]
+    #[case::key_only_in_segments(&["ts"], None, 16, 2, None, SEGMENT_PER_FRAGMENT)]
+    #[case::taken_column_in_segments(&["ts", "v"], None, 16, 2, None, SEGMENT_PER_FRAGMENT)]
     #[tokio::test]
     async fn test_ordered_read_honors_batch_size(
         #[case] columns: &[&str],
@@ -525,6 +536,7 @@ mod tests {
         #[case] limit: i32,
         #[case] batch_size: usize,
         #[case] page_rows: Option<u64>,
+        #[case] segment_fragments: &[&[u32]],
     ) {
         let keys = Int32Array::from_iter_values((0..48).map(|row| row * 7 % 48));
         let values =
@@ -552,16 +564,7 @@ mod tests {
             range_id: None,
         };
         let index_params = btree().with_params(&page);
-        dataset
-            .create_index(
-                &["ts"],
-                IndexType::BTree,
-                Some(INDEX.into()),
-                &index_params,
-                false,
-            )
-            .await
-            .unwrap();
+        index_segments(&mut dataset, &index_params, segment_fragments).await;
 
         let mut scanner = dataset.scan();
         scanner
@@ -576,8 +579,14 @@ mod tests {
             scanner.filter(filter).unwrap();
         }
         let plan = scanner.explain_plan(false).await.unwrap();
+        let shown_segments = match segment_fragments.len() {
+            1 => String::new(),
+            count => format!(", segments={count}"),
+        };
         assert!(
-            plan.contains("OrderedIndexScan") && !plan.contains("SortExec"),
+            plan.contains(&format!(
+                "OrderedIndexScan: index={INDEX}{shown_segments}, order="
+            )) && !plan.contains("SortExec"),
             "{plan}"
         );
         let batches = scanner
@@ -671,18 +680,24 @@ mod tests {
         assert_ordered_read(&dataset, configure, Expect::Sort).await;
     }
 
+    const ONE_SEGMENT: &[&[u32]] = &[&[0, 1, 2]];
+    const SEGMENT_PER_FRAGMENT: &[&[u32]] = &[&[0], &[1], &[2]];
+
     #[rstest]
-    #[case::order_column_index(INDEX, Expect::Sort)]
+    #[case::order_column_index(INDEX, ONE_SEGMENT, Expect::Sort)]
+    #[case::order_column_index_in_three_segments(INDEX, SEGMENT_PER_FRAGMENT, Expect::Sort)]
     #[case::unrelated_index(
         "id_idx",
+        ONE_SEGMENT,
         Expect::OrderedScan("OrderedIndexScan: index=ts_idx, order=[ts ASC NULLS LAST], fetch=10")
     )]
     #[tokio::test]
     async fn test_ordered_read_skips_ignored_indices(
         #[case] ignored: &str,
+        #[case] segment_fragments: &[&[u32]],
         #[case] expect: Expect<'static>,
     ) {
-        let mut dataset = dataset(WriteParams::default()).await;
+        let mut dataset = segmented_dataset(segment_fragments).await;
         dataset
             .create_index(
                 &["id"],
@@ -749,13 +764,38 @@ mod tests {
         .unwrap()
     }
 
+    #[rstest]
+    #[case::one_segment(
+        ONE_SEGMENT,
+        1,
+        "OrderedIndexScan: index=ts_idx, order=[ts ASC NULLS LAST], fetch=10"
+    )]
+    #[case::every_segment_of_three(
+        SEGMENT_PER_FRAGMENT,
+        3,
+        "OrderedIndexScan: index=ts_idx, segments=3, order=[ts ASC NULLS LAST], fetch=10"
+    )]
+    #[case::one_segment_of_three(
+        SEGMENT_PER_FRAGMENT,
+        1,
+        "OrderedIndexScan: index=ts_idx, segments=3, order=[ts ASC NULLS LAST], fetch=10"
+    )]
     #[tokio::test]
-    async fn test_ordered_read_serves_a_covered_index_by_its_key() {
-        let mut dataset = dataset(WriteParams::default()).await;
+    async fn test_ordered_read_serves_a_covered_index_by_its_key(
+        #[case] segment_fragments: &[&[u32]],
+        #[case] covered_segments: usize,
+        #[case] node: &str,
+    ) {
+        let mut dataset = segmented_dataset(segment_fragments).await;
         let (ts_id, id_id) = declare_covering(&mut dataset, "ts", "id").await;
-        let index = dataset.load_indices_by_name(INDEX).await.unwrap().remove(0);
-        assert_eq!(index.fields, [ts_id, id_id]);
-        let node = "OrderedIndexScan: index=ts_idx, order=[ts ASC NULLS LAST], fetch=10";
+        for _ in 1..covered_segments {
+            declare_covering(&mut dataset, "ts", "id").await;
+        }
+        let segments = dataset.load_indices_by_name(INDEX).await.unwrap();
+        let covered = segments
+            .iter()
+            .filter(|segment| segment.fields == [ts_id, id_id]);
+        assert_eq!(covered.count(), covered_segments);
         let configure = |scanner: &mut Scanner| {
             order_by_ts(scanner.project(&["id", "ts"]).unwrap());
         };
@@ -774,10 +814,152 @@ mod tests {
         assert_ordered_read(&dataset, configure, Expect::Sort).await;
     }
 
+    async fn segmented_dataset(segment_fragments: &[&[u32]]) -> Dataset {
+        let mut dataset = write("memory://", WriteParams::default()).await;
+        index_segments(&mut dataset, &btree(), segment_fragments).await;
+        delete(&mut dataset).await;
+        dataset
+    }
+
+    async fn index_segments(
+        dataset: &mut Dataset,
+        params: &ScalarIndexParams,
+        segment_fragments: &[&[u32]],
+    ) {
+        let mut segments = Vec::new();
+        for fragment_ids in segment_fragments {
+            let segment = dataset
+                .create_index_builder(&["ts"], IndexType::BTree, params)
+                .name(INDEX.into())
+                .fragments(fragment_ids.to_vec())
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            segments.push(segment);
+        }
+        dataset
+            .commit_existing_index_segments(INDEX, "ts", segments)
+            .await
+            .unwrap();
+    }
+
+    async fn recommit_segment(dataset: &mut Dataset, segment: IndexMetadata, fragments: &[u32]) {
+        let recommitted = IndexMetadata {
+            fragment_bitmap: Some(fragments.iter().copied().collect()),
+            ..segment.clone()
+        };
+        let transaction = Transaction::new(
+            dataset.version().version,
+            Operation::CreateIndex {
+                new_indices: vec![recommitted],
+                removed_indices: vec![segment],
+            },
+            None,
+        );
+        dataset
+            .apply_commit(transaction, &Default::default(), &Default::default())
+            .await
+            .unwrap();
+    }
+
+    #[derive(Debug)]
+    enum Segments {
+        AppendedAndOptimized,
+        OnePerFragment,
+        OneEmptiedByDeletes,
+        FragmentClaimedTwice,
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_ordered_read_merges_index_segments(
+        #[values(
+            Segments::AppendedAndOptimized,
+            Segments::OnePerFragment,
+            Segments::OneEmptiedByDeletes,
+            Segments::FragmentClaimedTwice
+        )]
+        segments: Segments,
+        #[values(true, false)] ascending: bool,
+        #[values(true, false)] nulls_first: bool,
+        #[values(None, Some("ts BETWEEN 20 AND 80"))] filter: Option<&str>,
+    ) {
+        let (dataset, count) = match segments {
+            Segments::AppendedAndOptimized => {
+                let mut dataset = dataset(WriteParams::default()).await;
+                let batch = rows(ROWS..ROWS + 30);
+                dataset
+                    .append(
+                        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                dataset
+                    .optimize_indices(&OptimizeOptions::append())
+                    .await
+                    .unwrap();
+                (dataset, 2)
+            }
+            Segments::OnePerFragment => (segmented_dataset(&[&[0], &[1], &[2]]).await, 3),
+            Segments::OneEmptiedByDeletes => {
+                let mut dataset = segmented_dataset(&[&[0], &[1], &[2]]).await;
+                dataset.delete("id >= 200").await.unwrap();
+                (dataset, 2)
+            }
+            Segments::FragmentClaimedTwice => {
+                // The commit finds the overlap and recomputes each segment's
+                // coverage from its rows, so the scan sees disjoint segments.
+                let mut dataset = segmented_dataset(&[&[0, 1], &[2]]).await;
+                let last = dataset
+                    .load_indices_by_name(INDEX)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(2))
+                    .unwrap();
+                recommit_segment(&mut dataset, last, &[1, 2]).await;
+                (dataset, 2)
+            }
+        };
+        let ordering = ColumnOrdering {
+            ascending,
+            nulls_first,
+            column_name: "ts".into(),
+        };
+        let order = SortOptions {
+            descending: !ascending,
+            nulls_first,
+        };
+        for (columns, limit, offset) in [(&["v"][..], 7, 0), (&["ts", "v"][..], 5, 4)] {
+            let configure = |scanner: &mut Scanner| {
+                scanner
+                    .project(columns)
+                    .unwrap()
+                    .order_by(Some(vec![ordering.clone()]))
+                    .unwrap()
+                    .limit(Some(limit), Some(offset))
+                    .unwrap();
+                if let Some(filter) = filter {
+                    scanner.filter(filter).unwrap();
+                }
+            };
+            let node = format!(
+                "OrderedIndexScan: index={INDEX}, segments={count}, order=[ts {order}], fetch={}",
+                offset + limit
+            );
+            let rows = assert_ordered_read(&dataset, configure, Expect::OrderedScan(&node)).await;
+            if offset == 0 {
+                assert!(rows.num_rows() > 0, "{filter:?} selects live rows");
+            }
+        }
+    }
+
     #[derive(Debug)]
     enum IndexShape {
         AppendedFragment,
-        TwoSegments,
+        SegmentsMissingAFragment,
+        SegmentWithNewerKeyOverlay,
         BitmapIndex,
         NestedKey,
         LegacyStorage,
@@ -806,28 +988,12 @@ mod tests {
         assert_eq!(updated.rows_updated, 6);
         let mut dataset = Arc::unwrap_or_clone(updated.new_dataset);
         let index = dataset.load_indices_by_name(INDEX).await.unwrap().remove(0);
-        let claimed = IndexMetadata {
-            fragment_bitmap: Some(
-                dataset
-                    .fragments()
-                    .iter()
-                    .map(|fragment| fragment.id as u32)
-                    .collect(),
-            ),
-            ..index.clone()
-        };
-        let transaction = Transaction::new(
-            dataset.version().version,
-            Operation::CreateIndex {
-                new_indices: vec![claimed],
-                removed_indices: vec![index],
-            },
-            None,
-        );
-        dataset
-            .apply_commit(transaction, &Default::default(), &Default::default())
-            .await
-            .unwrap();
+        let fragments = dataset
+            .fragments()
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect::<Vec<_>>();
+        recommit_segment(&mut dataset, index, &fragments).await;
         dataset
     }
 
@@ -836,7 +1002,8 @@ mod tests {
     async fn test_ordered_read_declines_index_shapes(
         #[values(
             IndexShape::AppendedFragment,
-            IndexShape::TwoSegments,
+            IndexShape::SegmentsMissingAFragment,
+            IndexShape::SegmentWithNewerKeyOverlay,
             IndexShape::BitmapIndex,
             IndexShape::NestedKey,
             IndexShape::LegacyStorage,
@@ -864,25 +1031,16 @@ mod tests {
                     .unwrap();
                 dataset
             }
-            IndexShape::TwoSegments => {
-                let mut dataset = write("memory://", WriteParams::default()).await;
-                let mut segments = Vec::new();
-                for fragment_ids in [vec![0, 1], vec![2]] {
-                    let segment = dataset
-                        .create_index_builder(&["ts"], IndexType::BTree, &btree())
-                        .name(INDEX.into())
-                        .fragments(fragment_ids)
-                        .execute_uncommitted()
-                        .await
-                        .unwrap();
-                    segments.push(segment);
-                }
-                dataset
-                    .commit_existing_index_segments(INDEX, "ts", segments)
-                    .await
-                    .unwrap();
-                delete(&mut dataset).await;
-                dataset
+            IndexShape::SegmentsMissingAFragment => segmented_dataset(&[&[0], &[2]]).await,
+            IndexShape::SegmentWithNewerKeyOverlay => {
+                let key_in_fragment_2 = 250;
+                overlay(
+                    segmented_dataset(&[&[0, 1], &[2]]).await,
+                    "ts",
+                    key_in_fragment_2,
+                    -1,
+                )
+                .await
             }
             IndexShape::BitmapIndex => {
                 let mut dataset = dataset(WriteParams::default()).await;
