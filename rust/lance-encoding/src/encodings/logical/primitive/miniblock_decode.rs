@@ -4211,8 +4211,7 @@ mod tests {
         let rows = 10_000;
         let unique_values = 2_000;
 
-        let dictionary_encoding =
-            EncodingUtils::out_of_line_bitpacking(64, EncodingUtils::flat(11, None));
+        let dictionary_encoding = EncodingUtils::out_of_line_bitpacking(64, 11);
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,

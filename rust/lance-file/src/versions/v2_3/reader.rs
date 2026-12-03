@@ -316,10 +316,13 @@ fn validate_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
                 validate_chunked_compression(
                     required(v.compression.as_ref(), "chunked values")?,
                     v.num_buffers,
-                    v.dictionary.is_some() || v.num_dictionary_items != 0,
+                    v.dictionary.is_some(),
                 )?;
                 if let Some(dictionary) = &v.dictionary {
-                    validate_compressive_encoding(dictionary, EncodingPosition::BufferBackedBlock)?;
+                    validate_compressive_encoding(
+                        dictionary.encoding()?,
+                        EncodingPosition::BufferBackedBlock,
+                    )?;
                 }
                 Ok(())
             }
@@ -514,7 +517,7 @@ mod grammar_tests {
     }
 
     fn bitpacked_fsl() -> CompressiveEncoding {
-        EncodingUtils::fsl(2, false, EncodingUtils::out_of_line_bitpacking(32, flat(4)))
+        EncodingUtils::fsl(2, false, EncodingUtils::out_of_line_bitpacking(32, 4))
     }
 
     #[test]
@@ -574,11 +577,11 @@ mod grammar_tests {
     #[case::constant(EncodingUtils::constant(Some(0_u32.to_le_bytes().to_vec().into())), [true, false, false, true, false])]
     #[case::variable(EncodingUtils::variable(flat(32), None), [false, true, true, false, true])]
     #[case::inline(EncodingUtils::inline_bitpacking(32, None), [true, true, true, false, false])]
-    #[case::out_of_line(EncodingUtils::out_of_line_bitpacking(32, flat(4)), [true, true, false, false, false])]
+    #[case::out_of_line(EncodingUtils::out_of_line_bitpacking(32, 4), [true, true, false, false, false])]
     #[case::fsst(EncodingUtils::fsst(EncodingUtils::variable(flat(32), None), vec![1]), [false, false, true, false, true])]
     #[case::dictionary(EncodingUtils::dictionary(flat(32), flat(32), 1), [true, false, false, false, false])]
     #[case::rle(EncodingUtils::rle(flat(32), flat(32)), [true, true, true, false, false])]
-    #[case::byte_stream_split(EncodingUtils::byte_stream_split(flat(32)), [false, false, true, false, false])]
+    #[case::byte_stream_split(EncodingUtils::byte_stream_split(32), [false, false, true, false, false])]
     #[case::alp(EncodingUtils::alp(32), [false, false, true, false, false])]
     #[case::pcodec(EncodingUtils::pcodec(flat(32)), [false, false, true, false, false])]
     #[case::general_flat(general(flat(32)), [true, true, true, false, false])]
@@ -646,11 +649,7 @@ mod grammar_tests {
         #[values(EncodingPosition::MiniBlock, EncodingPosition::FixedPerValue)]
         position: EncodingPosition,
     ) {
-        let encoding = EncodingUtils::fsl(
-            2,
-            false,
-            EncodingUtils::out_of_line_bitpacking(128, flat(4)),
-        );
+        let encoding = EncodingUtils::fsl(2, false, EncodingUtils::out_of_line_bitpacking(128, 4));
         let error = validate_compressive_encoding(&encoding, position).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(
@@ -730,9 +729,9 @@ mod grammar_tests {
         EncodingPosition::OptionalPayloadBlock,
         EncodingUtils::dictionary(EncodingUtils::rle(flat(32), flat(32)), flat(32), 1)
     )]
-    #[case::bitpacking_of_rle(
+    #[case::invalid_packed_width(
         EncodingPosition::BufferBackedBlock,
-        EncodingUtils::out_of_line_bitpacking(32, EncodingUtils::rle(flat(32), flat(16)))
+        EncodingUtils::out_of_line_bitpacking(32, 33)
     )]
     #[case::buffer_range(
         EncodingPosition::BufferBackedBlock,
@@ -747,10 +746,7 @@ mod grammar_tests {
         EncodingUtils::fsl(1, false, EncodingUtils::range(32, 0, 1))
     )]
     #[case::miniblock_fsst(EncodingPosition::MiniBlock, EncodingUtils::fsst(flat(32), vec![1]))]
-    #[case::miniblock_split(
-        EncodingPosition::MiniBlock,
-        EncodingUtils::byte_stream_split(EncodingUtils::rle(flat(32), flat(16)))
-    )]
+    #[case::miniblock_split(EncodingPosition::MiniBlock, EncodingUtils::byte_stream_split(16))]
     #[case::miniblock_rle(
         EncodingPosition::MiniBlock,
         EncodingUtils::rle(EncodingUtils::inline_bitpacking(32, None), flat(16))

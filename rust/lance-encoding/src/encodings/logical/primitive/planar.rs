@@ -204,15 +204,14 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 num_rows,
             }]));
         }
-        Ok(Some(
-            PrimitiveStructuralEncoder::split_pages_for_miniblock_repdef_budget(
-                arrays.to_vec(),
-                repdef,
-                budget,
-                row_number,
-                num_rows,
-            )?,
-        ))
+        Ok(Some(PrimitiveStructuralEncoder::split_dense_pages(
+            ctx,
+            arrays.to_vec(),
+            repdef,
+            budget,
+            row_number,
+            num_rows,
+        )?))
     }
 
     fn try_encode_page(
@@ -373,11 +372,6 @@ pub(super) fn validate_page(
                     v.num_buffers,
                     decoder.num_buffers()
                 )));
-            }
-            if v.dictionary.is_some() != (v.num_dictionary_items > 0) {
-                return Err(Error::invalid_input(
-                    "Planar dictionary count does not match its encoding",
-                ));
             }
             if let Some(levels) = &v.levels
                 && levels.repetition_index_depth > u16::MAX as u32

@@ -2286,6 +2286,8 @@ pub struct StructuralBatchDecodeStream {
     /// Post-decode feedback: actual bytes-per-row measured from the most
     /// recently decoded batch.  Zero means no feedback yet (use schema estimate).
     bytes_per_row_feedback: Arc<AtomicU64>,
+    /// Driven by either the consumer or the next pull from a task-first reader.
+    pending_probe: Option<Shared<BoxFuture<'static, ()>>>,
 }
 
 impl StructuralBatchDecodeStream {
@@ -2327,6 +2329,7 @@ impl StructuralBatchDecodeStream {
             schema_bytes_per_row,
             has_variable_width,
             bytes_per_row_feedback: Arc::new(AtomicU64::new(0)),
+            pending_probe: None,
         }
     }
 
@@ -2477,7 +2480,14 @@ impl StructuralBatchDecodeStream {
     }
 
     pub fn into_stream(self) -> BoxStream<'static, ReadBatchTask> {
-        let stream = futures::stream::unfold(self, |mut slf| async move {
+        self.into_stream_with_probe(false)
+    }
+
+    fn into_stream_with_probe(self, probe_width: bool) -> BoxStream<'static, ReadBatchTask> {
+        let stream = futures::stream::unfold(self, move |mut slf| async move {
+            if let Some(probe) = slf.pending_probe.take() {
+                probe.await;
+            }
             let next_task = match slf.next_batch_task().await {
                 Ok(Some(next_task)) => next_task,
                 Ok(None) => return None,
@@ -2538,11 +2548,33 @@ impl StructuralBatchDecodeStream {
                 }
                 Ok(batch)
             };
+            // Readahead can queue an entire window of small probes before one runs.
+            let task = if probe_width
+                && has_variable_width
+                && slf.rows_remaining > 0
+                && num_rows <= INITIAL_BYTE_ESTIMATE_ROWS
+                && num_rows < u64::from(slf.rows_per_batch)
+                && slf.bytes_per_row_feedback.load(Ordering::Relaxed) == 0
+            {
+                // The remote handle cancels on drop, including before its first poll.
+                // Sharing the driver lets a reader collect tasks before polling them.
+                // Completion, error, panic and cancellation all release the next pull.
+                let (probe, result) = task.remote_handle();
+                let probe = probe.boxed().shared();
+                slf.pending_probe = Some(probe.clone());
+                async move {
+                    probe.await;
+                    result.await
+                }
+                .boxed()
+            } else {
+                task.boxed()
+            };
             // This should be true since batch size is u32
             debug_assert!(num_rows <= u32::MAX as u64);
             Some((
                 ReadBatchTask {
-                    task: task.boxed(),
+                    task,
                     num_rows: num_rows as u32,
                 },
                 slf,
@@ -2735,7 +2767,7 @@ pub fn create_decode_stream(
     rx: mpsc::UnboundedReceiver<Result<DecoderMessage>>,
     batch_size_bytes: Option<u64>,
 ) -> Result<BoxStream<'static, ReadBatchTask>> {
-    create_decode_stream_with_i32_offset_limit(
+    create_decode_stream_with_options(
         schema,
         num_rows,
         batch_size,
@@ -2745,6 +2777,7 @@ pub fn create_decode_stream(
         rx,
         batch_size_bytes,
         true,
+        false,
     )
 }
 
@@ -2760,7 +2793,7 @@ fn root_column_contexts(schema: &Schema) -> Vec<ColumnContext> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create_decode_stream_with_i32_offset_limit(
+fn create_decode_stream_with_options(
     schema: &Schema,
     num_rows: u64,
     batch_size: u32,
@@ -2770,6 +2803,7 @@ fn create_decode_stream_with_i32_offset_limit(
     rx: mpsc::UnboundedReceiver<Result<DecoderMessage>>,
     batch_size_bytes: Option<u64>,
     limit_i32_offset_batch_size: bool,
+    probe_width: bool,
 ) -> Result<BoxStream<'static, ReadBatchTask>> {
     if is_structural {
         let arrow_schema = ArrowSchema::from(schema);
@@ -2788,7 +2822,7 @@ fn create_decode_stream_with_i32_offset_limit(
             spawn_structural_batch_decode_tasks,
             batch_size_bytes,
         )
-        .into_stream())
+        .into_stream_with_probe(probe_width))
     } else {
         if batch_size_bytes.is_some() {
             warn!("batch_size_bytes is not supported for v2.0 files and will be ignored");
@@ -2871,7 +2905,7 @@ async fn create_scheduler_decoder(
 
     let (tx, rx) = mpsc::unbounded_channel();
 
-    let decode_stream = create_decode_stream(
+    let decode_stream = create_decode_stream_with_options(
         &target_schema,
         num_rows,
         config.batch_size,
@@ -2880,6 +2914,8 @@ async fn create_scheduler_decoder(
         spawn_structural_batch_decode_tasks,
         rx,
         config.batch_size_bytes,
+        true,
+        is_range_request && filter.is_noop(),
     )?;
 
     // The scheduler's `initialize` may perform I/O to load column metadata
@@ -4032,7 +4068,7 @@ pub async fn decode_batch(
     let spawn_structural_batch_decode_tasks = !matches!(mode.ok().as_deref(), Some("never"));
     // `EncodedBatch` is created from one RecordBatch, so every i32-offset array is
     // already known to fit in one Arrow array. Preserve the single-batch contract here.
-    let mut decode_stream = create_decode_stream_with_i32_offset_limit(
+    let mut decode_stream = create_decode_stream_with_options(
         &batch.schema,
         batch.num_rows,
         batch.num_rows as u32,
@@ -4042,6 +4078,7 @@ pub async fn decode_batch(
         rx,
         None,
         false,
+        false,
     )?;
     decode_stream.next().await.unwrap().task.await
 }
@@ -4050,7 +4087,9 @@ pub async fn decode_batch(
 // test coalesce indices to ranges
 mod tests {
     use super::*;
+    use crate::encoder::{EncodingOptions, encode_batch};
     use crate::repdef::DefinitionInterpretation;
+    use crate::testing::{TestEncoding, test_encoding_strategy};
     use arrow_array::{StringArray, UInt32Array, types::UInt32Type};
     use futures::TryStreamExt;
     use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
@@ -4098,16 +4137,33 @@ mod tests {
     struct StaticStructuralPageDecoder {
         num_rows: u64,
         dictionary_len: Option<u64>,
+        task: StaticStructuralDecodeTask,
     }
 
-    #[derive(Debug)]
-    struct StaticStructuralDecodeTask;
+    #[derive(Clone, Copy, Debug)]
+    enum StaticStructuralDecodeTask {
+        Error,
+        Empty,
+        Panic,
+    }
 
     impl DecodePageTask for StaticStructuralDecodeTask {
         fn decode(self: Box<Self>) -> Result<DecodedPage> {
-            Err(Error::internal(
-                "static structural decoder plans rows but does not decode".to_string(),
-            ))
+            match *self {
+                Self::Error => Err(Error::internal("injected decode error")),
+                Self::Panic => panic!("injected decode panic"),
+                Self::Empty => Ok(DecodedPage {
+                    data: DataBlock::from_decoded_array(arrow_array::new_empty_array(
+                        &DataType::LargeUtf8,
+                    )),
+                    repdef: RepDefUnraveler::new(
+                        None,
+                        None,
+                        Arc::new([DefinitionInterpretation::AllValidItem]),
+                        0,
+                    ),
+                }),
+            }
         }
     }
 
@@ -4117,7 +4173,7 @@ mod tests {
         }
 
         fn drain(&mut self, _num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
-            Ok(Box::new(StaticStructuralDecodeTask))
+            Ok(Box::new(self.task))
         }
 
         fn num_rows(&self) -> u64 {
@@ -4960,6 +5016,7 @@ mod tests {
                 decoder: Box::new(StaticStructuralPageDecoder {
                     num_rows: 300 * 8,
                     dictionary_len: Some(129),
+                    task: StaticStructuralDecodeTask::Error,
                 }),
                 path: VecDeque::from([0, 0]),
             })
@@ -5025,26 +5082,22 @@ mod tests {
         assert_eq!(estimate_bytes_per_row(&struct_type), 16.0);
     }
 
-    /// Helper: encode a batch, then decode it as a stream with optional
-    /// `batch_size_bytes`, collecting all output batches.
+    async fn encode_structural_batch(batch: &RecordBatch) -> EncodedBatch {
+        let version = TestEncoding::StructuralU16;
+        let options = EncodingOptions::default();
+        let strategy = test_encoding_strategy(version);
+        let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
+        encode_batch(batch, Arc::new(schema), strategy.as_ref(), &options)
+            .await
+            .unwrap()
+    }
+
     async fn byte_limited_decode_tasks(
         batch: &RecordBatch,
         batch_size: u32,
         batch_size_bytes: Option<u64>,
     ) -> BoxStream<'static, ReadBatchTask> {
-        use crate::{
-            encoder::{EncodingOptions, encode_batch},
-            testing::{TestEncoding, test_encoding_strategy},
-        };
-
-        let version = TestEncoding::StructuralU16;
-        let options = EncodingOptions::default();
-        let strategy = test_encoding_strategy(version);
-        let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
-        let encoded = encode_batch(batch, Arc::new(schema.clone()), strategy.as_ref(), &options)
-            .await
-            .unwrap();
-
+        let encoded = encode_structural_batch(batch).await;
         let io_scheduler =
             Arc::new(BufferScheduler::new(encoded.data.clone())) as Arc<dyn EncodingsIo>;
         let cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
@@ -5225,6 +5278,130 @@ mod tests {
         assert_eq!(batches.len(), 1);
         assert!(batches[0].column(0).get_buffer_memory_size() <= target_bytes as usize);
         assert_eq!(batches[0], input);
+    }
+
+    #[rstest::rstest]
+    #[case::empty(StaticStructuralDecodeTask::Empty)]
+    #[case::error(StaticStructuralDecodeTask::Error)]
+    #[case::panic(StaticStructuralDecodeTask::Panic)]
+    #[tokio::test]
+    async fn probe_without_feedback_releases_next_task(#[case] task: StaticStructuralDecodeTask) {
+        let fields = Fields::from(vec![ArrowField::new("text", DataType::LargeUtf8, false)]);
+        let root = StructuralStructDecoder::new(fields, false, true, false).unwrap();
+        let (tx, rx) = unbounded_channel();
+        let page = LoadedPageShard {
+            decoder: Box::new(StaticStructuralPageDecoder {
+                num_rows: 512,
+                dictionary_len: None,
+                task,
+            }),
+            path: VecDeque::from([0]),
+        };
+        tx.send(Ok(DecoderMessage {
+            scheduled_so_far: 512,
+            decoders: vec![MessageType::UnloadedPage(UnloadedPageShard(
+                async move { Ok(page) }.boxed(),
+            ))],
+        }))
+        .unwrap();
+        drop(tx);
+        let mut tasks =
+            StructuralBatchDecodeStream::new(rx, 8192, 512, root, false, Some(16 << 20))
+                .into_stream_with_probe(true);
+        let first = tasks.next().await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), tasks.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.num_rows, 128);
+        let result = std::panic::AssertUnwindSafe(first.task)
+            .catch_unwind()
+            .await;
+        match task {
+            StaticStructuralDecodeTask::Empty => assert_eq!(result.unwrap().unwrap().num_rows(), 0),
+            StaticStructuralDecodeTask::Error => assert!(matches!(
+                result.unwrap(), Err(Error::Internal { message, .. }) if message == "injected decode error"
+            )),
+            StaticStructuralDecodeTask::Panic => assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"injected decode panic")
+            ),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::buffered(false)]
+    #[case::drop_unpolled_probe(true)]
+    #[tokio::test]
+    async fn narrow_mixed_batch_probe(
+        #[case] drop_probe: bool,
+        #[values(false, true)] collect_tasks_first: bool,
+    ) {
+        let rows = 50_000;
+        let input = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(UInt32Array::from_iter_values(0..rows)) as ArrayRef,
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|_| "a narrow string"),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let encoded = encode_structural_batch(&input).await;
+        let mut tasks = schedule_and_decode(
+            encoded.page_table,
+            RequestedRows::Ranges(std::iter::once(0..encoded.num_rows).collect()),
+            FilterExpression::no_filter(),
+            encoded.top_level_columns,
+            encoded.schema,
+            SchedulerDecoderConfig {
+                decoder_plugins: Arc::default(),
+                batch_size: 8192,
+                io: Arc::new(BufferScheduler::new(encoded.data)),
+                cache: Arc::new(LanceCache::with_capacity(1 << 20)),
+                decoder_config: DecoderConfig::default(),
+                batch_size_bytes: Some(16 << 20),
+            },
+        )
+        .await
+        .unwrap();
+        if drop_probe {
+            let first = tasks.next().await.unwrap();
+            assert_eq!(first.num_rows, 128);
+            drop(first);
+        }
+        let batches = tokio::time::timeout(Duration::from_secs(5), async {
+            // A task-first caller can retain the first handle while it drains the stream.
+            let tasks = if collect_tasks_first {
+                stream::iter(tasks.collect::<Vec<_>>().await).boxed()
+            } else {
+                tasks
+            };
+            tasks
+                .map(|task| task.task)
+                .buffered(62)
+                .try_collect::<Vec<_>>()
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let counts: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(counts.len(), 8, "{counts:?}");
+        assert_eq!(counts[0], 128, "{counts:?}");
+        assert!(
+            counts[1..counts.len() - 1].iter().all(|&rows| rows == 8192),
+            "{counts:?}"
+        );
+        let start = if drop_probe { 128 } else { 0 };
+        assert_eq!(
+            arrow_select::concat::concat_batches(&input.schema(), &batches).unwrap(),
+            input.slice(start, rows as usize - start)
+        );
     }
 
     #[tokio::test]

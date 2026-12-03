@@ -4115,8 +4115,9 @@ mod tests {
                     else {
                         panic!("expected dictionary vector indices");
                     };
-                    assert!(values.dictionary.is_some());
-                    assert!(values.num_dictionary_items < 1024);
+                    let dictionary = values.dictionary.as_ref().unwrap();
+                    assert!((1..1024).contains(&dictionary.num_items));
+                    assert!(dictionary.encoding().is_ok());
                 }
             }
         }

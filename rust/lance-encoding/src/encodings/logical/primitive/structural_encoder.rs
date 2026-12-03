@@ -57,6 +57,7 @@ use crate::statistics::{ComputeStat, GetStat, Stat};
 use crate::utils::accumulation::AccumulationQueue;
 use crate::utils::bytepack::BytepackedIntegerEncoder;
 
+use super::wide_value_split::wide_value_page_counts;
 use super::{
     DEFAULT_DICT_DIVISOR, DEFAULT_DICT_MAX_CARDINALITY, DEFAULT_DICT_MAX_SIZE_BYTES,
     DEFAULT_DICT_SIZE_RATIO, DEFAULT_DICT_VALUES_COMPRESSION, FILL_BYTE, MINIBLOCK_ALIGNMENT,
@@ -220,6 +221,7 @@ pub struct PrimitiveStructuralEncoder {
     // Accumulates arrays until we have enough data to justify a disk page
     accumulation_queue: AccumulationQueue,
 
+    max_page_bytes: u64,
     keep_original_array: bool,
     #[cfg(feature = "bitpacking")]
     buffer_alignment: u64,
@@ -414,6 +416,7 @@ pub(super) struct PrimitivePageData {
 pub(super) struct PrimitivePlanContext<'a> {
     pub(super) field: &'a Field,
     pub(super) encoding_metadata: &'a HashMap<String, String>,
+    pub(super) max_page_bytes: u64,
 }
 
 pub(super) enum PrimitiveEncodeAttempt {
@@ -484,6 +487,7 @@ impl PrimitiveStructuralEncoder {
                 column_index,
                 options.keep_original_array,
             ),
+            max_page_bytes: options.max_page_bytes,
             keep_original_array: options.keep_original_array,
             #[cfg(feature = "bitpacking")]
             buffer_alignment: options.buffer_alignment,
@@ -2023,6 +2027,30 @@ impl PrimitiveStructuralEncoder {
         })
     }
 
+    /// Configured dictionary entry limit for the physical values in the candidate page.
+    pub(super) fn dictionary_entry_limit(num_values: u64, field: &Field) -> u64 {
+        let divisor: u64 = field
+            .metadata
+            .get(DICT_DIVISOR_META_KEY)
+            .and_then(|val| val.parse().ok())
+            .or_else(|| {
+                env::var("LANCE_ENCODING_DICT_DIVISOR")
+                    .ok()
+                    .and_then(|val| val.parse().ok())
+            })
+            .unwrap_or(DEFAULT_DICT_DIVISOR);
+
+        let max_cardinality: u64 = env::var("LANCE_ENCODING_DICT_MAX_CARDINALITY")
+            .ok()
+            .and_then(|val| val.parse().ok())
+            .unwrap_or(DEFAULT_DICT_MAX_CARDINALITY);
+
+        num_values
+            .checked_div(divisor.max(1))
+            .unwrap_or(0)
+            .min(max_cardinality)
+    }
+
     pub(super) fn dictionary_min_values() -> u64 {
         env::var("LANCE_ENCODING_DICT_TOO_SMALL")
             .ok()
@@ -2156,27 +2184,7 @@ impl PrimitiveStructuralEncoder {
 
         let num_values = data_block.num_values();
 
-        // Bound actual dictionary construction by the configured cardinality and size budgets.
-        let divisor: u64 = field
-            .metadata
-            .get(DICT_DIVISOR_META_KEY)
-            .and_then(|val| val.parse().ok())
-            .or_else(|| {
-                env::var("LANCE_ENCODING_DICT_DIVISOR")
-                    .ok()
-                    .and_then(|val| val.parse().ok())
-            })
-            .unwrap_or(DEFAULT_DICT_DIVISOR);
-
-        let max_cardinality: u64 = env::var("LANCE_ENCODING_DICT_MAX_CARDINALITY")
-            .ok()
-            .and_then(|val| val.parse().ok())
-            .unwrap_or(DEFAULT_DICT_MAX_CARDINALITY);
-
-        let threshold_cardinality = num_values
-            .checked_div(divisor.max(1))
-            .unwrap_or(0)
-            .min(max_cardinality);
+        let threshold_cardinality = Self::dictionary_entry_limit(num_values, field);
         if threshold_cardinality == 0 {
             return None;
         }
@@ -2518,7 +2526,38 @@ impl PrimitiveStructuralEncoder {
         Ok(sliced)
     }
 
-    pub(super) fn split_pages_for_miniblock_repdef_budget(
+    pub(super) fn split_dense_pages(
+        ctx: &PrimitivePlanContext<'_>,
+        arrays: Vec<ArrayRef>,
+        repdef: SerializedRepDefs,
+        budget: MiniBlockRepDefBudget,
+        row_number: u64,
+        num_rows: u64,
+    ) -> Result<Vec<PrimitivePageData>> {
+        if budget == MiniBlockRepDefBudget::WithinBudget
+            && let Some(counts) = wide_value_page_counts(ctx, &arrays, &repdef, num_rows)?
+        {
+            let mut pages = Vec::with_capacity(counts.len());
+            let mut start = 0;
+            for count in counts {
+                let end = start + count;
+                pages.push(PrimitivePageData {
+                    arrays: Self::slice_arrays(&arrays, start as u64, count as u64)?,
+                    structure: PrimitivePageStructure::Dense {
+                        repdef: Self::slice_repdef(&repdef, start..end),
+                        single_row_miniblock_repdef_levels: None,
+                    },
+                    row_number: row_number + start as u64,
+                    num_rows: count as u64,
+                });
+                start = end;
+            }
+            return Ok(pages);
+        }
+        Self::split_pages_for_miniblock_repdef_budget(arrays, repdef, budget, row_number, num_rows)
+    }
+
+    fn split_pages_for_miniblock_repdef_budget(
         arrays: Vec<ArrayRef>,
         repdef: SerializedRepDefs,
         budget: MiniBlockRepDefBudget,
@@ -3033,6 +3072,7 @@ impl PrimitiveStructuralEncoder {
         let plan_ctx = PrimitivePlanContext {
             field: &self.field,
             encoding_metadata: &self.encoding_metadata,
+            max_page_bytes: self.max_page_bytes,
         };
         let mut pages = None;
         for page_encoding in self.page_encodings.iter() {
@@ -3150,6 +3190,7 @@ impl PrimitivePageEncodingBehavior for RejectSparsePrimitiveEncoding {
 }
 
 fn plan_dense_primitive_pages(
+    ctx: &PrimitivePlanContext<'_>,
     arrays: &[ArrayRef],
     normalized: &NormalizedStructuralPlan,
     row_number: u64,
@@ -3161,7 +3202,8 @@ fn plan_dense_primitive_pages(
         num_rows,
         num_values,
     )?;
-    PrimitiveStructuralEncoder::split_pages_for_miniblock_repdef_budget(
+    PrimitiveStructuralEncoder::split_dense_pages(
+        ctx,
         arrays.to_vec(),
         repdef,
         miniblock_repdef_budget,
@@ -3177,7 +3219,7 @@ impl PrimitivePageEncodingBehavior for DenseU16PrimitiveEncoding {
 
     fn try_plan_pages(
         &self,
-        _ctx: &PrimitivePlanContext<'_>,
+        ctx: &PrimitivePlanContext<'_>,
         arrays: &[ArrayRef],
         normalized: &NormalizedStructuralPlan,
         row_number: u64,
@@ -3185,7 +3227,7 @@ impl PrimitivePageEncodingBehavior for DenseU16PrimitiveEncoding {
         num_values: u64,
     ) -> Result<Option<Vec<PrimitivePageData>>> {
         Ok(Some(plan_dense_primitive_pages(
-            arrays, normalized, row_number, num_rows, num_values,
+            ctx, arrays, normalized, row_number, num_rows, num_values,
         )?))
     }
 
@@ -3216,7 +3258,7 @@ impl PrimitivePageEncodingBehavior for DenseU32PrimitiveEncoding {
 
     fn try_plan_pages(
         &self,
-        _ctx: &PrimitivePlanContext<'_>,
+        ctx: &PrimitivePlanContext<'_>,
         arrays: &[ArrayRef],
         normalized: &NormalizedStructuralPlan,
         row_number: u64,
@@ -3224,7 +3266,7 @@ impl PrimitivePageEncodingBehavior for DenseU32PrimitiveEncoding {
         num_values: u64,
     ) -> Result<Option<Vec<PrimitivePageData>>> {
         Ok(Some(plan_dense_primitive_pages(
-            arrays, normalized, row_number, num_rows, num_values,
+            ctx, arrays, normalized, row_number, num_rows, num_values,
         )?))
     }
 
