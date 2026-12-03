@@ -1631,21 +1631,24 @@ impl Scanner {
             if !self.filter.is_none() {
                 return None;
             }
-            // Dictionary values are shared across rows; size them by keys whether cold or warm.
-            let mut measurable_fields = variable_fields
-                .filter(|field| !contains_dictionary(field.data_type()))
-                .peekable();
-            if measurable_fields.peek().is_some() {
+            // Shared dictionary buffers are charged per batch by decoder feedback and
+            // output rechunking, so projections carrying a dictionary stay on the
+            // schema/key-width estimate rather than enabling data-driven byte targets.
+            if schema
+                .fields()
+                .iter()
+                .all(|field| !contains_dictionary(field.data_type()))
+            {
                 // Reader options are synchronous. A deferred cache read takes the cold path.
                 let measured = column_width::resolve(
                     &self.dataset.table_state.metadata_cache,
                     self.dataset.manifest().version,
                     self.dataset.table_state.manifest_location.e_tag.as_deref(),
-                    measurable_fields.clone(),
+                    variable_fields.clone(),
                 )
                 .now_or_never()
                 .unwrap_or_default();
-                if measurable_fields.any(|field| measured.get(field).is_none()) {
+                if variable_fields.any(|field| measured.get(field).is_none()) {
                     return Some(TARGET_BYTES);
                 }
                 measured
@@ -1977,7 +1980,28 @@ mod tests {
             .load()
             .await?;
 
-        let mut dict_scan = ds.scan();
+        // Cold and warm mixed projections with a dictionary preserve the row policy
+        // rather than splitting into one-row batches over shared dictionary values.
+        let mixed_scan = ds.scan();
+        assert_eq!(mixed_scan.automatic_batch_size_bytes(), None);
+        let cold_mixed_counts = mixed_scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(cold_mixed_counts, [512]);
+        assert_eq!(mixed_scan.automatic_batch_size_bytes(), None);
+        let warm_mixed_counts = mixed_scan
+            .try_into_stream()
+            .await?
+            .map_ok(|batch| batch.num_rows())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(warm_mixed_counts, [512]);
+
+        let cold_ds = DatasetBuilder::from_uri(written.uri()).load().await?;
+        let mut dict_scan = cold_ds.scan();
         dict_scan.project(&["tag"])?;
         assert_eq!(dict_scan.automatic_batch_size_bytes(), None);
         let cold_counts = dict_scan
@@ -1996,23 +2020,11 @@ mod tests {
             .await?;
         assert_eq!(warm_counts, [512]);
 
-        let mut narrow_scan = ds.scan();
+        let mut narrow_scan = cold_ds.scan();
         narrow_scan.project(&["narrow"])?;
         assert_eq!(narrow_scan.automatic_batch_size_bytes(), Some(16 << 20));
         assert_eq!(narrow_scan.try_into_batch().await?.num_rows(), 512);
         assert_eq!(narrow_scan.automatic_batch_size_bytes(), None);
-
-        // A mixed projection with cached dictionary and narrow string widths still uses keys.
-        let mut mixed_scan = ds.scan();
-        mixed_scan.project(&["tag", "narrow"])?;
-        assert_eq!(mixed_scan.automatic_batch_size_bytes(), None);
-        let mixed_counts = mixed_scan
-            .try_into_stream()
-            .await?
-            .map_ok(|batch| batch.num_rows())
-            .try_collect::<Vec<_>>()
-            .await?;
-        assert_eq!(mixed_counts, [512]);
         Ok(())
     }
 
