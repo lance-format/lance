@@ -12,6 +12,8 @@ use lance_table::format::IndexMetadata;
 use crate::{Error, Result};
 
 const FINGERPRINT_SIZE: usize = 32;
+/// Domain separator fixed by the field-10 v1 encoding.
+const FINGERPRINT_DOMAIN: &[u8] = b"lance.coarse_quantizer.v1";
 
 /// Content identity of the state used to route queries to IVF partitions.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -29,7 +31,7 @@ impl CoarseQuantizerFingerprint {
         }
 
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"lance.coarse_quantizer.v1");
+        hasher.update(FINGERPRINT_DOMAIN);
         hasher.update(&[metric_tag(metric)]);
         hasher.update(&(centroids.len() as u64).to_le_bytes());
         hasher.update(&(centroids.value_length() as u64).to_le_bytes());
