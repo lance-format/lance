@@ -27,7 +27,7 @@ use prost::Message;
 use uuid::Uuid;
 
 use crate::Table;
-use crate::caches::IndexMetadataKey;
+use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::rowids::load_spilled_row_lineage;
 
@@ -176,10 +176,11 @@ pub(super) async fn prepare_attempt(
     )
 }
 
-/// verified-own-commit paths of [`commit_transaction`]: populate the session
-/// caches and run the auto-cleanup hook.
+/// Cache the publication and run the auto-cleanup hook once the commit succeeds.
+#[allow(clippy::too_many_arguments)]
 async fn record_successful_commit(
     dataset: &Table,
+    object_store: &ObjectStore,
     transaction: &Transaction,
     manifest: &Manifest,
     location: &ManifestLocation,
@@ -188,14 +189,13 @@ async fn record_successful_commit(
     lifecycle_hook: Option<&dyn CommitLifecycleHook>,
 ) -> Result<()> {
     dataset.view().ensure_branch_exists().await?;
-    let tx_key = crate::caches::TransactionKey {
-        version: manifest.version,
-    };
-    dataset
-        .state
-        .metadata_cache
-        .insert_with_key(&tx_key, Arc::new(transaction.clone()))
-        .await;
+    if let Some(key) = ManifestTransactionKey::new(object_store, location) {
+        dataset
+            .state
+            .metadata_cache
+            .insert_with_key(&key, Arc::new(transaction.clone()))
+            .await;
+    }
 
     let manifest_key = crate::caches::ManifestKey {
         version: location.version,
@@ -1074,6 +1074,7 @@ async fn commit_transaction_inner(
                 original_dataset.view().ensure_branch_exists().await?;
                 record_successful_commit(
                     &dataset,
+                    object_store,
                     &attempt_transaction,
                     &manifest,
                     &manifest_location,
@@ -1109,6 +1110,7 @@ async fn commit_transaction_inner(
                 let committed_manifest = *committed_manifest;
                 record_successful_commit(
                     &dataset,
+                    object_store,
                     &attempt_transaction,
                     &committed_manifest,
                     &location,

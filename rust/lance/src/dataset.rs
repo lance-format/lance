@@ -1120,10 +1120,8 @@ impl Dataset {
     /// On a cache miss the manifest is read transiently. A lookup constructs no
     /// `Dataset`, decodes no `IndexSection`, and writes no session cache entries.
     ///
-    /// Neither path consults or populates the session's transaction cache
-    /// (unlike [`Self::read_transaction`]): that cache is keyed only by
-    /// version number, which is not safe to reuse across a dataset dropped
-    /// and recreated at the same URI within the same session (see #8916).
+    /// The transaction is read from storage without using the session's
+    /// transaction cache.
     ///
     /// On a handle opened through a named-branch tag, numbered reads resolve
     /// the current version record in storage. The timestamp and transaction
