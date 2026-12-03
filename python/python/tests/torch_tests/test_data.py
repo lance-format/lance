@@ -26,6 +26,32 @@ from lance.torch.data import (  # noqa: E402
 )
 
 
+@pytest.mark.parametrize("columns", [None, ["b", "a"]])
+def test_loader_schema_lookups(tmp_path, monkeypatch, columns):
+    table = pa.table({"a": [1, 2], "b": [3, 4]}).replace_schema_metadata(
+        {"version": "one"}
+    )
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    schema_getter = type(dataset).schema.fget
+    lookups = 0
+
+    def get_schema(dataset):
+        nonlocal lookups
+        lookups += 1
+        return schema_getter(dataset)
+
+    monkeypatch.setattr(type(dataset), "schema", property(get_schema))
+    loader = LanceDataset(dataset, batch_size=2, columns=columns, to_tensor_fn=None)
+    assert lookups == 1
+    expected = table.select(columns) if columns else table
+    assert loader.schema.equals(expected.schema, check_metadata=True)
+    assert lookups == 2
+    assert pa.Table.from_batches(list(loader)).equals(expected)
+
+    dataset.update_schema_metadata({"version": "two"})
+    assert loader.schema.metadata[b"version"] == b"two"
+
+
 def test_iter_over_dataset_fixed_shape_tensor(tmp_path):
     data = np.random.random((10240, 32)).astype("f")
 
