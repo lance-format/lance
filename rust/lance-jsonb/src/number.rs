@@ -1194,11 +1194,12 @@ fn u256_digits(
     let mut itoa_buf = itoa::Buffer::new();
     let mut pos = 0;
     // The most significant nonzero chunk is written without padding; an all
-    // zero magnitude is written by its last chunk alone.
+    // zero magnitude is written by its last chunk alone, one `0` rather than
+    // a chunk padded out to 19 digits.
     let chunks = &chunks[..chunks
         .iter()
         .rposition(|chunk| *chunk != 0)
-        .map_or(chunks.len() - 1, |first| first + 1)];
+        .map_or(1, |first| first + 1)];
     for (i, chunk) in chunks.iter().rev().enumerate() {
         let text = itoa_buf.format(*chunk);
         let padding = if i == 0 { 0 } else { 19 - text.len() };
@@ -1808,6 +1809,16 @@ mod tests {
         assert_eq!(
             d256(i256::from(1), 200).to_string(),
             format!("0.{}1", "0".repeat(199))
+        );
+
+        // A zero coefficient writes one `0` before the fraction rather than a
+        // chunk padded out to 19 digits, so the text stays a valid JSON
+        // number instead of carrying leading zeros.
+        assert_eq!(d256(i256::ZERO, 0).to_string(), "0");
+        assert_eq!(d256(i256::ZERO, 3).to_string(), "0.000");
+        assert_eq!(
+            d256(i256::ZERO, 77).to_string(),
+            format!("0.{}", "0".repeat(77))
         );
     }
 }
