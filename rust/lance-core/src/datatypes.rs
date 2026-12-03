@@ -290,6 +290,27 @@ impl LogicalType {
     pub fn is_map(&self) -> bool {
         self.0 == "map"
     }
+
+    /// Whether this is `decimal:32` or `decimal:64`, or a `fixed_size_list` of one,
+    /// possibly nested. These logical types need format version 2.3 or later.
+    ///
+    /// Reads the stored string instead of building a `DataType`, so manifest
+    /// loads can call it on every field cheaply.
+    ///
+    /// ```
+    /// use lance_core::datatypes::LogicalType;
+    ///
+    /// assert!(LogicalType::from("decimal:32:9:2").is_decimal32_or_decimal64());
+    /// assert!(LogicalType::from("fixed_size_list:decimal:64:18:2:4").is_decimal32_or_decimal64());
+    /// assert!(!LogicalType::from("decimal:128:10:2").is_decimal32_or_decimal64());
+    /// ```
+    pub fn is_decimal32_or_decimal64(&self) -> bool {
+        let mut inner = self.0.as_str();
+        while let Some(rest) = inner.strip_prefix("fixed_size_list:") {
+            inner = rest;
+        }
+        inner.starts_with("decimal:32:") || inner.starts_with("decimal:64:")
+    }
 }
 
 impl From<&str> for LogicalType {
@@ -328,19 +349,14 @@ fn parse_timeunit(unit: &str) -> Result<TimeUnit> {
     }
 }
 
-/// The first field, in pre-order, whose type is `Decimal32` or `Decimal64`, or a
-/// fixed-size list of them. These logical types need format version 2.3 or later.
+/// The first field, in pre-order, whose logical type is `decimal:32` or
+/// `decimal:64`, or a `fixed_size_list` of them, possibly nested. These logical
+/// types need format version 2.3 or later. See
+/// [`LogicalType::is_decimal32_or_decimal64`].
 pub fn first_decimal32_or_decimal64_field(schema: &Schema) -> Option<&Field> {
-    fn holds(data_type: &DataType) -> bool {
-        match data_type {
-            DataType::Decimal32(..) | DataType::Decimal64(..) => true,
-            DataType::FixedSizeList(item, _) => holds(item.data_type()),
-            _ => false,
-        }
-    }
     schema
         .fields_pre_order()
-        .find(|field| holds(&field.data_type()))
+        .find(|field| field.logical_type.is_decimal32_or_decimal64())
 }
 
 /// Rejects a `Decimal32` or `Decimal64` type outside the schema spec's
@@ -577,8 +593,24 @@ impl TryFrom<&LogicalType> for DataType {
                             .map_err(|err| Error::schema(err.to_string()))?;
 
                         match bits {
-                            32 => Ok(Decimal32(precision, scale)),
-                            64 => Ok(Decimal64(precision, scale)),
+                            // `is_decimal32_or_decimal64` matches the literal width, so
+                            // `decimal:032:...` or `decimal:+32:...` would load as a
+                            // narrow decimal that the format checks cannot see.
+                            32 | 64 if !matches!(splits[1], "32" | "64") => Err(Error::schema(
+                                format!("Unsupported decimal type {lt}: write its width as {bits}"),
+                            )),
+                            // Stored schemas can come from other writers; reject the
+                            // same out-of-range types the Arrow direction refuses.
+                            32 => {
+                                let dt = Decimal32(precision, scale);
+                                validate_narrow_decimal::<Decimal32Type>(&dt, precision, scale)?;
+                                Ok(dt)
+                            }
+                            64 => {
+                                let dt = Decimal64(precision, scale);
+                                validate_narrow_decimal::<Decimal64Type>(&dt, precision, scale)?;
+                                Ok(dt)
+                            }
                             128 => Ok(Decimal128(precision, scale)),
                             256 => Ok(Decimal256(precision, scale)),
                             _ => Err(Error::schema(format!(
@@ -1037,6 +1069,56 @@ mod tests {
                 "Only Decimal32, Decimal64, Decimal128 and Decimal256 are supported. Found {bits}"
             )),
             "unexpected error: {err}"
+        );
+    }
+
+    /// Stored schemas can come from other writers, so parsing applies the schema
+    /// spec's bounds for `decimal:32` and `decimal:64` instead of trusting the string,
+    /// and accepts only the width spelling `is_decimal32_or_decimal64` recognizes.
+    #[rstest]
+    #[case::decimal32_padded_width("decimal:032:9:2", "write its width as 32")]
+    #[case::decimal64_signed_width("decimal:+64:18:2", "write its width as 64")]
+    #[case::fixed_size_list_signed_width(
+        "fixed_size_list:decimal:+32:9:2:4",
+        "write its width as 32"
+    )]
+    #[case::decimal32_precision_too_large("decimal:32:10:2", "precision 10 is greater than max 9")]
+    #[case::decimal32_zero_precision("decimal:32:0:0", "precision cannot be 0")]
+    #[case::decimal32_scale_above_precision(
+        "decimal:32:4:5",
+        "scale 5 is greater than precision 4"
+    )]
+    #[case::decimal64_precision_too_large("decimal:64:19:2", "precision 19 is greater than max 18")]
+    #[case::decimal64_negative_scale("decimal:64:18:-5", "scale -5 is negative")]
+    fn test_decimal_logical_type_parse_rejects_out_of_range(
+        #[case] encoded: &str,
+        #[case] expected: &str,
+    ) {
+        let err = DataType::try_from(&LogicalType::from(encoded)).unwrap_err();
+        assert!(
+            matches!(err, Error::Schema { .. }),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains(expected),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[rstest]
+    #[case::decimal32("decimal:32:9:2", true)]
+    #[case::decimal64("decimal:64:18:0", true)]
+    #[case::fixed_size_list("fixed_size_list:decimal:32:9:2:4", true)]
+    #[case::nested_fixed_size_list("fixed_size_list:fixed_size_list:decimal:64:18:2:2:3", true)]
+    #[case::decimal128("decimal:128:10:2", false)]
+    #[case::fixed_size_list_struct("fixed_size_list:struct:3", false)]
+    #[case::fixed_size_list_bfloat16("fixed_size_list:lance.bfloat16:4", false)]
+    #[case::fixed_size_list_decimal128("fixed_size_list:decimal:128:10:2:4", false)]
+    #[case::int32("int32", false)]
+    fn test_logical_type_is_decimal32_or_decimal64(#[case] encoded: &str, #[case] expected: bool) {
+        assert_eq!(
+            LogicalType::from(encoded).is_decimal32_or_decimal64(),
+            expected
         );
     }
 

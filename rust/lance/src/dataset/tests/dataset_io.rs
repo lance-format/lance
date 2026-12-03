@@ -4809,6 +4809,68 @@ async fn overwrite_legacy_dataset_with_decimal32_and_decimal64_files() {
     assert_eq!(dataset.scan().try_into_batch().await.unwrap(), batch);
 }
 
+/// The schema spec makes every commit whose schema holds a Decimal32 or Decimal64
+/// field set both bits, so a commit that opts out of recomputing flags still
+/// publishes them.
+#[tokio::test]
+async fn commit_without_auto_set_flags_keeps_decimal32_and_decimal64_bits() {
+    let test_uri = TempStrDir::default();
+    let batch = decimal32_and_decimal64_batch(0..10);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &test_uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.reader_feature_flags &= !feature_flags::FLAG_DECIMAL32_AND_DECIMAL64;
+    manifest.writer_feature_flags &= !feature_flags::FLAG_DECIMAL32_AND_DECIMAL64;
+    manifest.version += 1;
+    write_manifest_file(
+        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.commit_handler.as_ref(),
+        &dataset.table_state.base,
+        &mut manifest,
+        None,
+        &ManifestBuildConfig::default().with_auto_set_feature_flags(false),
+        dataset.table_state.manifest_location.naming_scheme,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let published = read_manifest(
+        dataset.table_state.object_store.as_ref(),
+        &dataset
+            .table_state
+            .commit_handler
+            .resolve_latest_location(
+                &dataset.table_state.base,
+                dataset.table_state.object_store.as_ref(),
+            )
+            .await
+            .unwrap()
+            .path,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(published.version, manifest.version);
+    for flags in [
+        published.reader_feature_flags,
+        published.writer_feature_flags,
+    ] {
+        assert_ne!(flags & feature_flags::FLAG_DECIMAL32_AND_DECIMAL64, 0);
+    }
+    Dataset::open(&test_uri).await.unwrap();
+}
+
 /// `with_data_type` does not check the precision, and Arrow allows a negative
 /// scale, so the write must reject both rather than store a type later filters
 /// cannot plan.

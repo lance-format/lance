@@ -283,7 +283,24 @@ public class LanceField {
       case "duration:ns":
         return new ArrowType.Duration(TimeUnit.NANOSECOND);
       default:
+        if (logicalType.startsWith("decimal:")) {
+          return decimalTypeFromLogicalType(logicalType);
+        }
         throw new IllegalArgumentException("Unsupported logical type: " + logicalType);
+    }
+  }
+
+  /** Parses {@code decimal:<bit width>:<precision>:<scale>}. */
+  private static ArrowType decimalTypeFromLogicalType(String logicalType) {
+    String[] parts = logicalType.split(":");
+    if (parts.length != 4) {
+      throw new IllegalArgumentException("Unsupported logical type: " + logicalType);
+    }
+    try {
+      return new ArrowType.Decimal(
+          Integer.parseInt(parts[2]), Integer.parseInt(parts[3]), Integer.parseInt(parts[1]));
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException("Unsupported logical type: " + logicalType, e);
     }
   }
 

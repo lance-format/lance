@@ -8,6 +8,7 @@ use lance_core::{
     Error, Result,
     datatypes::{Schema, first_decimal32_or_decimal64_field},
 };
+use lance_file::version::ConcreteFileVersion;
 
 /// Fragments may contain deletion files, which record the tombstones of
 /// soft-deleted rows.
@@ -483,10 +484,7 @@ pub fn apply_feature_flags(
     }
     manifest.writer_feature_flags |= deletion_file_paths_writer;
 
-    if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
-        manifest.reader_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
-        manifest.writer_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
-    }
+    apply_decimal32_and_decimal64_feature_flag(manifest);
 
     // If any fragment has row ids, they must all have row ids.
     let has_row_ids = manifest
@@ -566,6 +564,25 @@ pub fn apply_feature_flags(
     manifest.writer_feature_flags |= sticky_paired_flags;
 
     Ok(())
+}
+
+/// Set both [`FLAG_DECIMAL32_AND_DECIMAL64`] bits when the schema holds a
+/// `decimal:32` or `decimal:64` field at any depth. The schema spec requires them
+/// on every such commit, so publishing calls this even when it skips the rest of
+/// the flag recomputation. It never clears them: the bits are sticky.
+///
+/// ```
+/// # use lance_table::format::Manifest;
+/// # use lance_table::feature_flags::apply_decimal32_and_decimal64_feature_flag;
+/// # fn prepare(manifest: &mut Manifest) {
+/// apply_decimal32_and_decimal64_feature_flag(manifest);
+/// # }
+/// ```
+pub fn apply_decimal32_and_decimal64_feature_flag(manifest: &mut Manifest) {
+    if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
+        manifest.reader_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
+        manifest.writer_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
+    }
 }
 
 /// Derive the writer fence from the final index list, including unsupported
@@ -768,7 +785,7 @@ pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
             .into(),
         ));
     }
-    Ok(())
+    validate_decimal32_and_decimal64_manifest(manifest)
 }
 
 /// Refuse writes to manifests whose required writer features this build does
@@ -786,7 +803,59 @@ pub fn ensure_can_write_manifest(manifest: &Manifest) -> Result<()> {
             .into(),
         ));
     }
-    Ok(())
+    validate_decimal32_and_decimal64_manifest(manifest)
+}
+
+/// Reject a manifest whose schema holds a `decimal:32` or `decimal:64` field, at
+/// any depth, unless both feature words carry [`FLAG_DECIMAL32_AND_DECIMAL64`] and
+/// the data storage version is 2.3. The schema spec makes such a manifest invalid.
+///
+/// Reads the stored logical type strings, so the common case of a schema without
+/// these fields costs a few prefix comparisons per field.
+///
+/// ```
+/// # use lance_table::format::Manifest;
+/// # use lance_table::feature_flags::validate_decimal32_and_decimal64_manifest;
+/// # fn check(manifest: &Manifest) -> lance_core::Result<()> {
+/// validate_decimal32_and_decimal64_manifest(manifest)?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn validate_decimal32_and_decimal64_manifest(manifest: &Manifest) -> Result<()> {
+    let Some(field) = first_decimal32_or_decimal64_field(&manifest.schema) else {
+        return Ok(());
+    };
+    let has_both_bits = manifest.reader_feature_flags & FLAG_DECIMAL32_AND_DECIMAL64 != 0
+        && manifest.writer_feature_flags & FLAG_DECIMAL32_AND_DECIMAL64 != 0;
+    if !has_both_bits {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            format!(
+                "Manifest schema has field '{}' of logical type '{}' but does not set both \
+                 FLAG_DECIMAL32_AND_DECIMAL64 bits (reader flags {}, writer flags {})",
+                field.name,
+                field.logical_type.as_str(),
+                manifest.reader_feature_flags,
+                manifest.writer_feature_flags
+            ),
+        ));
+    }
+    let version = manifest.data_storage_format.lance_file_format();
+    match version {
+        ConcreteFileVersion::V2_3 => Ok(()),
+        ConcreteFileVersion::V1
+        | ConcreteFileVersion::V2_0
+        | ConcreteFileVersion::V2_1
+        | ConcreteFileVersion::V2_2 => Err(Error::corrupt_file_named(
+            "manifest",
+            format!(
+                "Manifest schema has field '{}' of logical type '{}', which requires data \
+                 storage version 2.3 or later, got {version}",
+                field.name,
+                field.logical_type.as_str()
+            ),
+        )),
+    }
 }
 
 pub fn has_deprecated_v2_feature_flag(writer_flags: u64) -> bool {
@@ -883,7 +952,10 @@ fn validated_sticky_paired_flags(manifest: &Manifest) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{BasePath, DeletionFile, DeletionFileType, Fragment};
+    use crate::format::{BasePath, DataStorageFormat, DeletionFile, DeletionFileType, Fragment};
+    use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
+    use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[rstest::rstest]
     #[case::missing(None, "requires a cleanup policy")]
@@ -1182,6 +1254,107 @@ mod tests {
             let error = validate_paired_feature_flags(&manifest).unwrap_err();
             assert!(matches!(error, Error::CorruptFile { .. }));
             assert!(error.to_string().contains("Decimal32/Decimal64"), "{error}");
+        }
+    }
+
+    fn decimal_manifest(
+        data_type: arrow_schema::DataType,
+        version: lance_file::version::ConcreteFileVersion,
+        flags: u64,
+    ) -> Manifest {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("i", arrow_schema::DataType::Int32, false),
+            ArrowField::new("d", data_type, true),
+        ]);
+        let mut manifest = Manifest::new(
+            Schema::try_from(&arrow_schema).unwrap(),
+            Arc::new(vec![]),
+            DataStorageFormat::new(version),
+            HashMap::new(),
+        );
+        manifest.reader_feature_flags = flags;
+        manifest.writer_feature_flags = flags;
+        manifest
+    }
+
+    /// The schema spec makes readers reject a manifest whose schema holds a
+    /// `decimal:32` or `decimal:64` field, at any depth, without both bits or
+    /// below data storage version 2.3.
+    #[rstest::rstest]
+    #[case::decimal32_with_bits(
+        arrow_schema::DataType::Decimal32(9, 2),
+        lance_file::version::ConcreteFileVersion::V2_3,
+        FLAG_DECIMAL32_AND_DECIMAL64,
+        None
+    )]
+    #[case::decimal32_without_bits(
+        arrow_schema::DataType::Decimal32(9, 2),
+        lance_file::version::ConcreteFileVersion::V2_3,
+        0,
+        Some("does not set both FLAG_DECIMAL32_AND_DECIMAL64 bits")
+    )]
+    #[case::decimal64_below_v2_3(
+        arrow_schema::DataType::Decimal64(18, 2),
+        lance_file::version::ConcreteFileVersion::V2_2,
+        FLAG_DECIMAL32_AND_DECIMAL64,
+        Some("requires data storage version 2.3 or later")
+    )]
+    #[case::nested_fixed_size_list_without_bits(
+        arrow_schema::DataType::FixedSizeList(
+            std::sync::Arc::new(arrow_schema::Field::new(
+                "item",
+                arrow_schema::DataType::FixedSizeList(
+                    std::sync::Arc::new(arrow_schema::Field::new(
+                        "item",
+                        arrow_schema::DataType::Decimal64(18, 2),
+                        true
+                    )),
+                    2
+                ),
+                true
+            )),
+            3
+        ),
+        lance_file::version::ConcreteFileVersion::V2_3,
+        0,
+        Some("does not set both FLAG_DECIMAL32_AND_DECIMAL64 bits")
+    )]
+    #[case::struct_child_without_bits(
+        arrow_schema::DataType::Struct(arrow_schema::Fields::from(vec![
+            arrow_schema::Field::new("price", arrow_schema::DataType::Decimal32(9, 2), true)
+        ])),
+        lance_file::version::ConcreteFileVersion::V2_3,
+        0,
+        Some("does not set both FLAG_DECIMAL32_AND_DECIMAL64 bits")
+    )]
+    #[case::decimal128_on_v2_2(
+        arrow_schema::DataType::Decimal128(10, 2),
+        lance_file::version::ConcreteFileVersion::V2_2,
+        0,
+        None
+    )]
+    fn test_decimal32_and_decimal64_manifest_requires_bits_and_v2_3(
+        #[case] data_type: arrow_schema::DataType,
+        #[case] version: lance_file::version::ConcreteFileVersion,
+        #[case] flags: u64,
+        #[case] expected: Option<&str>,
+    ) {
+        let manifest = decimal_manifest(data_type, version, flags);
+        for (name, result) in [
+            ("read", ensure_can_read_manifest(&manifest)),
+            ("write", ensure_can_write_manifest(&manifest)),
+        ] {
+            match expected {
+                None => result.unwrap(),
+                Some(expected) => {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(error, Error::CorruptFile { .. }),
+                        "{name}: {error}"
+                    );
+                    assert!(error.to_string().contains(expected), "{name}: {error}");
+                }
+            }
         }
     }
 

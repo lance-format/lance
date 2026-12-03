@@ -90,6 +90,11 @@ import java.util.stream.Collectors;
  * provides functionality to open and manage datasets with native code. The native library is loaded
  * statically and utilized through native methods. It implements the {@link java.io.Closeable}
  * interface to ensure proper resource management.
+ *
+ * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
+ * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
+ * and scale, and writing data that declares a Decimal32 or Decimal64 field throws {@link
+ * UnsupportedOperationException} (https://github.com/lance-format/lance/issues/11681).
  */
 public class Dataset implements Closeable {
   static {
@@ -1980,7 +1985,8 @@ public class Dataset implements Closeable {
   private native ColumnLayoutStatistics nativeGetColumnLayoutStatistics();
 
   /**
-   * Gets the arrow schema of the dataset.
+   * Gets the arrow schema of the dataset. Decimal32 and Decimal64 fields keep their stored type
+   * here, while data read from them arrives as Decimal128 (see {@link Dataset}).
    *
    * @return the arrow schema
    */

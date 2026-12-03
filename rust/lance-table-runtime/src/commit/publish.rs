@@ -399,6 +399,9 @@ pub async fn write_manifest_file(
     if let Some(indices) = &indices {
         lance_table::feature_flags::apply_row_addr_index_feature_flag(manifest, indices);
     }
+    // The schema spec requires both bits on every commit whose schema holds such
+    // a field, so this runs even when the caller skips the flag recomputation.
+    lance_table::feature_flags::apply_decimal32_and_decimal64_feature_flag(manifest);
     // After the flag reset, so it judges the flags being published. Here rather
     // than in `build_manifest`, which restore and clone bypass.
     let index_metadata = indices.as_deref().unwrap_or_default();
@@ -429,6 +432,10 @@ pub async fn write_manifest_file(
         )
         .map_err(CommitError::OtherError)?;
     }
+    // After the user-facing check above, so a schema change on an older version
+    // still reports the caller's mistake rather than a corrupt manifest.
+    lance_table::feature_flags::validate_decimal32_and_decimal64_manifest(manifest)
+        .map_err(CommitError::OtherError)?;
 
     manifest.set_timestamp(
         config
