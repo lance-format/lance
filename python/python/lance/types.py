@@ -63,15 +63,19 @@ def _casting_recordbatch_iter(
             raise TypeError(f"Expected RecordBatch, got {type(batch)}")
         if batch.schema != schema:
             try:
-                # RecordBatch doesn't have a cast method, but table does.
-                batch = pa.Table.from_batches([batch]).cast(schema).to_batches()[0]
+                batches = pa.Table.from_batches([batch]).cast(schema).to_batches()
             except pa.lib.ArrowInvalid:
                 raise ValueError(
                     f"Input RecordBatch iterator yielded a batch with schema that "
                     f"does not match the expected schema.\nExpected:\n{schema}\n"
                     f"Got:\n{batch.schema}"
                 )
-        yield batch
+            # Avoid retaining source or converted buffers across streaming batches.
+            del batch
+            yield from batches
+            del batches
+        else:
+            yield batch
 
 
 @dataclass(frozen=True)

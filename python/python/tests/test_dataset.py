@@ -106,6 +106,20 @@ def test_input_data(tmp_path: Path, schema, data):
     assert dataset.to_table().cast(expected.schema) == expected
 
 
+@pytest.mark.parametrize("parts", [[[]], [[1, 2], [], [3, 4]]], ids=["empty", "mixed"])
+def test_write_cast_empty_batch(tmp_path, parts):
+    schema = pa.schema([("id", pa.int64())])
+    batches = (
+        pa.record_batch([pa.array(part, type=pa.int32())], names=["id"])
+        for part in parts
+    )
+    ds = lance.write_dataset(batches, tmp_path, schema=schema, max_rows_per_file=2)
+    expected = pa.table(
+        {"id": [item for part in parts for item in part]}, schema=schema
+    )
+    assert ds.to_table().equals(expected, check_metadata=True)
+
+
 def test_from_pydantic_model(tmp_path: Path):
     class UserRecord(BaseModel):
         name: str
