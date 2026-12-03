@@ -19,7 +19,10 @@ use arrow_schema::SortOptions;
 use datafusion_common::DFSchema;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion_physical_expr::{
+    PhysicalExpr, create_physical_expr,
+    expressions::{InListExpr, col, lit},
+};
 use lance_arrow::RecordBatchExt;
 use lance_core::cache::{CacheCodecImpl, CacheEntryReader, CacheEntryWriter};
 use lance_core::deepsize::DeepSizeOf;
@@ -38,6 +41,31 @@ use crate::scalar::{AnyQuery, SargableQuery};
 
 const VALUES_COL_IDX: usize = 0;
 const IDS_COL_IDX: usize = 1;
+
+pub(super) fn compile_page_predicate(
+    query: &SargableQuery,
+    schema: &DFSchema,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    if let SargableQuery::IsIn(values) = query {
+        // An empty IN list has no comparisons and evaluates to false even for a null key.
+        if values.is_empty() {
+            return Ok(lit(false));
+        }
+        let schema = schema.as_arrow();
+        return Ok(Arc::new(InListExpr::try_new_from_array(
+            col(BTREE_VALUES_COLUMN, schema)?,
+            values.clone(),
+            false,
+            schema,
+        )?));
+    }
+    Ok(create_physical_expr(
+        &query.to_expr(BTREE_VALUES_COLUMN.to_string()),
+        schema,
+        &ExecutionProps::default(),
+        &PhysicalPlanningContext::default(),
+    )?)
+}
 
 /// The rows of one page that matched a query, before they are assembled into
 /// a [`NullableRowAddrSet`].
@@ -254,19 +282,12 @@ impl FlatIndex {
     /// needle, so it is simply absent from the result.
     pub(crate) fn contains_values(
         &self,
-        needles: &[OrderableScalarValue],
+        needles: ArrayRef,
     ) -> Result<BTreeSet<OrderableScalarValue>> {
         if needles.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let query = SargableQuery::IsIn(needles.iter().map(|v| v.0.clone()).collect());
-        let expr = query.to_expr(BTREE_VALUES_COLUMN.to_string());
-        let expr = create_physical_expr(
-            &expr,
-            &self.df_schema,
-            &ExecutionProps::default(),
-            &PhysicalPlanningContext::default(),
-        )?;
+        let expr = compile_page_predicate(&SargableQuery::IsIn(needles), &self.df_schema)?;
         let predicate = expr.evaluate(&self.data)?;
         let predicate = predicate.into_array(self.data.num_rows())?;
         let predicate = predicate
@@ -412,13 +433,7 @@ impl FlatIndex {
         };
 
         // No shortcut possible, need to actually evaluate the query
-        let expr = query.to_expr(BTREE_VALUES_COLUMN.to_string());
-        let expr = create_physical_expr(
-            &expr,
-            &self.df_schema,
-            &ExecutionProps::default(),
-            &PhysicalPlanningContext::default(),
-        )?;
+        let expr = compile_page_predicate(query, &self.df_schema)?;
         self.eval_expr(&expr, track_nulls)
     }
 
@@ -828,11 +843,14 @@ mod tests {
     #[tokio::test]
     async fn test_is_in() {
         check_index(
-            &SargableQuery::IsIn(vec![
-                ScalarValue::from(100),
-                ScalarValue::from(1234),
-                ScalarValue::from(3000),
-            ]),
+            &SargableQuery::IsIn(
+                ScalarValue::iter_to_array([
+                    ScalarValue::from(100),
+                    ScalarValue::from(1234),
+                    ScalarValue::from(3000),
+                ])
+                .unwrap(),
+            ),
             &[0, 100],
         )
         .await;
@@ -903,13 +921,27 @@ mod tests {
         let zero = ScalarValue::Int32(Some(0));
         let three = ScalarValue::Int32(Some(3));
 
-        check(SargableQuery::Equals(zero.clone()), &[1], &[0]);
+        check(SargableQuery::Equals(zero), &[1], &[0]);
         // x = NULL returns all rows as NULL and nothing as TRUE
         check(SargableQuery::Equals(null.clone()), &[], &[0, 1, 2]);
 
-        check(SargableQuery::IsIn(vec![zero.clone()]), &[1], &[0]);
+        check(
+            SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![0]))),
+            &[1],
+            &[0],
+        );
         // x IN (0, NULL) promotes all FALSE to NULL
-        check(SargableQuery::IsIn(vec![zero, null.clone()]), &[1], &[0, 2]);
+        check(
+            SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![Some(0), None]))),
+            &[1],
+            &[0, 2],
+        );
+        check(
+            SargableQuery::IsIn(Arc::new(NullArray::new(1))),
+            &[],
+            &[0, 1, 2],
+        );
+        check(SargableQuery::IsIn(Arc::new(NullArray::new(0))), &[], &[]);
 
         check(SargableQuery::IsNull(), &[0], &[]);
 
@@ -1008,7 +1040,9 @@ mod tests {
             SargableQuery::Equals(ScalarValue::from(10)),
             SargableQuery::Equals(ScalarValue::Int32(None)),
             SargableQuery::IsNull(),
-            SargableQuery::IsIn(vec![ScalarValue::from(10), ScalarValue::from(20)]),
+            SargableQuery::IsIn(
+                ScalarValue::iter_to_array([ScalarValue::from(10), ScalarValue::from(20)]).unwrap(),
+            ),
             SargableQuery::Range(Bound::Unbounded, Bound::Unbounded),
         ] {
             for track_nulls in [true, false] {

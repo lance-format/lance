@@ -550,6 +550,22 @@ fn inner_count_rows(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeReferencedBlobObjectBytes(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) -> jlong {
+    let result = clone_dataset(&mut env, &java_dataset).and_then(|dataset| {
+        let bytes = block_on(dataset.inner.referenced_blob_object_bytes())?;
+        jlong::try_from(bytes).map_err(|_| {
+            Error::runtime_error(format!(
+                "Referenced Blob object bytes {bytes} exceed Long.MAX_VALUE"
+            ))
+        })
+    });
+    ok_or_throw_with_return!(env, result, -1)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetDataStatistics<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,

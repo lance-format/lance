@@ -1097,6 +1097,21 @@ def test_migrate_to_non_reusable_field_ids(tmp_path: Path, migrate: bool):
     assert field_ids == {"a": 0, "c": 2 if migrate else 1}
 
 
+@pytest.mark.parametrize("enable", [False, True])
+def test_write_dataset_enable_non_reusable_field_ids(tmp_path: Path, enable: bool):
+    ds = lance.write_dataset(
+        pa.table({"a": [1, 2, 3]}), tmp_path, enable_non_reusable_field_ids=enable
+    )
+    ds.add_columns({"b": "a * 10"})
+    ds.drop_columns(["b"])
+    ds.add_columns({"c": "a * 7"})
+
+    fields = lance.dataset(tmp_path).lance_schema.fields()
+    field_ids = {f.name(): f.id() for f in fields}
+    # Without the option, c takes b's dropped ID.
+    assert field_ids == {"a": 0, "c": 2 if enable else 1}
+
+
 def test_tag(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
@@ -11214,6 +11229,93 @@ def test_metadata_cache_size(tmp_path):
     # With zero cache size, session should be smaller than default
     # (it won't be exactly 0 due to struct overhead)
     assert zero_cache_size < default_size
+
+
+def test_dataset_sql_hybrid_snapshot(tmp_path: Path):
+    schema = pa.schema(
+        [
+            ("id", pa.int32()),
+            ("body", pa.string()),
+            ("vec", pa.list_(pa.float32(), 2)),
+            lance.blob_field("payload"),
+        ]
+    )
+    rows = pa.Table.from_arrays(
+        [
+            pa.array([0, 1, 2, 3]),
+            pa.array(["quiet", "lake", "lake lake", "other"]),
+            pa.array([[0, 0], [1, 0], [3, 0], [8, 0]], type=schema.field("vec").type),
+            lance.blob_array([b"a", b"bb", b"cc", b"d"]),
+        ],
+        schema=schema,
+    )
+    ds = lance.write_dataset(
+        rows,
+        tmp_path / "docs",
+        max_rows_per_file=2,
+        enable_stable_row_ids=True,
+        data_storage_version="2.2",
+    )
+    ds.create_scalar_index("body", "INVERTED")
+    ds.optimize.compact_files(target_rows_per_fragment=16)
+    snapshot = lance.dataset(ds.uri, version=ds.version)
+    ds.delete("id = 1")
+
+    relation = """hybrid('datafusion.public."Docs"', '{"column":"vec","q":[0,0]}',
+        '{"match":{"column":"body","terms":"lake"}}',
+        '{"vector_candidates":2,"fts_candidates":2,"limit":3,
+          "filter":"payload[''size''] = 2"}')"""
+    sql = f"SELECT id, payload FROM {relation} ORDER BY _relevance_score DESC, id"
+    batches = (
+        snapshot.sql(sql)
+        .table_name('"Docs"')
+        .with_row_id()
+        .with_row_addr()
+        .blob_handling("all_binary")
+        .batch_size(1)
+        .build()
+        .to_batch_records()
+    )
+    assert all(batch.num_rows <= 1 for batch in batches)
+    result = pa.Table.from_batches(batches)
+    assert result["id"].to_pylist() == [1, 2]
+    assert result["payload"].to_pylist() == [b"bb", b"cc"]
+    scanned = snapshot.to_table(columns=["id"], with_row_id=True, with_row_address=True)
+    identity = {r["id"]: (r["_rowid"], r["_rowaddr"]) for r in scanned.to_pylist()}
+    assert [(r["_rowid"], r["_rowaddr"]) for r in result.to_pylist()] == [
+        identity[1],
+        identity[2],
+    ]
+
+
+@pytest.mark.parametrize("columns", [["_rowaddr"], ["id", "_rowaddr"]])
+def test_dataset_sql_hybrid_legacy_addresses(tmp_path: Path, columns):
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3],
+            "body": ["quiet", "lake", "lake lake", "other"],
+            "vec": pa.array(
+                [[0, 0], [1, 0], [3, 0], [8, 0]], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    ds = lance.write_dataset(
+        data,
+        tmp_path / "docs",
+        data_storage_version="0.1",
+        max_rows_per_file=2,
+        enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index("body", "INVERTED")
+    sql = f"""SELECT {", ".join(columns)} FROM hybrid(
+        'dataset', '{{"column":"vec","q":[0,0]}}',
+        '{{"match":{{"column":"body","terms":"lake"}}}}',
+        '{{"vector_candidates":2,"fts_candidates":2,"limit":3}}') ORDER BY _rowaddr"""
+    expected = ds.to_table(columns=["id"], filter="id < 3", with_row_address=True)
+    actual = ds.sql(sql).with_row_addr().build().to_batch_records()
+    assert pa.Table.from_batches(actual).equals(
+        expected.sort_by("_rowaddr").select(columns)
+    )
 
 
 def test_dataset_sql(tmp_path: Path):

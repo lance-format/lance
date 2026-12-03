@@ -213,6 +213,95 @@ async fn collect_indexed(
     batches
 }
 
+#[tokio::test]
+async fn hybrid_dataset_sql_matches_registered_function() {
+    let data = Arc::new(dataset(true, true).await);
+    let ctx = context(data.clone(), 2, 32);
+    let sql = format!(
+        "SELECT id, _rowid, _relevance_score FROM {} ORDER BY _relevance_score DESC, _rowid",
+        relation(json!({}))
+    );
+    let expected = query(&ctx, &sql).await;
+    let batches = data
+        .sql(&sql)
+        .table_name("docs")
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].schema(), expected.schema());
+    let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn hybrid_dataset_sql_resolves_only_the_selected_table() {
+    let data = dataset(false, false).await;
+    let other = record_batch!(("id", Int32, [42]), ("_rowid", UInt64, [9])).unwrap();
+    let error = data
+        .sql(&format!("SELECT id FROM {}", relation(json!({}))))
+        .register_arrow("docs", vec![other.clone()])
+        .unwrap()
+        .build()
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("hybrid table docs is not registered"),
+        "{error}"
+    );
+
+    let batches = data
+        .sql("SELECT id FROM hybrid")
+        .with_row_id(true)
+        .register_arrow("hybrid", vec![other])
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    assert_eq!(batches[0], record_batch!(("id", Int32, [42])).unwrap());
+}
+
+#[rstest]
+#[case::before_fusion(true, 1)]
+#[case::after_fusion(false, 0)]
+#[tokio::test]
+async fn hybrid_dataset_sql_filter_position(#[case] before: bool, #[case] expected: i64) {
+    let data = dataset(false, false).await;
+    let options = if before {
+        json!({"limit": 1, "filter": "id <> 1"})
+    } else {
+        json!({"limit": 1})
+    };
+    let sql = format!(
+        "SELECT COUNT(*) AS n FROM {} WHERE id <> 1",
+        relation(options)
+    );
+    let batches = data
+        .sql(&sql)
+        .table_name("docs")
+        .with_row_id(true)
+        .with_row_addr(true)
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].num_columns(), 1);
+    assert_eq!(
+        batches[0]["n"].as_primitive::<Int64Type>().value(0),
+        expected
+    );
+}
+
 #[rstest]
 #[case::flat_addresses(false, false, 1, 1024)]
 #[case::flat_stable(true, false, 4, 1)]

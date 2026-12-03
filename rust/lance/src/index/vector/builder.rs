@@ -99,12 +99,15 @@ use crate::index::append::build_old_data_filter;
 use crate::index::vector::bounded_partition_stream::{
     BoundedPartitionStream, Budgeted, OrderedPartitionResults, WeightedJob,
 };
-use crate::index::vector::utils::infer_vector_dim;
+use crate::index::vector::utils::{
+    estimate_multivector_vectors_per_row, infer_vector_dim, multivector_row_bytes,
+};
 
 use super::v2::IVFIndex;
 use super::{
     has_unowned_fragment_rows,
     ivf::load_precomputed_partitions_if_available,
+    partition_artifact::PartitionArtifactShuffleReader,
     remap_for_owned_fragments, resolve_shared_remap,
     utils::{self, get_vector_type},
 };
@@ -720,13 +723,20 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
         // step 2. shuffle the dataset
         if self.shuffle_reader.is_none() {
-            let num_rows = self.num_rows_to_shuffle().await?;
-            progress.stage_start("shuffle", num_rows, "rows").await?;
-            let input = self.shuffle_data_input.lock().unwrap().take();
-            if let Some(input) = input {
-                self.shuffle_data(Some(input)).boxed().await?;
+            if let Some(reader) = self.open_precomputed_partition_artifact().boxed().await? {
+                progress
+                    .stage_start("shuffle", Some(reader.num_rows() as u64), "rows")
+                    .await?;
+                self.shuffle_reader = Some(Arc::new(reader));
             } else {
-                self.shuffle_dataset().boxed().await?;
+                let num_rows = self.num_rows_to_shuffle().await?;
+                progress.stage_start("shuffle", num_rows, "rows").await?;
+                let input = self.shuffle_data_input.lock().unwrap().take();
+                if let Some(input) = input {
+                    self.shuffle_data(Some(input)).boxed().await?;
+                } else {
+                    self.shuffle_dataset().boxed().await?;
+                }
             }
             progress.stage_complete("shuffle").await?;
         }
@@ -1035,6 +1045,66 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         Ok(quantizer)
     }
 
+    async fn open_precomputed_partition_artifact(
+        &self,
+    ) -> Result<Option<PartitionArtifactShuffleReader>> {
+        let Some(params) = &self.ivf_params else {
+            return Ok(None);
+        };
+        let Some(uri) = params.precomputed_partition_artifact_uri.as_deref() else {
+            return Ok(None);
+        };
+        let (Some(dataset), Some(ivf), Some(quantizer)) =
+            (&self.dataset, &self.ivf, &self.quantizer)
+        else {
+            return Err(Error::internal(
+                "dataset, IVF model, and quantizer must be set before opening a partition artifact",
+            ));
+        };
+        if self.shuffle_data_input.lock().unwrap().is_some() {
+            return Err(Error::invalid_input(
+                "precomputed_partition_artifact_uri cannot be combined with an input stream",
+            ));
+        }
+        // Use the quantizer's physical code width, including packed 4-bit codes.
+        let code_field = quantizer.field();
+        let code_width = match code_field.data_type() {
+            DataType::FixedSizeList(_, width)
+                if Q::quantization_type() == QuantizationType::Product && *width > 0 =>
+            {
+                *width
+            }
+            _ => {
+                return Err(Error::invalid_input(
+                    "precomputed_partition_artifact_uri requires product quantization with a positive code width",
+                ));
+            }
+        };
+        let reader = PartitionArtifactShuffleReader::try_open(
+            dataset.session().store_registry(),
+            uri,
+            params.storage_options.as_ref(),
+            ivf.num_partitions(),
+            code_width,
+        )
+        .await?;
+        // A fixed-size list contributes at most one vector per live row. A
+        // multivector list can contribute more, and either can omit invalid vectors.
+        let (vector_type, _) = get_vector_type(dataset.schema(), &self.column)?;
+        if matches!(vector_type, DataType::FixedSizeList(_, _)) {
+            let live_rows = dataset.count_rows(None).await?;
+            if reader.num_rows() > live_rows {
+                return Err(Error::invalid_input(format!(
+                    "partition artifact has {} encoded vectors for column '{}', exceeding the {live_rows} live rows in dataset version {}",
+                    reader.num_rows(),
+                    self.column,
+                    dataset.version().version
+                )));
+            }
+        }
+        Ok(Some(reader))
+    }
+
     async fn num_rows_to_shuffle(&self) -> Result<Option<u64>> {
         let Some(dataset) = self.dataset.as_ref() else {
             return Ok(None);
@@ -1090,7 +1160,38 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 let (vector_type, _) = get_vector_type(dataset.schema(), &self.column)?;
                 let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
                 if is_multivector {
-                    builder.batch_size(64);
+                    // A scan batch stays near RAW_VECTOR_FETCH_BYTES however many
+                    // vectors a row holds, and a row over that is sliced, so the
+                    // read-ahead and each transform are bounded in bytes.
+                    let num_rows = self.num_rows_to_shuffle().await?.unwrap_or(0) as usize;
+                    let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
+                        dataset,
+                        &self.column,
+                        num_rows,
+                        self.fragment_filter.as_deref(),
+                    ))
+                    .await?;
+                    let field = dataset.schema().field(&self.column).ok_or_else(|| {
+                        Error::invalid_input(format!("column {} not found", self.column))
+                    })?;
+                    let vector_bytes = multivector_row_bytes(&field.data_type(), 1)?;
+                    let (batch_size, readahead) = multivector_scan_shape(
+                        vectors_per_row.saturating_mul(vector_bytes),
+                        get_num_compute_intensive_cpus(),
+                    );
+                    builder.batch_size(batch_size).batch_readahead(readahead);
+                    let max_vectors = (RAW_VECTOR_FETCH_BYTES / vector_bytes).max(1);
+                    let column = self.column.clone();
+                    let slices = builder
+                        .try_into_stream()
+                        .await?
+                        .map(move |batch| {
+                            split_multivector_rows(&batch?, &column, max_vectors)
+                                .map(|slices| stream::iter(slices.into_iter().map(Ok)))
+                        })
+                        .try_flatten();
+                    self.shuffle_data(Some(slices.boxed())).await?;
+                    return Ok(());
                 }
                 builder.try_into_stream().await?
             }
@@ -3699,6 +3800,74 @@ where
     Ok((target, false))
 }
 
+/// Rows per batch and batches of read-ahead for scanning a multivector column
+/// of about `row_bytes` a row into the shuffle: 64 rows and one batch per CPU
+/// while that fits `RAW_VECTOR_FETCH_BYTES` per CPU, fewer of each for larger rows.
+fn multivector_scan_shape(row_bytes: usize, cpus: usize) -> (usize, usize) {
+    let row_bytes = row_bytes.max(1);
+    let batch_size = (RAW_VECTOR_FETCH_BYTES / row_bytes).clamp(1, 64);
+    let budget = cpus.saturating_mul(RAW_VECTOR_FETCH_BYTES);
+    let readahead = budget / batch_size.saturating_mul(row_bytes);
+    (batch_size, readahead.clamp(1, cpus.max(1)))
+}
+
+/// Split `batch` so that no row holds more than `max_vectors` vectors of the
+/// multivector `column`: a longer row becomes several one-row batches, each
+/// carrying the row's other columns and a slice of its vectors. Rows between
+/// long rows stay together.
+fn split_multivector_rows(
+    batch: &RecordBatch,
+    column: &str,
+    max_vectors: usize,
+) -> Result<Vec<RecordBatch>> {
+    let Some((index, _)) = batch.schema().column_with_name(column) else {
+        return Ok(vec![batch.clone()]);
+    };
+    let Some(lists) = batch.column(index).as_list_opt::<i32>() else {
+        return Ok(vec![batch.clone()]);
+    };
+    let is_long =
+        |row: usize| lists.is_valid(row) && lists.value_length(row) as usize > max_vectors;
+    if !(0..batch.num_rows()).any(is_long) {
+        return Ok(vec![batch.clone()]);
+    }
+    let DataType::List(item) = lists.data_type() else {
+        unreachable!("an i32 list array has the List type")
+    };
+    let mut slices = Vec::new();
+    let mut short_rows = 0..0;
+    for row in 0..batch.num_rows() {
+        if !is_long(row) {
+            short_rows.end = row + 1;
+            continue;
+        }
+        if !short_rows.is_empty() {
+            slices.push(batch.slice(short_rows.start, short_rows.len()));
+        }
+        short_rows = row + 1..row + 1;
+        let (start, len) = (
+            lists.value_offsets()[row] as usize,
+            lists.value_length(row) as usize,
+        );
+        for offset in (0..len).step_by(max_vectors) {
+            let count = max_vectors.min(len - offset);
+            let slice = arrow_array::ListArray::new(
+                item.clone(),
+                arrow::buffer::OffsetBuffer::from_lengths([count]),
+                lists.values().slice(start + offset, count),
+                None,
+            );
+            let mut columns = batch.slice(row, 1).columns().to_vec();
+            columns[index] = Arc::new(slice);
+            slices.push(RecordBatch::try_new(batch.schema(), columns)?);
+        }
+    }
+    if !short_rows.is_empty() {
+        slices.push(batch.slice(short_rows.start, short_rows.len()));
+    }
+    Ok(slices)
+}
+
 /// Regroup `batches` so that each yielded batch holds up to `budget` bytes of
 /// decoded rows; a single batch larger than that passes through alone. This
 /// bounds the working set of a consumer that expands every row it holds.
@@ -5798,6 +5967,79 @@ mod tests {
             "{rows_per_fetch} rows of {dimension} x {width} bytes exceed the fetch budget"
         );
         assert_eq!(prefetch, RAW_VECTOR_FETCHES_IN_FLIGHT);
+    }
+
+    #[rstest::rstest]
+    #[case::small_rows(16 * 1024, (64, 8))]
+    #[case::one_batch_per_fetch(RAW_VECTOR_FETCH_BYTES / 4, (4, 8))]
+    #[case::row_fills_a_fetch(RAW_VECTOR_FETCH_BYTES, (1, 8))]
+    #[case::row_over_a_fetch(4 * RAW_VECTOR_FETCH_BYTES, (1, 2))]
+    #[case::row_over_the_budget(64 * RAW_VECTOR_FETCH_BYTES, (1, 1))]
+    fn multivector_scan_shape_bounds_read_ahead_bytes(
+        #[case] row_bytes: usize,
+        #[case] expected: (usize, usize),
+    ) {
+        assert_eq!(multivector_scan_shape(row_bytes, 8), expected);
+    }
+
+    /// Every vector comes back once, in order, under its own row id, and no
+    /// output row holds more than the limit.
+    #[rstest::rstest]
+    #[case(1, 11)]
+    #[case(2, 7)]
+    #[case(3, 3)]
+    #[case(100, 1)]
+    fn split_multivector_rows_slices_long_rows(
+        #[case] max_vectors: usize,
+        #[case] expected_batches: usize,
+    ) {
+        const A: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+        let lengths = [5, 0, 1, 3, 2];
+        let rows: Vec<Vec<[f32; 4]>> = lengths.iter().map(|&len| vec![A; len]).collect();
+        let batch = multivector_batch(&rows, 0)
+            .try_with_column(
+                ROW_ID_FIELD.clone(),
+                Arc::new(UInt64Array::from_iter_values(10..15)),
+            )
+            .unwrap();
+        // Tell the vectors of a row apart.
+        let lists = batch["vec"].as_list::<i32>();
+        let numbered = Float32Array::from_iter_values((0..11 * 4).map(|i| i as f32));
+        let vectors = FixedSizeListArray::try_new_from_values(numbered, 4).unwrap();
+        let DataType::List(item) = lists.data_type() else {
+            unreachable!()
+        };
+        let lists = arrow_array::ListArray::new(
+            item.clone(),
+            lists.offsets().clone(),
+            Arc::new(vectors),
+            None,
+        );
+        let batch =
+            RecordBatch::try_new(batch.schema(), vec![Arc::new(lists), batch[ROW_ID].clone()])
+                .unwrap();
+
+        let slices = split_multivector_rows(&batch, "vec", max_vectors).unwrap();
+        let mut regrouped = vec![Vec::<f32>::new(); lengths.len()];
+        for slice in &slices {
+            let lists = slice["vec"].as_list::<i32>();
+            let row_ids = slice[ROW_ID].as_primitive::<UInt64Type>();
+            for row in 0..slice.num_rows() {
+                let vectors = lists.value(row);
+                assert!(vectors.len() <= max_vectors);
+                let values = vectors.as_fixed_size_list().values().clone();
+                regrouped[row_ids.value(row) as usize - 10]
+                    .extend(values.as_primitive::<Float32Type>().values());
+            }
+        }
+        let mut next = 0;
+        for (row, &len) in lengths.iter().enumerate() {
+            let expected: Vec<f32> = (next..next + len * 4).map(|i| i as f32).collect();
+            assert_eq!(regrouped[row], expected, "row {row}");
+            next += len * 4;
+        }
+        // Short rows between long ones stay in one batch.
+        assert_eq!(slices.len(), expected_batches);
     }
 
     #[rstest::rstest]

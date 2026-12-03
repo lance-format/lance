@@ -88,6 +88,31 @@ fn test_parse_i64() {
         (" -1234 ", Value::Number(Number::Int64(-1234))),
         (&i64_min, Value::Number(Number::Int64(i64::MIN))),
         (&i64_max, Value::Number(Number::UInt64(i64::MAX as u64))),
+        // Hexadecimal, including the magnitude that negates to `i64::MIN`.
+        (
+            "-0x7FFFFFFFFFFFFFFF",
+            Value::Number(Number::Int64(-i64::MAX)),
+        ),
+        (
+            "-0x8000000000000000",
+            Value::Number(Number::Int64(i64::MIN)),
+        ),
+        (
+            "-0X8000000000000000",
+            Value::Number(Number::Int64(i64::MIN)),
+        ),
+        (
+            "0x7FFFFFFFFFFFFFFF",
+            Value::Number(Number::UInt64(i64::MAX as u64)),
+        ),
+        (
+            "0xFFFFFFFFFFFFFFFF",
+            Value::Number(Number::UInt64(u64::MAX)),
+        ),
+        (
+            "-0x1FFFFFFFFFFFFFFFF",
+            Value::Number(Number::Float64(-36893488147419103232.0)),
+        ),
     ];
     test_parse_ok(tests);
 }

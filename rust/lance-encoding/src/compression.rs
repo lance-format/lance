@@ -16,11 +16,19 @@
 //! Fullzip compression is a per-value approach where we require that values are transparently
 //! compressed so that we can locate them later.
 
+mod planar;
+
+pub use planar::PlanarDecompressionStrategy;
+
 use crate::encodings::physical::axis_delta::AxisDeltaDecompressor;
 pub use crate::encodings::physical::axis_delta::try_tensor_per_value;
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::bitpacking::{
     ELEMS_PER_CHUNK, InlineBitpacking, OutOfLineBitpacking,
+};
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::integer_bitpacking::{
+    IntegerMiniBlockCompressor, IntegerMiniBlockDecompressor, physical_width,
 };
 #[cfg(feature = "pcodec")]
 use crate::encodings::physical::pcodec::{PcodecMiniBlockDecompressor, PcodecMiniBlockEncoder};
@@ -76,7 +84,7 @@ use crate::{
                 RleEncoder, RunLengthWidth, rle_encoded_size, rle_encoded_size_from_entries,
                 select_miniblock_run_length_width, select_run_length_width,
             },
-            value::{ValueDecompressor, ValueEncoder},
+            value::{PlanarFixedSizeListEncoder, ValueDecompressor, ValueEncoder},
         },
     },
     format::metadata::{CompressiveEncoding, compressive_encoding::Compression},
@@ -169,6 +177,12 @@ pub trait CompressionStrategy: Send + Sync + std::fmt::Debug {
         data: &DataBlock,
     ) -> Result<Box<dyn MiniBlockCompressor>> {
         self.create_miniblock_compressor(field, data)
+    }
+
+    /// Whether planar pages may consider integer bitpacking for fixed-size lists.
+    /// The default is disabled. An overriding strategy should defer to explicit codecs.
+    fn default_integer_fsl_bitpacking(&self, _field: &Field) -> bool {
+        false
     }
 
     /// Whether a full-zip page may store the boolean items of a fixed-size list
@@ -946,6 +960,28 @@ pub fn try_wide_bitpacking_miniblock(data: &DataBlock) -> Option<Box<dyn MiniBlo
     try_bitpack_for_mini_block(data, BitpackWidths::WithU128)
 }
 
+/// Consider unstable Lance 2.3 integer bitpacking in place of the default
+/// Flat or InlineBitpacking mini-block compressor. Explicit compression and
+/// mini-block size settings keep the selected compressor and its sizing policy.
+pub fn with_integer_bitpacking_miniblock(
+    _field: &Field,
+    _data: &DataBlock,
+    _params: &CompressionFieldParams,
+    fallback: Box<dyn MiniBlockCompressor>,
+) -> Box<dyn MiniBlockCompressor> {
+    #[cfg(feature = "bitpacking")]
+    if _params.compression.is_none()
+        && _params.compression_level.is_none()
+        && _params.rle_threshold.is_none()
+        && _params.minichunk_size.is_none()
+        && let DataBlock::FixedWidth(data) = _data
+        && physical_width(&_field.data_type()).map(u64::from) == Some(data.bits_per_value)
+    {
+        return Box::new(IntegerMiniBlockCompressor { fallback });
+    }
+    fallback
+}
+
 /// Select inline bitpacking unless its fixed group size conflicts with an
 /// explicit General compression byte target.
 pub fn try_bitpacking_miniblock_with_target(
@@ -1097,21 +1133,22 @@ pub fn try_fixed_packed_struct_miniblock(
 /// The value encoder can store fixed-size lists only when every layer wraps
 /// fixed-width values or an all-null leaf.
 fn fixed_size_list_can_use_value_encoder(fsl: &FixedSizeListBlock) -> bool {
-    let mut child = fsl.child.as_ref();
-    loop {
-        child = match child {
-            DataBlock::FixedSizeList(inner) => inner.child.as_ref(),
-            DataBlock::Nullable(inner) => inner.data.as_ref(),
-            DataBlock::FixedWidth(_) | DataBlock::AllNull(_) => return true,
-            _ => return false,
-        };
-    }
+    matches!(fsl.leaf(), DataBlock::FixedWidth(_) | DataBlock::AllNull(_))
 }
 
 /// Store fixed-size-list miniblocks without a value codec.
 pub fn try_raw_fixed_size_list_miniblock(data: &DataBlock) -> Option<Box<dyn MiniBlockCompressor>> {
     matches!(data, DataBlock::FixedSizeList(fsl) if fixed_size_list_can_use_value_encoder(fsl))
         .then(|| Box::new(ValueEncoder::default()) as _)
+}
+
+/// Store fixed-size-list miniblocks in unstable 2.3 Planar pages.
+/// An all-null leaf uses the payload-free Constant descriptor.
+pub fn try_planar_fixed_size_list_miniblock(
+    data: &DataBlock,
+) -> Option<Box<dyn MiniBlockCompressor>> {
+    matches!(data, DataBlock::FixedSizeList(fsl) if fixed_size_list_can_use_value_encoder(fsl))
+        .then(|| Box::new(PlanarFixedSizeListEncoder) as _)
 }
 
 /// Store fixed-width and fixed-size-list values directly in full-zip pages.
@@ -1737,6 +1774,14 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
             Compression::InlineBitpacking(_) => Err(Error::not_supported_source(
                 "this runtime was not built with bitpacking support".into(),
             )),
+            #[cfg(feature = "bitpacking")]
+            Compression::IntegerBitpacking(description) => Ok(Box::new(
+                IntegerMiniBlockDecompressor::new(description.bits_per_value)?,
+            )),
+            #[cfg(not(feature = "bitpacking"))]
+            Compression::IntegerBitpacking(_) => Err(Error::not_supported_source(
+                "this runtime was not built with bitpacking support".into(),
+            )),
             Compression::Variable(variable) => Ok(Box::new(
                 BinaryMiniBlockDecompressor::from_variable(variable)?,
             )),
@@ -1771,11 +1816,7 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
             Compression::VariablePackedStruct(_) => Err(Error::not_supported_source(
                 "variable packed struct decoding is not yet implemented".into(),
             )),
-            Compression::FixedSizeList(fsl) => {
-                // In the future, we might need to do something more complex here if FSL supports
-                // compression.
-                Ok(Box::new(ValueDecompressor::from_fsl(fsl)?))
-            }
+            Compression::FixedSizeList(fsl) => Ok(Box::new(ValueDecompressor::from_fsl(fsl)?)),
             Compression::Rle(rle) => Ok(Box::new(create_rle_decompressor(
                 rle,
                 decompression_strategy,
@@ -1817,13 +1858,16 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
                     .into(),
             )),
             Compression::General(general) => {
-                // Create inner decompressor
-                let inner_decompressor = self.create_miniblock_decompressor(
-                    general.values.as_ref().ok_or_else(|| {
-                        Error::invalid_input("GeneralMiniBlock missing inner encoding")
-                    })?,
-                    decompression_strategy,
-                )?;
+                let values = general.values.as_ref().ok_or_else(|| {
+                    Error::invalid_input("GeneralMiniBlock missing inner encoding")
+                })?;
+                if matches!(values.compression, Some(Compression::IntegerBitpacking(_))) {
+                    return Err(Error::invalid_input(
+                        "Integer bitpacking requires direct chunked values",
+                    ));
+                }
+                let inner_decompressor =
+                    self.create_miniblock_decompressor(values, decompression_strategy)?;
 
                 // Parse compression config
                 let compression = general.compression.as_ref().ok_or_else(|| {
@@ -2629,7 +2673,7 @@ fn validate_rle_block_child_inner(compression: &Compression, role: &str) -> Resu
     }
 }
 
-fn compression_name(compression: &Compression) -> &'static str {
+pub(crate) fn compression_name(compression: &Compression) -> &'static str {
     match compression {
         Compression::Flat(_) => "flat",
         Compression::Variable(_) => "variable",

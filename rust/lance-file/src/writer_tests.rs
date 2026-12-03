@@ -352,6 +352,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_integer_bitpacking_respects_explicit_minichunk_size() {
+        // Unique, full-width values select Flat on the configured paths. Their
+        // constant stride selects IntegerBitpacking with the default settings.
+        let rows = 769_usize;
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..rows).map(|row| i64::MIN + row as i64),
+        ));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("default", DataType::Int64, false),
+            ArrowField::new("metadata", DataType::Int64, false).with_metadata(HashMap::from([(
+                MINICHUNK_SIZE_META_KEY.into(),
+                "2048".into(),
+            )])),
+            ArrowField::new("programmatic", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![values; 3]).unwrap();
+        let mut params = CompressionParams::new();
+        params.columns.insert(
+            "programmatic".into(),
+            CompressionFieldParams {
+                minichunk_size: Some(1024),
+                ..Default::default()
+            },
+        );
+        let fs = FsFixture::default();
+        let version = ConcreteFileVersion::V2_3;
+        let reader = write_minichunk_fixture(&fs, version, &batch, params).await;
+        let columns = &reader.metadata().column_infos;
+        assert!(matches!(
+            minichunk_value_encoding(&columns[0].page_infos[0]),
+            Compression::IntegerBitpacking(_)
+        ));
+        for (column, log_values) in columns[1..].iter().zip([8, 7]) {
+            assert_eq!(column.page_infos.len(), 1);
+            let page = &column.page_infos[0];
+            assert!(matches!(
+                minichunk_value_encoding(page),
+                Compression::Flat(_)
+            ));
+            let words = minichunk_words(&fs, page, version).await;
+            assert_eq!(words.len(), rows.div_ceil(1 << log_values));
+            let (tail, full) = words.split_last().unwrap();
+            assert!(full.iter().all(|word| word & 15 == log_values));
+            assert_eq!(tail & 15, 0);
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    #[tokio::test]
     async fn test_v2_3_rle_singleton_minichunk_size_respects_final_chunk() {
         // No adjacent values are equal. The repeated bit patterns still let
         // the RLE child codecs win when their chunk boundaries are compatible.
@@ -626,6 +675,52 @@ mod tests {
             metadata::compressive_encoding::Compression::FixedSizeList(_)
         ));
         assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_stable_miniblock_rejects_all_null_fixed_size_list_children(
+        #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)]
+        version: ConcreteFileVersion,
+    ) {
+        let values = Arc::new(UInt64Array::new_null(6));
+        let lists = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::UInt64, true)),
+            3,
+            values,
+            None,
+        );
+        let field = ArrowField::new("lists", lists.data_type().clone(), false).with_metadata(
+            HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.into(),
+                STRUCTURAL_ENCODING_MINIBLOCK.into(),
+            )]),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(lists)]).unwrap();
+        let fs = FsFixture::default();
+        let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let mut writer = create_writer(
+            object_writer,
+            lance_schema,
+            version,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        let error = match writer.write_batch(&batch).await {
+            Ok(()) => writer.finish().await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, lance_core::Error::NotSupported { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("All-null fixed-size list children require full-zip")
+        );
     }
 
     #[rstest]

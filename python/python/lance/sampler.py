@@ -669,21 +669,16 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     ) -> Generator[pa.RecordBatch, None, None]:
         total = dataset.count_rows()
 
-        def _gen_ranges():
-            for start in range(
-                self._rank * batch_size,
-                total,
-                self._world_size * batch_size,
-            ):
-                yield start, min(start + batch_size, total)
-
-        ranges = list(_gen_ranges())
+        starts: Union[range, List[int]] = range(
+            self._rank * batch_size, total, self._world_size * batch_size
+        )
         if self._randomize:
+            starts = list(starts)
             random.seed(self._seed + self._epoch)
-            random.shuffle(ranges)
+            random.shuffle(starts)
 
         return dataset._ds.take_scan(
-            ranges,
+            ((start, min(start + batch_size, total)) for start in starts),
             columns=columns,
             batch_readahead=batch_readahead,
         )

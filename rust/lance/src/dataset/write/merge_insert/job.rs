@@ -2090,7 +2090,9 @@ impl MergeInsertJob {
             Some(s) => s.clone(),
             None => arrow_schema::Schema::from(self.dataset.schema()),
         };
-        let schema = TableRepresentation::try_new(
+        // The source is converted the way `execute` converts it, so the plan
+        // is explained against the schema the join sees.
+        let schema = TableRepresentation::try_new_with_json(
             &schema,
             self.dataset.schema(),
             self.dataset
