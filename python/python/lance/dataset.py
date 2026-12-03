@@ -5814,6 +5814,10 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> "SqlQueryBuilder":
         """Execute SQL query on the dataset.
 
+        The ``hybrid`` table function combines vector and full-text search on this
+        dataset snapshot. Use the SQL table name (default ``dataset``) as its
+        first argument.
+
         Parameters
         ----------
         sql : str
