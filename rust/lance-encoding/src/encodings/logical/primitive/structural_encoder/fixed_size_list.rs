@@ -1,24 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Cost the two integer list value layouts after dictionary selection.
+//! Compare planar list value layouts after dictionary selection.
 
 use super::*;
 use crate::compression::try_planar_fixed_size_list_miniblock;
+use crate::compression_config::CompressionFieldParams;
 use crate::encodings::physical::cost::{BlockCost, wire_bytes};
-use crate::encodings::physical::fixed_size_list::bitpacking::{InlineListPlan, IntegerListValues};
+use crate::encodings::physical::fixed_size_list::FixedSizeListValues;
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::fixed_size_list::bitpacking::InlineListPlan;
 use crate::format::{
     pb23,
     planar::{from_dense_execution, sparse_values_from_execution},
 };
 
-pub enum IntegerListLayouts {
+pub enum FixedSizeListLayouts {
     Auto { flat_is_chunked: bool },
     Chunked,
     Zipped,
 }
 
-impl IntegerListLayouts {
+impl FixedSizeListLayouts {
     pub(crate) fn dense(data: &DataBlock, metadata: &HashMap<String, String>) -> Option<Self> {
         match metadata.get(STRUCTURAL_ENCODING_META_KEY) {
             None => Some(Self::Auto {
@@ -45,7 +48,7 @@ impl IntegerListLayouts {
     }
 }
 
-pub struct IntegerListPage<'a> {
+pub struct FixedSizeListPage<'a> {
     pub(crate) column_idx: u32,
     pub(crate) field: &'a Field,
     pub(crate) strategy: &'a dyn CompressionStrategy,
@@ -53,11 +56,18 @@ pub struct IntegerListPage<'a> {
     pub(crate) row_number: u64,
     pub(crate) num_rows: u64,
     pub(crate) buffer_alignment: u64,
-    pub(crate) layouts: IntegerListLayouts,
+    pub(crate) layouts: FixedSizeListLayouts,
     pub(crate) is_sparse: bool,
 }
 
-impl IntegerListPage<'_> {
+struct CompressedLeafCandidate {
+    data: MiniBlockCompressed,
+    encoding: CompressiveEncoding,
+    levels: CompressedMiniBlockLevels,
+    cost: u64,
+}
+
+impl FixedSizeListPage<'_> {
     /// Sparse chunks cover all slots; sparse fixed-width zip only stores the
     /// materialized rows. Dense pages use the same values for both candidates.
     pub(crate) fn try_encode(
@@ -66,35 +76,22 @@ impl IntegerListPage<'_> {
         compact: Option<&DataBlock>,
         row_validity: Option<&BooleanBuffer>,
     ) -> Result<Option<EncodedPage>> {
-        let Some(chunked) = IntegerListValues::try_new(data, row_validity)? else {
+        #[cfg(not(feature = "bitpacking"))]
+        let _ = row_validity;
+        let bitpack = cfg!(feature = "bitpacking")
+            && self.strategy.default_integer_fsl_bitpacking(self.field);
+        let leaf_params = if matches!(self.layouts, FixedSizeListLayouts::Zipped) {
+            None
+        } else {
+            self.strategy.fixed_size_list_miniblock_params(self.field)
+        };
+        if !bitpack && leaf_params.is_none() {
+            return Ok(None);
+        }
+        let Some(chunked) = FixedSizeListValues::try_new(data)? else {
             return Ok(None);
         };
         let target = self.strategy.minichunk_size(self.field)?;
-        // An explicit target on a page that would use Flat mini-blocks keeps
-        // their sizing contract, including errors when the target is too small.
-        let allows_zip = !(matches!(self.layouts, IntegerListLayouts::Chunked)
-            || (target.is_some() && self.layouts.flat_is_chunked()));
-        let compact_values;
-        let zipped_values = if !allows_zip {
-            None
-        } else if let Some(compact) = compact {
-            compact_values = IntegerListValues::try_new(compact, None)?;
-            compact_values.as_ref()
-        } else {
-            Some(&chunked)
-        };
-        let zipped_data = compact.unwrap_or(data);
-        let zipped_rows = zipped_data.num_values();
-        let zipped = if let Some(values) = zipped_values
-            && let Some(plan) = values.zipped_plan()?
-        {
-            let cost =
-                self.zipped_cost(zipped_rows, plan.row_bytes, plan.encoding.clone(), true)?;
-            Some((values, plan, cost))
-        } else {
-            None
-        };
-
         let context = MiniBlockCompressionContext::new(
             u64::from(self.repdef.repetition_levels.is_some())
                 + u64::from(self.repdef.definition_levels.is_some()),
@@ -106,12 +103,59 @@ impl IntegerListPage<'_> {
         } else {
             context
         };
-        let inline = if matches!(self.layouts, IntegerListLayouts::Zipped) {
-            None
-        } else {
-            self.inline_candidate(&chunked, data.num_values(), context)?
+        let num_items = data.num_values();
+        let leaf = match leaf_params {
+            Some(params) => self.leaf_candidate(&chunked, &params, num_items, context)?,
+            None => None,
         };
-        if zipped.is_none() && inline.is_none() {
+        let zipped_data = compact.unwrap_or(data);
+        let zipped_rows = zipped_data.num_values();
+        #[cfg(feature = "bitpacking")]
+        let mut chunked = chunked;
+        #[cfg(feature = "bitpacking")]
+        let (inline, zipped, compact_values) = if bitpack {
+            chunked.clear_masked_values(row_validity)?;
+            let inline = if matches!(self.layouts, FixedSizeListLayouts::Zipped) {
+                None
+            } else {
+                self.inline_candidate(&chunked, num_items, context)?
+            };
+            // An explicit target on a page that would use Flat mini-blocks keeps
+            // their sizing contract, including errors when the target is too small.
+            let allows_zip = !(matches!(self.layouts, FixedSizeListLayouts::Chunked)
+                || (target.is_some() && self.layouts.flat_is_chunked()));
+            let mut compact_values = None;
+            let zipped = if allows_zip {
+                let values = if let Some(compact) = compact {
+                    compact_values = FixedSizeListValues::try_new(compact)?;
+                    if let Some(values) = &mut compact_values {
+                        values.clear_masked_values(None)?;
+                    }
+                    compact_values.as_ref()
+                } else {
+                    Some(&chunked)
+                };
+                if let Some(values) = values
+                    && let Some(plan) = values.zipped_plan()?
+                {
+                    let cost =
+                        self.zipped_cost(zipped_rows, plan.row_bytes, plan.encoding.clone(), true)?;
+                    Some((plan, cost))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (inline, zipped, compact_values)
+        } else {
+            (None, None, None)
+        };
+        #[cfg(feature = "bitpacking")]
+        let has_bitpacked = inline.is_some() || zipped.is_some();
+        #[cfg(not(feature = "bitpacking"))]
+        let has_bitpacked = false;
+        if leaf.is_none() && !has_bitpacked {
             return Ok(None);
         }
 
@@ -132,51 +176,112 @@ impl IntegerListPage<'_> {
             let row_bytes = ValueDecompressor::from_fsl(list)?.bits_per_value() / 8;
             self.zipped_cost(zipped_rows, row_bytes, encoding, false)?
         };
-        let zipped = zipped.filter(|(_, _, cost)| *cost < flat_cost);
-        let inline = inline.filter(|(_, _, cost)| *cost < flat_cost);
-        if let Some((plan, levels, cost)) = inline
-            && zipped
-                .as_ref()
-                .is_none_or(|(_, _, zip_cost)| cost < *zip_cost)
+        let leaf = leaf.filter(|candidate| candidate.cost < flat_cost);
+        #[cfg(feature = "bitpacking")]
         {
-            let (compressed, encoding) = chunked.compress_inline(plan);
-            return PrimitiveStructuralEncoder::finish_miniblock(
-                self.column_idx,
-                self.field,
-                self.strategy,
-                self.repdef,
-                self.row_number,
-                None,
-                self.num_rows,
-                data.num_values(),
-                MiniblockChunkSize::U32,
-                compressed,
-                encoding,
-                levels,
-            )
-            .map(Some);
+            let wins =
+                |cost| cost < flat_cost && leaf.as_ref().is_none_or(|leaf| cost <= leaf.cost);
+            let zipped = zipped.filter(|(_, cost)| wins(*cost));
+            if let Some((plan, levels, cost)) = inline
+                && wins(cost)
+                && zipped.as_ref().is_none_or(|(_, zip_cost)| cost < *zip_cost)
+            {
+                let (data, encoding) = chunked.compress_inline(plan);
+                return self
+                    .finish_chunked(num_items, data, encoding, levels)
+                    .map(Some);
+            }
+            if let Some((plan, _)) = zipped {
+                let values = compact_values.as_ref().unwrap_or(&chunked);
+                let compressed = values.compress_zipped(&plan);
+                return PrimitiveStructuralEncoder::finish_full_zip(
+                    self.column_idx,
+                    self.repdef,
+                    PerValueDataBlock::Fixed(compressed),
+                    plan.encoding,
+                    self.num_items(zipped_rows),
+                    zipped_rows,
+                    self.row_number,
+                    self.num_rows,
+                    false,
+                )
+                .map(Some);
+            }
         }
-        if let Some((values, plan, _)) = zipped {
-            let compressed = values.compress_zipped(&plan);
-            return PrimitiveStructuralEncoder::finish_full_zip(
-                self.column_idx,
-                self.repdef,
-                PerValueDataBlock::Fixed(compressed),
-                plan.encoding,
-                self.num_items(zipped_rows),
-                zipped_rows,
-                self.row_number,
-                self.num_rows,
-                false,
-            )
-            .map(Some);
-        }
-        Ok(None)
+        leaf.map(|leaf| self.finish_chunked(num_items, leaf.data, leaf.encoding, leaf.levels))
+            .transpose()
     }
 
+    fn finish_chunked(
+        &self,
+        num_items: u64,
+        data: MiniBlockCompressed,
+        encoding: CompressiveEncoding,
+        levels: CompressedMiniBlockLevels,
+    ) -> Result<EncodedPage> {
+        PrimitiveStructuralEncoder::finish_miniblock(
+            self.column_idx,
+            self.field,
+            self.strategy,
+            self.repdef,
+            self.row_number,
+            None,
+            self.num_rows,
+            num_items,
+            MiniblockChunkSize::U32,
+            data,
+            encoding,
+            levels,
+        )
+    }
+
+    fn leaf_candidate(
+        &self,
+        values: &FixedSizeListValues<'_>,
+        params: &CompressionFieldParams,
+        num_items: u64,
+        context: MiniBlockCompressionContext,
+    ) -> Result<Option<CompressedLeafCandidate>> {
+        let mut best: Option<CompressedLeafCandidate> = None;
+        for codec in values.miniblock_leaf_codecs(
+            &self.field.data_type(),
+            params,
+            self.layouts.flat_is_chunked(),
+        ) {
+            let mut context = context;
+            while let Some((data, encoding)) = values.compress_miniblock_leaf(codec, context)? {
+                let levels = PrimitiveStructuralEncoder::compress_miniblock_levels(
+                    self.repdef,
+                    num_items,
+                    self.strategy,
+                    &data.chunks,
+                )?;
+                if let Some(cost) =
+                    self.chunked_cost(num_items, &data.chunks, &levels, &encoding, context, true)?
+                {
+                    if best.as_ref().is_none_or(|candidate| cost < candidate.cost) {
+                        best = Some(CompressedLeafCandidate {
+                            data,
+                            encoding,
+                            levels,
+                            cost,
+                        });
+                    }
+                    break;
+                }
+                if !context.reduce_fixed_width_chunk_limit(data.chunks[0].num_values(0, num_items))
+                {
+                    break;
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    #[cfg(feature = "bitpacking")]
     fn inline_candidate(
         &self,
-        values: &IntegerListValues<'_>,
+        values: &FixedSizeListValues<'_>,
         num_items: u64,
         mut context: MiniBlockCompressionContext,
     ) -> Result<Option<(InlineListPlan, CompressedMiniBlockLevels, u64)>> {
@@ -210,7 +315,7 @@ impl IntegerListPage<'_> {
         context: MiniBlockCompressionContext,
     ) -> Result<u64> {
         let compressor = try_planar_fixed_size_list_miniblock(data)
-            .ok_or_else(|| Error::internal("Integer FSL requires a Flat mini-block encoder"))?;
+            .ok_or_else(|| Error::internal("FSL requires a Flat mini-block encoder"))?;
         let num_items = data.num_values();
         match compressor.compress(context, data.clone()) {
             Ok((flat, encoding)) => {
@@ -240,7 +345,7 @@ impl IntegerListPage<'_> {
         levels: &CompressedMiniBlockLevels,
         encoding: &CompressiveEncoding,
         context: MiniBlockCompressionContext,
-        is_bitpacked: bool,
+        is_candidate: bool,
     ) -> Result<Option<u64>> {
         let align = |bytes: u64| bytes.next_multiple_of(MINIBLOCK_ALIGNMENT as u64);
         let value_buffers = chunks[0].buffer_sizes.len() as u64;
@@ -293,7 +398,7 @@ impl IntegerListPage<'_> {
             num_items,
             true,
         );
-        Ok(Some(self.page_cost(layout, &buffers, is_bitpacked)?))
+        Ok(Some(self.page_cost(layout, &buffers, is_candidate)?))
     }
 
     fn num_items(&self, visible_items: u64) -> u64 {
@@ -308,7 +413,7 @@ impl IntegerListPage<'_> {
         rows: u64,
         row_bytes: u64,
         encoding: CompressiveEncoding,
-        is_bitpacked: bool,
+        is_candidate: bool,
     ) -> Result<u64> {
         let num_items = self.num_items(rows);
         let controls = PrimitiveStructuralEncoder::full_zip_control_words(self.repdef, num_items);
@@ -330,14 +435,14 @@ impl IntegerListPage<'_> {
             num_items as u32,
             rows as u32,
         );
-        self.page_cost(layout, &buffers, is_bitpacked)
+        self.page_cost(layout, &buffers, is_candidate)
     }
 
     fn page_cost(
         &self,
         layout: metadata::PageLayout,
         buffers: &[u64],
-        is_bitpacked: bool,
+        is_candidate: bool,
     ) -> Result<u64> {
         let values = if self.is_sparse {
             pb23::ValuePlane {
@@ -348,11 +453,11 @@ impl IntegerListPage<'_> {
                 .values
                 .ok_or_else(|| Error::internal("Missing FSL value plane"))?
         };
-        // The file sink assigns page offsets after encoding. Charge packed
+        // The file sink assigns page offsets after encoding. Charge compressed
         // candidates two maximum-width u64 varints per buffer for the offset
         // and length, and use a lower bound for Flat. Both costs include the
         // aligned payload and the value descriptor.
-        let buffer_overhead = if is_bitpacked { 20 } else { 0 };
+        let buffer_overhead = if is_candidate { 20 } else { 0 };
         Ok(wire_bytes(
             &values,
             true,

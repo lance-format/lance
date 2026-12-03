@@ -4,7 +4,8 @@
 use super::*;
 use arrow_array::types::{Int16Type, Int64Type, UInt8Type, UInt16Type, UInt32Type};
 use arrow_array::{
-    FixedSizeListArray, Float64Array, Int64Array, PrimitiveArray, StructArray, UInt64Array,
+    FixedSizeListArray, Float32Array, Float64Array, Int64Array, PrimitiveArray, StructArray,
+    UInt64Array,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use lance_core::{Error, Result};
@@ -12,7 +13,7 @@ use lance_encoding::format::pb23::sparse_structural_layer::Layer as SparseLayer;
 use lance_encoding::{
     buffer::LanceBuffer,
     compression::BlockCompressor,
-    compression_config::{CompressionFieldParams, CompressionParams},
+    compression_config::{AlpMode, CompressionFieldParams, CompressionParams},
     constants::{AXIS_DELTA_META_KEY, COMPRESSION_META_KEY, STRUCTURAL_ENCODING_META_KEY},
     data::{BlockInfo, DataBlock, FixedWidthDataBlock},
     decoder::{ColumnInfo, PageEncoding, PageInfo},
@@ -556,11 +557,15 @@ async fn assert_reader_selections(
 #[rstest]
 #[case::flat(ChunkLeaf::Flat, &[3], false, false)]
 #[case::out_of_line(ChunkLeaf::OutOfLine, &[3, 256], false, true)]
+#[case::out_of_line_range(ChunkLeaf::OutOfLine, &[3, 256], false, false)]
 #[case::inline(ChunkLeaf::Inline, &[3, 256], true, true)]
+#[case::inline_range(ChunkLeaf::Inline, &[3, 256], false, false)]
 #[case::rle(ChunkLeaf::Rle, &[3], true, true)]
+#[case::rle_range(ChunkLeaf::Rle, &[3], false, false)]
 #[case::byte_stream_split(ChunkLeaf::ByteStreamSplit, &[3, 5], false, true)]
 #[case::alp(ChunkLeaf::Alp, &[3, 256], true, true)]
 #[case::general_rle(ChunkLeaf::GeneralRle, &[3, 5], false, true)]
+#[case::general_inline_range(ChunkLeaf::GeneralInline, &[3, 256], false, false)]
 #[case::general_inline(ChunkLeaf::GeneralInline, &[3, 256], false, true)]
 #[tokio::test]
 async fn chunked_fsl_leaf_roundtrip(
@@ -1275,6 +1280,202 @@ fn planar_values(page: &PageInfo) -> (&pb23::PlanarLayout, &pb23::value_plane::C
         layout,
         layout.values.as_ref().unwrap().codec.as_ref().unwrap(),
     )
+}
+
+#[rstest]
+#[case::rle_dense(ChunkLeaf::Rle, &[3, 5], false, 773, 128)]
+#[case::rle_sparse(ChunkLeaf::Rle, &[3, 5], true, 773, 128)]
+#[case::alp(ChunkLeaf::Alp, &[3], false, 773, 256)]
+#[case::alp_multi_segment(ChunkLeaf::Alp, &[3, 256], false, 17, 2)]
+#[case::general_byte_stream_split(ChunkLeaf::ByteStreamSplit, &[3, 5], false, 773, 64)]
+#[tokio::test]
+async fn fsl_miniblock_writer_codecs(
+    #[case] codec: ChunkLeaf,
+    #[case] dimensions: &[i32],
+    #[case] sparse: bool,
+    #[case] num_rows: usize,
+    #[case] chunk_rows: usize,
+) {
+    let dimension = dimensions.iter().product::<i32>() as usize;
+    let mut params = CompressionParams::default();
+    let items: ArrayRef = match codec {
+        ChunkLeaf::Rle => Arc::new(UInt32Array::from_iter_values(
+            (0..num_rows as u32).flat_map(|row| {
+                // Keep the rows distinct and their full 32-bit width while most items repeat.
+                std::iter::repeat_n(0xf800_0000 | row / 64, dimension - 1)
+                    .chain([0xe000_0000 | row])
+            }),
+        )),
+        ChunkLeaf::Alp => Arc::new(Float32Array::from_iter_values(
+            (0..num_rows * dimension).map(|item| 1000.0 + item as f32 / 8.0),
+        )),
+        ChunkLeaf::ByteStreamSplit => {
+            params.columns.insert(
+                "value".into(),
+                CompressionFieldParams {
+                    compression: Some("zstd".into()),
+                    minichunk_size: Some(8192),
+                    ..Default::default()
+                },
+            );
+            let mut random = StdRng::seed_from_u64(113);
+            Arc::new(Float64Array::from_iter_values(
+                (0..num_rows * dimension).map(|_| {
+                    f64::from_bits(
+                        0x3ff0_0000_0000_0000 | (u64::from(random.random::<u32>()) << 16),
+                    )
+                }),
+            ))
+        }
+        _ => unreachable!(),
+    };
+    let metadata = if sparse {
+        HashMap::from([(STRUCTURAL_ENCODING_META_KEY.into(), "sparse".into())])
+    } else {
+        HashMap::new()
+    };
+    let mask = sparse.then(|| NullBuffer::from_iter((0..num_rows).map(|row| row % 23 != 1)));
+    let batch = integer_fsl_batch(integer_fsl_array(dimensions, items, &[mask]), metadata);
+    let mut flat = params.clone();
+    flat.columns.entry("value".into()).or_default().compression = Some("none".into());
+    let baseline = write_integer_fsl_file(&batch, flat).await;
+    let bytes = write_integer_fsl_file(&batch, params).await;
+    assert!(
+        bytes.len() < baseline.len(),
+        "{} vs {} bytes",
+        bytes.len(),
+        baseline.len()
+    );
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    assert_eq!(reader.metadata().version(), ConcreteFileVersion::V2_3);
+    let pages = &reader.metadata().column_infos[0].page_infos;
+    assert_eq!(pages.len(), 1);
+    let page = &pages[0];
+    let (layout, values) = planar_values(page);
+    assert_eq!(layout.sparse().is_some(), sparse);
+    let pb23::value_plane::Codec::Chunked(chunked) = values else {
+        panic!("expected FSL mini-blocks, got {values:?}");
+    };
+    assert!(chunked.dictionary.is_none());
+    let leaf = fsl_leaf(chunked.compression.as_ref().unwrap(), dimensions);
+    match (codec, leaf) {
+        (ChunkLeaf::Rle, Compression::Rle(_)) => assert_eq!(chunked.num_buffers, 2),
+        (ChunkLeaf::Alp, Compression::Alp(alp)) => {
+            assert_eq!(alp.bits_per_value, 32);
+            assert_eq!(chunked.num_buffers, 4);
+        }
+        (ChunkLeaf::ByteStreamSplit, Compression::General(general)) => {
+            assert_eq!(
+                general.compression,
+                Some(EncodingUtils::buffer_compression(general_config()).unwrap())
+            );
+            assert_eq!(
+                general.values.as_deref(),
+                Some(&EncodingUtils::byte_stream_split(64))
+            );
+            assert_eq!(chunked.num_buffers, 1);
+        }
+        _ => panic!("expected {codec:?} FSL leaf, got {leaf:?}"),
+    }
+    let (directory_offset, directory_size) = page.buffer_offsets_and_sizes[0];
+    let (value_offset, value_size) = page.buffer_offsets_and_sizes[1];
+    let directory = &bytes[directory_offset as usize..(directory_offset + directory_size) as usize];
+    let mut cursor = value_offset as usize;
+    let mut remaining_rows = num_rows;
+    let (chunks, trailing) = directory.as_chunks::<4>();
+    assert!(trailing.is_empty());
+    assert_eq!(chunks.len(), num_rows.div_ceil(chunk_rows));
+    for word in chunks {
+        let word = u32::from_le_bytes(*word);
+        let chunk_size = (((word >> 4) + 1) * 8) as usize;
+        let row_log = word & 15;
+        let rows = if row_log == 0 {
+            remaining_rows
+        } else {
+            1 << row_log
+        };
+        assert_eq!(rows, remaining_rows.min(chunk_rows));
+        remaining_rows -= rows;
+        if matches!(codec, ChunkLeaf::Alp) {
+            // No rep/def buffers. The 2-byte count and four 4-byte lengths
+            // occupy 24 aligned bytes before the four ALP payload buffers.
+            let (lengths, _) = bytes[cursor + 2..cursor + 18].as_chunks::<4>();
+            let lengths: Vec<_> = lengths
+                .iter()
+                .map(|len| u32::from_le_bytes(*len) as usize)
+                .collect();
+            assert!(matches!(lengths[1], 8 | 12), "invalid ALP chunk header");
+            assert_eq!(
+                chunk_size,
+                24 + lengths
+                    .into_iter()
+                    .map(|len| len.next_multiple_of(8))
+                    .sum::<usize>()
+            );
+        }
+        cursor += chunk_size;
+    }
+    assert_eq!(remaining_rows, 0);
+    assert_eq!(cursor, (value_offset + value_size) as usize);
+    assert_reader_selections(
+        &reader,
+        &batch,
+        chunk_rows.saturating_sub(2).max(1)..chunk_rows + 4,
+        &[
+            1,
+            chunk_rows as u32,
+            chunk_rows as u32 + 1,
+            num_rows as u32 - 1,
+        ],
+    )
+    .await;
+}
+
+#[rstest]
+#[case::rle_framing(false)]
+#[case::alp_unsupported_chunk(true)]
+#[tokio::test]
+async fn fsl_miniblock_writer_flat_fallback(#[case] mixed_alp: bool) {
+    let mut params = CompressionParams::default();
+    let items: ArrayRef = if mixed_alp {
+        params.columns.entry("value".into()).or_default().alp = Some(AlpMode::On);
+        Arc::new(Float32Array::from_iter_values((0..3 * 773).map(|item| {
+            // With D=3, one 256-row chunk has no ALP-encodable values.
+            if (256..512).contains(&(item / 3)) {
+                if item % 2 == 0 {
+                    f32::INFINITY
+                } else {
+                    f32::NEG_INFINITY
+                }
+            } else {
+                1000.0 + item as f32 / 8.0
+            }
+        })))
+    } else {
+        // One run saves seven leaf bytes, but its second buffer adds more framing.
+        Arc::new(UInt32Array::from(vec![u32::MAX; 3]))
+    };
+    let batch = integer_fsl_batch(integer_fsl_array(&[3], items, &[]), HashMap::new());
+    let mut flat = CompressionParams::default();
+    flat.columns.entry("value".into()).or_default().compression = Some("none".into());
+    let baseline = write_integer_fsl_file(&batch, flat).await;
+    let bytes = write_integer_fsl_file(&batch, params).await;
+    assert_wire_bytes_equal(&bytes, &baseline);
+    let fs = FsFixture::default();
+    let reader = open_current_fixture(&fs, &bytes).await.unwrap();
+    let (_, values) = planar_values(&reader.metadata().column_infos[0].page_infos[0]);
+    let pb23::value_plane::Codec::Chunked(values) = values else {
+        panic!("expected Flat mini-blocks, got {values:?}");
+    };
+    assert_eq!(values.num_buffers, 1);
+    assert!(matches!(
+        fsl_leaf(values.compression.as_ref().unwrap(), &[3]),
+        Compression::Flat(_)
+    ));
+    if mixed_alp {
+        assert_reader_selections(&reader, &batch, 254..258, &[3, 255, 256, 512]).await;
+    }
 }
 
 fn assert_zipped_integer_leaf(
