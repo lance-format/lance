@@ -6586,6 +6586,16 @@ def test_write_dataset_casts_arrow_input_to_schema(tmp_path: Path, source_kind: 
         )
 
 
+def test_write_dataset_casts_empty_batch_to_schema(tmp_path: Path):
+    batches = [
+        pa.record_batch({"i": pa.array(rows, type=pa.int32())}) for rows in ([], [2])
+    ]
+    reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+    ds = lance.write_dataset(reader, tmp_path, schema=pa.schema([("i", pa.int64())]))
+    assert ds.schema.field("i").type == pa.int64()
+    assert ds.to_table().to_pylist() == [{"i": 2}]
+
+
 @pytest.mark.parametrize(
     "source_kind",
     [

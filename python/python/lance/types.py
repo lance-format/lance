@@ -64,7 +64,9 @@ def _casting_recordbatch_iter(
         if batch.schema != schema:
             try:
                 # RecordBatch doesn't have a cast method, but table does.
-                batch = pa.Table.from_batches([batch]).cast(schema).to_batches()[0]
+                cast = pa.Table.from_batches([batch]).cast(schema).to_batches()
+                # An empty batch can come back as no batches at all.
+                batch = cast[0] if cast else pa.RecordBatch.from_pylist([], schema)
             except pa.lib.ArrowInvalid:
                 raise ValueError(
                     f"Input RecordBatch iterator yielded a batch with schema that "
