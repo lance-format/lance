@@ -680,34 +680,32 @@ fn bench_in(c: &mut Criterion) {
         let mid_low_card = LOW_CARDINALITY_COUNT / 2;
 
         // Int unique - IN query
-        let int_values: Vec<ScalarValue> = (0..num_values)
-            .map(|i| ScalarValue::Int64(Some(mid_int + i as i64 - num_values as i64 / 2)))
-            .collect();
+        let int_values: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..num_values).map(|i| mid_int + i as i64 - num_values as i64 / 2),
+        ));
 
         // Int low cardinality - IN query
-        let int_low_card_values: Vec<ScalarValue> = (0..num_values)
-            .map(|i| ScalarValue::Int64(Some((mid_low_card + i - num_values / 2) as i64)))
-            .collect();
+        let int_low_card_values: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..num_values).map(|i| (mid_low_card + i - num_values / 2) as i64),
+        ));
 
         // String unique - IN query
-        let string_values: Vec<ScalarValue> = (0..num_values)
-            .map(|i| {
-                ScalarValue::Utf8(Some(format!(
+        let string_values: ArrayRef =
+            Arc::new(StringArray::from_iter_values((0..num_values).map(|i| {
+                format!(
                     "string_{:010}",
                     (mid_string as i64 + i as i64 - num_values as i64 / 2) as u64
-                )))
-            })
-            .collect();
+                )
+            })));
 
         // String low cardinality - IN query
-        let string_low_card_values: Vec<ScalarValue> = (0..num_values)
-            .map(|i| {
-                ScalarValue::Utf8(Some(format!(
+        let string_low_card_values: ArrayRef =
+            Arc::new(StringArray::from_iter_values((0..num_values).map(|i| {
+                format!(
                     "value_{:03}",
                     (mid_low_card as i32 + i as i32 - num_values as i32 / 2) as usize
-                )))
-            })
-            .collect();
+                )
+            })));
 
         // Benchmark both cached and uncached variants
         for use_cache in [false, true] {

@@ -12,6 +12,58 @@ fn missing(label: &str) -> Error {
     Error::invalid_input(format!("Planar page is missing {label}"))
 }
 
+impl pb23::OutOfLineBitpacking {
+    pub(crate) fn packed_width(&self) -> Result<u64> {
+        self.compressed_bits_per_value
+            .ok_or_else(|| Error::invalid_input("OutOfLineBitpacking is missing its packed width"))
+    }
+}
+
+impl pb23::ChunkedDictionary {
+    /// Return the shared dictionary's item encoding after validating its descriptor.
+    pub fn encoding(&self) -> Result<&pb23::CompressiveEncoding> {
+        if self.num_items == 0 {
+            return Err(Error::invalid_input(
+                "Chunked dictionary must contain at least one item",
+            ));
+        }
+        self.compression
+            .as_ref()
+            .ok_or_else(|| missing("chunked dictionary compression"))
+    }
+}
+
+impl pb23::ChunkedValues {
+    pub(crate) fn miniblock_layout(
+        &self,
+        layers: Vec<i32>,
+        num_items: u64,
+    ) -> Result<metadata::MiniBlockLayout> {
+        let levels = self.levels.as_ref();
+        Ok(metadata::MiniBlockLayout {
+            rep_compression: levels.and_then(|l| l.repetition.clone()),
+            def_compression: levels.and_then(|l| l.definition.clone()),
+            repetition_index_depth: levels.map_or(0, |l| l.repetition_index_depth),
+            value_compression: Some(
+                self.compression
+                    .as_ref()
+                    .ok_or_else(|| missing("chunked value compression"))?
+                    .clone(),
+            ),
+            dictionary: self
+                .dictionary
+                .as_ref()
+                .map(|d| d.encoding().cloned())
+                .transpose()?,
+            num_dictionary_items: self.dictionary.as_ref().map_or(0, |d| d.num_items),
+            num_buffers: self.num_buffers,
+            num_items,
+            layers,
+            has_large_chunk: true,
+        })
+    }
+}
+
 impl pb23::PlanarLayout {
     /// Return the sparse structure, if this page uses slot-domain mappings.
     pub fn sparse(&self) -> Option<&pb23::SparseStructure> {
@@ -51,22 +103,12 @@ impl pb23::PlanarLayout {
             .ok_or_else(|| missing("values"))?;
         let layout = match values {
             Values::Chunked(values) => {
-                let levels = values
-                    .levels
-                    .as_ref()
-                    .ok_or_else(|| missing("dense chunk levels"))?;
-                Layout::MiniBlockLayout(metadata::MiniBlockLayout {
-                    rep_compression: levels.repetition.clone(),
-                    def_compression: levels.definition.clone(),
-                    repetition_index_depth: levels.repetition_index_depth,
-                    value_compression: values.compression.clone(),
-                    dictionary: values.dictionary.clone(),
-                    num_dictionary_items: values.num_dictionary_items,
-                    num_buffers: values.num_buffers,
-                    num_items: values.num_items,
-                    layers: dense.layers.clone(),
-                    has_large_chunk: true,
-                })
+                if values.levels.is_none() {
+                    return Err(missing("dense chunk levels"));
+                }
+                Layout::MiniBlockLayout(
+                    values.miniblock_layout(dense.layers.clone(), values.num_items)?,
+                )
             }
             Values::Zipped(values) => {
                 let levels = values
@@ -156,6 +198,30 @@ impl pb23::ZippedValues {
     }
 }
 
+/// Extract a value plane written with no rep/def levels for a sparse page.
+pub(crate) fn sparse_values_from_execution(
+    layout: metadata::PageLayout,
+) -> Result<pb23::value_plane::Codec> {
+    use pb23::value_plane::Codec;
+    match from_dense_execution(layout)?
+        .values
+        .and_then(|values| values.codec)
+    {
+        Some(Codec::Chunked(mut values)) => {
+            values.levels = None;
+            values.num_items = 0;
+            Ok(Codec::Chunked(values))
+        }
+        Some(Codec::Zipped(mut values)) => {
+            values.levels = None;
+            Ok(Codec::Zipped(values))
+        }
+        _ => Err(Error::internal(
+            "Sparse value encoder must produce chunked or zipped values",
+        )),
+    }
+}
+
 /// Translate a newly encoded dense page without changing its physical buffers.
 pub(crate) fn from_dense_execution(layout: metadata::PageLayout) -> Result<pb23::PlanarLayout> {
     use metadata::page_layout::Layout;
@@ -171,8 +237,18 @@ pub(crate) fn from_dense_execution(layout: metadata::PageLayout) -> Result<pb23:
                     repetition_index_depth: m.repetition_index_depth,
                     repetition_index: None,
                 }),
-                dictionary: m.dictionary,
-                num_dictionary_items: m.num_dictionary_items,
+                dictionary: match (m.dictionary, m.num_dictionary_items) {
+                    (None, 0) => None,
+                    (Some(compression), num_items @ 1..) => Some(pb23::ChunkedDictionary {
+                        compression: Some(compression),
+                        num_items,
+                    }),
+                    _ => {
+                        return Err(Error::invalid_input(
+                            "Planar dictionary count does not match its encoding",
+                        ));
+                    }
+                },
                 num_buffers: m.num_buffers,
                 num_items: m.num_items,
             }),
@@ -220,4 +296,31 @@ pub(crate) fn from_dense_execution(layout: metadata::PageLayout) -> Result<pb23:
             codec: Some(values),
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::EncodingUtils;
+
+    #[rstest::rstest]
+    #[case::zero_items(Some(EncodingUtils::flat(32, None)), 0, "at least one item")]
+    #[case::missing_compression(None, 1, "missing chunked dictionary compression")]
+    fn incomplete_chunked_dictionary_is_rejected(
+        #[case] compression: Option<pb23::CompressiveEncoding>,
+        #[case] num_items: u64,
+        #[case] message: &str,
+    ) {
+        let chunked = pb23::ChunkedValues {
+            compression: Some(EncodingUtils::flat(8, None)),
+            dictionary: Some(pb23::ChunkedDictionary {
+                compression,
+                num_items,
+            }),
+            ..Default::default()
+        };
+        let error = chunked.miniblock_layout(vec![], 1).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(message), "{error}");
+    }
 }

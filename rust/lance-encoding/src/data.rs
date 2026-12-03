@@ -30,6 +30,7 @@ use arrow_array::{
 };
 use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer,
+    ScalarBuffer,
 };
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::DataType;
@@ -40,6 +41,8 @@ use lance_core::{Error, Result};
 
 use crate::{
     buffer::LanceBuffer,
+    compression::VariableWidthOffsets,
+    decoder::VariablePageDecodePlan,
     statistics::{ComputeStat, Stat},
 };
 
@@ -1472,17 +1475,11 @@ impl DictionaryDataBlock {
         }
     }
 
-    fn decode_helper<K: ArrowDictionaryKeyType>(self) -> Result<DataBlock> {
-        // Handle empty batch - this can happen when decoding a range that contains
-        // only empty/null lists, or when reading sparse data
-        if self.indices.num_values == 0 {
-            return Ok(DataBlock::AllNull(AllNullDataBlock { num_values: 0 }));
-        }
-
+    fn indices_slice<I: ArrowNativeType>(&self) -> Result<ScalarBuffer<I>> {
         let num_indices = usize::try_from(self.indices.num_values).map_err(|_| {
             Error::corrupt_file_named("dictionary", "dictionary index count overflows usize")
         })?;
-        let elem_bytes = std::mem::size_of::<K::Native>();
+        let elem_bytes = std::mem::size_of::<I>();
         let required_bytes = num_indices.checked_mul(elem_bytes).ok_or_else(|| {
             Error::corrupt_file_named("dictionary", "dictionary indices byte size overflows")
         })?;
@@ -1497,7 +1494,103 @@ impl DictionaryDataBlock {
             ));
         }
         let sliced_indices = self.indices.data.slice_with_length(0, required_bytes);
-        let indices = sliced_indices.borrow_to_typed_slice::<K::Native>();
+        Ok(sliced_indices.borrow_to_typed_slice::<I>())
+    }
+
+    /// Plan direct expansion of a dictionary whose validity is carried by the page's
+    /// definition levels. Logical Arrow dictionary columns use the ordinary decode path.
+    pub(crate) fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        let DataBlock::VariableWidth(dictionary) = self.dictionary.as_ref() else {
+            return None;
+        };
+        let decompressed_bytes = match self.indices.bits_per_value {
+            8 => dictionary.selected_data_len(&self.indices_slice::<u8>().ok()?)?,
+            16 => dictionary.selected_data_len(&self.indices_slice::<u16>().ok()?)?,
+            32 => dictionary.selected_data_len(&self.indices_slice::<u32>().ok()?)?,
+            64 => dictionary.selected_data_len(&self.indices_slice::<u64>().ok()?)?,
+            _ => return None,
+        };
+        Some(VariablePageDecodePlan {
+            num_values: self.indices.num_values,
+            decompressed_bytes,
+            bits_per_offset: dictionary.bits_per_offset,
+        })
+    }
+
+    /// Append after planning has checked every selected key and value range. The
+    /// composite allocator has already reserved the payload and checked its offset width.
+    pub(crate) fn append_planned_variable(
+        &self,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<()> {
+        fn append<T, I, O>(
+            dictionary: &VariableWidthBlock,
+            indices: &[I],
+            out_data: &mut Vec<u8>,
+            out_offsets: &mut Vec<O>,
+        ) where
+            T: OffsetSizeTrait + bytemuck::Pod,
+            I: ArrowNativeType,
+            O: ArrowNativeType,
+        {
+            let offsets = dictionary.offsets.borrow_to_typed_view::<T>();
+            for &index in indices {
+                let index = index.as_usize();
+                let start = offsets[index].as_usize();
+                let end = offsets[index + 1].as_usize();
+                out_data.extend_from_slice(&dictionary.data[start..end]);
+                out_offsets.push(O::usize_as(out_data.len()));
+            }
+        }
+
+        let DataBlock::VariableWidth(dictionary) = self.dictionary.as_ref() else {
+            return Err(Error::internal(
+                "Cannot bridge non-variable-width dictionary values",
+            ));
+        };
+
+        macro_rules! append_indices {
+            ($index:ty) => {{
+                let indices = self.indices_slice::<$index>()?;
+                match (dictionary.bits_per_offset, out_offsets) {
+                    (32, VariableWidthOffsets::U32(offsets)) => {
+                        append::<i32, _, _>(dictionary, &indices, out_data, offsets)
+                    }
+                    (64, VariableWidthOffsets::U64(offsets)) => {
+                        append::<i64, _, _>(dictionary, &indices, out_data, offsets)
+                    }
+                    _ => {
+                        return Err(Error::internal(
+                            "Dictionary page offset width does not match output",
+                        ));
+                    }
+                }
+            }};
+        }
+
+        match self.indices.bits_per_value {
+            8 => append_indices!(u8),
+            16 => append_indices!(u16),
+            32 => append_indices!(u32),
+            64 => append_indices!(u64),
+            width => {
+                return Err(Error::internal(format!(
+                    "Unsupported dictionary index bit width: {width}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_helper<K: ArrowDictionaryKeyType>(self) -> Result<DataBlock> {
+        // Handle empty batch - this can happen when decoding a range that contains
+        // only empty/null lists, or when reading sparse data
+        if self.indices.num_values == 0 {
+            return Ok(DataBlock::AllNull(AllNullDataBlock { num_values: 0 }));
+        }
+
+        let indices = self.indices_slice::<K::Native>()?;
         let indices = indices.as_ref();
 
         if let Some(result) = Self::try_fast_gather(&self.dictionary, indices) {

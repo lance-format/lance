@@ -18,11 +18,18 @@ use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
 use lance_table::transaction::Transaction;
 
 use crate::Table;
-use crate::caches::{ManifestKey, TransactionKey};
+use crate::caches::{IndexMetadataKey, ManifestKey, TransactionKey};
+use crate::manifest::ManifestSections;
 
 struct NewTransactionResult<'a> {
     dataset: BoxFuture<'a, Result<(Table, Option<ManifestLocation>)>>,
     new_transactions: BoxStream<'a, Result<(u64, Arc<Transaction>)>>,
+}
+
+struct LatestSnapshot {
+    manifest: Arc<Manifest>,
+    location: ManifestLocation,
+    private_transaction: Option<Arc<Transaction>>,
 }
 
 #[derive(Clone, Copy)]
@@ -138,11 +145,44 @@ enum TransactionInput {
         manifest: Option<Arc<Manifest>>,
     },
     Verified {
-        manifest: Arc<Manifest>,
-        inline: Option<Arc<Transaction>>,
+        sections: Box<ManifestSections>,
         reader: Box<dyn Reader>,
     },
+    GenerationFallback,
     Storage(Arc<Manifest>),
+}
+
+async fn read_catch_up_manifest(
+    dataset: &Table,
+    location: &ManifestLocation,
+    reader: &dyn Reader,
+    prefetch_indices: bool,
+) -> Result<ManifestSections> {
+    let state = &dataset.state;
+    let sections = Table::load_manifest_from_reader(
+        &state.object_store,
+        location,
+        &state.uri,
+        &state.session,
+        reader,
+        prefetch_indices,
+    )
+    .await?;
+    if sections.manifest.version != location.version
+        || sections.manifest.branch != dataset.manifest.branch
+    {
+        return Err(Error::corrupt_file(
+            location.path.clone(),
+            format!(
+                "expected {:?}@{}, found {:?}@{}",
+                dataset.manifest.branch,
+                location.version,
+                sections.manifest.branch,
+                sections.manifest.version
+            ),
+        ));
+    }
+    Ok(sections)
 }
 
 async fn load_transaction_input(
@@ -179,26 +219,17 @@ async fn load_transaction_input(
                 .object_store
                 .open_with_expected_generation(&location.path, key.size, key.etag)
                 .await?;
-            let manifest = Table::load_manifest_from_reader(
-                &state.object_store,
-                location,
-                &state.uri,
-                is_latest.then_some(state.session.as_ref()),
-                reader.as_ref(),
-            )
-            .await?;
-            Ok::<_, Error>(manifest.map(|(manifest, inline)| (manifest, inline, reader)))
+            let sections =
+                read_catch_up_manifest(dataset, location, reader.as_ref(), is_latest).await?;
+            Ok::<_, Error>((sections, reader))
         };
-        if let Ok(Some((manifest, inline, reader))) = read.await
-            && manifest.version == location.version
-            && manifest.branch == dataset.manifest.branch
-        {
+        if let Ok((sections, reader)) = read.await {
             return Ok(TransactionInput::Verified {
-                manifest: Arc::new(manifest),
-                inline: inline.map(Arc::new),
+                sections: Box::new(sections),
                 reader,
             });
         }
+        return Ok(TransactionInput::GenerationFallback);
     }
     let isolated;
     let session = if matches!(source, TransactionReadSource::SessionCache)
@@ -217,25 +248,32 @@ async fn load_transaction_input(
     )))
 }
 
-async fn read_verified_transaction(
+fn missing_transaction(version: u64) -> Error {
+    Error::internal(format!(
+        "Dataset version {version} does not have a transaction file"
+    ))
+}
+
+async fn read_bound_transaction(
     dataset: &Table,
     location: &ManifestLocation,
-    manifest: &Manifest,
-    inline: Option<Arc<Transaction>>,
+    sections: &mut ManifestSections,
     reader: &dyn Reader,
-) -> Result<Option<Arc<Transaction>>> {
-    if inline.is_some() {
-        return Ok(inline);
+) -> Result<Arc<Transaction>> {
+    if let Some(transaction) = sections.transaction.take() {
+        return Ok(transaction);
     }
+    let manifest = &sections.manifest;
     if let Some(position) = manifest.transaction_section {
         let transaction: pb::Transaction = read_message(reader, position).await?;
-        return Transaction::try_from(transaction).map(|transaction| Some(Arc::new(transaction)));
+        return Transaction::try_from(transaction).map(Arc::new);
     }
     dataset
         .state
         .read_transaction_from_storage(manifest, location)
-        .await
-        .map(|transaction| transaction.map(Arc::new))
+        .await?
+        .map(Arc::new)
+        .ok_or_else(|| missing_transaction(manifest.version))
 }
 
 async fn warm_transaction_cache(
@@ -273,67 +311,103 @@ async fn finish_transaction(
     input: TransactionInput,
     source: TransactionReadSource,
     is_latest: bool,
-) -> Result<(u64, Arc<Transaction>, Option<Arc<Manifest>>)> {
+) -> Result<(u64, Arc<Transaction>, Option<LatestSnapshot>)> {
     let state = &dataset.state;
-    let manifest = match input {
+    let verified = match input {
         TransactionInput::Cached {
             transaction,
             manifest,
-        } => return Ok((location.version, transaction, manifest)),
-        TransactionInput::Verified {
-            manifest,
-            inline,
-            reader,
         } => {
-            if let Ok(Some(transaction)) =
-                read_verified_transaction(dataset, location, &manifest, inline, reader.as_ref())
-                    .await
-            {
-                warm_transaction_cache(dataset, location, location.version, &transaction).await;
-                let manifest = is_latest.then_some(manifest);
-                if let Some(manifest) = &manifest {
-                    let key = ManifestKey {
-                        version: location.version,
-                        e_tag: location.e_tag.as_deref(),
-                    };
-                    state
-                        .metadata_cache
-                        .insert_with_key(&key, manifest.clone())
-                        .await;
-                }
-                cache_catch_up_transaction(
-                    dataset,
-                    location,
-                    transaction.clone(),
-                    manifest.as_ref(),
-                )
-                .await;
-                return Ok((location.version, transaction, manifest));
-            }
-
-            // A later range (the inline transaction) can lose the condition
-            // after the manifest was read. Restart both reads through storage.
-            Arc::new(
-                Table::load_manifest(&state.object_store, location, &state.uri, &state.session)
-                    .await?,
-            )
+            let latest = manifest.map(|manifest| LatestSnapshot {
+                manifest,
+                location: location.clone(),
+                private_transaction: None,
+            });
+            return Ok((location.version, transaction, latest));
         }
-        TransactionInput::Storage(manifest) => manifest,
+        TransactionInput::Verified {
+            mut sections,
+            reader,
+        } => read_bound_transaction(dataset, location, &mut sections, reader.as_ref())
+            .await
+            .ok()
+            .map(|transaction| (*sections, transaction)),
+        TransactionInput::GenerationFallback => None,
+        TransactionInput::Storage(manifest) => {
+            let version = manifest.version;
+            let transaction = state
+                .read_transaction_from_storage(&manifest, location)
+                .await?
+                .map(Arc::new)
+                .ok_or_else(|| missing_transaction(version))?;
+            if matches!(source, TransactionReadSource::SessionCache) {
+                warm_transaction_cache(dataset, location, version, &transaction).await;
+            }
+            let latest = is_latest.then(|| LatestSnapshot {
+                manifest,
+                location: location.clone(),
+                private_transaction: None,
+            });
+            return Ok((version, transaction, latest));
+        }
     };
-    let version = manifest.version;
-    let transaction = state
-        .read_transaction_from_storage(&manifest, location)
-        .await?
-        .ok_or_else(|| {
-            Error::internal(format!(
-                "Dataset version {version} does not have a transaction file"
-            ))
-        })?;
-    let transaction = Arc::new(transaction);
-    if matches!(source, TransactionReadSource::SessionCache) {
-        warm_transaction_cache(dataset, location, version, &transaction).await;
+    let is_verified = verified.is_some();
+    let (sections, transaction, location) = match verified {
+        Some((sections, transaction)) => (sections, transaction, Cow::Borrowed(location)),
+        None => {
+            // A later conditional range can fail even if the manifest tail
+            // matched. Restart both reads from one coherent storage response.
+            let (location, reader) =
+                Table::open_catch_up_snapshot(&state.object_store, location, &state.session)
+                    .await?;
+            let mut sections = read_catch_up_manifest(
+                dataset,
+                &location,
+                reader.as_ref(),
+                is_latest && location.e_tag.is_some(),
+            )
+            .await?;
+            let transaction =
+                read_bound_transaction(dataset, &location, &mut sections, reader.as_ref()).await?;
+            (sections, transaction, Cow::Owned(location))
+        }
+    };
+    let version = sections.manifest.version;
+    if let Some(etag) = location.e_tag.as_deref() {
+        warm_transaction_cache(dataset, &location, version, &transaction).await;
+        if let Some(indices) = sections.indices {
+            let key = IndexMetadataKey {
+                version,
+                store_identity: &state.object_store.store_prefix,
+                e_tag: Some(etag),
+            };
+            state
+                .session
+                .cache_index_metadata(&state.uri, &key, &sections.manifest, indices)
+                .await;
+        }
     }
-    Ok((version, transaction, is_latest.then_some(manifest)))
+    let manifest = is_latest.then(|| Arc::new(sections.manifest));
+    if is_verified {
+        if let Some(manifest) = &manifest {
+            let key = ManifestKey {
+                version,
+                e_tag: location.e_tag.as_deref(),
+            };
+            state
+                .metadata_cache
+                .insert_with_key(&key, manifest.clone())
+                .await;
+        }
+        cache_catch_up_transaction(dataset, &location, transaction.clone(), manifest.as_ref())
+            .await;
+    }
+    let latest = manifest.map(|manifest| LatestSnapshot {
+        manifest,
+        private_transaction: location.e_tag.is_none().then(|| transaction.clone()),
+        location: location.into_owned(),
+    });
+    Ok((version, transaction, latest))
 }
 
 fn load_new_transactions(
@@ -385,10 +459,10 @@ fn load_new_transactions(
         .try_buffer_unordered(stage_parallelism);
     let transactions = manifests
         .map_ok(move |(location, input, latest_tx)| async move {
-            let (version, transaction, manifest) =
+            let (version, transaction, latest) =
                 finish_transaction(dataset, &location, input, source, latest_tx.is_some()).await?;
-            if let (Some(latest_tx), Some(manifest)) = (latest_tx, manifest) {
-                let _ = latest_tx.send((manifest, location));
+            if let (Some(latest_tx), Some(latest)) = (latest_tx, latest) {
+                let _ = latest_tx.send(latest);
             }
             Ok((version, transaction))
         })
@@ -396,10 +470,11 @@ fn load_new_transactions(
 
     let dataset = async move {
         let latest_location = location_rx.await.ok();
-        let latest = if let Ok((latest_manifest, location)) = latest_rx.await {
+        let latest = if let Ok(snapshot) = latest_rx.await {
             // Advancing a retry must preserve the handle's branch incarnation.
             let mut latest = dataset.clone();
-            latest.set_manifest(latest_manifest, location);
+            latest.set_manifest(snapshot.manifest, snapshot.location);
+            latest.state.catch_up_transaction = snapshot.private_transaction;
             latest
         } else {
             // If we didn't get the latest manifest, we can still return the dataset
