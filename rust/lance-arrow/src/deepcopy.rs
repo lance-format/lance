@@ -100,22 +100,25 @@ pub fn deep_copy_array_data_sliced(data: &ArrayData) -> ArrayData {
     copy.freeze()
 }
 
-// Arrow 58.4.2 copies every source mask. An actual null enables destination
-// bitmaps for the whole subtree, but a slice can retain a mask with no nulls.
+// MutableArrayData copies every source mask, even when the slice has no nulls.
 fn needs_null_buffer(data: &ArrayData) -> bool {
     match data.nulls() {
-        Some(nulls) => nulls.null_count() == 0,
+        // Arrow already enables destination bitmaps for this whole subtree.
+        Some(nulls) if nulls.null_count() > 0 => false,
+        Some(_) => true,
         None => data.child_data().iter().any(needs_null_buffer),
     }
 }
 
-// Arrow 58.4.2 applies slice offsets when copying values, but forwards the
+// Arrow applies slice offsets when copying values, but forwards the
 // start index unchanged to the children of structs and sparse unions.
 fn needs_child_alignment(data: &ArrayData) -> bool {
     let children = data.child_data();
     let parent_window = data.offset() != 0
         && match data.data_type() {
             DataType::Struct(_) => children.iter().any(|child| child.len() != data.len()),
+            // Arrow requires sparse children to cover offset + len. A typed
+            // union slice that has already sliced its children has offset zero.
             DataType::Union(_, UnionMode::Sparse) => true,
             _ => false,
         };
@@ -501,6 +504,26 @@ mod tests {
             assert_eq!(id_col.value(i), 10 + i as i32);
             assert_eq!(name_col.value(i), format!("name_{}", 10 + i));
         }
+    }
+
+    #[rstest::rstest]
+    #[case::typed_array(false)]
+    #[case::raw_array_data(true)]
+    fn int32_slice_with_all_valid_mask_keeps_its_values(#[case] raw: bool) {
+        let array = Int32Array::from(vec![None, Some(1), Some(2)]);
+        let copied = if raw {
+            // Slicing the descriptor retains its source mask through the copy.
+            let sliced = array.to_data().slice(1, 2);
+            assert_eq!(sliced.nulls().unwrap().null_count(), 0);
+            arrow_array::make_array(super::deep_copy_array_data_sliced(&sliced))
+        } else {
+            let sliced = array.slice(1, 2);
+            assert_eq!(sliced.nulls().unwrap().null_count(), 0);
+            super::deep_copy_array_sliced(&sliced)
+        };
+
+        assert_eq!(copied.as_ref(), &Int32Array::from(vec![1, 2]));
+        assert_eq!(copied.null_count(), 0);
     }
 
     #[test]
