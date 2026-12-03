@@ -39,7 +39,8 @@ use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::frag_reuse::FragReuseActionInputs;
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
-    CompactedSsTable, MEM_WAL_INDEX_NAME, update_mem_wal_index_compacted_sstables,
+    CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalFragmentProvenance, check_mem_wal_dir_id,
+    record_mem_wal_fragment_provenance, update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::manifest_build::{apply_range_segments, check_blob_nesting};
 use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragments_valid};
@@ -564,6 +565,27 @@ impl<'a> ApplyState<'a> {
     ) -> Result<()> {
         let new_version = self.new_version();
         update_mem_wal_index_compacted_sstables(&mut self.indices, new_version, compacted_sstables)
+    }
+
+    /// Reject the operation unless the table's MemWAL is the incarnation
+    /// `dir_id` names.
+    pub(super) fn check_mem_wal_dir_id(&self, dir_id: &str) -> Result<()> {
+        check_mem_wal_dir_id(&self.indices, dir_id)
+    }
+
+    /// Record `provenance` against the table's MemWAL index, judged against
+    /// the fragments and indices as the operation has left them so far.
+    pub(super) fn record_mem_wal_fragment_provenance(
+        &mut self,
+        provenance: MemWalFragmentProvenance,
+    ) -> Result<()> {
+        let new_version = self.new_version();
+        let live = self
+            .fragments
+            .iter()
+            .filter_map(|fragment| u32::try_from(fragment.id).ok())
+            .collect();
+        record_mem_wal_fragment_provenance(&mut self.indices, new_version, provenance, &live)
     }
 
     /// Where the segment `uuid` lives, checking on the way that it really

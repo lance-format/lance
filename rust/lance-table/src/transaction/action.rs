@@ -141,7 +141,7 @@ pub use row_selection::{RowSelection, SelectedRows};
 pub use set_deletion_file::SetDeletionFile;
 pub use tombstone_field_data::TombstoneFieldData;
 pub use trim_frag_reuse::TrimFragReuse;
-pub use update_compacted_sstables::UpdateCompactedSsTables;
+pub use update_compacted_sstables::{SsTableSource, UpdateCompactedSsTables};
 
 use apply::ApplyState;
 use lance_core::deepsize::DeepSizeOf;

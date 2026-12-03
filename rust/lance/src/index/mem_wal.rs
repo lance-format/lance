@@ -1614,65 +1614,127 @@ mod tests {
         );
     }
 
-    /// A provenance-carrying compaction tags exactly the fragments it creates,
-    /// and a later one drops entries whose fragments every index now covers.
+    /// A compaction's merge-insert staged, restated as actions and committed
+    /// together with its MemWAL bookkeeping.
+    async fn compact_as_actions(
+        dataset: crate::Dataset,
+        dir_id: &str,
+        shard: Uuid,
+        ids: Vec<i32>,
+        generation: u64,
+    ) -> crate::Result<(crate::Dataset, Vec<u32>)> {
+        use lance_table::transaction::action::{
+            Action, CompositeOperation, SsTableSource, UpdateCompactedSsTables, UserStep,
+        };
+        use lance_table::transaction::lower_update;
+
+        let before: std::collections::HashSet<u64> =
+            dataset.fragments().iter().map(|f| f.id).collect();
+        let dataset = Arc::new(dataset);
+        let values: Vec<i32> = ids.iter().map(|id| id * 100).collect();
+        let source = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, true),
+                Field::new("value", DataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Int32Array::from(values)),
+            ],
+        )
+        .unwrap();
+        let staged = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .try_build()
+            .unwrap()
+            .execute_uncommitted_batches(vec![source])
+            .await
+            .unwrap();
+        let lowered = lower_update(&staged.transaction.operation, dataset.manifest())?;
+        let mut actions = lowered.actions;
+        actions.push(Action::UpdateCompactedSsTables(UpdateCompactedSsTables {
+            compacted_sstables: vec![CompactedSsTable::new(shard, generation)],
+            mem_wal_dir_id: Some(dir_id.to_string()),
+            sstable_source: Some(SsTableSource {
+                shard_id: shard,
+                min_generation: generation,
+                min_sstable_path: format!("abc_gen_{generation}"),
+                max_generation: generation,
+                fragments: lowered.new_fragments,
+            }),
+        }));
+        let transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "compact", actions,
+            )])),
+            None,
+        );
+        let merged = CommitBuilder::new(dataset)
+            .with_experimental_composite_operations(true)
+            .execute(transaction)
+            .await?;
+        let created = merged
+            .fragments()
+            .iter()
+            .filter(|f| !before.contains(&f.id))
+            .map(|f| f.id as u32)
+            .collect();
+        Ok((merged, created))
+    }
+
+    async fn id_value_dataset(params: Option<WriteParams>) -> crate::Dataset {
+        let initial = record_batch!(
+            ("id", Int32, [1, 2, 3, 4]),
+            ("value", Int32, [10, 20, 30, 40])
+        )
+        .unwrap();
+        let params = params.unwrap_or_default();
+        InsertBuilder::new("memory://")
+            .with_params(&params)
+            .execute(vec![initial])
+            .await
+            .unwrap()
+    }
+
+    async fn rows(dataset: &crate::Dataset) -> Vec<(i32, i32)> {
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let values = batch["value"].as_primitive::<Int32Type>();
+        let mut rows: Vec<(i32, i32)> = (0..batch.num_rows())
+            .map(|i| (ids.value(i), values.value(i)))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// The restated merge writes what the merge-insert would have, records the
+    /// compaction's progress, and tags exactly the fragments it created. A
+    /// later compaction drops an entry once every index covers its fragments.
     #[tokio::test]
-    async fn test_merge_insert_records_fragment_provenance() {
+    async fn test_compaction_as_actions_records_fragment_provenance() {
         use lance_index::IndexType;
         use lance_index::scalar::ScalarIndexParams;
 
-        let initial = record_batch!(("id", Int32, [1, 2, 3, 4]), ("value", Int32, [10, 20, 30, 40]))
-            .unwrap();
-        let dataset = InsertBuilder::new("memory://")
-            .execute(vec![initial])
-            .await
-            .unwrap();
-        let mut dataset = enable(dataset, DIR_A).await;
+        let dataset = enable(id_value_dataset(None).await, DIR_A).await;
         let shard = Uuid::new_v4();
 
-        let merge = |dataset: crate::Dataset, ids: Vec<i32>, generation: u64| async move {
-            let before: std::collections::HashSet<u64> = dataset.fragments().iter().map(|f| f.id).collect();
-            let dataset = Arc::new(dataset);
-            let values: Vec<i32> = ids.iter().map(|id| id * 100).collect();
-            let source = RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Int32, true),
-                    Field::new("value", DataType::Int32, true),
-                ])),
-                vec![
-                    Arc::new(Int32Array::from(ids)),
-                    Arc::new(Int32Array::from(values)),
-                ],
-            )
-            .unwrap();
-            let uncommitted = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".into()])
-                .unwrap()
-                .when_matched(WhenMatched::UpdateAll)
-                .when_not_matched(WhenNotMatched::InsertAll)
-                .mark_sstables_as_compacted(DIR_A, vec![CompactedSsTable::new(shard, generation)])
-                .record_mem_wal_provenance(shard, generation, format!("abc_gen_{generation}"), generation)
-                .try_build()
-                .unwrap()
-                .execute_uncommitted_batches(vec![source])
-                .await
-                .unwrap();
-            let merged = CommitBuilder::new(dataset)
-                .execute(uncommitted.transaction)
-                .await
-                .unwrap();
-            let created: Vec<u32> = merged
-                .fragments()
-                .iter()
-                .filter(|f| !before.contains(&f.id))
-                .map(|f| f.id as u32)
-                .collect();
-            (merged, created)
-        };
-
         // Updates id 1 and inserts id 9: both land in the new fragments only.
-        let (merged, created) = merge(dataset, vec![1, 9], 1).await;
+        let (merged, created) = compact_as_actions(dataset, DIR_A, shard, vec![1, 9], 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&merged).await,
+            vec![(1, 100), (2, 20), (3, 30), (4, 40), (9, 900)]
+        );
         assert!(!created.is_empty());
         let details = merged.mem_wal_index_details().await.unwrap().unwrap();
+        assert_eq!(
+            details.compacted_sstables,
+            vec![CompactedSsTable::new(shard, 1)]
+        );
         assert_eq!(details.fragment_provenance.len(), 1);
         let entry = &details.fragment_provenance[0];
         assert_eq!(entry.shard_id, shard);
@@ -1680,18 +1742,56 @@ mod tests {
         assert_eq!(entry.min_sstable_path, "abc_gen_1");
         assert_eq!(entry.fragment_ids, created);
 
-        // Index everything, then compact again: the first entry can no longer
-        // spare a reader any work and is dropped.
-        dataset = merged;
+        let mut dataset = merged;
         dataset
-            .create_index(&["value"], IndexType::Scalar, None, &ScalarIndexParams::default(), true)
+            .create_index(
+                &["value"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
             .await
             .unwrap();
-        let (merged, created) = merge(dataset, vec![10], 2).await;
+        let (merged, created) = compact_as_actions(dataset, DIR_A, shard, vec![10], 2)
+            .await
+            .unwrap();
         let details = merged.mem_wal_index_details().await.unwrap().unwrap();
         assert_eq!(details.fragment_provenance.len(), 1);
         assert_eq!(details.fragment_provenance[0].min_generation, 2);
         assert_eq!(details.fragment_provenance[0].fragment_ids, created);
+    }
+
+    /// A compaction built for a MemWAL that has since been replaced cannot
+    /// commit, as with an Update naming `mem_wal_dir_id`.
+    #[tokio::test]
+    async fn test_compaction_as_actions_rejects_a_replaced_mem_wal() {
+        let dataset = enable(id_value_dataset(None).await, DIR_A).await;
+        let error = compact_as_actions(dataset, DIR_B, Uuid::new_v4(), vec![1], 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::Error::StaleMemWal { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// Moved rows keep their created_at version through manifest-build logic
+    /// no action expresses yet, so a table with stable row ids is refused.
+    #[tokio::test]
+    async fn test_compaction_as_actions_refuses_stable_row_ids() {
+        let params = WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        };
+        let dataset = enable(id_value_dataset(Some(params)).await, DIR_A).await;
+        let error = compact_as_actions(dataset, DIR_A, Uuid::new_v4(), vec![1], 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::Error::NotSupported { .. }),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

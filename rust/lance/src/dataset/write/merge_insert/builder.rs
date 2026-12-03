@@ -103,7 +103,6 @@ impl MergeInsertBuilder {
                 retry_timeout: Duration::from_secs(30),
                 compacted_sstables: Vec::new(),
                 mem_wal_dir_id: None,
-                mem_wal_provenance: None,
                 skip_auto_cleanup: false,
                 use_index: true,
                 write_mode: MergeInsertWriteMode::default(),
@@ -268,30 +267,6 @@ impl MergeInsertBuilder {
     ) -> &mut Self {
         self.params.mem_wal_dir_id = Some(dir_id.into());
         self.params.compacted_sstables.extend(sstables);
-        self
-    }
-
-    /// Record that every source row comes from the MemWAL SSTables
-    /// `min_generation..=max_generation` of `shard_id`, so a reader may skip the
-    /// fragments this commit creates while the MemWAL still serves that range.
-    ///
-    /// `min_sstable_path` is the oldest SSTable's directory name. Takes effect
-    /// only alongside [`Self::mark_sstables_as_compacted`] and a full-row upsert.
-    pub fn record_mem_wal_provenance(
-        &mut self,
-        shard_id: uuid::Uuid,
-        min_generation: u64,
-        min_sstable_path: impl Into<String>,
-        max_generation: u64,
-    ) -> &mut Self {
-        self.params.mem_wal_provenance =
-            Some(lance_table::system_index::mem_wal::MemWalFragmentProvenance {
-                shard_id,
-                min_generation,
-                min_sstable_path: min_sstable_path.into(),
-                max_generation,
-                fragment_ids: Vec::new(),
-            });
         self
     }
 

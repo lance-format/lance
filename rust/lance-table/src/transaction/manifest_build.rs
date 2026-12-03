@@ -46,10 +46,8 @@ use crate::system_index::frag_reuse::metadata::{is_tagged, validate_flags};
 use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index_entry};
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
-    CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, MEM_WAL_PROVENANCE_PROPERTY,
-    MemWalFragmentProvenance, check_mem_wal_dir_id, load_mem_wal_index_details,
-    new_mem_wal_index_meta, record_mem_wal_fragment_provenance,
-    update_mem_wal_index_compacted_sstables,
+    CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, check_mem_wal_dir_id,
+    load_mem_wal_index_details, new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
@@ -1325,36 +1323,6 @@ impl Transaction {
                         &mut final_indices,
                         new_version,
                         compacted_sstables.clone(),
-                    )?;
-                }
-                // Only a full-row rewrite writes nothing but source rows into
-                // its new fragments; any other shape is left untagged.
-                if mem_wal_dir_id.is_some()
-                    && matches!(update_mode, Some(RewriteRows))
-                    && let Some(source) = self
-                        .transaction_properties
-                        .as_ref()
-                        .and_then(|props| props.get(MEM_WAL_PROVENANCE_PROPERTY))
-                {
-                    let mut provenance: MemWalFragmentProvenance =
-                        serde_json::from_str(source).map_err(|e| {
-                            Error::invalid_input(format!(
-                                "malformed {MEM_WAL_PROVENANCE_PROPERTY}: {e}"
-                            ))
-                        })?;
-                    provenance.fragment_ids = target_ids
-                        .iter()
-                        .filter_map(|id| u32::try_from(*id).ok())
-                        .collect();
-                    let live: HashSet<u32> = final_fragments
-                        .iter()
-                        .filter_map(|f| u32::try_from(f.id).ok())
-                        .collect();
-                    record_mem_wal_fragment_provenance(
-                        &mut final_indices,
-                        new_version,
-                        provenance,
-                        &live,
                     )?;
                 }
             }

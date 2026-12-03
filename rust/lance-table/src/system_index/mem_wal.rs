@@ -482,11 +482,9 @@ impl TryFrom<pb::MemWalFragmentProvenance> for MemWalFragmentProvenance {
     type Error = Error;
 
     fn try_from(p: pb::MemWalFragmentProvenance) -> lance_core::Result<Self> {
-        let shard_id = p
-            .shard_id
-            .as_ref()
-            .map(Uuid::try_from)
-            .ok_or_else(|| Error::invalid_input("Missing shard_id in MemWalFragmentProvenance"))??;
+        let shard_id = p.shard_id.as_ref().map(Uuid::try_from).ok_or_else(|| {
+            Error::invalid_input("Missing shard_id in MemWalFragmentProvenance")
+        })??;
         Ok(Self {
             shard_id,
             min_generation: p.min_generation,
@@ -496,11 +494,6 @@ impl TryFrom<pb::MemWalFragmentProvenance> for MemWalFragmentProvenance {
         })
     }
 }
-
-/// Transaction property a MemWAL compaction's merge-insert sets to its source
-/// SSTable range, JSON-encoded [`MemWalFragmentProvenance`] with no fragment
-/// ids. The commit fills them in with the fragments it creates.
-pub const MEM_WAL_PROVENANCE_PROPERTY: &str = "lance.mem_wal.fragment_provenance";
 
 /// Index details for MemWAL Index, stored in IndexMetadata.index_details.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf)]
@@ -751,14 +744,20 @@ pub fn record_mem_wal_fragment_provenance(
     provenance: MemWalFragmentProvenance,
     live_fragments: &HashSet<u32>,
 ) -> Result<()> {
-    let Some(pos) = indices.iter().position(|idx| idx.name == MEM_WAL_INDEX_NAME) else {
+    let Some(pos) = indices
+        .iter()
+        .position(|idx| idx.name == MEM_WAL_INDEX_NAME)
+    else {
         return Ok(());
     };
     let mut details = load_mem_wal_index_details(indices[pos].clone())?;
 
     // Coverage per index name: the union of its segments' bitmaps.
     let mut coverage: HashMap<&str, roaring::RoaringBitmap> = HashMap::new();
-    for idx in indices.iter().filter(|idx| !crate::system_index::is_system_index(idx)) {
+    for idx in indices
+        .iter()
+        .filter(|idx| !crate::system_index::is_system_index(idx))
+    {
         let entry = coverage.entry(idx.name.as_str()).or_default();
         if let Some(bitmap) = idx.fragment_bitmap.as_ref() {
             *entry |= bitmap;

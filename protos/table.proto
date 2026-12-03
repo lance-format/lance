@@ -887,8 +887,9 @@ message MemWalIndexDetails {
 // The SSTable range one compaction commit folded into `fragment_ids`.
 message MemWalFragmentProvenance {
   UUID shard_id = 1;
-  // Oldest generation in the source range, and its SSTable directory name
-  // (`{random_hash}_gen_{generation}`), which pins one MemWAL incarnation.
+  /* Oldest generation in the source range, and its SSTable directory name
+   * (`{random_hash}_gen_{generation}`), which pins one MemWAL incarnation.
+   */
   uint64 min_generation = 2;
   string min_sstable_path = 3;
   // Newest generation in the source range.
