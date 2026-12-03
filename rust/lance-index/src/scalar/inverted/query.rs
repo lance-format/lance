@@ -362,6 +362,8 @@ pub struct MatchQuery {
     /// One budget is shared across all query positions and every selected
     /// physical segment and partition. Sibling Match leaves, including fields
     /// of a MultiMatch query, have independent budgets. Defaults to 50.
+    /// Multi-group AND shares slots in rounds across required groups, preferring
+    /// their present exact terms. A cap below the group count cannot match.
     #[serde(default = "MatchQuery::default_max_expansions")]
     pub max_expansions: usize,
 
