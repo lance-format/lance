@@ -6556,6 +6556,67 @@ def test_write_dataset_arrow_pycapsule_stream_without_from_stream(tmp_path: Path
     assert source.requested_schemas == []
 
 
+def _int32_ids():
+    return pa.record_batch([pa.array([1, 2], pa.int32())], names=["id"])
+
+
+_ARROW_WRITE_SOURCES = {
+    "table": lambda: pa.Table.from_batches([_int32_ids()]),
+    "record_batch": _int32_ids,
+    "reader": lambda: pa.RecordBatchReader.from_batches(
+        _int32_ids().schema, [_int32_ids()]
+    ),
+    "arrow_dataset": lambda: pa_ds.dataset(pa.Table.from_batches([_int32_ids()])),
+    "arrow_scanner": lambda: pa_ds.Scanner.from_batches(
+        iter([_int32_ids()]), schema=_int32_ids().schema
+    ),
+    "pycapsule_ignoring_request": lambda: _IgnoresRequestedSchema(
+        pa.Table.from_batches([_int32_ids()])
+    ),
+}
+
+
+class _IgnoresRequestedSchema(_ArrowStream):
+    """A producer may ignore the requested schema in the PyCapsule protocol."""
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        return super().__arrow_c_stream__(None)
+
+
+@pytest.mark.parametrize("source_kind", list(_ARROW_WRITE_SOURCES))
+def test_write_dataset_casts_arrow_input_to_schema(tmp_path: Path, source_kind: str):
+    from lance.types import _coerce_source
+
+    schema = pa.schema([pa.field("id", pa.int64())], metadata={"k": "v"})
+    make = _ARROW_WRITE_SOURCES[source_kind]
+
+    source = _coerce_source(make(), schema)
+    assert source.schema.equals(schema, check_metadata=True)
+    assert source.mode == _coerce_source(make()).mode
+
+    dataset = lance.write_dataset(make(), tmp_path, schema=schema)
+    assert dataset.schema.field("id").type == pa.int64()
+    assert dataset.to_table()["id"].to_pylist() == [1, 2]
+
+    # As for iterators of batches, values that don't fit the schema raise.
+    with pytest.raises(OSError, match="does not match the expected schema"):
+        lance.write_dataset(
+            make(),
+            tmp_path / "bad",
+            schema=pa.schema([pa.field("id", pa.decimal128(2, 2))]),
+        )
+
+
+def test_write_dataset_casts_empty_batch_to_schema(tmp_path: Path):
+    batches = [
+        pa.record_batch({"i": pa.array(rows, type=pa.int32())}) for rows in ([], [2])
+    ]
+    reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+    ds = lance.write_dataset(reader, tmp_path, schema=pa.schema([("i", pa.int64())]))
+    assert ds.schema.field("i").type == pa.int64()
+    assert ds.to_table().to_pylist() == [{"i": 2}]
+
+
 @pytest.mark.parametrize(
     "source_kind",
     [
