@@ -19,11 +19,11 @@ name = "lance"
 crate-type = ["cdylib"]
 
 [dependencies]
-arrow = { version = "58.0.0", features = ["pyarrow"] }
-arrow-array = "58.0.0"
-arrow-cast = "58.0.0"
-arrow-data = "58.0.0"
-arrow-schema = "58.0.0"
+arrow = { version = "58.4.2", features = ["pyarrow"] }
+arrow-array = "58.4.2"
+arrow-cast = "58.4.2"
+arrow-data = "58.4.2"
+arrow-schema = "58.4.2"
 object_store = "0.14.2"
 url = "2.5.7"
 datafusion = { version = "54.0.0", default-features = false }

@@ -89,6 +89,10 @@ ignore = [
     { id = "RUSTSEC-2026-0381", reason = "fixed `webpki-roots` 1.0.10 is under 48 hours old, cannot upgrade due to our release age policy; 0.26.11 comes from hf-hub 0.4 in examples and only re-exports 1.x" },
     { id = "RUSTSEC-2026-0382", reason = "fixed `rustls-webpki` 0.103.16 is under 48 hours old, cannot upgrade due to our release age policy" },
     { id = "RUSTSEC-2026-0403", reason = "expires 2026-11-03: fixed in `zstd-safe` 8.2.0, which requires `zstd` 0.14; `arrow-ipc` 58 only accepts `zstd` 0.13, and both Lance and Arrow use bulk decompression rather than the affected `DCtx::decompress_stream`, so ignore until an Arrow 60 and DataFusion upgrade" },
+    { id = "RUSTSEC-2026-0441", reason = "No patched release of the archived `pin-utils` crate is available. The AWS Smithy crates depend on it." },
+    { id = "RUSTSEC-2026-0543", reason = "Arrow 58 depends on the unmaintained `chrono` crate. No patched release is available." },
+    { id = "RUSTSEC-2026-0555", reason = "Arrow 58 depends on the unmaintained `chrono-tz` crate. No patched release is available." },
+    { id = "RUSTSEC-2026-0542", reason = "Lance and `object_store` depend on the unmaintained `humantime` crate. No patched release is available." },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
