@@ -13,6 +13,7 @@ use lance_io::object_store::ObjectStoreParams;
 use uuid::Uuid;
 
 use super::backpressure::BackpressureController;
+use crate::dataset::mem_wal::WalCompression;
 use crate::dataset::mem_wal::index::{MemIndexPlugin, MemIndexRegistry};
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
@@ -59,6 +60,11 @@ pub struct ShardWriterConfig {
     /// and prevents accumulating too much data before flushing to object storage.
     /// Default: 100ms
     pub max_wal_flush_interval: Option<Duration>,
+
+    /// Compression for WAL entry bodies. Saves object-store bytes and upload
+    /// time when rows compress well, at the cost of CPU on write and replay.
+    /// Default: `None` (uncompressed).
+    pub wal_compression: Option<WalCompression>,
 
     /// Times a failed WAL PUT is retried (same position, exponential backoff)
     /// before the writer self-fences. On exhaustion the writer is poisoned
@@ -239,6 +245,7 @@ impl Default for ShardWriterConfig {
             durable_write: true,
             max_wal_buffer_size: 10 * 1024 * 1024, // 10MB
             max_wal_flush_interval: Some(Duration::from_millis(100)), // 100ms
+            wal_compression: None,
             max_wal_persist_retries: 3,
             wal_persist_retry_base_delay: Duration::from_millis(50),
             max_memtable_size: 256 * 1024 * 1024, // 256MB
@@ -292,6 +299,12 @@ impl ShardWriterConfig {
     /// Set maximum flush interval.
     pub fn with_max_wal_flush_interval(mut self, interval: Duration) -> Self {
         self.max_wal_flush_interval = Some(interval);
+        self
+    }
+
+    /// Set the compression for WAL entry bodies.
+    pub fn with_wal_compression(mut self, compression: Option<WalCompression>) -> Self {
+        self.wal_compression = compression;
         self
     }
 

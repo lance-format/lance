@@ -16,8 +16,9 @@ use std::time::Instant;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use arrow_ipc::CompressionType;
 use arrow_ipc::reader::StreamReader;
-use arrow_ipc::writer::StreamWriter;
+use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_schema::Schema as ArrowSchema;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -1146,6 +1147,44 @@ pub struct WalReadEntry {
     pub batches: Vec<RecordBatch>,
 }
 
+/// Compression applied to WAL entry bodies.
+///
+/// Entries are Arrow IPC streams, so any reader decodes compressed and
+/// uncompressed entries alike; a shard may mix both across positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalCompression {
+    /// Zstandard, applied per buffer by the Arrow IPC writer.
+    Zstd,
+}
+
+impl WalCompression {
+    /// Name used in configuration and recorded writer defaults.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+        }
+    }
+
+    fn ipc_codec(self) -> CompressionType {
+        match self {
+            Self::Zstd => CompressionType::ZSTD,
+        }
+    }
+}
+
+impl std::str::FromStr for WalCompression {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "zstd" => Ok(Self::Zstd),
+            other => Err(Error::invalid_input(format!(
+                "unknown WAL compression '{other}'; expected 'zstd'"
+            ))),
+        }
+    }
+}
+
 /// WAL appender for a single MemWAL shard with epoch fencing.
 ///
 /// Writes Arrow IPC entries atomically using put-if-not-exists. On conflict,
@@ -1165,6 +1204,8 @@ pub struct WalAppender {
     next_entry_position_hint: AtomicU64,
     /// Retry budget for transient persistence failures before self-fencing.
     retry: WalRetryConfig,
+    /// Codec for entry bodies; `None` writes them uncompressed.
+    compression: Option<WalCompression>,
 }
 
 impl WalAppender {
@@ -1231,7 +1272,14 @@ impl WalAppender {
             next_entry_position: Mutex::new(None),
             next_entry_position_hint: AtomicU64::new(next_entry_position_hint_seed),
             retry,
+            compression: None,
         }
+    }
+
+    /// Compress entry bodies written by this appender.
+    pub(crate) fn with_compression(mut self, compression: Option<WalCompression>) -> Self {
+        self.compression = compression;
+        self
     }
 
     /// Shard id.
@@ -1287,6 +1335,7 @@ impl WalAppender {
             self.writer_epoch,
             target,
             generation,
+            self.compression,
         )?);
         let wal_bytes = wal_data.len();
         let num_batches = batches.len();
@@ -1644,6 +1693,7 @@ fn serialize_appender_batches(
     writer_epoch: u64,
     target: Option<&MemTableDataTarget>,
     generation: Option<u64>,
+    compression: Option<WalCompression>,
 ) -> Result<Vec<u8>> {
     let schema = batches[0].schema();
     let mut metadata = schema.metadata().clone();
@@ -1681,9 +1731,12 @@ fn serialize_appender_batches(
         schema.fields().to_vec(),
         metadata,
     ));
+    let options = IpcWriteOptions::default()
+        .try_with_compression(compression.map(WalCompression::ipc_codec))
+        .map_err(|e| Error::io(format!("invalid WAL compression: {}", e)))?;
     let mut buffer = Vec::new();
     {
-        let mut writer = StreamWriter::try_new(&mut buffer, &ipc_schema)
+        let mut writer = StreamWriter::try_new_with_options(&mut buffer, &ipc_schema, options)
             .map_err(|e| Error::io(format!("failed to create Arrow IPC stream writer: {}", e)))?;
         for batch in batches {
             writer.write(batch).map_err(|e| {
@@ -3088,7 +3141,7 @@ mod tests {
         let batch = create_test_batch(&schema, 1);
 
         let bytes =
-            serialize_appender_batches(std::slice::from_ref(&batch), 7, None, None).unwrap();
+            serialize_appender_batches(std::slice::from_ref(&batch), 7, None, None, None).unwrap();
         let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
         assert_eq!(decoded.generation, None, "the batch cannot supply one");
         assert_eq!(decoded.writer_epoch, 7, "nor speak for the writer's epoch");
@@ -3099,8 +3152,46 @@ mod tests {
             "nor pass itself off as a fence sentinel, which carries no batches"
         );
 
-        let bytes = serialize_appender_batches(&[batch], 7, None, Some(4)).unwrap();
+        let bytes = serialize_appender_batches(&[batch], 7, None, Some(4), None).unwrap();
         let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
         assert_eq!(decoded.generation, Some(4));
+    }
+
+    /// Compressed entries decode to the same batches, and an all-zero vector
+    /// column (like an unpopulated embedding) shrinks to a small fraction.
+    #[test]
+    fn compressed_entries_round_trip_and_shrink() {
+        let dim = 384;
+        let rows = 1_000;
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("vector", DataType::FixedSizeList(item.clone(), dim), true),
+        ]));
+        let ids = arrow_array::Int64Array::from_iter_values(0..rows as i64);
+        let zeros = arrow_array::Float32Array::from(vec![0.0_f32; rows * dim as usize]);
+        let vectors = arrow_array::FixedSizeListArray::new(item, dim, Arc::new(zeros), None);
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(vectors)]).unwrap();
+
+        let plain =
+            serialize_appender_batches(std::slice::from_ref(&batch), 3, None, None, None).unwrap();
+        let zstd = serialize_appender_batches(
+            std::slice::from_ref(&batch),
+            3,
+            None,
+            None,
+            Some(WalCompression::Zstd),
+        )
+        .unwrap();
+        assert!(
+            zstd.len() * 10 < plain.len(),
+            "zstd entry {} B should be far below the plain entry {} B",
+            zstd.len(),
+            plain.len()
+        );
+
+        let decoded = deserialize_appender_batches(Bytes::from(zstd)).unwrap();
+        assert_eq!(decoded.writer_epoch, 3);
+        assert_eq!(decoded.batches, vec![batch]);
     }
 }

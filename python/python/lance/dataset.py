@@ -6128,6 +6128,7 @@ class LanceDataset(pa.dataset.Dataset):
         durable_write: Optional[bool] = None,
         max_wal_buffer_size: Optional[int] = None,
         max_wal_flush_interval_ms: Optional[int] = None,
+        wal_compression: Optional[str] = None,
         max_memtable_size: Optional[int] = None,
         max_memtable_rows: Optional[int] = None,
         max_memtable_batches: Optional[int] = None,
@@ -6197,6 +6198,7 @@ class LanceDataset(pa.dataset.Dataset):
             durable_write=durable_write,
             max_wal_buffer_size=max_wal_buffer_size,
             max_wal_flush_interval_ms=max_wal_flush_interval_ms,
+            wal_compression=wal_compression,
             max_memtable_size=max_memtable_size,
             max_memtable_rows=max_memtable_rows,
             max_memtable_batches=max_memtable_batches,
@@ -6228,6 +6230,7 @@ class LanceDataset(pa.dataset.Dataset):
         durable_write: Optional[bool] = None,
         max_wal_buffer_size: Optional[int] = None,
         max_wal_flush_interval_ms: Optional[int] = None,
+        wal_compression: Optional[str] = None,
         max_memtable_size: Optional[int] = None,
         max_memtable_rows: Optional[int] = None,
         max_memtable_batches: Optional[int] = None,
@@ -6254,6 +6257,8 @@ class LanceDataset(pa.dataset.Dataset):
             Maximum WAL buffer size in bytes (default: 10 MB).
         max_wal_flush_interval_ms : int, optional
             Maximum WAL flush interval in milliseconds (default: 100).
+        wal_compression : str, optional
+            Compress WAL entries; ``"zstd"`` is the only codec (default: none).
         max_memtable_size : int, optional
             Maximum MemTable size in bytes (default: 256 MB).
         max_memtable_rows : int, optional
@@ -6313,6 +6318,7 @@ class LanceDataset(pa.dataset.Dataset):
                 ("durable_write", durable_write),
                 ("max_wal_buffer_size", max_wal_buffer_size),
                 ("max_wal_flush_interval_ms", max_wal_flush_interval_ms),
+                ("wal_compression", wal_compression),
                 ("max_memtable_size", max_memtable_size),
                 ("max_memtable_rows", max_memtable_rows),
                 ("max_memtable_batches", max_memtable_batches),

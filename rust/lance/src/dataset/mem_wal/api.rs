@@ -557,6 +557,12 @@ fn writer_config_to_defaults(config: &ShardWriterConfig) -> HashMap<String, Stri
             interval.as_millis().to_string(),
         );
     }
+    if let Some(compression) = config.wal_compression {
+        defaults.insert(
+            "wal_compression".to_string(),
+            compression.as_str().to_string(),
+        );
+    }
     if let Some(interval) = config.stats_log_interval {
         defaults.insert(
             "stats_log_interval_ms".to_string(),
