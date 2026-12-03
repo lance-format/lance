@@ -1246,7 +1246,7 @@ async fn write_integer_fsl_file(batch: &RecordBatch, params: CompressionParams) 
         .open(&fs.tmp_path)
         .await
         .unwrap()
-        .get_range(0..summary.size_bytes as usize)
+        .get_range_u64(0..summary.size_bytes)
         .await
         .unwrap()
         .to_vec()

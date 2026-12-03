@@ -113,7 +113,7 @@ impl Table {
         } else {
             storage_reader = if let Some(size) = manifest_location.size {
                 object_store
-                    .open_with_size(&manifest_location.path, size as usize)
+                    .open_with_size_u64(&manifest_location.path, size)
                     .await
             } else {
                 object_store.open(&manifest_location.path).await
@@ -125,7 +125,7 @@ impl Table {
             storage_reader.as_ref()
         };
 
-        let manifest_size = object_reader.size().await.map_err(|err| match err {
+        let manifest_size = object_reader.size_u64().await.map_err(|err| match err {
             object_store::Error::NotFound { path, source } => {
                 Error::dataset_not_found(path, source)
             }
@@ -133,6 +133,9 @@ impl Table {
                 "failed to read manifest {}: {}",
                 manifest_location.path, err
             )),
+        })?;
+        let manifest_size = usize::try_from(manifest_size).map_err(|_| {
+            Error::invalid_input(format!("manifest size {manifest_size} exceeds usize::MAX"))
         })?;
         if manifest_size < 16 {
             if manifest_location.size.is_some() {
@@ -685,7 +688,7 @@ impl TableState {
             let reader = match manifest_location.size {
                 Some(size) => {
                     self.object_store
-                        .open_with_size(&manifest_location.path, size as usize)
+                        .open_with_size_u64(&manifest_location.path, size)
                         .await?
                 }
                 None => self.object_store.open(&manifest_location.path).await?,
