@@ -502,18 +502,20 @@ impl InlineBitpacking {
         }
     }
 
-    /// Decode the consecutive segments of an unstable 2.3 fixed-size-list leaf.
+    /// Select items from the consecutive segments of an unstable 2.3 FSL leaf.
+    /// The list decoder validates the requested range before calling this method.
     #[cfg(feature = "bitpacking")]
-    pub(crate) fn decompress_fsl_leaf(
+    pub(crate) fn decompress_fsl_leaf_range(
         &self,
         data: LanceBuffer,
         num_values: u64,
+        range: Range<u64>,
     ) -> Result<DataBlock> {
         match self.uncompressed_bit_width {
-            8 => Self::unchunk_segments::<u8>(&data, num_values),
-            16 => Self::unchunk_segments::<u16>(&data, num_values),
-            32 => Self::unchunk_segments::<u32>(&data, num_values),
-            64 => Self::unchunk_segments::<u64>(&data, num_values),
+            8 => Self::unchunk_segments::<u8>(&data, num_values, range),
+            16 => Self::unchunk_segments::<u16>(&data, num_values, range),
+            32 => Self::unchunk_segments::<u32>(&data, num_values, range),
+            64 => Self::unchunk_segments::<u64>(&data, num_values, range),
             bits => Err(Error::invalid_input(format!(
                 "Invalid FSL inline bitpacking width {bits}"
             ))),
@@ -524,6 +526,7 @@ impl InlineBitpacking {
     fn unchunk_segments<T: ArrowNativeType + BitPackingUninit + Pod>(
         mut data: &[u8],
         num_values: u64,
+        range: Range<u64>,
     ) -> Result<DataBlock> {
         const BYTES_PER_PACKED_BIT: usize = ELEMS_PER_CHUNK as usize / 8;
         let word_bytes = std::mem::size_of::<T>();
@@ -537,10 +540,9 @@ impl InlineBitpacking {
                 ),
             ));
         }
-        let capacity = num_segments.checked_mul(ELEMS_PER_CHUNK).ok_or_else(|| {
-            Error::invalid_input("FSL inline bitpacking decoded value count overflows")
-        })?;
-        let mut decoded = try_vec_with_capacity::<T>(capacity, "FSL inline bitpacking output")?;
+        let selected = range.end - range.start;
+        let mut decoded = try_vec_with_capacity::<T>(selected, "FSL inline bitpacking output")?;
+        let mut scratch = Vec::new();
         for segment in 0..num_segments {
             let header = data.get(..word_bytes).ok_or_else(|| {
                 Error::corrupt_file_named(
@@ -570,14 +572,33 @@ impl InlineBitpacking {
                     ),
                 )
             })?;
-            let packed = &frame[word_bytes..];
-            if let Ok(words) = bytemuck::try_cast_slice::<u8, T>(packed) {
-                Self::unpack_chunk_into(width, words, &mut decoded);
-            } else {
-                let words = bytemuck::pod_collect_to_vec::<u8, T>(packed);
-                Self::unpack_chunk_into(width, &words, &mut decoded);
-            }
             data = remaining;
+            let segment_start = segment * ELEMS_PER_CHUNK;
+            let start = range.start.saturating_sub(segment_start);
+            let end = range.end.saturating_sub(segment_start).min(ELEMS_PER_CHUNK);
+            // Check the framing of skipped segments as well, including the final tail.
+            if start >= end {
+                continue;
+            }
+            let packed = &frame[word_bytes..];
+            let words = match bytemuck::try_cast_slice::<u8, T>(packed) {
+                Ok(words) => Cow::Borrowed(words),
+                Err(_) => Cow::Owned(bytemuck::pod_collect_to_vec::<u8, T>(packed)),
+            };
+            if end - start == ELEMS_PER_CHUNK {
+                Self::unpack_chunk_into(width, &words, &mut decoded);
+            } else if end - start <= Self::SPARSE_UNPACK_THRESHOLD {
+                for index in start as usize..end as usize {
+                    // SAFETY: the segment's width and packed length were checked above,
+                    // and the index is within this 1024-item segment.
+                    decoded.push(unsafe { T::unchecked_unpack_single(width, &words, index) });
+                }
+            } else {
+                scratch.clear();
+                scratch.reserve(ELEMS_PER_CHUNK as usize);
+                Self::unpack_chunk_into(width, &words, &mut scratch);
+                decoded.extend_from_slice(&scratch[start as usize..end as usize]);
+            }
         }
         if !data.is_empty() {
             return Err(Error::corrupt_file_named(
@@ -585,11 +606,10 @@ impl InlineBitpacking {
                 format!("FSL bitpacking buffer has {} trailing bytes", data.len()),
             ));
         }
-        decoded.truncate(num_values as usize);
         Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
             data: LanceBuffer::reinterpret_vec(decoded),
             bits_per_value: (word_bytes * 8) as u64,
-            num_values,
+            num_values: selected,
             block_info: BlockInfo::new(),
         }))
     }
