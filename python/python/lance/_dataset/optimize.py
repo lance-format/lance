@@ -402,6 +402,29 @@ class DatasetOptimizer:
             segments_to_consolidate=segments_to_consolidate,
         )
 
+    def cleanup_frag_reuse_index(self) -> None:
+        """Prune obsolete generations from the fragment-reuse system index.
+
+        Compaction with ``defer_index_remap=True`` records row-address
+        movements in the ``__lance_frag_reuse`` system index so existing
+        indices can translate old addresses without immediate remapping. Once
+        all user indices have caught up (for example after rebuilding with
+        ``replace=True`` or retraining/merging via :meth:`optimize_indices`),
+        this method trims generations that are no longer needed so opening
+        indices does not keep loading stale remap history.
+
+        This is a no-op if the dataset has no fragment-reuse index or if every
+        recorded generation is still required by at least one index.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            If a concurrent commit modifies the fragment-reuse index or index
+            coverage. Call :meth:`LanceDataset.checkout_latest` and retry when
+            ``retryable`` is ``True``.
+        """
+        self._dataset._ds.cleanup_frag_reuse_index()
+
     def enable_auto_cleanup(self, auto_cleanup_config: AutoCleanupConfig, **kwargs):
         """Enable autocleaning for an existing dataset.
 

@@ -161,20 +161,22 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
     let mut retained_versions = Vec::new();
     let mut fragment_bitmaps = RoaringBitmap::new();
     for version in frag_reuse_details.versions.iter() {
-        let check_results = indices
-            .iter()
-            .map(|idx| is_index_remap_caught_up(version, idx, &chain_frag_bitmap))
-            .collect::<Vec<_>>();
-
-        if check_results
-            .iter()
-            .any(|r| matches!(r, Err(Error::InvalidInput { .. })))
-        {
-            // If the check fails, the reuse version is likely corrupted, do not retain it.
-            continue;
+        let mut all_caught_up = true;
+        for idx in &indices {
+            match is_index_remap_caught_up(version, idx, &chain_frag_bitmap) {
+                Ok(true) => {}
+                // A straddling index is tolerated and recovered on load, so
+                // keep the reuse version rather than dropping history that
+                // this or another index may still need.
+                Ok(false) | Err(Error::InvalidInput { .. }) => {
+                    all_caught_up = false;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         }
 
-        if !check_results.into_iter().all(|r| r.unwrap()) {
+        if !all_caught_up {
             fragment_bitmaps.extend(version.new_frag_bitmap());
             retained_versions.push(version.clone());
         }
@@ -707,6 +709,232 @@ pub(crate) mod tests {
             cleanup_frag_reuse_index(&mut dataset_clone).await,
             Err(Error::RetryableCommitConflict { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_frag_reuse_index_retains_straddling_version() {
+        use crate::index::frag_reuse_reader::tests as reader_tests;
+
+        let mut dataset = lance_datagen::gen_batch()
+            .col("i", lance_datagen::array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("i_idx".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1_000,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let raw_indices = read_manifest_indexes(
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
+            &dataset.manifest,
+        )
+        .await
+        .unwrap();
+        let fri_before = raw_indices
+            .iter()
+            .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+            .expect("dataset must contain a fragment reuse index");
+        let details_before = load_frag_reuse_index_details(&dataset, fri_before)
+            .await
+            .unwrap();
+        assert_eq!(details_before.versions.len(), 1);
+        assert!(details_before.versions[0].groups[0].old_frags.len() >= 2);
+
+        let fri_stamp = details_before.versions[0].dataset_version;
+        let partial_old_frag = details_before.versions[0].groups[0].old_frags[0].id as u32;
+        let patched_indices: Vec<IndexMetadata> = raw_indices
+            .into_iter()
+            .map(|mut idx| {
+                if idx.name == "i_idx" {
+                    idx.dataset_version = fri_stamp + 1;
+                    idx.fragment_bitmap = Some(RoaringBitmap::from_iter([partial_old_frag]));
+                }
+                idx
+            })
+            .collect();
+        reader_tests::persist_fixture(&mut dataset, patched_indices).await;
+
+        let persisted_indices = dataset
+            .table_state
+            .read_index_metadata(&dataset.manifest)
+            .await
+            .unwrap();
+        let patched_user_idx = persisted_indices
+            .iter()
+            .find(|idx| idx.name == "i_idx")
+            .unwrap();
+        let chain_bitmap = reuse_chain_frag_bitmap(&details_before.versions);
+        assert!(matches!(
+            is_index_remap_caught_up(&details_before.versions[0], patched_user_idx, &chain_bitmap),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        let version_before = dataset.manifest.version;
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert_eq!(dataset.manifest.version, version_before);
+
+        let fri_after = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("fragment reuse index must still exist");
+        let details_after = load_frag_reuse_index_details(&dataset, &fri_after)
+            .await
+            .unwrap();
+        assert_eq!(details_after.versions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_frag_reuse_index_corrupt_metadata_errors() {
+        use crate::index::frag_reuse::open_frag_reuse_index;
+        use crate::index::frag_reuse_reader::tests as reader_tests;
+        use lance_table::format::pb;
+        use prost::Message;
+
+        async fn deferred_dataset_with_fri() -> (Dataset, Vec<IndexMetadata>, IndexMetadata) {
+            let mut dataset = lance_datagen::gen_batch()
+                .col("i", lance_datagen::array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
+                .await
+                .unwrap();
+            dataset
+                .create_index(
+                    &["i"],
+                    IndexType::Scalar,
+                    Some("i_idx".into()),
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 1_000,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+            let indices = read_manifest_indexes(
+                &dataset.table_state.object_store,
+                &dataset.table_state.manifest_location,
+                &dataset.manifest,
+            )
+            .await
+            .unwrap();
+            let fri_entry = indices
+                .iter()
+                .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+                .unwrap()
+                .clone();
+            (dataset, indices, fri_entry)
+        }
+
+        // Case 1: Malformed inner changed_row_addrs bytes must error cleanly, not panic.
+        let (mut inner_dataset, _, inner_fri) = deferred_dataset_with_fri().await;
+        let mut details = load_frag_reuse_index_details(&inner_dataset, &inner_fri)
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        details.versions[0].groups[0].changed_row_addrs = vec![0xff];
+        let open_err = open_frag_reuse_index(inner_fri.uuid, &details)
+            .await
+            .expect_err("corrupt changed_row_addrs must return an error");
+        assert!(
+            matches!(open_err, Error::Index { .. }),
+            "expected Error::Index, got: {open_err}"
+        );
+        assert!(
+            open_err
+                .to_string()
+                .contains("failed to deserialize changed row addresses"),
+            "unexpected error message: {open_err}"
+        );
+
+        let corrupt_inner_proto = pb::FragmentReuseIndexDetails {
+            content: Some(pb::fragment_reuse_index_details::Content::Inline(
+                (&details).into(),
+            )),
+        };
+        let corrupt_inner_entry = IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value: corrupt_inner_proto.encode_to_vec(),
+            })),
+            ..inner_fri
+        };
+        let patched_inner = vec![corrupt_inner_entry];
+        reader_tests::persist_fixture(&mut inner_dataset, patched_inner).await;
+        let inner_err = cleanup_frag_reuse_index(&mut inner_dataset)
+            .await
+            .expect_err("corrupt changed_row_addrs must return an error during cleanup");
+        assert!(
+            matches!(inner_err, Error::Index { .. }),
+            "expected Error::Index, got: {inner_err}"
+        );
+        assert!(
+            inner_err
+                .to_string()
+                .contains("failed to deserialize changed row addresses"),
+            "unexpected error message: {inner_err}"
+        );
+
+        // Case 2: Corrupt outer protobuf bytes must surface as an error from cleanup.
+        let (mut dataset, indices, fri_entry) = deferred_dataset_with_fri().await;
+        let corrupt_outer_entry = IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value: vec![0xff],
+            })),
+            ..fri_entry
+        };
+        let patched_outer = indices
+            .into_iter()
+            .map(|idx| {
+                if idx.name == FRAG_REUSE_INDEX_NAME {
+                    corrupt_outer_entry.clone()
+                } else {
+                    idx
+                }
+            })
+            .collect();
+        reader_tests::persist_fixture(&mut dataset, patched_outer).await;
+
+        let err = cleanup_frag_reuse_index(&mut dataset)
+            .await
+            .expect_err("corrupt FRI protobuf must return an error");
+        assert!(
+            matches!(err, Error::IO { .. }),
+            "expected Error::IO, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("failed to decode"),
+            "unexpected error message: {err}"
+        );
     }
 
     #[tokio::test]
@@ -1725,13 +1953,9 @@ pub(crate) mod tests {
                 legacy_versions.iter().map(|(_, v)| v.clone()).collect();
             let chain = reuse_chain_frag_bitmap(&versions);
             for (element, version) in &legacy_versions {
-                let caught_up = indices
-                    .iter()
-                    .map(|index| is_index_remap_caught_up(version, index, &chain))
-                    .collect::<lance_core::Result<Vec<bool>>>();
-                if let Ok(caught_up) = caught_up {
-                    retained[*element] = !caught_up.into_iter().all(|ok| ok);
-                }
+                retained[*element] = indices.iter().any(|index| {
+                    !matches!(is_index_remap_caught_up(version, index, &chain), Ok(true))
+                });
             }
 
             let mut groups: HashMap<&str, (RoaringBitmap, RoaringBitmap)> = HashMap::new();

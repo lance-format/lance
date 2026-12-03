@@ -455,19 +455,13 @@ pub fn compute_tagged_retention(
     let mut retained = vec![false; elements.len()];
     for (position, element) in elements.iter().enumerate() {
         if let TrimRecord::LegacyVersion(version) = &element.record {
-            let check_results = indices
-                .iter()
-                .map(|idx| is_index_remap_caught_up(version, idx, &chain_frag_bitmap))
-                .collect::<Vec<_>>();
-            if check_results
-                .iter()
-                .any(|r| matches!(r, Err(Error::InvalidInput { .. })))
-            {
-                // If the check fails, the reuse version is likely corrupted,
-                // do not retain it (v0 behavior).
-                continue;
-            }
-            if !check_results.into_iter().all(|r| r.unwrap()) {
+            let needs_retention = indices.iter().any(|idx| {
+                !matches!(
+                    is_index_remap_caught_up(version, idx, &chain_frag_bitmap),
+                    Ok(true)
+                )
+            });
+            if needs_retention {
                 retained[position] = true;
             }
         }
