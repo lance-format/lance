@@ -59,7 +59,7 @@ use lance_index::scalar::inverted::query::{
 use lance_index::scalar::inverted::{DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity};
 use tracing::instrument;
 
-use self::refill::{FtsRefillExec, SourceScanner, SourceSearch};
+use self::refill::{FtsRefillExec, FtsTieCompleteExec, SourceScanner, SourceSearch};
 use super::block_list::{GenMembership, compute_source_block_lists};
 use super::collector::LsmDataSourceCollector;
 use super::data_source::{LsmDataSource, LsmGeneration};
@@ -1194,6 +1194,17 @@ impl LsmFtsSearchPlanner {
                 nulls_first: false,
             },
         }];
+        for pk in &self.pk_columns {
+            if let Some((idx, _)) = merged.schema().column_with_name(pk) {
+                sort_expr.push(PhysicalSortExpr {
+                    expr: Arc::new(Column::new(pk, idx)),
+                    options: SortOptions {
+                        descending: false,
+                        nulls_first: false,
+                    },
+                });
+            }
+        }
         if let Some((idx, _)) = merged.schema().column_with_name(DOC_INDEX_COL) {
             sort_expr.push(PhysicalSortExpr {
                 expr: Arc::new(Column::new(DOC_INDEX_COL, idx)),
@@ -1457,9 +1468,13 @@ impl LsmFtsSearchPlanner {
         };
         let deferred_filter = matches!(&reconciliation, Some((_, Some(_))));
         let fetch = limit.filter(|&k| k == 0 || (can_bound && !deferred_filter));
+        let tie_complete_k = fetch.filter(|&k| k > 0 && overfetch.is_none());
         let budget = match (blocked, overfetch) {
             (Some(_), Some(factor)) => fetch.map(|k| ((k as f64) * factor).ceil() as usize),
-            _ => fetch,
+            _ => match tie_complete_k {
+                Some(k) => Some(k.saturating_add(1)),
+                None => fetch,
+            },
         };
         let search = SourceSearch {
             scanner,
@@ -1468,13 +1483,22 @@ impl LsmFtsSearchPlanner {
         };
         let first = Box::pin(search.plan(budget)).await?;
         let Some(blocked) = blocked else {
+            if let (Some(k), Some(initial_budget)) = (tie_complete_k, budget) {
+                return Ok(Arc::new(FtsTieCompleteExec::new(
+                    first,
+                    search,
+                    k,
+                    initial_budget,
+                )));
+            }
             return Ok(first);
         };
-        if let Some(k) = fetch.filter(|&k| k > 0 && overfetch.is_none()) {
+        if let (Some(k), Some(initial_budget)) = (tie_complete_k, budget) {
             return Ok(Arc::new(FtsRefillExec::new(
                 first,
                 search,
                 k,
+                initial_budget,
                 self.pk_columns.clone(),
                 blocked.to_vec(),
             )));
@@ -2363,7 +2387,7 @@ mod tests {
                     frozen: vec![frozen],
                 },
             );
-        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema.clone());
         let projection = vec!["id".to_string()];
 
         let merged = hits(&planner, Some(2), &projection).await;
@@ -2378,8 +2402,8 @@ mod tests {
                 .iter()
                 .map(|(id, coordinate, _)| (*id, *coordinate))
                 .collect::<Vec<_>>(),
-            vec![(2, 0), (1, 1)],
-            "tied scores order by `_doc_index` ascending"
+            vec![(1, 1), (2, 0)],
+            "tied scores order by primary key then `_doc_index` ascending"
         );
 
         let kept = hits(&planner, Some(1), &projection).await;
@@ -2387,9 +2411,55 @@ mod tests {
             kept.iter()
                 .map(|(id, coordinate, _)| (*id, *coordinate))
                 .collect::<Vec<_>>(),
-            vec![(2, 0)],
+            vec![(1, 1)],
             "the cut at k keeps the row the merge keeps"
         );
+
+        // Single memtable with rows inserted in reverse primary-key order:
+        // memtable row_position order disagrees with primary-key order, yet
+        // LIMIT 1 must still be an ordered prefix of LIMIT 2.
+        for (first_id, first_tags, second_id, second_tags) in [
+            (1, ["other", "beta"], 2, ["beta", "other"]),
+            (2, ["beta", "other"], 1, ["other", "beta"]),
+        ] {
+            let batch = arrow::compute::concat_batches(
+                &schema,
+                &[
+                    element_tags_batch(&schema, first_id, &first_tags),
+                    element_tags_batch(&schema, second_id, &second_tags),
+                ],
+            )
+            .unwrap();
+            let active = element_memtable(&schema, batch, 1);
+            let collector = LsmDataSourceCollector::without_base_table(
+                format!("{}/single_{first_id}", tmp.path().display()),
+                vec![],
+            )
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active,
+                    frozen: vec![],
+                },
+            );
+            let planner =
+                LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema.clone());
+            let top_two = hits(&planner, Some(2), &projection).await;
+            let top_one = hits(&planner, Some(1), &projection).await;
+            assert_eq!(
+                top_two
+                    .iter()
+                    .map(|(id, coordinate, _)| (*id, *coordinate))
+                    .collect::<Vec<_>>(),
+                vec![(1, 1), (2, 0)],
+                "single memtable must order tied scores by pk then _doc_index"
+            );
+            assert_eq!(
+                top_one,
+                top_two[..1],
+                "single memtable LIMIT 1 must be a prefix of LIMIT 2"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2815,11 +2885,13 @@ mod tests {
         );
     }
 
+    // Initial budget is `k + 1` (= 2) so one lookahead row verifies whether a
+    // score tie straddles the cutoff before trusting the per-source cut.
     #[rstest::rstest]
-    #[case::unrelated_append(&[9], Some(1), 1)]
-    #[case::one_stale(&[1], Some(2), 3)]
-    #[case::two_stale(&[1, 2], Some(3), 7)]
-    #[case::all_stale(&[1, 2, 3, 4], None, 11)]
+    #[case::unrelated_append(&[9], Some(1), 2)]
+    #[case::one_stale(&[1], Some(2), 6)]
+    #[case::two_stale(&[1, 2], Some(3), 6)]
+    #[case::all_stale(&[1, 2, 3, 4], None, 10)]
     #[tokio::test]
     async fn bounded_base_fts_refills_after_shadowed_hits(
         #[case] newer_ids: &[i32],
