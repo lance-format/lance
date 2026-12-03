@@ -8,6 +8,7 @@ mod compound;
 mod cross_column;
 mod documents;
 mod encoding;
+mod fuzzy;
 mod impact;
 mod index;
 mod iter;
@@ -18,6 +19,8 @@ pub mod json;
 pub mod oracle;
 pub mod parser;
 pub mod query;
+#[doc(hidden)]
+pub use fuzzy::select_fuzzy_terms;
 mod scorer;
 pub mod tokenizer;
 mod wand;
@@ -26,7 +29,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_index_core::remapping::BatchRowIdRemapper;
 use lance_table::format::IndexDetailsType;
 use prost::Message;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use arrow_schema::{DataType, Field};
@@ -55,7 +58,7 @@ pub use lance_tokenizer::Language;
 pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};
 pub use tokenizer::*;
 
-use crate::scalar::inverted::query::{FtsSearchParams, Tokens, uses_fuzzy_expansion};
+use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
 
 /// Canonical token vocabulary and BM25 statistics for one indexed query leaf.
 ///
@@ -161,64 +164,18 @@ pub(crate) fn final_query_tokens(
     indices: &[Arc<InvertedIndex>],
     query_tokens: &Tokens,
     params: &FtsSearchParams,
+    operator: Operator,
 ) -> Result<Tokens> {
     if !uses_fuzzy_expansion(params.fuzziness) {
         return Ok(query_tokens.clone());
     }
-
-    let initial_capacity = query_tokens.len().min(params.max_expansions);
-    let mut expanded_tokens = Vec::with_capacity(initial_capacity);
-    let mut expanded_positions = Vec::with_capacity(initial_capacity);
-    let mut expanded_groups = Vec::with_capacity(initial_capacity);
-    let mut seen = HashSet::new();
-    let mut source_terms_by_group = BTreeMap::<u32, (u32, Vec<&str>)>::new();
-    for token_idx in 0..query_tokens.len() {
-        source_terms_by_group
-            .entry(query_tokens.position_for_query(token_idx, params.phrase_slop.is_some()))
-            .or_insert_with(|| (query_tokens.position(token_idx), Vec::new()))
-            .1
-            .push(query_tokens.get_token(token_idx));
-    }
-    for (group, (position, source_terms)) in source_terms_by_group {
-        let remaining = params.max_expansions.saturating_sub(expanded_tokens.len());
-        if remaining == 0 {
-            break;
-        }
-        let mut candidates = BTreeSet::new();
-        let mut seen_source_terms = HashSet::new();
-        for source_term in source_terms {
-            if !seen_source_terms.insert(source_term) {
-                continue;
-            }
-            // One source token has one canonical automaton across every
-            // selected segment. Drop it after this source term so peak DFA
-            // memory is independent of the number of query terms.
-            let automaton = FuzzyAutomaton::new(source_term, query_tokens.token_type(), params)?;
-            for index in indices {
-                index.collect_fuzzy_candidates_with_automaton(
-                    &automaton,
-                    remaining,
-                    &mut candidates,
-                )?;
-            }
-        }
-        for candidate in candidates {
-            if expanded_tokens.len() >= params.max_expansions {
-                break;
-            }
-            if seen.insert((candidate.clone(), group)) {
-                expanded_tokens.push(candidate);
-                expanded_positions.push(position);
-                expanded_groups.push(group);
-            }
-        }
-    }
-    Ok(Tokens::with_positions(
-        expanded_tokens,
-        expanded_positions,
-        query_tokens.token_type().clone(),
+    expand_fuzzy_vocabulary(
+        indices.iter().map(Arc::as_ref),
+        query_tokens,
+        params,
+        operator,
+        None,
     )
-    .with_term_groups(expanded_groups))
 }
 
 /// Deduplicated terms in first-occurrence order, plus each token's term
@@ -355,7 +312,8 @@ fn merge_loaded_bm25_stats(
     ))))
 }
 
-/// Expand and score one indexed query leaf exactly once across all segments.
+/// Expand and score one indexed query leaf with the default OR operator.
+/// Use [`prepare_bm25_query_with_operator`] for a fuzzy AND leaf.
 ///
 /// Expansion consumes one deterministic `max_expansions` budget in query
 /// group order, with terms ordered lexicographically across every physical
@@ -374,13 +332,55 @@ pub async fn prepare_bm25_query(
     metrics: Option<&dyn crate::scalar::MetricsCollector>,
     base_scorer: Option<Arc<MemBM25Scorer>>,
 ) -> Result<PreparedBm25Query> {
+    prepare_bm25_query_with_operator(
+        indices,
+        query_tokens,
+        params,
+        Operator::Or,
+        metrics,
+        base_scorer,
+    )
+    .await
+}
+
+/// Prepare a Match operator's bounded vocabulary and its corpus statistics. Replay
+/// this vocabulary on workers that search a subset of the corpus.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use lance_core::Result;
+/// # use lance_index::scalar::inverted::{InvertedIndex, prepare_bm25_query_with_operator};
+/// # use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
+/// # async fn example(segments: &[Arc<InvertedIndex>], tokens: Tokens) -> Result<()> {
+/// let params = FtsSearchParams::new().with_fuzziness(Some(1)).with_max_expansions(3);
+/// let leaf = prepare_bm25_query_with_operator(
+///     segments, tokens, &params, Operator::And, None, None,
+/// ).await?;
+/// assert!(leaf.tokens().len() <= 3);
+/// # Ok(())
+/// # }
+/// ```
+#[doc(hidden)]
+pub async fn prepare_bm25_query_with_operator(
+    indices: &[Arc<InvertedIndex>],
+    query_tokens: Tokens,
+    params: &FtsSearchParams,
+    operator: Operator,
+    metrics: Option<&dyn crate::scalar::MetricsCollector>,
+    base_scorer: Option<Arc<MemBM25Scorer>>,
+) -> Result<PreparedBm25Query> {
     if indices.is_empty() {
         return Err(lance_core::Error::invalid_input(
             "FTS index requires at least one segment",
         ));
     }
     let (tokens, has_all_query_positions) = if uses_fuzzy_expansion(params.fuzziness) {
-        let tokens = Arc::new(final_query_tokens(indices, &query_tokens, params)?);
+        let tokens = Arc::new(final_query_tokens(
+            indices,
+            &query_tokens,
+            params,
+            operator,
+        )?);
         let has_all_query_positions =
             has_all_query_positions(&query_tokens, tokens.as_ref(), params.phrase_slop.is_some());
         (tokens, has_all_query_positions)
@@ -449,7 +449,7 @@ pub async fn prepare_bm25_query(
 ///
 /// Compatibility wrapper for callers that only need statistics. Indexed
 /// execution should retain the [`PreparedBm25Query`] returned by
-/// [`prepare_bm25_query`] so the same final vocabulary reaches search.
+/// [`prepare_bm25_query_with_operator`] so the same final vocabulary reaches search.
 ///
 /// Aggregates each segment's `(total_tokens, num_docs, per_term_doc_freq)`
 /// statistics into a single corpus-wide scorer.
@@ -461,7 +461,7 @@ pub async fn prepare_bm25_query(
 ///
 /// For exact queries this remains the compatibility producer paired with the
 /// `with_base_scorer` consumer on FTS exec types. Fuzzy distributed execution
-/// must retain the full [`PreparedBm25Query`] from [`prepare_bm25_query`]; a
+/// must retain the full [`PreparedBm25Query`] from [`prepare_bm25_query_with_operator`]; a
 /// scorer alone cannot preserve the canonical expansion vocabulary.
 pub async fn build_global_bm25_scorer(
     indices: &[Arc<InvertedIndex>],

@@ -735,7 +735,7 @@ impl ExecutionPlan for MatchQueryExec {
                 } else {
                     if base_scorer.is_some() && scorer_only_fuzzy && !scorer_override_covers_all {
                         return Err(DataFusionError::Execution(
-                            "fuzzy MatchQuery cannot use a scorer-only override; prepare the canonical vocabulary with prepare_bm25_query and pass it with with_prepared_query"
+                            "fuzzy MatchQuery cannot use a scorer-only override; prepare the canonical vocabulary with prepare_bm25_query_with_operator and pass it with with_prepared_query"
                                 .to_string(),
                         ));
                     }
