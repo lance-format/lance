@@ -332,19 +332,9 @@ async fn test_v8_zonemap_segment_is_rebuilt_as_version_1(#[case] task_limit: Opt
         let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
             .await
             .unwrap();
-        assert!(plan.tasks.len() > 1, "v0 rebuild is distributed");
-        assert!(
-            plan.tasks
-                .iter()
-                .all(|task| task.old_segments.is_empty() && task.fragments.len() == 1)
-        );
-        assert_eq!(
-            plan.tasks
-                .iter()
-                .flat_map(|task| task.fragments.iter().copied())
-                .collect::<RoaringBitmap>(),
-            *dataset.table_state.fragment_bitmap
-        );
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].old_segments.len(), 1);
+        assert_eq!(plan.tasks[0].old_segments[0].uuid, before[0].uuid);
     }
     dataset.optimize_indices(&options).await.unwrap();
 
@@ -679,18 +669,14 @@ async fn test_staged_version_1_intermediates_merge_beside_version_0_coverage() {
         assert_query_agrees(&reopened, "val IS NULL", true).await,
         [6, 13]
     );
-    // Optimize can upgrade mixed inputs by distributing the rebuild, even
-    // without appended data. Only freshly built v1 outputs enter the merger.
+    // The single-process optimize upgrades mixed inputs even without appended data.
     let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
         .await
         .unwrap();
-    assert_eq!(plan.tasks.len(), 4);
-    assert!(
-        plan.tasks
-            .iter()
-            .all(|task| task.old_segments.is_empty() && task.fragments.len() == 1)
-    );
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].old_segments.len(), 2);
+    assert!(plan.tasks[0].fragments.is_empty());
     dataset.optimize_indices(&options).await.unwrap();
     let upgraded = raw_manifest_indices(&dataset).await;
     assert_eq!(upgraded.len(), 1);

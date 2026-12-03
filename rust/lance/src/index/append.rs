@@ -918,19 +918,6 @@ pub fn select_segments_to_merge<'a>(
     selected
 }
 
-/// Select sources for scalar optimize. `None` means there is no work: with
-/// no new fragments, a merge needs two sources. `Some` with no sources
-/// builds only the new fragments.
-pub(super) fn select_scalar_segments_to_optimize<'a>(
-    dataset: &Dataset,
-    segments: &[&'a IndexMetadata],
-    unindexed: &[Fragment],
-    options: &OptimizeOptions,
-) -> Option<Vec<&'a IndexMetadata>> {
-    let selected = select_segments_to_merge(dataset, segments, options);
-    (!unindexed.is_empty() || selected.len() > 1).then_some(selected)
-}
-
 /// Whether a scalar index can merge multiple segments without rescanning their data.
 fn has_segment_merge_primitive(index_type: IndexType) -> bool {
     match index_type {
@@ -969,11 +956,12 @@ async fn merge_scalar_indices<'a>(
         ));
     }
 
-    let Some(mut selected_old_indices) =
-        select_scalar_segments_to_optimize(&dataset, old_indices, unindexed, options)
-    else {
+    let mut selected_old_indices = select_segments_to_merge(dataset.as_ref(), old_indices, options);
+
+    // No new data + ≤1 old selected = rewriting one segment to itself.
+    if unindexed.is_empty() && selected_old_indices.len() <= 1 {
         return Ok(None);
-    };
+    }
 
     // Whether a segment's type moved to an address-domain format version, so
     // that it may predate that move: BTree, Bitmap, LabelList, NGram, RTree,

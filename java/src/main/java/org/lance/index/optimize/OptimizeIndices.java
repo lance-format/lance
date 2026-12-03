@@ -47,7 +47,7 @@ import java.util.stream.Collectors;
  * uncommitted segment each over a group of fragments, and merges combine the task results of their
  * group with the committed segments they absorb into one segment. Other indices stay one task, and
  * an index a split build cannot handle is skipped with a warning unless {@link
- * OptimizeOptions#getIndexNames()} names it, which fails instead. Fragments are indivisible.
+ * OptimizeOptions#getIndexNames()} names it, which fails instead.
  *
  * <p>A split merges the segments it absorbs, so it applies only where that kind and those segments
  * allow it. A BloomFilter index stays one task while its segments do not merge by their zones, for
@@ -56,9 +56,9 @@ import java.util.stream.Collectors;
  * <p>LabelList segments must match the identifier domain written by the dataset. Incompatible
  * groups use one unsplit task.
  *
- * <p>Split ZoneMap builds use the newest segment's settings. Merges reuse compatible v1 segments,
- * and builds for selected v0 or incompatible segments cover their live fragments plus new
- * fragments.
+ * <p>Split ZoneMap builds use the newest segment's settings and merge compatible v1 segments.
+ * Selected v0 or incompatible segments use one task so the single-process optimize can rebuild
+ * them.
  *
  * <p>An ordinary commit publishes every merged segment in one transaction anchored at the plan's
  * read version, so conflict detection covers everything committed since the plan was made. Results
