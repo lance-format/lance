@@ -158,7 +158,7 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
 
     let chain_frag_bitmap = reuse_chain_frag_bitmap(&frag_reuse_details.versions);
 
-    let mut retained_versions = Vec::new();
+    let mut retained_versions = Vec::with_capacity(frag_reuse_details.versions.len());
     let mut fragment_bitmaps = RoaringBitmap::new();
     for version in frag_reuse_details.versions.iter() {
         let mut all_caught_up = true;
@@ -490,6 +490,8 @@ pub(crate) mod tests {
     use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files, remapping};
     use crate::index::DatasetIndexExt;
+    use crate::index::frag_reuse::open_frag_reuse_index;
+    use crate::index::frag_reuse_reader::tests as reader_tests;
     use crate::index::vector::details::vector_index_details_default;
     use crate::session::Session;
     use crate::session::index_caches::{
@@ -505,6 +507,8 @@ pub(crate) mod tests {
     use lance_index::IndexType;
     use lance_index::frag_reuse::FragReuseVersion;
     use lance_index::scalar::ScalarIndexParams;
+    use lance_table::format::pb;
+    use prost::Message;
     use std::collections::HashMap;
 
     fn frag_digest(id: u64) -> lance_index::frag_reuse::FragDigest {
@@ -713,8 +717,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_cleanup_frag_reuse_index_retains_straddling_version() {
-        use crate::index::frag_reuse_reader::tests as reader_tests;
-
         let mut dataset = lance_datagen::gen_batch()
             .col("i", lance_datagen::array::step::<Int32Type>())
             .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
@@ -805,11 +807,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_cleanup_frag_reuse_index_corrupt_metadata_errors() {
-        use crate::index::frag_reuse::open_frag_reuse_index;
-        use crate::index::frag_reuse_reader::tests as reader_tests;
-        use lance_table::format::pb;
-        use prost::Message;
-
         async fn deferred_dataset_with_fri() -> (Dataset, Vec<IndexMetadata>, IndexMetadata) {
             let mut dataset = lance_datagen::gen_batch()
                 .col("i", lance_datagen::array::step::<Int32Type>())

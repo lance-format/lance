@@ -422,6 +422,28 @@ class DatasetOptimizer:
             If a concurrent commit modifies the fragment-reuse index or index
             coverage. Call :meth:`LanceDataset.checkout_latest` and retry when
             ``retryable`` is ``True``.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"i": range(200)}),
+        ...     "memory://cleanup_frag_reuse",
+        ...     max_rows_per_file=50,
+        ... )
+        >>> ds.create_scalar_index("i", "BTREE")
+        >>> _ = ds.optimize.compact_files(
+        ...     target_rows_per_fragment=200,
+        ...     defer_index_remap=True,
+        ...     num_threads=1,
+        ... )
+        >>> ds.stats.index_stats("__lance_frag_reuse")["num_versions"]
+        1
+        >>> ds.create_scalar_index("i", "BTREE", replace=True)
+        >>> ds.optimize.cleanup_frag_reuse_index()
+        >>> ds.stats.index_stats("__lance_frag_reuse")["num_versions"]
+        0
         """
         self._dataset._ds.cleanup_frag_reuse_index()
 
