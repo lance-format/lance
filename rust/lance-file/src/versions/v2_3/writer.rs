@@ -350,11 +350,12 @@ mod tests {
     use lance_core::cache::LanceCache;
     use lance_encoding::{
         constants::{
-            STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
-            STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
+            COMPRESSION_META_KEY, MINICHUNK_SIZE_META_KEY, STRUCTURAL_ENCODING_FULLZIP,
+            STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+            STRUCTURAL_ENCODING_SPARSE,
         },
         decoder::{DecoderPlugins, FilterExpression, PageEncoding},
-        format::pb23::value_plane::Codec,
+        format::{metadata::compressive_encoding::Compression, pb23::value_plane::Codec},
     };
     use lance_io::{
         ReadBatchParams,
@@ -363,7 +364,14 @@ mod tests {
     };
     use rstest::rstest;
 
-    use crate::{reader::FileReader, version::ConcreteFileVersion, writer::PAGE_BUFFER_ALIGNMENT};
+    use crate::{
+        concat::{
+            EncodedFileInput, FileConcatOptions, FileConcatResult, FileConcatTarget, concat_files,
+        },
+        reader::FileReader,
+        version::ConcreteFileVersion,
+        writer::PAGE_BUFFER_ALIGNMENT,
+    };
 
     use super::*;
 
@@ -378,11 +386,20 @@ mod tests {
     ) {
         const ROWS_PER_PAGE: usize = 128;
         let rows = 2 * ROWS_PER_PAGE;
+        // Sixteen raw i32 values fit in a chunk. The first page's varying
+        // list lengths require index payload bytes. The second page has
+        // exactly eight two-value lists per chunk, so its index is constant.
+        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>((0..rows).map(|row| {
+            let list_len = if row < ROWS_PER_PAGE { 1 + row % 3 } else { 2 };
+            Some((0..list_len).map(move |item| Some((row * 4 + item) as i32)))
+        }));
+        let (item, offsets, values, nulls) = lists.into_parts();
+        let item = item.as_ref().clone().with_metadata(HashMap::from([
+            (COMPRESSION_META_KEY.into(), "none".into()),
+            (MINICHUNK_SIZE_META_KEY.into(), "64".into()),
+        ]));
         let arrays: Vec<ArrayRef> = vec![
-            Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
-                (0..rows)
-                    .map(|row| Some((0..=row % 3).map(move |item| Some((row * 4 + item) as i32)))),
-            )),
+            Arc::new(ListArray::new(Arc::new(item), offsets, values, nulls)),
             Arc::new(Int32Array::from_iter(
                 (0..rows).map(|row| (row % 5 == 1 || row % 7 == 0).then_some(row as i32)),
             )),
@@ -426,7 +443,6 @@ mod tests {
         if spill {
             writer = writer.with_page_metadata_spill(store.clone(), Path::from("pages.spill"));
         }
-        let global = Bytes::from_static(b"user global buffer");
         let first_batch = batch.slice(0, ROWS_PER_PAGE);
         if spill {
             writer.write_batch_deferred(&first_batch, 1).await.unwrap();
@@ -436,16 +452,21 @@ mod tests {
             writer.write_batch(&first_batch).await.unwrap();
         }
         // Draining the queued page writes leaves their staged tail bytes pending.
-        let global_position = writer.tell().await.unwrap();
-        let pending_before_global = writer.pending_encoded_bytes(global_position);
-        assert!(pending_before_global > 0);
-        assert_eq!(writer.add_global_buffer(global.clone()).await.unwrap(), 1);
-        let after_global = writer.tell().await.unwrap();
-        assert_eq!(after_global, global_position + PAGE_BUFFER_ALIGNMENT as u64);
-        assert_eq!(
-            writer.pending_encoded_bytes(after_global),
-            pending_before_global
-        );
+        let first_page_end = writer.tell().await.unwrap();
+        let pending_after_drain = writer.pending_encoded_bytes(first_page_end);
+        assert!(pending_after_drain > 0);
+        let global = Bytes::from_static(b"user global buffer");
+        // An extra global buffer is legal in a file but would make it
+        // ineligible for concat, so exercise it in the spill cases.
+        if spill {
+            assert_eq!(writer.add_global_buffer(global.clone()).await.unwrap(), 1);
+            let after_global = writer.tell().await.unwrap();
+            assert_eq!(after_global, first_page_end + PAGE_BUFFER_ALIGNMENT as u64);
+            assert_eq!(
+                writer.pending_encoded_bytes(after_global),
+                pending_after_drain
+            );
+        }
         writer
             .write_batch(&batch.slice(ROWS_PER_PAGE, ROWS_PER_PAGE))
             .await
@@ -464,7 +485,7 @@ mod tests {
         let pending_bytes = writer.pending_encoded_bytes(data_end);
         writer.finish().await.unwrap();
 
-        let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
         let file = scheduler
             .open_file(&path, &CachedFileSize::unknown())
             .await
@@ -475,7 +496,7 @@ mod tests {
             .unwrap();
         assert_eq!(external_data.as_ref(), external);
         let reader = FileReader::try_open(
-            file,
+            file.clone(),
             None,
             Arc::<DecoderPlugins>::default(),
             &LanceCache::no_cache(),
@@ -485,8 +506,10 @@ mod tests {
         .unwrap();
         let metadata = reader.metadata();
         assert_eq!(metadata.version(), ConcreteFileVersion::V2_3);
-        assert_eq!(metadata.file_buffers[1].position, global_position);
-        assert_eq!(reader.read_global_buffer(1).await.unwrap(), global);
+        if spill {
+            assert_eq!(metadata.file_buffers[1].position, first_page_end);
+            assert_eq!(reader.read_global_buffer(1).await.unwrap(), global);
+        }
         let mut tail_position = data_end.next_multiple_of(PAGE_BUFFER_ALIGNMENT as u64);
         for (column_index, column) in metadata.column_infos.iter().enumerate() {
             assert_eq!(column.page_infos.len(), 2);
@@ -500,9 +523,28 @@ mod tests {
                     layout.values.as_ref().unwrap().codec.as_ref().unwrap(),
                 ) {
                     (0, Codec::Chunked(chunked)) => {
-                        assert!(chunked.levels.as_ref().unwrap().repetition_index_depth > 0);
-                        assert_eq!(page.buffer_offsets_and_sizes.len(), 3);
-                        assert!(page.buffer_offsets_and_sizes[2].1 > 0);
+                        let levels = chunked.levels.as_ref().unwrap();
+                        assert_eq!(levels.repetition_index_depth, 1);
+                        let encoding = levels.repetition_index.as_ref().unwrap();
+                        let [_, (data_position, data_size), (index_position, index_size)] =
+                            page.buffer_offsets_and_sizes.as_ref()
+                        else {
+                            panic!("expected an index at buffer ordinal 2");
+                        };
+                        if page_index == 0 {
+                            assert!(*index_size > 0);
+                        } else {
+                            assert!(matches!(
+                                encoding.compression.as_ref(),
+                                Some(Compression::Constant(_))
+                            ));
+                            assert_eq!(*index_size, 0);
+                            assert_eq!(
+                                *index_position,
+                                *data_position
+                                    + data_size.next_multiple_of(PAGE_BUFFER_ALIGNMENT as u64)
+                            );
+                        }
                     }
                     (1, Codec::Chunked(chunked)) => assert!(chunked.levels.is_none()),
                     (2, Codec::Chunked(chunked)) => {
@@ -518,7 +560,7 @@ mod tests {
                 {
                     let clustered = if tail_budget_override.is_none() {
                         (column_index < 3 && buffer_index == 0)
-                            || (column_index == 0 && buffer_index == 2)
+                            || (column_index == 0 && page_index == 0 && buffer_index == 2)
                     } else {
                         (column_index, page_index, buffer_index) == (0, 0, 0)
                     };
@@ -552,7 +594,7 @@ mod tests {
                 batch.slice(ROWS_PER_PAGE - 1, 3),
             ),
             (ReadBatchParams::Indices(take), taken),
-            (ReadBatchParams::RangeFull, batch),
+            (ReadBatchParams::RangeFull, batch.clone()),
         ] {
             let batches = reader
                 .read_stream(selection, 64, 1, FilterExpression::no_filter())
@@ -563,6 +605,57 @@ mod tests {
                 .unwrap();
             let actual =
                 arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+            assert_eq!(actual, expected);
+        }
+
+        if !spill {
+            let concat_path = Path::from("concatenated.lance");
+            let input = EncodedFileInput::new(file);
+            let result = concat_files(
+                &FileConcatTarget::new(ConcreteFileVersion::V2_3, metadata.file_schema.clone()),
+                &[input.clone(), input],
+                || store.create(&concat_path),
+                FileConcatOptions {
+                    read_batch_bytes: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, FileConcatResult::Written(_)));
+            let file = scheduler
+                .open_file(&concat_path, &CachedFileSize::unknown())
+                .await
+                .unwrap();
+            let reader = FileReader::try_open(
+                file,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            // Read across the file boundary from a metadata-only index into
+            // a page whose packed index has a payload.
+            let batches = reader
+                .read_stream(
+                    ReadBatchParams::Range(rows - 1..rows + 1),
+                    2,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let actual = arrow_select::concat::concat_batches(&batch.schema(), &batches).unwrap();
+            let expected = arrow_select::concat::concat_batches(
+                &batch.schema(),
+                &[batch.slice(rows - 1, 1), batch.slice(0, 1)],
+            )
+            .unwrap();
             assert_eq!(actual, expected);
         }
     }
