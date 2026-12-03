@@ -424,6 +424,10 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     format_version: ConcreteFileVersion,
 
     progress: Arc<dyn IndexBuildProgress>,
+
+    /// Storage batches whose page writes `merge_partitions` may leave pending behind the next
+    /// batch's encodes (see `FileWriter::write_batch_deferred`); 0 writes each batch first.
+    merge_write_pipeline_depth: usize,
 }
 
 type BuildStream = Pin<Box<dyn Stream<Item = Result<Budgeted<PartitionBuildResult>>> + Send>>;
@@ -634,6 +638,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             transpose_codes: true,
             format_version,
             progress: Arc::new(NoopIndexBuildProgress),
+            merge_write_pipeline_depth: 0,
         })
     }
 
@@ -702,6 +707,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             transpose_codes: true,
             format_version,
             progress: Arc::new(NoopIndexBuildProgress),
+            merge_write_pipeline_depth: 0,
         })
     }
 
@@ -935,6 +941,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     pub fn with_progress(&mut self, progress: Arc<dyn IndexBuildProgress>) -> &mut Self {
         self.progress = progress;
+        self
+    }
+
+    /// Let the merge step leave up to `depth` storage batches' page writes pending while the
+    /// next batches are encoded. The default, 0, writes each batch before starting the next.
+    /// A deeper pipeline holds roughly `depth` partitions of encoded pages in memory.
+    pub fn with_merge_write_pipeline_depth(&mut self, depth: usize) -> &mut Self {
+        self.merge_write_pipeline_depth = depth;
         self
     }
 
@@ -1831,6 +1845,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .shuffle_reader
                 .as_ref()
                 .map(|reader| reader.total_loss()),
+            write_pipeline_depth: self.merge_write_pipeline_depth,
         };
         merge_partitions(ivf, target, layout, build_stream).await
     }
@@ -2331,6 +2346,9 @@ struct MergeTarget<'a> {
     /// `Some` when building from a shuffle, holding the loss the shuffle
     /// computed; `None` when remapping, which keeps the loss unchanged.
     shuffle_loss: Option<Option<f64>>,
+    /// Storage batches whose page writes may stay pending behind the next batch's encodes
+    /// (`FileWriter::write_batch_deferred`); 0 writes each batch before the next.
+    write_pipeline_depth: usize,
 }
 
 #[instrument(name = "merge_partitions", level = "debug", skip_all)]
@@ -2348,6 +2366,7 @@ async fn merge_partitions(
         transpose_codes,
         progress,
         shuffle_loss,
+        write_pipeline_depth,
     } = target;
     let MergeLayout {
         quantization_type,
@@ -2473,11 +2492,16 @@ async fn merge_partitions(
                                 writer_options.clone(),
                             )?);
                         }
-                        storage_writer
+                        let writer = storage_writer
                             .as_mut()
-                            .expect("storage writer must be initialized before write")
-                            .write_batch(&batch)
-                            .await?;
+                            .expect("storage writer must be initialized before write");
+                        if write_pipeline_depth == 0 {
+                            writer.write_batch(&batch).await?;
+                        } else {
+                            writer
+                                .write_batch_deferred(&batch, write_pipeline_depth)
+                                .await?;
+                        }
                         storage_ivf.add_partition(batch.num_rows() as u32);
                     }
                 }
@@ -6484,5 +6508,216 @@ mod tests {
         assert!(batches[0].column_by_name(PART_ID_COLUMN).is_none());
         let row_ids = batches[0][ROW_ID].as_primitive::<UInt64Type>();
         assert_eq!(row_ids.values(), &[4, 3, 2, 1, 0]);
+    }
+
+    /// Synthetic partitions of `rows` PQ codes each, as the build stage hands them to the merge.
+    fn synthetic_partition(partition_id: usize, rows: usize, code_width: i32) -> BuiltPartition {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            ROW_ID_FIELD.as_ref().clone(),
+            arrow_schema::Field::new(
+                PQ_CODE_COLUMN,
+                DataType::FixedSizeList(
+                    Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
+                    code_width,
+                ),
+                true,
+            ),
+        ]));
+        let ids = arrow_array::UInt64Array::from_iter_values(
+            (0..rows as u64).map(|r| r + (partition_id * rows) as u64),
+        );
+        let bytes = arrow_array::UInt8Array::from_iter_values(
+            (0..rows * code_width as usize).map(|b| (b as u64).wrapping_mul(2_654_435_761) as u8),
+        );
+        let codes = FixedSizeListArray::try_new_from_values(bytes, code_width).unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(codes)]).unwrap();
+        BuiltPartition {
+            storage_batches: Some(vec![batch]),
+            index_batch: RecordBatch::new_empty(FlatIndex::schema()),
+            loss: 0.0,
+        }
+    }
+
+    /// Runs `merge_partitions` over synthetic PQ partitions whose "build" burns `build_ms` of CPU
+    /// on the shared pool, `concurrency` at a time. Returns (wall, bytes of the storage file).
+    async fn run_synthetic_merge(
+        dir: &Path,
+        num_partitions: usize,
+        rows: usize,
+        build_ms: u64,
+        concurrency: usize,
+        depth: usize,
+        version: ConcreteFileVersion,
+    ) -> (std::time::Duration, usize) {
+        let code_width = 256;
+        let centroids = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from_iter_values((0..num_partitions * 4).map(|v| v as f32)),
+            4,
+        )
+        .unwrap();
+        let ivf = IvfModel::new(centroids, None);
+        let store = ObjectStore::local();
+        let quantizer_field = arrow_schema::Field::new(
+            PQ_CODE_COLUMN,
+            DataType::FixedSizeList(
+                Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
+                code_width,
+            ),
+            true,
+        );
+        let layout = MergeLayout {
+            quantization_type: QuantizationType::Product,
+            storage_fields: vec![ROW_ID_FIELD.clone(), quantizer_field],
+            index_schema: FlatIndex::schema().as_ref().try_into().unwrap(),
+            sub_index_metadata_key: "flat",
+            empty_partition_metadata: String::new(),
+            index_type: "IVF_PQ".to_string(),
+            quantizer_metadata: QuantizerMetadataWriter {
+                extra_buffer: None,
+                serialize: Box::new(|_| Ok("{}".to_string())),
+            },
+        };
+        let target = MergeTarget {
+            store: &store,
+            index_dir: dir,
+            format_version: version,
+            distance_type: DistanceType::L2,
+            transpose_codes: true,
+            progress: Arc::new(NoopIndexBuildProgress),
+            shuffle_loss: None,
+            write_pipeline_depth: depth,
+        };
+        let stream: BuildStream = stream::iter(0..num_partitions)
+            .map(move |partition_id| async move {
+                spawn_cpu(move || -> Result<_> {
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < std::time::Duration::from_millis(build_ms) {
+                        std::hint::spin_loop();
+                    }
+                    Ok(Budgeted::untracked(PartitionBuildResult {
+                        partition_id,
+                        built: Some(synthetic_partition(partition_id, rows, code_width)),
+                    }))
+                })
+                .await
+            })
+            .buffered(concurrency)
+            .boxed();
+        let start = std::time::Instant::now();
+        let files = merge_partitions(&ivf, target, layout, stream)
+            .await
+            .unwrap();
+        (start.elapsed(), files[0].size_bytes as usize)
+    }
+
+    /// Deferring the storage file's page writes in `merge_partitions` writes the same page data.
+    /// Nine partitions of about 1 MB each are enough for a page to be emitted before the last one.
+    #[rstest::rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_merge_partitions_deferred_writes_match_inline(
+        #[case] version: ConcreteFileVersion,
+    ) {
+        let mut outputs = Vec::new();
+        // The first two runs are both depth 0: a control for nondeterministic output.
+        for depth in [0_usize, 0, 1, 4, 100] {
+            let dir = lance_core::utils::tempfile::TempStdDir::default();
+            let path = Path::from_filesystem_path(dir.as_ref()).unwrap();
+            run_synthetic_merge(&path, 9, 3_700, 0, 4, depth, version).await;
+            let storage = std::fs::read(dir.as_ref().join(INDEX_AUXILIARY_FILE_NAME)).unwrap();
+            let index = std::fs::read(dir.as_ref().join(INDEX_FILE_NAME)).unwrap();
+            outputs.push((storage, index));
+        }
+        // The global buffers hold the schema metadata in a HashMap, so their byte order varies
+        // from run to run even at depth 0. Compare everything else: the page data before the
+        // first global buffer, and the column metadata, offsets and footer after the global
+        // buffers (the 40-byte footer starts with `column_meta_start`, and its third field
+        // locates the table of global buffer offsets).
+        let comparable = |file: &[u8]| -> (Vec<u8>, usize) {
+            let footer = &file[file.len() - 40..];
+            let column_meta_start = u64::from_le_bytes(footer[..8].try_into().unwrap()) as usize;
+            let global_offsets = u64::from_le_bytes(footer[16..24].try_into().unwrap()) as usize;
+            let first_global =
+                u64::from_le_bytes(file[global_offsets..global_offsets + 8].try_into().unwrap())
+                    as usize;
+            assert!(first_global <= column_meta_start && column_meta_start <= file.len());
+            let mut bytes = file[..first_global].to_vec();
+            bytes.extend_from_slice(&file[column_meta_start..]);
+            (bytes, column_meta_start - first_global)
+        };
+        let (expected, expected_globals_len) = comparable(&outputs[0].0);
+        assert!(
+            expected.len() > 1_000,
+            "page data should hold the written codes"
+        );
+        for (i, output) in outputs.iter().enumerate().skip(1) {
+            let depth = [0_usize, 0, 1, 4, 100][i];
+            let (actual, globals_len) = comparable(&output.0);
+            let first_diff = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            assert!(
+                actual == expected && globals_len == expected_globals_len,
+                "storage file differs at depth {depth} outside the global buffers: lengths {} vs {}, first difference {first_diff:?}",
+                actual.len(),
+                expected.len()
+            );
+            // The index file only carries empty partitions here, so just check its size.
+            assert_eq!(
+                output.1.len(),
+                outputs[0].1.len(),
+                "index file length differs at depth {depth}"
+            );
+        }
+    }
+
+    /// Benchmark, not a test: `cargo test -p lance --release --lib synthetic_merge -- --ignored
+    /// --nocapture`. Depth only changes timing, so every depth must write the same bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    #[allow(clippy::print_stderr)]
+    async fn bench_synthetic_merge_write_pipeline() {
+        let partitions = 1024;
+        let rows = 3_700;
+        let pool = get_num_compute_intensive_cpus();
+        for version in [
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3,
+        ] {
+            for (build_ms, concurrency) in [(0_u64, 1_usize), (5, pool), (20, pool)] {
+                let mut sizes = Vec::new();
+                for depth in [0_usize, 1, 4, 8] {
+                    let mut walls = Vec::new();
+                    for _ in 0..3 {
+                        let dir = lance_core::utils::tempfile::TempStdDir::default();
+                        let path = Path::from_filesystem_path(dir.as_ref()).unwrap();
+                        let (wall, size) = run_synthetic_merge(
+                            &path,
+                            partitions,
+                            rows,
+                            build_ms,
+                            concurrency,
+                            depth,
+                            version,
+                        )
+                        .await;
+                        walls.push(wall.as_secs_f64());
+                        sizes.push(size);
+                    }
+                    walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    eprintln!(
+                        "{version} build_ms={build_ms} conc={concurrency} depth={depth}: median {:.2}s (min {:.2}, max {:.2})",
+                        walls[1], walls[0], walls[2]
+                    );
+                }
+                assert!(
+                    sizes.windows(2).all(|w| w[0] == w[1]),
+                    "sizes differ: {sizes:?}"
+                );
+            }
+        }
     }
 }

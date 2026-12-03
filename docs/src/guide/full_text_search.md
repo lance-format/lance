@@ -259,6 +259,82 @@ Combine metadata filtering in the same scan:
     }
     ```
 
+## Select a Named Index
+
+A column can have several FTS indices with different analyzers or fragment coverage. Pin a logical index by name to choose which configuration the query uses. The name is a scan option shared by every query clause:
+
+=== "Python"
+
+    ```python
+    # The selected index supplies the field for a string query.
+    result = dataset.to_table(
+        full_text_query={"query": "train Boston", "index_name": "body_idx"}
+    )
+
+    # Typed queries use the same dictionary option.
+    result = dataset.to_table(
+        full_text_query={
+            "query": MatchQuery("train Boston", "body"),
+            "index_name": "body_idx",
+        }
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    let mut scanner = dataset.scan();
+    scanner.full_text_search(FullTextSearchQuery::new("train Boston".to_string()))?;
+    scanner.with_fts_index_name("body_idx")?;
+    let batches: Vec<RecordBatch> = scanner
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.FtsGlobalStatistics;
+    import org.lance.ipc.FtsQueryOptions;
+
+    FullTextQuery query = FullTextQuery.match("train Boston", "body");
+    FtsQueryOptions ftsOptions = FtsQueryOptions.builder().indexName("body_idx").build();
+    ScanOptions options = new ScanOptions.Builder().fullTextQuery(query, ftsOptions).build();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+
+    // Collect statistics for all committed segments of the same logical index.
+    FtsGlobalStatistics statistics = dataset.getFtsGlobalStatistics(query, ftsOptions);
+    ```
+
+    Calling `fullTextQuery(query)` clears a previous name on the builder. Copying `ScanOptions` preserves the name. The same options work with `AsyncScanner`.
+
+=== "SQL"
+
+    When `FtsQueryUDTF` is registered as `fts` and the dataset is registered with it as `articles`, pass the name in the options JSON:
+
+    ```sql
+    SELECT * FROM fts(
+        'articles',
+        '{"match": {"column": "body", "terms": "train Boston"}}',
+        '{"index_name": "body_idx"}'
+    );
+    ```
+
+    `HybridQueryUDTF` accepts the same `index_name` option for its FTS branch.
+
+All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.
+
+An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; `fast_search` skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage. Java's global statistics cover committed index segments and exclude unindexed rows.
+
+Without a name, Lance preserves its existing selection: the first compatible index in the dataset snapshot's metadata order, including indices with empty coverage. There is no preference for newer indices or greater coverage. Named selection applies to ordinary `Dataset` queries; MemWAL queries do not support this option.
+
 ## Phrase Queries
 
 Phrase queries require an index built with `with_position=True`:

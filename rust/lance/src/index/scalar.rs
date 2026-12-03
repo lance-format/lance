@@ -20,7 +20,9 @@ pub(crate) mod zonemap;
 
 use super::field_dependencies::input_field_ids;
 use super::frag_reuse::ResolvedRemapping;
-pub use inverted::{load_segment_details, load_segment_params, load_segments};
+pub use inverted::{
+    load_segment_details, load_segment_params, load_segments, load_segments_with_index_name,
+};
 
 pub use crate::index::scalar_logical::{LogicalScalarIndex, load_named_scalar_segments};
 

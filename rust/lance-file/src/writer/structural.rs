@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use core::panic;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{StreamExt, stream::FuturesOrdered};
+use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
@@ -480,6 +483,8 @@ pub struct EncodingPipeline {
     field_rows_written: Vec<u64>,
     schema_metadata: HashMap<String, String>,
     options: FileWriterOptions,
+    /// Set when a deferred batch was rejected after the encoders consumed it.
+    unusable: bool,
 }
 
 impl EncodingPipeline {
@@ -493,6 +498,7 @@ impl EncodingPipeline {
             field_rows_written: Vec::new(),
             schema_metadata: HashMap::new(),
             options,
+            unusable: false,
         }
     }
 
@@ -716,6 +722,38 @@ impl EncodingPipeline {
         batch: &RecordBatch,
         sink: &mut StructuralFileSink,
     ) -> Result<()> {
+        match self.schedule_batch(batch, sink, false, false).await? {
+            Some(encoding_tasks) => sink.write_pages(encoding_tasks).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a rejected batch left the encoders holding rows that were never counted.
+    pub fn is_unusable(&self) -> bool {
+        self.unusable
+    }
+
+    /// Start encoding `batch` and return its pending page encodes, in order.
+    ///
+    /// The pages are not written until the caller hands the tasks to
+    /// [`StructuralFileSink::write_pages`], and the caller must do so in the
+    /// order the batches were scheduled. Out-of-line buffers are positioned
+    /// from the sink's current offset, so when earlier batches are still
+    /// unwritten (`pages_pending`) a batch that needs one is rejected instead
+    /// of being written at a stale offset.
+    ///
+    /// Page encodes may be lazy: some encoders return futures that start their
+    /// work only when first polled. With `eager`, each encode is spawned now so it
+    /// runs while earlier batches are written, which is what deferring writes
+    /// needs; without it the encode starts when the pages are written.
+    #[instrument(skip_all, level = "debug")]
+    pub async fn schedule_batch(
+        &mut self,
+        batch: &RecordBatch,
+        sink: &mut StructuralFileSink,
+        pages_pending: bool,
+        eager: bool,
+    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
             batch.num_rows(),
@@ -731,7 +769,7 @@ impl EncodingPipeline {
             .check_batch(batch)?;
         let num_rows = batch.num_rows() as u64;
         if num_rows == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if num_rows > u32::MAX as u64 {
             return Err(Error::invalid_input_source(
@@ -748,12 +786,22 @@ impl EncodingPipeline {
         let mut external_buffers =
             OutOfLineBuffers::new(sink.tell().await?, PAGE_BUFFER_ALIGNMENT as u64);
         let encoding_tasks = self.encode_columns(&field_arrays, &mut external_buffers)?;
-        for external_buffer in external_buffers.take_buffers() {
+        let external_buffers = external_buffers.take_buffers();
+        if pages_pending && !external_buffers.is_empty() {
+            // The encoders already hold this batch's rows, which are not counted as written.
+            self.unusable = true;
+            return Err(Error::invalid_input(
+                "a deferred batch needs out-of-line buffers while earlier batches are unwritten; \
+                 write it with write_batch instead",
+            ));
+        }
+        for external_buffer in external_buffers {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
         let encoding_tasks = encoding_tasks
             .into_iter()
             .flatten()
+            .map(|task| if eager { spawn_eagerly(task) } else { task })
             .collect::<FuturesOrdered<_>>();
 
         if self.rows_written.checked_add(num_rows).is_none() {
@@ -766,7 +814,7 @@ impl EncodingPipeline {
             *field_rows += num_rows;
         }
         self.rows_written += num_rows;
-        sink.write_pages(encoding_tasks).await
+        Ok(Some(encoding_tasks))
     }
 
     pub async fn write_column(
@@ -1286,5 +1334,100 @@ mod tests {
                     .contains("field `item` contained null values")
             );
         }
+    }
+}
+
+/// Starts `task` on the runtime now and returns a task that waits for its result.
+///
+/// Dropping the returned task does not cancel the encode.
+fn spawn_eagerly(task: EncodeTask) -> EncodeTask {
+    let handle = lance_core::utils::tokio::spawn(task);
+    async move {
+        handle
+            .await
+            .unwrap_or_else(|err| Err(Error::internal(format!("page encode task failed: {err}"))))
+    }
+    .boxed()
+}
+
+/// The error returned by a writer that discarded accepted rows and so cannot be finished.
+pub fn unusable_writer_error() -> Error {
+    Error::invalid_input(
+        "the file writer is unusable because a failed deferred write discarded accepted rows; \
+         abandon this writer and write the file again",
+    )
+}
+
+/// Runs every pending encode to completion and discards the results.
+///
+/// Called after a failed write so that no spawned encode outlives the call that
+/// failed (matching the care `write_pages` takes for the batch it was writing).
+/// Errors from the drained encodes are ignored; the caller returns the first error.
+pub async fn drain_pending_encodes(pending: &mut VecDeque<FuturesOrdered<EncodeTask>>) {
+    while let Some(mut tasks) = pending.pop_front() {
+        while tasks.next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod eager_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    /// A lazy encode task starts only when polled; `spawn_eagerly` starts it at once.
+    #[tokio::test]
+    async fn test_spawn_eagerly_starts_before_the_task_is_awaited() {
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let lazy: EncodeTask = async move {
+            flag.store(true, Ordering::SeqCst);
+            Err(Error::internal("not a real page"))
+        }
+        .boxed();
+
+        let task = spawn_eagerly(lazy);
+        for _ in 0..100 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            started.load(Ordering::SeqCst),
+            "encode did not start eagerly"
+        );
+        assert!(task.await.is_err());
+    }
+
+    /// Draining runs every pending encode to completion, even failing ones.
+    #[tokio::test]
+    async fn test_drain_pending_encodes_runs_all_tasks() {
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut pending = VecDeque::new();
+        for batch in 0..3 {
+            let mut tasks = FuturesOrdered::new();
+            for i in 0..3 {
+                let finished = finished.clone();
+                let task: EncodeTask = async move {
+                    tokio::task::yield_now().await;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    if batch == 0 && i == 0 {
+                        Err(Error::internal("failing encode"))
+                    } else {
+                        Err(Error::internal("not a real page"))
+                    }
+                }
+                .boxed();
+                tasks.push_back(task);
+            }
+            pending.push_back(tasks);
+        }
+        drain_pending_encodes(&mut pending).await;
+        assert!(pending.is_empty());
+        assert_eq!(finished.load(Ordering::SeqCst), 9);
     }
 }

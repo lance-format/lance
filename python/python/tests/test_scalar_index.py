@@ -26,7 +26,13 @@ from conftest import (
     progress_event_tags,
     stage_progress_values,
 )
-from lance._dataset.scanner import ColumnOrdering, ScannerBuilder
+from lance._dataset.scanner import (
+    ColumnOrdering,
+    ScannerBuilder,
+    VectorSearchQuery,
+    _scanner_from_snapshot,
+    _snapshot_scanner_builder,
+)
 from lance.indices import IndexConfig
 from lance.query import (
     BooleanQuery,
@@ -1963,7 +1969,7 @@ def test_ngram_fts(tmp_path):
 
 @pytest.mark.parametrize("base_tokenizer", ["simple", "icu"])
 def test_fts_fts(tmp_path, base_tokenizer):
-    # Tests creating two FTS indices with the same name but different parameters
+    # Tests creating two FTS indices with different names and parameters.
     dataset = lance.write_dataset(
         pa.table(
             {
@@ -1998,14 +2004,249 @@ def test_fts_fts(tmp_path, base_tokenizer):
         base_tokenizer=base_tokenizer,
     )
 
-    # There is no way to currently specify which index to use.  Instead
-    # it will always use the first index in the manifest.
+    # Unnamed queries retain the first compatible index in manifest order.
 
     results = dataset.to_table(full_text_query='"was a puppy"', prefilter=True)
     assert results.num_rows == 1
 
     results = dataset.to_table(full_text_query="was a puppy", prefilter=True)
     assert results.num_rows == 3
+
+
+def create_named_fts_dataset(tmp_path, indexed_rows=6):
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3, 4, 5],
+            "text": ["hello world", "hello", None, "hello world", "hello", "other"],
+            "other": ["hello"] * 6,
+            "vector": pa.array(
+                [[float(i), 0.0] for i in range(6)], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    dataset = lance.write_dataset(
+        data.slice(0, indexed_rows), tmp_path, max_rows_per_file=2
+    )
+    for name, tokenizer in [("simple_idx", "simple"), ("raw_idx", "raw")]:
+        dataset.create_scalar_index(
+            "text",
+            "INVERTED",
+            name=name,
+            replace=False,
+            base_tokenizer=tokenizer,
+            lower_case=False,
+            stem=False,
+            remove_stop_words=False,
+            with_position=True,
+            document_granularity=DocumentGranularity.ROW,
+        )
+    if indexed_rows < len(data):
+        dataset = lance.write_dataset(
+            data.slice(indexed_rows), tmp_path, mode="append", max_rows_per_file=2
+        )
+    return dataset
+
+
+@pytest.mark.parametrize("query_kind", ["string", "match", "phrase", "boolean"])
+def test_fts_index_name_query_forms(tmp_path, query_kind):
+    dataset = create_named_fts_dataset(tmp_path)
+    query = {
+        "string": "hello",
+        "match": MatchQuery("hello", "text"),
+        "phrase": PhraseQuery("hello", "text"),
+        "boolean": BooleanQuery([(Occur.MUST, MatchQuery("hello", "text"))]),
+    }[query_kind]
+    # The string request also verifies field inference from the named index.
+    named = {"query": query, "index_name": "raw_idx"}
+    actual = dataset.to_table(full_text_query=named).sort_by("id")
+    assert actual["id"].to_pylist() == [1, 4]
+    expected = dataset.to_table(
+        full_text_query={"query": query, "index_name": "simple_idx"}
+    )
+    assert sorted(expected["id"].to_pylist()) == [0, 1, 3, 4]
+
+    builder = ScannerBuilder(dataset).full_text_search(query, index_name="raw_idx")
+    assert builder.to_scanner().to_table().sort_by("id") == actual
+    snapshot = _snapshot_scanner_builder(builder)
+    assert _scanner_from_snapshot(dataset, snapshot).to_table().sort_by("id") == actual
+    # Replacing the request without a name clears its previous selection.
+    builder.full_text_search(query)
+    assert sorted(builder.to_scanner().to_table()["id"].to_pylist()) == [0, 1, 3, 4]
+
+
+@pytest.mark.parametrize("indexed_rows", [0, 2, 6], ids=["empty", "partial", "full"])
+def test_fts_index_name_coverage(tmp_path, indexed_rows):
+    dataset = create_named_fts_dataset(tmp_path, indexed_rows)
+    request = {"query": MatchQuery("hello", "text"), "index_name": "raw_idx"}
+    assert sorted(dataset.to_table(full_text_query=request)["id"].to_pylist()) == [1, 4]
+    indexed = dataset.to_table(full_text_query=request, fast_search=True)
+    assert sorted(indexed["id"].to_pylist()) == [i for i in [1, 4] if i < indexed_rows]
+
+
+@pytest.mark.parametrize("prefilter", [False, True])
+@pytest.mark.parametrize("use_builder", [False, True])
+def test_fts_index_name_vector_filter(tmp_path, prefilter, use_builder):
+    dataset = create_named_fts_dataset(tmp_path)
+    nearest = {"column": "vector", "q": [0.0, 0.0], "k": 6, "use_index": False}
+    query = MatchQuery("hello", "text")
+    if use_builder:
+        builder = (
+            ScannerBuilder(dataset)
+            .nearest(**nearest)
+            .prefilter(prefilter)
+            .filter(query, index_name="raw_idx")
+            .filter("id < 5")
+        )
+        assert sorted(builder.to_scanner().to_table()["id"].to_pylist()) == [1, 4]
+        snapshot = _snapshot_scanner_builder(builder)
+        assert sorted(
+            _scanner_from_snapshot(dataset, snapshot).to_table()["id"].to_pylist()
+        ) == [1, 4]
+        builder.filter(query)
+        assert sorted(builder.to_scanner().to_table()["id"].to_pylist()) == [0, 1, 3, 4]
+    else:
+        results = dataset.to_table(
+            nearest=nearest,
+            prefilter=prefilter,
+            filter={
+                "expr_filter": "id < 5",
+                "search_filter": query,
+                "index_name": "raw_idx",
+            },
+        )
+        assert sorted(results["id"].to_pylist()) == [1, 4]
+
+
+@pytest.mark.parametrize("indexed_rows", [0, 2, 6], ids=["empty", "partial", "full"])
+@pytest.mark.parametrize("fast_search", [False, True])
+@pytest.mark.parametrize(
+    "index_name, expected_ids", [("raw_idx", [1, 4]), ("simple_idx", [0, 1, 3, 4])]
+)
+def test_fts_index_name_vector_candidate_reranking(
+    tmp_path, indexed_rows, fast_search, index_name, expected_ids
+):
+    dataset = create_named_fts_dataset(tmp_path, indexed_rows)
+    dataset.create_index(
+        "vector",
+        "IVF_FLAT",
+        num_partitions=1,
+        ivf_centroids=np.zeros((1, 2), dtype=np.float32),
+    )
+    results = dataset.to_table(
+        full_text_query={
+            "query": MatchQuery("hello", "text"),
+            "index_name": index_name,
+        },
+        filter=VectorSearchQuery("vector", [0.0, 0.0], k=6, nprobes=1),
+        prefilter=True,
+        fast_search=fast_search,
+    )
+    ids = sorted(results["id"].to_pylist())
+    assert len(set(ids) & set(expected_ids)) / len(expected_ids) == 1.0
+    assert ids == expected_ids
+
+
+@pytest.mark.parametrize("option", ["full_text_query", "full_text_search", "filter"])
+def test_fts_index_name_default_options(tmp_path, option):
+    create_named_fts_dataset(tmp_path)
+    query = MatchQuery("hello", "text")
+    if option == "filter":
+        options = {
+            "nearest": {
+                "column": "vector",
+                "q": [0.0, 0.0],
+                "k": 6,
+                "use_index": False,
+            },
+            "filter": {"search_filter": query, "index_name": "raw_idx"},
+        }
+    else:
+        options = {option: {"query": query, "index_name": "raw_idx"}}
+    dataset = lance.dataset(tmp_path, default_scan_options=options)
+    assert sorted(dataset.to_table()["id"].to_pylist()) == [1, 4]
+    if option == "filter":
+        reset = dataset.to_table(filter=query)
+    else:
+        reset = dataset.to_table(full_text_query=query)
+    assert sorted(reset["id"].to_pylist()) == [0, 1, 3, 4]
+
+
+@pytest.mark.parametrize("index_name", ["", "missing_idx", "ngram_idx"])
+def test_fts_index_name_invalid_names(tmp_path, index_name):
+    dataset = create_named_fts_dataset(tmp_path)
+    dataset.create_scalar_index("text", "NGRAM", name="ngram_idx", replace=False)
+    with pytest.raises(ValueError) as error:
+        dataset.to_table(
+            full_text_query={"query": "hello", "index_name": index_name}, limit=0
+        )
+    if index_name:
+        assert index_name in str(error.value)
+    else:
+        assert "empty" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(MatchQuery("hello", "other"), id="wrong-field"),
+        pytest.param(MultiMatchQuery("hello", ["text", "other"]), id="multiple-fields"),
+        pytest.param(
+            MatchQuery(
+                "hello", "text", document_granularity=DocumentGranularity.LIST_ELEMENT
+            ),
+            id="wrong-granularity",
+        ),
+    ],
+)
+def test_fts_index_name_incompatible_query(tmp_path, query):
+    dataset = create_named_fts_dataset(tmp_path)
+    with pytest.raises(ValueError, match="raw_idx"):
+        dataset.to_table(full_text_query={"query": query, "index_name": "raw_idx"})
+
+
+@pytest.mark.parametrize(
+    "filter",
+    ["id = 1", {"expr_filter": "id = 1"}],
+)
+def test_fts_index_name_requires_text_filter(tmp_path, filter):
+    dataset = create_named_fts_dataset(tmp_path)
+    with pytest.raises(ValueError, match="index_name.*full-text filter"):
+        ScannerBuilder(dataset).filter(filter, index_name="raw_idx")
+
+
+def test_fts_index_name_list_granularity(tmp_path):
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3, 4],
+            "tags": pa.array(
+                [["hello world", "hello"], None, [], [None], [None, "hello"]],
+                type=pa.list_(pa.string()),
+            ),
+        }
+    )
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    for name, granularity in [
+        ("row_idx", DocumentGranularity.ROW),
+        ("element_idx", DocumentGranularity.LIST_ELEMENT),
+    ]:
+        dataset.create_scalar_index(
+            "tags",
+            "INVERTED",
+            name=name,
+            replace=False,
+            base_tokenizer="raw",
+            stem=False,
+            remove_stop_words=False,
+            document_granularity=granularity,
+        )
+    results = dataset.to_table(
+        full_text_query={
+            "query": MatchQuery("hello", "tags"),
+            "index_name": "element_idx",
+        }
+    ).sort_by("id")
+    assert results["id"].to_pylist() == [0, 4]
+    assert results["_doc_index"].to_pylist() == [[1], [1]]
 
 
 def test_indexed_filter_with_fts_index(tmp_path):
