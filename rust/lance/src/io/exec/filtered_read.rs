@@ -3890,8 +3890,8 @@ impl RowStreamRead {
             self.source.new_fields_schema.as_ref(),
             &self.source.intermediate_output_schema,
         )?;
-        // Repeated keys copy a fetched row once per repeat, beyond what was
-        // charged for the rows read.
+        // A key that repeats in the input gets one copy of its fetched row
+        // per repeat; charge those copies beyond what the read reserved.
         let copies = match &self.scan_budget {
             Some(scan_budget) => {
                 let fetched = |batch: &RecordBatch| -> DataFusionResult<u64> {
