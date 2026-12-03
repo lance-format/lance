@@ -32,7 +32,7 @@ use crate::format::MAGIC;
 use crate::format::pb;
 use crate::format::pbfile;
 use crate::format::pbfile::DirectEncoding;
-use crate::writer::structural::drain_pending_encodes;
+use crate::writer::structural::{drain_pending_encodes, unusable_writer_error};
 use crate::writer::{
     ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, ExpectedTypes, FileWriteSummary, FileWriterOptions,
     PAGE_BUFFER_ALIGNMENT,
@@ -172,6 +172,8 @@ pub struct Writer {
     page_spill: Option<PageSpillState>,
     /// Batches whose pages are being encoded but are not yet written.
     pending: VecDeque<FuturesOrdered<EncodeTask>>,
+    /// Set when pending pages were discarded after a failed write.
+    failed: bool,
 }
 
 fn initial_column_metadata() -> pbfile::ColumnMetadata {
@@ -215,6 +217,7 @@ impl Writer {
             page_spill: None,
             encoding_strategy: Box::new(ArrayFieldEncodingStrategy::new()),
             pending: VecDeque::new(),
+            failed: false,
             options,
         }
     }
@@ -479,61 +482,70 @@ impl Writer {
 
     /// Schedule one record batch and defer writing its pages.
     ///
-    /// The batch's pages are encoded in the background while up to
-    /// `max_pending` earlier batches wait to be written, always in the order
-    /// the batches were given. The output is identical to [`Self::write_batch`].
-    /// A batch whose encoding needs out-of-line buffers is rejected while any
-    /// earlier batch is unwritten. Any other operation on the writer first
-    /// writes all pending batches.
+    /// The batch's page encodes are spawned now and run in the background while up to
+    /// `max_pending` earlier batches wait to be written, always in the order the batches
+    /// were given. The output is identical to [`Self::write_batch`].
     ///
-    /// If an error occurs, the remaining pending encodes are run to
-    /// completion (and their results discarded) before it is returned, so no
-    /// encode task outlives the failed call.
+    /// A batch whose encoding needs out-of-line buffers is rejected while any earlier
+    /// batch is unwritten; the writer cannot be used afterwards. Any other operation on the
+    /// writer first writes all pending batches.
+    ///
+    /// A batch rejected by validation (for example a type mismatch) leaves the writer and
+    /// its pending batches untouched, so the caller may skip it and continue. If writing a
+    /// pending batch fails, the remaining pending encodes are run to completion and
+    /// discarded, and the writer is unusable: every later write and `finish` returns an
+    /// error rather than producing a file that lacks the discarded rows.
     pub async fn write_batch_deferred(
         &mut self,
         batch: &RecordBatch,
         max_pending: usize,
     ) -> Result<()> {
-        let result = self.try_write_batch_deferred(batch, max_pending).await;
-        if result.is_err() {
-            drain_pending_encodes(&mut self.pending).await;
-        }
-        result
-    }
-
-    async fn try_write_batch_deferred(
-        &mut self,
-        batch: &RecordBatch,
-        max_pending: usize,
-    ) -> Result<()> {
+        self.ensure_usable()?;
+        self.ensure_initialized(batch)?;
         let pages_pending = !self.pending.is_empty();
-        if let Some(tasks) = self.schedule_batch(batch, pages_pending).await? {
+        let scheduled = match self.schedule_batch(batch, pages_pending).await {
+            Ok(scheduled) => scheduled,
+            Err(err) => {
+                if self.failed {
+                    drain_pending_encodes(&mut self.pending).await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(tasks) = scheduled {
             self.pending.push_back(tasks);
         }
-        while self.pending.len() > max_pending {
-            let Some(tasks) = self.pending.pop_front() else {
-                break;
-            };
-            self.write_pages(tasks).await?;
-        }
-        Ok(())
+        self.write_pending_beyond(max_pending).await
     }
 
     /// Write every batch scheduled by [`Self::write_batch_deferred`].
     ///
-    /// If an error occurs, the remaining pending encodes are run to
-    /// completion (and their results discarded) before it is returned.
+    /// If writing fails, the remaining pending encodes are run to completion and
+    /// discarded and the writer is unusable afterwards (see [`Self::write_batch_deferred`]).
     pub async fn write_pending(&mut self) -> Result<()> {
-        let result = self.try_write_pending().await;
-        if result.is_err() {
-            drain_pending_encodes(&mut self.pending).await;
-        }
-        result
+        self.ensure_usable()?;
+        self.write_pending_beyond(0).await
     }
 
-    async fn try_write_pending(&mut self) -> Result<()> {
-        while let Some(tasks) = self.pending.pop_front() {
-            self.write_pages(tasks).await?;
+    /// Write the oldest pending batches until at most `keep` remain.
+    async fn write_pending_beyond(&mut self, keep: usize) -> Result<()> {
+        while self.pending.len() > keep {
+            let Some(tasks) = self.pending.pop_front() else {
+                break;
+            };
+            if let Err(err) = self.write_pages(tasks).await {
+                // The file now lacks these pages and the ones still pending.
+                self.failed = true;
+                drain_pending_encodes(&mut self.pending).await;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_usable(&self) -> Result<()> {
+        if self.failed {
+            return Err(unusable_writer_error());
         }
         Ok(())
     }
@@ -577,6 +589,7 @@ impl Writer {
         let encoding_tasks = self.encode_columns(&field_arrays, &mut external_buffers)?;
         let external_buffers = external_buffers.take_buffers();
         if pages_pending && !external_buffers.is_empty() {
+            self.failed = true;
             return Err(Error::invalid_input(
                 "a deferred batch needs out-of-line buffers while earlier batches are unwritten; \
                  write it with write_batch instead",

@@ -421,6 +421,8 @@ pub struct EncodingPipeline {
     field_rows_written: Vec<u64>,
     schema_metadata: HashMap<String, String>,
     options: FileWriterOptions,
+    /// Set when a deferred batch was rejected after the encoders consumed it.
+    unusable: bool,
 }
 
 impl EncodingPipeline {
@@ -434,6 +436,7 @@ impl EncodingPipeline {
             field_rows_written: Vec::new(),
             schema_metadata: HashMap::new(),
             options,
+            unusable: false,
         }
     }
 
@@ -663,6 +666,11 @@ impl EncodingPipeline {
         }
     }
 
+    /// Whether a rejected batch left the encoders holding rows that were never counted.
+    pub fn is_unusable(&self) -> bool {
+        self.unusable
+    }
+
     /// Start encoding `batch` and return its pending page encodes, in order.
     ///
     /// The pages are not written until the caller hands the tasks to
@@ -718,6 +726,8 @@ impl EncodingPipeline {
         let encoding_tasks = self.encode_columns(&field_arrays, &mut external_buffers)?;
         let external_buffers = external_buffers.take_buffers();
         if pages_pending && !external_buffers.is_empty() {
+            // The encoders already hold this batch's rows, which are not counted as written.
+            self.unusable = true;
             return Err(Error::invalid_input(
                 "a deferred batch needs out-of-line buffers while earlier batches are unwritten; \
                  write it with write_batch instead",
@@ -1253,6 +1263,14 @@ fn spawn_eagerly(task: EncodeTask) -> EncodeTask {
             .unwrap_or_else(|err| Err(Error::internal(format!("page encode task failed: {err}"))))
     }
     .boxed()
+}
+
+/// The error returned by a writer that discarded accepted rows and so cannot be finished.
+pub fn unusable_writer_error() -> Error {
+    Error::invalid_input(
+        "the file writer is unusable because a failed deferred write discarded accepted rows; \
+         abandon this writer and write the file again",
+    )
 }
 
 /// Runs every pending encode to completion and discards the results.

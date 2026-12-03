@@ -4387,7 +4387,7 @@ mod tests {
     }
 
     /// When a deferred page write fails, the error is returned, the encodes
-    /// still pending are drained, and the writer has nothing left to write.
+    /// still pending are drained, and the writer can no longer be finished.
     #[rstest]
     #[case::v2_0(ConcreteFileVersion::V2_0)]
     #[case::v2_1(ConcreteFileVersion::V2_1)]
@@ -4433,9 +4433,12 @@ mod tests {
             }
         }
         assert!(failed, "the injected write failure was never hit");
-        // The failed call drained the pending encodes, so only the writer's own
-        // (failing) sink remains: nothing is left to encode or write.
-        writer.write_pending().await.unwrap();
+        // The failed call drained the pending encodes and discarded their pages, so the
+        // writer must refuse to produce a file that is missing them.
+        assert!(writer.write_pending().await.is_err());
+        assert!(writer.write_batch_deferred(&batches[0], 4).await.is_err());
+        assert!(writer.write_batch(&batches[0]).await.is_err());
+        assert!(writer.finish().await.is_err());
     }
 
     /// Interleaving deferred writes with `write_batch`, `tell` and
@@ -4528,5 +4531,55 @@ mod tests {
             err.to_string().contains("out-of-line buffers"),
             "unexpected error: {err}"
         );
+        // The encoders consumed the rejected batch, so the file cannot be completed.
+        assert!(writer.write_batch_deferred(&batch, 4).await.is_err());
+        assert!(writer.finish().await.is_err());
+    }
+
+    /// The number of rows stored in the pages of the first column of a finished file.
+    async fn stored_rows(obj_store: &ObjectStore, path: &object_store::path::Path) -> u64 {
+        use prost::Message;
+        let file = obj_store.read_one_all(path).await.unwrap();
+        let footer = &file[file.len() - 40..];
+        let table = u64::from_le_bytes(footer[8..16].try_into().unwrap()) as usize;
+        let offset = u64::from_le_bytes(file[table..table + 8].try_into().unwrap()) as usize;
+        let length = u64::from_le_bytes(file[table + 8..table + 16].try_into().unwrap()) as usize;
+        let column =
+            crate::format::pbfile::ColumnMetadata::decode(&file[offset..offset + length]).unwrap();
+        column.pages.iter().map(|page| page.length).sum()
+    }
+
+    /// A batch rejected by validation leaves the accepted batches intact, so skipping it
+    /// and finishing writes every accepted row.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_deferred_batch_rejected_by_validation_keeps_accepted_rows(
+        #[case] version: ConcreteFileVersion,
+    ) {
+        let obj_store = Arc::new(ObjectStore::local());
+        let good =
+            arrow_array::record_batch!(("id", UInt64, (0..2048_u64).collect::<Vec<_>>())).unwrap();
+        let bad = arrow_array::record_batch!(("id", Utf8, ["bad"])).unwrap();
+        let tmp_path = TempObjFile::default();
+        let mut writer = create_writer(
+            obj_store.create(&tmp_path).await.unwrap(),
+            LanceSchema::try_from(good.schema().as_ref()).unwrap(),
+            version,
+            FileWriterOptions {
+                data_cache_bytes: Some(1024),
+                max_page_bytes: Some(1024),
+                keep_original_array: None,
+            },
+        )
+        .unwrap();
+        writer.write_batch_deferred(&good, 4).await.unwrap();
+        assert!(writer.write_batch_deferred(&bad, 4).await.is_err());
+        let summary = writer.finish().await.unwrap();
+        assert_eq!(summary.num_rows, 2048);
+        assert_eq!(stored_rows(&obj_store, &tmp_path).await, 2048);
     }
 }
