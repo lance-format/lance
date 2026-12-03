@@ -960,8 +960,24 @@ async fn assert_no_impact_bulk_conjunction_preserves_winner(with_phrase: bool) {
     assert!(published_floors[0] > 0.0);
     let winner_score = 2.0 * scorer.query_weight("lead") * scorer.doc_weight(63, 126);
     assert!(winner_score > published_floors[0]);
-    assert_eq!(results[1].len(), 1);
-    assert_eq!(results[1][0].document, DocId::new(0));
+    // Every document in the winner partition carries the same term frequencies
+    // over the same document length, so they all score identically.  The modern
+    // path therefore hands up the k-th document plus the ties it retains for the
+    // address-domain cut; the point of the assertion is that each one is a
+    // winner, so the floor partition's published threshold never pruned them.
+    assert!(!results[1].is_empty());
+    for candidate in &results[1] {
+        assert_eq!(candidate.doc_length, 126);
+        assert_eq!(
+            candidate.freqs.iter().map(|(_, freq)| *freq).sum::<u32>(),
+            126
+        );
+    }
+    assert!(
+        results[1]
+            .iter()
+            .any(|candidate| candidate.document == DocId::new(0))
+    );
 }
 
 #[tokio::test]
@@ -1366,4 +1382,107 @@ async fn test_phrase_query_accepts_same_position_alternatives() {
         .unwrap();
     row_ids.sort_unstable();
     assert_eq!(row_ids, vec![100, 101]);
+}
+
+/// One modern partition whose documents all score identically, written so that
+/// doc-id order is the exact reverse of row-address order -- the arrangement
+/// consolidation, the parallel build pipeline and remap all produce.
+async fn load_reversed_address_tie_index(
+    num_docs: u64,
+) -> (TempObjDir, Arc<LanceCache>, Arc<InvertedIndex>) {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new_with_format_version(
+        0,
+        false,
+        TokenSetFormat::default(),
+        InvertedListFormatVersion::V1,
+    );
+    builder.tokens.get_or_add("alpha");
+    builder
+        .posting_lists
+        .push(PostingListBuilder::new_with_posting_tail_codec(
+            false,
+            InvertedListFormatVersion::V1.posting_tail_codec(),
+        ));
+    for doc_id in 0..num_docs {
+        // Same frequency over the same document length for every document, so
+        // every one of them earns exactly the same BM25 score.
+        builder.posting_lists[0].add(doc_id as u32, PositionRecorder::Count(1));
+        builder.docs.append(FIRST_TIE_ADDRESS - doc_id, 4);
+    }
+    write_test_partition_with_optional_impacts_and_positions(
+        &store,
+        0,
+        builder,
+        TokenSetFormat::default(),
+        true,
+        false,
+    )
+    .await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let cache = Arc::new(LanceCache::with_capacity(4096));
+    let index = InvertedIndex::load(store, None, cache.as_ref())
+        .await
+        .unwrap();
+    (tmpdir, cache, index)
+}
+
+const FIRST_TIE_ADDRESS: u64 = 1_000;
+
+async fn search_reversed_address_tie(num_docs: u64, limit: usize) -> Vec<u64> {
+    let (_tmpdir, _cache, index) = load_reversed_address_tie_index(num_docs).await;
+    let (addresses, scores) = index
+        .bm25_search(
+            Arc::new(Tokens::new(vec!["alpha".to_owned()], DocType::Text)),
+            Arc::new(FtsSearchParams::new().with_limit(Some(limit))),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    // Guard the premise: if these did not all tie the test would prove nothing.
+    for score in &scores {
+        assert_eq!(*score, scores[0]);
+    }
+    addresses
+}
+
+#[tokio::test]
+async fn test_score_tie_within_partition_is_cut_on_row_address() {
+    // 20 documents tie and the partition may hold `limit` plus 32 of them, so
+    // the whole tie reaches the cut and the answer is exact: the lowest
+    // addresses win, even though they sit at the *end* of the posting list.
+    //
+    // Without tie retention the partition would hand up its four lowest doc
+    // ids -- addresses 1000, 999, 998 and 997 -- which is the opposite end.
+    let addresses = search_reversed_address_tie(20, 4).await;
+    assert_eq!(addresses, vec![981, 982, 983, 984]);
+}
+
+#[tokio::test]
+async fn test_score_tie_cut_on_row_address_is_stable_across_limits() {
+    // Pagination consistency: a wider limit must extend the narrower answer
+    // rather than reshuffle it.
+    let wide = search_reversed_address_tie(20, 8).await;
+    assert_eq!(wide, vec![981, 982, 983, 984, 985, 986, 987, 988]);
+    assert_eq!(wide[..4], search_reversed_address_tie(20, 4).await[..]);
+}
+
+#[tokio::test]
+async fn test_score_tie_larger_than_the_retention_budget_stays_ordered() {
+    // Past the retention budget a partition cannot offer the whole tie, so the
+    // winners are the best of what it did offer rather than the global lowest
+    // addresses. The result must still be sorted by address, and deterministic.
+    let addresses = search_reversed_address_tie(200, 4).await;
+    assert!(addresses.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(addresses, search_reversed_address_tie(200, 4).await);
 }

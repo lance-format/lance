@@ -711,3 +711,45 @@ fn test_wand_batches_lagging_iterators(#[values(false, true)] is_compressed: boo
     assert_eq!(candidate.0.doc_id(), 10);
     assert_eq!(wand.lead.len(), 3);
 }
+
+#[test]
+fn maxscore_disjunction_retains_ties_for_the_callers_own_order() {
+    use crate::scalar::inverted::wand::collector::TIE_RETENTION_LIMIT;
+
+    const NUM_DOCS: u32 = 512;
+    let mut docs = DocSet::default();
+    for doc_id in 0..NUM_DOCS {
+        docs.append(u64::from(doc_id), 1);
+    }
+    let make_wand = || {
+        let posting = PostingIterator::with_query_weight(
+            "term".to_owned(),
+            0,
+            0,
+            1.0,
+            generate_impact_posting_list_with_freqs(
+                (0..NUM_DOCS).collect(),
+                vec![1; NUM_DOCS as usize],
+                vec![1; NUM_DOCS as usize],
+            ),
+            docs.len(),
+        );
+        Wand::new(Operator::Or, std::iter::once(posting), &docs, UnitScorer)
+    };
+    let params = FtsSearchParams::new().with_limit(Some(1));
+
+    // Every document scores identically, so the k-th score is reached on the
+    // first document and the exclusive floor prunes all 511 ties behind it.
+    let exact = make_wand().search(&params, &NoOpMetricsCollector).unwrap();
+    assert_eq!(exact.len(), 1);
+
+    // Retention is what lets the caller order that tie on row address instead
+    // of the posting order MAXSCORE happens to visit it in. It is the floor
+    // that has to admit the tie: without the inclusive floor this path prunes
+    // every tie before the collector is ever offered one.
+    let retained = make_wand()
+        .with_tie_retention()
+        .search(&params, &NoOpMetricsCollector)
+        .unwrap();
+    assert_eq!(retained.len(), 1 + TIE_RETENTION_LIMIT);
+}
