@@ -372,10 +372,9 @@ pub struct OptimizeIndexTask {
     pub group: u32,
     /// The fragments to index, by id in the dataset at `read_version`.
     pub fragments: Vec<u32>,
-    /// The segment supplying the build parameters or vector model. A split
-    /// ZoneMap build uses the first eligible source, or the newest segment
-    /// when appending only. A split vector rebuild uses a model-only segment
-    /// trained by the planner.
+    /// The segment supplying the build parameters or vector model, usually
+    /// the newest committed segment. A split vector rebuild uses a model-only
+    /// segment trained by the planner.
     #[serde(with = "index_metadata_hex")]
     pub reference: IndexMetadata,
     /// The committed segments this task may fold into its output. For an
@@ -1112,13 +1111,8 @@ async fn plan_split_scalar_index(
         .collect();
     let required_version = (!is_zonemap).then_some(last.index_version);
     let mut absorbed = maintenance_candidates(dataset, name, required_version, selected).await?;
-    let reference = if is_zonemap {
-        absorbed.first().copied().unwrap_or(last)
-    } else {
-        last
-    };
     let fragments = if is_zonemap
-        && scalar::zonemap::requires_rebuild_from_metadata(dataset, &absorbed).await?
+        && scalar::zonemap::requires_rebuild_from_metadata(dataset, last, &absorbed).await?
     {
         let mut coverage: RoaringBitmap = fragments
             .iter()
@@ -1140,7 +1134,7 @@ async fn plan_split_scalar_index(
         fragments
     };
     Ok(Some(SplitInputs {
-        reference: reference.clone(),
+        reference: last.clone(),
         fragments,
         absorbed: absorbed.into_iter().cloned().collect(),
         replaces,
@@ -3465,33 +3459,30 @@ mod tests {
     #[rstest::rstest]
     #[case::zone_size_full((2, true), (4, true), false)]
     #[case::zone_size_partial((2, true), (4, true), true)]
-    #[case::null_policy_full((2, false), (2, true), false)]
+    #[case::null_policy_full((2, true), (2, false), false)]
     #[tokio::test]
     async fn test_zonemap_distributed_rebuild_incompatible_parameters(
-        #[case] reference_params: (u64, bool),
-        #[case] other_params: (u64, bool),
+        #[case] old_params: (u64, bool),
+        #[case] new_params: (u64, bool),
         #[case] partial_commit: bool,
     ) {
         let mut dataset = write_dataset("memory://", 8, 4).await;
-        let mut staged = Vec::new();
-        for (fragment, (rows_per_zone, store_null_bitmap)) in
-            [(0, reference_params), (1, other_params)]
-        {
+        for (fragment, (rows_per_zone, store_null_bitmap)) in [(0, old_params), (1, new_params)] {
             let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
                 .with_params(&serde_json::json!({"rows_per_zone": rows_per_zone, "store_null_bitmap": store_null_bitmap}));
-            staged.push(
+            let segment =
                 CreateIndexBuilder::new(&mut dataset, &["id"], IndexType::ZoneMap, &params)
                     .name(SCALAR_INDEX.into())
+                    .replace(true)
                     .fragments(vec![fragment])
                     .execute_uncommitted()
                     .await
-                    .unwrap(),
-            );
+                    .unwrap();
+            dataset
+                .commit_existing_index_segments(SCALAR_INDEX, "id", vec![segment])
+                .await
+                .unwrap();
         }
-        dataset
-            .commit_existing_index_segments(SCALAR_INDEX, "id", staged)
-            .await
-            .unwrap();
         append(&mut dataset, 4, 4).await;
         let options = OptimizeOptions::merge(2)
             .max_rows_per_task(Some(4))
@@ -3536,16 +3527,23 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let rebuilt = segments(&dataset, SCALAR_INDEX).await;
+        append(&mut dataset, 4, 4).await;
+        dataset
+            .optimize_indices(&OptimizeOptions::append().max_rows_per_task(Some(4)))
+            .await
+            .unwrap();
         let committed = segments(&dataset, SCALAR_INDEX).await;
+        assert_eq!(committed.len(), rebuilt.len() + 1);
         assert_eq!(coverage(&committed), *dataset.table_state.fragment_bitmap);
         for segment in &committed {
             assert_eq!(
                 scalar::zonemap::stored_merge_parameters(&dataset, segment)
                     .await
                     .unwrap(),
-                reference_params,
+                new_params,
             );
         }
-        assert_scalar_query_matches_scan(&dataset, "id >= 2 AND id < 10").await;
+        assert_scalar_query_matches_scan(&dataset, "id >= 2 AND id < 14").await;
     }
 }

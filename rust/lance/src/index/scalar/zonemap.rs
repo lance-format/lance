@@ -42,12 +42,16 @@ pub(in crate::index) async fn requires_rebuild(
     {
         return Ok(true);
     }
-    requires_rebuild_from_metadata(dataset, segments).await
+    let Some(&reference) = segments.first() else {
+        return Ok(false);
+    };
+    requires_rebuild_from_metadata(dataset, reference, segments).await
 }
 
-/// Check version and parameter compatibility after the planner accepts source locations.
+/// Whether the sources need rebuilding to match the current format and reference settings.
 pub(in crate::index) async fn requires_rebuild_from_metadata(
     dataset: &Dataset,
+    reference: &IndexMetadata,
     segments: &[&IndexMetadata],
 ) -> Result<bool> {
     if segments
@@ -56,15 +60,17 @@ pub(in crate::index) async fn requires_rebuild_from_metadata(
     {
         return Ok(true);
     }
-    let [reference, rest @ ..] = segments else {
-        return Ok(false);
-    };
-    if rest.is_empty() {
+    if segments
+        .iter()
+        .all(|segment| segment.uuid == reference.uuid)
+    {
         return Ok(false);
     }
     let expected = stored_merge_parameters(dataset, reference).await?;
-    for segment in rest {
-        if stored_merge_parameters(dataset, segment).await? != expected {
+    for &segment in segments {
+        if segment.uuid != reference.uuid
+            && stored_merge_parameters(dataset, segment).await? != expected
+        {
             return Ok(true);
         }
     }
