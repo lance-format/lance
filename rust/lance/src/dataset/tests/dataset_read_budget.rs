@@ -425,7 +425,7 @@ async fn test_budgeted_reads_match_unbudgeted(
     assert_released(&dataset);
 }
 
-/// Each read path reserves memory under a limit. `TakeExec` takes its row
+/// Each read path reserves memory under a read memory limit. `TakeExec` takes its row
 /// addresses from an unlimited scan, so only the take can reserve.
 #[rstest]
 #[case::scan(Read::Scan)]
@@ -451,7 +451,7 @@ async fn test_every_read_path_is_budgeted(#[case] kind: Read) {
     assert_released(&dataset);
 }
 
-/// Compaction under a limit admits each fragment it rewrites, whether every
+/// Compaction under a read memory limit admits each fragment it rewrites, whether every
 /// fragment overdraws or they fit, and writes the same rows.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -573,7 +573,7 @@ async fn test_cancelled_compaction_stops_waiting() {
     assert_released(&dataset);
 }
 
-/// Under a limit, a filtered read has no I/O buffer of its own unless one is
+/// Under a read memory limit, a filtered read has no I/O buffer of its own unless one is
 /// set on it: the limit's admissions already count its bytes in flight.
 #[tokio::test]
 async fn test_limit_replaces_the_default_io_buffer() {
@@ -636,7 +636,7 @@ async fn test_budgeted_reads_of_any_batch_size(#[values(3, 1024, 65536)] batch_s
     }
 }
 
-/// Many queries at once, each a different read path, under a limit far below
+/// Many queries at once, each a different read path, under a read memory limit far below
 /// what they want together.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_many_concurrent_budgeted_reads() {

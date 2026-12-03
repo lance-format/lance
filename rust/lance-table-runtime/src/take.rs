@@ -499,7 +499,7 @@ impl Table {
 
 /// Charges what reading `ranges` with `reader` loads to the session's read
 /// memory budget, without waiting: a take's caller may hold a paused scan
-/// whose memory only it can release. `ranges` is built only under a budget.
+/// whose memory only it can release. `ranges` is built only under a read memory limit.
 async fn charge_read(
     read_budget: Option<&Arc<ReadMemoryBudget>>,
     reader: &FragmentReader,

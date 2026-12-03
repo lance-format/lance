@@ -111,7 +111,7 @@ async fn open_scan_fragment(
 
 type FragmentBatchStream = BoxStream<'static, Result<BoxFuture<'static, Result<RecordBatch>>>>;
 
-/// Reads `file_fragments` a unit at a time under a read memory budget,
+/// Reads `file_fragments` a unit at a time under a read memory limit,
 /// admitting units in the order the scan consumes them.
 #[allow(clippy::too_many_arguments)]
 fn budgeted_fragment_batches(

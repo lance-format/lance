@@ -493,7 +493,7 @@ struct FilteredReadStream {
     ///
     /// This stream can be shared by multiple partitions
     task_stream: Arc<AsyncMutex<BoxStream<'static, Result<MaterializedReadBatchesFut>>>>,
-    /// Under a read memory budget with multiple partitions, the partitions
+    /// Under a read memory limit with multiple partitions, the partitions
     /// take units from here instead and `task_stream` is empty.
     budgeted_units: Option<SharedUnits>,
     /// The scan scheduler for the scan
@@ -3411,7 +3411,7 @@ struct RowStreamRead {
     stable_row_id_fragments: OnceCell<StableRowIdFragments>,
     global_metrics: Arc<FilteredReadGlobalMetrics>,
     baseline_metrics: BaselineMetrics,
-    /// Under a read memory budget, the reader whose siblings read each batch.
+    /// Under a read memory limit, the reader whose siblings read each batch.
     scan_budget: Option<ScanBudget>,
 }
 

@@ -87,7 +87,7 @@ impl FragmentOpener {
 }
 
 /// A fragment opened for reading. A scan reads its planned ranges either all at
-/// once or, under a read memory budget, a unit at a time.
+/// once or, under a read memory limit, a unit at a time.
 pub(super) struct OpenedFragmentRead {
     dataset: Arc<Dataset>,
     reader: FragmentReader,

@@ -54,7 +54,7 @@ impl UnitQueue {
 }
 
 impl FilteredReadStream {
-    /// The read's tasks under a budget. With several partitions, the
+    /// The read's tasks under a read memory limit. With several partitions, the
     /// partitions take the units from the returned [`SharedUnits`] instead
     /// and the task stream is empty.
     pub(super) fn budgeted_streams(
@@ -206,7 +206,7 @@ impl FilteredReadStream {
 }
 
 impl RowStreamRead {
-    /// Under a read memory budget, the rows per batch that keep one batch's
+    /// Under a read memory limit, the rows per batch that keep one batch's
     /// read to about one unit, estimated from single rows spread over the
     /// first fragment. Falls back to `batch_rows`, with a debug log, if the
     /// estimate fails.
