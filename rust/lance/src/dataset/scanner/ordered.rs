@@ -230,9 +230,14 @@ impl Scanner {
             {
                 continue;
             }
-            let scan =
-                OrderedIndexScanExec::try_new(self.dataset.clone(), segments, query, options, None)
-                    .await?;
+            let scan = OrderedIndexScanExec::try_new_with_segments(
+                self.dataset.clone(),
+                segments,
+                query,
+                options,
+                None,
+            )
+            .await?;
             return Ok(Some(scan));
         }
         Ok(None)

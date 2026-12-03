@@ -83,7 +83,9 @@ use crate::{Dataset, index::DatasetIndexInternalExt};
 /// # async fn test(dataset: Arc<Dataset>) -> Result<()> {
 /// let segments = dataset.load_indices_by_name("ts_idx").await?;
 /// let newest_first = SortOptions { descending: true, nulls_first: false };
-/// let scan = OrderedIndexScanExec::try_new(dataset, segments, None, newest_first, None).await?;
+/// let scan =
+///     OrderedIndexScanExec::try_new_with_segments(dataset, segments, None, newest_first, None)
+///         .await?;
 /// let newest_ten = scan.with_fetch(Some(10));
 /// # Ok(())
 /// # }
@@ -108,6 +110,64 @@ struct SegmentScan {
 }
 
 impl OrderedIndexScanExec {
+    /// Plans an ordered read of `segment`, one segment of a single-column
+    /// B-tree index on `dataset`. A segment that also declares carried columns
+    /// is read by its key; the carried values stay out of the output.
+    ///
+    /// `query` limits the read to the rows it selects, and `options` is the key
+    /// order. `fragments`, when set, limits the output to rows in those
+    /// fragments.
+    ///
+    /// This opens the segment and checks that it can stream in key order
+    /// without reading a data page, so a planner that gets an error can keep
+    /// its sort. [`Self::try_new_with_segments`] reads several segments of the
+    /// index as one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] when the segment is keyed on more or
+    /// fewer than one column, names a field the dataset does not have, or
+    /// records no fragment coverage, or when the index rejects `query`.
+    ///
+    /// Returns [`Error::NotSupported`] in these cases:
+    ///
+    /// - The dataset uses stable row ids and the segment stores them instead
+    ///   of row addresses. Segments written before the row address migration
+    ///   do.
+    /// - A data overlay committed after the segment changes a keyed column in
+    ///   a fragment the scan reads.
+    /// - The index cannot search in key order, because it is not a B-tree or
+    ///   its pages are not in key order.
+    ///
+    /// Returns [`Error::Index`] when the index returns a key type other than
+    /// the column's.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::deps::arrow_schema::SortOptions;
+    /// # use lance::index::DatasetIndexExt;
+    /// # use lance::io::exec::ordered_index_scan::OrderedIndexScanExec;
+    /// # use lance::{Dataset, Result};
+    /// # async fn test(dataset: Arc<Dataset>) -> Result<()> {
+    /// let segment = dataset.load_indices_by_name("ts_idx").await?.remove(0);
+    /// let newest_first = SortOptions { descending: true, nulls_first: false };
+    /// let scan =
+    ///     OrderedIndexScanExec::try_new(dataset, segment, None, newest_first, None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn try_new(
+        dataset: Arc<Dataset>,
+        segment: IndexMetadata,
+        query: Option<Arc<dyn AnyQuery>>,
+        options: SortOptions,
+        fragments: Option<&RoaringBitmap>,
+    ) -> Result<Self> {
+        Self::try_new_with_segments(dataset, vec![segment], query, options, fragments).await
+    }
+
     /// Plans an ordered read of `segments`, the segments of a single-column
     /// B-tree index on `dataset`. A segment that also declares carried columns
     /// is read by its key; the carried values stay out of the output.
@@ -140,7 +200,25 @@ impl OrderedIndexScanExec {
     ///
     /// Returns [`Error::Index`] when the index returns a key type other than
     /// the column's.
-    pub async fn try_new(
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::deps::arrow_schema::SortOptions;
+    /// # use lance::index::DatasetIndexExt;
+    /// # use lance::io::exec::ordered_index_scan::OrderedIndexScanExec;
+    /// # use lance::{Dataset, Result};
+    /// # async fn test(dataset: Arc<Dataset>) -> Result<()> {
+    /// let segments = dataset.load_indices_by_name("ts_idx").await?;
+    /// let newest_first = SortOptions { descending: true, nulls_first: false };
+    /// let scan =
+    ///     OrderedIndexScanExec::try_new_with_segments(dataset, segments, None, newest_first, None)
+    ///         .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn try_new_with_segments(
         dataset: Arc<Dataset>,
         segments: Vec<IndexMetadata>,
         query: Option<Arc<dyn AnyQuery>>,
@@ -890,7 +968,7 @@ mod tests {
         });
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            vec![key_segment(&dataset).await],
+            key_segment(&dataset).await,
             query,
             options,
             allowed.as_ref(),
@@ -966,7 +1044,7 @@ mod tests {
         let plan = || async {
             OrderedIndexScanExec::try_new(
                 dataset.clone(),
-                vec![segment.clone()],
+                segment.clone(),
                 None,
                 ASC_NULLS_LAST,
                 None,
@@ -1025,15 +1103,9 @@ mod tests {
         let dataset = fixture(false, false, None).await;
         let segment = key_segment(&dataset).await;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(
-            OrderedIndexScanExec::try_new(
-                dataset.clone(),
-                vec![segment.clone()],
-                None,
-                options,
-                None,
-            )
-            .await
-            .unwrap(),
+            OrderedIndexScanExec::try_new(dataset.clone(), segment.clone(), None, options, None)
+                .await
+                .unwrap(),
         );
         let ordering = LexOrdering::new([PhysicalSortExpr::new(
             Arc::new(Column::new("key", 0)),
@@ -1061,15 +1133,10 @@ mod tests {
             Bound::Included(ScalarValue::Int32(Some(40))),
             Bound::Excluded(ScalarValue::Int32(Some(120))),
         );
-        let filtered = OrderedIndexScanExec::try_new(
-            dataset,
-            vec![segment],
-            Some(Arc::new(range)),
-            options,
-            None,
-        )
-        .await
-        .unwrap();
+        let filtered =
+            OrderedIndexScanExec::try_new(dataset, segment, Some(Arc::new(range)), options, None)
+                .await
+                .unwrap();
         assert_eq!(
             displayable(&filtered).one_line().to_string().trim(),
             format!(
@@ -1087,15 +1154,10 @@ mod tests {
         let dataset = fixture(false, false, None).await;
         let mut segment = key_segment(&dataset).await;
         malform(&mut segment);
-        let error = OrderedIndexScanExec::try_new(
-            dataset,
-            vec![segment.clone()],
-            None,
-            ASC_NULLS_FIRST,
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error =
+            OrderedIndexScanExec::try_new(dataset, segment.clone(), None, ASC_NULLS_FIRST, None)
+                .await
+                .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains("index 'key_idx'"), "{error}");
         assert!(
@@ -1136,7 +1198,7 @@ mod tests {
         let plan = |dataset: Arc<Dataset>| async move {
             OrderedIndexScanExec::try_new(
                 dataset.clone(),
-                vec![key_segment(&dataset).await],
+                key_segment(&dataset).await,
                 None,
                 ASC_NULLS_LAST,
                 None,
@@ -1187,15 +1249,10 @@ mod tests {
         let mut segment = key_segment(&dataset).await;
         segment.fields = vec![dataset.schema().field("name").unwrap().id];
 
-        let error = OrderedIndexScanExec::try_new(
-            dataset,
-            vec![segment.clone()],
-            None,
-            ASC_NULLS_FIRST,
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error =
+            OrderedIndexScanExec::try_new(dataset, segment.clone(), None, ASC_NULLS_FIRST, None)
+                .await
+                .unwrap_err();
         assert!(matches!(error, Error::Index { .. }), "{error}");
         for expected in [
             "index 'key_idx'",
@@ -1216,10 +1273,9 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
-        let error =
-            OrderedIndexScanExec::try_new(dataset, vec![segment], None, ASC_NULLS_FIRST, None)
-                .await
-                .unwrap_err();
+        let error = OrderedIndexScanExec::try_new(dataset, segment, None, ASC_NULLS_FIRST, None)
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
         assert!(error.to_string().contains("index 'value_idx'"), "{error}");
     }
@@ -1249,7 +1305,7 @@ mod tests {
 
         let error = OrderedIndexScanExec::try_new(
             Arc::new(dataset),
-            vec![segment.clone()],
+            segment.clone(),
             None,
             ASC_NULLS_FIRST,
             None,
@@ -1328,15 +1384,10 @@ mod tests {
             .unwrap();
 
         let segment = key_segment(&dataset).await;
-        let error = OrderedIndexScanExec::try_new(
-            Arc::new(dataset),
-            vec![segment],
-            None,
-            ASC_NULLS_LAST,
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error =
+            OrderedIndexScanExec::try_new(Arc::new(dataset), segment, None, ASC_NULLS_LAST, None)
+                .await
+                .unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
         assert!(
             error.to_string().contains("previous max above current min"),
@@ -1408,7 +1459,7 @@ mod tests {
         );
         let error = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            vec![segment.clone()],
+            segment.clone(),
             Some(Arc::new(range)),
             ASC_NULLS_LAST,
             None,
@@ -1439,7 +1490,7 @@ mod tests {
         allowed.remove(overlaid);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            vec![key_segment(&dataset).await],
+            key_segment(&dataset).await,
             None,
             ASC_NULLS_LAST,
             Some(&allowed),
@@ -1497,7 +1548,7 @@ mod tests {
         let dataset = Arc::new(dataset);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            vec![key_segment(&dataset).await],
+            key_segment(&dataset).await,
             None,
             ASC_NULLS_LAST,
             None,
@@ -1534,7 +1585,7 @@ mod tests {
         let dataset = Arc::new(indexed_dataset(batch, "parent.key", false).await);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            vec![key_segment(&dataset).await],
+            key_segment(&dataset).await,
             None,
             options,
             None,
@@ -1570,7 +1621,7 @@ mod tests {
         let dataset = Arc::new(indexed_dataset(batch, "my-col", false).await);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            vec![key_segment(&dataset).await],
+            key_segment(&dataset).await,
             None,
             ASC_NULLS_LAST,
             None,
@@ -1624,7 +1675,7 @@ mod tests {
         let plan = || async {
             OrderedIndexScanExec::try_new(
                 dataset.clone(),
-                vec![segment.clone()],
+                segment.clone(),
                 None,
                 ASC_NULLS_LAST,
                 None,
@@ -1676,7 +1727,7 @@ mod tests {
         let dataset = Arc::new(dataset);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            vec![key_segment(&dataset).await],
+            key_segment(&dataset).await,
             None,
             ASC_NULLS_LAST,
             None,
@@ -1759,7 +1810,7 @@ mod tests {
         let allowed = allowed.map(RoaringBitmap::from_iter);
         let plan = OrderedIndexScanExec::try_new(
             dataset.clone(),
-            vec![key_segment(&dataset).await],
+            key_segment(&dataset).await,
             None,
             ASC_NULLS_LAST,
             allowed.as_ref(),
@@ -1981,12 +2032,17 @@ mod tests {
             1 => String::new(),
             count => format!(", segments={count}"),
         };
-        let plan =
-            OrderedIndexScanExec::try_new(dataset.clone(), index_segments, None, options, None)
-                .await
-                .unwrap()
-                .with_fetch(fetch)
-                .unwrap();
+        let plan = OrderedIndexScanExec::try_new_with_segments(
+            dataset.clone(),
+            index_segments,
+            None,
+            options,
+            None,
+        )
+        .await
+        .unwrap()
+        .with_fetch(fetch)
+        .unwrap();
 
         let live = live_keys(&dataset).await;
         let mut expected = live
@@ -2078,9 +2134,15 @@ mod tests {
         let dataset = Arc::new(segmented_fixture(Keys::OverlappingRanges, 2).await);
         let mut segments = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
         malform(&mut segments);
-        let error = OrderedIndexScanExec::try_new(dataset, segments, None, ASC_NULLS_LAST, None)
-            .await
-            .unwrap_err();
+        let error = OrderedIndexScanExec::try_new_with_segments(
+            dataset,
+            segments,
+            None,
+            ASC_NULLS_LAST,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(is_expected_kind(&error), "{error}");
         assert!(error.to_string().contains(message), "{message}: {error}");
     }
@@ -2092,7 +2154,7 @@ mod tests {
         let first_fragments = segments[0].fragment_bitmap.clone().unwrap();
         *segments[1].fragment_bitmap.as_mut().unwrap() |= &first_fragments;
         let allowed = segments[1].fragment_bitmap.as_ref().unwrap() - &first_fragments;
-        let plan = OrderedIndexScanExec::try_new(
+        let plan = OrderedIndexScanExec::try_new_with_segments(
             dataset.clone(),
             segments,
             None,
