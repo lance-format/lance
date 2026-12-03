@@ -171,8 +171,10 @@ impl RowStreamRead {
                 .right_stream()
         } else {
             let this = self.clone();
+            // Each batch is read under one reservation, so a large input batch
+            // is split too.
             futures::stream::once(async move {
-                coalesce_batches(input, this.budgeted_batch_rows(batch_target_rows).await)
+                StrictBatchSizeStream::new(input, this.budgeted_batch_rows(batch_target_rows).await)
             })
             .flatten()
             .right_stream()

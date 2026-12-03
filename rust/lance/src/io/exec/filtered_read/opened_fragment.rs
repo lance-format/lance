@@ -124,6 +124,18 @@ impl OpenedFragmentRead {
         read_budget::plan_units(&self.reader, &self.ranges, self.batch_size, scan).await
     }
 
+    pub(super) fn unit_splitter(&self, unit: ReadUnit) -> UnitSplitter {
+        UnitSplitter::new(unit, self.batch_size)
+    }
+
+    pub(super) async fn next_unit(
+        &self,
+        splitter: &mut UnitSplitter,
+        scan: &ScanBudget,
+    ) -> Result<Option<ReadUnit>> {
+        splitter.next_unit(&self.reader, scan).await
+    }
+
     /// The rows and estimate of all of the planned ranges.
     pub(super) async fn estimate_all(&self) -> Result<(u64, ReadEstimate)> {
         let estimate = self

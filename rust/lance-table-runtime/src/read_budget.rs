@@ -13,6 +13,7 @@
 //! For the other bytes, a scan assumes `UNMEASURED_DECODED_PER_RAW` until it
 //! has decoded a batch, then uses what its batches decoded to.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -36,13 +37,29 @@ const DECODED_FALL_WEIGHT: f64 = 0.25;
 /// decode to a few times their size on disk.
 const UNMEASURED_DECODED_PER_RAW: f64 = 4.0;
 
+/// Rows in the unit a reader measures first when its decoded size is unknown.
+/// It is admitted on the assumed ratio, so it is kept small: data that decodes
+/// to far more than its size on disk passes the limit by only those rows.
+const PROBE_UNIT_ROWS: u64 = 128;
+
 /// Ranges of one fragment that a budgeted scan admits and reads together.
 pub struct ReadUnit {
     pub ranges: Vec<Range<u64>>,
     pub estimate: ReadEstimate,
+    /// Set if this is the unit its reader's start gate let through to be
+    /// measured.
+    probe: Option<GateProbe>,
 }
 
 impl ReadUnit {
+    pub fn new(ranges: Vec<Range<u64>>, estimate: ReadEstimate) -> Self {
+        Self {
+            ranges,
+            estimate,
+            probe: None,
+        }
+    }
+
     pub fn rows(&self) -> u64 {
         range_rows(&self.ranges)
     }
@@ -53,33 +70,42 @@ pub fn range_rows(ranges: &[Range<u64>]) -> u64 {
     ranges.iter().map(|range| range.end - range.start).sum()
 }
 
-/// Splits sorted `ranges` into consecutive groups of `rows_per_unit` rows (the
-/// last group may be smaller).
-pub fn split_ranges(ranges: &[Range<u64>], rows_per_unit: u64) -> Vec<Vec<Range<u64>>> {
-    let mut units = Vec::new();
-    let mut unit = Vec::new();
-    let mut unit_rows = 0;
-    for range in ranges {
-        let mut start = range.start;
-        while start < range.end {
-            let end = range.end.min(start + rows_per_unit - unit_rows);
-            unit.push(start..end);
-            unit_rows += end - start;
-            start = end;
-            if unit_rows == rows_per_unit {
-                units.push(std::mem::take(&mut unit));
-                unit_rows = 0;
-            }
+/// Takes the first `rows` rows of sorted `ranges` off its front.
+fn take_rows(ranges: &mut VecDeque<Range<u64>>, mut rows: u64) -> Vec<Range<u64>> {
+    let mut taken = Vec::new();
+    while rows > 0
+        && let Some(range) = ranges.front_mut()
+    {
+        let end = range.end.min(range.start + rows);
+        if end > range.start {
+            taken.push(range.start..end);
+            rows -= end - range.start;
+        }
+        range.start = end;
+        if range.is_empty() {
+            ranges.pop_front();
         }
     }
-    if !unit.is_empty() {
-        units.push(unit);
-    }
-    units
+    taken
 }
 
-/// Splits `ranges` of `reader` into units of about one of `scan`'s units of
-/// memory each.
+/// The rows of a unit of about one of `scan`'s units of memory, for a read of
+/// `rows` rows loading `estimate`, assuming each row takes an even share.
+fn rows_per_unit(rows: u64, estimate: ReadEstimate, batch_size: u64, scan: &ScanBudget) -> u64 {
+    let units = (scan.memory(estimate) / scan.unit_bytes() as f64).ceil();
+    let rows_per_unit = rows.div_ceil((units as u64).max(1));
+    // Whole batches avoid short batches at unit ends, but a unit smaller than
+    // one batch is decoded as its own smaller batch rather than rounded up past
+    // the target.
+    if rows_per_unit >= batch_size {
+        rows_per_unit.next_multiple_of(batch_size)
+    } else {
+        rows_per_unit
+    }
+}
+
+/// Splits sorted `ranges` of `reader` into units of about one of `scan`'s
+/// units of memory each, with what the scan has learned so far.
 pub async fn plan_units(
     reader: &FragmentReader,
     ranges: &[Range<u64>],
@@ -88,30 +114,81 @@ pub async fn plan_units(
 ) -> Result<Vec<ReadUnit>> {
     let estimate = reader.estimate_read(ranges.to_vec().into()).await?;
     let rows = range_rows(ranges);
-    let batch_size = (batch_size as u64).max(1);
-    let units = (scan.memory(estimate) / scan.unit_bytes() as f64).ceil();
-    let rows_per_unit = rows.div_ceil((units as u64).max(1));
-    // Whole batches avoid short batches at unit ends, but a unit smaller than
-    // one batch is decoded as its own smaller batch rather than rounded up past
-    // the target.
-    let rows_per_unit = if rows_per_unit >= batch_size {
-        rows_per_unit.next_multiple_of(batch_size)
-    } else {
-        rows_per_unit
-    };
+    let rows_per_unit = rows_per_unit(rows, estimate, (batch_size as u64).max(1), scan);
     if rows_per_unit >= rows {
-        return Ok(vec![ReadUnit {
-            ranges: ranges.to_vec(),
-            estimate,
-        }]);
+        return Ok(vec![ReadUnit::new(ranges.to_vec(), estimate)]);
     }
-    futures::future::try_join_all(split_ranges(ranges, rows_per_unit).into_iter().map(
-        |ranges| async move {
-            let estimate = reader.estimate_read(ranges.clone().into()).await?;
-            Ok(ReadUnit { ranges, estimate })
-        },
-    ))
+    let mut remaining = VecDeque::from(ranges.to_vec());
+    let mut units = Vec::new();
+    while !remaining.is_empty() {
+        units.push(take_rows(&mut remaining, rows_per_unit));
+    }
+    futures::future::try_join_all(units.into_iter().map(|ranges| async move {
+        let estimate = reader.estimate_read(ranges.clone().into()).await?;
+        Ok(ReadUnit::new(ranges, estimate))
+    }))
     .await
+}
+
+/// Splits a reader's planned units again, in the order it admits them, once
+/// the scan has learned how large their data decodes.
+///
+/// Units are planned ahead with an assumed ratio for data of unknown decoded
+/// size. A reader's first such unit is split down to a small unit to measure;
+/// its next ones wait until that is measured (or dropped) and are then split
+/// to the target with the learned ratio.
+pub struct UnitSplitter {
+    remaining: VecDeque<Range<u64>>,
+    remaining_rows: u64,
+    rows: u64,
+    estimate: ReadEstimate,
+    batch_size: u64,
+}
+
+impl UnitSplitter {
+    pub fn new(unit: ReadUnit, batch_size: u32) -> Self {
+        let rows = unit.rows();
+        Self {
+            remaining: unit.ranges.into(),
+            remaining_rows: rows,
+            rows,
+            estimate: unit.estimate,
+            batch_size: (batch_size as u64).max(1),
+        }
+    }
+
+    /// The next unit, or `None` once every row is in a unit.
+    pub async fn next_unit(
+        &mut self,
+        reader: &FragmentReader,
+        scan: &ScanBudget,
+    ) -> Result<Option<ReadUnit>> {
+        if self.remaining_rows == 0 {
+            return Ok(None);
+        }
+        let mut probe = None;
+        if self.estimate.unknown_bytes > 0 {
+            probe = scan.gate.probe_or_wait(&scan.reader, &scan.decoded).await;
+        }
+        let rows = if probe.is_some() {
+            PROBE_UNIT_ROWS
+        } else {
+            rows_per_unit(self.rows, self.estimate, self.batch_size, scan)
+        }
+        .min(self.remaining_rows);
+        let ranges = take_rows(&mut self.remaining, rows);
+        self.remaining_rows -= rows;
+        let estimate = if rows == self.rows {
+            self.estimate
+        } else {
+            reader.estimate_read(ranges.clone().into()).await?
+        };
+        Ok(Some(ReadUnit {
+            ranges,
+            estimate,
+            probe,
+        }))
+    }
 }
 
 /// Where a reader adds the time it waited for the budget, such as a query's
@@ -224,6 +301,43 @@ impl DecodedRatio {
 #[derive(Debug, Default)]
 struct StartGate {
     probing: AtomicBool,
+    /// Wakes a [`UnitSplitter`] waiting for the probe.
+    opened: tokio::sync::Notify,
+}
+
+impl StartGate {
+    /// Lets the caller's unit through to be measured, unless another unit
+    /// already is.
+    fn try_probe(self: &Arc<Self>, reader: &BudgetReader) -> Option<GateProbe> {
+        self.probing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+            .then(|| GateProbe {
+                gate: self.clone(),
+                reader: reader.clone(),
+            })
+    }
+
+    /// Lets the caller's unit through to be measured, or waits until the scan
+    /// has measured one and returns `None`.
+    async fn probe_or_wait(
+        self: &Arc<Self>,
+        reader: &BudgetReader,
+        decoded: &DecodedRatio,
+    ) -> Option<GateProbe> {
+        loop {
+            let opened = self.opened.notified();
+            tokio::pin!(opened);
+            opened.as_mut().enable();
+            if decoded.measured() {
+                return None;
+            }
+            if let Some(probe) = self.try_probe(reader) {
+                return Some(probe);
+            }
+            opened.await;
+        }
+    }
 }
 
 /// The unit a [`StartGate`] let through to be measured. Opens the gate for
@@ -238,6 +352,7 @@ struct GateProbe {
 impl Drop for GateProbe {
     fn drop(&mut self) {
         self.gate.probing.store(false, Ordering::Release);
+        self.gate.opened.notify_waiters();
         self.reader.wake();
     }
 }
@@ -332,7 +447,21 @@ impl UnitAdmission {
     /// Waits until `rows` loading `estimate` may be read and reserves their
     /// pages and decoded data, which are in memory at once.
     pub async fn reserve(self, rows: u64, estimate: ReadEstimate) -> Arc<UnitReservation> {
-        let mut probe = None;
+        self.reserve_with_probe(rows, estimate, None).await
+    }
+
+    /// Reserves `unit`, which may be the unit its reader's gate let through.
+    pub async fn reserve_unit(self, unit: &mut ReadUnit) -> Arc<UnitReservation> {
+        self.reserve_with_probe(unit.rows(), unit.estimate, unit.probe.take())
+            .await
+    }
+
+    async fn reserve_with_probe(
+        self,
+        rows: u64,
+        estimate: ReadEstimate,
+        mut probe: Option<GateProbe>,
+    ) -> Arc<UnitReservation> {
         let scan = self.scan;
         let reservation = {
             let _waiting = scan.wait_time.timer();
@@ -341,17 +470,7 @@ impl UnitAdmission {
             self.admission
                 .reserve_when(|| {
                     if estimate.unknown_bytes > 0 && !decoded.measured() && probe.is_none() {
-                        if gate
-                            .probing
-                            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                            .is_err()
-                        {
-                            return None;
-                        }
-                        probe = Some(GateProbe {
-                            gate: gate.clone(),
-                            reader: reader.clone(),
-                        });
+                        probe = Some(gate.try_probe(reader)?);
                     }
                     // Sized in turn, so a unit admitted once the scan has
                     // measured a batch reserves the measured size.
@@ -443,31 +562,32 @@ impl UnitReservation {
         }
         let decoded =
             batch.get_array_memory_size() as f64 * self.rows as f64 / batch.num_rows() as f64;
-        let requested = {
-            let mut loaded = self.loaded.lock().unwrap();
-            if !std::mem::replace(&mut loaded.measured, true) {
-                self.reservation
-                    .resize(loaded.reserved_pages + decoded as u64);
-                if self.estimate.unknown_bytes > 0 {
-                    self.scan.decoded.measured.store(true, Ordering::Release);
-                }
-                loaded.probe = None;
-            }
-            loaded.requested
-        };
+        let mut loaded = self.loaded.lock().unwrap();
+        let first = !std::mem::replace(&mut loaded.measured, true);
+        if first {
+            self.reservation
+                .resize(loaded.reserved_pages + decoded as u64);
+        }
         if self.estimate.unknown_bytes > 0 {
             // Learned per byte actually read, so a misplaced estimate of a
-            // page's bytes does not skew it. Requests not yet submitted make
-            // the ratio larger, which reserves more.
-            let unknown_read = if requested > 0 {
-                requested.saturating_sub(self.estimate.bytes - self.estimate.unknown_bytes)
+            // page's bytes does not skew it. Until the unit's requests cover
+            // its unknown bytes, its estimate of them stands in.
+            let known_bytes = self.estimate.bytes - self.estimate.unknown_bytes;
+            let unknown_read = if loaded.requested > known_bytes {
+                loaded.requested - known_bytes
             } else {
                 self.estimate.unknown_bytes
             };
-            if unknown_read > 0 {
-                let unknown = (decoded - self.estimate.known_decoded_bytes() as f64).max(0.0);
-                self.scan.decoded.learn(unknown / unknown_read as f64);
+            let unknown = (decoded - self.estimate.known_decoded_bytes() as f64).max(0.0);
+            self.scan.decoded.learn(unknown / unknown_read as f64);
+            if first {
+                self.scan.decoded.measured.store(true, Ordering::Release);
             }
+        }
+        // Opened only after the ratio is learned, so the units it held back
+        // are sized with it.
+        if first {
+            loaded.probe = None;
         }
     }
 }
@@ -630,6 +750,51 @@ mod tests {
         third.await.unwrap();
     }
 
+    /// A scan counts as measured only once it has learned a ratio, even when
+    /// the unit's requests so far are all for pages of known size.
+    #[tokio::test]
+    async fn test_measured_scan_has_learned_a_ratio() {
+        let (_, scan) = scan_budget();
+        let unit = scan.admission().reserve(10, estimate(1000, 100, 500)).await;
+        // Only the 500 bytes of known size were requested.
+        unit.record_request(&[0..500]);
+        let batch = small_batch();
+        unit.observe_decoded(&batch);
+        let decoded = batch.get_array_memory_size() as f64 * 10.0 / 3.0;
+        assert!(scan.decoded.measured());
+        assert_eq!(scan.decoded.learned(), Some((decoded - 100.0) / 500.0));
+    }
+
+    /// A splitter waiting on the gate takes no probe once the scan is
+    /// measured, and becomes the probe if the probe is dropped unmeasured.
+    #[tokio::test]
+    async fn test_splitter_waits_for_the_probe() {
+        let (_, scan) = scan_budget();
+        let wait = |scan: ScanBudget| {
+            tokio::spawn(async move {
+                scan.gate
+                    .probe_or_wait(&scan.reader, &scan.decoded)
+                    .await
+                    .is_some()
+            })
+        };
+        let probe = scan.gate.probe_or_wait(&scan.reader, &scan.decoded).await;
+        assert!(probe.is_some());
+        let waiting = wait(scan.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        drop(probe);
+        assert!(waiting.await.unwrap(), "the waiter became the probe");
+
+        let (_, scan) = scan_budget();
+        let probe = scan.gate.try_probe(&scan.reader);
+        let waiting = wait(scan.clone());
+        scan.decoded.learn(2.0);
+        scan.decoded.measured.store(true, Ordering::Release);
+        drop(probe);
+        assert!(!waiting.await.unwrap(), "a measured scan needs no probe");
+    }
+
     /// A unit that requests more than estimated grows its reservation for
     /// the extra bytes and, until a batch is measured, their expected decoded
     /// size; the scan learns its decoded size per byte actually read.
@@ -725,17 +890,13 @@ mod tests {
     }
 
     #[test]
-    fn test_split_ranges() {
-        assert_eq!(
-            split_ranges(&[0..10], 4),
-            vec![vec![0..4], vec![4..8], vec![8..10]]
-        );
-        // A unit can take rows from several ranges, and a range can span units.
-        assert_eq!(
-            split_ranges(&[0..3, 5..6, 10..15], 4),
-            vec![vec![0..3, 5..6], vec![10..14], vec![14..15]]
-        );
-        assert_eq!(split_ranges(&[0..4], 4), vec![vec![0..4]]);
-        assert!(split_ranges(&[], 4).is_empty());
+    fn test_take_rows() {
+        let mut ranges = VecDeque::from([0..3, 5..6, 6..6, 10..15]);
+        assert_eq!(take_rows(&mut ranges, 4), vec![0..3, 5..6]);
+        // A range can span units.
+        assert_eq!(take_rows(&mut ranges, 2), vec![10..12]);
+        assert_eq!(take_rows(&mut ranges, 9), vec![12..15]);
+        assert!(ranges.is_empty());
+        assert!(take_rows(&mut ranges, 1).is_empty());
     }
 }

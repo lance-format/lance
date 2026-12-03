@@ -54,7 +54,7 @@ use crate::datatypes::Schema;
 
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
-use super::read_budget::{ReadUnit, ScanBudget, plan_units};
+use super::read_budget::{ReadUnit, ScanBudget, UnitSplitter, plan_units};
 use super::utils::{
     IoMetrics, buffered_fragment_opens, estimated_bytes_per_row, estimated_total_byte_size,
 };
@@ -160,13 +160,31 @@ fn budgeted_fragment_batches(
         })
         .buffered(readahead)
         .try_flatten()
+        .map_ok({
+            let scan_budget = scan_budget.clone();
+            move |(reader, has_scan_range, unit)| {
+                let scan_budget = scan_budget.clone();
+                let splitter = UnitSplitter::new(unit, batch_size);
+                stream::try_unfold(splitter, move |mut splitter| {
+                    let reader = reader.clone();
+                    let scan_budget = scan_budget.clone();
+                    async move {
+                        let unit = splitter.next_unit(&reader, &scan_budget).await?;
+                        Ok::<_, DataFusionError>(
+                            unit.map(|unit| ((reader, has_scan_range, unit), splitter)),
+                        )
+                    }
+                })
+            }
+        })
+        .try_flatten()
         .map(move |unit: Result<(Arc<FragmentReader>, bool, ReadUnit)>| {
             // Admissions are taken here, in order; the rest runs in its own
             // task so units are set up in parallel.
             let admission = scan_budget.admission();
             let read = async move {
-                let (reader, has_scan_range, unit) = unit?;
-                let unit_reservation = admission.reserve(unit.rows(), unit.estimate).await;
+                let (reader, has_scan_range, mut unit) = unit?;
+                let unit_reservation = admission.reserve_unit(&mut unit).await;
                 // The unit records its requests so its reservation covers
                 // what it loads.
                 let reader = reader.with_io_stats(unit_reservation.clone());

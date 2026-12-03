@@ -97,7 +97,9 @@ use read_schemas::FragmentReadSchemas;
 
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
-use super::read_budget::{self, ReadUnit, ScanBudget, UnitAdmission, UnitReservation};
+use super::read_budget::{
+    self, ReadUnit, ScanBudget, UnitAdmission, UnitReservation, UnitSplitter,
+};
 use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
 };

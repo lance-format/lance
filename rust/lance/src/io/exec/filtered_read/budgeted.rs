@@ -4,6 +4,8 @@
 //! Filtered reads under a session read memory budget: the read units a
 //! scan's partitions share, and the streams that admit them before reading.
 
+use std::panic::AssertUnwindSafe;
+
 use super::*;
 
 /// Rows sampled to estimate what a row-stream read loads per row.
@@ -34,8 +36,18 @@ impl SharedUnits {
     ) -> Self {
         let (sender, receiver) = async_channel::bounded(readahead.max(1));
         let producer = SpawnedTask::spawn(capture_compute_concurrency(async move {
-            while let Some(unit) = units.next().await {
-                if sender.send(unit).await.is_err() {
+            loop {
+                // A panic would otherwise close the channel, which partitions
+                // take as the end of the read.
+                let (unit, last) = match AssertUnwindSafe(units.next()).catch_unwind().await {
+                    Ok(Some(unit)) => (unit, false),
+                    Ok(None) => return,
+                    Err(_) => (
+                        Err(Error::internal("producing read units panicked".to_string())),
+                        true,
+                    ),
+                };
+                if sender.send(unit).await.is_err() || last {
                     return;
                 }
             }
@@ -120,11 +132,15 @@ impl FilteredReadStream {
         unit: Result<FragmentUnit>,
     ) -> impl Future<Output = Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>>> {
         let read = async move {
-            let (fragment, unit) = unit?;
+            let (fragment, mut unit) = unit?;
             if fragment.reached_soft_limit() {
                 return Ok::<_, Error>(futures::stream::empty().boxed());
             }
-            let unit_reservation = admission.reserve(unit.rows(), unit.estimate).await;
+            let unit_reservation = admission.reserve_unit(&mut unit).await;
+            // The limit may have been reached while the unit waited.
+            if fragment.reached_soft_limit() {
+                return Ok(futures::stream::empty().boxed());
+            }
             fragment
                 .read_ranges(unit.ranges, Some(unit_reservation))
                 .await
@@ -140,9 +156,28 @@ impl FilteredReadStream {
         readahead: usize,
         scan_budget: ScanBudget,
     ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
-        units
+        Self::split_units(units, scan_budget.clone())
             .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
             .buffered(readahead)
+            .try_flatten()
+            .boxed()
+    }
+
+    /// A reader's units split again in its order; see [`UnitSplitter`].
+    fn split_units(units: FragmentUnitStream, scan: ScanBudget) -> FragmentUnitStream {
+        units
+            .map_ok(move |(fragment, unit)| {
+                let scan = scan.clone();
+                let splitter = fragment.unit_splitter(unit);
+                futures::stream::try_unfold(splitter, move |mut splitter| {
+                    let fragment = fragment.clone();
+                    let scan = scan.clone();
+                    async move {
+                        let unit = fragment.next_unit(&mut splitter, &scan).await?;
+                        Ok(unit.map(|unit| ((fragment, unit), splitter)))
+                    }
+                })
+            })
             .try_flatten()
             .boxed()
     }
@@ -154,14 +189,16 @@ impl FilteredReadStream {
     ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
         let scan_budget = shared.scan_budget.sibling();
         let units = (shared.units.clone(), shared.producer.clone());
-        futures::stream::unfold(units, |(units, producer)| async move {
+        let units = futures::stream::unfold(units, |(units, producer)| async move {
             let unit = units.recv().await.ok()?;
             Some((unit, (units, producer)))
         })
-        .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
-        .buffered(shared.readahead.max(1))
-        .try_flatten()
-        .boxed()
+        .boxed();
+        Self::split_units(units, scan_budget.clone())
+            .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
+            .buffered(shared.readahead.max(1))
+            .try_flatten()
+            .boxed()
     }
 
     /// Reads the fragments under one reservation for the whole read, taken

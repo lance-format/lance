@@ -32,6 +32,7 @@ use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::utils::tracking_store::IoStats;
+use rand::{RngCore, SeedableRng};
 use rstest::rstest;
 
 use super::dataset_scanner_read::v2_blob_array;
@@ -478,30 +479,29 @@ async fn test_budgeted_compaction(#[values(1, 4 * 1024 * 1024)] limit: u64) {
     assert_released(&dataset);
 }
 
-/// A row-stream read copies a fetched value once per repeat of its key, and
-/// the expanded output is charged until it is emitted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_row_stream_charges_repeated_keys() {
-    const PAYLOAD: usize = 64 * 1024;
-    const REPEATS: usize = 64;
-    let dir = TempStrDir::default();
+/// Writes `rows` rows of an id and a `payload`-byte binary value of random,
+/// so incompressible, bytes.
+async fn write_payloads(dir: &TempStrDir, rows: u32, payload: usize) {
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0);
     let source = RecordBatch::try_from_iter([
         (
             "id",
-            Arc::new(Int32Array::from_iter_values(0..4)) as ArrayRef,
+            Arc::new(Int32Array::from_iter_values(0..rows as i32)) as ArrayRef,
         ),
         (
             "value",
-            Arc::new(BinaryArray::from_iter_values(
-                (0..4u8).map(|id| vec![id; PAYLOAD]),
-            )) as ArrayRef,
+            Arc::new(BinaryArray::from_iter_values((0..rows).map(|_| {
+                let mut value = vec![0u8; payload];
+                rng.fill_bytes(&mut value);
+                value
+            }))) as ArrayRef,
         ),
     ])
     .unwrap();
     let schema = source.schema();
     Dataset::write(
         RecordBatchIterator::new([Ok(source)], schema),
-        &dir,
+        dir,
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
             ..Default::default()
@@ -509,18 +509,32 @@ async fn test_row_stream_charges_repeated_keys() {
     )
     .await
     .unwrap();
-    let dataset = open(&dir, Some(1 << 30)).await;
-    // Row address 0 of fragment 0, repeated.
-    let input = RecordBatch::try_from_iter([(
-        ROW_ID,
-        Arc::new(UInt64Array::from(vec![0u64; REPEATS])) as ArrayRef,
-    )])
-    .unwrap();
+}
+
+/// A row-stream read of `dataset` for the row ids in `row_ids`, as one input
+/// batch.
+async fn read_row_ids(dataset: &Arc<Dataset>, row_ids: Vec<u64>) -> Vec<RecordBatch> {
+    let input =
+        RecordBatch::try_from_iter([(ROW_ID, Arc::new(UInt64Array::from(row_ids)) as ArrayRef)])
+            .unwrap();
     let rows =
         MemorySourceConfig::try_new_exec(&[vec![input.clone()]], input.schema(), None).unwrap();
-    let options = FilteredReadOptions::basic_full_read(&dataset);
+    let options = FilteredReadOptions::basic_full_read(dataset);
     let read = FilteredReadExec::try_new(dataset.clone(), options, Some(rows)).unwrap();
-    let batches = within(300, collect(&read)).await;
+    within(300, collect(&read)).await
+}
+
+/// A row-stream read copies a fetched value once per repeat of its key, and
+/// the expanded output is charged until it is emitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_charges_repeated_keys() {
+    const PAYLOAD: usize = 64 * 1024;
+    const REPEATS: usize = 64;
+    let dir = TempStrDir::default();
+    write_payloads(&dir, 4, PAYLOAD).await;
+    let dataset = open(&dir, Some(1 << 30)).await;
+    // Row address 0 of fragment 0, repeated.
+    let batches = read_row_ids(&dataset, vec![0; REPEATS]).await;
     assert_eq!(
         batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
         REPEATS
@@ -534,6 +548,34 @@ async fn test_row_stream_charges_repeated_keys() {
     assert!(
         peak >= (REPEATS * PAYLOAD) as u64,
         "{peak} bytes reserved for {REPEATS} copies of a {PAYLOAD}-byte value"
+    );
+    assert_released(&dataset);
+}
+
+/// Under a limit, a row-stream read splits a large input batch, so it holds
+/// about one unit at a time rather than every row of the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_row_stream_splits_large_input_batches() {
+    const PAYLOAD: usize = 64 * 1024;
+    const ROWS: u32 = 256;
+    const LIMIT: u64 = 4 << 20;
+    let dir = TempStrDir::default();
+    write_payloads(&dir, ROWS, PAYLOAD).await;
+    let dataset = open(&dir, Some(LIMIT)).await;
+    let batches = read_row_ids(&dataset, (0..ROWS as u64).collect()).await;
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        ROWS as usize
+    );
+    let peak = dataset
+        .session
+        .read_budget()
+        .unwrap()
+        .stats()
+        .peak_reserved_bytes;
+    assert!(
+        peak <= LIMIT,
+        "{peak} bytes reserved under a limit of {LIMIT}"
     );
     assert_released(&dataset);
 }
@@ -623,11 +665,13 @@ async fn test_limit_replaces_the_default_io_buffer() {
     assert_eq!(io_buffer_size(&dataset, &options), Some(4096));
 }
 
-/// A limit that never binds makes exactly the storage requests an unlimited
-/// read makes.
+/// A limit that never binds makes the storage requests an unlimited read
+/// makes, except that each scanning reader first reads a small unit of data
+/// of unknown decoded size to measure it, which may also make the rest of
+/// that fragment read their shared pages again.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn test_unbinding_limit_adds_no_requests(
+async fn test_unbinding_limit_adds_only_probe_requests(
     #[values(
         Shape::Int,
         Shape::Utf8,
@@ -650,9 +694,35 @@ async fn test_unbinding_limit_adds_no_requests(
     let dataset = open(&dir, Some(u64::MAX)).await;
     let (actual, io) = with_io_stats(&dataset, within(300, read_all(&dataset, 1024, rows))).await;
     assert_eq!(actual, expected);
-    assert_eq!(
-        io.read_iops, unbudgeted_io.read_iops,
-        "a limit that never binds added requests"
+    // Scan, FilteredScan, LimitedScan, FragmentScan and three partitions.
+    const SCANNING_READERS: u64 = 7;
+    let known_size = matches!(
+        shape,
+        Shape::Int | Shape::Vector | Shape::LargeBinary | Shape::AllNull
+    );
+    // A reader's probe is a read of its own, after which the rest of its
+    // fragment may read their shared pages again.
+    let first_rows = |limit: Option<i64>| {
+        let mut scanner = unbudgeted.scan();
+        scanner
+            .with_fragments(vec![unbudgeted.get_fragments()[0].metadata().clone()])
+            .project(&["id", "value"])
+            .unwrap()
+            .limit(limit, None)
+            .unwrap();
+        async move { scanner.try_into_batch().await.unwrap() }
+    };
+    let (_, probe_io) = with_io_stats(&unbudgeted, first_rows(Some(128))).await;
+    let (_, fragment_io) = with_io_stats(&unbudgeted, first_rows(None)).await;
+    let allowed = if known_size {
+        0
+    } else {
+        SCANNING_READERS * (probe_io.read_iops + fragment_io.read_iops)
+    };
+    let extra = io.read_iops.saturating_sub(unbudgeted_io.read_iops);
+    assert!(
+        extra <= allowed,
+        "a limit that never binds added {extra} requests, more than {allowed}"
     );
     assert_released(&dataset);
 }

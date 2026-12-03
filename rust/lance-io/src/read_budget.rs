@@ -461,6 +461,9 @@ impl BudgetReader {
 
 /// A queued request for a unit of work's memory. Internal to Lance's readers;
 /// not part of the stable API.
+///
+/// The reader's later admissions wait behind it, so poll it until it is
+/// granted or drop it; dropping it gives up its place.
 #[doc(hidden)]
 pub struct Admission {
     reader: BudgetReader,
@@ -493,10 +496,11 @@ impl Admission {
             // Created before checking so a release between the check and the
             // wait still wakes us.
             let notified = budget.notify.notified();
+            let in_turn;
             {
                 let mut state = budget.state.lock().unwrap();
                 let mut queue = reader.queue.lock().unwrap();
-                let in_turn = self.ticket == queue.serving_ticket;
+                in_turn = self.ticket == queue.serving_ticket;
                 let sized = if in_turn { size() } else { None };
                 if let Some(sized) = sized {
                     bytes = sized;
@@ -572,7 +576,8 @@ impl Admission {
                 }
             }
             let since = self.waiting_since.unwrap_or_else(std::time::Instant::now);
-            if logged_long_wait {
+            // Only the reader's next unit has a size to report.
+            if logged_long_wait || !in_turn {
                 notified.await;
             } else if tokio::time::timeout(LONG_WAIT.saturating_sub(since.elapsed()), notified)
                 .await
