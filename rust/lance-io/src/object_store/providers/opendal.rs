@@ -491,7 +491,12 @@ mod tests {
 
     fn build_test_operator(service: RetryTestService, max_retries: usize) -> Operator {
         let operator = Operator::from_parts(OperationContext::default(), Arc::new(service));
-        with_retry_layer(configure_opendal_transport(operator, false), max_retries)
+        let operator = configure_opendal_transport(operator, false);
+        if max_retries == 0 {
+            operator
+        } else {
+            with_retry_layer(operator, max_retries)
+        }
     }
 
     #[tokio::test(start_paused = true)]
