@@ -289,7 +289,7 @@ fn compress_general(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn bitpacking() -> metadata::CompressiveEncoding {
-    EncodingUtils::out_of_line_bitpacking(64, EncodingUtils::flat(PACKED_WIDTH, None))
+    EncodingUtils::out_of_line_bitpacking(64, PACKED_WIDTH)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -342,10 +342,7 @@ impl ChunkLeaf {
                         split[byte * words.len() + idx] = value;
                     }
                 }
-                (
-                    EncodingUtils::byte_stream_split(EncodingUtils::flat(64, None)),
-                    vec![split],
-                )
+                (EncodingUtils::byte_stream_split(64), vec![split])
             }
             Self::Alp => {
                 // Division mode with both exponents and the base zero preserves the
@@ -1292,10 +1289,7 @@ fn assert_zipped_integer_leaf(
         panic!("expected out-of-line FSL leaf, got {leaf:?}");
     };
     assert_eq!(leaf.uncompressed_bits_per_value, original_width);
-    assert_eq!(
-        leaf.values.as_deref(),
-        Some(&EncodingUtils::flat(packed_width, None))
-    );
+    assert_eq!(leaf.compressed_bits_per_value, Some(packed_width));
     let items = dimensions.iter().map(|&dim| dim as u64).product::<u64>();
     let full_block_bytes = 128 * packed_width;
     let tail_bytes = (items % 1024 * (original_width / 8)).min(full_block_bytes);
@@ -1650,8 +1644,7 @@ async fn integer_fsl_writer_keeps_dictionary_precedence() {
     let pb23::value_plane::Codec::Chunked(values) = values else {
         panic!("expected dictionary mini-blocks, got {values:?}");
     };
-    assert!(values.dictionary.is_some());
-    assert_eq!(values.num_dictionary_items, 2);
+    assert_eq!(values.dictionary.as_ref().unwrap().num_items, 2);
     assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 127]).await;
 }
 

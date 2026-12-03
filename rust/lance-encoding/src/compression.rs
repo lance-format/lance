@@ -1825,26 +1825,14 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
                 decompression_strategy,
             )?)),
             Compression::ByteStreamSplit(bss) => {
-                let values = bss.values.as_ref().ok_or_else(|| {
-                    Error::invalid_input("ByteStreamSplit encoding is missing its values codec")
-                })?;
-                let Compression::Flat(values) = values.compression.as_ref().ok_or_else(|| {
-                    Error::invalid_input(
-                        "ByteStreamSplit values codec is missing its compression variant",
-                    )
-                })?
-                else {
-                    return Err(Error::invalid_input(
-                        "ByteStreamSplit compression only supports Flat values",
-                    ));
-                };
-                if !matches!(values.bits_per_value, 32 | 64) || values.data.is_some() {
-                    return Err(Error::invalid_input(
-                        "ByteStreamSplit requires plain 32 or 64-bit Flat values",
-                    ));
+                if !matches!(bss.bits_per_value, 32 | 64) {
+                    return Err(Error::invalid_input(format!(
+                        "ByteStreamSplit requires 32 or 64 bits per value, got {}",
+                        bss.bits_per_value
+                    )));
                 }
                 Ok(Box::new(ByteStreamSplitDecompressor::new(
-                    values.bits_per_value as usize,
+                    bss.bits_per_value as usize,
                 )))
             }
             Compression::Alp(description) => Ok(Box::new(
@@ -2062,27 +2050,9 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
             Compression::FixedSizeList(fsl) => {
                 Ok(Box::new(ValueDecompressor::from_fsl(fsl.as_ref())?))
             }
-            Compression::OutOfLineBitpacking(out_of_line) => {
-                let values = out_of_line.values.as_ref().ok_or_else(|| {
-                    Error::invalid_input("OutOfLineBitpacking is missing its values encoding")
-                })?;
-                let compressed_bit_width = match values.compression.as_ref().ok_or_else(|| {
-                    Error::invalid_input(
-                        "OutOfLineBitpacking values are missing a compression variant",
-                    )
-                })? {
-                    Compression::Flat(flat) if flat.data.is_none() => flat.bits_per_value,
-                    _ => {
-                        return Err(Error::invalid_input_source(
-                            "OutOfLineBitpacking values must use Flat encoding with no buffer compression".into(),
-                        ));
-                    }
-                };
-                Ok(Box::new(OutOfLineBitpacking::new(
-                    compressed_bit_width,
-                    out_of_line.uncompressed_bits_per_value,
-                )))
-            }
+            Compression::OutOfLineBitpacking(out_of_line) => Ok(Box::new(
+                OutOfLineBitpacking::from_description(out_of_line)?,
+            )),
             Compression::General(general) => {
                 let inner_desc = general
                     .values
@@ -2310,17 +2280,7 @@ fn create_fixed_width_block_decompressor_inner(
                     bitpacking.uncompressed_bits_per_value
                 )));
             }
-            let values = bitpacking.values.as_deref().ok_or_else(|| {
-                Error::invalid_input("Out-of-line bitpacking is missing its values encoding")
-            })?;
-            let compressed_bits = match values.compression.as_ref() {
-                Some(Compression::Flat(flat)) if flat.data.is_none() => flat.bits_per_value,
-                _ => {
-                    return Err(Error::invalid_input(
-                        "Out-of-line bitpacking values must use plain Flat encoding",
-                    ));
-                }
-            };
+            let compressed_bits = bitpacking.packed_width()?;
             if compressed_bits == 0 || compressed_bits >= expected_bits_per_value {
                 return Err(Error::invalid_input(format!(
                     "Out-of-line bitpacking width {compressed_bits} is invalid for {expected_bits_per_value}-bit values"
@@ -2624,21 +2584,6 @@ fn validate_rle_child_compression(
             Ok((bits_per_value, requires_num_values, true))
         }
         Compression::OutOfLineBitpacking(out_of_line) => {
-            let values = out_of_line.values.as_ref().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "RLE {role} bitpacking child missing values encoding"
-                ))
-            })?;
-            let Compression::Flat(_) = values.compression.as_ref().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "RLE {role} bitpacking child missing values compression"
-                ))
-            })?
-            else {
-                return Err(Error::invalid_input(format!(
-                    "RLE {role} bitpacking child only supports flat values"
-                )));
-            };
             Ok((out_of_line.uncompressed_bits_per_value, true, true))
         }
         other => Err(Error::invalid_input(format!(
@@ -2652,21 +2597,6 @@ fn validate_rle_block_child_inner(compression: &Compression, role: &str) -> Resu
     match compression {
         Compression::Flat(flat) => Ok((flat.bits_per_value, false)),
         Compression::OutOfLineBitpacking(out_of_line) => {
-            let values = out_of_line.values.as_ref().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "RLE {role} bitpacking child missing values encoding"
-                ))
-            })?;
-            let Compression::Flat(_) = values.compression.as_ref().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "RLE {role} bitpacking child missing values compression"
-                ))
-            })?
-            else {
-                return Err(Error::invalid_input(format!(
-                    "RLE {role} bitpacking child only supports flat values"
-                )));
-            };
             Ok((out_of_line.uncompressed_bits_per_value, true))
         }
         other => Err(Error::invalid_input(format!(
@@ -4407,18 +4337,13 @@ mod tests {
         EncodingUtils::inline_bitpacking(128, Some(Default::default())),
         "leaf compression"
     )]
-    #[case::out_of_line_values(
-        EncodingUtils::out_of_line_bitpacking(
-            128,
-            EncodingUtils::flat(24, Some(Default::default()))
-        ),
-        "no buffer compression"
-    )]
+    #[case::out_of_line_width(EncodingUtils::out_of_line_bitpacking(128, 129), "width 129")]
     fn decompressors_reject_invalid_bitpacking_descriptors(
         #[case] encoding: CompressiveEncoding,
         #[case] message: &str,
     ) {
-        let strategy = DefaultDecompressionStrategy::default();
+        let base = DefaultDecompressionStrategy::default();
+        let strategy = PlanarDecompressionStrategy::new(&base);
         let mut errors = vec![strategy.create_block_decompressor(&encoding).unwrap_err()];
         if matches!(encoding.compression, Some(Compression::InlineBitpacking(_))) {
             errors.push(
@@ -4431,6 +4356,36 @@ mod tests {
             assert!(matches!(error, Error::InvalidInput { .. }));
             assert!(error.to_string().contains(message), "{error}");
         }
+    }
+
+    #[cfg(feature = "bitpacking")]
+    #[test]
+    fn out_of_line_packed_width_presence() {
+        use crate::format::pb23::OutOfLineBitpacking;
+        use prost::Message;
+
+        let base = DefaultDecompressionStrategy::default();
+        let strategy = PlanarDecompressionStrategy::new(&base);
+        let encoding = |wire: &[u8]| CompressiveEncoding {
+            compression: Some(Compression::OutOfLineBitpacking(
+                OutOfLineBitpacking::decode(wire).unwrap(),
+            )),
+        };
+        let missing = encoding(&[8, 32]);
+        let error = strategy.create_block_decompressor(&missing).unwrap_err();
+        assert!(error.to_string().contains("missing its packed width"));
+
+        let zero = encoding(&[8, 32, 24, 0]);
+        assert_eq!(zero, EncodingUtils::out_of_line_bitpacking(32, 0));
+        let block = strategy
+            .create_block_decompressor(&zero)
+            .unwrap()
+            .decompress(Some(LanceBuffer::empty()), 3)
+            .unwrap()
+            .as_fixed_width()
+            .unwrap();
+        assert_eq!(block.num_values, 3);
+        assert_eq!(block.data.as_ref(), &[0; 12]);
     }
 
     /// A 128-bit block of low-magnitude values, the shape a `Decimal128` column produces.
