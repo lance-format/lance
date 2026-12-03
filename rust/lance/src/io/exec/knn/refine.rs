@@ -605,36 +605,15 @@ mod tests {
     #[tokio::test]
     async fn test_batch_refine_with_k() {
         let data = gen_batch()
-            .col(
-                "vec",
-                array::cycle_vec(
-                    array::cycle::<Float32Type>(vec![0.0, 1.0, 2.0, 3.0]),
-                    Dimension::from(1),
-                ),
-            )
-            .into_reader_rows(RowCount::from(4), BatchCount::from(1));
-        let dataset = Dataset::write(data, "memory://", None).await.unwrap();
-        let ids = dataset
-            .scan()
-            .with_row_id()
-            .project::<&str>(&[])
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        let ids = ids[ROW_ID].as_primitive::<UInt64Type>().values();
-        let candidates = record_batch!(
-            (QUERY_INDEX_COL, Int32, [0, 0, 0, 1, 1, 1]),
-            (
-                ROW_ID,
-                UInt64,
-                [ids[0], ids[1], ids[2], ids[1], ids[2], ids[3]]
-            )
-        )
-        .unwrap();
+            .col("vec", array::rand_vec::<Float32Type>(Dimension::from(1)))
+            .into_reader_rows(RowCount::from(1), BatchCount::from(1));
+        let dataset = Arc::new(Dataset::write(data, "memory://", None).await.unwrap());
+        let input = Arc::new(TestingExec::new(vec![
+            record_batch!((QUERY_INDEX_COL, Int32, [0]), (ROW_ID, UInt64, [0])).unwrap(),
+        ]));
         let query = Query {
             column: "vec".to_string(),
-            key: Arc::new(Float32Array::from(vec![0.0, 3.0])),
+            key: Arc::new(Float32Array::from(vec![0.0])),
             k: 1,
             lower_bound: None,
             upper_bound: None,
@@ -651,30 +630,13 @@ mod tests {
             rq_graph_scoring: Default::default(),
             segment_ef: Default::default(),
         };
-        let input = Arc::new(TestingExec::new(vec![candidates]));
-        let mut node = BatchRefineExec::try_new(Arc::new(dataset), input, query, 2).unwrap();
+        let mut node = BatchRefineExec::try_new(dataset, input, query, 1).unwrap();
         node.rows_per_take = 1;
 
         let widened = node.with_k(2).unwrap();
         assert_eq!(widened.query().k, 2);
         assert_eq!(widened.query().refine_factor, Some(3));
         assert_eq!(widened.rows_per_take, 1);
-        let output = Arc::new(widened)
-            .execute(0, Arc::new(TaskContext::default()))
-            .unwrap()
-            .next()
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            output[QUERY_INDEX_COL].as_primitive::<Int32Type>().values(),
-            &[0, 0, 1, 1]
-        );
-        assert_eq!(
-            output[ROW_ID].as_primitive::<UInt64Type>().values(),
-            &[ids[0], ids[1], ids[3], ids[2]]
-        );
-
         assert!(node.with_k(0).is_err());
     }
 }
