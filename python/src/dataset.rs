@@ -3112,10 +3112,22 @@ impl Dataset {
             .map_err(|err| PyIOError::new_err(err.to_string()))
     }
 
-    fn data_stats(&self) -> PyResult<PyLance<DataStatistics>> {
-        rt().block_on(None, self.ds.calculate_data_stats())?
-            .infer_error()
-            .map(PyLance)
+    #[pyo3(signature = (*, include_blob_objects = false))]
+    fn data_stats(
+        &self,
+        include_blob_objects: bool,
+    ) -> PyResult<PyLance<(DataStatistics, Option<u64>)>> {
+        rt().block_on(None, async {
+            let fields = self.ds.calculate_data_stats().await?;
+            let bytes = if include_blob_objects {
+                Some(self.ds.referenced_blob_object_bytes().await?)
+            } else {
+                None
+            };
+            Ok::<_, lance::Error>((fields, bytes))
+        })?
+        .infer_error()
+        .map(PyLance)
     }
 
     /// Global `[min, max]` for `column` from its ZoneMap index, without a scan.
