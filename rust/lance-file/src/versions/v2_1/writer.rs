@@ -121,7 +121,7 @@ impl Writer {
 
     /// Schedule one record batch for writing.
     pub async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        self.write_pending().await?;
+        self.flush_pending().await?;
         self.ensure_initialized(batch)?;
         self.encoding.write_batch(batch, &mut self.sink).await
     }
@@ -168,6 +168,20 @@ impl Writer {
         self.write_pending_beyond(max_pending).await
     }
 
+    /// Write any pending batches before another writer operation.
+    ///
+    /// This is the entry point for operations other than the deferred write path. It
+    /// returns at once when nothing is pending and keeps the pending-write future on the
+    /// heap, so that the state machines of `tell`, `finish` and the other callers do not
+    /// grow by the size of the page-writing future.
+    async fn flush_pending(&mut self) -> Result<()> {
+        self.ensure_usable()?;
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        Box::pin(self.write_pending_beyond(0)).await
+    }
+
     /// Write every batch scheduled by [`Self::write_batch_deferred`].
     ///
     /// If writing fails, the remaining pending encodes are run to completion and
@@ -206,7 +220,7 @@ impl Writer {
 
     /// Write one top-level field, advancing only that field's row count.
     pub async fn write_column(&mut self, column_index: usize, array: ArrayRef) -> Result<()> {
-        self.write_pending().await?;
+        self.flush_pending().await?;
         self.encoding
             .write_column(column_index, array, &mut self.sink)
             .await
@@ -214,7 +228,7 @@ impl Writer {
 
     /// Append a buffer whose page or column metadata is supplied externally.
     pub async fn write_external_buffer(&mut self, bytes: &[u8]) -> Result<(u64, u64)> {
-        self.write_pending().await?;
+        self.flush_pending().await?;
         self.sink.write_external_buffer(bytes).await
     }
 
@@ -237,13 +251,13 @@ impl Writer {
 
     /// Add an arbitrary global buffer and return its one-based index.
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
-        self.write_pending().await?;
+        self.flush_pending().await?;
         self.sink.add_global_buffer(buffer).await
     }
 
     /// Finish the v2.1 file and close its object writer.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
-        self.write_pending().await?;
+        self.flush_pending().await?;
         // The order below is the v2.1 wire contract.
         self.encoding.flush(&mut self.sink).await?;
         self.encoding.finish_encoders(&mut self.sink).await?;
@@ -285,7 +299,7 @@ impl Writer {
 
     /// Return the current object-writer position.
     pub async fn tell(&mut self) -> Result<u64> {
-        self.write_pending().await?;
+        self.flush_pending().await?;
         self.sink.tell().await
     }
 
