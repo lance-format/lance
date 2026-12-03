@@ -1321,7 +1321,12 @@ async fn fsl_miniblock_writer_codecs(
             Arc::new(UInt32Array::new(words.into(), validity))
         }
         ChunkLeaf::Alp => Arc::new(Float32Array::from_iter_values(
-            (0..num_rows * dimension).map(|item| 1000.0 + item as f32 / 8.0),
+            (0..num_rows * dimension).map(|item| {
+                // The extra quarter every five items lets both page sizes'
+                // strided ALP samples see all four fractional parts.
+                let quarters = item + item / 5;
+                1000.0 + quarters as f32 / 4.0
+            }),
         )),
         ChunkLeaf::ByteStreamSplit => {
             params.columns.insert(
@@ -1613,19 +1618,22 @@ async fn integer_fsl_writer_layouts(
 }
 
 #[rstest]
-#[case::zero(false)]
-#[case::negative_outlier(true)]
+#[case::zero_rle(false)]
+#[case::negative_outlier_inline(true)]
 #[tokio::test]
-async fn integer_fsl_writer_inline_wide(#[case] has_outlier: bool) {
+async fn integer_fsl_writer_wide_chunks(#[case] has_outlier: bool) {
     const DIMENSION: usize = 2048;
-    let mut words = if has_outlier {
-        integer_words(ROWS * DIMENSION, 17)
+    const SEGMENT_ITEMS: usize = 1024;
+    const ROWS_PER_CHUNK: usize = 2;
+    let words = if has_outlier {
+        let mut words = integer_words(ROWS * DIMENSION, 17);
+        words[SEGMENT_ITEMS + 70] = u64::MAX;
+        // Keep a zero-width InlineBitpacking segment in the final row.
+        words[ROWS * DIMENSION - SEGMENT_ITEMS..].fill(0);
+        words
     } else {
         vec![0; ROWS * DIMENSION]
     };
-    if has_outlier {
-        words[1024 + 70] = u64::MAX;
-    }
     let items = Arc::new(Int64Array::from(
         words
             .into_iter()
@@ -1642,14 +1650,26 @@ async fn integer_fsl_writer_inline_wide(#[case] has_outlier: bool) {
     let page = &reader.metadata().column_infos[0].page_infos[0];
     let (_, values) = planar_values(page);
     let pb23::value_plane::Codec::Chunked(chunked) = values else {
-        panic!("expected multi-segment mini-blocks, got {values:?}");
+        panic!("expected wide FSL mini-blocks, got {values:?}");
     };
-    assert!(matches!(
-        fsl_leaf(chunked.compression.as_ref().unwrap(), &[DIMENSION as i32]),
-        Compression::InlineBitpacking(_)
-    ));
-    let [(metadata_offset, metadata_size), (values_offset, _)] =
-        page.buffer_offsets_and_sizes.as_ref()
+    let (expected_leaf, num_buffers) = if has_outlier {
+        (EncodingUtils::inline_bitpacking(64, None), 1)
+    } else {
+        (
+            EncodingUtils::rle(EncodingUtils::flat(64, None), EncodingUtils::flat(16, None)),
+            2,
+        )
+    };
+    assert_eq!(
+        chunked.compression,
+        Some(EncodingUtils::fsl(DIMENSION as u64, false, expected_leaf))
+    );
+    assert_eq!(chunked.num_buffers, num_buffers);
+    assert_eq!(chunked.num_items, ROWS as u64);
+    let [
+        (metadata_offset, metadata_size),
+        (values_offset, values_size),
+    ] = page.buffer_offsets_and_sizes.as_ref()
     else {
         panic!(
             "unexpected mini-block buffers: {:?}",
@@ -1659,10 +1679,11 @@ async fn integer_fsl_writer_inline_wide(#[case] has_outlier: bool) {
     let metadata = &bytes[*metadata_offset as usize..(*metadata_offset + *metadata_size) as usize];
     let (metadata_words, remainder) = metadata.as_chunks::<4>();
     assert!(remainder.is_empty(), "incomplete mini-block metadata word");
+    assert_eq!(metadata_words.len(), ROWS.div_ceil(ROWS_PER_CHUNK));
     let mut cursor = *values_offset as usize;
     let mut widths = Vec::new();
     let mut rows_left = ROWS;
-    let mut chunk_sizes = Vec::new();
+    let mut chunk_sizes = Vec::with_capacity(metadata_words.len());
     for &word in metadata_words {
         let word = u32::from_le_bytes(word);
         let size = (((word >> 4) + 1) * 8) as usize;
@@ -1672,34 +1693,45 @@ async fn integer_fsl_writer_inline_wide(#[case] has_outlier: bool) {
         } else {
             1 << row_log
         };
+        assert_eq!(rows, rows_left.min(ROWS_PER_CHUNK));
         rows_left -= rows;
         chunk_sizes.push(size);
-        // With no level or validity buffers, the payload starts after the aligned 8-byte header.
-        let encoded_len =
-            u32::from_le_bytes(bytes[cursor + 2..cursor + 6].try_into().unwrap()) as usize;
-        let mut position = cursor + 8;
-        for _ in 0..rows * DIMENSION / 1024 {
-            let width =
-                u64::from_le_bytes(bytes[position..position + 8].try_into().unwrap()) as usize;
-            widths.push(width);
-            position += 8 + 128 * width;
+        if has_outlier {
+            // No level or validity buffers, so one length plus the level count
+            // occupies 8 aligned bytes before the packed segments.
+            let encoded_len =
+                u32::from_le_bytes(bytes[cursor + 2..cursor + 6].try_into().unwrap()) as usize;
+            let mut position = cursor + 8;
+            for _ in 0..rows * DIMENSION / SEGMENT_ITEMS {
+                let width =
+                    u64::from_le_bytes(bytes[position..position + 8].try_into().unwrap()) as usize;
+                widths.push(width);
+                position += 8 + 128 * width;
+            }
+            assert_eq!(position, cursor + 8 + encoded_len);
+            assert_eq!(position, cursor + size);
+        } else {
+            // The two length fields start after the level count and the two
+            // aligned payloads start at byte 16. Each chunk has one zero run.
+            let frame = &bytes[cursor..cursor + size];
+            assert_eq!(frame.len(), 32);
+            assert_eq!(u16::from_le_bytes(frame[..2].try_into().unwrap()), 0);
+            assert_eq!(u32::from_le_bytes(frame[2..6].try_into().unwrap()), 8);
+            assert_eq!(u32::from_le_bytes(frame[6..10].try_into().unwrap()), 2);
+            assert_eq!(&frame[16..24], &0_u64.to_le_bytes());
+            let run_length = u16::from_le_bytes(frame[24..26].try_into().unwrap());
+            assert_eq!(usize::from(run_length), rows * DIMENSION);
         }
-        assert_eq!(position, cursor + 8 + encoded_len);
         cursor += size;
     }
     assert_eq!(rows_left, 0);
+    assert_eq!(cursor, (*values_offset + *values_size) as usize);
     if has_outlier {
         assert!(chunk_sizes.iter().any(|&size| size > 8192));
-        assert_eq!(widths[1], 64);
-        assert!(
-            widths
-                .iter()
-                .enumerate()
-                .all(|(index, &width)| index == 1 || width == 17),
-            "{widths:?}"
-        );
-    } else {
-        assert!(widths.iter().all(|&width| width == 0), "{widths:?}");
+        let mut expected_widths = vec![17; ROWS * DIMENSION / SEGMENT_ITEMS];
+        expected_widths[1] = 64;
+        *expected_widths.last_mut().unwrap() = 0;
+        assert_eq!(widths, expected_widths);
     }
     assert_reader_selections(&reader, &batch, 3..9, &[2, 3, 5, 8, 10]).await;
 }
