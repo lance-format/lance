@@ -248,10 +248,15 @@ fn writer_config_from_kwargs(
         any = true;
     }
     if let Some(name) = wal_compression {
-        let compression = name
-            .parse::<lance::dataset::mem_wal::WalCompression>()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        config = config.with_wal_compression(Some(compression));
+        let compression = match name.as_str() {
+            "none" => None,
+            other => Some(
+                other
+                    .parse::<lance::dataset::mem_wal::WalCompression>()
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            ),
+        };
+        config = config.with_wal_compression(compression);
         any = true;
     }
     if let Some(v) = max_memtable_size {

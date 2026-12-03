@@ -62,8 +62,9 @@ pub struct ShardWriterConfig {
     pub max_wal_flush_interval: Option<Duration>,
 
     /// Compression for WAL entry bodies. Saves object-store bytes and upload
-    /// time when rows compress well, at the cost of CPU on write and replay.
-    /// Default: `None` (uncompressed).
+    /// time when rows compress well, at the cost of CPU on write and replay;
+    /// incompressible data costs little because zstd skips it quickly.
+    /// `None` writes entries uncompressed. Default: `Some(WalCompression::Zstd)`.
     pub wal_compression: Option<WalCompression>,
 
     /// Times a failed WAL PUT is retried (same position, exponential backoff)
@@ -245,7 +246,7 @@ impl Default for ShardWriterConfig {
             durable_write: true,
             max_wal_buffer_size: 10 * 1024 * 1024, // 10MB
             max_wal_flush_interval: Some(Duration::from_millis(100)), // 100ms
-            wal_compression: None,
+            wal_compression: Some(WalCompression::Zstd),
             max_wal_persist_retries: 3,
             wal_persist_retry_base_delay: Duration::from_millis(50),
             max_memtable_size: 256 * 1024 * 1024, // 256MB

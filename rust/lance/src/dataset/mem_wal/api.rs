@@ -60,6 +60,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 
+use super::WalCompression;
 use super::index::{
     MemIndexRegistry, MemIndexSpec, ResolveContext, unsupported_index_type, validate_index_specs,
 };
@@ -557,12 +558,14 @@ fn writer_config_to_defaults(config: &ShardWriterConfig) -> HashMap<String, Stri
             interval.as_millis().to_string(),
         );
     }
-    if let Some(compression) = config.wal_compression {
-        defaults.insert(
-            "wal_compression".to_string(),
-            compression.as_str().to_string(),
-        );
-    }
+    // Recorded either way: older writers had no such key and wrote uncompressed.
+    defaults.insert(
+        "wal_compression".to_string(),
+        config
+            .wal_compression
+            .map_or("none", WalCompression::as_str)
+            .to_string(),
+    );
     if let Some(interval) = config.stats_log_interval {
         defaults.insert(
             "stats_log_interval_ms".to_string(),
