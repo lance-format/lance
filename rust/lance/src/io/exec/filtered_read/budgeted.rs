@@ -17,7 +17,8 @@ pub(super) type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
 /// others need.
 pub(super) struct SharedUnits {
     units: async_channel::Receiver<Result<FragmentUnit>>,
-    _producer: SpawnedTask<()>,
+    /// Shared with every partition's stream, which may outlive the plan.
+    producer: Arc<SpawnedTask<()>>,
     scan_budget: ScanBudget,
     /// Units each partition reads ahead: the scan's read-ahead split among
     /// its partitions.
@@ -41,7 +42,7 @@ impl SharedUnits {
         }));
         Self {
             units: receiver,
-            _producer: producer,
+            producer: Arc::new(producer),
             scan_budget,
             readahead: readahead.div_ceil(partitions.max(1)),
         }
@@ -152,13 +153,15 @@ impl FilteredReadStream {
         shared: &SharedUnits,
     ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
         let scan_budget = shared.scan_budget.sibling();
-        shared
-            .units
-            .clone()
-            .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
-            .buffered(shared.readahead.max(1))
-            .try_flatten()
-            .boxed()
+        let units = (shared.units.clone(), shared.producer.clone());
+        futures::stream::unfold(units, |(units, producer)| async move {
+            let unit = units.recv().await.ok()?;
+            Some((unit, (units, producer)))
+        })
+        .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
+        .buffered(shared.readahead.max(1))
+        .try_flatten()
+        .boxed()
     }
 
     /// Reads the fragments under one reservation for the whole read, taken

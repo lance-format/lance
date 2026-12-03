@@ -538,6 +538,43 @@ async fn test_row_stream_charges_repeated_keys() {
     assert_released(&dataset);
 }
 
+/// Partitions of a budgeted read keep reading every unit after the plan that
+/// started them is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_budgeted_partitions_outlive_their_plan() {
+    let dir = TempStrDir::default();
+    let rows = write(&dir, LanceFileVersion::V2_2, Shape::Int, 40, None).await;
+    let dataset = open(&dir, Some(1)).await;
+    let mut options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_fragment_readahead(1)
+        .with_projection(
+            dataset
+                .empty_projection()
+                .union_columns(["id"], OnMissing::Error)
+                .unwrap(),
+        );
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(3);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let context = context();
+    let partitions: Vec<_> = (0..3)
+        .map(|partition| plan.execute(partition, context.clone()).unwrap())
+        .collect();
+    drop(plan);
+    let read = within(
+        300,
+        futures::future::try_join_all(
+            partitions
+                .into_iter()
+                .map(|partition| partition.try_collect::<Vec<_>>()),
+        ),
+    )
+    .await
+    .unwrap();
+    let read_rows: usize = read.iter().flatten().map(RecordBatch::num_rows).sum();
+    assert_eq!(read_rows as u64, rows);
+    assert_released_eventually(&dataset).await;
+}
+
 /// Compaction cancelled while its reads wait for memory leaves no admission
 /// waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

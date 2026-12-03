@@ -413,6 +413,10 @@ impl Session {
     /// be exceeded by what that query needs at once. [`Dataset::take`] is
     /// charged without waiting, since its caller may hold a paused scan.
     ///
+    /// Readers belong to the query whose DataFusion task context they run
+    /// with, and the readers of one query share its permission to go over the
+    /// limit, so give each execution its own task context.
+    ///
     /// It limits what reads admit, not the process's memory. It does not
     /// count index loads, operators after the scan such as sorts and joins,
     /// or output a read has handed on. Datasets share one limit when they are
