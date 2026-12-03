@@ -3217,47 +3217,31 @@ impl FilteredReadExec {
                 let only_indexed_fragments = options.only_indexed_fragments;
                 let frag_futs = fragments
                     .iter()
-                    .map(|fragment| {
-                        let dataset = dataset.clone();
-                        let evaluated_index = evaluated_index.clone();
-                        let table = table.clone();
-                        let fragment = fragment.clone();
-                        async move {
-                            let metadata_load = if needs_fragment_offsets {
-                                FragmentMetadataLoad::Load
-                            } else if let Some(index) = &evaluated_index {
-                                index.fragment_metadata_load(&fragment, only_indexed_fragments)
-                            } else if only_indexed_fragments {
-                                FragmentMetadataLoad::Skip
-                            } else {
-                                FragmentMetadataLoad::Load
-                            };
-                            match metadata_load {
-                                FragmentMetadataLoad::Skip => Ok::<_, Error>(None),
-                                FragmentMetadataLoad::Load => Ok(Some(
-                                    // The scan-mask path is address-domain and never
-                                    // needs a `RowIdSequence` (see
-                                    // `LoadedFragment::row_id_sequence`).
-                                    FilteredReadStream::load_fragment(
-                                        dataset,
-                                        table,
-                                        fragment,
-                                        with_deleted_rows,
-                                        false,
-                                    )
-                                    .await?,
-                                )),
+                    .filter(|fragment| {
+                        needs_fragment_offsets
+                            || match &evaluated_index {
+                                Some(index) => matches!(
+                                    index.fragment_metadata_load(fragment, only_indexed_fragments),
+                                    FragmentMetadataLoad::Load
+                                ),
+                                None => !only_indexed_fragments,
                             }
-                        }
+                    })
+                    .map(|fragment| {
+                        // Scan masks contain physical addresses and never need a row-ID sequence.
+                        FilteredReadStream::load_fragment(
+                            dataset.clone(),
+                            table.clone(),
+                            fragment.clone(),
+                            with_deleted_rows,
+                            false,
+                        )
                     })
                     .collect::<Vec<_>>();
                 let loaded_fragments = futures::stream::iter(frag_futs)
                     .buffered(io_parallelism)
-                    .try_collect::<Vec<Option<_>>>()
-                    .await?
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>();
+                    .try_collect::<Vec<_>>()
+                    .await?;
 
                 // Plan the scan; the metadata loaded here drops when planning
                 // finishes — stream construction rebuilds I/O-free handles

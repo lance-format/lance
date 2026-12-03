@@ -416,7 +416,7 @@ impl StructuralFileSink {
                 let mut pages = Vec::new();
                 for &(offset, len) in &spill_chunks[column_index] {
                     let data = reader
-                        .get_range(offset as usize..(offset as usize + len))
+                        .get_range_u64(offset..offset + len as u64)
                         .await
                         .map_err(|error| Error::io_source(Box::new(error)))?;
                     pages.extend(decode_spilled_chunk(&data)?);
@@ -1178,7 +1178,7 @@ mod tests {
             let mut pages = Vec::new();
             for &(start, len) in &spill.column_chunks[column] {
                 let bytes = reader
-                    .get_range(start as usize..start as usize + len)
+                    .get_range_u64(start..start + len as u64)
                     .await
                     .unwrap();
                 pages.extend(super::decode_spilled_chunk(&bytes).unwrap());
