@@ -508,8 +508,10 @@
                         <artifactId>maven-surefire-plugin</artifactId>
                         <version>3.2.5</version>
                         <configuration>
+                            <!-- -Xss: the debug JNI library overflows the JVM's default 1 MB thread stack. -->
                             <argLine>
                                 -XX:+IgnoreUnrecognizedVMOptions
+                                -Xss4m
                                 --add-opens=java.base/java.lang=ALL-UNNAMED
                                 --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
                                 --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
