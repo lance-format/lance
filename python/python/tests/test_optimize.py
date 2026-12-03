@@ -14,9 +14,11 @@ import lance
 import numpy as np
 import pyarrow as pa
 import pytest
+from lance.commit import CommitConflictError
 from lance.file import LanceFileReader
 from lance.lance import Compaction
 from lance.optimize import (
+    CompactionCommitError,
     CompactionOptions,
     CompactionTask,
     OptimizeIndexMerge,
@@ -339,16 +341,30 @@ def test_commit_leaves_dataset_at_the_rewrite_when_the_repack_fails(tmp_path: Pa
     lance.dataset(uri).drop_columns(["c"])
     planned_version = dataset.version
 
-    with pytest.raises(OSError, match="Retryable commit conflict"):
+    with pytest.raises(
+        CompactionCommitError, match="Retryable commit conflict"
+    ) as raised:
         Compaction.commit(dataset, results)
 
     latest = lance.dataset(uri)
+    for error in (raised.value, pickle.loads(pickle.dumps(raised.value))):
+        assert isinstance(error, OSError)
+        assert isinstance(error.__cause__, CommitConflictError)
+        assert error.__cause__.retryable
+        assert error.rewrite.status == "published"
+        assert error.rewrite.version == latest.version
+        assert error.rewrite.metrics.fragments_added == 1
+        assert error.rewrite.metrics.fragments_removed == 2
+        assert error.repack == ("not_published", None, None)
     assert dataset.version == latest.version > planned_version + 1
     # The rewrite landed and the repack did not.
     fragments = dataset.get_fragments()
     assert len(fragments) == 2
     assert [len(f.metadata.files) for f in fragments if f.fragment_id == 0] == [2]
     assert dataset.to_table() == latest.to_table()
+    metrics = Compaction.commit(dataset, [])
+    assert metrics.files_added == metrics.fragments_added == 0
+    assert lance.dataset(uri).version == latest.version
 
 
 @pytest.mark.parametrize(

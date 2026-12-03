@@ -127,8 +127,8 @@ pub(super) enum CommitOutcome {
     },
     /// A manifest exists at the version and belongs to another writer.
     Foreign { duplicate_append: bool },
-    /// No manifest exists at the version: this attempt definitely did not
-    /// land.
+    /// No manifest was visible at verification time. An outstanding write
+    /// may still complete after this observation.
     Absent,
     /// The verification reads themselves kept failing; whether the commit
     /// landed cannot be determined. Callers must not run destructive cleanup
