@@ -2267,8 +2267,14 @@ impl BTreeIndex {
             let index_reader = index_reader.clone();
             async move {
                 let page = self.lookup_page(page_number, index_reader, metrics).await?;
-                let needles =
-                    ScalarValue::iter_to_array(entries.iter().map(|(_, key)| key.0.clone()))?;
+                // Encoding a dictionary position per probe can overflow narrow key types.
+                let needles = ScalarValue::iter_to_array(entries.iter().map(|(_, key)| {
+                    let mut value = &key.0;
+                    while let ScalarValue::Dictionary(_, inner) = value {
+                        value = inner;
+                    }
+                    value.clone()
+                }))?;
                 let present = page.contains_values(needles)?;
                 Result::Ok((entries, present))
             }
@@ -4719,8 +4725,9 @@ mod tests {
 
     use arrow::datatypes::{Float32Type, Float64Type, Int32Type, UInt64Type};
     use arrow_array::{
-        Array, ArrayRef, FixedSizeListArray, Float64Array, Int32Array, Int64Array, StringArray,
-        UInt64Array, cast::AsArray, new_empty_array, new_null_array, record_batch,
+        Array, ArrayRef, FixedSizeListArray, Float64Array, Int8DictionaryArray, Int32Array,
+        Int64Array, StringArray, UInt64Array, cast::AsArray, new_empty_array, new_null_array,
+        record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_common::{DataFusionError, ScalarValue};
@@ -6111,6 +6118,21 @@ mod tests {
             .await
             .unwrap();
         (tmpdir, index)
+    }
+
+    #[tokio::test]
+    async fn test_contains_keys_repeated_dictionary_key() {
+        let values: Int8DictionaryArray = ["apple"].into_iter().collect();
+        let key = ScalarValue::try_from_array(&values, 0).unwrap();
+        let (_tmpdir, index) = train_dictionary_btree(Arc::new(values)).await;
+
+        // An Int8 dictionary can address 128 values, but the probe count is unbounded.
+        let keys = vec![key; 129];
+        let present = index
+            .contains_keys(&keys, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(present, vec![true; keys.len()]);
     }
 
     #[tokio::test]
