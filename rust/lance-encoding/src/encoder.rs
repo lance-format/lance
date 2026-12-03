@@ -36,6 +36,9 @@ pub mod structural;
 /// The minimum alignment for a page buffer.  Writers must respect this.
 pub const MIN_PAGE_BUFFER_ALIGNMENT: u64 = 8;
 
+/// Alignment of file page buffers written by Lance.
+pub const DEFAULT_PAGE_BUFFER_ALIGNMENT: u64 = 64;
+
 /// An array encoded with the `pb::ArrayEncoding` grammar.
 #[derive(Debug)]
 pub struct EncodedArray {
@@ -288,7 +291,7 @@ impl Default for EncodingOptions {
             cache_bytes_per_column: 8 * 1024 * 1024,
             max_page_bytes: 32 * 1024 * 1024,
             keep_original_array: true,
-            buffer_alignment: 64,
+            buffer_alignment: DEFAULT_PAGE_BUFFER_ALIGNMENT,
         }
     }
 }

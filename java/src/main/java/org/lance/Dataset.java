@@ -1866,9 +1866,9 @@ public class Dataset implements Closeable {
       Optional<List<Integer>> fragmentIds);
 
   /**
-   * Calculate the size of the dataset.
+   * Sum the encoded page-buffer sizes reported for the snapshot's fields.
    *
-   * @return the size of the dataset
+   * @return field bytes on disk
    */
   public long calculateDataSize() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
@@ -1883,6 +1883,29 @@ public class Dataset implements Closeable {
    * @return the statistics of the dataset
    */
   private native DataStatistics nativeGetDataStatistics();
+
+  /**
+   * Count distinct Lance-owned Blob v2 objects referenced by live rows of this snapshot. Each
+   * shared object's full length is included once per resolved storage client and path. Inline
+   * values and external objects are excluded. This scans descriptors, may spill object keys to
+   * disk, and requests the length of each distinct object.
+   *
+   * <pre>{@code
+   * try (Dataset snapshot = Dataset.open(uri, allocator)) {
+   *   long blobBytes = snapshot.getReferencedBlobObjectBytes();
+   * }
+   * }</pre>
+   *
+   * @return the sum of the referenced object lengths in bytes
+   */
+  public long getReferencedBlobObjectBytes() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReferencedBlobObjectBytes();
+    }
+  }
+
+  private native long nativeReferencedBlobObjectBytes();
 
   /**
    * Get all fragments in this dataset.
@@ -2937,7 +2960,8 @@ public class Dataset implements Closeable {
 
   /**
    * Execute SQL query on the dataset. The underlying SQL engine is DataFusion. Please refer to the
-   * DataFusion documentation for supported SQL syntax.
+   * DataFusion documentation for supported SQL syntax. The {@code hybrid} table function combines
+   * vector and full-text search on this snapshot using the configured SQL table name.
    *
    * @param sql SELECT statement to execute. The default FROM table name is `dataset`, for example:
    *     SELECT * FROM `dataset` LIMIT 10. If FROM table name is a custom value, the {@link

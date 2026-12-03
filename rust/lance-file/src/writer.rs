@@ -21,7 +21,8 @@ pub(crate) use field_types::ExpectedTypes;
 pub use field_types::FieldTypeMismatch;
 
 /// Page buffers in current Lance files are aligned to 64 bytes.
-pub(crate) const PAGE_BUFFER_ALIGNMENT: usize = 64;
+pub(crate) const PAGE_BUFFER_ALIGNMENT: usize =
+    lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT as usize;
 pub(crate) const ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES: &str = "LANCE_FILE_WRITER_MAX_PAGE_BYTES";
 
 /// Summary of a completed Lance file write.
@@ -82,10 +83,11 @@ pub(crate) fn encode_page_encoding(encoding: &PageEncoding) -> Result<Vec<u8>> {
     let envelope = match encoding {
         PageEncoding::Legacy(layout) => Any::from_msg(layout)?,
         PageEncoding::Structural(layout) => {
-            let layout = lance_encoding::format::pb21::PageLayout::try_from(layout.clone())?;
+            let layout =
+                lance_encoding::format::pb21::PageLayout::try_from(layout.as_ref().clone())?;
             Any::from_msg(&layout)?
         }
-        PageEncoding::Planar(layout) => Any::from_msg(layout)?,
+        PageEncoding::Planar(layout) => Any::from_msg(layout.as_ref())?,
     };
     Ok(envelope.encode_to_vec())
 }

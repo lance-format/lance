@@ -1831,7 +1831,7 @@ mod test {
             .unwrap();
 
         let mut projection = dataset.schema().project(&["blob"]).unwrap();
-        projection.fields[0].unloaded_mut();
+        projection.fields[0].unload();
 
         let projection = ProjectionRequest::from_schema(projection)
             .into_projection_plan(Arc::new(dataset))

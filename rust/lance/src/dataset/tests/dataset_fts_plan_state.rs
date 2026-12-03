@@ -331,6 +331,7 @@ async fn named_fts_dataset(indexed_rows: usize) -> Dataset {
 #[case::boost(BoostQuery::new(MatchQuery::new("hello".into()).into(), MatchQuery::new("other".into()).into(), Some(0.5)).into())]
 #[case::multi_match(MultiMatchQuery::try_new("hello".into(), vec!["text".into()]).unwrap().into())]
 #[case::combined_fields(CombinedFieldsQuery::try_new("hello".into(), vec!["text".into()]).unwrap().into())]
+#[case::combined_fields_boost(CombinedFieldsQuery::try_new("hello".into(), vec!["text".into()]).unwrap().try_with_boost(2.5).unwrap().into())]
 #[tokio::test]
 async fn named_fts_scanner_query_and_reconstruction(
     #[case] query: FtsQuery,
@@ -737,6 +738,8 @@ async fn named_fts_combined_fields_canonicalizes_nested_column(#[case] column: &
         .unwrap()
         .try_with_boosts(vec![3.0])
         .unwrap()
+        .try_with_boost(2.5)
+        .unwrap()
         .with_operator(Operator::And);
     let mut scanner = dataset.scan();
     scanner
@@ -762,6 +765,7 @@ async fn named_fts_combined_fields_canonicalizes_nested_column(#[case] column: &
             leaves += 1;
             assert_eq!(query.terms(), "hello");
             assert_eq!(query.operator(), Operator::And);
+            assert_eq!(query.boost(), 2.5);
             assert_eq!(
                 query.weighted_columns().collect::<Vec<_>>(),
                 [("Document.Text", 3.0)]

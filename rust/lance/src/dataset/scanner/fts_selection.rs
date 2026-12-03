@@ -217,6 +217,7 @@ impl Scanner {
                     vec![index.field.canonical_path.clone()],
                 )?
                 .try_with_boosts(query.weighted_columns().map(|(_, weight)| weight).collect())?
+                .try_with_boost(query.boost())?
                 .with_operator(query.operator());
             }
         }

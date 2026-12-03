@@ -104,6 +104,7 @@ pub struct CommitBuilder<'a> {
     pub(crate) reclaim_on_loss: super::ReclaimOnLoss,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     use_stable_row_ids: Option<bool>,
+    use_non_reusable_field_ids: bool,
     enable_v2_manifest_paths: bool,
     manifest_config: ManifestBuildConfig,
     commit_handler: Option<Arc<dyn CommitHandler>>,
@@ -137,6 +138,7 @@ impl<'a> CommitBuilder<'a> {
             reclaim_on_loss: Default::default(),
             index_hook: None,
             use_stable_row_ids: None,
+            use_non_reusable_field_ids: false,
             enable_v2_manifest_paths: true,
             manifest_config: ManifestBuildConfig::default(),
             commit_handler: None,
@@ -168,6 +170,21 @@ impl<'a> CommitBuilder<'a> {
     /// **Default is false.**
     pub fn use_stable_row_ids(mut self, use_stable_row_ids: bool) -> Self {
         self.use_stable_row_ids = Some(use_stable_row_ids);
+        self
+    }
+
+    /// Whether a dataset this commit creates uses non-reusable field IDs: a
+    /// field added after another is dropped gets an ID above every ID the
+    /// dataset has used.
+    ///
+    /// This is only used for new datasets, which have no older writers that
+    /// could discard the high-water mark. Existing datasets keep their setting;
+    /// to enable it later, use `migrate_to_non_reusable_field_ids`. A clone
+    /// keeps its source's setting, so setting this on a clone is an error.
+    ///
+    /// **Default is false.**
+    pub fn use_non_reusable_field_ids(mut self, use_non_reusable_field_ids: bool) -> Self {
+        self.use_non_reusable_field_ids = use_non_reusable_field_ids;
         self
     }
 
@@ -734,6 +751,19 @@ impl<'a> CommitBuilder<'a> {
             return Err(Error::dataset_already_exists(dest.uri()));
         }
 
+        // A clone copies its source's manifest instead of building one, so the
+        // activation below would never reach it. Refuse rather than create a
+        // clone that silently reuses field IDs.
+        if self.use_non_reusable_field_ids
+            && matches!(transaction.operation, Operation::Clone { .. })
+        {
+            return Err(Error::invalid_input(
+                "use_non_reusable_field_ids does not apply to a clone, which keeps its \
+                 source's field ID setting; call migrate_to_non_reusable_field_ids on the \
+                 clone instead",
+            ));
+        }
+
         if dest.table().is_none()
             && !matches!(
                 transaction.operation,
@@ -770,6 +800,11 @@ impl<'a> CommitBuilder<'a> {
             };
             self.manifest_config
                 .with_use_stable_row_ids(use_stable_row_ids)
+        };
+        let manifest_config = if self.use_non_reusable_field_ids && dest.table().is_none() {
+            manifest_config.with_activate_non_reusable_field_ids(true)
+        } else {
+            manifest_config
         };
 
         let (manifest, manifest_location) = if let Some(dataset) = dest.table() {

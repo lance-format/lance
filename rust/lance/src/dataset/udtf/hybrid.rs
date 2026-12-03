@@ -9,7 +9,9 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::common::{
+    DFSchema, DataFusionError, ResolvedTableReference, Result, ScalarValue, TableReference,
+};
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::context::SessionState;
 use datafusion::functions::core::expr_fn::coalesce;
@@ -22,16 +24,20 @@ use datafusion_expr::{
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::projection::ProjectionExec;
-use lance_core::datatypes::{OnMissing, Projection, format_field_path_minimal};
-use lance_core::{ROW_ID, ROW_ID_FIELD};
+use lance_core::datatypes::{BlobHandling, OnMissing, Projection, format_field_path_minimal};
+use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD};
 use lance_datafusion::expr::safe_coerce_scalar;
+use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::parser::from_json;
 use serde::Deserialize;
 use serde_json::Number;
 
 use crate::Dataset;
+use crate::datafusion::LanceTableProvider;
 use crate::dataset::blob::public_blob_v2_binary_output_schema;
+use crate::dataset::scanner::Scanner;
+use crate::io::exec::AddRowAddrExec;
 
 const RELEVANCE: &str = "_relevance_score";
 const RANK: &str = "__hybrid_rank";
@@ -167,6 +173,10 @@ impl VectorQuery {
 
 /// Independent vector and full-text retrieval, fused with reciprocal rank fusion.
 ///
+/// [`Dataset::sql`] registers this function for the selected dataset. Its first argument
+/// names the SQL table (`dataset` by default). The SQL builder's scan settings apply
+/// to retrieval and payload reads. Use [`HybridQueryUDTFBuilder`] with your own session.
+///
 /// SQL arguments are `(table_name, vector_json, fts_json, options_json)`.
 /// The vector object contains `column` and a single numeric array `q`.
 /// Values must be finite and representable in the vector column's element type.
@@ -189,8 +199,8 @@ impl VectorQuery {
 /// nested fields. Outer SQL WHERE and LIMIT apply after the intrinsic
 /// top-k, and may return fewer rows. Use ORDER BY for presentation order.
 /// `with_row_id` defaults to false. Branch distance and FTS scores are hidden.
-/// Payload and filter fields follow Scanner's default projection, including
-/// descriptors for Blob columns; ordinary binary columns retain their type.
+/// Candidate filters use Scanner's default Blob descriptors. Winner payloads
+/// use the SQL builder's Blob handling setting, or the default projection.
 /// List-element full-text queries and multivectors are unsupported. Top-level
 /// `_relevance_score`, `_score` and `_distance` business columns are unsupported
 /// (the last two names are checked without regard to ASCII case).
@@ -223,7 +233,24 @@ impl VectorQuery {
 /// ```
 #[derive(Debug)]
 pub struct HybridQueryUDTF {
-    datasets: HashMap<String, Arc<Dataset>>,
+    tables: HybridTables,
+}
+
+#[derive(Debug)]
+enum HybridTables {
+    Registered(HashMap<String, Arc<Dataset>>),
+    DatasetSql(ResolvedTableReference, Arc<LanceTableProvider>),
+}
+
+impl HybridQueryUDTF {
+    pub(in crate::dataset) fn for_dataset_sql(
+        name: ResolvedTableReference,
+        table: Arc<LanceTableProvider>,
+    ) -> Self {
+        Self {
+            tables: HybridTables::DatasetSql(name, table),
+        }
+    }
 }
 
 /// Registers resolved dataset snapshots for a [`HybridQueryUDTF`].
@@ -247,7 +274,7 @@ impl HybridQueryUDTFBuilder {
     /// Build the function for registration with a DataFusion session.
     pub fn build(self) -> HybridQueryUDTF {
         HybridQueryUDTF {
-            datasets: self.datasets,
+            tables: HybridTables::Registered(self.datasets),
         }
     }
 }
@@ -277,19 +304,34 @@ impl TableFunctionImpl for HybridQueryUDTF {
                 ))),
             })
             .collect::<Result<Vec<_>>>()?;
-        let dataset = self
-            .datasets
-            .get(strings[0])
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!("hybrid table {} is not registered", strings[0]))
-            })?
-            .clone();
+        let name = strings[0];
+        let unregistered =
+            || DataFusionError::Plan(format!("hybrid table {name} is not registered"));
+        let (dataset, sql_table) = match &self.tables {
+            HybridTables::Registered(tables) => {
+                (tables.get(name).ok_or_else(unregistered)?.clone(), None)
+            }
+            HybridTables::DatasetSql(registered, table) => {
+                let catalog = &args.session().config_options().catalog;
+                if TableReference::from(name)
+                    .resolve(&catalog.default_catalog, &catalog.default_schema)
+                    != *registered
+                {
+                    return Err(unregistered());
+                }
+                (table.dataset(), Some(table.clone()))
+            }
+        };
         let vector: VectorQuery = serde_json::from_str(strings[1])
             .map_err(|e| DataFusionError::Plan(format!("invalid hybrid vector JSON: {e}")))?;
         let options: Options = serde_json::from_str(strings[3])
             .map_err(|e| DataFusionError::Plan(format!("invalid hybrid options JSON: {e}")))?;
         options.validate()?;
-        let projected = Projection::full(dataset.clone()).to_schema();
+        let projection = sql_table.as_ref().map_or_else(
+            || Projection::full(dataset.clone()),
+            |table| table.dataset_projection(),
+        );
+        let projected = projection.to_bare_schema();
         let mut schema = Schema::from(&public_blob_v2_binary_output_schema(&projected));
         for field in schema.fields() {
             let name = field.name();
@@ -316,7 +358,12 @@ impl TableFunctionImpl for HybridQueryUDTF {
                             "hybrid SQL filters require a DataFusion SessionState".to_string(),
                         )
                     })?;
-                let df_schema = DFSchema::try_from(schema.clone())?;
+                // Both candidate scans evaluate filters against the default
+                // descriptor projection independently of winner payload handling.
+                let predicate_schema = dataset.full_projection().to_bare_schema();
+                let df_schema = DFSchema::try_from(Schema::from(
+                    &public_blob_v2_binary_output_schema(&predicate_schema),
+                ))?;
                 let expr = state.create_logical_expr(sql, &df_schema)?;
                 validate_filter(&expr)?;
                 if expr.get_type(&df_schema)? != DataType::Boolean {
@@ -329,12 +376,17 @@ impl TableFunctionImpl for HybridQueryUDTF {
             .transpose()?;
         let mut fields = schema.fields().to_vec();
         fields.push(Arc::new(Field::new(RELEVANCE, DataType::Float64, false)));
-        if options.with_row_id {
+        if options.with_row_id || projection.with_row_id {
             fields.push(Arc::new(ROW_ID_FIELD.clone()));
+        }
+        if projection.with_row_addr {
+            fields.push(Arc::new(ROW_ADDR_FIELD.clone()));
         }
         schema = Schema::new_with_metadata(fields, schema.metadata().clone());
         Ok(Arc::new(HybridTableProvider {
             dataset,
+            sql_table,
+            blob_handling: projection.blob_handling,
             vector_column: vector.column,
             query,
             fts_query: FullTextSearchQuery::new_query(from_json(strings[2])?),
@@ -384,14 +436,30 @@ fn validate_filter(expr: &Expr) -> Result<()> {
 }
 
 #[derive(Debug)]
-struct HybridTableProvider {
+pub(in crate::dataset) struct HybridTableProvider {
     dataset: Arc<Dataset>,
+    sql_table: Option<Arc<LanceTableProvider>>,
+    blob_handling: BlobHandling,
     vector_column: String,
     query: ArrayRef,
     fts_query: FullTextSearchQuery,
     options: Options,
     filter: Option<Expr>,
     schema: SchemaRef,
+}
+
+impl HybridTableProvider {
+    pub(in crate::dataset) fn reads_from(&self, table: &Arc<LanceTableProvider>) -> bool {
+        self.sql_table
+            .as_ref()
+            .is_some_and(|source| Arc::ptr_eq(source, table))
+    }
+
+    fn scanner(&self) -> Scanner {
+        self.sql_table
+            .as_ref()
+            .map_or_else(|| self.dataset.scan(), |source| source.dataset_scanner())
+    }
 }
 
 #[async_trait]
@@ -410,7 +478,7 @@ impl TableProvider for HybridTableProvider {
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut vector = self.dataset.scan();
+        let mut vector = self.scanner();
         vector.nearest(
             &self.vector_column,
             self.query.as_ref(),
@@ -418,7 +486,7 @@ impl TableProvider for HybridTableProvider {
         )?;
         vector.disable_scoring_autoprojection().prefilter(true);
         vector.project(&[ROW_ID, "_distance"])?;
-        let mut fts = self.dataset.scan();
+        let mut fts = self.scanner();
         if let Some(index_name) = &self.options.index_name {
             fts.with_fts_index_name(index_name)?;
         }
@@ -448,15 +516,30 @@ impl TableProvider for HybridTableProvider {
             .cloned()
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let projected_schema = self.schema.project(&indices)?;
-        let mut payload = Projection::empty(self.dataset.clone());
+        let mut payload =
+            Projection::empty(self.dataset.clone()).with_blob_handling(self.blob_handling.clone());
         for &index in &indices {
             let name = self.schema.field(index).name();
-            if name != RELEVANCE && name != ROW_ID {
+            if name == ROW_ADDR {
+                payload = payload.with_row_addr();
+            } else if name != RELEVANCE && name != ROW_ID {
                 payload =
                     payload.union_column(format_field_path_minimal(&[name]), OnMissing::Error)?;
             }
         }
-        plan = self.dataset.scan().take(plan, payload)?;
+        if payload.with_row_addr
+            && self
+                .dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format()
+                == ConcreteFileVersion::V1
+        {
+            // Legacy take carries existing addresses. Resolve them once for the
+            // fused winners before taking any payload fields.
+            plan = Arc::new(AddRowAddrExec::try_new(plan, self.dataset.clone(), 0)?);
+        }
+        plan = self.scanner().take(plan, payload)?;
         let expressions = indices
             .iter()
             .map(|&index| {

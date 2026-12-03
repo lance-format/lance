@@ -682,7 +682,8 @@ fn one_shot_provider(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableP
 }
 
 /// Present a merge source with its string and binary columns in the target
-/// table's representations, converted as each scan reads them.
+/// table's representations, and its Arrow JSON text as the stored JSON,
+/// converted as each scan reads them.
 ///
 /// Returns the provider unchanged when no column needs converting, so a
 /// source that already matches keeps its statistics and filter pushdown.
@@ -692,7 +693,7 @@ fn source_in_table_representation(
     version: ConcreteFileVersion,
 ) -> Result<Arc<dyn TableProvider>> {
     let Some(representation) =
-        TableRepresentation::try_new(provider.schema().as_ref(), target, version)
+        TableRepresentation::try_new_with_json(provider.schema().as_ref(), target, version)
     else {
         return Ok(provider);
     };
@@ -707,6 +708,11 @@ fn source_in_table_representation(
 /// A merge source whose scans convert each batch to the target table's
 /// representations, partition by partition, so the order in which each
 /// partition's rows are read is the source's own.
+///
+/// The JSON encoding matters for more than storage: the source is joined
+/// against the table, whose JSON columns are read in the stored form, so a
+/// JSON key given as text has to be encoded before that join or it never
+/// compares equal to a stored document.
 #[derive(Debug)]
 struct TableRepresentationProvider {
     provider: Arc<dyn TableProvider>,
@@ -735,7 +741,11 @@ impl TableProvider for TableRepresentationProvider {
         // Filters stay above this scan: they are written against the
         // converted types, which the source does not have.
         let input = self.provider.scan(state, projection, &[], limit).await?;
-        match TableRepresentation::try_new(input.schema().as_ref(), &self.target, self.version) {
+        match TableRepresentation::try_new_with_json(
+            input.schema().as_ref(),
+            &self.target,
+            self.version,
+        ) {
             Some(representation) => Ok(Arc::new(TableRepresentationExec::new(
                 input,
                 representation,

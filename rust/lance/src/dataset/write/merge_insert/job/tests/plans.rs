@@ -68,7 +68,7 @@ async fn test_plan_upsert() {
 /// writes the join in. `create_plan` always puts the target on the left, so
 /// without a swap the target is always the build side.
 ///
-/// The target here is one row past DataFusion's
+/// The target here is past DataFusion's
 /// `hash_join_single_partition_threshold_rows`, and its estimated width puts it
 /// past the 1 MiB byte threshold too, so the target cannot be collected on
 /// either count. That leaves the source: a materialized one reports exact
@@ -116,8 +116,7 @@ async fn test_plan_join_build_side_follows_source_statistics() {
         (render(join.left()), render(join.right()))
     }
 
-    // One row past datafusion.optimizer.hash_join_single_partition_threshold_rows.
-    const TARGET_ROWS: u64 = 128 * 1024 + 1;
+    const TARGET_ROWS: u64 = MIN_TARGET_ROWS_FOR_SOURCE_STATS as u64;
 
     let target = lance_datagen::gen_batch()
         .with_seed(Seed::from(1))
@@ -137,11 +136,11 @@ async fn test_plan_join_build_side_follows_source_statistics() {
     )
     .unwrap();
 
-    let new_job = || {
+    let new_job = |when_not_matched| {
         crate::dataset::MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
             .unwrap()
             .when_matched(crate::dataset::WhenMatched::UpdateAll)
-            .when_not_matched(crate::dataset::WhenNotMatched::InsertAll)
+            .when_not_matched(when_not_matched)
             .try_build()
             .unwrap()
     };
@@ -150,7 +149,10 @@ async fn test_plan_join_build_side_follows_source_statistics() {
         datafusion::datasource::MemTable::try_new(source.schema(), vec![vec![source.clone()]])
             .unwrap(),
     );
-    let plan = new_job().create_plan(materialized).await.unwrap();
+    let plan = new_job(WhenNotMatched::InsertAll)
+        .create_plan(materialized)
+        .await
+        .unwrap();
     let join = find_hash_join(plan.as_ref()).expect("materialized source must plan a hash join");
     let (build, probe) = sides(join);
     assert_eq!(
@@ -170,7 +172,7 @@ async fn test_plan_join_build_side_follows_source_statistics() {
     );
 
     let reader = RecordBatchIterator::new([Ok(source.clone())], source.schema());
-    let stream_plan = new_job()
+    let stream_plan = new_job(WhenNotMatched::InsertAll)
         .create_plan(one_shot_provider(reader_to_stream(Box::new(reader))).unwrap())
         .await
         .unwrap();
@@ -191,6 +193,216 @@ async fn test_plan_join_build_side_follows_source_statistics() {
         probe.contains("StreamingTableExec"),
         "the source stays the probe side:\n{probe}"
     );
+
+    let stream = RecordBatchStreamAdapter::new(source.schema(), stream::iter([Ok(source)]));
+    let report = new_job(WhenNotMatched::DoNothing)
+        .analyze_plan_report(Box::pin(stream))
+        .await
+        .unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+    assert_eq!(report.joins[0].join_type, JoinType::Inner);
+    assert_eq!(
+        report.joins[0].strategy,
+        MergeInsertJoinStrategy::Hash(PartitionMode::CollectLeft)
+    );
+
+    let mut builder = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()]).unwrap();
+    let job = builder
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .spill_for_retry(false)
+        .try_build()
+        .unwrap();
+    let missing_key = record_batch!(("value", UInt32, [10])).unwrap();
+    let polls = Arc::new(AtomicU32::new(0));
+    let poll_count = polls.clone();
+    let batch = missing_key.clone();
+    let stream = RecordBatchStreamAdapter::new(
+        missing_key.schema(),
+        stream::once(async move {
+            poll_count.fetch_add(1, Ordering::Relaxed);
+            Ok(batch)
+        }),
+    );
+    let error = job.execute(Box::pin(stream)).await.unwrap_err();
+    assert!(error.to_string().contains("key"), "{error}");
+    assert_eq!(polls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_source_stats_invalid_update_condition_leaves_reader_unpolled() {
+    let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS;
+    let target = record_batch!(
+        ("key", UInt32, UInt32Array::from_iter_values(0..rows as u32)),
+        ("value", UInt32, UInt32Array::from_value(9, rows))
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new([Ok(target.clone())], target.schema());
+    let dataset = Arc::new(Dataset::write(reader, "memory://", None).await.unwrap());
+    let job = MergeInsertBuilder::try_new(dataset, vec!["key".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateIf("source.value >".into()))
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .spill_for_retry(false)
+        .try_build()
+        .unwrap();
+
+    let source = record_batch!(("key", UInt32, [0]), ("value", UInt32, [7])).unwrap();
+    let schema = source.schema();
+    let polls = Arc::new(AtomicU32::new(0));
+    let source_polls = polls.clone();
+    let reader = RecordBatchIterator::new(
+        std::iter::once_with(move || {
+            source_polls.fetch_add(1, Ordering::Relaxed);
+            Ok(source)
+        }),
+        schema,
+    );
+    let error = job.execute_reader(reader).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Failed to parse UpdateIf condition"),
+        "{error}"
+    );
+    assert_eq!(polls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_source_stats_preserve_unmatched_actions() {
+    let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS;
+    let keys = UInt32Array::from_iter((0..rows as u32 - 1).map(Some).chain([None]));
+    let target = record_batch!(
+        ("key", UInt32, keys),
+        ("value", UInt32, UInt32Array::from_value(9, rows))
+    )
+    .unwrap();
+    let target = RecordBatchIterator::new([Ok(target.clone())], target.schema());
+    let dataset = Arc::new(Dataset::write(target, "memory://", None).await.unwrap());
+
+    let source = record_batch!(
+        ("key", UInt32, [Some(0), Some(rows as u32), None]),
+        ("value", UInt32, [7, 8, 10])
+    )
+    .unwrap();
+    let full = MergeInsertBuilder::try_new(dataset.clone(), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .try_build()
+        .unwrap();
+    let stream = RecordBatchStreamAdapter::new(source.schema(), stream::iter([Ok(source)]));
+    let report = full.analyze_plan_report(Box::pin(stream)).await.unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+    assert_eq!(report.joins[0].join_type, JoinType::Full);
+    let stats = report.stats.unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    // The NULL-key source and target rows are independently unmatched.
+    assert_eq!(stats.num_inserted_rows, 2);
+    assert_eq!(stats.num_deleted_rows, rows as u64 - 1);
+
+    let source = record_batch!(("key", UInt32, [Some(0), Some(0), None])).unwrap();
+    let anti = MergeInsertBuilder::try_new(dataset, vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .try_build()
+        .unwrap();
+    let stream = RecordBatchStreamAdapter::new(source.schema(), stream::iter([Ok(source)]));
+    let report = anti.analyze_plan_report(Box::pin(stream)).await.unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+    assert_eq!(report.joins[0].join_type, JoinType::RightAnti);
+    let stats = report.stats.unwrap();
+    assert_eq!(stats.num_deleted_rows, rows as u64 - 1);
+    assert_eq!(stats.num_inserted_rows, 0);
+    assert_eq!(stats.num_updated_rows, 0);
+}
+
+#[rstest::rstest]
+#[case::replay(true, None, 1)]
+#[case::one_shot(false, None, 1)]
+#[case::retry_deadline(true, Some(Duration::from_millis(20)), 1)]
+#[case::fallback_replay(true, None, 34)]
+#[tokio::test]
+async fn test_source_stats_conflict_retry(
+    #[case] spill_for_retry: bool,
+    #[case] retry_timeout: Option<Duration>,
+    #[case] source_batches: u32,
+) {
+    let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS as u32;
+    let key = Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+        "lance-schema:unenforced-primary-key".to_owned(),
+        "true".to_owned(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![key]));
+    let batch =
+        |keys: UInt32Array| RecordBatch::try_new(schema.clone(), vec![Arc::new(keys)]).unwrap();
+    let original = Arc::new(
+        InsertBuilder::new("memory://")
+            .execute(vec![batch(UInt32Array::from_iter_values(0..rows))])
+            .await
+            .unwrap(),
+    );
+    let mut builder = MergeInsertBuilder::try_new(original.clone(), vec!["id".into()]).unwrap();
+    builder
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .conflict_retries(1)
+        .spill_for_retry(spill_for_retry);
+    if let Some(timeout) = retry_timeout {
+        builder.retry_timeout(timeout);
+    }
+    let job = builder.try_build().unwrap();
+
+    let appended = InsertBuilder::new(original)
+        .with_params(&WriteParams {
+            mode: crate::dataset::WriteMode::Append,
+            ..Default::default()
+        })
+        .execute(vec![batch(UInt32Array::from(vec![rows]))])
+        .await
+        .unwrap();
+    let reads = Arc::new(AtomicU32::new(0));
+    let source_reads = reads.clone();
+    let sources: Vec<_> = (0..source_batches)
+        .map(|key| batch(UInt32Array::from(vec![key])))
+        .collect();
+    let reader = RecordBatchIterator::new(
+        sources.into_iter().enumerate().map(move |(index, source)| {
+            assert_eq!(source_reads.fetch_add(1, Ordering::Relaxed) as usize, index);
+            if retry_timeout.is_some() {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Ok(source)
+        }),
+        schema,
+    );
+    let result = job.execute_reader(reader).await;
+    assert_eq!(reads.load(Ordering::Relaxed), source_batches);
+    if spill_for_retry && retry_timeout.is_none() {
+        let (latest, stats) = result.unwrap();
+        assert_eq!(stats.num_attempts, 2);
+        let result = latest.scan().try_into_batch().await.unwrap();
+        let keys = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let mut keys = keys.values().to_vec();
+        keys.sort_unstable();
+        assert_eq!(keys, (0..source_batches).collect::<Vec<_>>());
+    } else {
+        let error = result.unwrap_err();
+        let expected = if retry_timeout.is_some() {
+            "failed on retry_timeout"
+        } else {
+            "Attempted 0 retries"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(appended.count_rows(None).await.unwrap(), rows as usize + 1);
+    }
 }
 
 /// The same build-side choice, now driven by a width measured from the target's

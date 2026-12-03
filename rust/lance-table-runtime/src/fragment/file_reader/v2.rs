@@ -18,7 +18,7 @@ use lance_core::datatypes::{
 };
 use lance_core::{Error, Result};
 use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding};
-use lance_encoding::format::metadata::{PageLayout, page_layout::Layout};
+use lance_encoding::format::metadata::page_layout::Layout;
 use lance_file::reader::ProjectedFileReader;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
@@ -170,10 +170,9 @@ pub(super) fn legacy_blob_fields(
                     .is_some_and(|column| {
                         column.page_infos.iter().any(|page| {
                             matches!(
-                                page.encoding,
-                                PageEncoding::Structural(PageLayout {
-                                    layout: Some(Layout::BlobLayout(_))
-                                })
+                                &page.encoding,
+                                PageEncoding::Structural(layout)
+                                    if matches!(layout.layout, Some(Layout::BlobLayout(_)))
                             )
                         })
                     })
