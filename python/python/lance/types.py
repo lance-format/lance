@@ -61,17 +61,19 @@ def _casting_recordbatch_iter(
     for batch in input_iter:
         if not isinstance(batch, pa.RecordBatch):
             raise TypeError(f"Expected RecordBatch, got {type(batch)}")
-        if batch.schema != schema:
+        if not batch.schema.equals(schema, check_metadata=True):
             try:
                 # RecordBatch doesn't have a cast method, but table does.
-                batch = pa.Table.from_batches([batch]).cast(schema).to_batches()[0]
+                table = pa.Table.from_batches([batch]).cast(schema)
             except pa.lib.ArrowInvalid:
                 raise ValueError(
                     f"Input RecordBatch iterator yielded a batch with schema that "
                     f"does not match the expected schema.\nExpected:\n{schema}\n"
                     f"Got:\n{batch.schema}"
                 )
-        yield batch
+            yield from table.to_batches()
+        else:
+            yield batch
 
 
 @dataclass(frozen=True)
@@ -129,6 +131,18 @@ class _WriteSource:
 
         object.__setattr__(self, "open_reader", checked_open_reader)
 
+    def cast(self, schema: Optional[pa.Schema]) -> _WriteSource:
+        """Cast each opened reader without changing how the source is replayed."""
+        if schema is None or self.schema.equals(schema, check_metadata=True):
+            return self
+
+        def open_reader() -> pa.RecordBatchReader:
+            return pa.RecordBatchReader.from_batches(
+                schema, _casting_recordbatch_iter(self.open_reader(), schema)
+            )
+
+        return _WriteSource(schema, open_reader, self.mode)
+
     @classmethod
     def from_reader(
         cls, reader: pa.RecordBatchReader, *, materialized: bool = False
@@ -183,17 +197,19 @@ def _write_source(data_obj: _WriteSource, schema=None) -> _WriteSource:
 
 @_coerce_source.register(pa.Table)
 def _table_source(data_obj: pa.Table, schema=None) -> _WriteSource:
+    if schema is not None:
+        data_obj = data_obj.cast(schema)
     return _WriteSource(data_obj.schema, data_obj.to_reader, "materialized")
 
 
 @_coerce_source.register(pa.RecordBatch)
 def _batch_source(data_obj: pa.RecordBatch, schema=None) -> _WriteSource:
-    return _coerce_source(pa.Table.from_batches([data_obj]))
+    return _coerce_source(pa.Table.from_batches([data_obj]), schema)
 
 
 @_coerce_source.register(pa.RecordBatchReader)
 def _reader_source(data_obj: pa.RecordBatchReader, schema=None) -> _WriteSource:
-    return _WriteSource.from_reader(data_obj)
+    return _WriteSource.from_reader(data_obj).cast(schema)
 
 
 def _arrow_dataset_replayable(data_obj: pa.dataset.Dataset) -> bool:
@@ -221,13 +237,13 @@ def _arrow_dataset_source(data_obj: pa.dataset.Dataset, schema=None) -> _WriteSo
         scanner.projected_schema,
         scanner.to_reader,
         "replayable" if _arrow_dataset_replayable(data_obj) else "streaming",
-    )
+    ).cast(schema)
 
 
 @_coerce_source.register(pa.dataset.Scanner)
 def _arrow_scanner_source(data_obj: pa.dataset.Scanner, schema=None) -> _WriteSource:
     # Scanner.from_batches is one-shot. Arrow exposes no public capability query.
-    return _WriteSource.from_reader(data_obj.to_reader())
+    return _reader_source(data_obj.to_reader(), schema)
 
 
 @_coerce_source.register(dict)

@@ -106,6 +106,82 @@ def test_input_data(tmp_path: Path, schema, data):
     assert dataset.to_table().cast(expected.schema) == expected
 
 
+@pytest.mark.parametrize(
+    "source_factory",
+    [
+        pytest.param(lambda table: table, id="table"),
+        pytest.param(lambda table: table.to_batches()[0], id="batch"),
+        pytest.param(lambda table: table.to_reader(max_chunksize=1), id="reader"),
+        pytest.param(pa_ds.dataset, id="dataset"),
+        pytest.param(
+            lambda table: pa_ds.dataset(table).scanner(batch_size=1), id="scanner"
+        ),
+        pytest.param(
+            lambda table: pa_ds.Scanner.from_batches(
+                iter(table.to_batches(max_chunksize=1)), schema=table.schema
+            ),
+            id="streaming-scanner",
+        ),
+        pytest.param(lambda table: iter(table.to_batches()), id="iterator"),
+    ],
+)
+@pytest.mark.parametrize(
+    "target_type",
+    [pa.int32(), pa.int64(), pa.int8()],
+    ids=["metadata", "widen", "overflow"],
+)
+def test_write_dataset_arrow_schema(tmp_path, source_factory, target_type):
+    data = pa.table({"id": pa.array([1, None, 3, 256], type=pa.int32())})
+    schema = pa.schema(
+        [pa.field("id", target_type, metadata={"field": "requested"})],
+        metadata={"schema": "requested"},
+    )
+    source = source_factory(data)
+    if target_type == pa.int8():
+        with pytest.raises((ValueError, OSError), match="(schema|range)"):
+            lance.write_dataset(source, tmp_path, schema=schema)
+        return
+
+    dataset = lance.write_dataset(
+        source, tmp_path, schema=schema, max_rows_per_file=2, max_rows_per_group=2
+    )
+    assert len(dataset.get_fragments()) == 2
+    assert dataset.schema.equals(schema, check_metadata=True)
+    assert dataset.to_table().equals(data.cast(schema), check_metadata=True)
+
+
+@pytest.mark.parametrize("replayable", [False, True])
+def test_arrow_source_schema_cast_preserves_mode(replayable):
+    from lance.types import _coerce_source
+
+    data = pa.table({"id": pa.array([1, None], type=pa.int32())})
+    schema = pa.schema([("id", pa.int64())], metadata={"schema": "requested"})
+    consumed = []
+
+    def batches():
+        batch = data.to_batches()[0]
+        for batch in [batch.slice(0, 0), batch]:
+            consumed.append(True)
+            yield batch
+
+    if replayable:
+        source = pa_ds.dataset(data)
+    else:
+        source = pa.RecordBatchReader.from_batches(data.schema, batches())
+    adapted = _coerce_source(source, schema)
+    assert adapted.mode == ("replayable" if replayable else "streaming")
+    assert adapted.schema.equals(schema, check_metadata=True)
+    assert consumed == []
+    for _ in range(2 if replayable else 1):
+        assert (
+            adapted.open_reader()
+            .read_all()
+            .equals(data.cast(schema), check_metadata=True)
+        )
+    if not replayable:
+        assert consumed == [True, True]
+
+
 def test_from_pydantic_model(tmp_path: Path):
     class UserRecord(BaseModel):
         name: str
@@ -6961,14 +7037,18 @@ def test_lance_source_preserves_unsafe_scan_options(tmp_path, options):
         assert actual.sort_by("id") == data
 
 
-def test_filtered_arrow_dataset_source_preserves_filter():
+@pytest.mark.parametrize("schema", [None, pa.schema([("id", pa.int32())])])
+def test_filtered_arrow_dataset_source_preserves_filter(schema):
     from lance.types import _coerce_source
 
     data = pa.table({"id": [0, 1, 2]})
     source = pa_ds.dataset(data).filter(pc.field("id") > 0)
-    adapted = _coerce_source(source)
+    adapted = _coerce_source(source, schema)
     assert adapted.mode == "streaming"
-    assert adapted.open_reader().read_all() == data.slice(1)
+    expected = data.slice(1)
+    if schema is not None:
+        expected = expected.cast(schema)
+    assert adapted.open_reader().read_all() == expected
 
 
 def test_computed_source_replays_original_values_on_retry(tmp_path, monkeypatch):

@@ -6439,8 +6439,9 @@ def write_dataset(
         the session will be reused.
         Either `uri` or (`namespace_client` + `table_id`) must be provided.
     schema: Schema, optional
-        If specified and the input is a pandas DataFrame, use this schema
-        instead of the default pandas to arrow table conversion.
+        Use this schema for pandas-to-Arrow conversion and for dict or list
+        inputs. PyArrow inputs are safely cast to this schema. Required when
+        writing an iterable of RecordBatch.
     mode: str
         **create** - create a new dataset (raises if uri already exists).
         **overwrite** - create a new snapshot version
