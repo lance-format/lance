@@ -15,7 +15,9 @@ use std::{
     sync::Arc,
 };
 
+use super::btree::OrderableScalarValue;
 use super::lance_format::LanceIndexStore;
+use super::scan_postings::{StoredPostingStatistics, dictionary, read_posting_statistics};
 use super::{
     AnyQuery, BuiltinIndexType, IndexFile, IndexReader, IndexStore, IndexWriter, MetricsCollector,
     ScalarIndex, ScalarIndexParams, SearchResult, TextQuery,
@@ -36,6 +38,7 @@ use arrow::datatypes::{UInt32Type, UInt64Type};
 use arrow_array::{BinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
+use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::{Future, FutureExt, Stream, StreamExt, TryStreamExt, stream};
 use lance_arrow::iter_str_array;
@@ -209,6 +212,86 @@ fn ngram_to_token(ngram: &str, ngram_length: usize) -> u32 {
         token += pos as u32 * mult;
     }
     token
+}
+
+/// Encode a canonical, exact trigram dictionary key.
+pub fn scan_ngram_token(ngram: &str) -> Result<u32> {
+    if ngram.len() != NGRAM_N
+        || !ngram
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    {
+        return Err(Error::invalid_input(format!(
+            "expected three ASCII lowercase letters or digits, got {ngram:?}"
+        )));
+    }
+    Ok(ngram_to_token(ngram, NGRAM_N))
+}
+
+async fn scan_ngram_dictionary(
+    reader: &dyn IndexReader,
+) -> Result<Arc<super::scan_postings::PostingDictionary>> {
+    dictionary(
+        reader,
+        POSTINGS_FILENAME,
+        TOKENS_COL,
+        &DataType::UInt32,
+        POSTING_LIST_COL,
+        |key| {
+            let &ScalarValue::UInt32(Some(token)) = key else {
+                return false;
+            };
+            let radix = ALPHA_SPAN as u32;
+            token == 0
+                || (token < radix.pow(NGRAM_N as u32)
+                    && (0..NGRAM_N as u32).all(|i| token / radix.pow(i) % radix != 0))
+        },
+    )
+    .await
+}
+
+/// Count the native NGram dictionary keys, excluding the reserved null token.
+pub async fn read_ngram_scan_summary(store: &dyn IndexStore) -> Result<u64> {
+    let reader = store.open_index_file(POSTINGS_FILENAME).await?;
+    let keys = scan_ngram_dictionary(reader.as_ref()).await?;
+    let has_null_token = keys
+        .keys
+        .contains_key(&OrderableScalarValue(ScalarValue::UInt32(Some(0))));
+    Ok(keys.keys.len() as u64 - u64::from(has_null_token))
+}
+
+/// Measure raw postings for distinct encoded native NGram keys.
+pub async fn read_ngram_postings(
+    store: &dyn IndexStore,
+    tokens: &[u32],
+) -> Result<Vec<StoredPostingStatistics>> {
+    let reader = store.open_index_file(POSTINGS_FILENAME).await?;
+    let keys = scan_ngram_dictionary(reader.as_ref()).await?;
+    read_posting_statistics(
+        reader.as_ref(),
+        POSTINGS_FILENAME,
+        POSTING_LIST_COL,
+        tokens
+            .iter()
+            .map(|&token| {
+                keys.keys
+                    .get(&OrderableScalarValue(ScalarValue::UInt32(Some(token))))
+                    .copied()
+            })
+            .collect(),
+        store.io_parallelism(),
+        |value| {
+            RoaringTreemap::deserialize_from(value)
+                .map(|bitmap| bitmap.len())
+                .map_err(|error| {
+                    Error::corrupt_file_named(
+                        POSTINGS_FILENAME,
+                        format!("invalid posting bitmap: {error}"),
+                    )
+                })
+        },
+    )
+    .await
 }
 
 /// The inverse of [`ngram_to_token`].

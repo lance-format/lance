@@ -44,6 +44,9 @@ impl pb23::ChunkedValues {
             rep_compression: levels.and_then(|l| l.repetition.clone()),
             def_compression: levels.and_then(|l| l.definition.clone()),
             repetition_index_depth: levels.map_or(0, |l| l.repetition_index_depth),
+            repetition_index: levels
+                .and_then(|l| l.repetition_index.clone())
+                .map(Box::new),
             value_compression: Some(
                 self.compression
                     .as_ref()
@@ -103,8 +106,32 @@ impl pb23::PlanarLayout {
             .ok_or_else(|| missing("values"))?;
         let layout = match values {
             Values::Chunked(values) => {
-                if values.levels.is_none() {
-                    return Err(missing("dense chunk levels"));
+                let levels = values
+                    .levels
+                    .as_ref()
+                    .ok_or_else(|| missing("dense chunk levels"))?;
+                if levels.repetition_index.is_some() {
+                    let list_depth = dense
+                        .layers
+                        .iter()
+                        .filter(|&&layer| {
+                            super::EncodingUtils::try_repdef_layer_to_def_interp(layer)
+                                .is_ok_and(|layer| layer.is_list())
+                        })
+                        .count();
+                    let depth = levels.repetition_index_depth;
+                    if levels.repetition.is_none()
+                        || depth == 0
+                        || depth > u32::from(u16::MAX)
+                        || depth as usize > list_depth
+                    {
+                        return Err(Error::corrupt_file_named(
+                            "miniblock repetition index",
+                            format!(
+                                "packed index requires a repetition stream and a valid index depth, got depth={depth} for {list_depth} list layers"
+                            ),
+                        ));
+                    }
                 }
                 Layout::MiniBlockLayout(
                     values.miniblock_layout(dense.layers.clone(), values.num_items)?,
@@ -235,7 +262,7 @@ pub(crate) fn from_dense_execution(layout: metadata::PageLayout) -> Result<pb23:
                     repetition: m.rep_compression,
                     definition: m.def_compression,
                     repetition_index_depth: m.repetition_index_depth,
-                    repetition_index: None,
+                    repetition_index: m.repetition_index.map(|encoding| *encoding),
                 }),
                 dictionary: match (m.dictionary, m.num_dictionary_items) {
                     (None, 0) => None,
