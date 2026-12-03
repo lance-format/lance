@@ -380,7 +380,8 @@ mod tests {
         let rows = 2 * ROWS_PER_PAGE;
         let arrays: Vec<ArrayRef> = vec![
             Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
-                (0..rows).map(|row| Some((0..=row % 3).map(|item| Some((row * 4 + item) as i32)))),
+                (0..rows)
+                    .map(|row| Some((0..=row % 3).map(move |item| Some((row * 4 + item) as i32)))),
             )),
             Arc::new(Int32Array::from_iter(
                 (0..rows).map(|row| (row % 5 == 1 || row % 7 == 0).then_some(row as i32)),
