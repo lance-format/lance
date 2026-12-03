@@ -11,7 +11,7 @@ use lance_core::{Error, Result};
 use lance_file::reader::FileReaderOptions;
 use lance_file::versions::data_file_columns;
 use lance_index::scalar::inverted::is_inverted_details_type;
-use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexTrainingRequest};
+use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexBuilderParams};
 use lance_index::{
     INDEX_FILE_NAME, IndexType,
     frag_reuse::CompactFragReuseIndex,
@@ -27,6 +27,7 @@ use lance_index::{
         registry::{TrainingCriteria, TrainingOrdering},
         seed::{FragmentSeed, SEED_META_KEY_PREFIX},
         table_files_to_index,
+        zonemap::ZoneMapIndexVersion,
     },
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
@@ -49,7 +50,7 @@ use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
-use crate::index::scalar::zonemap::{self, ZoneMapOptimizeSources};
+use crate::index::scalar::zonemap;
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
     load_fts_training_data, load_training_data, scan_training_data,
@@ -819,17 +820,21 @@ async fn rebuild_scalar_segment(
     fragment_ids: Vec<u32>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<CreatedIndex> {
+    let params = reference_index.derive_index_params()?;
     let update_criteria = reference_index.update_criteria();
     // A zone map rebuild goes through the metadata-aware builder with the
     // same fragment ids: it scans exactly those fragments (less what their
     // seeds cover) and knows each fragment's physical row count, so its
     // zones are cut at the configured boundaries even past deleted tails.
     if let Some(zone_map) = reference_index.as_any().downcast_ref::<ZoneMapIndex>() {
+        let zone_map_params = serde_json::from_str::<ZoneMapIndexBuilderParams>(
+            params.params.as_deref().unwrap_or("{}"),
+        )?;
         let index_store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
-        return zonemap::build_segment_with_seeds(
+        return crate::index::scalar::zonemap::build_segment_with_seeds(
             dataset,
             field_path,
-            zone_map.builder_params(),
+            zone_map_params,
             zone_map.value_type(),
             Some(fragment_ids),
             &update_criteria.data_criteria,
@@ -838,7 +843,6 @@ async fn rebuild_scalar_segment(
         )
         .await;
     }
-    let params = reference_index.derive_index_params()?;
     let training_data = load_training_data(
         dataset,
         field_path,
@@ -934,8 +938,7 @@ fn has_segment_merge_primitive(index_type: IndexType) -> bool {
         | IndexType::Bitmap
         | IndexType::LabelList
         | IndexType::NGram
-        | IndexType::MinHashLsh
-        | IndexType::ZoneMap => true,
+        | IndexType::MinHashLsh => true,
         #[cfg(feature = "geo")]
         IndexType::RTree => true,
         _ => false,
@@ -1153,14 +1156,25 @@ async fn merge_scalar_indices<'a>(
             .iter()
             .any(|segment| migrated_to_row_addrs(segment) && !segment.results_are_row_addrs());
 
-    let zonemap_requires_rebuild = index_type == IndexType::ZoneMap
-        && ((tagged_coverage.is_some() && selected_old_indices.len() > 1)
-            || super::scalar::zonemap::requires_rebuild(
-                &dataset,
-                &selected_old_indices,
-                frag_reuse_index.as_deref(),
+    let zonemap_requires_rebuild = if index_type == IndexType::ZoneMap
+        && let [segment] = selected_old_indices.as_slice()
+    {
+        // An old file version lacks statistics required by the current writer.
+        if segment.index_version < ZoneMapIndexVersion::CURRENT as i32 {
+            true
+        } else if let Some(reuse) = frag_reuse_index.as_deref() {
+            zonemap::refresh_overlaps_remapped_zones(
+                reference_index.as_ref(),
+                reuse,
+                &base_unindexed_bitmap,
             )
-            .await?);
+            .await?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     // LabelList must rebuild if a nullable source predates list-null support
     // or the sources disagree on their row identifier domain.
@@ -1258,8 +1272,10 @@ async fn merge_scalar_indices<'a>(
         }
         let new_store = LanceIndexStore::from_dataset_for_new(&dataset, &new_uuid)?;
 
-        // ZoneMap can combine seed and scan statistics in one build. The
-        // generic seed update below needs compatible seeds for every new fragment.
+        // Try a seed-based update before falling back to a full column scan.
+        // Seeds are only available if every unindexed fragment had a seed buffer
+        // written during its data file write, and the plugin validates that the
+        // seeds are compatible with the current index configuration.
         let index_details =
             fetch_index_details(dataset.as_ref(), field_path, reference_idx).await?;
         let details = IndexDetails(index_details.clone());
@@ -1267,29 +1283,24 @@ async fn merge_scalar_indices<'a>(
         // Only open data files looking for seeds when the plugin confirms this
         // index type and configuration can actually produce them, and never when
         // overlaid rows must be read: a seed predates any overlay.
-        let maybe_created = if index_type == IndexType::ZoneMap {
+        let maybe_created = if index_type == IndexType::ZoneMap && stale_rows.is_empty() {
             // Zone maps go through the metadata-aware builder: zones are cut
             // at the configured physical boundaries, seeds (when the index
             // collects them) cover what they can, and the rest is scanned,
-            // in one segment write. A type mismatch is an error, not a reason
-            // to fall back to updating only the reference segment.
-            let sources = if tagged_coverage.is_some() {
-                ZoneMapOptimizeSources::CarryTagged(reference_idx)
-            } else {
-                ZoneMapOptimizeSources::Merge(&selected_old_indices)
-            };
-            Some(
-                crate::index::scalar::zonemap::open_and_merge_segments(
-                    dataset.as_ref(),
-                    sources,
-                    field_path,
-                    unindexed,
-                    &update_criteria.data_criteria,
-                    plugin.might_use_seeds(&index_details),
-                    &new_store,
-                )
-                .await?,
+            // in one segment write. (`stale_rows` is empty for a zone map,
+            // which does not remap; the guard keeps the generic rescan below
+            // authoritative if that ever changes.)
+            crate::index::scalar::zonemap::update_segment(
+                dataset.as_ref(),
+                &reference_index,
+                reference_idx,
+                field_path,
+                unindexed,
+                &update_criteria.data_criteria,
+                plugin.might_use_seeds(&index_details),
+                &new_store,
             )
+            .await?
         } else if !plugin.might_use_seeds(&index_details) || !stale_rows.is_empty() {
             None
         } else {
@@ -1729,27 +1740,21 @@ pub(super) async fn append_zonemap_segment(
     fragments: &[Fragment],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMergeResults<'static>> {
-    let field = dataset
-        .schema()
-        .field(field_path)
-        .ok_or_else(|| Error::index(format!("column '{field_path}' does not exist")))?;
     let params = zonemap::load_build_parameters(dataset, field_path, reference).await?;
-    let request = ZoneMapIndexTrainingRequest::new(params);
     let new_fragment_bitmap: RoaringBitmap = fragments
         .iter()
         .map(|fragment| fragment.id as u32)
         .collect();
     let new_uuid = Uuid::new_v4();
-    let store = LanceIndexStore::from_dataset_for_new(dataset, &new_uuid)?;
-    let created = zonemap::build_segment_with_seeds(
+    let created = super::scalar::build_scalar_index(
         dataset,
         field_path,
-        request.params,
-        &zonemap::training_value_type(field),
+        new_uuid,
+        &params,
+        true,
         Some(new_fragment_bitmap.iter().collect()),
-        &request.criteria,
-        &store,
-        progress.as_ref(),
+        None,
+        progress,
     )
     .await?;
     Ok(IndexMergeResults {

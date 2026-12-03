@@ -25,10 +25,9 @@
 //! tasks build one uncommitted segment each over a group of fragments, encoded
 //! against the model of a reference segment; merges combine the task results
 //! that carry their `group` with the committed segments they list into one
-//! segment. A single build task can fold old segments in itself, except for
-//! ZoneMap, whose bounded builds always leave old segments to the merge stage.
-//! Separately, a scalar kind that moved to the
-//! row-address domain while a committed segment still stores row ids (an
+//! segment. Fragments are indivisible. A group's only build task can also fold
+//! its old segments into its output. Separately, a scalar kind that moved to
+//! the row-address domain while a committed segment still stores row ids (an
 //! RTree segment written by a release before the move, say) stays unsplit:
 //! the split plan would rebuild only the segments it absorbs, leaving a
 //! row-id-domain sibling that the commit then rejects, so such a cohort is
@@ -40,13 +39,9 @@
 //! single-process optimize, so they stay one task, as does a BloomFilter
 //! index whose segments do not merge by their zones.
 //!
-//! ZoneMap reuses compatible v1 segments and rebuilds v0 or incompatible
-//! segments over their live coverage plus new fragments, using the same task
-//! bounds. If a selected live segment has a separate base path or a pending
-//! legacy remap, the plan only indexes new fragments. Bounded
-//! optimization skips ZoneMap under a tagged fragment reuse history, or
-//! returns an error when the index is named explicitly. A fragment is
-//! indivisible even when it exceeds the bound.
+//! Split ZoneMap builds use the newest segment's settings. Merges reuse
+//! compatible v1 segments, and builds for selected v0 or incompatible segments
+//! cover their live fragments plus new fragments.
 //!
 //! [`OptimizeOptions::consolidate`] instead selects a suffix of complete vector
 //! segments within a physical-row budget, leaving unindexed fragments alone.
@@ -380,7 +375,6 @@ pub struct OptimizeIndexTask {
     /// The committed segments this task may fold into its output. For an
     /// unsplit index these are all of its segments. A split task can fold in
     /// its merge's old segments when it is the group's only build task.
-    /// Split ZoneMap tasks always leave these segments to their merge.
     #[serde(with = "index_metadata_hex::vec")]
     pub old_segments: Vec<IndexMetadata>,
     /// How many of `old_segments` to fold in, as
@@ -2875,15 +2869,13 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::merge_only(0, Some(4), None, 1, false)]
-    #[case::seeded_single_build(4, Some(4), None, 1, true)]
-    #[case::seeded_multiple_builds(8, Some(4), None, 1, true)]
-    #[case::bounded_segments(8, Some(4), Some(8), 2, false)]
-    #[case::unbounded(4, None, None, 1, false)]
+    #[case::merge_only(0, None, 1, false)]
+    #[case::seeded_single_build(4, None, 1, true)]
+    #[case::seeded_multiple_builds(8, None, 1, true)]
+    #[case::bounded_segments(8, Some(8), 2, false)]
     #[tokio::test]
     async fn test_split_zonemap_merges_without_rescanning(
         #[case] appended_rows: usize,
-        #[case] task_limit: Option<u64>,
         #[case] segment_limit: Option<u64>,
         #[case] expected_segments: usize,
         #[case] use_seeds: bool,
@@ -2912,29 +2904,19 @@ mod tests {
             append(&mut dataset, appended_rows, 4).await;
         }
         let options = OptimizeOptions::merge(2)
-            .max_rows_per_task(task_limit)
+            .max_rows_per_task(Some(4))
             .max_rows_per_segment(segment_limit);
         read_paths(&dataset);
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), appended_rows / 4);
         assert_eq!(plan.merges.len(), expected_segments);
-        let task_sources = plan
-            .tasks
-            .iter()
-            .map(|task| task.old_segments.len())
-            .sum::<usize>();
+        assert!(plan.tasks.iter().all(|task| task.old_segments.is_empty()));
         let merge_sources = plan
             .merges
             .iter()
             .map(|merge| merge.old_segments.len())
             .sum::<usize>();
-        if task_limit.is_none() && segment_limit.is_none() {
-            assert_eq!(task_sources, 2);
-            assert_eq!(merge_sources, 0);
-        } else {
-            assert_eq!(task_sources, 0);
-            assert_eq!(merge_sources, 2);
-        }
+        assert_eq!(merge_sources, 2);
         let results = SEED_REUSE_REPORTS
             .scope(std::sync::Mutex::new(Vec::new()), async {
                 let results = execute_plan(&dataset, &plan).await;
@@ -3000,13 +2982,8 @@ mod tests {
     /// A column rewrite drops a fragment from index coverage but leaves its old
     /// zones in the index file. Once reindexed, the fragment must get statistics
     /// only from its new segment, even when both segments merge.
-    #[rstest::rstest]
-    #[case::bounded_merge_only(Some(4))]
-    #[case::unbounded_with_append(None)]
     #[tokio::test]
-    async fn test_split_zonemap_drops_zones_withdrawn_from_a_source(
-        #[case] task_limit: Option<u64>,
-    ) {
+    async fn test_split_zonemap_drops_zones_withdrawn_from_a_source() {
         let dir = TempStrDir::default();
         let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
         let index_name = "value_idx";
@@ -3032,20 +3009,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(segments(&dataset, index_name).await.len(), 2);
-        let append_data = task_limit.is_none();
-        if append_data {
-            append(&mut dataset, 4, 4).await;
-        }
-
-        let options = OptimizeOptions::merge(2).max_rows_per_task(task_limit);
+        let options = OptimizeOptions::merge(2).max_rows_per_task(Some(4));
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-        assert_eq!(plan.tasks.len(), usize::from(append_data));
+        assert!(plan.tasks.is_empty());
         assert_eq!(plan.merges.len(), 1);
-        if append_data {
-            assert_eq!(plan.tasks[0].old_segments.len(), 2);
-        } else {
-            assert_eq!(plan.merges[0].old_segments.len(), 2);
-        }
+        assert_eq!(plan.merges[0].old_segments.len(), 2);
         let results = execute_plan(&dataset, &plan).await;
         commit_optimize_indices(&mut dataset, results, &options)
             .await
@@ -3277,7 +3245,6 @@ mod tests {
     #[rstest::rstest]
     #[case::split(Some(4), 2)]
     #[case::unsplit_single_source(None, 1)]
-    #[case::unsplit_multiple_sources(None, 2)]
     #[tokio::test]
     async fn test_zonemap_preserves_shared_remap_policy(
         #[case] task_limit: Option<u64>,
