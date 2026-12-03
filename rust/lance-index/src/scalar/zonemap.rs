@@ -14,6 +14,7 @@
 //!
 use crate::pbold;
 use crate::scalar::expression::{SargableQueryParser, ScalarQueryParser};
+use crate::scalar::in_list_bytes::BorrowedBytes;
 use crate::scalar::registry::{
     BasicTrainer, QueryDomain, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
     TrainingRequest,
@@ -581,7 +582,7 @@ impl ZoneMapIndex {
             return Ok(match query {
                 SargableQuery::IsNull() => true,
                 SargableQuery::Equals(target) => target.is_null(),
-                SargableQuery::IsIn(values) => values.iter().any(|v| v.is_null()),
+                SargableQuery::IsIn(values) => values.logical_null_count() > 0,
                 _ => false,
             });
         }
@@ -599,7 +600,7 @@ impl ZoneMapIndex {
                     }
                 }
                 SargableQuery::IsIn(values) => {
-                    if values.iter().any(|v| !v.is_null()) {
+                    if values.logical_null_count() < values.len() {
                         Ok(!all_null)
                     } else {
                         Ok(zone.null_count > 0)
@@ -751,69 +752,66 @@ impl ZoneMapIndex {
                 Ok(ordinary_possible || positive_nan_matches || negative_nan_matches)
             }
             SargableQuery::IsIn(values) => {
-                // Zone contains matching values if any value in the set falls within [min, max]
-                Ok(values.iter().any(|value| {
-                    if value.is_null() {
-                        zone.null_count > 0
-                    } else {
-                        match value {
-                            ScalarValue::Float16(Some(f)) => {
-                                if f.is_nan() {
-                                    if f.is_sign_negative() {
-                                        Self::zone_negative_nan_possible(zone)
-                                    } else {
-                                        Self::zone_positive_nan_possible(zone)
-                                    }
-                                } else if Self::zone_has_missing_extrema(zone) {
-                                    Self::zone_has_comparable_values(zone)
-                                } else if !Self::zone_has_finite_min(zone) {
-                                    false
-                                } else {
-                                    value >= &zone.min && value <= &zone.max
-                                }
-                            }
-                            ScalarValue::Float32(Some(f)) => {
-                                if f.is_nan() {
-                                    if f.is_sign_negative() {
-                                        Self::zone_negative_nan_possible(zone)
-                                    } else {
-                                        Self::zone_positive_nan_possible(zone)
-                                    }
-                                } else if Self::zone_has_missing_extrema(zone) {
-                                    Self::zone_has_comparable_values(zone)
-                                } else if !Self::zone_has_finite_min(zone) {
-                                    false
-                                } else {
-                                    value >= &zone.min && value <= &zone.max
-                                }
-                            }
-                            ScalarValue::Float64(Some(f)) => {
-                                if f.is_nan() {
-                                    if f.is_sign_negative() {
-                                        Self::zone_negative_nan_possible(zone)
-                                    } else {
-                                        Self::zone_positive_nan_possible(zone)
-                                    }
-                                } else if Self::zone_has_missing_extrema(zone) {
-                                    Self::zone_has_comparable_values(zone)
-                                } else if !Self::zone_has_finite_min(zone) {
-                                    false
-                                } else {
-                                    value >= &zone.min && value <= &zone.max
-                                }
-                            }
-                            _ => {
-                                if Self::zone_has_missing_extrema(zone) {
-                                    Self::zone_has_comparable_values(zone)
-                                } else {
-                                    Self::zone_has_finite_extrema(zone)
-                                        && value >= &zone.min
-                                        && value <= &zone.max
-                                }
-                            }
-                        }
+                let nulls = values.logical_null_count();
+                if nulls > 0 && zone.null_count > 0 {
+                    return Ok(true);
+                }
+                if nulls == values.len() {
+                    return Ok(false);
+                }
+
+                let missing_extrema = Self::zone_has_missing_extrema(zone);
+                if !values.data_type().is_floating() && missing_extrema {
+                    return Ok(Self::zone_has_comparable_values(zone));
+                }
+                if let Some((min, max)) =
+                    BorrowedBytes::from_scalar(&zone.min).zip(BorrowedBytes::from_scalar(&zone.max))
+                {
+                    // ScalarValue only compares bounds within the same string or
+                    // binary variant. FixedSizeBinary compares the bytes themselves.
+                    let bound_type = zone.min.data_type();
+                    if values.data_type() != &bound_type
+                        && !matches!(
+                            (values.data_type(), &bound_type),
+                            (DataType::FixedSizeBinary(_), DataType::FixedSizeBinary(_))
+                        )
+                    {
+                        return Ok(false);
                     }
-                }))
+                    return Ok((0..values.len()).filter(|&i| values.is_valid(i)).any(|i| {
+                        BorrowedBytes::from_array(values.as_ref(), i)
+                            .is_some_and(|value| min <= value && value <= max)
+                    }));
+                }
+
+                // Legacy floating-point zones can have a finite min and a NaN
+                // max. This still bounds ordinary probes under total ordering.
+                let has_bounds = if values.data_type().is_floating() {
+                    Self::zone_has_finite_min(zone)
+                } else {
+                    Self::zone_has_finite_extrema(zone)
+                };
+                for i in 0..values.len() {
+                    let value = ScalarValue::try_from_array(values, i)?;
+                    if value.is_null() {
+                        continue;
+                    }
+                    let matches = if Self::scalar_is_nan(&value) {
+                        if Self::scalar_is_negative_nan(&value) {
+                            Self::zone_negative_nan_possible(zone)
+                        } else {
+                            Self::zone_positive_nan_possible(zone)
+                        }
+                    } else if missing_extrema {
+                        Self::zone_has_comparable_values(zone)
+                    } else {
+                        has_bounds && zone.min <= value && value <= zone.max
+                    };
+                    if matches {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
             SargableQuery::FullTextSearch(_) => Err(Error::not_supported_source(
                 "full text search is not supported for zonemap indexes".into(),

@@ -29,6 +29,17 @@ In reference contexts, `"main"` is an alias for the default branch and is equiva
 
 A tag retarget or metadata replacement can report a conflict when another writer changes the same tag. Read the tag again before retrying.
 
+An S3 dataset written with both the native and OpenDAL adapters can contain two
+records for the same Unicode tag. `tags.list()` gives the usual name to the
+current adapter's record and an escaped key to the other record. Pass that key
+to `tags.get()` or `checkout_version()` on the same dataset and adapter to read
+the selected record. For typical S3 prefixes,
+a native reader can use `ds.checkout_version("%C3%A9")` to read an OpenDAL tag
+named `é`. An OpenDAL reader can use `"%25C3%25A9"` for the native spelling.
+If only one record exists, the list displays its logical name. A missing-name
+error on S3 includes the possible read selectors. Use the writer's adapter and
+the original tag name to update or delete that record.
+
 If an S3 update returns a storage error during publication, the outcome may be unknown. Another writer may already have changed the tag. Read the current tag and retry only if the intended change still makes sense for that state.
 
 The native and OpenDAL S3 clients send `If-Match` by default, including on multipart completion. S3-compatible endpoints must enforce this condition. The in-memory store also checks the tag's ETag.

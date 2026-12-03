@@ -87,11 +87,11 @@ impl BlobStructuralEncoder {
                         ));
                     };
 
-                    let wrapped = EncodingUtils::blob_layout(inner_layout, &def_meaning);
+                    let wrapped = EncodingUtils::blob_layout(*inner_layout, &def_meaning);
                     Ok(EncodedPage {
                         column_idx: encoded_page.column_idx,
                         data: encoded_page.data,
-                        description: PageEncoding::Structural(wrapped),
+                        description: PageEncoding::from(wrapped),
                         num_rows: encoded_page.num_rows,
                         row_number: encoded_page.row_number,
                     })
