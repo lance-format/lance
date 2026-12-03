@@ -249,12 +249,13 @@ fn writer_config_from_kwargs(
     }
     if let Some(name) = wal_compression {
         let compression = match name.as_str() {
+            "zstd" => Some(lance::dataset::mem_wal::WalCompression::Zstd),
             "none" => None,
-            other => Some(
-                other
-                    .parse::<lance::dataset::mem_wal::WalCompression>()
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?,
-            ),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "wal_compression must be 'zstd' or 'none', got '{other}'"
+                )));
+            }
         };
         config = config.with_wal_compression(compression);
         any = true;

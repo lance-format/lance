@@ -1147,13 +1147,8 @@ pub struct WalReadEntry {
     pub batches: Vec<RecordBatch>,
 }
 
-/// Compression applied to WAL entry bodies.
-///
-/// Entries are Arrow IPC streams, so any reader decodes compressed and
-/// uncompressed entries alike; a shard may mix both across positions.
-/// Buffers that do not shrink are stored uncompressed, but are still
-/// compressed once to find out, so already-compressed payloads (for example
-/// images written inline rather than preplaced) cost CPU for no gain.
+/// Compression applied to WAL entry bodies. Readers decode compressed and
+/// uncompressed entries alike, so a shard may mix both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalCompression {
     /// Zstandard, applied per buffer by the Arrow IPC writer.
@@ -1171,19 +1166,6 @@ impl WalCompression {
     fn ipc_codec(self) -> CompressionType {
         match self {
             Self::Zstd => CompressionType::ZSTD,
-        }
-    }
-}
-
-impl std::str::FromStr for WalCompression {
-    type Err = Error;
-
-    fn from_str(name: &str) -> Result<Self> {
-        match name {
-            "zstd" => Ok(Self::Zstd),
-            other => Err(Error::invalid_input(format!(
-                "unknown WAL compression '{other}'; expected 'zstd'"
-            ))),
         }
     }
 }
@@ -1333,29 +1315,27 @@ impl WalAppender {
         generation: Option<u64>,
     ) -> Result<WalAppendResult> {
         validate_appender_batches(&batches)?;
-        let wal_data = Bytes::from(match self.compression {
-            // Serializing copies buffers; that stays on the flush task.
-            None => {
-                serialize_appender_batches(&batches, self.writer_epoch, target, generation, None)?
-            }
-            // Compressing a multi-MB entry is CPU-bound, so it runs off the
-            // async workers to avoid stalling other tasks (other shards' puts).
-            Some(compression) => {
-                let (batches, epoch, target) =
-                    (batches.clone(), self.writer_epoch, target.cloned());
-                tokio::task::spawn_blocking(move || {
-                    serialize_appender_batches(
-                        &batches,
-                        epoch,
-                        target.as_ref(),
-                        generation,
-                        Some(compression),
-                    )
-                })
-                .await
-                .map_err(|e| Error::io(format!("WAL compression task failed: {e}")))??
-            }
-        });
+        // Serializing (and compressing) a multi-MB entry is CPU-bound, so it
+        // runs off the async workers to avoid stalling other shards' puts.
+        let (entry_batches, epoch, owned_target, compression) = (
+            batches.clone(),
+            self.writer_epoch,
+            target.cloned(),
+            self.compression,
+        );
+        let wal_data = Bytes::from(
+            tokio::task::spawn_blocking(move || {
+                serialize_appender_batches(
+                    &entry_batches,
+                    epoch,
+                    owned_target.as_ref(),
+                    generation,
+                    compression,
+                )
+            })
+            .await
+            .map_err(|e| Error::io(format!("WAL serialization task failed: {e}")))??,
+        );
         let wal_bytes = wal_data.len();
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
