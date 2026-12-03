@@ -25,7 +25,7 @@ use lance_table::format::{DataFile, Fragment};
 use lance_core::{Error, Result};
 use lance_table::transaction::{DataReplacementGroup, Operation, TransactionBuilder};
 
-use super::commit::publish_compaction;
+use super::commit::{CompactionPhaseOutcome, publish_compaction};
 use super::reader::with_read_budget;
 use super::{
     CompactionHooks, CompactionMetrics, CompactionOptions, RepackedFiles, RewriteResult, TaskData,
@@ -411,6 +411,7 @@ pub(super) async fn commit_repacked_files(
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
     stages: &StageReporter,
+    outcome: &mut CompactionPhaseOutcome,
 ) -> Result<CompactionMetrics> {
     let mut metrics = CompactionMetrics::default();
     let mut read_version = u64::MAX;
@@ -445,7 +446,14 @@ pub(super) async fn commit_repacked_files(
     // Like a rewrite's, a repack result can be retried after an ambiguous
     // success, so its files are left for cleanup rather than deleted here.
     let commit_stage = stages.start("commit");
-    *dataset = publish_compaction(&base, transaction, hooks, Default::default()).await?;
+    *dataset = publish_compaction(
+        &base,
+        transaction,
+        hooks,
+        Default::default(),
+        Some((outcome, &metrics)),
+    )
+    .await?;
     commit_stage.complete();
     Ok(metrics)
 }

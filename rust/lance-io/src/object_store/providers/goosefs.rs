@@ -498,7 +498,7 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(false),
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
             download_retry_count: storage_options.download_retry_count(),
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
@@ -506,6 +506,7 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
+            commit_handler_type: None,
         })
     }
 

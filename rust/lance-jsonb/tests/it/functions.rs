@@ -6,6 +6,9 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use ethnum::I256;
 use lance_jsonb::Date;
@@ -73,6 +76,45 @@ fn test_path_exists() {
         let res = Selector::new(raw_jsonb).exists(&json_path);
         assert_eq!(res, Ok(expect));
     }
+}
+
+/// A slice whose end resolves before its start, or that is applied to an empty
+/// array, selects nothing, and an index past either end of the `i32` range is
+/// clamped like any other. Resolving the bounds in `i32` and clamping only the
+/// upper one used to wrap the end index to `usize::MAX` and never return.
+#[test]
+fn test_select_by_path_slice_out_of_range() {
+    let sources = [
+        (r#"{"a":[]}"#, r#"$.a[1 to last]"#, 0),
+        (r#"{"a":[]}"#, r#"$.a[0 to 5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to -1]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last-5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last+2147483647]"#, 3),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[last+2147483647]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[1 to last]"#, 2),
+    ];
+    let expected: Vec<usize> = sources.iter().map(|(_, _, count)| *count).collect();
+    // The selection runs on a helper thread so that a regression fails after
+    // the timeout instead of hanging the test binary.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let counts: Vec<usize> = sources
+            .iter()
+            .map(|(json, path, _)| {
+                let owned_jsonb = json.parse::<OwnedJsonb>().unwrap();
+                let json_path = parse_json_path(path.as_bytes()).unwrap();
+                Selector::new(owned_jsonb.as_raw())
+                    .select_values(&json_path)
+                    .unwrap()
+                    .len()
+            })
+            .collect();
+        tx.send(counts).unwrap();
+    });
+    let counts = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("slice selection did not return");
+    assert_eq!(counts, expected);
 }
 
 #[test]
@@ -272,6 +314,33 @@ fn test_select_by_path() {
 }
 
 #[test]
+fn test_select_by_index_union() {
+    let array: OwnedJsonb = "[0, 1, 2, 3, 4, 5, 6, 7]".parse().unwrap();
+    let texts = |path: &str| {
+        let json_path = parse_json_path(path.as_bytes()).unwrap();
+        let values = Selector::new(array.as_raw())
+            .select_values(&json_path)
+            .unwrap();
+        values
+            .iter()
+            .map(|value| value.as_raw().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(texts("$[0, 5, 3]"), ["0", "5", "3"]);
+    assert_eq!(texts("$[2, 2]"), ["2", "2"]);
+    assert_eq!(texts("$[0 to 2, 1]"), ["0", "1", "2", "1"]);
+    assert_eq!(texts("$[last - 1 to last]"), ["6", "7"]);
+    assert_eq!(
+        texts("$[0 to last]"),
+        ["0", "1", "2", "3", "4", "5", "6", "7"]
+    );
+    assert!(texts("$[8]").is_empty());
+    assert!(texts("$[5 to 3]").is_empty());
+    assert!(texts("$[0 to -1]").is_empty());
+}
+
+#[test]
 fn test_select_by_filter_wildcard_compare() {
     // A wildcard comparison (`@.x[*] == 1`) is existential: any pair
     // comparing true selects the item. An incomparable pair (e.g. null vs
@@ -305,6 +374,41 @@ fn test_select_by_filter_wildcard_compare() {
             r#"$.items[*]?(@.x[*] == 1)"#,
             vec![],
         ),
+        // The connectives follow the same SQL three-valued logic: a true
+        // disjunct selects the item even when the other one is unknown.
+        (
+            r#"{"items":[{"a":1,"b":{"x":1}},{"a":0,"b":2}]}"#,
+            r#"$.items[*]?(@.a == 1 || @.b == 2)"#,
+            vec![r#"{"a":1,"b":{"x":1}}"#, r#"{"a":0,"b":2}"#],
+        ),
+        // The standalone form reports unknown as null, so the same shape is
+        // true under `||` and false under `&&`.
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"true"#],
+        ),
+        (
+            r#"{"a":0,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"false"#],
+        ),
+        (
+            r#"{"a":"x","b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        // unknown || false is still unknown, and true && unknown is too.
+        (
+            r#"{"a":0,"b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"null"#],
+        ),
     ];
 
     for (source, path, expects) in sources {
@@ -320,6 +424,34 @@ fn test_select_by_filter_wildcard_compare() {
             assert_eq!(owned_jsonb.as_raw(), RawJsonb::new(&expected_buf));
         }
     }
+}
+
+/// Arithmetic is not a predicate. Inside a filter it can only be a mistake,
+/// so it is rejected like every other non-boolean operand is, instead of
+/// parsing and then selecting nothing.
+#[test]
+fn test_filter_rejects_arithmetic() {
+    for path in [
+        r#"$.items[*]?(@.a + 1)"#,
+        r#"$.items[*]?(@.a == 1 || @.b + 1)"#,
+        r#"$.items[*]?(-@.a)"#,
+        r#"$.items[*]?(@.a)"#,
+        r#"$.items[*]?(@.a && @.b)"#,
+    ] {
+        assert_eq!(
+            parse_json_path(path.as_bytes()),
+            Err(Error::InvalidJsonPath),
+            "path: {path}"
+        );
+    }
+    // At the root of the expression arithmetic stays a computation.
+    let owned_jsonb = r#"{"items":[{"a":1}]}"#.parse::<OwnedJsonb>().unwrap();
+    let json_path = parse_json_path(br#"$.items[0].a + 1"#).unwrap();
+    let values = Selector::new(owned_jsonb.as_raw())
+        .select_values(&json_path)
+        .unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].as_raw().to_string(), "2");
 }
 
 #[test]
@@ -925,5 +1057,72 @@ fn test_to_string() {
 
         let res = raw_jsonb.to_string();
         assert_eq!(res, expect);
+    }
+}
+
+/// The three type bits of a JEntry name seven kinds; the eighth code is
+/// malformed input, not an unreachable case.
+#[test]
+fn test_undefined_jentry_type_is_rejected() {
+    // An array of one element whose JEntry has type code 0b111.
+    let array = OwnedJsonb::from(vec![0x80, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00]);
+    let raw = array.as_raw();
+    assert!(matches!(raw.get_by_index(0), Err(Error::InvalidJsonb)));
+    assert!(serde_json::to_string(&raw).is_err());
+
+    // An object of one entry: header, key JEntry, value JEntry, then the key.
+    let object = OwnedJsonb::from(vec![
+        0x40, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00, b'a',
+    ]);
+    let raw = object.as_raw();
+    assert!(matches!(
+        raw.get_by_name("a", false),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(serde_json::to_string(&raw).is_err());
+}
+
+/// serde skips any value it is not given a type for: the unknown keys of a
+/// derived struct, `#[serde(skip_deserializing)]` fields, and `IgnoredAny`.
+#[test]
+fn test_deserialize_skips_unknown_keys() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Person {
+        name: String,
+        age: u32,
+    }
+
+    let owned = r#"{"name":"Alice","age":20,"extra":[1,{"k":null}]}"#
+        .parse::<OwnedJsonb>()
+        .unwrap();
+    assert_eq!(
+        from_raw_jsonb::<Person>(&owned.as_raw()).unwrap(),
+        Person {
+            name: "Alice".to_string(),
+            age: 20,
+        }
+    );
+    let skipped = from_raw_jsonb::<serde::de::IgnoredAny>(&owned.as_raw()).unwrap();
+    assert_eq!(skipped, serde::de::IgnoredAny);
+}
+
+/// A persisted value whose payload is cut short still has JEntries that claim
+/// the full length. `RawJsonb::new` takes such bytes, so the decoders have to
+/// fail with an error rather than panic.
+#[test]
+fn test_truncated_payload_is_rejected() {
+    // A scalar header and its JEntry occupy the first eight bytes.
+    for json in [r#""abcdef""#, "1.5"] {
+        let full = json.parse::<OwnedJsonb>().unwrap().to_vec();
+        for cut in 8..full.len() {
+            let raw = RawJsonb::new(&full[..cut]);
+            assert!(
+                matches!(
+                    from_raw_jsonb::<serde_json::Value>(&raw),
+                    Err(Error::InvalidJsonb)
+                ),
+                "{json} cut to {cut} bytes"
+            );
+        }
     }
 }

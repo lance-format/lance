@@ -366,18 +366,24 @@ impl Number {
             Self::UInt64(v) => exact_i128(-i128::from(*v)),
             Self::Float64(v) => Ok(Self::Float64(*v * -1.0)),
             Self::Decimal64(v) => {
-                let neg_dec = Decimal64 {
+                let value = v
+                    .value
+                    .checked_neg()
+                    .ok_or_else(|| Error::Message("Decimal64 overflow".to_string()))?;
+                Ok(Self::Decimal64(Decimal64 {
                     scale: v.scale,
-                    value: -v.value,
-                };
-                Ok(Self::Decimal64(neg_dec))
+                    value,
+                }))
             }
             Self::Decimal128(v) => {
-                let neg_dec = Decimal128 {
+                let value = v
+                    .value
+                    .checked_neg()
+                    .ok_or_else(|| Error::Message("Decimal128 overflow".to_string()))?;
+                Ok(Self::Decimal128(Decimal128 {
                     scale: v.scale,
-                    value: -v.value,
-                };
-                Ok(Self::Decimal128(neg_dec))
+                    value,
+                }))
             }
             Self::Decimal256(v) => {
                 let Some(neg_value) = v.value.checked_neg() else {
@@ -1861,5 +1867,51 @@ mod tests {
             Number::Int64(i64::MIN).rem(Number::UInt64(9223372036854775808)),
             Ok(Number::Int64(0))
         ));
+    }
+
+    /// A decimal is written as plain text for any scale and coefficient the
+    /// type can hold. The most negative coefficient is written with one minus,
+    /// a scale past the precision is written with the zeros it needs, and a
+    /// 256-bit coefficient keeps all of its digits.
+    /// Negating the most negative coefficient overflows; the method documents
+    /// an error for that, as the 256-bit arm already returned.
+    #[test]
+    fn test_neg_of_the_most_negative_decimal_is_an_error() {
+        let error = Number::Decimal64(Decimal64 {
+            scale: 0,
+            value: i64::MIN,
+        })
+        .neg()
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Decimal64 overflow");
+
+        let error = Number::Decimal128(Decimal128 {
+            scale: 2,
+            value: i128::MIN,
+        })
+        .neg()
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Decimal128 overflow");
+
+        let error = Number::Decimal256(Decimal256 {
+            scale: 0,
+            value: i256::MIN,
+        })
+        .neg()
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Decimal256 overflow");
+
+        assert_eq!(
+            Number::Decimal64(Decimal64 {
+                scale: 1,
+                value: i64::MIN + 1
+            })
+            .neg()
+            .unwrap(),
+            Number::Decimal64(Decimal64 {
+                scale: 1,
+                value: i64::MAX
+            })
+        );
     }
 }
