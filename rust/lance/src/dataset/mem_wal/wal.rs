@@ -3213,4 +3213,28 @@ mod tests {
         assert_eq!(decoded.writer_epoch, 3);
         assert_eq!(decoded.batches, vec![batch]);
     }
+
+    /// Dictionary-encoded columns survive compression, including dictionaries
+    /// that differ between the batches of one entry.
+    #[test]
+    fn compressed_entries_keep_dictionary_columns() {
+        use arrow_array::types::Int32Type;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tag",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let batches: Vec<RecordBatch> = [vec!["a", "b", "a"], vec!["c", "c", "d", "e"]]
+            .into_iter()
+            .map(|values| {
+                let tags: arrow_array::DictionaryArray<Int32Type> = values.into_iter().collect();
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(tags)]).unwrap()
+            })
+            .collect();
+
+        let bytes = serialize_appender_batches(&batches, 1, None, None, Some(WalCompression::Zstd))
+            .unwrap();
+        let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
+        assert_eq!(decoded.batches, batches);
+    }
 }
