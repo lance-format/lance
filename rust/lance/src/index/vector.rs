@@ -923,7 +923,20 @@ async fn prepare_vector_segment_build(
                 Some(fragment_ids) => dataset.count_rows_in_fragments(fragment_ids).await?,
                 None => dataset.count_rows(None).await?,
             };
-            recommended_num_partitions(num_rows, target_partition_size)
+            // Partitions hold vectors, so a multivector row counts once per vector.
+            let num_vectors = if is_multivector(dataset, column)? {
+                let per_row = utils::estimate_multivector_vectors_per_row(
+                    dataset,
+                    column,
+                    num_rows,
+                    fragment_ids,
+                )
+                .await?;
+                num_rows.saturating_mul(per_row)
+            } else {
+                num_rows
+            };
+            recommended_num_partitions(num_vectors, target_partition_size)
         }
     };
     let mut ivf_params = ivf_params0.clone();
