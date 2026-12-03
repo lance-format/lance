@@ -248,13 +248,9 @@ pub async fn relocate_tagged_entry_for_clone(
     // source manifest's `base_paths`.
     let registry = store_registry.clone();
     let content = extract_raw_frag_reuse_content(details, |file| async move {
-        let end = file
-            .offset
-            .checked_add(file.size)
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| {
-                Error::corrupt_file_named("FRI details", "external FRI range overflow")
-            })?;
+        let end = file.offset.checked_add(file.size).ok_or_else(|| {
+            Error::corrupt_file_named("FRI details", "external FRI range overflow")
+        })?;
         let (store, indices_dir) = match entry.base_id {
             None => (None, source_base.clone().join(INDICES_DIR)),
             Some(id) => {
@@ -291,7 +287,7 @@ pub async fn relocate_tagged_entry_for_clone(
         store
             .open(&path)
             .await?
-            .get_range(file.offset as usize..end)
+            .get_range_u64(file.offset..end)
             .await
             .map_err(Error::from)
     })

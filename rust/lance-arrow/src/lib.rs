@@ -220,8 +220,13 @@ where
             true,
         )))
     };
+    let len = offsets.len().checked_sub(1).ok_or_else(|| {
+        ArrowError::InvalidArgumentError(
+            "ListArray offsets must contain at least one offset".to_string(),
+        )
+    })?;
     let data = ArrayDataBuilder::new(data_type)
-        .len(offsets.len() - 1)
+        .len(len)
         .add_buffer(offsets.into_data().buffers()[0].clone())
         .add_child_data(values.into_data())
         .build()?;
@@ -451,9 +456,21 @@ pub trait FixedSizeBinaryArrayExt {
 
 impl FixedSizeBinaryArrayExt for FixedSizeBinaryArray {
     fn try_new_from_values(values: &UInt8Array, stride: i32) -> Result<Self> {
-        let data_type = DataType::FixedSizeBinary(stride);
+        if stride <= 0 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "FixedSizeBinary stride must be positive, got {stride}"
+            )));
+        }
+        let stride = stride as usize;
+        if !values.len().is_multiple_of(stride) {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "FixedSizeBinary values length {} must be a multiple of stride {stride}",
+                values.len()
+            )));
+        }
+        let data_type = DataType::FixedSizeBinary(stride as i32);
         let data = ArrayDataBuilder::new(data_type)
-            .len(values.len() / stride as usize)
+            .len(values.len() / stride)
             .add_buffer(values.into_data().buffers()[0].clone())
             .build()?;
         Ok(Self::from(data))
@@ -1686,6 +1703,22 @@ mod tests {
     use arrow_buffer::OffsetBuffer;
     use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
     use std::io::Cursor;
+
+    #[test]
+    fn test_try_new_generic_list_array_rejects_empty_offsets() {
+        let values = Int32Array::from(Vec::<i32>::new());
+        let offsets = Int32Array::from(Vec::<i32>::new());
+        assert!(try_new_generic_list_array(values, &offsets).is_err());
+    }
+
+    #[test]
+    fn test_try_new_from_values_rejects_invalid_stride() {
+        let values = arrow_array::UInt8Array::from_iter(0..10);
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, 0).is_err());
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, -1).is_err());
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, 3).is_err());
+        assert!(FixedSizeBinaryArray::try_new_from_values(&values, 2).is_ok());
+    }
 
     #[rstest::rstest]
     #[case::same_byte(1, 0, 4)]

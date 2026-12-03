@@ -2223,7 +2223,7 @@ pub(crate) async fn open_index_file(
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Box<dyn Reader>> {
     match file_sizes.get(file_name) {
-        Some(&size) => object_store.open_with_size(path, size as usize).await,
+        Some(&size) => object_store.open_with_size_u64(path, size).await,
         None => object_store.open(path).await,
     }
 }
@@ -2244,8 +2244,8 @@ pub(crate) async fn open_cache_reader(
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Arc<dyn Reader>> {
     if object_store.scheme().starts_with("file") {
-        let known_size = file_sizes.get(file_name).map(|&size| size as usize);
-        Ok(Arc::new(LazyReader::new(
+        let known_size = file_sizes.get(file_name).copied();
+        Ok(Arc::new(LazyReader::new_with_size_u64(
             object_store,
             path.clone(),
             known_size,
@@ -3263,7 +3263,7 @@ mod tests {
         let reader = open_index_file(store.as_ref(), &path, INDEX_FILE_NAME, &file_sizes)
             .await
             .unwrap();
-        assert_eq!(reader.size().await.unwrap(), data.len());
+        assert_eq!(reader.size_u64().await.unwrap(), data.len() as u64);
         let stats = store.io_stats_incremental();
         assert_io_eq!(
             stats,
@@ -3277,7 +3277,7 @@ mod tests {
         let reader = open_index_file(store.as_ref(), &path, INDEX_FILE_NAME, &HashMap::new())
             .await
             .unwrap();
-        assert_eq!(reader.size().await.unwrap(), data.len());
+        assert_eq!(reader.size_u64().await.unwrap(), data.len() as u64);
         let stats = store.io_stats_incremental();
         assert_io_eq!(
             stats,

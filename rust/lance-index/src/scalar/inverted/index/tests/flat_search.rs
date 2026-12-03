@@ -1201,6 +1201,17 @@ async fn flat_bm25_search_fuzzy_bounded_and_exact_parity() {
     assert_eq!(scorer.token_docs.get("abpa"), Some(&1));
     assert_eq!(scorer.token_docs.get("acpa"), None);
 
+    for terms in ["alpa beta", "beta alpa"] {
+        let (hits, corpus) = run_fuzzy(terms, Some(1), 2, 0, Operator::And, None)
+            .await
+            .unwrap();
+        assert_eq!(hits[ROW_ID].as_primitive::<UInt64Type>().values(), &[4]);
+        assert_eq!(
+            corpus.token_docs,
+            HashMap::from([("alpa".into(), 1), ("beta".into(), 2)])
+        );
+    }
+
     // 2. prefix_length = 2 requires "al" prefix -> ["alpa", "alpha"] (rows 3, 4).
     let (prefixed, _) = run_fuzzy("alpa", Some(1), 50, 2, Operator::Or, None)
         .await

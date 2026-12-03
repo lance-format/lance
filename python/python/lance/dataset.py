@@ -105,6 +105,7 @@ from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
 from .util import (
+    _check_take_indices,
     _normalize_index_segment_ids,
     _target_partition_size_to_num_partitions,
     td_to_micros,
@@ -122,6 +123,8 @@ if TYPE_CHECKING:
     from .commit import CommitLock
     from .lance.indices import (
         IndexDescription,
+        IndexLabelStatistics,
+        IndexNGramStatistics,
         IndexScanStatistics,
         IndexTermStatistics,
     )
@@ -563,9 +566,9 @@ class LanceDataset(pa.dataset.Dataset):
         each coverage total. Set ``resolve_data_file_sizes=True`` to issue HEAD
         requests for sizes missing from the manifest.
 
-        Set ``include_scalar_stats=True`` to read native scalar lookup files,
-        summaries, and footers. Set ``include_fts_stats=True`` to read document
-        footers, token dictionaries, and posting length metadata for physical
+        Set ``include_scalar_stats=True`` to read scalar lookup files, summaries,
+        footers, and projected key dictionaries. Set ``include_fts_stats=True``
+        to read document footers, token dictionaries, and posting lengths for
         FTS corpus statistics. These flags preserve the default coverage
         inspection. Stored entries may refer to stale or deleted rows.
 
@@ -651,6 +654,42 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.index_term_statistics(index_name, terms)
 
+    def index_label_statistics(
+        self, index_name: str, labels: Sequence[Any]
+    ) -> list[IndexLabelStatistics]:
+        """Measure postings for typed, non-null keys in a native LabelList index.
+
+        Cold lookups can read the entire label dictionary and matching postings.
+        Warm lookups can reuse the dictionary. Repeated keys share I/O and
+        results preserve input order. Counts include stale and deleted entries.
+        Serialized bitmap lengths exclude file metadata and shared page overhead.
+        An absent index raises ``KeyError``. An invalid key or family raises
+        ``ValueError``.
+
+        Examples
+        --------
+        >>> dataset.index_label_statistics("tags_idx", ["red"])  # doctest: +SKIP
+        """
+        return self._ds.index_label_statistics(index_name, labels)
+
+    def index_ngram_statistics(
+        self, index_name: str, ngrams: Sequence[str]
+    ) -> list[IndexNGramStatistics]:
+        """Measure postings for exact trigram keys in a native NGram index.
+
+        Use three ASCII lowercase letters or digits per key. A cold lookup can
+        read the token dictionary and matching postings. Warm lookups can reuse
+        the dictionary. Counts and byte lengths describe original stored
+        postings. Repeated keys share I/O and results preserve input order.
+        An absent index raises ``KeyError``. An invalid key or family raises
+        ``ValueError``.
+
+        Examples
+        --------
+        >>> dataset.index_ngram_statistics("text_idx", ["abc"])  # doctest: +SKIP
+        """
+        return self._ds.index_ngram_statistics(index_name, ngrams)
+
     def index_statistics(self, index_name: str) -> Dict[str, Any]:
         warnings.warn(
             "LanceDataset.index_statistics() is deprecated, "
@@ -735,6 +774,10 @@ class LanceDataset(pa.dataset.Dataset):
              <https://lance.org/guide/read_and_write/#filter-push-down>`_
              for valid SQL expressions. Expression filter is applied to filtered scan,
              full text search and vector search.
+             PyArrow ``is_in``/``isin`` expressions with nulls in the value set
+             raise ``ValueError`` because serialization loses ``skip_nulls``.
+             Use a null-free value set combined with an explicit ``is_null()``
+             expression to match null rows.
 
             - VectorSearchQuery is a vector search that can only be applied to full
              text search. Example:
@@ -755,7 +798,9 @@ class LanceDataset(pa.dataset.Dataset):
              filter=PhraseQuery("hello world", "col")
 
             - Dictionary is a combined filter containing both expression filter with
-             key `expr_filter` and search filter with key `search_filter`. Example:
+             key `expr_filter` and search filter with key `search_filter`. An FTS
+             search filter can also specify its logical index with `index_name`.
+             Example:
            .. code-block:: python
 
                 scanner = ds.scanner(
@@ -913,7 +958,7 @@ class LanceDataset(pa.dataset.Dataset):
             - "all_binary": read blob columns as binary / large_binary values
             - "blobs_descriptions": read blob columns as descriptions (default)
             - "all_descriptions": read all binary columns as descriptions
-        full_text_query: str or dict, optional
+        full_text_query: str, FullTextQuery or dict, optional
             query string to search for, the results will be ranked by BM25.
             e.g. "hello world", would match documents containing "hello" or "world".
             or a dictionary with the following keys:
@@ -921,8 +966,14 @@ class LanceDataset(pa.dataset.Dataset):
             - columns: list[str]
                 The columns to search,
                 currently only supports a single column in the columns list.
-            - query: str
-                The query string to search for.
+            - query: str or FullTextQuery
+                The query string or typed query to search for.
+            - index_name: str, optional
+                Select a logical FTS index. Missing or incompatible names raise
+                an error. If columns are omitted, use the named index's field.
+                Unindexed rows retain that index's analyzer during fallback.
+                Without a name, the first compatible index in snapshot metadata
+                order is selected, including indices with empty coverage.
         fast_search:  bool, default False
             If True, then vector search, full text search, and scalar-indexed
             filters will only search indexed fragments, which yields faster
@@ -1300,7 +1351,7 @@ class LanceDataset(pa.dataset.Dataset):
         fast_search: bool, optional, default False
             Only search indexed fragments for vector, full text, and scalar-indexed
             filter queries. This may skip recently appended unindexed data.
-        full_text_query: str or dict, optional
+        full_text_query: str, FullTextQuery or dict, optional
             query string to search for, the results will be ranked by BM25.
             e.g. "hello world", would match documents contains "hello" or "world".
             or a dictionary with the following keys:
@@ -1308,8 +1359,14 @@ class LanceDataset(pa.dataset.Dataset):
             - columns: list[str]
                 The columns to search,
                 currently only supports a single column in the columns list.
-            - query: str
-                The query string to search for.
+            - query: str or FullTextQuery
+                The query string or typed query to search for.
+            - index_name: str, optional
+                Select a logical FTS index. Missing or incompatible names raise
+                an error. If columns are omitted, use the named index's field.
+                Unindexed rows retain that index's analyzer during fallback.
+                Without a name, the first compatible index in snapshot metadata
+                order is selected, including indices with empty coverage.
         include_deleted_rows: bool, optional, default False
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set
@@ -2011,6 +2068,7 @@ class LanceDataset(pa.dataset.Dataset):
                 raise TypeError("io_parallelism must be an integer") from err
             if io_parallelism <= 0:
                 raise ValueError("io_parallelism must be greater than 0")
+        _check_take_indices(indices)
         columns_with_transform = None
         if isinstance(columns, dict):
             columns_with_transform = list(columns.items())
@@ -5814,6 +5872,10 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> "SqlQueryBuilder":
         """Execute SQL query on the dataset.
 
+        The ``hybrid`` table function combines vector and full-text search on this
+        dataset snapshot. Use the SQL table name (default ``dataset``) as its
+        first argument.
+
         Parameters
         ----------
         sql : str
@@ -6383,8 +6445,9 @@ def write_dataset(
         the session will be reused.
         Either `uri` or (`namespace_client` + `table_id`) must be provided.
     schema: Schema, optional
-        If specified and the input is a pandas DataFrame, use this schema
-        instead of the default pandas to arrow table conversion.
+        If specified, the input is converted or cast to this schema. For a
+        pandas DataFrame it is used instead of the default pandas to arrow
+        conversion. Input that cannot be cast to it raises an error.
     mode: str
         **create** - create a new dataset (raises if uri already exists).
         **overwrite** - create a new snapshot version

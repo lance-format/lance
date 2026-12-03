@@ -393,7 +393,10 @@ impl SpilledPartition {
         let range = self.ranges.get(batch_id).ok_or_else(|| {
             Error::invalid_input(format!("pairwise spill batch_id={batch_id} out of range"))
         })?;
-        let bytes = self.reader.get_range(range.clone()).await?;
+        let bytes = self
+            .reader
+            .get_range_u64(range.start as u64..range.end as u64)
+            .await?;
         spawn_cpu(move || {
             StreamReader::try_new(Cursor::new(bytes), None)?
                 .next()
@@ -612,7 +615,7 @@ mod tests {
         let mut writer = PairwiseSpillWriter::new(&store).await.unwrap();
         writer.write(batch.clone()).await.unwrap();
         let encoded = writer.finish().await.unwrap();
-        let bytes = encoded.reader.size().await.unwrap();
+        let bytes = encoded.reader.size_u64().await.unwrap();
         let spill_path =
             std::path::PathBuf::from(lance_io::local::to_local_path(encoded.reader.path()));
         let spill_dir = spill_path.parent().unwrap().to_owned();
@@ -634,7 +637,7 @@ mod tests {
             "cancelled preparation must remove temporary files"
         );
 
-        let capped = LocalSpillStore::with_cap(bytes as u64).unwrap();
+        let capped = LocalSpillStore::with_cap(bytes).unwrap();
         let mut writer = PairwiseSpillWriter::new(&capped).await.unwrap();
         writer.write(batch.clone()).await.unwrap();
         let held = writer.finish().await.unwrap();
@@ -665,10 +668,10 @@ mod tests {
             let mut writer = PairwiseSpillWriter::new(&store).await.unwrap();
             writer.write(batch.clone()).await.unwrap();
             let encoded = writer.finish().await.unwrap();
-            let bytes = encoded.reader.size().await.unwrap();
+            let bytes = encoded.reader.size_u64().await.unwrap();
             drop(encoded);
 
-            let capped = LocalSpillStore::with_cap(bytes as u64).unwrap();
+            let capped = LocalSpillStore::with_cap(bytes).unwrap();
             let mut writer = PairwiseSpillWriter::new(&capped).await.unwrap();
             writer.write(batch.clone()).await.unwrap();
             let encoded = writer.finish().await.unwrap();

@@ -16,7 +16,8 @@ use lance_index::scalar::inverted::query::{
     FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DOC_INDEX_COL, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL, prepare_bm25_query,
+    DOC_INDEX_COL, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL,
+    prepare_bm25_query_with_operator,
 };
 
 use super::segments::RowAddrToRowId;
@@ -39,7 +40,15 @@ impl PreparedMatch {
         base_scorer: Option<Arc<MemBM25Scorer>>,
     ) -> Result<Self> {
         let query = Arc::new(
-            prepare_bm25_query(indices, tokens, &params, Some(metrics), base_scorer).await?,
+            prepare_bm25_query_with_operator(
+                indices,
+                tokens,
+                &params,
+                operator,
+                Some(metrics),
+                base_scorer,
+            )
+            .await?,
         );
         Ok(Self {
             query,

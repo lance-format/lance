@@ -174,8 +174,8 @@ pub(super) async fn resolve_take_row_ids(
 /// [`get_row_id_index`] returns `None` for exactly that one case, so a stable-row-id
 /// dataset without an index is a broken invariant rather than a case for the caller
 /// to guess at — guessing is how a block-list mask ends up inverted into "allow
-/// nothing". Every caller that brings a row-id-domain value into the address domain
-/// goes through here.
+/// nothing". Use this for callers that require a complete synchronous lookup;
+/// mask translations use [`resolve_row_ids`] to avoid eagerly building one.
 pub(crate) async fn row_id_index_for_translation(
     dataset: &Dataset,
 ) -> Result<Option<Arc<RowIdIndex>>> {
@@ -254,11 +254,9 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
     Ok(row_ids)
 }
 
-/// Translate stable row ids into their current physical row addresses, via
-/// the dataset's [`RowIdIndex`] (an id -> address lookup, batched and
-/// amortized O(log n) — cheap, unlike the reverse direction above, which
-/// needs a per-fragment [`RowIdSequence`] scan). This is the opposite
-/// direction from [`translate_addr_treemap_to_row_ids`], used to bring a
+/// Translate stable row ids into their current physical row addresses using
+/// cache-owned fragment lookups instead of a whole-dataset [`RowIdIndex`].
+/// This reverses [`translate_addr_treemap_to_row_ids`] to bring a
 /// row-id-domain scalar-index result into row-address domain (see
 /// `ScalarIndexLoader::row_id_result_to_row_addrs`).
 ///
@@ -269,10 +267,13 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
 /// shortcut ("this whole physical fragment matches") that no row-id-domain
 /// index ever produces, since a row-id-domain index has no notion of
 /// physical fragment layout to begin with.
-pub(crate) fn translate_row_id_treemap_to_row_addrs(
-    row_id_index: &RowIdIndex,
+pub(crate) async fn translate_row_id_treemap_to_row_addrs(
+    dataset: &Dataset,
     ids: &RowAddrTreeMap,
 ) -> Result<RowAddrTreeMap> {
+    if !dataset.manifest.uses_stable_row_ids() {
+        return Ok(ids.clone());
+    }
     let Some(id_iter) = ids.row_addrs() else {
         return Err(Error::internal(
             "a row-id-domain mask used a 'whole fragment' marker; no row-id-domain index \
@@ -280,20 +281,22 @@ pub(crate) fn translate_row_id_treemap_to_row_addrs(
         ));
     };
     let ids: Vec<u64> = id_iter.map(u64::from).collect();
-    let addrs = row_id_index.get_many(&ids)?;
+    let addrs = resolve_row_ids(dataset, &ids, true).await?.ok_or_else(|| {
+        Error::internal("dataset uses stable row ids but resolver returned no mapping")
+    })?;
     Ok(RowAddrTreeMap::from_iter(
         addrs.into_iter().flatten().map(u64::from),
     ))
 }
 
-fn translate_row_id_set_to_row_addrs(
-    row_id_index: &RowIdIndex,
+async fn translate_row_id_set_to_row_addrs(
+    dataset: &Dataset,
     set: NullableRowAddrSet,
 ) -> Result<NullableRowAddrSet> {
     let (selected, nulls) = set.into_parts();
     Ok(NullableRowAddrSet::new(
-        translate_row_id_treemap_to_row_addrs(row_id_index, &selected)?,
-        translate_row_id_treemap_to_row_addrs(row_id_index, &nulls)?,
+        translate_row_id_treemap_to_row_addrs(dataset, &selected).await?,
+        translate_row_id_treemap_to_row_addrs(dataset, &nulls).await?,
     ))
 }
 
@@ -302,16 +305,16 @@ fn translate_row_id_set_to_row_addrs(
 /// `BlockList` are supported here: either way, only the ids actually listed
 /// in the mask need a lookup, never the full id universe (see
 /// [`translate_row_id_treemap_to_row_addrs`]).
-pub(crate) fn translate_row_id_mask_to_row_addrs(
-    row_id_index: &RowIdIndex,
+pub(crate) async fn translate_row_id_mask_to_row_addrs(
+    dataset: &Dataset,
     mask: NullableRowAddrMask,
 ) -> Result<NullableRowAddrMask> {
     match mask {
         NullableRowAddrMask::AllowList(set) => Ok(NullableRowAddrMask::AllowList(
-            translate_row_id_set_to_row_addrs(row_id_index, set)?,
+            translate_row_id_set_to_row_addrs(dataset, set).await?,
         )),
         NullableRowAddrMask::BlockList(set) => Ok(NullableRowAddrMask::BlockList(
-            translate_row_id_set_to_row_addrs(row_id_index, set)?,
+            translate_row_id_set_to_row_addrs(dataset, set).await?,
         )),
     }
 }
@@ -319,16 +322,16 @@ pub(crate) fn translate_row_id_mask_to_row_addrs(
 /// Plain-[`RowAddrMask`] (post-`drop_nulls`) sibling of
 /// [`translate_row_id_mask_to_row_addrs`], for finalizing an
 /// [`lance_select::IndexExprResult`] to row-address domain.
-pub(crate) fn translate_row_id_plain_mask_to_row_addrs(
-    row_id_index: &RowIdIndex,
+pub(crate) async fn translate_row_id_plain_mask_to_row_addrs(
+    dataset: &Dataset,
     mask: RowAddrMask,
 ) -> Result<RowAddrMask> {
     match mask {
         RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
-            translate_row_id_treemap_to_row_addrs(row_id_index, &set)?,
+            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
         )),
         RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
-            translate_row_id_treemap_to_row_addrs(row_id_index, &set)?,
+            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
         )),
     }
 }

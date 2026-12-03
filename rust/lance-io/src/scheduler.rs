@@ -612,6 +612,18 @@ struct IoTask {
     extra_stats: Option<Arc<dyn IoStatsRecorder>>,
 }
 
+fn validate_buffered_ranges(ranges: &[Range<u64>]) -> Result<()> {
+    if let Some(range) = ranges
+        .iter()
+        .find(|range| range.start > range.end || range.end - range.start > isize::MAX as u64)
+    {
+        return Err(Error::invalid_input(format!(
+            "I/O request range {range:?} cannot be read into a single buffer"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_read_length(
     file_path: &Path,
     requested_range: &Range<u64>,
@@ -675,13 +687,12 @@ impl IoTask {
         if to_read.start == to_read.end {
             Ok(Bytes::new())
         } else {
-            let range = to_read.start as usize..to_read.end as usize;
+            let range = to_read.clone();
             let bytes_fut = match extra_stats {
                 Some(stats) if stats.records_cloud_reader_attempts() => {
-                    reader.get_range_with_stats(range, stats)
+                    reader.get_range_with_stats_u64(range, stats)
                 }
-                None => reader.get_range(range),
-                Some(_) => reader.get_range(range),
+                _ => reader.get_range_u64(range),
             };
             IOPS_COUNTER.fetch_add(1, Ordering::Release);
             let num_bytes = to_read.end - to_read.start;
@@ -1276,7 +1287,7 @@ impl ScanScheduler {
         };
         let reader = self
             .object_store
-            .open_with_size(path, file_size_bytes as usize)
+            .open_with_size_u64(path, file_size_bytes)
             .await?;
         let block_size = self.object_store.block_size() as u64;
         let max_iop_size = self.object_store.max_iop_size();
@@ -1462,13 +1473,12 @@ impl ScanScheduler {
                     // admission even if BestEffort polls the result later.
                     IOPS_COUNTER.fetch_add(1, Ordering::Release);
                     let num_bytes = requested_range.end - requested_range.start;
-                    let range = requested_range.start as usize..requested_range.end as usize;
+                    let range = requested_range.clone();
                     let bytes_fut = match task_stats {
                         Some(stats) if stats.records_cloud_reader_attempts() => {
-                            reader.get_range_with_stats(range, stats)
+                            reader.get_range_with_stats_u64(range, stats)
                         }
-                        None => reader.get_range(range),
-                        Some(_) => reader.get_range(range),
+                        _ => reader.get_range_u64(range),
                     }
                     .inspect(move |_| {
                         BYTES_READ_COUNTER.fetch_add(num_bytes, Ordering::Release);
@@ -1548,7 +1558,16 @@ impl ScanScheduler {
         priority: u128,
         bypass_backpressure: bool,
     ) -> impl Future<Output = Result<Vec<Bytes>>> + Send + use<> {
-        self.submit_request_with_stats(reader, request, priority, bypass_backpressure, None)
+        match validate_buffered_ranges(&request) {
+            Ok(()) => Either::Right(self.submit_request_with_stats(
+                reader,
+                request,
+                priority,
+                bypass_backpressure,
+                None,
+            )),
+            Err(error) => Either::Left(std::future::ready(Err(error))),
+        }
     }
 
     pub fn stats(&self) -> ScanStats {
@@ -1686,6 +1705,10 @@ impl FileScheduler {
         // The final priority is a combination of the row offset and the file number
         let priority = ((self.base_priority as u128) << 64) + priority as u128;
 
+        if let Err(error) = validate_buffered_ranges(&request) {
+            return Either::Left(std::future::ready(Err(error)));
+        }
+
         if let Some((range_index, ranges)) = request
             .windows(2)
             .enumerate()
@@ -1709,17 +1732,15 @@ impl FileScheduler {
             if req.is_empty() {
                 updated_requests.push(req);
             } else {
-                let num_requests = (req.end - req.start).div_ceil(self.max_iop_size);
-                let bytes_per_request = (req.end - req.start) / num_requests;
+                let len = req.end - req.start;
+                let num_requests = len.div_ceil(self.max_iop_size.min(isize::MAX as u64));
+                let bytes_per_request = len / num_requests;
+                let remainder = len % num_requests;
+                let mut start = req.start;
                 for i in 0..num_requests {
-                    let start = req.start + i * bytes_per_request;
-                    let end = if i == num_requests - 1 {
-                        // Last request is a bit bigger due to rounding
-                        req.end
-                    } else {
-                        start + bytes_per_request
-                    };
+                    let end = start + bytes_per_request + u64::from(i < remainder);
                     updated_requests.push(start..end);
+                    start = end;
                 }
             }
         }
@@ -1747,15 +1768,17 @@ impl FileScheduler {
             while (updated_index < updated_requests.len()) && (orig_index < request.len()) {
                 let updated_range = &updated_requests[updated_index];
                 let orig_range = &request[orig_index];
-                let byte_offset = updated_range.start as usize;
 
-                if is_overlapping(updated_range, orig_range) {
+                if orig_range.is_empty() {
+                    final_bytes.push(Bytes::new());
+                    orig_index += 1;
+                } else if is_overlapping(updated_range, orig_range) {
                     // We need to undo the coalescing and splitting done earlier
-                    let start = orig_range.start as usize - byte_offset;
+                    let start = (orig_range.start - updated_range.start) as usize;
                     if orig_range.end <= updated_range.end {
                         // The original range is fully contained in the updated range, can do
                         // zero-copy slice
-                        let end = orig_range.end as usize - byte_offset;
+                        let end = (orig_range.end - updated_range.start) as usize;
                         final_bytes.push(bytes_vec[updated_index].slice(start..end));
                     } else {
                         // The original read was split into multiple requests, need to copy
@@ -1929,6 +1952,8 @@ impl FileScheduler {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
     use std::{
         collections::{HashMap, VecDeque},
         io,
@@ -2552,6 +2577,92 @@ mod tests {
             last_slice.as_ref(),
             &source[first.start as usize + 1..first.end as usize]
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn scheduled_ranges_cross_4gib(#[case] use_lite_scheduler: bool) {
+        let boundary = 1u64 << 32;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().write_all_at(b"HEAD", 0).unwrap();
+        file.as_file()
+            .write_all_at(b"abcdefghijk", boundary - 3)
+            .unwrap();
+        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(use_lite_scheduler),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let stats = Arc::new(RangeTransformStats::default());
+        let mut file_scheduler = scheduler
+            .open_file(&path, &CachedFileSize::new(boundary + 8))
+            .await
+            .unwrap()
+            .with_io_stats(stats.clone());
+        assert_eq!(
+            file_scheduler.reader().size_u64().await.unwrap(),
+            boundary + 8
+        );
+        // Force both splitting and slicing a coalesced request across the boundary.
+        file_scheduler.max_iop_size = 4;
+        let bytes = file_scheduler
+            .submit_request(
+                vec![
+                    boundary - 3..boundary + 8,
+                    boundary..boundary,
+                    boundary..boundary + 2,
+                    boundary + 2..boundary + 5,
+                ],
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bytes,
+            vec![
+                Bytes::from_static(b"abcdefghijk"),
+                Bytes::new(),
+                Bytes::from_static(b"de"),
+                Bytes::from_static(b"fgh")
+            ]
+        );
+        let physical = stats.physical.lock().unwrap();
+        assert_eq!(physical.len(), 3);
+        assert!(
+            physical.iter().all(|r| r.end - r.start <= 4),
+            "{physical:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::reversed(Range { start: 42, end: 41 })]
+    #[case::too_large(0..isize::MAX as u64 + 1)]
+    #[tokio::test]
+    async fn invalid_buffered_range_is_rejected_before_scheduling(#[case] range: Range<u64>) {
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("test");
+        let reader: Arc<dyn Reader> = store.open(&path).await.unwrap().into();
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+        let file = scheduler.open_reader(reader.clone());
+        for error in [
+            file.submit_single(range.clone(), 0).await.unwrap_err(),
+            scheduler
+                .submit_request(reader, vec![range.clone()], 0, false)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(&format!("{range:?}")), "{error}");
+        }
+        assert_eq!(scheduler.stats().iops, 0);
     }
 
     #[rstest]

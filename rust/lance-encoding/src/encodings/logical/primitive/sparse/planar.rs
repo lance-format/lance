@@ -3,8 +3,7 @@
 
 //! Sparse structure composed with independently scheduled value storage.
 
-#[cfg(feature = "bitpacking")]
-use super::super::structural_encoder::{IntegerListLayouts, IntegerListPage};
+use super::super::structural_encoder::{FixedSizeListLayouts, FixedSizeListPage};
 use super::*;
 use crate::compression::PlanarDecompressionStrategy;
 use crate::format::{pb23, planar::sparse_values_from_execution};
@@ -335,56 +334,63 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 || matches!(data, DataBlock::Dictionary(_))
         });
         let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
-        #[cfg(feature = "bitpacking")]
-        let (packed, compact) =
-            if dictionary.is_none() && compression.default_integer_fsl_bitpacking(&ctx.field) {
-                let all_slots;
-                let slots = if let Some(data) = data.as_ref() {
-                    data
-                } else {
-                    all_slots = DataBlock::from_arrays(&arrays, plan.num_visible_items)
-                        .remove_outer_validity();
-                    &all_slots
-                };
-                let (compact, validity) = if positions.len() == plan.num_visible_items {
-                    (None, None)
-                } else {
-                    let mut validity = BooleanBufferBuilder::new(usize_from_u64(
-                        plan.num_visible_items,
-                        "FSL terminal slots",
-                    )?);
-                    SparseValiditySet {
-                        meaning: SparseValidityMeaning::ValidPositions,
-                        positions: positions.clone(),
-                    }
-                    .append_to(&mut validity, plan.num_visible_items)?;
-                    let materialized = gather_materialized_values(&arrays, &positions)?;
-                    (
-                        Some(DataBlock::from(materialized).remove_outer_validity()),
-                        Some(validity.finish()),
-                    )
-                };
-                let packed = IntegerListPage {
-                    column_idx: ctx.column_idx,
-                    field: &ctx.field,
-                    strategy: compression.as_ref(),
-                    repdef: &repdef,
-                    row_number,
-                    num_rows,
-                    buffer_alignment: ctx.buffer_alignment,
-                    layouts: IntegerListLayouts::Auto { flat_is_chunked },
-                    is_sparse: true,
-                }
-                .try_encode(slots, compact.as_ref(), validity.as_ref())?;
-                (packed, compact)
+        let bitpack =
+            cfg!(feature = "bitpacking") && compression.default_integer_fsl_bitpacking(&ctx.field);
+        // A sparse probe only needs the new codecs when the all-slot block has
+        // already been materialized for dictionary selection or narrow values.
+        let try_leaf_codecs = matches!(&data, Some(DataBlock::FixedSizeList(_)))
+            && compression
+                .fixed_size_list_miniblock_params(&ctx.field)
+                .is_some();
+        let (list_page, compact) = if dictionary.is_none() && (bitpack || try_leaf_codecs) {
+            let all_slots;
+            let slots = if let Some(data) = data.as_ref() {
+                data
             } else {
-                (None, None)
+                all_slots =
+                    DataBlock::from_arrays(&arrays, plan.num_visible_items).remove_outer_validity();
+                &all_slots
             };
-        #[cfg(not(feature = "bitpacking"))]
-        let (packed, compact) = (None, None);
+            let has_omitted_slots = positions.len() != plan.num_visible_items;
+            let validity = if bitpack && has_omitted_slots {
+                let mut validity = BooleanBufferBuilder::new(usize_from_u64(
+                    plan.num_visible_items,
+                    "FSL terminal slots",
+                )?);
+                SparseValiditySet {
+                    meaning: SparseValidityMeaning::ValidPositions,
+                    positions: positions.clone(),
+                }
+                .append_to(&mut validity, plan.num_visible_items)?;
+                Some(validity.finish())
+            } else {
+                None
+            };
+            let compact = if has_omitted_slots && (bitpack || !flat_is_chunked) {
+                let materialized = gather_materialized_values(&arrays, &positions)?;
+                Some(DataBlock::from(materialized).remove_outer_validity())
+            } else {
+                None
+            };
+            let list_page = FixedSizeListPage {
+                column_idx: ctx.column_idx,
+                field: &ctx.field,
+                strategy: compression.as_ref(),
+                repdef: &repdef,
+                row_number,
+                num_rows,
+                buffer_alignment: ctx.buffer_alignment,
+                layouts: FixedSizeListLayouts::Auto { flat_is_chunked },
+                is_sparse: true,
+            }
+            .try_encode(slots, compact.as_ref(), validity.as_ref())?;
+            (list_page, compact)
+        } else {
+            (None, None)
+        };
 
-        let encoded = if let Some(packed) = packed {
-            packed
+        let encoded = if let Some(list_page) = list_page {
+            list_page
         } else if dictionary.is_some() || flat_is_chunked {
             let data = data.ok_or_else(|| Error::internal("Chunked planar values are missing"))?;
             let (data, dictionary) = if let Some((indices, dictionary)) = dictionary {
@@ -601,26 +607,16 @@ impl PlanarSparseScheduler {
                         "Sparse chunked values contain dense level metadata",
                     ));
                 }
-                if v.compression.is_none() || v.dictionary.is_some() != (v.num_dictionary_items > 0)
-                {
-                    return Err(Error::invalid_input(
-                        "Sparse chunked value compression or dictionary is invalid",
-                    ));
-                }
+                // Sparse values carry no dense chunk levels, so no repetition index
+                // reads a Planar row count here.
                 ValueStorage::Chunked(MiniBlockScheduler::try_new(
                     buffers,
                     page.priority,
-                    leaf_slots,
-                    &metadata::MiniBlockLayout {
-                        value_compression: v.compression.clone(),
-                        dictionary: v.dictionary.clone(),
-                        num_dictionary_items: v.num_dictionary_items,
-                        num_buffers: v.num_buffers,
-                        num_items: leaf_slots,
-                        layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
-                        has_large_chunk: true,
-                        ..Default::default()
-                    },
+                    None,
+                    &v.miniblock_layout(
+                        vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+                        leaf_slots,
+                    )?,
                     decompressors,
                 )?)
             }

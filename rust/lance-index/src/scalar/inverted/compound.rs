@@ -23,7 +23,7 @@ use super::{
         PartitionDocuments, ResidentAddressProjection, RowAddressProjectionOrderError,
     },
     index::{DocSet, InvertedPartition},
-    prepare_bm25_query,
+    prepare_bm25_query_with_operator,
     query::{
         FtsQuery, FtsSearchParams, MatchQuery, Operator, PhraseQuery, Tokens,
         try_collect_query_tokens,
@@ -3874,8 +3874,15 @@ pub async fn prepare_fts_global_statistics(
     for leaf in leaf_queries {
         let effective_params = leaf.effective_params(params);
         let tokens = tokenize_leaf(first_index, &leaf, &effective_params)?;
-        let prepared =
-            prepare_bm25_query(indices, tokens, &effective_params, metrics, None).await?;
+        let prepared = prepare_bm25_query_with_operator(
+            indices,
+            tokens,
+            &effective_params,
+            leaf.operator(),
+            metrics,
+            None,
+        )
+        .await?;
         let leaf_scorer = prepared.scorer().as_ref().clone();
         match &mut combined {
             None => combined = Some(leaf_scorer),
@@ -3988,10 +3995,11 @@ async fn prepare_compound_query(
             None => {
                 let tokens = tokenize_leaf(first_index, &leaf, &effective_params)?;
                 Arc::new(
-                    prepare_bm25_query(
+                    prepare_bm25_query_with_operator(
                         indices,
                         tokens,
                         &effective_params,
+                        leaf.operator(),
                         Some(metrics),
                         base_scorer.clone(),
                     )

@@ -42,6 +42,7 @@ use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
 use lance_datafusion::exec::{
     LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan, into_single_partition,
 };
+use lance_datafusion::projection::inlinable_derived_columns;
 use lance_index::scalar::expression::create_filter_plan;
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity, SCORE_COL,
@@ -81,9 +82,14 @@ impl Scanner {
     pub fn get_expr_filter(&self) -> Result<Option<Expr>> {
         if let Some(filter) = &self.filter.expr_filter {
             let filter_schema = self.filterable_schema()?;
-            Ok(Some(filter.to_datafusion(
+            let derived_columns = inlinable_derived_columns(
+                &self.projection_plan,
+                &ArrowSchema::from(filter_schema.as_ref()),
+            )?;
+            Ok(Some(filter.to_datafusion_with_derived_columns(
                 self.dataset.schema(),
                 filter_schema.as_ref(),
+                &derived_columns,
             )?))
         } else {
             Ok(None)
@@ -491,6 +497,14 @@ impl Scanner {
     }
 
     fn validate_options(&self) -> Result<()> {
+        if let Some(index_name) = self.fts_index_name()
+            && self.full_text_query.is_none()
+            && !matches!(self.filter.query_filter, Some(QueryFilter::Fts(_)))
+        {
+            return Err(Error::invalid_input(format!(
+                "FTS index_name '{index_name}' requires a full-text query"
+            )));
+        }
         if let Some(query) = &self.nearest {
             query.validate_search_effort()?;
         }
@@ -609,9 +623,15 @@ impl Scanner {
 
         // Check expr filter
         let filter_plan = if let Some(filter) = self.filter.expr_filter.as_ref() {
-            let expr = planner.optimize_expr(
-                filter.to_datafusion(self.dataset.schema(), filter_schema.as_ref())?,
+            let derived_columns = inlinable_derived_columns(
+                &self.projection_plan,
+                &ArrowSchema::from(filter_schema.as_ref()),
             )?;
+            let expr = planner.optimize_expr(filter.to_datafusion_with_derived_columns(
+                self.dataset.schema(),
+                filter_schema.as_ref(),
+                &derived_columns,
+            )?)?;
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(

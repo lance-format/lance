@@ -72,6 +72,9 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 ///         exec.prefilter_source().clone(), exec.document_granularity(),
 ///     )
 /// }.with_external_mask(exec.external_mask().cloned());
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
 /// if let Some(mask) = exec.overlay_block() {
 ///     rebuilt = rebuilt.with_overlay_block(mask.clone());
 /// }
@@ -131,6 +134,23 @@ impl DisplayAs for PhraseQueryExec {
 }
 
 impl PhraseQueryExec {
+    /// Pin the logical FTS index without changing the explicit segment scope.
+    ///
+    /// UUID selections are checked against this name when the stream is polled.
+    /// Pre-resolved metadata must agree with the name but remains caller-trusted.
+    /// See [`Self`] for a reconstruction example.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_index_name(index_name.into())?;
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for the existing selection rules.
+    /// Preserve it when reconstructing this node; see [`Self`].
+    pub fn index_name(&self) -> Option<&str> {
+        self.segment_selection.index_name()
+    }
+
     pub fn new(
         dataset: Arc<Dataset>,
         query: PhraseQuery,
@@ -173,7 +193,7 @@ impl PhraseQueryExec {
             prefilter_source,
             base_scorer: None,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::AllCommitted,
+            segment_selection: FtsSegmentSelection::all_committed(),
             overlay_block: None,
             document_granularity,
             schema,
@@ -229,7 +249,7 @@ impl PhraseQueryExec {
             prefilter_source,
             base_scorer: None,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::ExactResolved(Arc::from(segments)),
+            segment_selection: FtsSegmentSelection::exact_resolved(Arc::from(segments)),
             overlay_block: None,
             external_mask: None,
             document_granularity,
@@ -931,6 +951,7 @@ mod tests {
         let params = FtsSearchParams::default().with_limit(Some(1));
         let selected_fragment = fragment_ids[1];
         let selected_uuid = segment_uuid_for_fragment(&segments, selected_fragment);
+        let index_name = segments[0].name.clone();
 
         let narrow = PhraseQueryExec::new_with_segment_uuids(
             dataset.clone(),
@@ -939,6 +960,8 @@ mod tests {
             PreFilterSource::None,
             vec![selected_uuid],
         )
+        .unwrap()
+        .with_index_name(index_name.clone())
         .unwrap();
         assert_eq!(execute_row_ids(&narrow).await.unwrap().len(), 1);
 
@@ -947,6 +970,7 @@ mod tests {
         let widened = narrow.with_limit(20);
         assert_eq!(widened.params().limit, Some(20));
         assert_eq!(widened.explicit_segment_uuids(), Some(vec![selected_uuid]));
+        assert_eq!(widened.index_name(), Some(index_name.as_str()));
         assert_eq!(
             execute_row_ids(&widened).await.unwrap(),
             expected_row_ids(&[selected_fragment])

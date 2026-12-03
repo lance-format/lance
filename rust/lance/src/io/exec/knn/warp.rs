@@ -64,7 +64,7 @@ pub struct SegmentSelection {
     pub centroid_similarities: Vec<Vec<f32>>,
     /// `|c_k|^2` for partition `k`.
     pub centroid_norms: Arc<[f32]>,
-    /// `P_i`: partitions query token `i` probes in this segment, best first.
+    /// `P_i`: partitions query token `i` probes in this segment, nearest first.
     pub probed_partitions: Vec<Vec<u32>>,
 }
 
@@ -286,8 +286,15 @@ pub async fn warp_select(
             .map(|(centroids, _)| centroids.clone())
             .collect::<Vec<_>>(),
     );
+    let shared_norms = Arc::new(
+        centroids
+            .iter()
+            .map(|(_, norms)| norms.clone())
+            .collect::<Vec<_>>(),
+    );
     let per_token = try_join_all(query_tokens.iter().cloned().map(|token| {
         let centroids = shared_centroids.clone();
+        let norms = shared_norms.clone();
         let partition_sizes = partition_sizes.clone();
         let nprobes = nprobes.clone();
         spawn_cpu(move || {
@@ -297,8 +304,11 @@ pub async fn warp_select(
                 .collect::<Result<Vec<_>>>()?;
             let probed = similarities
                 .iter()
+                .zip(norms.iter())
                 .zip(nprobes.iter())
-                .map(|(similarities, &nprobe)| probe_partitions(similarities, nprobe))
+                .map(|((similarities, norms), &nprobe)| {
+                    probe_nearest_partitions(similarities, norms, nprobe)
+                })
                 .collect::<Vec<_>>();
             let missing =
                 missing_similarity(&similarities.concat(), &partition_sizes, imputation_rank)?;
@@ -464,6 +474,23 @@ pub async fn warp_score(
         }
     }
     Ok(strides)
+}
+
+/// The `nprobe` partitions nearest a unit query token by L2, nearest first.
+///
+/// `similarities` are dot products `<q, c>` and centroids are not unit length:
+/// `|q - c|^2 = 1 + |c|^2 - 2<q, c>`, so rank by `<q, c> - |c|^2 / 2`.
+fn probe_nearest_partitions(
+    similarities: &[f32],
+    squared_norms: &[f32],
+    nprobe: usize,
+) -> Vec<u32> {
+    let closeness = similarities
+        .iter()
+        .zip(squared_norms)
+        .map(|(similarity, norm)| similarity - 0.5 * norm)
+        .collect::<Vec<_>>();
+    probe_partitions(&closeness, nprobe)
 }
 
 /// Most probed partitions one CPU task scores: enough to amortize dispatching
@@ -1043,6 +1070,24 @@ mod tests {
         }
     }
 
+    /// A short centroid can be nearer by L2 than one with a larger dot product.
+    #[test]
+    fn test_probes_rank_by_l2_not_dot_product() {
+        // Unit query (1, 0); centroids (0.9, 0.9) and (0.6, 0): the first has
+        // the larger dot product, the second is nearer.
+        let similarities = [0.9, 0.6];
+        let squared_norms = [1.62, 0.36];
+        assert_eq!(probe_partitions(&similarities, 1), vec![0]);
+        assert_eq!(
+            probe_nearest_partitions(&similarities, &squared_norms, 1),
+            vec![1]
+        );
+        assert_eq!(
+            probe_nearest_partitions(&similarities, &squared_norms, 2),
+            vec![1, 0]
+        );
+    }
+
     /// 500 rows over several fragments, indexed as two segments: the first 300
     /// rows by `params`, the other 200 by an appended delta segment.
     async fn two_segment_dataset(
@@ -1116,7 +1161,7 @@ mod tests {
                 assert_eq!(segment.centroid_similarities[token], expected);
                 assert_eq!(
                     segment.probed_partitions[token],
-                    probe_partitions(&expected, 2)
+                    probe_nearest_partitions(&expected, &segment.centroid_norms, 2)
                 );
                 walk.extend(
                     expected

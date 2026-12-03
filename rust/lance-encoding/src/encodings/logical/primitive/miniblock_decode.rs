@@ -41,9 +41,8 @@ use crate::repdef::{DefinitionInterpretation, LevelBuffer, RepDefUnraveler, max_
 mod binary_slices;
 mod structure;
 
-use super::chunk_index::{
-    ItemCounts, MiniBlockChunkIndex, PrefixSums, RowMapping, parse_nested_rep,
-};
+use super::chunk_index::{ItemCounts, MiniBlockChunkIndex, PrefixSums, RowMapping};
+use super::repetition_index::RepetitionIndex;
 use super::{
     CachedPageData, LoadedChunk, MAX_LEGACY_RLE_LEVELS, MINIBLOCK_ALIGNMENT, PageInitialization,
     PageInitializationBuffers, PageLoadTask, StructuralPageScheduler,
@@ -1595,7 +1594,7 @@ pub struct MiniBlockScheduler {
     pub(super) buffers: MiniBlockBuffers,
     priority: u64,
     items_in_page: u64,
-    repetition_index_depth: u16,
+    repetition_index: Option<RepetitionIndex>,
     num_buffers: u64,
     rep_decompressor: Option<Arc<dyn BlockDecompressor>>,
     def_decompressor: Option<Arc<dyn BlockDecompressor>>,
@@ -1608,10 +1607,13 @@ pub struct MiniBlockScheduler {
 }
 
 impl MiniBlockScheduler {
+    /// `planar_page_rows` carries the top-level row count only for a 2.3 dense
+    /// Planar page. Stable 2.1/2.2 pages pass `None` and keep their historical
+    /// row mapping.
     pub(super) fn try_new(
         buffer_offsets_and_sizes: &[(u64, u64)],
         priority: u64,
-        items_in_page: u64,
+        planar_page_rows: Option<u64>,
         layout: &metadata::MiniBlockLayout,
         decompressors: &dyn DecompressionStrategy,
     ) -> Result<Self> {
@@ -1693,6 +1695,39 @@ impl MiniBlockScheduler {
             None
         };
 
+        let repetition_index = if layout.repetition_index_depth > 0
+            || layout.repetition_index.is_some()
+        {
+            let buffer = buffer_offsets_and_sizes.last().copied().ok_or_else(|| {
+                Error::corrupt_file_named("miniblock", "repetition index buffer is missing")
+            })?;
+            let index = match planar_page_rows {
+                // A 2.3 dense Planar page declares the rows its index must cover, and
+                // its format validator bounds the depth to the u16 chunk level count.
+                Some(page_rows) => {
+                    let depth = u16::try_from(layout.repetition_index_depth).map_err(|_| {
+                        Error::corrupt_file_named(
+                            "miniblock repetition index",
+                            format!(
+                                "index depth {} exceeds the u16 chunk level count",
+                                layout.repetition_index_depth
+                            ),
+                        )
+                    })?;
+                    RepetitionIndex::flat(buffer, depth, Some(page_rows))?
+                }
+                // Stable pages keep the narrow stride they were written with and are
+                // decoded exactly as before.
+                None => RepetitionIndex::flat(buffer, layout.repetition_index_depth as u16, None)?,
+            };
+            Some(match layout.repetition_index.as_deref() {
+                Some(encoding) => index.with_encoding(encoding, buffer_offsets_and_sizes[0].1)?,
+                None => index,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             buffers,
             structural_projection: None,
@@ -1700,10 +1735,10 @@ impl MiniBlockScheduler {
             rep_decompressor,
             def_decompressor,
             value_decompressor: value_decompressor.into(),
-            repetition_index_depth: layout.repetition_index_depth as u16,
+            repetition_index,
             num_buffers: layout.num_buffers,
             priority,
-            items_in_page,
+            items_in_page: layout.num_items,
             dictionary,
             def_meaning: def_meaning.into(),
             page_meta: None,
@@ -2188,7 +2223,7 @@ fn flat_value_counts_iter(logs: &[u8], last_chunk_values: u64) -> impl Iterator<
 }
 
 /// Builds the compact per-chunk index from the metadata words and, for nested
-/// pages, the raw repetition-index bytes.  The row axis is picked by page shape:
+/// pages, a repetition index. The row axis is picked by page shape:
 /// `UniformFlat` when all non-last chunks share a value count (fixed-width /
 /// bitpacking), `Flat` for non-uniform flat pages (RLE / FSST), else `Nested`.
 fn build_chunk_index(
@@ -2196,8 +2231,7 @@ fn build_chunk_index(
     items_in_page: u64,
     base: u64,
     data_buf_size: u64,
-    rep_index_bytes: Option<&[u8]>,
-    repetition_index_depth: u16,
+    repetition_index: Option<(&RepetitionIndex, Option<Bytes>)>,
 ) -> Result<MiniBlockChunkIndex> {
     let num_chunks = words.len();
     if num_chunks == 0 {
@@ -2247,27 +2281,8 @@ fn build_chunk_index(
 
     // Nested pages track rows via the repetition index and keep leaf item counts
     // separately; flat pages have row == value index, so value counts are rows.
-    let rows = if let Some(rep_index_data) = rep_index_bytes {
-        if rep_index_data.len() % 8 != 0 {
-            return Err(Error::corrupt_file_named(
-                "miniblock_metadata",
-                format!(
-                    "repetition index has {} bytes, which is not a whole number of u64 words",
-                    rep_index_data.len()
-                ),
-            ));
-        }
-        let stride = repetition_index_depth as usize + 1;
-        let (row_starts, has_trailer) = parse_nested_rep(rep_index_data, stride);
-        if row_starts.num_chunks() != num_chunks || has_trailer.len() != num_chunks.div_ceil(8) {
-            return Err(Error::corrupt_file_named(
-                "miniblock_metadata",
-                format!(
-                    "repetition index covers {} chunks but the page has {num_chunks} chunks",
-                    row_starts.num_chunks()
-                ),
-            ));
-        }
+    let rows = if let Some((repetition_index, bytes)) = repetition_index {
+        let (row_starts, has_trailer) = repetition_index.decode(bytes, num_chunks)?;
         let item_counts = if value_counts.uniform {
             ItemCounts::Uniform {
                 values_per_chunk: value_counts.values_per_chunk,
@@ -2318,9 +2333,9 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                         + dictionary.dictionary_buf_position_and_size.1
             });
         let repetition_index_range = self
-            .buffers
             .repetition_index
-            .map(|(position, size)| position..position + size);
+            .as_ref()
+            .and_then(RepetitionIndex::payload_range);
         Ok(PageInitialization::new([
             Some(meta_buf_position..meta_buf_position + meta_buf_size),
             dictionary_range,
@@ -2348,8 +2363,9 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                 self.items_in_page,
                 base,
                 data_buf_size,
-                rep_index_bytes.as_deref(),
-                self.repetition_index_depth,
+                self.repetition_index
+                    .as_ref()
+                    .map(|index| (index, rep_index_bytes)),
             )?;
 
             // decode dictionary
@@ -2512,7 +2528,7 @@ mod tests {
 
     use super::{
         ChunkDrainInstructions, ChunkInstructions, DecodeMiniBlockTask, MiniBlockDecoder,
-        PreambleAction, Words, build_chunk_index,
+        PreambleAction, RepetitionIndex, Words, build_chunk_index,
     };
 
     #[rstest]
@@ -4080,8 +4096,13 @@ mod tests {
         (Words::from_bytes(Bytes::from(raw), false).unwrap(), total)
     }
 
-    fn rep_bytes_from(values: &[u64]) -> Vec<u8> {
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    fn flat_repetition_index(values: &[u64], page_rows: u64) -> (RepetitionIndex, Option<Bytes>) {
+        let bytes = values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let index = RepetitionIndex::flat((0, bytes.len() as u64), 1, Some(page_rows)).unwrap();
+        (index, Some(Bytes::from(bytes)))
     }
 
     #[rstest]
@@ -4103,7 +4124,7 @@ mod tests {
     ) {
         let base = 100u64;
         let (words, data_buf_size) = words_from(entries);
-        let index = build_chunk_index(&words, items_in_page, base, data_buf_size, None, 0).unwrap();
+        let index = build_chunk_index(&words, items_in_page, base, data_buf_size, None).unwrap();
 
         assert_eq!(index.row_mapping_debug(), expected_kind);
         assert_eq!(index.num_chunks(), entries.len());
@@ -4133,7 +4154,7 @@ mod tests {
     fn test_rejects_mismatched_miniblock_data_size(#[case] data_buf_size: u64) {
         let (words, _) = words_from(&[(1, 8), (0, 8)]);
 
-        let error = build_chunk_index(&words, 3, 0, data_buf_size, None, 0).unwrap_err();
+        let error = build_chunk_index(&words, 3, 0, data_buf_size, None).unwrap_err();
 
         assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
         let message = error.to_string();
@@ -4148,11 +4169,18 @@ mod tests {
     #[test]
     fn test_nested_detection_and_axes() {
         // Repetition index (stride 2): three chunks holding 5, 4, 3 rows, no trailers.
-        let rep = rep_bytes_from(&[5, 0, 4, 0, 3, 0]);
+        let (index_encoding, rep) = flat_repetition_index(&[5, 0, 4, 0, 3, 0], 12);
 
         // Uniform leaf chunking: value counts 4, 4, 2.
         let (words, data_buf_size) = words_from(&[(2, 8), (2, 8), (0, 8)]);
-        let index = build_chunk_index(&words, 10, 0, data_buf_size, Some(&rep), 1).unwrap();
+        let index = build_chunk_index(
+            &words,
+            10,
+            0,
+            data_buf_size,
+            Some((&index_encoding, rep.clone())),
+        )
+        .unwrap();
         assert_eq!(index.row_mapping_debug(), "nested");
         assert_eq!(index.num_chunks(), 3);
         // Rows come from the repetition index, not the value counts.
@@ -4169,7 +4197,8 @@ mod tests {
 
         // Non-uniform leaf chunking: value counts 8, 2, 5.
         let (words_nu, dbs_nu) = words_from(&[(3, 8), (1, 8), (0, 8)]);
-        let index_nu = build_chunk_index(&words_nu, 15, 0, dbs_nu, Some(&rep), 1).unwrap();
+        let index_nu =
+            build_chunk_index(&words_nu, 15, 0, dbs_nu, Some((&index_encoding, rep))).unwrap();
         assert_eq!(index_nu.row_mapping_debug(), "nested");
         assert_eq!(index_nu.items_in_chunk(0), 8);
         assert_eq!(index_nu.items_in_chunk(1), 2);
@@ -4182,7 +4211,7 @@ mod tests {
     fn test_uniform_flat_matches_prefix_sum_flat() {
         // Distribution: 4 chunks of 4 values, last chunk 3 (15 items total).
         let (words, data_buf_size) = words_from(&[(2, 8), (2, 8), (2, 8), (0, 8)]);
-        let uniform = build_chunk_index(&words, 15, 0, data_buf_size, None, 0).unwrap();
+        let uniform = build_chunk_index(&words, 15, 0, data_buf_size, None).unwrap();
         assert_eq!(uniform.row_mapping_debug(), "uniform_flat");
 
         // The same distribution expressed as a non-uniform Flat prefix-sum index.
@@ -4235,20 +4264,27 @@ mod tests {
         let size = |index: &MiniBlockChunkIndex| index.deep_size_of();
 
         let (uniform_words, uniform_dbs) = words_from(&[(2, 8), (2, 8), (0, 8)]);
-        let uniform = build_chunk_index(&uniform_words, 10, 0, uniform_dbs, None, 0).unwrap();
+        let uniform = build_chunk_index(&uniform_words, 10, 0, uniform_dbs, None).unwrap();
         assert_eq!(uniform.row_mapping_debug(), "uniform_flat");
         assert!(size(&uniform) < legacy_size);
 
         let (flat_words, flat_dbs) = words_from(&[(3, 8), (1, 8), (0, 8)]);
-        let flat = build_chunk_index(&flat_words, 11, 0, flat_dbs, None, 0).unwrap();
+        let flat = build_chunk_index(&flat_words, 11, 0, flat_dbs, None).unwrap();
         assert_eq!(flat.row_mapping_debug(), "flat");
         assert!(size(&flat) < legacy_size);
         // Flat carries a value-starts array that UniformFlat derives arithmetically.
         assert!(size(&flat) > size(&uniform));
 
-        let rep = rep_bytes_from(&[4, 0, 3, 0, 3, 0]);
+        let (index_encoding, rep) = flat_repetition_index(&[4, 0, 3, 0, 3, 0], 10);
         let (nested_words, nested_dbs) = words_from(&[(2, 8), (2, 8), (0, 8)]);
-        let nested = build_chunk_index(&nested_words, 10, 0, nested_dbs, Some(&rep), 1).unwrap();
+        let nested = build_chunk_index(
+            &nested_words,
+            10,
+            0,
+            nested_dbs,
+            Some((&index_encoding, rep)),
+        )
+        .unwrap();
         assert_eq!(nested.row_mapping_debug(), "nested");
         let nested_size = size(&nested);
         assert!(
@@ -4262,8 +4298,7 @@ mod tests {
         let rows = 10_000;
         let unique_values = 2_000;
 
-        let dictionary_encoding =
-            EncodingUtils::out_of_line_bitpacking(64, EncodingUtils::flat(11, None));
+        let dictionary_encoding = EncodingUtils::out_of_line_bitpacking(64, 11);
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,
@@ -4273,6 +4308,7 @@ mod tests {
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
             num_buffers: 1,
             repetition_index_depth: 0,
+            repetition_index: None,
             num_items: rows,
             has_large_chunk: false,
         };
@@ -4281,7 +4317,7 @@ mod tests {
         let scheduler = super::MiniBlockScheduler::try_new(
             &buffer_offsets_and_sizes,
             /*priority=*/ 0,
-            /*items_in_page=*/ rows,
+            /*planar_page_rows=*/ Some(rows),
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4314,6 +4350,7 @@ mod tests {
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
             num_buffers: 1,
             repetition_index_depth: 0,
+            repetition_index: None,
             num_items: rows,
             has_large_chunk: false,
         };
@@ -4322,7 +4359,7 @@ mod tests {
         let scheduler = super::MiniBlockScheduler::try_new(
             &buffer_offsets_and_sizes,
             /*priority=*/ 0,
-            /*items_in_page=*/ rows,
+            /*planar_page_rows=*/ Some(rows),
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4354,13 +4391,14 @@ mod tests {
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
             num_buffers: 1,
             repetition_index_depth: 0,
+            repetition_index: None,
             num_items: 3,
             has_large_chunk: false,
         };
         let scheduler = super::MiniBlockScheduler::try_new(
             &[(0, 0), (0, 0), (0, 0)],
             /*priority=*/ 0,
-            /*items_in_page=*/ 3,
+            /*planar_page_rows=*/ Some(3),
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4657,14 +4695,17 @@ mod tests {
     fn test_build_chunk_index_rejects_mismatched_rep_index() {
         // Two chunks in the metadata, but a repetition index that only covers one.
         let words = Words::from_bytes(bytes::Bytes::from(vec![1u8, 0, 0, 0]), false).unwrap();
-        let error = build_chunk_index(&words, 2, 0, 16, Some(&[0u8; 16]), 1)
+        let (index_encoding, rep) = flat_repetition_index(&[1, 0], 1);
+        let error = build_chunk_index(&words, 2, 0, 16, Some((&index_encoding, rep)))
             .expect_err("a repetition index that misses a chunk must fail");
         assert!(
             matches!(error, lance_core::Error::CorruptFile { .. }),
             "expected CorruptFile, got: {error:?}"
         );
         assert!(
-            error.to_string().contains("chunks"),
+            error
+                .to_string()
+                .contains("repetition index covers 1 chunks but the page has 2 chunks"),
             "unexpected error: {error}"
         );
     }

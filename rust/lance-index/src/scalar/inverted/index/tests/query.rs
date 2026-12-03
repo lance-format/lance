@@ -814,8 +814,13 @@ async fn test_fuzzy_expansion_cap_applies_to_whole_query(
     for expanded in [
         partition.expand_fuzzy(&tokens, &params).unwrap(),
         index.expand_fuzzy_tokens(&tokens, &params).unwrap(),
-        crate::scalar::inverted::final_query_tokens(std::slice::from_ref(&index), &tokens, &params)
-            .unwrap(),
+        crate::scalar::inverted::final_query_tokens(
+            std::slice::from_ref(&index),
+            &tokens,
+            &params,
+            Operator::Or,
+        )
+        .unwrap(),
     ] {
         let expanded_terms = (0..expanded.len())
             .map(|idx| (expanded.get_token(idx).to_owned(), expanded.term_group(idx)))
@@ -1709,6 +1714,143 @@ async fn test_fuzzy_expansion_cap_is_global_across_partitions() {
         "max_expansions must cap the whole query across partitions, \
              in lexicographic order"
     );
+}
+
+#[tokio::test]
+async fn test_fuzzy_and_mixed_vocabulary_with_indexed_statistics() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_pair_partition(&store, 0, &[("cat", "dog", 0)]).await;
+    let index = load_test_index(store, vec![0]).await;
+    let flat = arrow_array::record_batch!(("text", Utf8, ["bat dog"]), ("_rowid", UInt64, [1_u64]))
+        .unwrap();
+    let stats = MemBM25Scorer::new(2, 1, HashMap::from([("cat".into(), 1), ("dog".into(), 1)]));
+    for base in [None, Some(stats)] {
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            flat.schema(),
+            stream::iter([Ok(flat.clone())]),
+        ));
+        let tokenizer = index.tokenizer();
+        let (output, scorer, prepared) = flat_bm25_search_stream_with_fuzzy_and_scorer(
+            input,
+            "text".into(),
+            "cat dog".into(),
+            tokenizer.clone(),
+            tokenizer,
+            std::slice::from_ref(&index),
+            base,
+            FlatBm25SearchOptions {
+                target_batch_size: 10,
+                elapsed_compute: None,
+                document_granularity: DocumentGranularity::Row,
+                operator: Operator::And,
+                boost: 1.0,
+                phrase_slop: None,
+            },
+            FlatBm25FuzzyOptions {
+                fuzziness: Some(1),
+                max_expansions: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let rows: usize = output
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, 0);
+        assert_eq!(
+            token_positions(prepared.unwrap().tokens()),
+            vec![("cat".into(), 0), ("dog".into(), 1)]
+        );
+        assert_eq!(scorer.num_docs(), 2);
+        assert_eq!(
+            scorer.token_docs,
+            HashMap::from([("cat".into(), 1), ("dog".into(), 2)])
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_fuzzy_and_budget_redistributes_across_required_groups() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_variant_partition(
+        &store,
+        0,
+        &["aapa", "abpa", "alpa", "beta", "betb", "betc", "zz"],
+        &[0, 1, 2, 3, 4, 5, 6],
+    )
+    .await;
+    let index = load_test_index(store, vec![0]).await;
+    // zz has just one choice. Dense groups divide the remaining slots, with
+    // the tie going to alpa in either input order. Its exact match sorts last.
+    let rounds = ["alpa", "beta", "zz", "aapa", "betb", "abpa", "betc"];
+    for sources in [["alpa", "beta", "zz"], ["zz", "beta", "alpa"]] {
+        let tokens = Tokens::new(sources.map(str::to_owned).into(), DocType::Text);
+        for budget in 0..=rounds.len() + 1 {
+            let params = FtsSearchParams::new()
+                .with_fuzziness(Some(1))
+                .with_max_expansions(budget);
+            let prepared = crate::scalar::inverted::prepare_bm25_query_with_operator(
+                std::slice::from_ref(&index),
+                tokens.clone(),
+                &params,
+                Operator::And,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let actual: BTreeSet<_> = prepared
+                .tokens()
+                .as_ref()
+                .into_iter()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(actual, rounds.iter().take(budget).copied().collect());
+            assert_eq!(prepared.has_all_query_positions(), budget >= sources.len());
+        }
+    }
+    // Two occurrences of a required group cost two slots. Same-position
+    // source alternatives share one group, including duplicate analyzer output.
+    let tokens = Tokens::try_from_parts(
+        ["alpa", "beta", "alpa", "alpa"].map(str::to_owned).into(),
+        vec![0, 0, 0, 1],
+        vec![0, 0, 0, 1],
+        DocType::Text,
+    )
+    .unwrap();
+    let params = FtsSearchParams::new()
+        .with_fuzziness(Some(1))
+        .with_max_expansions(2);
+    let prepared = crate::scalar::inverted::prepare_bm25_query_with_operator(
+        &[index],
+        tokens,
+        &params,
+        Operator::And,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        token_positions(prepared.tokens()),
+        vec![("alpa".into(), 0), ("alpa".into(), 1)]
+    );
+    assert!(prepared.has_all_query_positions());
 }
 
 #[tokio::test]
