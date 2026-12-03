@@ -67,15 +67,24 @@ fn check_escaped(input: &[u8], i: &mut usize) -> bool {
         return false;
     }
     if input[*i + 1] == b'u' {
-        if *i + 5 >= input.len() {
+        if *i + 2 >= input.len() {
             return false;
         }
         if input[*i + 2] == b'{' {
-            if *i + 7 >= input.len() {
+            // A braced escape has no fixed width. Scanning to its `}` keeps
+            // the step from running over the closing quote of the literal.
+            let mut j = *i + 3;
+            while j < input.len() && input[j] != b'}' {
+                j += 1;
+            }
+            if j >= input.len() {
                 return false;
             }
-            *i += UNICODE_LEN + 4;
+            *i = j + 1;
         } else {
+            if *i + 5 >= input.len() {
+                return false;
+            }
             *i += UNICODE_LEN + 2;
         }
     } else {
@@ -145,6 +154,11 @@ pub fn string(input: &[u8]) -> IResult<&[u8], Cow<'_, str>> {
                 i += 1;
             }
         }
+    }
+    // The loop stops at the closing quote or at the end of the input; only
+    // the first is a string, so the slice below never starts past the end.
+    if i >= input.len() {
+        return Err(nom::Err::Error(NomError::new(input, ErrorKind::Char)));
     }
     if i > 1 {
         if escapes == 0 {
