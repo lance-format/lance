@@ -59,7 +59,7 @@ use lance_index::scalar::inverted::query::{
 use lance_index::scalar::inverted::{DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity};
 use tracing::instrument;
 
-use self::refill::{FtsRefillExec, FtsTieCompleteExec, SourceScanner, SourceSearch};
+use self::refill::{FtsRefillExec, SourceScanner, SourceSearch};
 use super::block_list::{GenMembership, compute_source_block_lists};
 use super::collector::LsmDataSourceCollector;
 use super::data_source::{LsmDataSource, LsmGeneration};
@@ -1482,33 +1482,25 @@ impl LsmFtsSearchPlanner {
             reconciliation,
         };
         let first = Box::pin(search.plan(budget)).await?;
-        let Some(blocked) = blocked else {
-            if let (Some(k), Some(initial_budget)) = (tie_complete_k, budget) {
-                return Ok(Arc::new(FtsTieCompleteExec::new(
-                    first,
-                    search,
-                    k,
-                    initial_budget,
-                )));
-            }
-            return Ok(first);
-        };
         if let (Some(k), Some(initial_budget)) = (tie_complete_k, budget) {
+            let pk_filter = blocked.map(|b| (self.pk_columns.clone(), b.to_vec()));
             return Ok(Arc::new(FtsRefillExec::new(
                 first,
                 search,
                 k,
                 initial_budget,
-                self.pk_columns.clone(),
-                blocked.to_vec(),
+                pk_filter,
             )));
         }
-        Ok(Arc::new(PkBlockFilterExec::new(
-            first,
-            self.pk_columns.clone(),
-            blocked.to_vec(),
-            fetch.unwrap_or(0),
-        )))
+        match blocked {
+            Some(blocked) => Ok(Arc::new(PkBlockFilterExec::new(
+                first,
+                self.pk_columns.clone(),
+                blocked.to_vec(),
+                fetch.unwrap_or(0),
+            ))),
+            None => Ok(first),
+        }
     }
 
     /// The merged output schema and the physical columns each source must read.

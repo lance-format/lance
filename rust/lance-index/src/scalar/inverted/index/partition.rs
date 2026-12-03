@@ -1542,7 +1542,6 @@ impl InvertedPartition {
     /// walk ranks every k-th-score tie and
     /// [`Wand::score_floor_overflow`] cannot be set.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn bm25_search_legacy(
         &self,
         docs: &DocSet,

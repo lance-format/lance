@@ -222,19 +222,10 @@ pub fn exclusive_scaled_score_floor(scaled_score_floor: f32, factor: f32) -> Opt
     {
         return None;
     }
-
-    let mut lower_bits = 0_u32;
-    let mut upper_bits = f32::MAX.to_bits();
-    while lower_bits < upper_bits {
-        let midpoint = lower_bits + (upper_bits - lower_bits).div_ceil(2);
-        let raw_score = f32::from_bits(midpoint);
-        if raw_score * factor < scaled_score_floor {
-            lower_bits = midpoint;
-        } else {
-            upper_bits = midpoint - 1;
-        }
-    }
-    Some(f32::from_bits(lower_bits))
+    Some(super::wand::exclusive_raw_score_floor(
+        scaled_score_floor,
+        factor,
+    ))
 }
 
 pub(super) fn checked_score(score: f32, context: &str) -> Result<f32> {

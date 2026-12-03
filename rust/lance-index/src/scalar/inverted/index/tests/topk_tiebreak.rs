@@ -291,16 +291,17 @@ async fn test_fts_topk_tied_scores_are_an_ordered_prefix(
     .await;
 }
 
-/// Build an element-granularity partition of coordinate rank `RANK`. Entries are
+/// Build an element-granularity partition of coordinate rank `rank`. Entries are
 /// appended in the given order, so DocId order can disagree with the element
 /// coordinates.
-async fn build_tied_element_partition_of_rank<const RANK: usize>(
+async fn build_tied_element_partition_of_rank(
     store: &Arc<LanceIndexStore>,
     partition_id: u64,
-    elements: &[(u64, [u32; RANK])],
+    rank: usize,
+    elements: &[(u64, Vec<u32>)],
 ) {
     let mut builder = InnerBuilder::new(partition_id, false, TokenSetFormat::default());
-    builder.docs = DocSet::with_coordinate_rank(RANK);
+    builder.docs = DocSet::with_coordinate_rank(rank);
     builder.tokens.get_or_add("alpha");
     builder.posting_lists.push(PostingListBuilder::new(false));
     for (doc_id, (row_id, coordinates)) in elements.iter().enumerate() {
@@ -321,20 +322,43 @@ async fn build_tied_element_partition(
 ) {
     let elements = elements
         .iter()
-        .map(|(row_id, doc_index)| (*row_id, [*doc_index]))
+        .map(|(row_id, doc_index)| (*row_id, vec![*doc_index]))
         .collect::<Vec<_>>();
-    build_tied_element_partition_of_rank(store, partition_id, &elements).await;
+    build_tied_element_partition_of_rank(store, partition_id, 1, &elements).await;
 }
 
-/// Build an element-granularity partition of coordinate rank 2, as a
-/// `List<List<String>>` column stores its elements. Each `(row_id, [doc_index_0,
-/// doc_index_1])` entry is appended in the given order.
-async fn build_tied_nested_element_partition(
-    store: &Arc<LanceIndexStore>,
-    partition_id: u64,
-    elements: &[(u64, [u32; 2])],
-) {
-    build_tied_element_partition_of_rank(store, partition_id, elements).await;
+/// Write a single-partition element index and load it, optionally prewarming its
+/// document projections. Returns the `TempObjDir` guard so callers keep the store
+/// alive for deferred reads.
+async fn load_single_partition_element_index(
+    rank: usize,
+    elements: &[(u64, Vec<u32>)],
+    prewarm: bool,
+) -> (Arc<InvertedIndex>, LanceCache, TempObjDir) {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    build_tied_element_partition_of_rank(&store, 0, rank, elements).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+    let cache = if prewarm {
+        LanceCache::with_capacity(64 * 1024 * 1024)
+    } else {
+        LanceCache::no_cache()
+    };
+    let index = InvertedIndex::load(store, None, &cache).await.unwrap();
+    if prewarm {
+        index.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .prewarm()
+            .await
+            .unwrap();
+    }
+    (index, cache, tmpdir)
 }
 
 #[tokio::test]
@@ -471,10 +495,22 @@ async fn test_fts_topk_tied_elements_past_the_band_cap_keep_doc_index_order() {
     }
 }
 
-/// One row holds more elements than the band cap, with element coordinates
-/// opposite to DocId order.
+/// One row of a rank-`rank` partition holds more elements than the band cap, and
+/// its last coordinate runs opposite to DocId order (earlier ranks are constant).
+#[rstest::rstest]
+#[case::rank1_uncached(1, false)]
+#[case::rank1_resident(1, true)]
+#[case::rank2(2, true)]
+#[case::rank3(3, true)]
+#[case::rank4(4, true)]
+#[case::rank5(5, true)]
+#[case::rank6(6, true)]
+#[case::rank9(9, true)]
 #[tokio::test]
-async fn test_fts_topk_tied_elements_with_descending_doc_index_beat_the_band_cap() {
+async fn test_fts_topk_tied_elements_with_descending_doc_index_beat_the_band_cap(
+    #[case] rank: usize,
+    #[case] prewarm: bool,
+) {
     const ROW: u64 = 100;
     const ELEMENTS: u32 = 135;
     const LIMITS: &[usize] = &[5, 2, 1];
@@ -483,159 +519,11 @@ async fn test_fts_topk_tied_elements_with_descending_doc_index_beat_the_band_cap
         ELEMENTS as usize > LIMITS[0] + SCORE_FLOOR_BUFFER,
         "premise: row {ROW} must hold more elements than the band cap at limit {}, got {ELEMENTS}",
         LIMITS[0]
-    );
-
-    let fixture = (0..ELEMENTS)
-        .rev()
-        .map(|doc_index| (ROW, doc_index))
-        .collect::<Vec<_>>();
-    let expected = (0..ELEMENTS)
-        .map(|doc_index| (ROW, vec![doc_index]))
-        .collect::<Vec<_>>();
-
-    for residency in [Residency::Nothing, Residency::Roomy] {
-        let cache = match residency {
-            Residency::Roomy => LanceCache::with_capacity(64 * 1024 * 1024),
-            Residency::Nothing => LanceCache::no_cache(),
-        };
-        let tmpdir = TempObjDir::default();
-        let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
-            tmpdir.clone(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        build_tied_element_partition(&store, 0, &fixture).await;
-        write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
-        let index = InvertedIndex::load(store, None, &cache).await.unwrap();
-        if matches!(residency, Residency::Roomy) {
-            index.partitions[0]
-                .docs
-                .modern()
-                .unwrap()
-                .prewarm()
-                .await
-                .unwrap();
-            assert!(
-                index.has_resident_document_projections(),
-                "premise: resident addresses let the walk rank element ties by coordinate"
-            );
-        } else {
-            assert!(
-                !index.has_resident_document_projections(),
-                "premise: the walk starts without resident addresses, so it defers the tie and retries"
-            );
-        }
-
-        let widest = search_alpha_documents(&index, LIMITS[0]).await;
-        assert_eq!(
-            widest,
-            expected[..LIMITS[0]],
-            "{residency:?}: top-{} must be the {} lowest `doc_index` elements of row {ROW}",
-            LIMITS[0],
-            LIMITS[0]
-        );
-        for &limit in &LIMITS[1..] {
-            let found = search_alpha_documents(&index, limit).await;
-            assert_eq!(
-                found,
-                expected[..limit],
-                "{residency:?}: top-{limit} must be the {limit} lowest `doc_index` elements of row {ROW}"
-            );
-            assert_eq!(
-                found,
-                widest[..limit],
-                "{residency:?}: top-{limit} must be an ordered prefix of top-{}",
-                LIMITS[0]
-            );
-        }
-    }
-}
-
-/// A `List<List<String>>` row: its elements share rank 0, so rank 1 decides, and
-/// the key packs both ranks into one value.
-#[tokio::test]
-async fn test_fts_topk_tied_nested_list_elements_resolve_by_the_second_doc_index() {
-    const ROW: u64 = 100;
-    const ELEMENTS: u32 = 135;
-    const LIMITS: &[usize] = &[5, 2, 1];
-
-    assert!(
-        ELEMENTS as usize > LIMITS[0] + SCORE_FLOOR_BUFFER,
-        "premise: row {ROW} must hold more elements than the band cap at limit {}, got {ELEMENTS}",
-        LIMITS[0]
-    );
-
-    // A key holding rank 0 alone ranks all 135 elements equal.
-    let fixture = (0..ELEMENTS)
-        .rev()
-        .map(|doc_index| (ROW, [0, doc_index]))
-        .collect::<Vec<_>>();
-    let expected = (0..ELEMENTS)
-        .map(|doc_index| (ROW, vec![0, doc_index]))
-        .collect::<Vec<_>>();
-
-    let tmpdir = TempObjDir::default();
-    let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
-        tmpdir.clone(),
-        Arc::new(LanceCache::no_cache()),
-    ));
-    build_tied_nested_element_partition(&store, 0, &fixture).await;
-    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
-    let cache = LanceCache::with_capacity(64 * 1024 * 1024);
-    let index = InvertedIndex::load(store, None, &cache).await.unwrap();
-    index.partitions[0]
-        .docs
-        .modern()
-        .unwrap()
-        .prewarm()
-        .await
-        .unwrap();
-    assert!(
-        index.has_resident_document_projections(),
-        "premise: resident addresses let the walk rank element ties by coordinate"
-    );
-
-    let widest = search_alpha_documents(&index, LIMITS[0]).await;
-    assert_eq!(
-        widest,
-        expected[..LIMITS[0]],
-        "top-{} must be the {} lowest (`doc_index_0`, `doc_index_1`) elements of row {ROW}",
-        LIMITS[0],
-        LIMITS[0]
-    );
-    for &limit in &LIMITS[1..] {
-        let found = search_alpha_documents(&index, limit).await;
-        assert_eq!(
-            found,
-            expected[..limit],
-            "top-{limit} must be the {limit} lowest (`doc_index_0`, `doc_index_1`) elements of row {ROW}"
-        );
-        assert_eq!(
-            found,
-            widest[..limit],
-            "top-{limit} must be an ordered prefix of top-{}",
-            LIMITS[0]
-        );
-    }
-}
-
-/// One row of a rank-`RANK` partition holds more elements than the band cap, and
-/// its last coordinate runs opposite to DocId order. The earlier ranks are
-/// constant.
-async fn assert_tied_deep_element_top_k_is_an_ordered_prefix<const RANK: usize>(limits: &[usize]) {
-    const ROW: u64 = 100;
-    const ELEMENTS: u32 = 135;
-
-    assert!(
-        ELEMENTS as usize > limits[0] + SCORE_FLOOR_BUFFER,
-        "premise: row {ROW} must hold more elements than the band cap at limit {}, got {ELEMENTS}",
-        limits[0]
     );
 
     let coordinates = |doc_index: u32| {
-        let mut path = [0; RANK];
-        path[RANK - 1] = doc_index;
+        let mut path = vec![0; rank];
+        path[rank - 1] = doc_index;
         path
     };
     let fixture = (0..ELEMENTS)
@@ -643,86 +531,25 @@ async fn assert_tied_deep_element_top_k_is_an_ordered_prefix<const RANK: usize>(
         .map(|doc_index| (ROW, coordinates(doc_index)))
         .collect::<Vec<_>>();
     let expected = (0..ELEMENTS)
-        .map(|doc_index| (ROW, coordinates(doc_index).to_vec()))
+        .map(|doc_index| (ROW, coordinates(doc_index)))
         .collect::<Vec<_>>();
 
-    let tmpdir = TempObjDir::default();
-    let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
-        tmpdir.clone(),
-        Arc::new(LanceCache::no_cache()),
-    ));
-    build_tied_element_partition_of_rank(&store, 0, &fixture).await;
-    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
-    let cache = LanceCache::with_capacity(64 * 1024 * 1024);
-    let index = InvertedIndex::load(store, None, &cache).await.unwrap();
-    index.partitions[0]
-        .docs
-        .modern()
-        .unwrap()
-        .prewarm()
-        .await
-        .unwrap();
-    assert!(
-        index.has_resident_document_projections(),
-        "premise: resident addresses let the walk rank element ties by coordinate"
-    );
+    let (index, _cache, _tmpdir) =
+        load_single_partition_element_index(rank, &fixture, prewarm).await;
+    assert_eq!(index.has_resident_document_projections(), prewarm);
 
-    let widest = search_alpha_documents(&index, limits[0]).await;
+    let widest = search_alpha_documents(&index, LIMITS[0]).await;
     assert_eq!(
         widest,
-        expected[..limits[0]],
-        "top-{} must be the {} lowest element coordinates of row {ROW}",
-        limits[0],
-        limits[0]
+        expected[..LIMITS[0]],
+        "rank {rank} (prewarm={prewarm}): top-{} must be the lowest coordinates",
+        LIMITS[0]
     );
-    for &limit in &limits[1..] {
+    for &limit in &LIMITS[1..] {
         let found = search_alpha_documents(&index, limit).await;
-        assert_eq!(
-            found,
-            expected[..limit],
-            "top-{limit} must be the {limit} lowest element coordinates of row {ROW}"
-        );
-        assert_eq!(
-            found,
-            widest[..limit],
-            "top-{limit} must be an ordered prefix of top-{}",
-            limits[0]
-        );
+        assert_eq!(found, expected[..limit]);
+        assert_eq!(found, widest[..limit]);
     }
-}
-
-#[tokio::test]
-async fn test_fts_topk_tied_rank_three_list_elements_resolve_by_the_third_doc_index() {
-    // A `List<List<List<String>>>` row: its elements share ranks 0-1, so the first
-    // packed key ranks all 135 equal and ranking needs rank 2.
-    assert_tied_deep_element_top_k_is_an_ordered_prefix::<3>(&[5, 2, 1]).await;
-}
-
-#[tokio::test]
-async fn test_fts_topk_tied_rank_four_list_elements_resolve_by_the_fourth_doc_index() {
-    // A `List<List<List<List<String>>>>` row: its elements share ranks 0-2, so only
-    // rank 3, the second rank of the second packed key, separates them.
-    assert_tied_deep_element_top_k_is_an_ordered_prefix::<4>(&[5, 2, 1]).await;
-}
-
-#[tokio::test]
-async fn test_fts_topk_tied_rank_five_list_elements_resolve_by_the_fifth_doc_index() {
-    // Five-deep `List`: ranks 0-3 are constant, rank 4 separates the elements.
-    assert_tied_deep_element_top_k_is_an_ordered_prefix::<5>(&[5, 2, 1]).await;
-}
-
-#[tokio::test]
-async fn test_fts_topk_tied_rank_six_list_elements_resolve_by_the_sixth_doc_index() {
-    // Two ranks past the packed key: the exact comparison must carry past the first
-    // rank it does not cover.
-    assert_tied_deep_element_top_k_is_an_ordered_prefix::<6>(&[5, 2, 1]).await;
-}
-
-#[tokio::test]
-async fn test_fts_topk_tied_rank_nine_list_elements_resolve_by_the_ninth_doc_index() {
-    // Pins exactness past the packed key's depth.
-    assert_tied_deep_element_top_k_is_an_ordered_prefix::<9>(&[5, 2, 1]).await;
 }
 
 #[tokio::test]
@@ -962,12 +789,13 @@ async fn search_alpha_with_boost(
     score_boost: f32,
 ) -> Vec<(u64, f32)> {
     let documents = index
-        .bm25_search_documents_with_boost(
+        .bm25_search_documents_impl(
             Arc::new(Tokens::new(vec!["alpha".to_owned()], DocType::Text)),
             Arc::new(params),
             Operator::Or,
             Arc::new(NoFilter),
             Arc::new(NoOpMetricsCollector),
+            None,
             None,
             score_boost,
         )

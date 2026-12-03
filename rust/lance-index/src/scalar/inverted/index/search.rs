@@ -559,35 +559,8 @@ impl InvertedIndex {
         .await
     }
 
-    /// Search logical FTS documents with a non-negative query boost applied
-    /// before top-k ranking.
-    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub async fn bm25_search_documents_with_boost(
-        &self,
-        tokens: Arc<Tokens>,
-        params: Arc<FtsSearchParams>,
-        operator: Operator,
-        prefilter: Arc<dyn PreFilter>,
-        metrics: Arc<dyn MetricsCollector>,
-        base_scorer: Option<&MemBM25Scorer>,
-        score_boost: f32,
-    ) -> Result<Vec<ScoredDoc>> {
-        self.bm25_search_documents_impl(
-            tokens,
-            params,
-            operator,
-            prefilter,
-            metrics,
-            base_scorer,
-            None,
-            score_boost,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn bm25_search_documents_impl(
+    pub(super) async fn bm25_search_documents_impl(
         &self,
         tokens: Arc<Tokens>,
         params: Arc<FtsSearchParams>,
@@ -697,31 +670,6 @@ impl InvertedIndex {
     }
 
     /// Search logical FTS documents with a prepared vocabulary/scorer pair and
-    /// a non-negative query boost applied before top-k ranking.
-    #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub async fn bm25_search_prepared_documents_with_boost(
-        &self,
-        prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
-        params: Arc<FtsSearchParams>,
-        operator: Operator,
-        prefilter: Arc<dyn PreFilter>,
-        metrics: Arc<dyn MetricsCollector>,
-        score_boost: f32,
-    ) -> Result<Vec<ScoredDoc>> {
-        self.bm25_search_prepared_documents_impl(
-            prepared,
-            params,
-            operator,
-            prefilter,
-            metrics,
-            None,
-            score_boost,
-        )
-        .await
-    }
-
-    /// Search logical FTS documents with a prepared vocabulary/scorer pair and
     /// an exclusive initial raw-score floor.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
@@ -734,42 +682,44 @@ impl InvertedIndex {
         metrics: Arc<dyn MetricsCollector>,
         initial_score_floor: f32,
     ) -> Result<Vec<ScoredDoc>> {
-        self.bm25_search_prepared_documents_with_score_floor_and_boost(
+        self.bm25_search_prepared_documents_with_boost(
             prepared,
             params,
             operator,
             prefilter,
             metrics,
-            initial_score_floor,
+            Some(initial_score_floor),
             1.0,
         )
         .await
     }
 
-    /// Search logical FTS documents with a prepared vocabulary/scorer pair,
-    /// an exclusive initial boosted-score floor, and a non-negative query boost
-    /// applied before top-k ranking.
+    /// Search logical FTS documents with a prepared vocabulary/scorer pair, an
+    /// optional exclusive initial boosted-score floor, and a non-negative query
+    /// boost applied before top-k ranking.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub async fn bm25_search_prepared_documents_with_score_floor_and_boost(
+    pub async fn bm25_search_prepared_documents_with_boost(
         &self,
         prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
         params: Arc<FtsSearchParams>,
         operator: Operator,
         prefilter: Arc<dyn PreFilter>,
         metrics: Arc<dyn MetricsCollector>,
-        initial_score_floor: f32,
+        initial_score_floor: Option<f32>,
         score_boost: f32,
     ) -> Result<Vec<ScoredDoc>> {
-        if self.is_legacy() {
-            return Err(Error::invalid_input(
-                "an initial Match WAND score floor requires a modern FTS index",
-            ));
-        }
-        if !initial_score_floor.is_finite() {
-            return Err(Error::invalid_input(format!(
-                "initial Match WAND score floor must be finite, got {initial_score_floor}"
-            )));
+        if let Some(floor) = initial_score_floor {
+            if self.is_legacy() {
+                return Err(Error::invalid_input(
+                    "an initial Match WAND score floor requires a modern FTS index",
+                ));
+            }
+            if !floor.is_finite() {
+                return Err(Error::invalid_input(format!(
+                    "initial Match WAND score floor must be finite, got {floor}"
+                )));
+            }
         }
         self.bm25_search_prepared_documents_impl(
             prepared,
@@ -777,7 +727,7 @@ impl InvertedIndex {
             operator,
             prefilter,
             metrics,
-            Some(initial_score_floor),
+            initial_score_floor,
             score_boost,
         )
         .await

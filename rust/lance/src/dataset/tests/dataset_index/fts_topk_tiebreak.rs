@@ -32,6 +32,28 @@ fn assert_tied_scores<T>(hits: &[T], score: impl Fn(&T) -> f32) {
     );
 }
 
+async fn fts_page_hits(
+    dataset: &Dataset,
+    query: FtsQuery,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Vec<(u64, f32)> {
+    let mut scan = dataset.scan();
+    scan.with_row_id()
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap()
+        .limit(limit, offset)
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+    let scores = batch[SCORE_COL].as_primitive::<Float32Type>().values();
+    row_ids
+        .iter()
+        .copied()
+        .zip(scores.iter().copied())
+        .collect()
+}
+
 #[tokio::test]
 async fn test_match_query_tie_is_a_stable_prefix_across_limits() {
     // A match query has no compound scorer, so the top-k comes from the WAND
@@ -61,14 +83,17 @@ async fn test_match_query_tie_is_a_stable_prefix_across_limits() {
     const PAGE: usize = 50;
     let mut paged: Vec<u64> = Vec::new();
     for offset in (0..200).step_by(PAGE) {
-        let mut scan = dataset.scan();
-        scan.with_row_id()
-            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
-            .unwrap()
-            .limit(Some(PAGE as i64), Some(offset as i64))
-            .unwrap();
-        let batch = scan.try_into_batch().await.unwrap();
-        paged.extend(batch[ROW_ID].as_primitive::<UInt64Type>().values().iter());
+        paged.extend(
+            fts_page_hits(
+                &dataset,
+                query.clone(),
+                Some(PAGE as i64),
+                Some(offset as i64),
+            )
+            .await
+            .into_iter()
+            .map(|(row_id, _)| row_id),
+        );
     }
     assert_eq!(
         paged,
@@ -124,65 +149,8 @@ async fn test_match_query_tie_is_a_stable_prefix_with_unindexed_rows() {
     assert_compound_fts_top_k(&dataset, query.clone(), &[1, 4, 17, 30]).await;
 }
 
-#[tokio::test]
-async fn test_match_query_zero_score_tie_is_a_stable_prefix_when_all_rows_are_indexed() {
-    // With every row indexed the indexed leaf is the whole plan, so its order is
-    // the index collector's order over pre-boost scores. A zero boost makes the
-    // final scores equal, so the plan has to order the kept rows by row_id.
-    let batch =
-        arrow_array::record_batch!(("text", Utf8, vec!["common filler filler filler", "common"]))
-            .unwrap();
-    let schema = batch.schema();
-    let mut dataset = Dataset::write(
-        RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema),
-        "memory://",
-        None,
-    )
-    .await
-    .unwrap();
-    create_fragmented_fts_index(&mut dataset, "text", false).await;
-
-    let row_ids = |hits: &[(u64, f32)]| hits.iter().map(|(row_id, _)| *row_id).collect::<Vec<_>>();
-    let query = compound_match_query("common", "text", 0.0);
-
-    let top_two = compound_fts_results(&dataset, query.clone(), Some(2)).await;
-    assert_tied_scores(&top_two, |(_, score)| *score);
-    assert_eq!(row_ids(&top_two), vec![0, 1]);
-
-    let top_one = compound_fts_results(&dataset, query.clone(), Some(1)).await;
-    assert_eq!(
-        top_one,
-        top_two[..1],
-        "top-1 must be the first hit of top-2"
-    );
-
-    let mut paged = Vec::new();
-    for offset in 0..2 {
-        let mut scan = dataset.scan();
-        scan.with_row_id()
-            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
-            .unwrap()
-            .limit(Some(1), Some(offset))
-            .unwrap();
-        let batch = scan.try_into_batch().await.unwrap();
-        paged.extend(
-            batch[ROW_ID]
-                .as_primitive::<UInt64Type>()
-                .values()
-                .iter()
-                .copied(),
-        );
-    }
-    assert_eq!(
-        paged,
-        vec![0, 1],
-        "pages of one row tile the ordered result"
-    );
-}
-
-/// An offset with no limit gives the leaves no candidate budget, so the plan has
-/// to order the source before `GlobalLimitExec` skips into it. A zero boost puts
-/// the leaf order and the final order apart, and the pages then overlap.
+/// Indexed-only paging with both `limit + offset` and `offset` alone: every page
+/// must tile the ordered result, including at `boost = 0.0`.
 #[rstest]
 #[case::zero_boost(0.0)]
 #[case::unit_boost(1.0)]
@@ -212,27 +180,30 @@ async fn test_match_query_offset_only_pages_tile_an_ordered_result(#[case] boost
                 .collect::<Vec<_>>(),
             vec![0, 1]
         );
+        let top_one = compound_fts_results(&dataset, query.clone(), Some(1)).await;
+        assert_eq!(
+            top_one,
+            ordered[..1],
+            "top-1 must be the first hit of top-2"
+        );
     }
 
+    let mut paged = Vec::new();
     for offset in 0..2 {
-        let mut scan = dataset.scan();
-        scan.with_row_id()
-            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
-            .unwrap()
-            .limit(None, Some(offset))
-            .unwrap();
-        let batch = scan.try_into_batch().await.unwrap();
-        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
-        let scores = batch[SCORE_COL].as_primitive::<Float32Type>().values();
-        let page = (0..batch.num_rows())
-            .map(|row| (row_ids[row], scores[row]))
-            .collect::<Vec<_>>();
+        let single = fts_page_hits(&dataset, query.clone(), Some(1), Some(offset)).await;
+        paged.extend(single);
+        let tail = fts_page_hits(&dataset, query.clone(), None, Some(offset)).await;
         assert_eq!(
-            scored_row_bits(&page),
+            scored_row_bits(&tail),
             scored_row_bits(&ordered[offset as usize..]),
             "the page from offset {offset} must be the tail of the ordered result"
         );
     }
+    assert_eq!(
+        scored_row_bits(&paged),
+        scored_row_bits(&ordered),
+        "pages of one row must tile the ordered result"
+    );
 }
 
 #[rstest]
@@ -296,48 +267,27 @@ async fn test_match_query_zero_score_tie_is_a_stable_prefix_with_an_unindexed_ro
 
     let mut paged = Vec::new();
     for offset in 0..3 {
-        let mut scan = dataset.scan();
-        scan.with_row_id()
-            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
-            .unwrap()
-            .limit(Some(1), Some(offset))
-            .unwrap();
-        let batch = scan.try_into_batch().await.unwrap();
         paged.extend(
-            batch[ROW_ID]
-                .as_primitive::<UInt64Type>()
-                .values()
-                .iter()
-                .copied(),
+            fts_page_hits(&dataset, query.clone(), Some(1), Some(offset))
+                .await
+                .into_iter()
+                .map(|(row_id, _)| row_id),
+        );
+        let tail: Vec<u64> = fts_page_hits(&dataset, query.clone(), None, Some(offset))
+            .await
+            .into_iter()
+            .map(|(row_id, _)| row_id)
+            .collect();
+        assert_eq!(
+            tail,
+            expected[offset as usize..],
+            "the page from offset {offset} must be the tail of the ordered result"
         );
     }
     assert_eq!(
         paged, expected,
         "pages of one row must tile the ordered result"
     );
-
-    // The same dataset with an offset and no fetch: each page is the tail of the
-    // ordered result from its offset.
-    for offset in 0..3 {
-        let mut scan = dataset.scan();
-        scan.with_row_id()
-            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
-            .unwrap()
-            .limit(None, Some(offset))
-            .unwrap();
-        let batch = scan.try_into_batch().await.unwrap();
-        let page = batch[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            page,
-            expected[offset as usize..],
-            "the page from offset {offset} must be the tail of the ordered result"
-        );
-    }
 }
 
 /// A boost of 0.0 scores every hit alike, and the tie order picks the page. Each

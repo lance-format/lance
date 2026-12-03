@@ -54,10 +54,10 @@ pub use posting::PostingIterator;
 pub(super) use posting::{GroupedTermScorer, validate_modern_posting_doc_ids};
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
-pub(super) use collector::{
-    SCORE_FLOOR_BUFFER, apply_score_boost, exclusive_raw_score_floor, strict_raw_score_floor,
-};
+pub(super) use collector::{SCORE_FLOOR_BUFFER, strict_raw_score_floor};
 use collector::{TieOrdering, TopKCollector};
+#[doc(hidden)]
+pub use collector::{apply_score_boost, exclusive_raw_score_floor};
 
 const TERMINATED_DOC_ID: u64 = u64::MAX;
 

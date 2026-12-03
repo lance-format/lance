@@ -5220,24 +5220,11 @@ impl TopK {
         if self.boost == 1.0 {
             return kth;
         }
-        if !self.boost.is_finite() || self.boost <= 0.0 || kth.is_nan() || kth <= 0.0 {
-            return f32::NEG_INFINITY;
-        }
-        let mut lo = 0_u32;
-        let mut hi = f32::MAX.to_bits();
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            let raw = f32::from_bits(mid);
-            if raw * self.boost < kth {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        if lo == 0 {
+        let floor = lance_index::scalar::inverted::exclusive_raw_score_floor(kth, self.boost);
+        if floor == 0.0 {
             f32::NEG_INFINITY
         } else {
-            f32::from_bits(lo)
+            floor
         }
     }
 
@@ -5247,13 +5234,7 @@ impl TopK {
         if key.row_position > self.max_visible {
             return;
         }
-        let score = if self.boost == 1.0 {
-            score
-        } else if self.boost == 0.0 {
-            if score.is_nan() { f32::NAN } else { 0.0 }
-        } else {
-            score * self.boost
-        };
+        let score = lance_index::scalar::inverted::apply_score_boost(score, self.boost);
         let entry = ScoredEntry { score, key };
         if self.heap.len() < self.k {
             self.heap.push(Reverse(entry));
@@ -7834,19 +7815,6 @@ mod tests {
             .collect()
     }
 
-    #[rstest]
-    #[case::limit_1(1, &[2u64])]
-    #[case::limit_2(2, &[2, 0])]
-    #[case::limit_3(3, &[2, 0, 1])]
-    fn test_top_k_of_a_tied_band_keeps_the_best_key(
-        #[case] limit: usize,
-        #[case] expected: &[u64],
-    ) {
-        let index = tied_band_index();
-        let rows = tied_band_rows(&index, Some(limit));
-        assert_eq!(rows, expected, "limit={limit}");
-    }
-
     /// The unbounded result is the reference order, and every bounded result
     /// must be an ordered prefix of it.
     #[test]
@@ -8811,24 +8779,31 @@ mod tests {
         .unwrap();
         index.insert(&batch, 0).unwrap();
 
-        let entries = index.search_with_options(
-            &FtsQueryExpr::match_query_with_operator("getUserName", Operator::And),
-            SearchOptions::new().with_limit(2).with_tail_skip(false),
-        );
-        assert_eq!(entries.len(), 2, "the limit cuts the tied hits");
-        let top = entries[0].score;
-        assert!(
-            entries.iter().all(|entry| (entry.score - top).abs() < 1e-6),
-            "premise: identical documents tie on score"
-        );
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.row_position)
-                .collect::<Vec<_>>(),
-            vec![0, 1],
-            "the grouped-AND truncate must keep the lowest row positions"
-        );
+        for boost in [1.0_f32, 0.0_f32] {
+            let entries = index.search_with_options(
+                &FtsQueryExpr::Match {
+                    column: None,
+                    query: "getUserName".to_string(),
+                    operator: Operator::And,
+                    boost,
+                },
+                SearchOptions::new().with_limit(2).with_tail_skip(false),
+            );
+            assert_eq!(entries.len(), 2, "the limit cuts the tied hits");
+            let top = entries[0].score;
+            assert!(
+                entries.iter().all(|entry| (entry.score - top).abs() < 1e-6),
+                "premise: identical documents tie on score"
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|entry| entry.row_position)
+                    .collect::<Vec<_>>(),
+                vec![0, 1],
+                "grouped-AND truncate (boost={boost}) must keep the lowest row positions"
+            );
+        }
     }
 
     #[test]

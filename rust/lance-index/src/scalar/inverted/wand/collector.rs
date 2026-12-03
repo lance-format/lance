@@ -26,8 +26,9 @@ pub(in crate::scalar::inverted) const SCORE_FLOOR_BUFFER: usize = 128;
 /// Apply a non-negative query boost to a raw BM25 score.
 ///
 /// A zero boost maps every non-NaN score to `0.0` (avoiding `inf * 0.0 = NaN`).
+#[doc(hidden)]
 #[inline]
-pub(in crate::scalar::inverted) fn apply_score_boost(raw_score: f32, boost: f32) -> f32 {
+pub fn apply_score_boost(raw_score: f32, boost: f32) -> f32 {
     if boost == 1.0 {
         raw_score
     } else if boost == 0.0 {
@@ -37,36 +38,39 @@ pub(in crate::scalar::inverted) fn apply_score_boost(raw_score: f32, boost: f32)
     }
 }
 
-/// Greatest finite non-negative raw score whose boosted score stays strictly
-/// below `scaled_score_floor`.
-///
-/// Used as an exclusive raw-space WAND threshold when ties at
-/// `scaled_score_floor` must survive pruning. Returns `0.0` when pruning must
-/// be disabled (zero/negative/NaN floor or non-positive boost).
-pub(in crate::scalar::inverted) fn exclusive_raw_score_floor(
-    scaled_score_floor: f32,
+/// Greatest finite non-negative raw score whose boosted score satisfies
+/// `raw * boost <= scaled_floor` (when `inclusive`) or `< scaled_floor` (otherwise).
+pub(in crate::scalar::inverted) fn raw_score_floor(
+    scaled_floor: f32,
     boost: f32,
+    inclusive: bool,
 ) -> f32 {
-    if !boost.is_finite()
-        || boost <= 0.0
-        || scaled_score_floor.is_nan()
-        || scaled_score_floor <= 0.0
-    {
+    if !boost.is_finite() || boost <= 0.0 || scaled_floor.is_nan() || scaled_floor <= 0.0 {
         return 0.0;
     }
+    if inclusive && scaled_floor.is_infinite() {
+        return f32::MAX;
+    }
     if boost == 1.0 {
-        return if scaled_score_floor.is_infinite() {
+        return if inclusive {
+            scaled_floor
+        } else if scaled_floor.is_infinite() {
             f32::MAX
         } else {
-            super::admit_ties_floor(scaled_score_floor)
+            super::admit_ties_floor(scaled_floor)
         };
     }
     let mut lo = 0_u32;
     let mut hi = f32::MAX.to_bits();
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        let raw = f32::from_bits(mid);
-        if raw * boost < scaled_score_floor {
+        let scaled = f32::from_bits(mid) * boost;
+        let ok = if inclusive {
+            scaled <= scaled_floor
+        } else {
+            scaled < scaled_floor
+        };
+        if ok {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -75,42 +79,21 @@ pub(in crate::scalar::inverted) fn exclusive_raw_score_floor(
     f32::from_bits(lo)
 }
 
+/// Greatest finite non-negative raw score whose boosted score stays strictly
+/// below `scaled_score_floor` (ties at `scaled_score_floor` survive pruning).
+#[doc(hidden)]
+pub fn exclusive_raw_score_floor(scaled_score_floor: f32, boost: f32) -> f32 {
+    raw_score_floor(scaled_score_floor, boost, false)
+}
+
 /// Greatest finite non-negative raw score whose boosted score is at most
-/// `scaled_score_floor`.
-///
-/// Used as a strict exclusive raw-space WAND threshold when ascending row
-/// addresses prove that later ties at `scaled_score_floor` cannot win.
+/// `scaled_score_floor` (strict pruning when ascending addresses settle ties).
 pub(in crate::scalar::inverted) fn strict_raw_score_floor(
     scaled_score_floor: f32,
     boost: f32,
 ) -> f32 {
-    if !boost.is_finite()
-        || boost <= 0.0
-        || scaled_score_floor.is_nan()
-        || scaled_score_floor <= 0.0
-    {
-        return 0.0;
-    }
-    if scaled_score_floor.is_infinite() {
-        return f32::MAX;
-    }
-    if boost == 1.0 {
-        return scaled_score_floor;
-    }
-    let mut lo = 0_u32;
-    let mut hi = f32::MAX.to_bits();
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let raw = f32::from_bits(mid);
-        if raw * boost <= scaled_score_floor {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    f32::from_bits(lo)
+    raw_score_floor(scaled_score_floor, boost, true)
 }
-
 /// The part of the result order below the score that a walk can rank: the row
 /// address, then the element coordinate that separates one row's elements.
 /// `coordinate` is `None` where the walk has no element coordinates; a
@@ -121,15 +104,6 @@ pub(in crate::scalar::inverted) fn strict_raw_score_floor(
 pub(in crate::scalar::inverted) struct TieOrder {
     pub(in crate::scalar::inverted) address: u64,
     pub(in crate::scalar::inverted) coordinate: Option<ElementCoordinateKey>,
-}
-
-/// The fixed-size part of the order below the score, greatest first: score, row
-/// address, and the element ranks a packed key covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct TopKRankKey {
-    score: OrderedFloat,
-    order_key: Reverse<u64>,
-    coordinate: Option<Reverse<ElementCoordinateKey>>,
 }
 
 /// Frequency slot of a candidate that has not been admitted to the heap.
@@ -149,14 +123,6 @@ struct TopKEntry {
 }
 
 impl TopKEntry {
-    fn rank_key(&self) -> TopKRankKey {
-        TopKRankKey {
-            score: self.doc.score,
-            order_key: Reverse(self.order.address),
-            coordinate: self.order.coordinate.map(Reverse),
-        }
-    }
-
     /// Compare the ranks deeper than the packed key. DocIds are posting-local and
     /// entries of one partition share one handle. Reversed: the result order takes
     /// the lower `doc_index` first, the heap ranks the winner greatest.
@@ -176,10 +142,18 @@ impl TopKEntry {
         }
     }
 
-    /// Compare on the result order below the score: row address, then element path.
+    /// Compare on the result order: score, row address, then element path.
     fn cmp_result_order(&self, other: &Self) -> std::cmp::Ordering {
-        self.rank_key()
-            .cmp(&other.rank_key())
+        self.doc
+            .score
+            .cmp(&other.doc.score)
+            .then_with(|| other.order.address.cmp(&self.order.address))
+            .then_with(|| {
+                self.order
+                    .coordinate
+                    .map(Reverse)
+                    .cmp(&other.order.coordinate.map(Reverse))
+            })
             .then_with(|| self.cmp_deeper_ranks(other))
     }
 
@@ -566,14 +540,8 @@ impl TopKCollector {
             TieOrdering::ByRowAddress => self.band_truncated = true,
             // A deferred walk can be retried with addresses, so stop walking rather
             // than keep scoring a corpus that ties at the k-th score throughout.
-            TieOrdering::DeferredAddresses => self.abort_pass(),
+            TieOrdering::DeferredAddresses => self.aborted = true,
         }
-    }
-
-    /// Give up on this pass: the k-th-score band is full and this walk cannot rank
-    /// its members, so the rest of the walk only scores documents it discards.
-    fn abort_pass(&mut self) {
-        self.aborted = true;
     }
 
     /// Documents held for the final selection: the heap plus the retained band.

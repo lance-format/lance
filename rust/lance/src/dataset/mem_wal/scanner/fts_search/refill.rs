@@ -164,21 +164,24 @@ fn execute_refill_stream(
                 }
                 seen += batch.num_rows();
                 candidates.add(batch.num_rows());
-                for score in extract_batch_scores(&batch)? {
+                let batch_scores = extract_batch_scores(&batch)?;
+                for &score in &batch_scores {
                     if score.total_cmp(&min_seen_score) == std::cmp::Ordering::Less {
                         min_seen_score = score;
                     }
                 }
-                let batch = match &pk_filter {
+                let (batch, filtered_scores) = match &pk_filter {
                     Some((pk_columns, blocked)) => {
-                        filter_blocked_keys(batch, pk_columns, blocked).await?
+                        let batch = filter_blocked_keys(batch, pk_columns, blocked).await?;
+                        if batch.num_rows() == 0 {
+                            continue;
+                        }
+                        let scores = extract_batch_scores(&batch)?;
+                        (batch, scores)
                     }
-                    None => batch,
+                    None => (batch, batch_scores),
                 };
-                if batch.num_rows() == 0 {
-                    continue;
-                }
-                live_scores.extend(extract_batch_scores(&batch)?);
+                live_scores.extend(filtered_scores);
                 let held = reservation.new_empty();
                 held.try_grow(batch.get_array_memory_size())?;
                 pending.push((batch, held));
@@ -230,8 +233,7 @@ pub(super) struct FtsRefillExec {
     search: Arc<SourceSearch>,
     k: usize,
     initial_budget: usize,
-    pk_columns: Arc<[String]>,
-    blocked: Arc<[GenMembership]>,
+    pk_filter: Option<PkBlockFilter>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -242,8 +244,7 @@ impl FtsRefillExec {
         search: SourceSearch,
         k: usize,
         initial_budget: usize,
-        pk_columns: Vec<String>,
-        blocked: Vec<GenMembership>,
+        pk_filter: Option<(Vec<String>, Vec<GenMembership>)>,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(first.schema()),
@@ -256,17 +257,24 @@ impl FtsRefillExec {
             search: Arc::new(search),
             k,
             initial_budget,
-            pk_columns: pk_columns.into(),
-            blocked: blocked.into(),
+            pk_filter: pk_filter.map(|(pks, blocked)| (pks.into(), blocked.into())),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
+    fn exec_name(&self) -> &'static str {
+        if self.pk_filter.is_some() {
+            "FtsRefillExec"
+        } else {
+            "FtsTieCompleteExec"
         }
     }
 }
 
 impl fmt::Debug for FtsRefillExec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FtsRefillExec")
+        f.debug_struct(self.exec_name())
             .field("k", &self.k)
             .finish_non_exhaustive()
     }
@@ -274,13 +282,13 @@ impl fmt::Debug for FtsRefillExec {
 
 impl DisplayAs for FtsRefillExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "FtsRefillExec: k={}", self.k)
+        write!(f, "{}: k={}", self.exec_name(), self.k)
     }
 }
 
 impl ExecutionPlan for FtsRefillExec {
     fn name(&self) -> &str {
-        "FtsRefillExec"
+        self.exec_name()
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -303,7 +311,7 @@ impl ExecutionPlan for FtsRefillExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let [first] = children.try_into().map_err(|_| {
-            DataFusionError::Internal("FtsRefillExec requires one child".to_owned())
+            DataFusionError::Internal(format!("{} requires one child", self.exec_name()))
         })?;
         Ok(Arc::new(Self {
             first,
@@ -323,130 +331,18 @@ impl ExecutionPlan for FtsRefillExec {
     ) -> DFResult<SendableRecordBatchStream> {
         if partition != 0 {
             return Err(DataFusionError::Internal(format!(
-                "FtsRefillExec expected partition 0, got {partition}"
+                "{} expected partition 0, got {partition}",
+                self.exec_name()
             )));
         }
         execute_refill_stream(
-            "FtsRefillExec",
+            self.exec_name(),
             self.schema(),
             self.first.clone(),
             self.search.clone(),
             self.k,
             self.initial_budget,
-            Some((self.pk_columns.clone(), self.blocked.clone())),
-            self.metrics.clone(),
-            partition,
-            ctx,
-        )
-    }
-}
-
-/// Completes a bounded per-source FTS search when a score tie straddles `k`,
-/// so the outer merge's tie key (`pk`, `_doc_index`) sees every tied row.
-#[derive(Clone)]
-pub(super) struct FtsTieCompleteExec {
-    first: Arc<dyn ExecutionPlan>,
-    search: Arc<SourceSearch>,
-    k: usize,
-    initial_budget: usize,
-    properties: Arc<PlanProperties>,
-    metrics: ExecutionPlanMetricsSet,
-}
-
-impl FtsTieCompleteExec {
-    pub(super) fn new(
-        first: Arc<dyn ExecutionPlan>,
-        search: SourceSearch,
-        k: usize,
-        initial_budget: usize,
-    ) -> Self {
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(first.schema()),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        Self {
-            first,
-            search: Arc::new(search),
-            k,
-            initial_budget,
-            properties,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
-    }
-}
-
-impl fmt::Debug for FtsTieCompleteExec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FtsTieCompleteExec")
-            .field("k", &self.k)
-            .finish_non_exhaustive()
-    }
-}
-
-impl DisplayAs for FtsTieCompleteExec {
-    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "FtsTieCompleteExec: k={}", self.k)
-    }
-}
-
-impl ExecutionPlan for FtsTieCompleteExec {
-    fn name(&self) -> &str {
-        "FtsTieCompleteExec"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.first]
-    }
-
-    fn apply_expressions(
-        &self,
-        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
-    ) -> DFResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let [first] = children.try_into().map_err(|_| {
-            DataFusionError::Internal("FtsTieCompleteExec requires one child".to_owned())
-        })?;
-        Ok(Arc::new(Self {
-            first,
-            metrics: ExecutionPlanMetricsSet::new(),
-            ..self.as_ref().clone()
-        }))
-    }
-
-    fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        ctx: Arc<TaskContext>,
-    ) -> DFResult<SendableRecordBatchStream> {
-        if partition != 0 {
-            return Err(DataFusionError::Internal(format!(
-                "FtsTieCompleteExec expected partition 0, got {partition}"
-            )));
-        }
-        execute_refill_stream(
-            "FtsTieCompleteExec",
-            self.schema(),
-            self.first.clone(),
-            self.search.clone(),
-            self.k,
-            self.initial_budget,
-            None,
+            self.pk_filter.clone(),
             self.metrics.clone(),
             partition,
             ctx,

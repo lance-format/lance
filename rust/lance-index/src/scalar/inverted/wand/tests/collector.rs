@@ -14,34 +14,18 @@ use crate::scalar::inverted::documents::ElementCoordinateKey;
 // condition that selects each. `admit_ties_floor` keeps the pruning kernels from
 // dropping the band that the two retaining modes need.
 
-/// Collector for a walk whose row addresses are resident and strictly ascend with
-/// the DocId order the walk visits.
 fn ascending_address_collector(limit: usize) -> TopKCollector {
     TopKCollector::new(limit, limit, TieOrdering::AscendingRowAddresses, None, 1.0)
 }
 
-/// Collector for a walk whose row addresses are resident but whose DocId order
-/// does not follow them, or whose rows own several documents. No element
-/// coordinates are attached: the partition is row granularity, or its adapter
-/// loaded no coordinate columns.
 fn row_address_collector(limit: usize) -> TopKCollector {
     TopKCollector::new(limit, limit, TieOrdering::ByRowAddress, None, 1.0)
 }
 
-/// Collector for a walk with resident addresses, a DocId order that does not
-/// follow them, and a caller that scores every hit with a constant.
 fn constant_score_collector(limit: usize) -> TopKCollector {
     TopKCollector::new(limit, limit, TieOrdering::ByRowAddress, None, 0.0)
 }
 
-/// Collector for an address-ordered walk over a partition of `coordinate_rank`
-/// at most four: the packed key covers every rank and needs no columns.
-fn ranked_element_collector(limit: usize) -> TopKCollector {
-    TopKCollector::new(limit, limit, TieOrdering::ByRowAddress, None, 1.0)
-}
-
-/// Collector for an address-ordered walk whose element paths run past one packed
-/// key. Ties continue on `columns`, one resident column per rank.
 fn deep_element_collector(limit: usize, columns: Vec<UInt32Array>) -> TopKCollector {
     TopKCollector::new(
         limit,
@@ -52,7 +36,6 @@ fn deep_element_collector(limit: usize, columns: Vec<UInt32Array>) -> TopKCollec
     )
 }
 
-/// Collector for a walk that has no resident row addresses.
 fn deferred_address_collector(limit: usize) -> TopKCollector {
     TopKCollector::new(limit, limit, TieOrdering::DeferredAddresses, None, 1.0)
 }
@@ -493,115 +476,55 @@ fn test_top_k_collector_deferred_abort_survives_a_later_better_score() -> Result
     Ok(())
 }
 
-#[test]
-fn test_top_k_collector_ranks_the_elements_of_one_row_by_coordinate() -> Result<()> {
-    // The element coordinate is part of the rank key, so the elements of a row
-    // are totally ranked as the walk reaches them: nothing is retained and the
-    // band cap cannot fill.
-    const ROW: u64 = 100;
-    const LIMIT: usize = 2;
-    const ELEMENTS: u64 = (LIMIT + SCORE_FLOOR_BUFFER) as u64 + 50;
-
-    let mut collector = ranked_element_collector(LIMIT);
-    // The walk visits DocIds ascending while the coordinates descend, so the
-    // elements the result order picks arrive last.
-    for doc_id in 0..ELEMENTS {
-        insert_element_at_address(&mut collector, doc_id, ROW, ELEMENTS - 1 - doc_id, 1.0)?;
-    }
-
-    assert_eq!(
-        collector.tie_band_len(),
-        0,
-        "a total rank key has no unrankable tie to retain"
-    );
-    assert!(
-        !collector.band_truncated(),
-        "an empty band cannot reach its cap"
-    );
-    assert!(
-        !collector.aborted(),
-        "an address-ordered walk has nothing to retry"
-    );
-    assert_eq!(collector.buffered(), LIMIT);
-    // The winners carry coordinates 0 and 1, the last DocIds the walk reached.
-    assert_eq!(
-        collected_keys(collector)?,
-        vec![ELEMENTS - 2, ELEMENTS - 1],
-        "the exact top-{LIMIT} by `doc_index` must be returned"
-    );
+fn assert_exact_element_ranking(
+    collector: TopKCollector,
+    limit: usize,
+    expected: Vec<u64>,
+) -> Result<()> {
+    assert_eq!(collector.tie_band_len(), 0);
+    assert!(!collector.band_truncated());
+    assert!(!collector.aborted());
+    assert_eq!(collector.buffered(), limit);
+    assert_eq!(collected_keys(collector)?, expected);
     Ok(())
 }
 
 #[test]
-fn test_top_k_collector_ranks_elements_by_the_second_coordinate_rank() -> Result<()> {
-    // A nested list's elements share their first coordinate, so only the second
-    // rank separates them. A packed key holds both ranks, so the band stays empty.
-    // A key that ordered rank 1 first would take its winner from the group with the
-    // worse rank 0.
+fn test_top_k_collector_ranks_elements_past_band_cap() -> Result<()> {
     const ROW: u64 = 100;
     const LIMIT: usize = 2;
-    const GROUP: u64 = 90;
-    const ELEMENTS: u64 = GROUP * 2;
-    assert!(
-        ELEMENTS as usize > LIMIT + SCORE_FLOOR_BUFFER,
-        "premise: the elements must exceed the band cap, got {ELEMENTS} for limit {LIMIT}"
-    );
+    const ELEMENTS: u64 = (LIMIT + SCORE_FLOOR_BUFFER) as u64 + 50;
 
-    let mut collector = ranked_element_collector(LIMIT);
-    // The walk visits DocIds ascending. Inside each rank-0 group the rank-1
-    // coordinate descends, so a group's wanted elements arrive last.
+    // Rank 1: descending coordinates arrive last.
+    let mut collector = row_address_collector(LIMIT);
+    for doc_id in 0..ELEMENTS {
+        insert_element_at_address(&mut collector, doc_id, ROW, ELEMENTS - 1 - doc_id, 1.0)?;
+    }
+    assert_exact_element_ranking(collector, LIMIT, vec![ELEMENTS - 2, ELEMENTS - 1])?;
+
+    // Rank 2: packed (rank 0, rank 1) orders rank 0 before rank 1.
+    const GROUP: u64 = 90;
+    let mut collector = row_address_collector(LIMIT);
     for rank_0 in 0..2u32 {
         for element in 0..GROUP {
-            let document_key = rank_0 as u64 * GROUP + element;
             insert_element_at_address(
                 &mut collector,
-                document_key,
+                rank_0 as u64 * GROUP + element,
                 ROW,
                 pack_coordinate_ranks(rank_0, (GROUP - 1 - element) as u32),
                 1.0,
             )?;
         }
     }
+    assert_exact_element_ranking(collector, LIMIT, vec![GROUP - 2, GROUP - 1])?;
 
-    assert_eq!(
-        collector.tie_band_len(),
-        0,
-        "a total rank key has no unrankable tie to retain"
-    );
-    assert!(
-        !collector.band_truncated(),
-        "an empty band cannot reach its cap"
-    );
-    assert_eq!(collector.buffered(), LIMIT);
-    // The winners are (rank 0, rank 1) = (0, 1) and (0, 0): the last two DocIds of
-    // the first group.
-    assert_eq!(
-        collected_keys(collector)?,
-        vec![GROUP - 2, GROUP - 1],
-        "the exact top-{LIMIT} by rank 0 then rank 1 must be returned"
-    );
-    Ok(())
-}
-
-#[test]
-fn test_top_k_collector_ranks_elements_past_the_packed_coordinate_key() -> Result<()> {
-    // A `coordinate_rank` 6 partition: the packed key holds ranks 0-3, rank 4 is
-    // constant, rank 5 separates the elements. The walk visits DocIds ascending
-    // while rank 5 descends: a collector ranking on the posting DocId keeps the
-    // wrong elements and reports a truncated band.
-    const ROW: u64 = 100;
-    const LIMIT: usize = 2;
-    const ELEMENTS: u64 = (LIMIT + SCORE_FLOOR_BUFFER) as u64 + 50;
-    const RANK_COLUMNS: u64 = 6;
-    const DECIDING_RANK: u64 = 5;
-
-    // One resident column per rank, indexed by DocId.
-    let columns = (0..RANK_COLUMNS)
+    // Rank 6: ranks 0-3 packed and equal, rank 4 constant, rank 5 separates elements.
+    let columns = (0..6u64)
         .map(|rank| {
             UInt32Array::from(
                 (0..ELEMENTS)
                     .map(|doc_id| {
-                        if rank == DECIDING_RANK {
+                        if rank == 5 {
                             (ELEMENTS - 1 - doc_id) as u32
                         } else {
                             0
@@ -611,10 +534,8 @@ fn test_top_k_collector_ranks_elements_past_the_packed_coordinate_key() -> Resul
             )
         })
         .collect::<Vec<_>>();
-
     let mut collector = deep_element_collector(LIMIT, columns);
     for doc_id in 0..ELEMENTS {
-        // Every element shares the ranks the packed key covers, as the columns show.
         insert_element_at_full_path(
             &mut collector,
             doc_id,
@@ -624,24 +545,7 @@ fn test_top_k_collector_ranks_elements_past_the_packed_coordinate_key() -> Resul
             1.0,
         )?;
     }
-
-    assert_eq!(
-        collector.tie_band_len(),
-        0,
-        "the whole element path is compared, so no element tie is left unranked"
-    );
-    assert!(
-        !collector.band_truncated(),
-        "an exact element order leaves nothing to reach the band cap"
-    );
-    assert_eq!(collector.buffered(), LIMIT);
-    // The winners hold the lowest rank 5, the last DocIds the walk reached.
-    assert_eq!(
-        collected_keys(collector)?,
-        vec![ELEMENTS - 2, ELEMENTS - 1],
-        "the exact top-{LIMIT} by the whole `doc_index` path must be returned"
-    );
-    Ok(())
+    assert_exact_element_ranking(collector, LIMIT, vec![ELEMENTS - 2, ELEMENTS - 1])
 }
 
 #[test]
@@ -769,57 +673,34 @@ fn test_top_k_collector_recycles_slots_while_retaining_ties() -> Result<()> {
 
 #[test]
 fn test_top_k_collector_rejects_nan_scores() -> Result<()> {
-    let mut collector = row_address_collector(1);
-    assert!(insert_addressed(&mut collector, 1, 1.0)?);
-    assert!(!insert_addressed(&mut collector, 0, f32::NAN)?);
-    assert_eq!(collected_keys(collector)?, vec![1]);
+    let mut full = row_address_collector(1);
+    assert!(insert_addressed(&mut full, 1, 1.0)?);
+    assert!(!insert_addressed(&mut full, 0, f32::NAN)?);
+    assert_eq!(collected_keys(full)?, vec![1]);
+
+    let mut filling = row_address_collector(2);
+    assert!(!insert_addressed(&mut filling, 0, f32::NAN)?);
+    assert!(insert_addressed(&mut filling, 1, 1.0)?);
+    assert_eq!(collected_keys(filling)?, vec![1]);
     Ok(())
 }
 
 #[test]
-fn test_top_k_collector_rejects_nan_while_filling() -> Result<()> {
-    // NaN must not take a slot even before the heap is full, or it would rank
-    // above every real score in the final order.
-    let mut collector = row_address_collector(2);
-    assert!(!insert_addressed(&mut collector, 0, f32::NAN)?);
-    assert!(insert_addressed(&mut collector, 1, 1.0)?);
-    assert_eq!(collected_keys(collector)?, vec![1]);
-    Ok(())
-}
+fn test_top_k_collector_rejects_score() -> Result<()> {
+    // ByRowAddress admits k-th ties; AscendingRowAddresses refuses them.
+    let mut by_addr = row_address_collector(1);
+    assert!(!by_addr.rejects_score(1.0));
+    assert!(insert_addressed(&mut by_addr, 10, 1.0)?);
+    assert!(!by_addr.rejects_score(1.0));
+    assert!(!by_addr.rejects_score(2.0));
+    assert!(by_addr.rejects_score(0.5));
+    assert!(by_addr.rejects_score(f32::NAN));
 
-#[test]
-fn test_top_k_collector_rejects_score_admits_kth_ties() -> Result<()> {
-    // MaxScore drops what `rejects_score` refuses, so a k-th-score tie has to
-    // survive there whenever the collector still has to rank or retain it.
-    let mut collector = row_address_collector(1);
-    assert!(
-        !collector.rejects_score(1.0),
-        "an empty heap rejects nothing"
-    );
-    assert!(insert_addressed(&mut collector, 10, 1.0)?);
-    assert!(
-        !collector.rejects_score(1.0),
-        "a k-th-score tie may still win"
-    );
-    assert!(!collector.rejects_score(2.0));
-    assert!(collector.rejects_score(0.5));
-    assert!(collector.rejects_score(f32::NAN));
-    Ok(())
-}
-
-#[test]
-fn test_top_k_collector_rejects_score_refuses_kth_ties_when_addresses_ascend() -> Result<()> {
-    // The address-ascending walk reaches this candidate after the k-th entry, so
-    // its address lost the tie. Refusing it keeps the floor at the raw k-th score,
-    // which lets block-max pruning skip a whole block.
-    let mut collector = ascending_address_collector(1);
-    assert!(insert_addressed(&mut collector, 10, 1.0)?);
-    assert!(
-        collector.rejects_score(1.0),
-        "a k-th-score tie arriving later has the higher address"
-    );
-    assert!(!collector.rejects_score(1.1));
-    assert!(collector.rejects_score(0.5));
-    assert!(collector.rejects_score(f32::NAN));
+    let mut asc = ascending_address_collector(1);
+    assert!(insert_addressed(&mut asc, 10, 1.0)?);
+    assert!(asc.rejects_score(1.0));
+    assert!(!asc.rejects_score(1.1));
+    assert!(asc.rejects_score(0.5));
+    assert!(asc.rejects_score(f32::NAN));
     Ok(())
 }
