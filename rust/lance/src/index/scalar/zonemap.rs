@@ -36,7 +36,7 @@ use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
 pub(in crate::index) async fn requires_rebuild_from_metadata(
     dataset: &Dataset,
     reference: &IndexMetadata,
-    segments: &[IndexMetadata],
+    segments: &[&IndexMetadata],
 ) -> Result<bool> {
     if segments
         .iter()
@@ -51,7 +51,7 @@ pub(in crate::index) async fn requires_rebuild_from_metadata(
         return Ok(false);
     }
     let expected = stored_merge_parameters(dataset, reference).await?;
-    for segment in segments {
+    for &segment in segments {
         if segment.uuid != reference.uuid
             && stored_merge_parameters(dataset, segment).await? != expected
         {

@@ -825,9 +825,15 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             )?;
             continue;
         }
+        if segment_has_zonemap_details(last)
+            && zonemap_needs_unsplit(dataset, last, &segments, &unindexed, options).await?
+        {
+            plan_unsplit_index(&mut plan, dataset, &name, &segments, unindexed, options).await?;
+            continue;
+        }
         let (field_path, _) = index_field_path(dataset, last).await?;
-        if segment_has_vector_details(last) {
-            let Some(inputs) = plan_split_vector_index(
+        let inputs = if segment_has_vector_details(last) {
+            plan_split_vector_index(
                 dataset,
                 &name,
                 &field_path,
@@ -837,13 +843,8 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 named,
             )
             .await?
-            else {
-                continue;
-            };
-            pack_split_index(&mut plan, dataset, inputs, options).await?;
         } else {
-            plan_bounded_scalar_index(
-                &mut plan,
+            plan_split_scalar_index(
                 dataset,
                 &name,
                 &field_path,
@@ -852,8 +853,13 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 options,
                 named,
             )
-            .await?;
+            .await?
+        };
+        let Some(inputs) = inputs else { continue };
+        if inputs.fragments.is_empty() && inputs.absorbed.len() <= 1 {
+            continue;
         }
+        pack_split_index(&mut plan, dataset, inputs, options).await?;
     }
     Ok(Some(plan))
 }
@@ -1060,8 +1066,7 @@ async fn plan_split_vector_index(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn plan_bounded_scalar_index(
-    plan: &mut OptimizeIndicesPlan,
+async fn plan_split_scalar_index(
     dataset: &Dataset,
     name: &str,
     field_path: &str,
@@ -1069,20 +1074,19 @@ async fn plan_bounded_scalar_index(
     fragments: Vec<Fragment>,
     options: &OptimizeOptions,
     named: bool,
-) -> Result<()> {
+) -> Result<Option<SplitInputs>> {
     let last = *segments.last().expect("an index has at least one segment");
     let reference_index = dataset
         .open_scalar_index_for_maintenance(field_path, &last.uuid, &NoOpMetricsCollector)
         .await?;
     if reference_index.update_criteria().requires_old_data {
-        skip_unless_named(
+        return skip_unless_named(
             name,
             named,
             "the index can only be rebuilt from the whole column; optimize without \
              max_rows_per_task and max_rows_per_segment, which also rebuilds it in the \
              current format",
-        )?;
-        return Ok(());
+        );
     }
     let selected: Vec<IndexMetadata> = select_segments_to_merge(dataset, segments, options)
         .into_iter()
@@ -1090,7 +1094,7 @@ async fn plan_bounded_scalar_index(
         .collect();
     // The single-process merge removes a selected segment whose fragments are
     // all gone along with the rest; the split merge cannot absorb it.
-    let replaces: Vec<_> = selected
+    let dead = selected
         .iter()
         .filter(|segment| {
             segment
@@ -1101,29 +1105,42 @@ async fn plan_bounded_scalar_index(
         .collect();
     let absorbed = if segment_has_zonemap_details(last) {
         if fragments.is_empty() && selected.len() <= 1 {
-            return Ok(());
+            return Ok(None);
         }
         let live = live_maintenance_candidates(dataset, selected);
-        let candidates = unblocked_maintenance_candidates(dataset, name, live).await?;
-        if scalar::zonemap::requires_rebuild_from_metadata(dataset, last, &candidates).await? {
-            return plan_unsplit_index(plan, dataset, name, segments, fragments, options).await;
-        }
-        candidates
+        unblocked_maintenance_candidates(dataset, name, live).await?
     } else {
         absorbable(dataset, name, last, selected).await?
     };
-    pack_split_index(
-        plan,
-        dataset,
-        SplitInputs {
-            reference: last.clone(),
-            fragments,
-            absorbed,
-            replaces,
-        },
-        options,
-    )
-    .await
+    Ok(Some(SplitInputs {
+        reference: last.clone(),
+        fragments,
+        absorbed,
+        replaces: dead,
+    }))
+}
+
+/// Whether the ZoneMap segments that a split plan can absorb need a rebuild.
+async fn zonemap_needs_unsplit(
+    dataset: &Dataset,
+    reference: &IndexMetadata,
+    segments: &[&IndexMetadata],
+    unindexed: &[Fragment],
+    options: &OptimizeOptions,
+) -> Result<bool> {
+    let mut candidates = select_segments_to_merge(dataset, segments, options);
+    if unindexed.is_empty() && candidates.len() <= 1 {
+        return Ok(false);
+    }
+    candidates.retain(|segment| has_live_coverage(dataset, segment));
+    if candidates.is_empty()
+        || split_maintenance_blocker(dataset, candidates.iter().copied())
+            .await?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    scalar::zonemap::requires_rebuild_from_metadata(dataset, reference, &candidates).await
 }
 
 /// Whether a split build can merge the bloom filter segments it would absorb
@@ -1261,12 +1278,14 @@ fn live_maintenance_candidates(
     dataset: &Dataset,
     mut selected: Vec<IndexMetadata>,
 ) -> Vec<IndexMetadata> {
-    selected.retain(|segment| {
-        segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-            .is_some_and(|bitmap| !bitmap.is_empty())
-    });
+    selected.retain(|segment| has_live_coverage(dataset, segment));
     selected
+}
+
+fn has_live_coverage(dataset: &Dataset, segment: &IndexMetadata) -> bool {
+    segment
+        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .is_some_and(|bitmap| !bitmap.is_empty())
 }
 
 /// Drop the candidates a split merge cannot absorb. A segment with no live
@@ -1293,22 +1312,29 @@ async fn absorbable(
 }
 
 /// A base-backed segment or pending remap blocks the group from split maintenance.
+async fn split_maintenance_blocker<'a>(
+    dataset: &Dataset,
+    segments: impl Iterator<Item = &'a IndexMetadata> + Clone,
+) -> Result<Option<&'static str>> {
+    if segments.clone().any(|segment| segment.base_id.is_some()) {
+        return Ok(Some(
+            "a segment lives in the base dataset of a shallow clone",
+        ));
+    }
+    if let Some(frag_reuse_index) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+        && fragment_reuse_affects_segments(&frag_reuse_index, segments)
+    {
+        return Ok(Some("a segment has a pending compaction remap"));
+    }
+    Ok(None)
+}
+
 async fn unblocked_maintenance_candidates(
     dataset: &Dataset,
     name: &str,
     selected: Vec<IndexMetadata>,
 ) -> Result<Vec<IndexMetadata>> {
-    let reason = if selected.iter().any(|segment| segment.base_id.is_some()) {
-        Some("a segment lives in the base dataset of a shallow clone")
-    } else if let Some(frag_reuse_index) =
-        dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
-        && fragment_reuse_affects_segments(&frag_reuse_index, selected.iter())
-    {
-        Some("a segment has a pending compaction remap")
-    } else {
-        None
-    };
-    if let Some(reason) = reason {
+    if let Some(reason) = split_maintenance_blocker(dataset, selected.iter()).await? {
         log::warn!(
             "Index '{name}': appending new segments without merging existing ones because {reason}"
         );
@@ -1331,9 +1357,6 @@ async fn pack_split_index(
         absorbed,
         replaces,
     } = inputs;
-    if fragments.is_empty() && absorbed.len() <= 1 {
-        return Ok(());
-    }
     // A scalar segment absorbed to shed stale postings is rewritten even
     // alone, but only alongside new data, as the single-process optimize
     // does: the deletion files outlive the rewrite, so a segment too large to
