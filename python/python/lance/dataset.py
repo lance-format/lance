@@ -773,6 +773,10 @@ class LanceDataset(pa.dataset.Dataset):
              <https://lance.org/guide/read_and_write/#filter-push-down>`_
              for valid SQL expressions. Expression filter is applied to filtered scan,
              full text search and vector search.
+             PyArrow ``is_in``/``isin`` expressions with nulls in the value set
+             raise ``ValueError`` because serialization loses ``skip_nulls``.
+             Use a null-free value set combined with an explicit ``is_null()``
+             expression to match null rows.
 
             - VectorSearchQuery is a vector search that can only be applied to full
              text search. Example:
