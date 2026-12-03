@@ -93,7 +93,7 @@ pub struct TableState {
 
 pub struct CatchUpSnapshot {
     pub transaction: Arc<Transaction>,
-    /// Index sections from a coherent response that did not use conditional ranges.
+    /// Raw index metadata from this publication, if it has an index section.
     pub indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 

@@ -105,6 +105,8 @@ struct CatchUpTransaction {
     transaction: Arc<Transaction>,
     // The latest manifest can still be resident in the ordinary manifest cache.
     manifest: Option<Weak<Manifest>>,
+    // Follow the verified allocation, even if the index cache key is replaced.
+    indices: Option<Weak<Vec<IndexMetadata>>>,
 }
 
 impl DeepSizeOf for CatchUpTransaction {
@@ -113,13 +115,14 @@ impl DeepSizeOf for CatchUpTransaction {
     }
 }
 
-/// The caller must have bound the transaction and any manifest to `location`
-/// through a final-path write or a generation-checked read.
+/// The caller must have bound the transaction and any manifest and indices to
+/// `location` through a final-path write or a generation-checked read.
 pub(super) async fn cache_catch_up_transaction(
     dataset: &Table,
     location: &ManifestLocation,
     transaction: Arc<Transaction>,
     manifest: Option<&Arc<Manifest>>,
+    indices: Option<&Arc<Vec<IndexMetadata>>>,
 ) {
     if let Some(key) = CatchUpTransactionKey::new(dataset, location) {
         dataset
@@ -131,6 +134,7 @@ pub(super) async fn cache_catch_up_transaction(
                     store: key.store.clone(),
                     transaction,
                     manifest: manifest.map(Arc::downgrade),
+                    indices: indices.map(Arc::downgrade),
                 }),
             )
             .await;
@@ -141,6 +145,7 @@ enum TransactionInput {
     Cached {
         transaction: Arc<Transaction>,
         manifest: Option<Arc<Manifest>>,
+        indices: Option<Arc<Vec<IndexMetadata>>>,
     },
     Verified {
         sections: Box<ManifestSections>,
@@ -199,13 +204,21 @@ async fn load_transaction_input(
         } else {
             None
         };
-        if !is_latest || manifest.is_some() {
+        let indices = manifest
+            .as_ref()
+            .and_then(|_| cached.indices.as_ref().and_then(Weak::upgrade));
+        if !is_latest
+            || manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.index_section.is_none() || indices.is_some())
+        {
             if let Some(manifest) = &manifest {
                 ensure_can_read_manifest(manifest)?;
             }
             return Ok(TransactionInput::Cached {
                 transaction: cached.transaction.clone(),
                 manifest,
+                indices,
             });
         }
     }
@@ -262,6 +275,27 @@ async fn read_bound_transaction(
         .ok_or_else(|| missing_transaction(manifest.version))
 }
 
+async fn read_bound_indices(
+    sections: &mut ManifestSections,
+    reader: &dyn Reader,
+    is_latest: bool,
+) -> Result<Option<Arc<Vec<IndexMetadata>>>> {
+    if !is_latest {
+        return Ok(None);
+    }
+    if let Some(indices) = sections.indices.take() {
+        return Ok(Some(Arc::new(indices)));
+    }
+    let Some(position) = sections.manifest.index_section else {
+        return Ok(None);
+    };
+    let section = read_message(reader, position).await?;
+    Ok(Some(Arc::new(decode_index_metadata(
+        section,
+        &sections.manifest,
+    )?)))
+}
+
 async fn warm_transaction_cache(dataset: &Table, version: u64, transaction: &Arc<Transaction>) {
     let state = &dataset.state;
     if state.metadata_cache.capacity_bytes() == Some(0) {
@@ -296,13 +330,14 @@ async fn finish_transaction(
         TransactionInput::Cached {
             transaction,
             manifest,
+            indices,
         } => {
             let latest = manifest.map(|manifest| LatestSnapshot {
                 manifest,
                 location: location.clone(),
                 binding: Arc::new(CatchUpSnapshot {
                     transaction: transaction.clone(),
-                    indices: None,
+                    indices,
                 }),
             });
             return Ok((location.version, transaction, latest));
@@ -310,15 +345,23 @@ async fn finish_transaction(
         TransactionInput::Verified {
             mut sections,
             reader,
-        } => read_bound_transaction(dataset, location, &mut sections, reader.as_ref())
-            .await
-            .ok()
-            .map(|transaction| (*sections, transaction)),
+        } => {
+            let read = async {
+                let transaction =
+                    read_bound_transaction(dataset, location, &mut sections, reader.as_ref())
+                        .await?;
+                let indices = read_bound_indices(&mut sections, reader.as_ref(), is_latest).await?;
+                Ok::<_, Error>((sections, transaction, indices))
+            };
+            read.await.ok()
+        }
         TransactionInput::GenerationFallback => None,
     };
     let is_verified = verified.is_some();
-    let (sections, transaction, location, private_indices) = match verified {
-        Some((sections, transaction)) => (sections, transaction, Cow::Borrowed(location), None),
+    let (sections, transaction, location, indices) = match verified {
+        Some((sections, transaction, indices)) => {
+            (sections, transaction, Cow::Borrowed(location), indices)
+        }
         None => {
             // A later conditional range can fail even if the manifest tail
             // matched. Restart both reads from one coherent storage response.
@@ -329,39 +372,32 @@ async fn finish_transaction(
                 read_catch_up_manifest(dataset, &location, reader.as_ref(), is_latest).await?;
             let transaction =
                 read_bound_transaction(dataset, &location, &mut sections, reader.as_ref()).await?;
-            let indices = if is_latest {
-                let indices: Vec<IndexMetadata> = if let Some(indices) = sections.indices.take() {
-                    indices
-                } else if let Some(position) = sections.manifest.index_section {
-                    let section = read_message(reader.as_ref(), position).await?;
-                    decode_index_metadata(section, &sections.manifest)?
-                } else {
-                    Vec::new()
-                };
-                state
-                    .session
-                    .observe_index_metadata(&sections.manifest, &indices);
-                Some(Arc::new(indices))
-            } else {
-                None
-            };
-            (sections, transaction, Cow::Owned(location), indices)
+            let indices = read_bound_indices(&mut sections, reader.as_ref(), is_latest).await?;
+            (
+                Box::new(sections),
+                transaction,
+                Cow::Owned(location),
+                indices,
+            )
         }
     };
     let version = sections.manifest.version;
-    if let Some(etag) = location.e_tag.as_deref() {
-        if matches!(source, TransactionReadSource::SessionCache) {
-            warm_transaction_cache(dataset, version, &transaction).await;
-        }
-        if let Some(indices) = sections.indices {
+    if location.e_tag.is_some() && matches!(source, TransactionReadSource::SessionCache) {
+        warm_transaction_cache(dataset, version, &transaction).await;
+    }
+    if let Some(indices) = &indices {
+        state
+            .session
+            .observe_index_metadata(&sections.manifest, indices);
+        if is_verified && let Some(etag) = location.e_tag.as_deref() {
             let key = IndexMetadataKey {
                 version,
                 store_identity: &state.object_store.store_prefix,
                 e_tag: Some(etag),
             };
-            state
-                .session
-                .cache_index_metadata(&state.uri, &key, &sections.manifest, indices)
+            dataset
+                .index_cache()
+                .insert_with_key(&key, indices.clone())
                 .await;
         }
     }
@@ -377,14 +413,20 @@ async fn finish_transaction(
                 .insert_with_key(&key, manifest.clone())
                 .await;
         }
-        cache_catch_up_transaction(dataset, &location, transaction.clone(), manifest.as_ref())
-            .await;
+        cache_catch_up_transaction(
+            dataset,
+            &location,
+            transaction.clone(),
+            manifest.as_ref(),
+            indices.as_ref(),
+        )
+        .await;
     }
     let latest = manifest.map(|manifest| LatestSnapshot {
         manifest,
         binding: Arc::new(CatchUpSnapshot {
             transaction: transaction.clone(),
-            indices: private_indices,
+            indices,
         }),
         location: location.into_owned(),
     });

@@ -178,6 +178,12 @@ pub(super) async fn prepare_attempt(
     )
 }
 
+struct CachedCommit {
+    transaction: Arc<Transaction>,
+    manifest: Arc<Manifest>,
+    indices: Option<Arc<Vec<IndexMetadata>>>,
+}
+
 /// verified-own-commit paths of [`commit_transaction`]: populate the session
 /// caches and run the auto-cleanup hook.
 async fn record_successful_commit(
@@ -188,7 +194,7 @@ async fn record_successful_commit(
     indices: Vec<IndexMetadata>,
     skip_auto_cleanup: bool,
     lifecycle_hook: Option<&dyn CommitLifecycleHook>,
-) -> Result<(Arc<Transaction>, Arc<Manifest>)> {
+) -> Result<CachedCommit> {
     dataset.view().ensure_branch_exists().await?;
     let cached_transaction = Arc::new(transaction.clone());
     let cached_manifest = Arc::new(manifest.clone());
@@ -212,35 +218,43 @@ async fn record_successful_commit(
         .await;
     // Leave unreadable timestamps to the manifest reader. The decoder must be
     // able to narrow the stored u64 and reconstruct the timestamp.
-    if !indices.is_empty()
+    let cached_indices = if !indices.is_empty()
         && indices.iter().all(|index| {
             index.created_at.is_none_or(|created_at| {
                 let millis = created_at.timestamp_millis();
                 millis >= 0 && DateTime::from_timestamp_millis(millis).is_some()
             })
-        })
-    {
+        }) {
         let key = IndexMetadataKey {
             version: manifest.version,
             store_identity: &dataset.state.object_store.store_prefix,
             e_tag: location.e_tag.as_deref(),
         };
         let contract = CoveringContract::of(manifest);
-        let indices = indices
-            .into_iter()
-            .map(|index| index.into_stored_shape(contract))
-            .collect::<Vec<_>>();
+        let indices = Arc::new(
+            indices
+                .into_iter()
+                .map(|index| index.into_stored_shape(contract))
+                .collect::<Vec<_>>(),
+        );
         dataset
             .index_cache()
-            .insert_with_key(&key, Arc::new(indices))
+            .insert_with_key(&key, indices.clone())
             .await;
-    }
+        Some(indices)
+    } else {
+        None
+    };
 
     if !skip_auto_cleanup && let Some(hook) = lifecycle_hook {
         hook.after_commit(dataset, manifest).await;
     }
     dataset.view().ensure_branch_exists().await?;
-    Ok((cached_transaction, cached_manifest))
+    Ok(CachedCommit {
+        transaction: cached_transaction,
+        manifest: cached_manifest,
+        indices: cached_indices,
+    })
 }
 
 /// Best-effort removal of `_indices/{uuid}` directories a commit call minted
@@ -1066,7 +1080,7 @@ async fn commit_transaction_inner(
         let keyed_append = append_idempotency_key.map(|key| (key, transaction_file));
         match result {
             Ok(manifest_location) => {
-                let (cached_transaction, cached_manifest) = record_successful_commit(
+                let cached = record_successful_commit(
                     &dataset,
                     &attempt_transaction,
                     &manifest,
@@ -1082,8 +1096,9 @@ async fn commit_transaction_inner(
                     cache_catch_up_transaction(
                         &dataset,
                         &manifest_location,
-                        cached_transaction,
-                        Some(&cached_manifest),
+                        cached.transaction,
+                        Some(&cached.manifest),
+                        cached.indices.as_ref(),
                     )
                     .await;
                 }

@@ -297,7 +297,7 @@ impl TaggedManifest {
         }
     }
 
-    pub(crate) fn with_etag(manifest: &Manifest, etag: &str) -> Self {
+    pub(super) fn with_etag(manifest: &Manifest, etag: &str) -> Self {
         let etag = Arc::<str>::from(etag);
         let frame = |offset| Frame::Conditional {
             offset,

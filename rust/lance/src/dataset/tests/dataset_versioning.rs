@@ -6237,10 +6237,11 @@ async fn test_catch_up_cache_hit_pins_latest_transaction() {
 
 #[cfg(unix)]
 #[rstest]
-#[case::buffered(2048)]
-#[case::spilled(128)]
+#[case::buffered(2048, true)]
+#[case::spilled(128, true)]
+#[case::verified(128, false)]
 #[tokio::test]
-async fn test_catch_up_fallback_pins_index_section(#[case] block_size: usize) {
+async fn test_catch_up_pins_index_section(#[case] block_size: usize, #[case] tokenless: bool) {
     use crate::index::DatasetIndexExt;
     use lance_index::{IndexType, scalar::ScalarIndexParams};
 
@@ -6263,6 +6264,7 @@ async fn test_catch_up_fallback_pins_index_section(#[case] block_size: usize) {
     let mut manifest = writer.manifest().clone();
     let mut replacement_index = original.clone();
     replacement_index.uuid = uuid::Uuid::new_v4();
+    let replacement_uuid = replacement_index.uuid;
     lance_table::io::commit::write_manifest_file_to_path(
         &writer.table_state.object_store,
         &mut manifest,
@@ -6278,32 +6280,91 @@ async fn test_catch_up_fallback_pins_index_section(#[case] block_size: usize) {
     .unwrap();
     let base = DatasetBuilder::from_uri(&uri)
         .with_block_size(block_size)
-        .with_index_cache_size_bytes(0)
+        .with_index_cache_size_bytes(if tokenless { 0 } else { 1 << 20 })
         .with_version(1)
         .load()
         .await
         .unwrap()
         .with_object_store_wrappers([Arc::new(ManifestReadProbe {
-            reject_if_match: true,
-            omit_body_etag: true,
+            reject_if_match: tokenless,
+            omit_body_etag: tokenless,
             ..Default::default()
         })
             as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+    let ordinary = base.checkout_version(2).await.unwrap();
     let (latest, _) = load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
         .await
         .unwrap();
-    assert!(latest.manifest_location().e_tag.is_none());
+    assert_eq!(latest.manifest_location().e_tag.is_none(), tokenless);
+    // Keep the catch-up snapshot alive while an ordinary handle fills the
+    // shared listing key from a different publication of the same version.
+    ordinary.index_cache.clear().await;
     std::fs::rename(
         to_local_path(&replacement),
         to_local_path(&writer.manifest_location().path),
     )
     .unwrap();
+    let ordinary_entries = ordinary
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap();
+    assert_eq!(ordinary_entries[0].uuid, replacement_uuid);
     let entries = latest
         .table_view()
         .to_table()
         .load_index_metadata()
         .await
         .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].uuid, original.uuid);
+    assert!(
+        latest
+            .table_state
+            .index_listing_cache(&latest.manifest, &latest.index_cache)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_catch_up_append_without_conditional_get_or_index_cache() {
+    use crate::index::DatasetIndexExt;
+    use lance_index::{IndexType, scalar::ScalarIndexParams};
+
+    let session = Arc::new(crate::session::Session::new(0, 1 << 20, Default::default()));
+    let mut stale = Dataset::write(
+        id_rows(0, 2),
+        "memory://",
+        Some(WriteParams {
+            session: Some(session),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .with_object_store_wrappers([Arc::new(ManifestReadProbe {
+        reject_if_match: true,
+        ..Default::default()
+    })
+        as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+    let mut writer = stale.clone();
+    let original = writer
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("retained".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(writer.manifest_location().e_tag.is_some());
+
+    stale.append(id_rows(2, 1), None).await.unwrap();
+    assert_eq!(stale.version().version, 3);
+    assert_eq!(stale.count_rows(None).await.unwrap(), 3);
+    let entries = stale.load_indices().await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].uuid, original.uuid);
 }
