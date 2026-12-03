@@ -821,6 +821,14 @@ impl PartialOrd<Number> for &Number {
     }
 }
 
+/// How far `as_f64` may fall from a decimal's exact value, relative to its
+/// magnitude. Rounding the coefficient, the power of ten and the division
+/// each cost about one ulp, and a power of ten computed by repeated
+/// multiplication adds a few more. `1e-12` is roughly four thousand ulps —
+/// far more than that bound, and still below any difference a caller
+/// distinguishes.
+const AS_F64_RELATIVE_ERROR: f64 = 1e-12;
+
 impl Number {
     /// Returns an integer or a decimal narrower than `Decimal256` as
     /// `(value, scale)`, its value being `value / 10^scale`.
@@ -848,17 +856,25 @@ impl Number {
 
     /// Compares this integer or decimal with `float`.
     ///
-    /// `as_f64` rounds to the nearest float. If that is not `float`, the exact
-    /// value and `float`'s shortest decimal round to different floats, so they
-    /// order like those floats. Only numbers that round to `float` itself
-    /// need the exact comparison.
+    /// `as_f64` rounds the coefficient and the division separately, so it can
+    /// miss the exact value by a few ulps: `9_007_199_254_740_995 / 10` comes
+    /// out as `900_719_925_474_099.6`, although the exact value is
+    /// `900_719_925_474_099.5`. The order it reports is therefore only taken
+    /// when the two floats are farther apart than that error; near-equal
+    /// values, and anything that rounds to `float` itself, take the exact
+    /// comparison.
     fn cmp_with_float(&self, float: f64) -> Ordering {
         if float.is_nan() {
             return Ordering::Less;
         }
-        match self.as_f64().partial_cmp(&float) {
-            Some(Ordering::Equal) | None => self.cmp_exact(&Self::Float64(float)),
-            Some(order) => order,
+        if float.is_infinite() {
+            return self.as_f64().partial_cmp(&float).unwrap_or(Ordering::Less);
+        }
+        let approx = self.as_f64();
+        let margin = AS_F64_RELATIVE_ERROR * approx.abs().max(float.abs());
+        match approx.partial_cmp(&float) {
+            Some(order) if (approx - float).abs() > margin => order,
+            _ => self.cmp_exact(&Self::Float64(float)),
         }
     }
 
@@ -867,8 +883,9 @@ impl Number {
     ///
     /// This is slower than the comparisons in `cmp`, which use it only where
     /// they cannot decide: decimals whose rescaled values overflow, and
-    /// numbers that round to the float they are compared with. Two floats
-    /// compare as floats, which orders them the same way.
+    /// numbers too close to the float they are compared with for `as_f64` to
+    /// tell which side of it they fall on. Two floats compare as floats,
+    /// which orders them the same way.
     fn cmp_exact(&self, other: &Self) -> Ordering {
         if let (Self::Float64(l), Self::Float64(r)) = (self, other) {
             return OrderedFloat(*l).cmp(&OrderedFloat(*r));
@@ -1978,6 +1995,18 @@ mod tests {
             assert_eq!(l.cmp(r), *order, "{l:?} vs {r:?}");
             assert_eq!(r.cmp(l), order.reverse(), "{r:?} vs {l:?}");
         }
+
+        // `as_f64` rounds the coefficient and then divides, so a decimal can
+        // miss the exact value by more than the float it is compared with:
+        // this one converts to `900719925474099.6`, though its exact value is
+        // the float `900719925474099.5`.
+        let decimal64 = d64(9_007_199_254_740_995, 1);
+        let decimal128 = d128(90_071_992_547_409_950, 2);
+        let near_float = float(900_719_925_474_099.5);
+        assert_eq!(decimal64.cmp(&decimal128), Equal);
+        assert_eq!(decimal128.cmp(&near_float), Equal);
+        assert_eq!(decimal64.cmp(&near_float), Equal);
+        assert_eq!(near_float.cmp(&decimal64), Equal);
 
         // The transitivity that the `f64` comparisons broke.
         let a = Number::Int64(9_007_199_254_740_993);
