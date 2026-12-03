@@ -915,7 +915,26 @@ impl ZoneMapIndex {
         store: &dyn IndexStore,
         version: ZoneMapIndexVersion,
     ) -> Result<RecordBatch> {
-        let (data_type, zones, rows_per_zone) = Self::read_zone_summaries(store, version).await?;
+        Self::load_zone_statistics_with_aliases(store, version, &std::collections::BTreeMap::new())
+            .await
+    }
+
+    pub async fn load_zone_statistics_with_aliases(
+        store: &dyn IndexStore,
+        version: ZoneMapIndexVersion,
+        aliases: &std::collections::BTreeMap<u32, u32>,
+    ) -> Result<RecordBatch> {
+        let (data_type, mut zones, rows_per_zone) =
+            Self::read_zone_summaries(store, version).await?;
+        if !aliases.is_empty() {
+            for zone in &mut zones {
+                if let Ok(frag_id) = u32::try_from(zone.bound.fragment_id)
+                    && let Some(&committed) = aliases.get(&frag_id)
+                {
+                    zone.bound.fragment_id = u64::from(committed);
+                }
+            }
+        }
         zone_statistics_batch(&zones, &data_type, rows_per_zone)
     }
 
@@ -1207,14 +1226,12 @@ impl Index for ZoneMapIndex {
     }
 
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
-        let mut frag_ids = RoaringBitmap::new();
-
-        // Loop through zones and add unique fragment IDs to the bitmap
-        for zone in &self.zones {
-            frag_ids.insert(zone.bound.fragment_id as u32);
-        }
-
-        Ok(frag_ids)
+        super::zoned::zone_bounds_included_frags(
+            self.zones.iter().map(|zone| &zone.bound),
+            self.fri.as_deref(),
+            self.batch_remapper.as_deref(),
+        )
+        .await
     }
 }
 

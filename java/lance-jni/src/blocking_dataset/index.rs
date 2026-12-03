@@ -1216,9 +1216,13 @@ fn inner_get_zonemap_stats<'local>(
                             .await
                             .map_err(Error::from)?;
                         batches.push(
-                            ZoneMapIndex::load_zone_statistics(&store, version)
-                                .await
-                                .map_err(Error::from)?,
+                            ZoneMapIndex::load_zone_statistics_with_aliases(
+                                &store,
+                                version,
+                                &index.local_fragment_aliases,
+                            )
+                            .await
+                            .map_err(Error::from)?,
                         );
                     }
                     // A UInt64 bound fits a Java long only up to i64::MAX. One
