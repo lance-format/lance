@@ -8,8 +8,12 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, RecordBatch,
+    StructArray,
+};
+use arrow_schema::{DataType, Schema as ArrowSchema};
 use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
@@ -149,42 +153,112 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
     }));
 }
 
-/// Copy the columns Blob v2 preparation passed through into allocations of
-/// their own, whenever preparation replaced some other column.
+/// Copy every column of `prepared` into memory of its own when Blob v2
+/// preparation replaced any column.
 ///
-/// A batch decoded from Arrow IPC keeps all its columns in one allocation.
-/// Preparation writes the Blob v2 payloads out and replaces that column with
-/// descriptors, but the columns it passes through still point into the input
-/// allocation, so the memtable would keep every payload byte alive until it
-/// is flushed. `BatchStore::retained_bytes` counts that correctly, which makes
-/// the memtable hit `max_unflushed_memtable_bytes` while holding a small
-/// fraction of that in rows. Copying only the passed-through columns costs
-/// about what the memtable keeps, and nothing for batches without Blob v2
-/// payloads, where no column is replaced.
-fn own_passed_through_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
-    let passed_through = |(before, after): (&ArrayRef, &ArrayRef)| Arc::ptr_eq(before, after);
-    if input.num_columns() != prepared.num_columns()
-        || input
+/// The columns it keeps, including children reused inside a rebuilt struct or
+/// list, still share memory with the dropped payloads: one IPC message body, or
+/// one owner for buffers imported through the C data interface. The MemTable
+/// would then keep every payload until it flushes. Addresses cannot tell which
+/// buffers share an owner, so every column is copied; batches with nothing
+/// replaced, as in tables without Blob v2 fields, are returned as they are.
+fn own_prepared_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
+    let unchanged = input.num_columns() == prepared.num_columns()
+        && input
             .columns()
             .iter()
             .zip(prepared.columns())
-            .all(passed_through)
-    {
+            .all(|(before, after)| Arc::ptr_eq(before, after));
+    if unchanged {
         return Ok(prepared);
     }
-    let columns = input
+    let columns = prepared
         .columns()
         .iter()
-        .zip(prepared.columns())
-        .map(|pair| {
-            if passed_through(pair) {
-                deep_copy_array_sliced(pair.1.as_ref())
-            } else {
-                pair.1.clone()
-            }
-        })
+        .map(|column| own_array(column.as_ref()))
         .collect::<Vec<_>>();
     Ok(RecordBatch::try_new(prepared.schema(), columns)?)
+}
+
+/// Copy `array`'s rows into new buffers. `MutableArrayData` keeps view arrays
+/// pointing at their source data buffers, so views (also nested) are then
+/// compacted with `gc`, which copies only the bytes each view references.
+/// Dictionary values arrive in their own IPC messages and stay shared.
+fn own_array(array: &dyn Array) -> ArrayRef {
+    compact_views(deep_copy_array_sliced(array))
+}
+
+fn compact_views(array: ArrayRef) -> ArrayRef {
+    if !contains_views(array.data_type()) {
+        return array;
+    }
+    match array.data_type() {
+        DataType::Utf8View => Arc::new(array.as_string_view().gc()),
+        DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
+        DataType::Struct(_) => {
+            let array = array.as_struct();
+            let columns = array.columns().iter().cloned().map(compact_views).collect();
+            Arc::new(StructArray::new(
+                array.fields().clone(),
+                columns,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::List(field) => {
+            let array = array.as_list::<i32>();
+            let values = compact_views(array.values().clone());
+            Arc::new(ListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let array = array.as_list::<i64>();
+            let values = compact_views(array.values().clone());
+            Arc::new(LargeListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let array = array.as_fixed_size_list();
+            let values = compact_views(array.values().clone());
+            Arc::new(FixedSizeListArray::new(
+                field.clone(),
+                *size,
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::Map(field, ordered) => {
+            let array = array.as_map();
+            let entries = compact_views(Arc::new(array.entries().clone()));
+            Arc::new(MapArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                entries.as_struct().clone(),
+                array.nulls().cloned(),
+                *ordered,
+            ))
+        }
+        _ => array,
+    }
+}
+
+fn contains_views(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_views(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| contains_views(field.data_type())),
+        _ => false,
+    }
 }
 
 /// The bytes a MemTable-mode writer holds, for the memory gauges.
@@ -474,7 +548,7 @@ impl SharedWriterState {
                 let mut prepared = Vec::with_capacity(batches.len());
                 for batch in batches {
                     let output = preprocessor.preprocess_batch(&batch).await?;
-                    prepared.push(own_passed_through_columns(&batch, output)?);
+                    prepared.push(own_prepared_columns(&batch, output)?);
                 }
                 preprocessor.finish().await?;
                 Ok(prepared)
@@ -502,7 +576,7 @@ impl SharedWriterState {
             let mut prepared = Vec::with_capacity(batches.len());
             for batch in batches {
                 let output = preprocessor.preprocess_batch(&batch).await?;
-                prepared.push(own_passed_through_columns(&batch, output)?);
+                prepared.push(own_prepared_columns(&batch, output)?);
             }
             Ok(prepared)
         }
