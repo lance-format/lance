@@ -1191,7 +1191,7 @@ mod tests {
         let store = hf_store_with_terminal_rate_limit(&server).await;
         let reader = store.open(&Path::from("frames.lance")).await.unwrap();
 
-        let err = reader.get_range(0..4).await.unwrap_err();
+        let err = reader.get_range_u64(0..4).await.unwrap_err();
         assert!(
             err.to_string().contains("exceeds the 300s retry bound"),
             "unexpected error: {err}"

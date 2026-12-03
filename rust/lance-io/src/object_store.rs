@@ -1749,11 +1749,31 @@ impl ObjectStore {
     /// This size may either have been retrieved from a list operation or
     /// cached metadata. By passing in the known size, we can skip a HEAD / metadata
     /// call.
+    #[deprecated(note = "Use `open_with_size_u64` to pass the full file length")]
     pub async fn open_with_size(&self, path: &Path, known_size: usize) -> Result<Box<dyn Reader>> {
+        self.open_with_size_u64(path, known_size as u64).await
+    }
+
+    /// Open a reader using the known byte length, including files larger than the address space.
+    ///
+    /// ```
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn example(store: &ObjectStore, path: &Path) -> lance_core::Result<()> {
+    /// let reader = store.open_with_size_u64(path, (1u64 << 32) + 8).await?;
+    /// let tail = reader.get_range_u64((1u64 << 32)..(1u64 << 32) + 8).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open_with_size_u64(
+        &self,
+        path: &Path,
+        known_size: u64,
+    ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         // If we know the file is really small, we can read the whole thing
         // as a single request.
-        if known_size <= self.block_size {
+        if known_size <= self.block_size.min(isize::MAX as usize) as u64 {
+            let known_size = known_size as usize;
             let reader = if self.is_cloud() {
                 SmallReader::new_with_transport_stats(
                     self.inner.clone(),
@@ -1812,7 +1832,7 @@ impl ObjectStore {
                 }
             }
             _ => Ok(Box::new(
-                CloudObjectReader::new(
+                CloudObjectReader::new_with_size_u64(
                     self.inner.clone(),
                     path.clone(),
                     self.block_size,
@@ -1833,15 +1853,12 @@ impl ObjectStore {
         size: u64,
         etag: &str,
     ) -> Result<Box<dyn Reader>> {
-        let known_size = usize::try_from(size).map_err(|error| {
-            Error::invalid_input(format!("invalid object size {size}: {error}"))
-        })?;
         let io_parallelism = self.io_parallelism();
         if self.has_direct_local_paths() {
             return LocalObjectReader::open_with_tracker(
                 path,
                 self.block_size,
-                Some(known_size),
+                Some(size),
                 Arc::new(self.io_tracker.clone()),
                 io_parallelism,
                 Some(etag),
@@ -1849,11 +1866,11 @@ impl ObjectStore {
             .await;
         }
         Ok(Box::new(
-            CloudObjectReader::new(
+            CloudObjectReader::new_with_size_u64(
                 self.inner.clone(),
                 path.clone(),
                 self.block_size,
-                Some(known_size),
+                Some(size),
                 self.download_retry_count,
             )?
             .with_transport_stats(self.is_cloud())
@@ -1873,7 +1890,7 @@ impl ObjectStore {
     /// # use object_store::path::Path;
     /// # async fn example(store: &ObjectStore, path: &Path) -> lance_core::Result<()> {
     /// let reader = store.open_with_expected_size(path, 1024).await?;
-    /// let bytes = reader.get_range(0..16).await?;
+    /// let bytes = reader.get_range_u64(0..16).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1883,7 +1900,7 @@ impl ObjectStore {
         expected_size: u64,
     ) -> Result<Box<dyn Reader>> {
         self.io_parallelism();
-        if expected_size <= self.block_size as u64 {
+        if expected_size <= self.block_size.min(isize::MAX as usize) as u64 {
             let reader = SmallReader::open_with_expected_size(
                 self.inner.clone(),
                 path.clone(),
@@ -1899,12 +1916,7 @@ impl ObjectStore {
                 "object at '{path}' has {actual_size} bytes, checkpoint expects {expected_size}"
             )));
         }
-        let size = usize::try_from(actual_size).map_err(|_| {
-            Error::invalid_input(format!(
-                "object at '{path}' is too large for this platform: {actual_size} bytes"
-            ))
-        })?;
-        self.open_with_size(path, size).await
+        self.open_with_size_u64(path, actual_size).await
     }
 
     /// Create an [ObjectWriter] from local [std::path::Path]
@@ -2572,7 +2584,9 @@ impl ObjectStore {
             stream_copy_error("source open", source_path, destination_path, source)
         })?;
         let source_size = diagnostics
-            .run(CopyOperation::SourceMetadata, reader.size())
+            .run(CopyOperation::SourceMetadata, async {
+                crate::traits::checked_usize(reader.size_u64().await?)
+            })
             .await
             .map_err(|source| {
                 stream_copy_error("source metadata", source_path, destination_path, source)
@@ -2607,7 +2621,7 @@ impl ObjectStore {
                         start: range.start,
                         end: range.end,
                     },
-                    reader.get_range(range),
+                    reader.get_range_u64(range.start as u64..range.end as u64),
                 )
             };
             let mut current_bytes = read_range(first_range).await.map_err(|source| {
@@ -2770,9 +2784,10 @@ impl ObjectStore {
             // and the streamed copy, avoiding a separate HEAD request.
             let reader = self.open(from).await?;
             let size = diagnostics
-                .run(CopyOperation::SourceMetadata, reader.size())
-                .await? as u64;
+                .run(CopyOperation::SourceMetadata, reader.size_u64())
+                .await?;
             if size > max_single_copy {
+                crate::traits::checked_usize(size)?;
                 let mut writer = self.create_with_diagnostics(to, diagnostics).await?;
                 copy_reader_with_progress(
                     writer.as_mut(),
@@ -3011,10 +3026,12 @@ impl ObjectStore {
     /// Convenience function open a reader and make a single request
     ///
     /// If you will be making multiple requests to the path it is more efficient to call [`Self::open`]
-    /// and then call [`Reader::get_range`] multiple times.
+    /// and then call [`Reader::get_range_u64`] multiple times.
     pub async fn read_one_range(&self, path: &Path, range: Range<usize>) -> Result<Bytes> {
         let reader = self.open(path).await?;
-        Ok(reader.get_range(range).await?)
+        Ok(reader
+            .get_range_u64(range.start as u64..range.end as u64)
+            .await?)
     }
 }
 
@@ -3899,8 +3916,8 @@ mod tests {
 
     async fn read_from_store(store: &ObjectStore, path: &Path) -> Result<String> {
         let test_file_store = store.open(path).await.unwrap();
-        let size = test_file_store.size().await.unwrap();
-        let bytes = test_file_store.get_range(0..size).await.unwrap();
+        let size = test_file_store.size_u64().await.unwrap();
+        let bytes = test_file_store.get_range_u64(0..size).await.unwrap();
         let contents = String::from_utf8(bytes.to_vec()).unwrap();
         Ok(contents)
     }
@@ -4100,7 +4117,7 @@ mod tests {
         );
         assert_eq!(
             mem_store
-                .open_with_size(&path, 1024 * 1024)
+                .open_with_size_u64(&path, 1024 * 1024)
                 .await
                 .unwrap()
                 .io_parallelism(),
@@ -4151,7 +4168,7 @@ mod tests {
                     store.open(&path).await.unwrap();
                 }
                 "small_reader" => {
-                    store.open_with_size(&path, 1).await.unwrap();
+                    store.open_with_size_u64(&path, 1).await.unwrap();
                 }
                 "verified_small_reader" => {
                     store.open_with_expected_size(&path, 1).await.unwrap();
@@ -4214,7 +4231,7 @@ mod tests {
         assert_eq!(store.open(&path).await.unwrap().io_parallelism(), 3);
         assert_eq!(
             store
-                .open_with_size(&path, store.block_size() + 1)
+                .open_with_size_u64(&path, store.block_size() as u64 + 1)
                 .await
                 .unwrap()
                 .io_parallelism(),
@@ -4776,7 +4793,7 @@ mod tests {
                 b"wrapped".as_slice()
             );
             assert_eq!(
-                view.open_with_size(&source, 7)
+                view.open_with_size_u64(&source, 7)
                     .await
                     .unwrap()
                     .get_all()
@@ -5002,7 +5019,7 @@ mod tests {
                 .open(&path)
                 .await
                 .unwrap()
-                .get_range(0..4)
+                .get_range_u64(0..4)
                 .await
                 .unwrap()
                 .as_ref(),
@@ -5098,7 +5115,7 @@ mod tests {
         Writer::shutdown(&mut writer).await.unwrap();
 
         let reader = ObjectStore::open_local(&file_path).await.unwrap();
-        let buf = reader.get_range(0..5).await.unwrap();
+        let buf = reader.get_range_u64(0..5).await.unwrap();
         assert_eq!(buf.as_ref(), b"LOCAL");
     }
 

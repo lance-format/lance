@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use lance_core::Error;
-use object_store::{GetOptions, GetResult, ObjectMeta, ObjectStore, Result, path::Path};
+use object_store::{GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, Result, path::Path};
 
 use super::{ConditionalGetSupport, GetRequest};
 use crate::object_store::hf_throttle::is_huggingface_rate_limited;
@@ -37,8 +37,41 @@ async fn request_with_retry(request: &GetRequest, retries: &mut usize) -> Result
     }
 }
 
-pub(super) async fn get_stream(request: GetRequest, retries: usize) -> Result<ByteStream> {
-    Ok(open_download(request, retries).await?.into_stream())
+pub(super) async fn get_stream(mut request: GetRequest, retries: usize) -> Result<ByteStream> {
+    // object_store limits the length of bounded requests to usize::MAX. A
+    // streaming GET from an offset can address the full object on 32-bit hosts.
+    let limit = match &request.options.range {
+        Some(GetRange::Bounded(range))
+            if range.end.saturating_sub(range.start) > usize::MAX as u64 =>
+        {
+            let end = range.end;
+            request.options.range = Some(GetRange::Offset(range.start));
+            Some(end)
+        }
+        _ => None,
+    };
+    let download = open_download(request, retries).await?;
+    let Some(end) = limit.filter(|end| *end < download.remaining.end) else {
+        return Ok(download.into_stream());
+    };
+    let remaining = end - download.remaining.start;
+    Ok(
+        stream::try_unfold((download, remaining), |(download, remaining)| async move {
+            if remaining == 0 {
+                return Ok(None);
+            }
+            let Some((mut bytes, download)) = download.next().await? else {
+                return Err(Error::io(format!(
+                    "byte stream ended with {remaining} bytes left to read"
+                ))
+                .into());
+            };
+            let len = remaining.min(bytes.len() as u64);
+            bytes.truncate(len as usize);
+            Ok(Some((bytes, (download, remaining - len))))
+        })
+        .boxed(),
+    )
 }
 
 pub async fn read_with_meta(
@@ -172,7 +205,13 @@ impl StreamingDownload {
                 return Err(error);
             }
             self.retries -= 1;
-            self.request.options.range = Some(self.remaining.clone().into());
+            self.request.options.range = Some(
+                if self.remaining.end - self.remaining.start > usize::MAX as u64 {
+                    GetRange::Offset(self.remaining.start)
+                } else {
+                    self.remaining.clone().into()
+                },
+            );
             // Release the failed response before opening another connection.
             self.body = stream::empty().boxed();
             let result = match request_with_retry(&self.request, &mut self.retries).await {
@@ -380,7 +419,7 @@ mod tests {
                 .open(&path)
                 .await
                 .unwrap()
-                .get_range_stream(range.clone())
+                .get_range_stream_u64(range.start as u64..range.end as u64)
                 .await
                 .unwrap()
         } else {
@@ -452,7 +491,9 @@ mod tests {
             .unwrap();
         let reader = store.open(&Path::from("data.lance")).await.unwrap();
         let mut stream = if is_range {
-            reader.get_range_stream(range.clone()).await
+            reader
+                .get_range_stream_u64(range.start as u64..range.end as u64)
+                .await
         } else {
             reader.get_stream().await
         }

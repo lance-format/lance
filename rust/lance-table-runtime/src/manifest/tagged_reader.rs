@@ -110,7 +110,7 @@ impl Reader for TaggedReader {
         })
     }
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
-        self.get_range(0..self.size)
+        self.get_range_u64(0..self.size as u64)
     }
 }
 

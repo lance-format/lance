@@ -33,7 +33,7 @@ use tracing::instrument;
 use crate::object_reader::stream_local_range;
 use crate::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
 use crate::object_writer::WriteResult;
-use crate::traits::{ByteStream, Reader, Writer};
+use crate::traits::{ByteStream, Reader, Writer, buffer_length, checked_usize, range_length};
 use crate::utils::tracking_store::IOTracker;
 
 /// Convert an [`object_store::path::Path`] to a [`std::path::Path`].
@@ -244,18 +244,18 @@ pub(crate) async fn join_local_io<T>(
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn read_cached(
     file: &File,
-    range: &Range<usize>,
+    offset: u64,
+    len: usize,
     nowait_unsupported: &AtomicBool,
 ) -> Option<Bytes> {
     if nowait_unsupported.load(Ordering::Relaxed) {
         return None;
     }
 
-    let len = range.len();
     let mut buf = BytesMut::with_capacity(len);
     let mut filled = 0;
     while filled < len {
-        let position = libc::c_long::try_from(range.start + filled).ok()?;
+        let position = libc::c_long::try_from(offset + filled as u64).ok()?;
         let iov = libc::iovec {
             iov_base: buf.spare_capacity_mut()[filled..].as_mut_ptr().cast(),
             iov_len: len - filled,
@@ -306,7 +306,7 @@ pub struct LocalObjectReader {
 
     /// Known size of the file. This is either passed in on construction or
     /// cached on the first metadata call.
-    size: OnceCell<usize>,
+    size: OnceCell<u64>,
 
     /// Block size, in bytes.
     block_size: usize,
@@ -351,7 +351,7 @@ impl LocalObjectReader {
         Self::open_with_tracker(
             path,
             block_size,
-            known_size,
+            known_size.map(|size| size as u64),
             Default::default(),
             DEFAULT_LOCAL_IO_PARALLELISM,
             None,
@@ -364,7 +364,7 @@ impl LocalObjectReader {
     pub(crate) async fn open_with_tracker(
         path: &Path,
         block_size: usize,
-        known_size: Option<usize>,
+        known_size: Option<u64>,
         io_tracker: Arc<IOTracker>,
         io_parallelism: usize,
         expected_etag: Option<&str>,
@@ -385,7 +385,7 @@ impl LocalObjectReader {
                     .strip_prefix('"')
                     .and_then(|tag| tag.strip_suffix('"'))
                     .unwrap_or(&expected_etag);
-                if Some(metadata.len() as usize) != known_size || etag != expected_etag {
+                if Some(metadata.len()) != known_size || etag != expected_etag {
                     return Err(object_store::Error::Precondition {
                         path: path.to_string(),
                         source: "local object generation changed before read".into(),
@@ -424,6 +424,10 @@ impl Reader for LocalObjectReader {
 
     /// Returns the file size.
     fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        Box::pin(async move { checked_usize(self.size_u64().await?) })
+    }
+
+    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
         Box::pin(async move {
             let file = self.file.clone();
             self.size
@@ -434,7 +438,7 @@ impl Reader for LocalObjectReader {
                     let result =
                         join_local_io(tokio::task::spawn_blocking(move || file.metadata())).await;
                     metrics.record(&result, 0);
-                    Ok(result?.len() as usize)
+                    Ok(result?.len())
                 })
                 .await
                 .cloned()
@@ -442,35 +446,39 @@ impl Reader for LocalObjectReader {
     }
 
     /// Reads a range of data.
-    #[instrument(level = "debug", skip(self))]
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_u64(range.start as u64..range.end as u64)
+    }
+
+    #[instrument(level = "debug", skip(self))]
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
         let file = self.file.clone();
         let io_tracker = self.io_tracker.clone();
         let path = self.path.clone();
-        let num_bytes = range.len() as u64;
-        let range_u64 = (range.start as u64)..(range.end as u64);
+        let offset = range.start;
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         let nowait_unsupported = self.nowait_unsupported.clone();
 
         Box::pin(async move {
+            let len = buffer_length(&range)?;
             let metrics = io_tracker.begin_io("get");
             // Serve cache hits inline to avoid the blocking-pool handoff.
             #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            let cached = read_cached(&file, &range, &nowait_unsupported);
+            let cached = read_cached(&file, offset, len, &nowait_unsupported);
             #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
             let cached = None;
             let result = match cached {
                 Some(bytes) => Ok(bytes),
                 None => {
                     join_local_io(tokio::task::spawn_blocking(move || {
-                        let mut buf = BytesMut::with_capacity(range.len());
+                        let mut buf = BytesMut::with_capacity(len);
                         // Safety: `buf` is set with appropriate capacity above. It is
                         // written to below and we check all data is initialized at that point.
-                        unsafe { buf.set_len(range.len()) };
+                        unsafe { buf.set_len(len) };
                         #[cfg(unix)]
-                        file.read_exact_at(buf.as_mut(), range.start as u64)?;
+                        file.read_exact_at(buf.as_mut(), offset)?;
                         #[cfg(windows)]
-                        read_exact_at(file, buf.as_mut(), range.start as u64)?;
+                        read_exact_at(file, buf.as_mut(), offset)?;
 
                         Ok(buf.freeze())
                     }))
@@ -478,9 +486,9 @@ impl Reader for LocalObjectReader {
                 }
             };
 
-            metrics.record(&result, num_bytes);
+            metrics.record(&result, len as u64);
             if result.is_ok() {
-                io_tracker.record_read("get_range", path, num_bytes, Some(range_u64));
+                io_tracker.record_read("get_range", path, len as u64, Some(range));
             }
 
             result
@@ -515,7 +523,7 @@ impl Reader for LocalObjectReader {
 
     fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
         Box::pin(async move {
-            let size = self.size().await?;
+            let size = self.size_u64().await?;
             Ok(stream_local_range(
                 self.file.clone(),
                 self.path.clone(),
@@ -530,11 +538,19 @@ impl Reader for LocalObjectReader {
         &self,
         range: Range<usize>,
     ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        self.get_range_stream_u64(range.start as u64..range.end as u64)
+    }
+
+    fn get_range_stream_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
         let chunk_size = self.block_size.max(8 * 1024);
         Box::pin(async move {
+            range_length(&range)?;
             Ok(stream_local_range(
                 file, path, io_tracker, range, chunk_size,
             ))
@@ -577,11 +593,11 @@ pub(crate) fn read_exact_at(
 #[async_trait]
 impl Writer for tokio::fs::File {
     async fn tell(&mut self) -> Result<usize> {
-        Ok(self.seek(SeekFrom::Current(0)).await? as usize)
+        Ok(checked_usize(self.seek(SeekFrom::Current(0)).await?)?)
     }
 
     async fn shutdown(&mut self) -> Result<WriteResult> {
-        let size = self.seek(SeekFrom::Current(0)).await? as usize;
+        let size = checked_usize(self.seek(SeekFrom::Current(0)).await?)?;
         tokio::io::AsyncWriteExt::shutdown(self).await?;
         Ok(WriteResult { size, e_tag: None })
     }
@@ -606,15 +622,15 @@ mod tests {
         // Rewrite the open file after creating the future. Even a warm-cache
         // read must observe the bytes present when the future is polled.
         let range = 1000..150_000;
-        let read = reader.get_range(range.clone());
+        let read = reader.get_range_u64(range.start as u64..range.end as u64);
         data[range.start] ^= 0xff;
         std::fs::write(&file_path, &data).unwrap();
         let bytes = read.await.unwrap();
         assert_eq!(bytes[0], data[range.start], "range read ran before polling");
         assert_eq!(bytes.as_ref(), &data[range]);
-        assert!(reader.get_range(1000..1000).await.unwrap().is_empty());
+        assert!(reader.get_range_u64(1000..1000).await.unwrap().is_empty());
 
-        let err = reader.get_range(199_000..300_000).await.unwrap_err();
+        let err = reader.get_range_u64(199_000..300_000).await.unwrap_err();
         let object_store::Error::Generic { store, source } = err else {
             panic!("expected a local filesystem error, got {err:?}");
         };
@@ -625,20 +641,24 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_get_range_above_4_gib() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let offset = (1usize << 32) + 17;
+        let offset = (1u64 << 32) + 17;
         file.as_file().write_all_at(b"low", 17).unwrap();
-        file.as_file().write_all_at(b"high", offset as u64).unwrap();
+        file.as_file().write_all_at(b"high", offset).unwrap();
         let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
             .await
             .unwrap();
         let reader = store.open(&path).await.unwrap();
 
         assert_eq!(
-            reader.get_range(offset..offset + 4).await.unwrap().as_ref(),
+            reader
+                .get_range_u64(offset..offset + 4)
+                .await
+                .unwrap()
+                .as_ref(),
             b"high"
         );
     }

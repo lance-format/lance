@@ -7,7 +7,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStore, strong_etag};
-use lance_io::traits::Reader;
+use lance_io::traits::{ByteStream, Reader};
 use lance_io::utils::{
     read_last_block, read_message, read_message_from_buf, read_metadata_offset, read_struct,
     read_struct_from_buf,
@@ -124,12 +124,14 @@ impl Table {
             location.e_tag = None;
             location.last_modified = None;
         }
-        let reader: Box<dyn Reader> = if meta.size <= object_store.block_size() as u64 {
-            let bytes = object_store::collect_bytes(body, Some(meta.size)).await?;
-            Box::new(tagged_reader::TaggedReader::from_tail(&location, bytes))
-        } else {
-            tagged_reader::spill_snapshot(body, session.spill_store()).await?
-        };
+        let reader = buffer_catch_up_snapshot(
+            &location,
+            meta.size,
+            object_store.block_size(),
+            body,
+            session,
+        )
+        .await?;
         Ok((location, reader))
     }
 
@@ -215,7 +217,7 @@ impl Table {
         } else {
             storage_reader = if let Some(size) = manifest_location.size {
                 object_store
-                    .open_with_size(&manifest_location.path, size as usize)
+                    .open_with_size_u64(&manifest_location.path, size)
                     .await
             } else {
                 object_store.open(&manifest_location.path).await
@@ -227,7 +229,7 @@ impl Table {
             storage_reader.as_ref()
         };
 
-        let manifest_size = object_reader.size().await.map_err(|err| match err {
+        let manifest_size = object_reader.size_u64().await.map_err(|err| match err {
             object_store::Error::NotFound { path, source } => {
                 Error::dataset_not_found(path, source)
             }
@@ -235,6 +237,9 @@ impl Table {
                 "failed to read manifest {}: {}",
                 manifest_location.path, err
             )),
+        })?;
+        let manifest_size = usize::try_from(manifest_size).map_err(|_| {
+            Error::invalid_input(format!("manifest size {manifest_size} exceeds usize::MAX"))
         })?;
         if manifest_size < 16 {
             if manifest_location.size.is_some() && !catch_up {
@@ -792,7 +797,7 @@ impl TableState {
             let reader = match manifest_location.size {
                 Some(size) => {
                     self.object_store
-                        .open_with_size(&manifest_location.path, size as usize)
+                        .open_with_size_u64(&manifest_location.path, size)
                         .await?
                 }
                 None => self.object_store.open(&manifest_location.path).await?,
@@ -851,10 +856,47 @@ fn decode_inline_transaction(message_data: &[u8], version: u64) -> Option<Transa
     }
 }
 
+async fn buffer_catch_up_snapshot(
+    location: &ManifestLocation,
+    size: u64,
+    block_size: usize,
+    body: ByteStream,
+    session: &TableSession,
+) -> Result<Box<dyn Reader>> {
+    usize::try_from(size)
+        .map_err(|_| Error::invalid_input(format!("manifest size {size} exceeds usize::MAX")))?;
+    if size <= block_size.min(isize::MAX as usize) as u64 {
+        let bytes = object_store::collect_bytes(body, Some(size)).await?;
+        Ok(Box::new(tagged_reader::TaggedReader::from_tail(
+            location, bytes,
+        )))
+    } else {
+        tagged_reader::spill_snapshot(body, session.spill_store()).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use futures::StreamExt;
     use lance_table::transaction::Operation;
+
+    #[tokio::test]
+    async fn test_catch_up_snapshot_spills_above_maximum_buffer_size() {
+        let table = crate::test_util::test_commit_table(4, 2).await;
+        let mut location = table.manifest_location().clone();
+        let size = isize::MAX as u64 + 1;
+        location.size = Some(size);
+        let body =
+            futures::stream::iter([Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"b"))])
+                .boxed();
+        let reader =
+            buffer_catch_up_snapshot(&location, size, usize::MAX, body, &table.state.session)
+                .await
+                .unwrap();
+        assert_eq!(reader.get_all().await.unwrap(), b"ab".as_slice());
+    }
 
     #[test]
     fn test_decode_inline_transaction_tolerates_unknown_operations() {
