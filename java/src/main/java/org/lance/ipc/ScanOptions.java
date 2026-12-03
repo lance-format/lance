@@ -13,17 +13,41 @@
  */
 package org.lance.ipc;
 
+import org.lance.JniLoader;
+
 import com.google.common.base.MoreObjects;
 import org.apache.arrow.util.Preconditions;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 /** Lance scan options. */
 public class ScanOptions {
+  /** Whether a scan may read a B-tree index in key order to serve the column orderings. */
+  public enum OrderedIndexMode {
+    /** Always sort. */
+    OFF("off"),
+    /** Read the index in key order when it can serve the orderings, and sort otherwise. */
+    AUTO("auto");
+
+    private final String rustValue;
+
+    OrderedIndexMode(String rustValue) {
+      this.rustValue = rustValue;
+    }
+
+    /** Returns the name the Rust binding parses. */
+    public String toRustString() {
+      return rustValue;
+    }
+  }
+
   private final Optional<List<Integer>> fragmentIds;
+  private final Optional<List<FragmentSlice>> fragmentSlices;
   private final Optional<List<UUID>> indexSegments;
   private final Optional<Long> batchSize;
   private final Optional<Long> batchSizeBytes;
@@ -35,15 +59,18 @@ public class ScanOptions {
   private final Optional<Long> offset;
   private final Optional<Query> nearest;
   private final Optional<FullTextQuery> fullTextQuery;
+  private final Optional<String> fullTextIndexName;
   private final boolean prefilter;
   private final boolean withRowId;
   private final boolean withRowAddress;
-  private final int batchReadahead;
+  final Optional<Integer> batchReadahead;
   private final Optional<Integer> fragmentReadahead;
   private final boolean scanInOrder;
   private final Optional<MaterializationStyle> lateMaterialization;
   private final Optional<List<ColumnOrdering>> columnOrderings;
   private final boolean useScalarIndex;
+  private final Optional<List<String>> ignoredScalarIndices;
+  private final OrderedIndexMode orderedIndex;
   private final Optional<ByteBuffer> substraitAggregate;
   private final boolean collectStats;
   private final boolean fastSearch;
@@ -222,6 +249,7 @@ public class ScanOptions {
       boolean disableScoringAutoprojection) {
     this(
         fragmentIds,
+        Optional.empty(),
         indexSegments,
         batchSize,
         Optional.empty(),
@@ -233,15 +261,18 @@ public class ScanOptions {
         offset,
         nearest,
         fullTextQuery,
+        Optional.empty(),
         prefilter,
         withRowId,
         withRowAddress,
-        batchReadahead,
+        Optional.of(batchReadahead),
         Optional.empty(),
         true,
         Optional.empty(),
         columnOrderings,
         useScalarIndex,
+        Optional.empty(),
+        OrderedIndexMode.AUTO,
         substraitAggregate,
         collectStats,
         fastSearch,
@@ -252,6 +283,7 @@ public class ScanOptions {
 
   private ScanOptions(
       Optional<List<Integer>> fragmentIds,
+      Optional<List<FragmentSlice>> fragmentSlices,
       Optional<List<UUID>> indexSegments,
       Optional<Long> batchSize,
       Optional<Long> batchSizeBytes,
@@ -263,15 +295,18 @@ public class ScanOptions {
       Optional<Long> offset,
       Optional<Query> nearest,
       Optional<FullTextQuery> fullTextQuery,
+      Optional<String> fullTextIndexName,
       boolean prefilter,
       boolean withRowId,
       boolean withRowAddress,
-      int batchReadahead,
+      Optional<Integer> batchReadahead,
       Optional<Integer> fragmentReadahead,
       boolean scanInOrder,
       Optional<MaterializationStyle> lateMaterialization,
       Optional<List<ColumnOrdering>> columnOrderings,
       boolean useScalarIndex,
+      Optional<List<String>> ignoredScalarIndices,
+      OrderedIndexMode orderedIndex,
       Optional<ByteBuffer> substraitAggregate,
       boolean collectStats,
       boolean fastSearch,
@@ -281,8 +316,10 @@ public class ScanOptions {
     Preconditions.checkArgument(
         !(filter.isPresent() && substraitFilter.isPresent()),
         "cannot set both substrait filter and string filter");
-    Preconditions.checkArgument(
-        batchReadahead > 0, "batchReadahead must be greater than 0, got %s", batchReadahead);
+    batchReadahead.ifPresent(
+        value ->
+            Preconditions.checkArgument(
+                value > 0, "batchReadahead must be greater than 0, got %s", value));
     batchSizeBytes.ifPresent(
         value ->
             Preconditions.checkArgument(
@@ -299,6 +336,7 @@ public class ScanOptions {
         !(strictBatchSize && batchSizeBytes.isPresent()),
         "strictBatchSize=true cannot be combined with batchSizeBytes");
     this.fragmentIds = fragmentIds;
+    this.fragmentSlices = fragmentSlices;
     this.indexSegments = indexSegments;
     this.batchSize = batchSize;
     this.batchSizeBytes = batchSizeBytes;
@@ -310,6 +348,7 @@ public class ScanOptions {
     this.offset = offset;
     this.nearest = nearest;
     this.fullTextQuery = fullTextQuery;
+    this.fullTextIndexName = fullTextIndexName;
     this.prefilter = prefilter;
     this.withRowId = withRowId;
     this.withRowAddress = withRowAddress;
@@ -319,6 +358,17 @@ public class ScanOptions {
     this.lateMaterialization = lateMaterialization;
     this.columnOrderings = columnOrderings;
     this.useScalarIndex = useScalarIndex;
+    ignoredScalarIndices.ifPresent(
+        names -> {
+          for (String name : names) {
+            Preconditions.checkArgument(
+                name != null && !name.isEmpty(),
+                "ignoredScalarIndices cannot contain null or empty names");
+          }
+        });
+    this.ignoredScalarIndices =
+        ignoredScalarIndices.map(names -> Collections.unmodifiableList(new ArrayList<>(names)));
+    this.orderedIndex = orderedIndex;
     this.substraitAggregate = substraitAggregate;
     this.collectStats = collectStats;
     this.fastSearch = fastSearch;
@@ -334,6 +384,18 @@ public class ScanOptions {
    */
   public Optional<List<Integer>> getFragmentIds() {
     return fragmentIds;
+  }
+
+  /**
+   * Get the physical row slices to scan.
+   *
+   * <p>When fragment IDs are also specified, both restrictions are applied. Overlapping slices use
+   * set semantics and do not duplicate rows.
+   *
+   * @return Optional containing the fragment slices if specified, otherwise empty.
+   */
+  public Optional<List<FragmentSlice>> getFragmentSlices() {
+    return fragmentSlices;
   }
 
   /**
@@ -435,6 +497,11 @@ public class ScanOptions {
     return fullTextQuery;
   }
 
+  /** Returns the logical FTS index selected for the query, or empty for implicit selection. */
+  public Optional<String> getFullTextIndexName() {
+    return fullTextIndexName;
+  }
+
   /**
    * Get whether to prefilter before nearest neighbor search.
    *
@@ -463,13 +530,19 @@ public class ScanOptions {
   }
 
   /**
-   * Get the batch readahead.
+   * Gets the effective number of batches to read ahead.
    *
-   * @return the number of batches to read ahead.
+   * @return the configured count, or the native scanner default if unset.
    */
   public int getBatchReadahead() {
-    return batchReadahead;
+    if (batchReadahead.isPresent()) {
+      return batchReadahead.get();
+    }
+    JniLoader.ensureLoaded();
+    return nativeDefaultBatchReadahead();
   }
+
+  private static native int nativeDefaultBatchReadahead();
 
   /**
    * Get the number of fragments to read ahead concurrently.
@@ -509,6 +582,24 @@ public class ScanOptions {
    */
   public boolean isUseScalarIndex() {
     return useScalarIndex;
+  }
+
+  /**
+   * Get scalar index names ignored during expression-filter planning.
+   *
+   * @return ignored scalar index names, or empty when no names are configured.
+   */
+  public Optional<List<String>> getIgnoredScalarIndices() {
+    return ignoredScalarIndices;
+  }
+
+  /**
+   * Get whether a B-tree index may be read in key order to serve the column orderings.
+   *
+   * @return the ordered index mode.
+   */
+  public OrderedIndexMode getOrderedIndex() {
+    return orderedIndex;
   }
 
   /**
@@ -564,6 +655,7 @@ public class ScanOptions {
   public String toString() {
     return MoreObjects.toStringHelper(this)
         .add("fragmentIds", fragmentIds.orElse(null))
+        .add("fragmentSlices", fragmentSlices.orElse(null))
         .add("indexSegments", indexSegments.orElse(null))
         .add("batchSize", batchSize.orElse(null))
         .add("batchSizeBytes", batchSizeBytes.orElse(null))
@@ -577,6 +669,7 @@ public class ScanOptions {
         .add("offset", offset.orElse(null))
         .add("nearest", nearest.orElse(null))
         .add("fullTextQuery", fullTextQuery.orElse(null))
+        .add("fullTextIndexName", fullTextIndexName.orElse(null))
         .add("prefilter", prefilter)
         .add("withRowId", withRowId)
         .add("WithRowAddress", withRowAddress)
@@ -586,6 +679,8 @@ public class ScanOptions {
         .add("lateMaterialization", lateMaterialization.orElse(null))
         .add("columnOrdering", columnOrderings)
         .add("useScalarIndex", useScalarIndex)
+        .add("ignoredScalarIndices", ignoredScalarIndices.orElse(null))
+        .add("orderedIndex", orderedIndex)
         .add("fastSearch", fastSearch)
         .add(
             "substraitAggregate",
@@ -600,6 +695,7 @@ public class ScanOptions {
   /** Builder for constructing LanceScanOptions. */
   public static class Builder {
     private Optional<List<Integer>> fragmentIds = Optional.empty();
+    private Optional<List<FragmentSlice>> fragmentSlices = Optional.empty();
     private Optional<List<UUID>> indexSegments = Optional.empty();
     private Optional<Long> batchSize = Optional.empty();
     private Optional<Long> batchSizeBytes = Optional.empty();
@@ -611,15 +707,18 @@ public class ScanOptions {
     private Optional<Long> offset = Optional.empty();
     private Optional<Query> nearest = Optional.empty();
     private Optional<FullTextQuery> fullTextQuery = Optional.empty();
+    private Optional<String> fullTextIndexName = Optional.empty();
     private boolean prefilter = false;
     private boolean withRowId = false;
     private boolean withRowAddress = false;
-    private int batchReadahead = 16;
+    private Optional<Integer> batchReadahead = Optional.empty();
     private Optional<Integer> fragmentReadahead = Optional.empty();
     private boolean scanInOrder = true;
     private Optional<MaterializationStyle> lateMaterialization = Optional.empty();
     private Optional<List<ColumnOrdering>> columnOrderings = Optional.empty();
     private boolean useScalarIndex = true;
+    private Optional<List<String>> ignoredScalarIndices = Optional.empty();
+    private OrderedIndexMode orderedIndex = OrderedIndexMode.AUTO;
     private boolean fastSearch = false;
     private Optional<ByteBuffer> substraitAggregate = Optional.empty();
     private boolean collectStats = false;
@@ -636,6 +735,7 @@ public class ScanOptions {
      */
     public Builder(ScanOptions options) {
       this.fragmentIds = options.getFragmentIds();
+      this.fragmentSlices = options.getFragmentSlices();
       this.indexSegments = options.getIndexSegments();
       this.batchSize = options.getBatchSize();
       this.batchSizeBytes = options.getBatchSizeBytes();
@@ -647,15 +747,18 @@ public class ScanOptions {
       this.offset = options.getOffset();
       this.nearest = options.getNearest();
       this.fullTextQuery = options.getFullTextQuery();
+      this.fullTextIndexName = options.getFullTextIndexName();
       this.prefilter = options.isPrefilter();
       this.withRowId = options.isWithRowId();
       this.withRowAddress = options.isWithRowAddress();
-      this.batchReadahead = options.getBatchReadahead();
+      this.batchReadahead = options.batchReadahead;
       this.fragmentReadahead = options.getFragmentReadahead();
       this.scanInOrder = options.isScanInOrder();
       this.lateMaterialization = options.getLateMaterialization();
       this.columnOrderings = options.getColumnOrderings();
       this.useScalarIndex = options.isUseScalarIndex();
+      this.ignoredScalarIndices = options.getIgnoredScalarIndices();
+      this.orderedIndex = options.getOrderedIndex();
       this.fastSearch = options.isFastSearch();
       this.substraitAggregate = options.getSubstraitAggregate();
       this.collectStats = options.isCollectStats();
@@ -672,6 +775,24 @@ public class ScanOptions {
      */
     public Builder fragmentIds(List<Integer> fragmentIds) {
       this.fragmentIds = Optional.of(fragmentIds);
+      return this;
+    }
+
+    /**
+     * Restrict the scan to physical row slices within fragments.
+     *
+     * <p>Each slice is interpreted against the dataset snapshot used to create the scanner. When
+     * {@link #fragmentIds(List)} is also set, both restrictions are applied. Slice order is not an
+     * output ordering contract; results follow the scanner's fragment and physical-row order.
+     * Fragment slices require V2 storage; legacy V1 storage throws {@link
+     * UnsupportedOperationException} when the scan is executed. Fragment slices currently cannot be
+     * combined with nearest-neighbor or full-text search.
+     *
+     * @param fragmentSlices physical fragment slices to scan
+     * @return Builder instance for method chaining.
+     */
+    public Builder fragmentSlices(List<FragmentSlice> fragmentSlices) {
+      this.fragmentSlices = Optional.of(fragmentSlices);
       return this;
     }
 
@@ -810,7 +931,25 @@ public class ScanOptions {
      * @return Builder instance for method chaining.
      */
     public Builder fullTextQuery(FullTextQuery fullTextQuery) {
+      return fullTextQuery(fullTextQuery, FtsQueryOptions.builder().build());
+    }
+
+    /**
+     * Sets the full-text query and its logical index selection together. Calling the one-argument
+     * overload clears a previous index selection.
+     *
+     * <pre>{@code
+     * builder.fullTextQuery(query, FtsQueryOptions.builder().indexName("text_raw").build());
+     * }</pre>
+     *
+     * @param fullTextQuery full-text query definition
+     * @param options index selection options; must not be null
+     * @return this builder
+     */
+    public Builder fullTextQuery(FullTextQuery fullTextQuery, FtsQueryOptions options) {
+      Preconditions.checkNotNull(options, "options must not be null");
       this.fullTextQuery = Optional.ofNullable(fullTextQuery);
+      this.fullTextIndexName = options.getIndexName();
       return this;
     }
 
@@ -854,7 +993,7 @@ public class ScanOptions {
      * @return Builder instance for method chaining.
      */
     public Builder batchReadahead(int batchReadahead) {
-      this.batchReadahead = batchReadahead;
+      this.batchReadahead = Optional.of(batchReadahead);
       return this;
     }
 
@@ -919,11 +1058,66 @@ public class ScanOptions {
     }
 
     /**
+     * Ignore named scalar indices from expression-filter planning and ordered reads.
+     *
+     * <p>Other scalar indices remain eligible, and the original filter is still evaluated for rows
+     * selected by the remaining scan plan. Names that do not identify an available scalar index
+     * have no effect. This option is ignored when {@link #useScalarIndex(boolean)} is false.
+     * Inverted index names are also honored for expression filters such as {@code contains_tokens},
+     * which fall back to evaluating the function without that index. This does not control vector
+     * index segments or explicit full-text search queries.
+     *
+     * <p>An ignored index never serves an ordered read for {@link #setColumnOrderings(List)}. See
+     * {@link #orderedIndex(OrderedIndexMode)}.
+     *
+     * <p>With {@link #fastSearch(boolean)}, only a filter plan that still uses an index skips
+     * unindexed fragments. If ignoring indices removes every index query, the scan falls back to
+     * evaluating the filter over all selected fragments, potentially returning more matching rows.
+     * Explicit fragment selections still apply; use them to preserve a caller-defined scan scope.
+     *
+     * <pre>{@code
+     * ScanOptions options = new ScanOptions.Builder()
+     *     .filter("id = 42")
+     *     .ignoredScalarIndices(Collections.singletonList("id_zonemap"))
+     *     .build();
+     * }</pre>
+     *
+     * @param indexNames logical scalar index names to ignore.
+     * @return Builder instance for method chaining.
+     */
+    public Builder ignoredScalarIndices(List<String> indexNames) {
+      this.ignoredScalarIndices = Optional.of(indexNames);
+      return this;
+    }
+
+    /**
+     * Set whether a B-tree index may be read in key order to serve the column orderings.
+     *
+     * <p>With {@link OrderedIndexMode#AUTO}, the default, a scan with a limit that orders by one
+     * column with a B-tree index reads that index in key order and stops after {@code offset +
+     * limit} live rows, instead of sorting every row. This applies when the scan has no filter or a
+     * filter that the same index answers exactly. An index named in {@link
+     * #ignoredScalarIndices(List)} never serves the read. {@link OrderedIndexMode#OFF} always
+     * sorts. Other uses of scalar indices are not affected.
+     *
+     * @param orderedIndex the ordered index mode. Default is {@link OrderedIndexMode#AUTO}.
+     * @return Builder instance for method chaining.
+     */
+    public Builder orderedIndex(OrderedIndexMode orderedIndex) {
+      this.orderedIndex = Preconditions.checkNotNull(orderedIndex, "orderedIndex cannot be null");
+      return this;
+    }
+
+    /**
      * Set whether to only search indexed fragments.
      *
      * <p>This is a weak-consistency mode for vector search, full text search, and scalar-indexed
      * filters. It can reduce latency by skipping recently appended fragments that are not covered
      * by the relevant index.
+     *
+     * <p>For scalar expression filters, this applies only when the filter plan uses an index. If no
+     * index query remains, including after {@link #ignoredScalarIndices(List)}, the scan falls back
+     * to all selected fragments while retaining the original filter.
      *
      * @param fastSearch true to skip unindexed fragments, false otherwise. Default is false.
      * @return Builder instance for method chaining.
@@ -999,6 +1193,7 @@ public class ScanOptions {
     public ScanOptions build() {
       return new ScanOptions(
           fragmentIds,
+          fragmentSlices,
           indexSegments,
           batchSize,
           batchSizeBytes,
@@ -1010,6 +1205,7 @@ public class ScanOptions {
           offset,
           nearest,
           fullTextQuery,
+          fullTextIndexName,
           prefilter,
           withRowId,
           withRowAddress,
@@ -1019,6 +1215,8 @@ public class ScanOptions {
           lateMaterialization,
           columnOrderings,
           useScalarIndex,
+          ignoredScalarIndices,
+          orderedIndex,
           substraitAggregate,
           collectStats,
           fastSearch,

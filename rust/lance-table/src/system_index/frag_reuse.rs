@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+pub mod gate;
+pub mod ledger;
+pub mod lineage;
+pub mod metadata;
+pub mod retention;
+pub mod row_map;
+pub mod stable_partition;
+
 use std::{collections::HashMap, io::Cursor, sync::Arc};
 
 use arrow_array::cast::AsArray;
@@ -10,15 +18,64 @@ use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::row_addr_remap::{GroupInputWithLayout, RowAddrRemap};
 use lance_core::{Error, Result};
 use lance_select::RowAddrTreeMap;
+use prost::Name;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::format::pb::fragment_reuse_index_details::InlineContent;
-use crate::format::{ExternalFile, Fragment, pb};
+use crate::format::{ExternalFile, Fragment, IndexMetadata, pb};
 
 pub const FRAG_REUSE_INDEX_NAME: &str = "__lance_frag_reuse";
 pub const FRAG_REUSE_DETAILS_FILE_NAME: &str = "details.binpb";
+
+/// The current fragment reuse history, read ahead of a manifest build that
+/// cannot read the external details file it lives in.
+#[derive(Debug, Clone)]
+pub struct PreloadedFragReuseHistory {
+    /// The entry the history was read from. A build refuses a history read
+    /// from any other entry, so a stale read is never merged onto.
+    pub entry: Uuid,
+    /// The serialized `InlineContent`, exactly as stored.
+    pub content: bytes::Bytes,
+}
+
+/// What an action-based transaction's commit attempt supplies for the
+/// fragment reuse history, which applying the actions cannot work out alone.
+#[derive(Debug, Clone)]
+pub struct FragReuseActionInputs {
+    /// The current history when it lives in an external details file; an
+    /// inline history is read from the entry itself.
+    pub history: Option<PreloadedFragReuseHistory>,
+    /// Whether this build can serve a segment. Trimming the history counts
+    /// only such segments' coverage as having caught up, since a segment no
+    /// query can use answers for nothing.
+    pub index_is_usable: fn(&IndexMetadata) -> bool,
+}
+
+impl Default for FragReuseActionInputs {
+    /// No history read ahead, and every segment counted as usable.
+    fn default() -> Self {
+        Self {
+            history: None,
+            index_is_usable: |_| true,
+        }
+    }
+}
+
+/// Whether `index` is the fragment reuse index itself, not a user index that
+/// borrows its name.
+pub fn is_frag_reuse_index_entry(index: &IndexMetadata) -> bool {
+    index.name == FRAG_REUSE_INDEX_NAME
+        && index.index_details.as_ref().is_some_and(|details| {
+            details
+                .type_url
+                .rsplit_once('/')
+                .is_some_and(|(_, type_name)| {
+                    type_name.eq_ignore_ascii_case(&pb::FragmentReuseIndexDetails::full_name())
+                })
+        })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf)]
 pub struct FragDigest {
@@ -169,7 +226,10 @@ impl From<&FragReuseIndexDetails> for InlineContent {
             details.versions.iter().map(|m| m.into()).collect();
         // sort from oldest to latest version
         versions.sort_by_key(|v| v.dataset_version);
-        Self { versions }
+        Self {
+            legacy_versions: versions,
+            transitions: Vec::new(),
+        }
     }
 }
 
@@ -179,7 +239,7 @@ impl TryFrom<InlineContent> for FragReuseIndexDetails {
     fn try_from(content: InlineContent) -> Result<Self> {
         Ok(Self {
             versions: content
-                .versions
+                .legacy_versions
                 .into_iter()
                 .map(|m| m.try_into())
                 .collect::<Result<Vec<_>>>()?,
@@ -398,9 +458,9 @@ impl CompactFragReuseIndex {
     }
 
     /// Remap a record batch that contains a row_id column at index `row_id_idx`
-    /// Currently this assumes there are only 2 columns in the schema,
-    /// which is the case for all indexes.
-    /// For example, for btree, the schema is (value, row_id).
+    /// Rows whose row id was deleted are dropped from every column, and the
+    /// schema and column order are kept.
+    /// For example, for btree, the schema is (value, row_id) plus any carried columns.
     /// For vector index storage, the schema is (row_id, vector).
     pub fn remap_row_ids_record_batch(
         &self,
@@ -426,9 +486,20 @@ fn remap_row_ids_record_batch(
     row_id_idx: usize,
     remap: impl FnOnce(&mut [Option<u64>]),
 ) -> Result<RecordBatch> {
-    assert_eq!(batch.schema().fields().len(), 2);
-    let other_column_idx = 1 - row_id_idx;
-    let row_ids = batch.column(row_id_idx).as_primitive::<UInt64Type>();
+    let num_columns = batch.num_columns();
+    let row_id_column = batch.columns().get(row_id_idx).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "cannot remap row ids: row id column index {row_id_idx} is out of range for a batch with {num_columns} columns"
+        ))
+    })?;
+    let row_ids = row_id_column
+        .as_primitive_opt::<UInt64Type>()
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "cannot remap row ids: row id column {row_id_idx} of {num_columns} has type {}, expected UInt64",
+                row_id_column.data_type()
+            ))
+        })?;
     let mut remapped_row_ids = row_ids
         .values()
         .iter()
@@ -442,20 +513,20 @@ fn remap_row_ids_record_batch(
         .filter_map(|(idx, new_id)| new_id.map(|new_id| (idx as u64, new_id)))
         .unzip();
     let new_val_indices = UInt64Array::from_iter_values(val_indices);
-    let new_vals = arrow::compute::take(batch.column(other_column_idx), &new_val_indices, None)?;
-
-    let mut batch_data: Vec<(usize, ArrayRef)> = vec![
-        (
-            row_id_idx,
-            Arc::new(UInt64Array::from_iter_values(new_row_ids)) as ArrayRef,
-        ),
-        (other_column_idx, Arc::new(new_vals)),
-    ];
-    batch_data.sort_by_key(|(i, _)| *i);
-    Ok(RecordBatch::try_new(
-        batch.schema(),
-        batch_data.into_iter().map(|(_, item)| item).collect(),
-    )?)
+    let new_row_ids: ArrayRef = Arc::new(UInt64Array::from_iter_values(new_row_ids));
+    let columns = batch
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(idx, column)| {
+            if idx == row_id_idx {
+                Ok(new_row_ids.clone())
+            } else {
+                arrow::compute::take(column, &new_val_indices, None)
+            }
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
 
 fn remap_row_ids_array(
@@ -548,6 +619,7 @@ fn fragment_layout(
 mod tests {
 
     use super::*;
+    use arrow_array::record_batch;
     use rstest::rstest;
 
     fn addr(fragment_id: u32, offset: u32) -> u64 {
@@ -644,13 +716,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_compact_fri_rejects_invalid_changed_row_bitmap() {
+    #[rstest]
+    #[case::garbage(vec![1, 2, 3])]
+    // A plausible length prefix followed by a truncated body, so the failure happens inside
+    // treemap parsing rather than on the first read.
+    #[case::truncated_body([4u64.to_le_bytes().as_slice(), &[0xff; 6]].concat())]
+    fn test_compact_fri_rejects_invalid_changed_row_bitmap(#[case] changed_row_addrs: Vec<u8>) {
         let details = FragReuseIndexDetails {
             versions: vec![FragReuseVersion {
                 dataset_version: 1,
                 groups: vec![FragReuseGroup {
-                    changed_row_addrs: vec![1, 2, 3],
+                    changed_row_addrs,
                     old_frags: vec![digest(1, 1)],
                     new_frags: vec![digest(2, 1)],
                 }],
@@ -829,5 +905,341 @@ mod tests {
                 num_deleted_rows: 0,
             }]
         );
+    }
+
+    /// One rewrite group. `rewritten` is `(old_frag, offset)` in any order: the treemap sorts
+    /// and run-optimizes it, which is what compaction writes.
+    fn group(
+        rewritten: impl IntoIterator<Item = (u32, u32)>,
+        old_frags: Vec<FragDigest>,
+        new_frags: Vec<FragDigest>,
+    ) -> FragReuseGroup {
+        let mut addrs = RoaringTreemap::from_iter(
+            rewritten
+                .into_iter()
+                .map(|(frag, offset)| addr(frag, offset)),
+        );
+        addrs.optimize();
+        let mut changed_row_addrs = Vec::with_capacity(addrs.serialized_size());
+        addrs.serialize_into(&mut changed_row_addrs).unwrap();
+        FragReuseGroup {
+            changed_row_addrs,
+            old_frags,
+            new_frags,
+        }
+    }
+
+    /// One version per inner vec, numbered from 1 in order.
+    fn details(versions: Vec<Vec<FragReuseGroup>>) -> FragReuseIndexDetails {
+        FragReuseIndexDetails {
+            versions: versions
+                .into_iter()
+                .enumerate()
+                .map(|(i, groups)| FragReuseVersion {
+                    dataset_version: i as u64 + 1,
+                    groups,
+                })
+                .collect(),
+        }
+    }
+
+    fn open(details: FragReuseIndexDetails) -> CompactFragReuseIndex {
+        CompactFragReuseIndex::try_new(Uuid::new_v4(), details).expect("index should open")
+    }
+
+    #[test]
+    fn test_compact_fri_maps_moved_deleted_and_untouched() {
+        let index = open(details(vec![vec![group(
+            [(0, 0), (0, 2)],
+            vec![digest(0, 3)],
+            vec![digest(10, 2)],
+        )]]));
+
+        // Moved, in read order.
+        assert_eq!(index.remap_row_id(addr(0, 0)), Some(addr(10, 0)));
+        assert_eq!(index.remap_row_id(addr(0, 2)), Some(addr(10, 1)));
+        // Offset 1 was deleted before compaction: gone, not unchanged.
+        assert_eq!(index.remap_row_id(addr(0, 1)), None);
+        // A fragment no group covers is left alone.
+        assert_eq!(index.remap_row_id(addr(9, 0)), Some(addr(9, 0)));
+        // The output address is not remapped again.
+        assert_eq!(index.remap_row_id(addr(10, 0)), Some(addr(10, 0)));
+        // Past the fragment's recorded row count there was no row to rewrite or delete, so
+        // the address is not the remap's to answer and passes through unchanged.
+        assert_eq!(index.remap_row_id(addr(0, 3)), Some(addr(0, 3)));
+        assert_eq!(index.remap_row_id(addr(0, 99)), Some(addr(0, 99)));
+    }
+
+    #[test]
+    fn test_compact_fri_pairs_rows_in_read_order_not_address_order() {
+        // `old_frags` records the order compaction read the fragments, and rows are paired
+        // positionally in that order rather than by address. The two coincide in practice,
+        // since the manifest keeps its fragment list id-sorted, so this input is not
+        // reachable from any current writer. It is pinned because it records which pairing
+        // is the correct one, and would catch a regression if that invariant stopped holding.
+        let index = open(details(vec![vec![group(
+            [(4, 0), (4, 1), (3, 0), (3, 1)],
+            vec![digest(4, 2), digest(3, 2)],
+            vec![digest(10, 4)],
+        )]]));
+
+        assert_eq!(index.remap_row_id(addr(4, 0)), Some(addr(10, 0)));
+        assert_eq!(index.remap_row_id(addr(4, 1)), Some(addr(10, 1)));
+        assert_eq!(index.remap_row_id(addr(3, 0)), Some(addr(10, 2)));
+        assert_eq!(index.remap_row_id(addr(3, 1)), Some(addr(10, 3)));
+    }
+
+    #[test]
+    fn test_compact_fri_handles_large_run_optimized_bitmaps() {
+        // Real payloads span fragments of up to `max_rows_per_file` and are run-optimized
+        // before serializing, so the offsets land in run and bitmap containers rather than
+        // the small array containers every other test here uses. This is what exercises the
+        // rank lookup on those container types.
+        const ROWS: u32 = 200_000;
+        let holes = [7u32, 65_535, 65_536, 131_072];
+        let kept: Vec<u32> = (0..ROWS).filter(|o| !holes.contains(o)).collect();
+        let index = open(details(vec![vec![group(
+            kept.iter().map(|&o| (0u32, o)),
+            vec![digest(0, ROWS as usize)],
+            vec![digest(10, kept.len())],
+        )]]));
+
+        // Every kept offset shifts down by the number of holes below it.
+        for probe in [0u32, 6, 8, 65_534, 65_537, 131_073, ROWS - 1] {
+            let rank = probe - holes.iter().filter(|&&h| h < probe).count() as u32;
+            assert_eq!(
+                index.remap_row_id(addr(0, probe)),
+                Some(addr(10, rank)),
+                "offset {probe}"
+            );
+        }
+        for hole in holes {
+            assert_eq!(index.remap_row_id(addr(0, hole)), None, "hole {hole}");
+        }
+    }
+
+    #[test]
+    fn test_compact_fri_resolves_across_many_new_fragments() {
+        // A task whose output exceeds `max_rows_per_file` rolls into several fragments. With
+        // only one or two ranges the search for the destination fragment never lands
+        // strictly inside the list, so a mid-list off-by-one would go unnoticed.
+        let new: Vec<FragDigest> = (10..15).map(|id| digest(id, 3)).collect();
+        let index = open(details(vec![vec![group(
+            (0..15u32).map(|o| (0u32, o)),
+            vec![digest(0, 15)],
+            new,
+        )]]));
+
+        for offset in 0..15u32 {
+            let expected = addr(10 + offset / 3, offset % 3);
+            assert_eq!(
+                index.remap_row_id(addr(0, offset)),
+                Some(expected),
+                "{offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compact_fri_skips_emptied_fragment_without_shifting_later_ones() {
+        // The emptied fragment sits between two live ones. If its rows were charged to the
+        // running position, frag 1's rows would land two slots late.
+        let index = open(details(vec![vec![group(
+            [(0, 0), (0, 1), (1, 0), (1, 1)],
+            vec![digest(0, 2), digest(7, 2), digest(1, 2)],
+            vec![digest(10, 4)],
+        )]]));
+
+        assert_eq!(index.remap_row_id(addr(0, 0)), Some(addr(10, 0)));
+        assert_eq!(index.remap_row_id(addr(0, 1)), Some(addr(10, 1)));
+        assert_eq!(index.remap_row_id(addr(1, 0)), Some(addr(10, 2)));
+        assert_eq!(index.remap_row_id(addr(1, 1)), Some(addr(10, 3)));
+        // The emptied fragment is covered, so its addresses are deleted rather than kept.
+        assert_eq!(index.remap_row_id(addr(7, 0)), None);
+        assert_eq!(index.remap_row_id(addr(7, 1)), None);
+        // A fragment outside the group is still untouched.
+        assert_eq!(index.remap_row_id(addr(8, 0)), Some(addr(8, 0)));
+    }
+
+    #[test]
+    fn test_compact_fri_composes_a_deep_chain() {
+        // Version i rewrites fragment i into fragment i+1, so a row entering at (0,0) must
+        // arrive at (32,0) having passed through every link.
+        const VERSIONS: u32 = 32;
+        let chain = (0..VERSIONS)
+            .map(|i| {
+                vec![group(
+                    [(i, 0)],
+                    vec![digest(i as u64, 1)],
+                    vec![digest(i as u64 + 1, 1)],
+                )]
+            })
+            .collect();
+        let index = open(details(chain));
+
+        assert_eq!(index.remap_row_id(addr(0, 0)), Some(addr(VERSIONS, 0)));
+        // Entering midway walks only the remaining links.
+        assert_eq!(
+            index.remap_row_id(addr(VERSIONS / 2, 0)),
+            Some(addr(VERSIONS, 0))
+        );
+    }
+
+    #[test]
+    fn test_compact_fri_deletion_mid_chain_is_terminal() {
+        // v1 moves (0,0) -> (10,0); v2 covers frag 10 and keeps nothing, so the row dies.
+        // v3 also covers frag 10 and would move it on, so a walk that failed to stop would
+        // resurrect the row at (30,0) rather than merely passing a stale address along.
+        let index = open(details(vec![
+            vec![group([(0, 0)], vec![digest(0, 1)], vec![digest(10, 1)])],
+            vec![group([], vec![digest(10, 1)], vec![])],
+            vec![group([(10, 0)], vec![digest(10, 1)], vec![digest(30, 1)])],
+        ]));
+
+        assert_eq!(index.remap_row_id(addr(0, 0)), None);
+        // Entering at the intermediate address still dies in v2, before v3 is consulted.
+        assert_eq!(index.remap_row_id(addr(10, 0)), None);
+    }
+
+    #[test]
+    fn test_compact_fri_keeps_groups_in_one_version_independent() {
+        // One compaction commits several rewrite groups. They share a version, so they
+        // collapse into a single remap step, and each group's positions restart.
+        let index = open(details(vec![vec![
+            group([(0, 0), (0, 1)], vec![digest(0, 2)], vec![digest(10, 2)]),
+            group([(1, 0), (1, 1)], vec![digest(1, 2)], vec![digest(11, 2)]),
+        ]]));
+
+        assert_eq!(index.remap_row_id(addr(0, 1)), Some(addr(10, 1)));
+        // Group 2's first row starts at its own new fragment, not offset 2 of frag 10.
+        assert_eq!(index.remap_row_id(addr(1, 0)), Some(addr(11, 0)));
+        assert_eq!(index.remap_row_id(addr(1, 1)), Some(addr(11, 1)));
+    }
+
+    #[rstest]
+    #[case::no_versions(vec![])]
+    #[case::version_without_groups(vec![vec![]])]
+    fn test_compact_fri_with_nothing_to_remap(#[case] versions: Vec<Vec<FragReuseGroup>>) {
+        let index = open(details(versions));
+        assert!(index.is_empty());
+        assert_eq!(index.remap_row_id(addr(0, 0)), Some(addr(0, 0)));
+    }
+
+    #[rstest]
+    // Rewritten rows and new-fragment rows must match exactly, or positions are unsound.
+    #[case::too_few_new_rows(vec![(0, 0), (0, 1)], vec![digest(0, 2)], vec![digest(10, 1)])]
+    #[case::too_many_new_rows(vec![(0, 0)], vec![digest(0, 1)], vec![digest(10, 2)])]
+    fn test_compact_fri_rejects_row_count_mismatch(
+        #[case] rewritten: Vec<(u32, u32)>,
+        #[case] old_frags: Vec<FragDigest>,
+        #[case] new_frags: Vec<FragDigest>,
+    ) {
+        let details = details(vec![vec![group(rewritten, old_frags, new_frags)]]);
+        let error = CompactFragReuseIndex::try_new(Uuid::new_v4(), details)
+            .expect_err("inconsistent details should be rejected");
+        assert!(
+            error.to_string().contains("old rows"),
+            "expected the row-count validation, got: {error}"
+        );
+    }
+
+    /// Fragment 0 is rewritten into fragment 10 with its offset 1 deleted.
+    /// Fragment 9 is not part of the compaction.
+    fn page_remap() -> CompactFragReuseIndex {
+        open(details(vec![vec![group(
+            [(0, 0), (0, 2), (0, 3)],
+            vec![digest(0, 4)],
+            vec![digest(10, 3)],
+        )]]))
+    }
+
+    /// A B-tree page with carried columns after `values` and `ids`.
+    fn carried_btree_page() -> RecordBatch {
+        record_batch!(
+            ("values", Int32, [0, 1, 2, 3, 4]),
+            (
+                "ids",
+                UInt64,
+                [addr(0, 0), addr(0, 1), addr(0, 2), addr(9, 0), addr(0, 3)]
+            ),
+            ("x", Int64, [Some(0), Some(10), None, Some(30), Some(40)]),
+            (
+                "s",
+                Utf8,
+                [Some("s0"), Some("s1"), Some("s2"), None, Some("s4")]
+            )
+        )
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::row_id_first(
+        record_batch!(
+            ("ids", UInt64, [addr(0, 0), addr(0, 1), addr(0, 2), addr(9, 0), addr(0, 3)]),
+            ("vector", Float32, [0.0, 1.0, 2.0, 3.0, 4.0])
+        )
+        .unwrap(),
+        0,
+        record_batch!(
+            ("ids", UInt64, [addr(10, 0), addr(10, 1), addr(9, 0), addr(10, 2)]),
+            ("vector", Float32, [0.0, 2.0, 3.0, 4.0])
+        )
+        .unwrap()
+    )]
+    #[case::row_id_second(
+        record_batch!(
+            ("values", Int32, [0, 1, 2, 3, 4]),
+            ("ids", UInt64, [addr(0, 0), addr(0, 1), addr(0, 2), addr(9, 0), addr(0, 3)])
+        )
+        .unwrap(),
+        1,
+        record_batch!(
+            ("values", Int32, [0, 2, 3, 4]),
+            ("ids", UInt64, [addr(10, 0), addr(10, 1), addr(9, 0), addr(10, 2)])
+        )
+        .unwrap()
+    )]
+    #[case::carried_btree_page(
+        carried_btree_page(),
+        1,
+        record_batch!(
+            ("values", Int32, [0, 2, 3, 4]),
+            ("ids", UInt64, [addr(10, 0), addr(10, 1), addr(9, 0), addr(10, 2)]),
+            ("x", Int64, [Some(0), None, Some(30), Some(40)]),
+            ("s", Utf8, [Some("s0"), Some("s2"), None, Some("s4")])
+        )
+        .unwrap()
+    )]
+    #[case::empty_carried_btree_page(
+        carried_btree_page().slice(0, 0),
+        1,
+        carried_btree_page().slice(0, 0)
+    )]
+    fn test_remap_row_ids_record_batch_keeps_columns_aligned(
+        #[case] page: RecordBatch,
+        #[case] row_id_idx: usize,
+        #[case] expected: RecordBatch,
+    ) {
+        let remapped = page_remap()
+            .remap_row_ids_record_batch(page, row_id_idx)
+            .unwrap();
+        assert_eq!(remapped, expected);
+    }
+
+    #[rstest]
+    #[case::row_id_index_out_of_range(
+        4,
+        "row id column index 4 is out of range for a batch with 4 columns"
+    )]
+    #[case::row_id_column_not_uint64(0, "row id column 0 of 4 has type Int32, expected UInt64")]
+    fn test_remap_row_ids_record_batch_rejects_bad_row_id_column(
+        #[case] row_id_idx: usize,
+        #[case] expected_message: &str,
+    ) {
+        let error = page_remap()
+            .remap_row_ids_record_batch(carried_btree_page(), row_id_idx)
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(expected_message), "{error}");
     }
 }

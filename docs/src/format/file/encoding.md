@@ -55,8 +55,10 @@ Structural encoding is fairly complicated! However, the goal is to suck out all 
 scheduling so that compression libraries can focus on compression. This keeps our compression traits simple
 without sacrificing our ability to perform random access.
 
-There are only a few structural encodings. The structural encoding is described by the `PageLayout` message and
-is the top-level message for the encoding.
+Lance 2.1 and 2.2 describe structural encodings with `lance.encodings21.PageLayout`.
+Their protobuf schema contains only stable layouts and codecs.
+Sparse planes, Range, and MonotonicDelta belong to 2.3.
+Lance 2.3 uses the independent planes described in [Planar Page Layout](#planar-page-layout).
 
 ```protobuf
 %%% proto.message.PageLayout %%%
@@ -327,126 +329,315 @@ The protobuf for the full zip layout describes the compression of the data buffe
 size of the control words and how many bits we have per value (for fixed-width data) or how many bits we
 have per offset (for variable-width data).
 
-### Sparse Page Layout
+### Planar Page Layout
 
-Sparse pages require Lance 2.3. They represent flat or nested Arrow structure directly as slot-domain mappings instead
-of dense repetition and definition events. Writers emit this layout only in files declared as 2.3 or above. The layout is
-identified only by `PageLayout`; field metadata does not identify the layout of an existing page.
+The **unstable Lance 2.3** format uses `lance.encodings23.PlanarLayout` as every primitive page's
+encoding description. Both the structure and value planes are required. Earlier unstable 2.3 metadata
+is not supported. Lance 2.0, 2.1, and 2.2 retain their original metadata and physical grammars.
 
-A domain is a layer-local integer coordinate space `[0, num_slots)`, and a slot is one element in that space. The
-outer-most domain contains the page's top-level rows. Each layer maps its parent domain to the next layer's parent
-domain, and the terminal child domain contains the leaf value slots stored in value chunks.
+`encodings_v2_3.proto` defines the complete 2.3 metadata grammar, including the recursive
+`lance.encodings23.CompressiveEncoding` tree and repetition/definition layer interpretations.
+It does not import the stable `encodings_v2_1.proto`. Range, MonotonicDelta, generic variable-width
+offsets, and generic unsigned sequence compositions belong to 2.3. The stable `lance.encodings21` package
+contains only the 2.1/2.2 grammar; matching codec names across packages do not imply that their
+allowed compositions are interchangeable.
 
-Structural layers are ordered from outer-most to inner-most:
+```text
+PlanarLayout
++-- structure
+|   +-- Dense: repetition/definition layer interpretations
+|   +-- Sparse: outer-to-inner slot-domain mappings
++-- values
+    +-- Chunked: independently compressed mini-blocks, optional dictionary
+    +-- Zipped: individually addressable fixed- or variable-width values
+    +-- Indexed: sparse slot indices into individually addressable dictionary items
+    +-- Constant: one inline non-null scalar
+    +-- None: no materialized leaf values
+```
 
-- validity maps a nullable item or struct slot to valid or null
+| Structure | Chunked | Zipped | Indexed | Constant | None |
+|---|---|---|---|---|---|
+| Dense | Dense levels alongside values | Control words alongside values | Not supported | Trivial all-valid layers only | Single null leaf only |
+| Sparse | All terminal slots, including null slots | Only materialized leaf values | All terminal slot indices; addressed dictionary items | Scalar at materialized leaf positions | No materialized values, or an empty-struct leaf |
+
+Dense layers run from inner-most to outer-most. Dense chunked and zipped values retain the existing
+u32 mini-block and full-zip physical grammars. Their dense level metadata lives in `DenseChunkLevels`
+or `DenseZipLevels`; these messages must be absent with sparse structure. Compression descriptors,
+including generic variable-width offsets, follow the 2.3 compression grammar.
+
+When chunks share a page dictionary, `ChunkedValues.dictionary` contains its item `compression`
+and positive item count `num_items`. Otherwise the field is absent.
+
+A materialized leaf position is valid in every ancestor layer and in the terminal validity layer.
+Null structs and fixed-size lists exclude all their child positions. Readers derive this set from
+structure, without an additional stored leaf-position map. Sparse zipped values follow these
+positions in increasing order. A null-only selection requires no value I/O after structural initialization.
+
+Indexed values require sparse structure and a binary or string leaf. The first buffer contains
+one encoded unsigned 32-bit index for every terminal slot, including null slots. The remaining two
+buffers contain zipped dictionary items and their byte-offset table. Every index is less than the
+item count. Indices use the typed unsigned sequence grammar; metadata-only encodings have an empty first buffer. Items have no dense controls, and item count equals visible item count. Readers initialize
+indices and item offsets, validate their domains, then fetch only dictionary items referenced by the
+selected slots. Repeated indices may share one item read. Null semantics remain entirely structural.
+
+Constant stores exactly one non-null fixed-width scalar, between 1 and 32 bytes, whose width matches
+the leaf type. Boolean uses one byte. It excludes nested values and variable-width scalars. Constant
+and None have no value buffers; sparse structural buffers may still be required.
+
+Blob v1 binary pages are not part of the 2.3 grammar. Blob v2 descriptor structs use ordinary planar
+pages for their descriptor fields; external blob storage and lifecycle remain unchanged.
+
+Writers choose the two planes independently. The current writer uses sparse structure for an explicit
+`sparse` request with nontrivial structure, dense structural-budget overflow, complex constants,
+structural-only pages, and mostly-null wide values. Trivial all-valid pages remain dense. Narrow
+sparse values use chunked storage; wide values use zipped storage. Dictionary and variable-width
+packed structs can compose with sparse structure. Codec selection is a writer policy, not a reader restriction.
+
+```protobuf
+%%% proto.message.PlanarLayout %%%
+```
+
+```protobuf
+%%% proto.message.StructuralPlane %%%
+```
+
+```protobuf
+%%% proto.message.DenseStructure %%%
+```
+
+```protobuf
+%%% proto.message.ValuePlane %%%
+```
+
+```protobuf
+%%% proto.message.IndexedValues %%%
+```
+
+```protobuf
+%%% proto.message.ChunkedValues %%%
+```
+
+```protobuf
+%%% proto.message.ChunkedDictionary %%%
+```
+
+```protobuf
+%%% proto.message.DenseChunkLevels %%%
+```
+
+```protobuf
+%%% proto.message.ZippedValues %%%
+```
+
+```protobuf
+%%% proto.message.DenseZipLevels %%%
+```
+
+```protobuf
+%%% proto.message.ConstantValue %%%
+```
+
+```protobuf
+%%% proto.message.NoValues %%%
+```
+
+#### Dense Chunk Levels and Repetition Index
+
+The repetition index is buffer 2 without a dictionary and buffer 3 with a dictionary. Padding outside
+the buffer does not contribute to its recorded size. At zero depth the index descriptor and buffer
+are absent. For dense chunked pages with a repetition stream, the writer uses depth one.
+
+Let `n` be the number of 4-byte chunk metadata words in buffer 0 and `stride` be `repetition_index_depth + 1`.
+Each chunk has `stride` unsigned entries. When `repetition_index` is absent at positive depth, the
+buffer contains `n * stride` contiguous little-endian `u64` values in chunk order.
+A packed index requires a repetition stream and a depth between 1 and the number of list layers,
+inclusive, with a maximum depth of 65,535. Each entry fits in 16 bits. Each chunk packs consecutive
+pairs of entries into `u32` values, with the first entry in the low 16 bits and the second in the high
+16 bits. If `stride` is odd, the final high half of each chunk is zero. The `n * ceil(stride / 2)` values
+follow the [generic unsigned block contract](#generic-unsigned-blocks) with width `u32`. A metadata-only
+codec has a zero-length index buffer at the same ordinal. A payload-bearing codec stores its single
+payload in that buffer. Decoding a page's index requires no other page.
+
+For top-level row lookup, entry 0 (`ends`) counts rows ending in the chunk. A nonzero entry 1
+(`partial`) indicates a trailer, where a row continues into the next chunk. At depth one, `partial`
+counts the suffix of the chunk's repetition levels starting at the last top-level repetition marker,
+including that marker. If the row continues and the chunk contains no such marker, `partial` counts
+all its repetition levels. When the last row in the chunk ends at the chunk boundary or at the end of
+the page, `partial` is zero. Entries at index 2 and above are opaque to top-level lookup and packing
+preserves their values.
+
+A chunk has a preamble if the preceding chunk has a trailer. The first chunk has no preamble.
+The number of rows starting in a chunk is `ends` plus the trailer indicator minus the preamble
+indicator. The prefix sum gives each chunk's first row. In a packed index, `ends + partial` must be
+at most 65,535, and a chunk with no row starts must continue a preceding row. Readers verify that
+the prefix sum ends at the page row count and the last chunk has no trailer. Readers reject mismatched
+counts or payload arity, nonzero unused halves, and overflow in lengths, cardinalities, or row calculations.
+
+#### Fixed-Size List Values
+
+A `FixedSizeList` compression descriptor preserves one layer of a fixed-size list of fixed-width items
+in the value plane. Its nested dimensions must match the fixed-size list layers of the leaf column.
+Let `c_i` be the product of the dimensions from the outermost value layer through layer `i`, and let
+`D` be the product through the innermost layer. Dimensions are positive. A value-plane row is one
+complete fixed-size list value, with `D` leaf items. Counts and byte sizes derived from dimensions
+must fit without overflow.
+
+The structure plane represents enclosing lists and structs and the validity of the fixed-size list value
+itself. Each `has_validity` flag describes that layer's *children*, with `c_i` validity bits per value-plane
+row. Child validity beneath this boundary is stored in the value-plane bitmaps. In sparse structure the
+terminal domain contains complete fixed-size list values in leaf-column order. Each dimension belongs
+to its matching schema layer in exactly one plane. For a fixed-size list of structs with a fixed-size
+list field, the outer dimension belongs to a `SparseFixedSizeListLayer`, and the field's dimensions
+belong to `FixedSizeList` compression descriptors. Readers validate the structural layers and the
+value descriptor against their respective portions of the schema path.
+
+In `ChunkedValues`, each mini-block contains whole value-plane rows. The chunk count in Buffer 0
+counts those rows, so a chunk with `N` rows decodes `N * D` leaf items. With dense structure,
+`num_items` counts the value-plane rows across the page, excluding structural events with no value.
+With sparse structure, chunks cover all terminal slots including null placeholders. The terminal domain
+determines the count and `num_items` is zero. Each chunk stores the validity buffers in
+outermost-to-innermost order, followed by the leaf codec's buffers. Each validity buffer occupies
+`ceil(N * c_i / 8)` bytes, with the least significant bit of the first byte describing the first child.
+`ChunkedValues.num_buffers` is the number of present validity buffers plus the number of leaf buffers.
+
+The innermost descriptor uses one of these leaf codecs:
+
+- `Flat` with a positive bit width and absent `data` uses one buffer.
+- `Constant` with absent `value` represents all-null children of the last described layer and uses
+  zero leaf buffers. An all-null child can itself be a fixed-size list.
+- `OutOfLineBitpacking` uses one buffer of 1024-item FastLanes blocks over the flattened chunk.
+  Blocks run across fixed-size list rows within the chunk. Its `compressed_bits_per_value` is
+  at most the original 8-, 16-, 32-, or 64-bit width. The final
+  partial block can be raw or padded to 1024 items and packed. Its byte length selects the
+  representation, with equal lengths interpreted as raw.
+- `InlineBitpacking` with absent `values` uses one buffer. It consists of `ceil(N * D / 1024)`
+  consecutive segments. Each segment starts with its packed bit width as an unsigned little-endian
+  word of the original 8-, 16-, 32-, or 64-bit width, followed by `128 * packed_width` bytes containing
+  1024 FastLanes-packed items. Its packed width is at most the original width. Only the last segment
+  may contain padding items. Readers consume exactly the number of segments and bytes implied by the
+  item count and segment widths. Each standalone scalar `InlineBitpacking` mini-block still has one
+  segment.
+- `Rle` uses the mini-block run values and run lengths buffers, in that order, with the existing
+  fixed-width child grammar.
+- `ByteStreamSplit` uses one buffer. Its `bits_per_value` is 32 or 64.
+- `Alp` uses four buffers for 32- or 64-bit floating-point items. All chunks share the page's ALP
+  descriptor and buffer count. The codec decodes the flattened chunk count, and exception positions
+  are 16-bit indices into that flattened chunk.
+- `General` wraps one of the payload-bearing leaf codecs above and compresses its first buffer.
+  It appears inside the fixed-size list layers, after all validity buffers. The other leaf buffers
+  retain the inner codec's framing.
+
+In fixed-width `ZippedValues`, a fixed-size list can also use `OutOfLineBitpacking` with the same
+width descriptor. Each row starts a fresh sequence of 1024-item blocks. With original width `w` and
+packed width `b`, each complete block uses `128 * b` bytes. A tail of `r = D % 1024` items uses
+`min(r * w / 8, 128 * b)` bytes. Writers store it raw when `r * w / 8` is at most `128 * b`, and readers
+interpret equal lengths as raw. A row starts with one `ceil(c_i / 8)`-byte child validity bitmap for each
+layer with `has_validity`, in outermost-to-innermost order, followed by the packed leaf frame. Bits in
+each bitmap are stored least-significant bit first. `bits_per_value` must equal the width in bits derived
+from those bitmaps and the leaf frame, be positive, and be divisible by eight. Readers reject a mismatch.
+
+With dense structure, `num_items` counts control events, including events without a visible value (such
+as an empty enclosing list). `num_visible_items` counts the visible fixed-size list slots, including
+visible null slots. Each visible event in a fixed-width stream carries a row frame, including when the
+list itself is null. A control word precedes each event when repetition or definition levels are present.
+Its bytes are outside `bits_per_value`. The repetition index locates top-level rows when repetition
+levels are present. For an unindexed stream with zero repetition and definition bits, the shared dense
+full-zip reader also accepts one zero padding byte before each fixed-width frame when the total buffer
+length matches that stride.
+
+With sparse structure, `num_items` and `num_visible_items` both count materialized fixed-size list slots.
+Frames follow the materialized positions in order, without control words or frames for null slots.
+
+Outer `General` wraps each complete fixed-width row independently in variable-width `ZippedValues`.
+It requires `bits_per_offset` addressing, with the usual variable-width length prefixes and byte index.
+The child describes the uncompressed row width, including child validity and the leaf frame. In dense
+streams the control word remains outside the compressed frame. A valid visible event carries a length
+prefix and a frame. A visible null event stores its control word alone and contributes one slot to
+`num_visible_items`. The reader reconstructs an empty payload for that slot, represented by equal
+adjacent offsets in memory, and restores null validity from the control word.
+
+`Pcodec` and `AxisDelta` retain their own plain `Flat` leaf grammar when wrapping fixed-size list
+layers. The new leaf codecs and compositions apply only to unstable Lance 2.3 planar values. Stable
+Lance 2.1 and 2.2 fixed-size list descriptors retain nested `FixedSizeList` with a `Flat` or `Constant`
+leaf.
+
+#### Sparse Structural Domains
+
+A domain is a layer-local coordinate space `[0, size)`. Layers are ordered from outer-most to inner-most:
+
+- validity preserves the domain and identifies null slots
 - list maps non-empty parent slots to variable-size child ranges
-- fixed-size-list maps each parent slot to a child range of a fixed dimension
+- fixed-size-list maps each parent slot to `dimension` children
 
-The layer list may be empty for a flat, non-nullable leaf page. In that case the scheduling domain and
-`num_visible_items` must be equal. The explicit writer currently emits its normalized all-valid layer even when a flat
-page could use this shorter wire representation.
+The outer domain contains logical page rows. To obtain its size, divide the page metadata's row count by the product
+of all fixed-size-list layer dimensions, including dimensions below variable-size lists. Dimensions must be positive,
+the product must not overflow, and the division must be exact. With no fixed-size-list layers the product is one.
 
-A list slot that is valid and absent from `non_empty_positions` is an empty list. Maps use the same structural contract
-as lists. The terminal child-domain size equals `SparseLayout.num_visible_items`.
+Each layer's parent size is the preceding child size. Validity preserves that size; fixed-size-list multiplies it by
+`dimension`; list supplies `num_child_slots`, which must equal the sum of its counts. Keeping this list summary permits
+downstream domains to be determined without reading structural payloads. The terminal domain is the leaf slot count,
+including null leaf slots. The layer list may be empty for a flat, non-nullable page.
 
-`SparseLayout.num_visible_items` is the number of leaf value slots encoded in value chunks. Null leaf slots count
-because they still occupy positions in Arrow's leaf value buffer; a nullable primitive with 100 slots, including 30
-nulls, has 100 visible items. `SparseLayout.num_items` is the number of entries in the equivalent dense repetition and
-definition stream. It equals `num_visible_items` plus one structural placeholder for every list slot without children.
-The first layer's `num_slots` is the logical top-level row count used for projection.
+A valid list slot absent from `non_empty_positions` is an empty list. Null list slots have no children.
+Maps use the same structural contract as lists.
 
-Position sets have four semantic representations: `empty`, `all`, one non-empty `range`, or an `explicit`
-delta-compressed `u64` buffer. Count sets are `empty`, one positive `constant` value, or an `explicit` compressed `u64`
-buffer. Every layer has a `SparseValiditySet` whose meaning is explicit:
+#### Structural Sequences
 
-- `SPARSE_VALIDITY_NULL_POSITIONS`: stored positions are null and all other positions are valid
-- `SPARSE_VALIDITY_VALID_POSITIONS`: stored positions are valid and all other positions are null
+Positions and list counts are [generic unsigned blocks](#generic-unsigned-blocks) with inline `CompressiveEncoding`
+descriptors and unsigned 64-bit values. Positions are absolute, strictly increasing, and below their parent-domain
+size. Counts are positive child counts in non-empty-position order. Sparse applies no additional transform.
 
-The unspecified validity meaning is invalid. Both polarities are part of the wire contract and have identical Arrow
-semantics after normalization.
+`SparseValiditySet.num_positions` supplies the validity sequence cardinality.
+`SparseListLayer.num_non_empty_positions` supplies both the non-empty position and count sequence cardinalities.
+Descriptors are required even for empty sequences; encoding and payload rules follow the generic block contract.
 
-#### Writer Selection
+Every layer has validity with one of two meanings:
 
-Writers may emit this layout only for Lance 2.3+ fields. A field can request it explicitly with
-`lance-encoding:structural-encoding=sparse`; the same request is an input error for earlier file versions. Without an
-explicit structural encoding, the Lance 2.3 writer selects sparse only when the dense mini-block repetition/definition
-budget would split the page or one top-level row exceeds that budget, and only when the value path is supported by the
-sparse writer. Explicit `miniblock`, `fullzip`, and `sparse` requests are not changed by this automatic policy. Lance
-2.2 and earlier writers never select sparse.
+- `SPARSE_VALIDITY_NULL_POSITIONS`: stored positions are null; all other positions are valid
+- `SPARSE_VALIDITY_VALID_POSITIONS`: stored positions are valid; all other positions are null
 
-Unsupported sparse value paths, including dictionary values and variable-width packed structs, retain their dense
-behavior. Writers normalize Arrow validity and list structure once. Within-budget dense pages do not build sparse
-position/count plans. All-valid layers use null positions plus `empty`; all-null layers use valid positions plus
-`empty`. Other layers choose the validity polarity with the lower semantic encoded cost, with ties using null
-positions. Field metadata controls writer selection only: readers always use `PageLayout` to determine the layout of
-an encoded page and must not use field metadata for that decision.
+The unspecified meaning is invalid. Non-empty list positions must be valid.
 
-Pages without a value payload keep the existing canonical `ConstantLayout`: structural-only types such as an empty
-struct, and leaf pages whose visible values are all null, do not emit `SparseLayout`. An explicitly sparse page with
-at least one non-null visible value does emit `SparseLayout`, even when all non-null values are equal. This boundary
-avoids introducing a second structural-only representation without evidence that it improves the existing constant
-encoding.
+#### Sparse Buffers
 
-#### Buffers and Selective Reads
+Value buffers precede structural buffers:
 
-A sparse page contains the following physical buffers:
+- Chunked uses the shared u32 mini-block grammar: chunk metadata, chunk data, then an optional dictionary.
+  Chunk metadata uses the same packed size/count words as dense mini-blocks. The value count equals
+  the terminal slot domain. There are no repetition/definition streams or repetition index.
+  `num_buffers` describes the value codec's buffers per chunk; `num_items` is zero because structure
+  determines the count. The optional dictionary is shared by all value chunks.
+- Fixed-width zipped uses one value buffer. Each materialized value occupies `bits_per_value / 8`
+  bytes. The buffer length must equal that width times `num_items`.
+- Variable-width zipped uses the full-zip value buffer and byte index. There are no control words;
+  each value retains the full-zip length prefix. The index contains `num_items + 1` absolute byte
+  offsets, using the width derived from the index buffer's length. Both zipped counts equal the
+  number of materialized leaf positions.
+- Constant and None use no value buffers.
 
-| Buffer | Contents |
-| ------ | -------- |
-| 0 | Value chunk metadata, one 8-byte entry per chunk |
-| 1 | Mini-block compressed value chunks without repetition or definition levels |
-| 2+ | One buffer for each explicit position or count set, in structural-layer field order |
+Remaining buffers contain zero or one payload per generic structural sequence. Sequences are visited in
+outer-to-inner layer order. Within a list layer the order is non-empty positions, counts, then validity positions.
+Validity and fixed-size-list layers contain only their validity sequence. Each sequence consumes the payload count
+specified by its generic codec; missing or extra buffers are invalid.
 
-Each value chunk metadata entry stores `(chunk_size / 8) - 1` as little-endian `u32`, followed by its visible value
-count as little-endian `u32`. Chunk sizes must be positive multiples of 8 and fit this representation. The sum of
-chunk sizes must equal buffer 1 exactly and the sum of chunk value counts must equal `num_visible_items`. A value chunk
-contains at most 32,768 visible values. `num_buffers` describes the number of value buffers inside every chunk and
-excludes the structural buffers.
-
-General-compressed sparse buffers use the existing length-prefixed LZ4 or Zstd representation and must not contain
-another general-compression wrapper. SparseLayout does not impose additional size or descriptor-complexity limits on
-otherwise representable buffers.
-
-Readers normalize structural metadata once, project requested top-level ranges through each layer, and read only value
-chunks that intersect the resulting leaf ranges. When no leaf range remains, readers rebuild offsets and validity from
-the structural plan without reading buffer 1.
-
-#### Caching and Point Reads
-
-Reader initialization loads buffer 0 and every explicit structural buffer, then validates and normalizes them into a
-cached page plan. The cached state contains parsed value-chunk descriptors and prefix offsets, decoded semantic
-position/count sets, validity, and the ordered structural layers. It does not contain value payload bytes from buffer
-1. The plan is cached per field and page and reused by later scans, range reads, and takes.
-
-After that plan is cached, reading one primitive leaf value reads only the value chunk that contains it. A cold read
-first loads the structural metadata and then the intersecting value chunk. Reading one top-level list or
-fixed-size-list value may intersect multiple leaf chunks and reads each intersecting chunk. A selection whose projected
-structure contains no leaf slots reads no value chunk.
+The structural domains map row selections to terminal leaf ranges. Chunked reads fetch only intersecting
+mini-blocks. Zipped reads map selected materialized leaf positions to byte ranges. Empty terminal selections
+require no value payload. Cache placement is an implementation choice.
 
 #### Validation
 
-Readers must reject malformed sparse metadata instead of inferring or repairing it. Required checks include:
-
-- physical buffer count, chunk-count bounds, and every checked offset/size range
-- first-layer row domain, adjacent parent/child domain chaining, and terminal visible-value domain
-- semantic set cardinality, explicit position ordering and bounds, and validity meaning
-- exact `num_items`
-- list non-empty positions being valid, count cardinality, positive counts, and child-count sum
-- fixed-size-list dimension and checked child-domain multiplication
-- value chunk byte/value sums, size representation and alignment, general-compression headers, descriptor buffer
-  count, and complete chunk consumption
+Readers reject missing planes and layer variants, invalid scalar widths, inconsistent codec/buffer counts,
+overflowing buffer ranges and domain arithmetic, invalid validity meanings, unordered or out-of-bounds positions,
+and list counts that disagree with their child domain. Zipped value counts must agree with the materialized
+positions. None requires no materialized positions, except for an empty-struct leaf. Structural payload validation
+follows the generic unsigned block contract; chunked and zipped values follow their shared value grammars.
 
 ```protobuf
-%%% proto.message.SparseLayout %%%
+%%% proto.message.SparseStructure %%%
 ```
 
 ```protobuf
 %%% proto.message.SparseStructuralLayer %%%
-```
-
-```protobuf
-%%% proto.message.SparseValidityLayer %%%
 ```
 
 ```protobuf
@@ -459,14 +650,6 @@ Readers must reject malformed sparse metadata instead of inferring or repairing 
 
 ```protobuf
 %%% proto.message.SparseValiditySet %%%
-```
-
-```protobuf
-%%% proto.message.SparsePositionSet %%%
-```
-
-```protobuf
-%%% proto.message.SparseCountSet %%%
 ```
 
 ### Constant Page Layout
@@ -491,6 +674,10 @@ in the second buffer with a flat layout of 16-bit values. This will likely chang
 All we need to know is the meaning of each rep/def level and (when present) the inline scalar value bytes.
 
 ### Blob Page Layout
+
+This section describes the earlier two-field blob layout. Blob v2 uses a
+five-field packed struct descriptor; see the [Blob v2 Specification](../table/blob.md)
+for its schema, null semantics, and payload storage rules.
 
 The blob page layout is a layout for large binary values where we would only have a few values per disk page.
 The actual data is stored out-of-line in external buffers. The disk page stores a "description" which is a
@@ -567,6 +754,11 @@ free to pretend that the fixed-size list data type does not exist.
 
 ## Compression
 
+Generic block compression (including Range, MonotonicDelta, block dictionary compositions and generic
+mini-block offsets) belongs to the **unstable Lance 2.3** file format. It is not part of the stable 2.0, 2.1 or 2.2
+contracts. The complete 2.3 format will undergo a consolidated format vote when it is proposed for stable
+status; intermediate unstable revisions do not establish compatibility requirements.
+
 Once a structural encoding is chosen we must determine how to compress the data. There are various buffers that
 might be compressed (e.g. data, repetition, definition, dictionary, etc.). The available compression algorithms
 are also constrained by the structural encoding chosen. For example, when using the full zip layout we require
@@ -585,10 +777,16 @@ on a per-value basis. We use ☑️ to mark a technique that is applied on a per
 | Flat            | ✅ (2.1)              | ✅ (2.1)                 | ✅ (2.1)                   |
 | Variable        | ✅ (2.1)              | ✅ (2.1)                 | ✅ (2.1)                   |
 | Constant        | ✅ (2.1)              | ❓                       | ❓                         |
+| Range           | ✅ (2.3)              | ❌                       | ❌                         |
+| MonotonicDelta  | ✅ (2.3)              | ❌                       | ❌                         |
+| Dictionary      | ✅ (2.3)              | ❌                       | ❌                         |
 | Bitpacking      | ✅ (2.1)              | ❓                       | ✅ (2.1)                   |
 | Fsst            | ❓                    | ✅ (2.1)                 | ✅ (2.1)                   |
 | Rle             | ✅ (2.2)              | ❌                       | ✅ (2.1)                   |
 | ByteStreamSplit | ❓                    | ❌                       | ✅ (2.1)                   |
+| ALP             | ❓                    | ❌                       | ✅ (2.3)                   |
+| Pcodec          | ❓                    | ❌                       | ✅ (2.3)                   |
+| AxisDelta       | ❌                    | ☑️ (2.3)                 | ❌                         |
 | General         | ✅ (2.2)              | ☑️ (2.1)                 | ✅ (2.1)                   |
 
 In the following sections we will describe each technique in a bit more detail and explain how it is utilized
@@ -602,20 +800,144 @@ with a fixed number of bits per value.
 When applied in a mini-block context we find the largest power of 2 number of values that will be less than
 8,186 bytes and use that as the block size.
 
+In Lance 2.3 mini-block and generic unsigned block positions, `Flat.data` must be absent: leaf
+`BufferCompression` is not supported. General compression uses a `General` wrapper at a permitted position.
+
 ### Variable
 
 Variable compression is the uncompressed representation of variable-width data. There is a buffer of values and
 a buffer of offsets.
 
+In Lance 2.3 buffer-backed block positions and variable-width `Zipped` value positions, `Variable.offsets` must
+be `Flat` with `bits_per_value` equal to 32 or 64 and `Flat.data` absent. `Variable.values` must also be absent.
+The generic offset encodings described below are supported only in mini-block positions.
+
 When applied in a mini-block context each block may have a different number of values. We walk through the values
 until we find the point that would exceed 4,096 bytes and then use the most recent power of 2 number of values that
 we have passed.
 
+Lance 2.1 and 2.2 store each variable-width mini-block in the legacy interleaved form. `Variable.offsets` is a
+plain `Flat` encoding, and each chunk has one buffer:
+
+```text
+chunk buffer
+├── chunk-relative offsets
+└── value bytes
+```
+
+The first legacy offset points past the offset table to the first value byte. The chunk is padded to an 8-byte
+boundary.
+
+Starting with Lance 2.3, a mini-block writer may instead encode the offsets as an independently decodable generic
+block when that produces fewer complete serialized bytes, including the descriptor, chunk header, buffer entries
+and padding.
+Every chunk in the page uses the same offset codec. Its offset sequence contains `num_values + 1` unsigned values,
+starts at zero, is non-decreasing, and ends at the length of that chunk's value buffer.
+
+The writer first chooses the same power-of-two chunk boundaries as the legacy layout. For each chunk it subtracts
+the first offset, then collects range, delta, run and bounded-cardinality statistics in one pass. It evaluates the
+permitted codecs over the complete family of chunks, including metadata and aligned payload costs, and selects one
+codec for the page. The writer serializes both the legacy and selected generic candidates and emits the generic
+candidate only when its complete serialized size is strictly smaller. A tie preserves the legacy bytes.
+
+```text
+metadata-only offset codec       payload-bearing offset codec
+└── value buffer                 ├── offset payload buffer
+                                 └── value buffer
+```
+
+A non-`Flat` `Variable.offsets` descriptor identifies this generic form and follows the
+[generic unsigned block contract](#generic-unsigned-blocks). `Flat` remains the legacy interleaved signal; writers
+do not emit a separate generic `Flat` container.
+Readers fetch and decode only the selected mini-block, so the additional logical buffer does not change random-read
+granularity.
+
+In Lance 2.3 mini-block positions, `Variable.values` must be absent in both the interleaved and generic forms.
+Value bytes are stored without leaf `BufferCompression`; the offsets must follow the layout-specific contract above.
+
+### Generic Unsigned Blocks
+
+A generic unsigned block has a `CompressiveEncoding` descriptor and zero or one payload buffer. Its container supplies
+the unsigned width (`u32` or `u64`) and cardinality. The codec alone determines transforms, scalar representation,
+child grammar and payload framing; the container defines the meaning and constraints of the decoded values.
+
+An empty sequence uses `Constant` with an absent scalar and no payload. Non-empty `Constant` stores one little-endian
+scalar of the declared width. `Range` and other metadata-only expressions consume no payload, including
+`MonotonicDelta(Constant)`. Each payload-bearing root consumes exactly one buffer. RLE and dictionary roots frame
+their children inside that buffer. These rules apply to both variable-width offsets and sparse structural sequences.
+
+The generic fixed-width decoder accepts one composite root at most:
+
+```text
+generic unsigned block root
+├── leaf: Flat, Constant, Range, InlineBitpacking, OutOfLineBitpacking
+├── MonotonicDelta(leaf)
+├── General(Flat)
+├── Rle(values=leaf, run_lengths=u32 leaf)
+└── Dictionary(indices=u32 leaf, items=sequence-width leaf)
+```
+
+`Range` and `MonotonicDelta` require `num_values >= 2`; `MonotonicDelta` decodes `num_values - 1` child values.
+
+When either RLE child has a payload, the frame starts with the `values` payload length as an 8-byte
+little-endian integer, followed by that many `values` payload bytes, then the `run_lengths` payload through
+the end of the frame. A metadata-only child contributes zero payload bytes. If both children are metadata-only,
+the entire frame, including its length prefix, is omitted.
+
+RLE children have the same run cardinality, all run lengths are positive, and their checked sum equals `num_values`.
+To recover that run cardinality, block RLE
+requires either `run_lengths` encoded as `Constant` or `Range`, or at least one plain `Flat` child (`values` or
+`run_lengths`, with no `BufferCompression`). Constant run lengths must divide `num_values` exactly; Range run lengths
+must have a positive start and step and an integer run count whose arithmetic-series sum is `num_values`.
+Otherwise, the run count is the plain child's payload byte length divided by its declared byte width. Two bitpacked
+children are invalid because neither supplies the run count. A `Range` child in either position requires at least
+two recovered runs.
+
+Dictionary indices have `num_values` entries and every index is less than the declared dictionary item count.
+General compression must decode exactly the byte length implied by the containing cardinality and sequence width.
+Readers reject missing children, incompatible widths, unsupported nesting, wrong payload arity, malformed framing
+and arithmetic overflow.
+
 ### Constant
 
-Constant compression is currently only utilized in a few specialized scenarios such as all-null arrays.
+For [generic unsigned blocks](#generic-unsigned-blocks), Constant repeats one scalar for the container-supplied
+cardinality without a payload. The generic block contract also defines the empty-sequence representation.
+Other containers, such as all-null encodings, define their own Constant semantics.
 
-This will likely change in future versions.
+### Range
+
+Range is a metadata-only block encoding for unsigned `u32` and `u64` arithmetic sequences of at least two values.
+It stores the first value and a positive step; the containing block supplies the number of values. Readers compute
+value `i` as `start + step * i` and reject invalid widths or arithmetic overflow.
+
+```protobuf
+--8<-- "protos/encodings_v2_3.proto:encoding-range"
+```
+
+### MonotonicDelta
+
+MonotonicDelta encodes a non-decreasing unsigned `u32` or `u64` sequence as its first value and the `n - 1`
+adjacent differences, requiring at least two input values. A child block codec represents those differences.
+MonotonicDelta has a payload exactly when its child has one. Readers reconstruct values with checked prefix sums.
+
+```protobuf
+%%% proto.message.MonotonicDelta %%%
+```
+
+### Block Dictionary
+
+A block dictionary represents unsigned `u32` or `u64` values with a `u32` indices child and a dictionary-items
+child. Both children are concrete block codecs. When either child has a payload, the outer payload is framed as:
+
+```text
+u64 indices_payload_bytes
+u64 items_payload_bytes
+indices payload
+dictionary-items payload
+```
+
+A metadata-only child has a zero framed length. If both children are metadata-only, the dictionary itself has no
+payload. Readers validate the frame boundaries, child widths and cardinalities, and every dictionary index.
 
 ### Bitpacking
 
@@ -625,9 +947,105 @@ a u32 array and the maximum value is 5000 then we only need 13 bits to store eac
 When used in a mini-block context we always use 1024 values per block. In addition, we store the compressed bit
 width inline in the block itself.
 
-Bitpacking is, in theory, usable in a full zip context. However, values in this context are so large that shaving
-off a few bits is unlikely to have any meaningful impact. Also, the full-zip context keeps things byte-aligned and
-so we would have to remove at least 8 bits per value.
+Lance 2.1 and later bitpack values whose `uncompressed_bits_per_value` is 8, 16, 32 or 64. Starting in 2.3,
+`InlineBitpacking` and `OutOfLineBitpacking` also allow `uncompressed_bits_per_value = 128`, which writers use for
+16-byte fixed-width values such as `Decimal128`. Readers of 2.1 and 2.2 files reject a bitpacking encoding whose
+`uncompressed_bits_per_value` is greater than 64.
+
+In Lance 2.3 mini-block positions, `InlineBitpacking.uncompressed_bits_per_value` must be 8, 16, 32, 64, or 128.
+`InlineBitpacking.values` must be absent in mini-block and generic unsigned block positions.
+
+Values are packed in blocks of 1024. Every value in a block is below `2^w`, where `w` is the packed width. Values of
+8, 16, 32 and 64 bits use the transposed layout below with `k` equal to the value width. A 128-bit value is treated
+as an unsigned 128-bit integer, so a block that contains a negative `Decimal128` value has `w = 128`. A 128-bit
+block is `128 * w` bytes, laid out by `w`:
+
+| `w`       | Layout of a 128-bit packed block                                                                     |
+| --------- | ---------------------------------------------------------------------------------------------------- |
+| 0         | Empty. Every value is zero.                                                                          |
+| 1 to 64   | The low `k` bits of each value in the transposed layout, with `k = 32` when `w` is at most 32 and `k = 64` otherwise. |
+| 65 to 127 | The low 64 bits of the 1024 values as little-endian 64-bit words in value order, not transposed, followed by the high `w - 64` bits of each value in the transposed layout with `k = 64` at width `w - 64`. |
+| 128       | The 1024 values as little-endian 16-byte integers.                                                   |
+
+The transposed layout packs 1024 `k`-bit values at width `w` (`0 < w <= k`) into `w * 1024 / k` little-endian `k`-bit
+words. Let `L = 1024 / k` be the number of lanes. Lane `l` (from 0 to `L - 1`) owns words `j * L + l` for `j` from 0
+to `w - 1`. Taken in that order, least significant bit first, those words form a bit stream in which row `r` (from 0
+to `k - 1`) occupies bits `r * w` to `(r + 1) * w - 1`. Row `r` of lane `l` holds value
+`O[r / 8] * 16 + (r % 8) * 128 + l`, where `O = [0, 4, 2, 6, 1, 5, 3, 7]`. When `w = k` the block is still this
+permutation of the values, not a plain copy. A block with `w = 0` is empty.
+
+A standalone `InlineBitpacking` buffer holds at most 1024 values. It starts with one little-endian word of the
+uncompressed width holding `w`, followed by one packed block. For 128-bit values the header is 16 bytes
+and `w` is from 0 to 128. Each chunk has its own `w`. A buffer of fewer than 1024 values is zero-padded to 1024 before
+packing, and readers keep the leading values. A buffer that holds no values (`num_values = 0`) is 0 bytes, with no
+header, and readers return no values without reading it. `InlineBitpacking.values` must be absent. Readers reject a
+header above the uncompressed width and a packed block of any other length. Lance writers set `w` to the uncompressed
+width minus the leading zero bits of the bitwise OR of the chunk's values.
+
+An `OutOfLineBitpacking` payload of `n` values packs every block at one width `w`. Lance 2.3 stores `w` in
+`compressed_bits_per_value`. Writers must set this field even when `w = 0`, and readers reject a missing width.
+Lance 2.1 and 2.2 store it in `values.flat.bits_per_value` with no buffer compression.
+`w` is from 0 to the uncompressed width, which is
+0 to 128 for 128-bit values. Inside a [generic unsigned block](#generic-unsigned-blocks), which only holds `u32` or
+`u64` values, `w` is from 1 to the uncompressed width minus 1. The payload is `n / 1024` (rounded down) packed blocks
+back to back with no headers, followed by the remaining `t` values, if any. The tail is either zero-padded to 1024
+values and packed, or stored as `t` raw little-endian values. Lance writers pack the tail only when the packed block
+is smaller than the raw values; for 128-bit values that is `128 * w < 16 * t`. Readers pick the tail layout from the
+payload length, treat the tail as raw when both lengths are equal, and reject any other length.
+
+Fixed-width Zipped values in unstable Lance 2.3 support out-of-line bitpacking for fixed-size list leaves,
+with one independently addressable frame per row. See [Fixed-Size List Values](#fixed-size-list-values).
+
+### Integer Bitpacking
+
+`IntegerBitpacking` is a value codec in unstable Lance 2.3. It is valid only as the direct
+`ChunkedValues.compression` in `PlanarLayout`, with `num_buffers = 1` and no dictionary. It supports
+8-, 16-, 32-, and 64-bit integer and temporal leaf values. `bits_per_value` is the leaf's physical width `W`.
+The codec treats the original value bits as words modulo `2^W`. Signedness, time unit, and time zone
+are defined by the column schema. The dense or sparse structure determines which slots are null.
+
+Let `n` be the value count given by the enclosing mini-block metadata. Each chunk has `1 <= n <= 1024`.
+The writer uses a uniform power-of-two count for nonfinal chunks on a page, with at most that count
+in the final chunk. The existing mini-block index locates chunks by their byte ranges. Flat pages with
+uniform counts locate a value's chunk by division. The codec can decode each chunk independently.
+
+The first `W / 8` bytes of the sole value buffer hold a little-endian control word. Its low two bits
+are the mode, and all remaining bits give the unsigned packed width `b`. The mode determines the
+reference words and logical residuals that follow. Reference words are little-endian and `W` bits wide.
+
+- Mode 0 (frame of reference) stores a base word `a` and `n` residuals `x[i] - a`, in value order.
+  Restore `x[i]` by adding the base to residual `i`.
+- Mode 1 (delta with frame of reference) requires at least two values. It stores the first value `x[0]`,
+  a reference delta `d`, and `n - 1` residuals. Residual `i - 1` is `x[i] - x[i - 1] - d` for
+  `1 <= i < n`. Restore `x[i]` by adding `d` and residual `i - 1` to the restored `x[i - 1]`.
+
+All subtractions and additions wrap modulo `2^W`. The writer chooses the reference words and can
+use any reference for which every residual fits in `b` bits. A chunk must satisfy both `0 <= b <= W`
+and the 8186-byte value buffer limit below. At width zero all residuals are zero and the packed
+payload is empty. For delta mode this represents a constant stride, so a reader can compute
+`x[i] = x[0] + i * d` modulo `2^W` directly.
+
+A chunk with `n = 1024` packs 1024 residual positions. Delta mode requires the entire final residual
+position to be zero. For `b > 0`, the payload is `128 * b` bytes organized as little-endian `W`-bit words.
+Set `L = 1024 / W` and `O = [0, 4, 2, 6, 1, 5, 3, 7]`. Lane `l`, for `0 <= l < L`, owns words
+`j * L + l` for `0 <= j < b`. Read those words in that order, least significant bit first within each
+word. Row `r`, for `0 <= r < W`, occupies bits `r * b` through `(r + 1) * b - 1` of that lane's
+bit stream. It holds the residual at position `O[floor(r / 8)] * 16 + (r mod 8) * 128 + l`.
+This ordering applies at `b = W` whenever the resulting buffer fits the length limit.
+
+For `n < 1024`, pack just the logical residuals consecutively, least significant bit first within each
+residual and within each byte. A count of `m` residuals uses `ceil(m * b / 8)` bytes. All unused high
+bits in the final payload byte must be zero. This layout also applies to shorter nonfinal chunks.
+
+The exact value buffer length is `2 * (W / 8) + payload_bytes` in mode 0 and
+`3 * (W / 8) + payload_bytes` in mode 1. It must be at most 8186 bytes before the enclosing
+mini-block applies its usual 8-byte buffer alignment. With `n = 1024` and `b = W = 64`, the value
+buffer would require 8208 bytes in mode 0 or 8216 bytes in mode 1, so both chunks are invalid.
+Readers reject unsupported leaf widths and locations, invalid counts, modes 2 and 3, widths above
+`W`, and lengths that differ from the expected length or exceed the maximum. Readers must also reject
+a nonzero final residual position in a 1024-value delta chunk or nonzero unused high bits in the
+final payload byte of a shorter chunk.
+Lance 2.0–2.2 retain their existing value codecs and on-disk representations.
 
 ### Fsst
 
@@ -649,6 +1067,9 @@ below a threshold (by default 0.5) then we apply run-length encoding.
 
 ### Byte Stream Split (BSS)
 
+Lance 2.3 stores the 32- or 64-bit input width in `ByteStreamSplit.bits_per_value`.
+Lance 2.1 and 2.2 store it in `values.flat.bits_per_value` with no buffer compression.
+
 Byte stream split is a compression technique that splits multi-byte values by byte position, creating separate streams
 for each byte position across all values. This is a rudimentary and simple form of translating floating point values
 into a more compressible format because it tends to cluster the mantissa bits together which are often consistent
@@ -658,14 +1079,218 @@ only applied if general compression is also applied on the column.
 We currently determine whether or not to apply BSS by looking at an entropy statistics. There is a configurable
 sensitivity parameter. A sensitivity of 0.0 means never apply BSS and a sensitivity of 1.0 means always apply BSS.
 
+### ALP
+
+ALP (Adaptive Lossless floating-Point) losslessly compresses IEEE-754 `f32` and `f64` mini-block values in the
+**unstable Lance 2.3** format. The `Alp` message declares the value width, 32 or 64 bits. Each chunk stores its
+own reconstruction parameters.
+
+```protobuf
+%%% proto.message.Alp %%%
+```
+
+#### ALP Chunk Framing
+
+A standalone ALP chunk has four value buffers, so `ChunkedValues.num_buffers` is `4`. Their lengths use the
+`u32` mini-block framing of the [planar page layout](#planar-page-layout). The outer chunk header starts with a
+little-endian `u16` level count, followed by a little-endian `u16` byte length for each present repetition and
+definition stream in that order, then four little-endian `u32` value buffer lengths. The buffers follow in the
+same order. Sparse chunks write zero for the level count, then the four value lengths. The writer aligns the
+end of the outer header and of each buffer to 8 bytes using `0xFE`. The declared lengths exclude that alignment padding. Empty
+value buffers still have a length entry. When `General` wraps `Alp`, decompress value buffer 0 with the declared
+general codec before interpreting its ALP contents.
+
+Each little-endian `u32` in the mini-block metadata describes a chunk of `8 * ((word >> 4) + 1)` bytes including
+alignment. For a non-final chunk of `n` values, the low four bits store `log2(n)` and must be nonzero. The final
+chunk gets its count from the page total minus the preceding chunk counts. If its low four bits are nonzero,
+they must agree with that count. The page total comes from `ChunkedValues.num_items` for dense pages and the
+terminal slot domain for sparse pages. The standalone ALP writer emits 1024 values per chunk, with a shorter final
+chunk if needed. It writes `10` for a full chunk and `0` for the shorter final chunk.
+
+For a [fixed-size list leaf](#fixed-size-list-values), the chunk metadata counts whole list values, and the four
+ALP buffers follow any child validity buffers. In the ALP reconstruction below, `n` counts the flattened leaf
+items in the chunk.
+
+The reader rejects a mismatched declared buffer count, truncated outer chunk headers, and buffers that extend
+past the chunk boundary. The chunk lengths must sum to the size of the page's chunk data buffer. A zero-value
+call to the ALP codec returns an empty result before inspecting its value buffers.
+
+The first byte of value buffer 1 is the control byte. Exactly `0x04` selects ALP-RD, which requires `f64`.
+All other bytes select decimal ALP. For decimal ALP, bit 0 selects Delta when set and Frame-of-Reference
+(FOR) when clear. Bit 1 selects divide when set and multiply when clear. The writer clears bits 2 through 7 in
+decimal mode. The reader uses bits 0 and 1 for decimal headers.
+
+| Value buffer | Decimal ALP | ALP-RD |
+| ------------ | ----------- | ------ |
+| 0 | Unsigned FOR or Delta offsets | Unsigned right parts |
+| 1 | Decimal header | ALP-RD header |
+| 2 | Exception positions | Dictionary of high parts |
+| 3 | Original IEEE-754 bits for exceptions | Unsigned dictionary indices |
+
+#### Decimal ALP
+
+Value buffer 1 stores the control byte, exponent `e`, exponent `f`, and packed offset width `w` as one-byte
+fields at offsets 0, 1, 2, and 3, respectively. The remaining fields are signed little-endian two's-complement
+integers.
+
+| Value type | Mode | Header bytes | Field at byte 4 | Second field |
+| ---------- | ---- | ------------ | --------------- | ------------ |
+| `f32` | FOR | 8 | `min` (`i32`) | |
+| `f32` | Delta | 12 | `first` (`i32`) | `min_delta` (`i32`) at byte 8 |
+| `f64` | FOR | 12 | `min` (`i64`) | |
+| `f64` | Delta | 20 | `first` (`i64`) | `min_delta` (`i64`) at byte 12 |
+
+The reader requires the exact header length. Both exponents must be at most 10 for `f32` or 18 for `f64`.
+Multiply requires `f < e`. Divide checks the bound on `f` and ignores it during reconstruction. The writer
+sets `f = 0` in divide mode. The reader accepts `w` from 0 to 31 for `f32` and from 0 to 63 for `f64`.
+The writer uses widths of at least 1 and only emits `f64` FOR widths up to 62.
+
+- FOR stores `n` offsets in value buffer 0. For each unsigned offset `o[i]`, reconstruct the integer
+  `x[i] = min + o[i]`.
+- Delta stores `n - 1` offsets in value buffer 0. Start with `x[0] = first` and reconstruct
+  `x[i + 1] = x[i] + min_delta + o[i]` for each unsigned offset `o[i]`. A one-value Delta chunk has an empty
+  offset buffer.
+
+Use modulo `2^32` or `2^64` addition according to the value width, and interpret each result as a signed
+integer. The offset stream uses [ALP packed streams](#alp-packed-streams) with the word width set to the value
+width.
+
+Convert the signed integer to the declared floating-point type. Let `p(k)` be the exact decimal power `10^k`
+rounded to that type. Multiply mode multiplies by `p(f)` and then by `p(-e)`, rounding after each operation.
+Divide mode divides by `p(e)` in a single operation. The conversion and each operation use round-to-nearest,
+ties-to-even in the declared type. The writer checks that the decimal transform round-trips the original
+bits and stores exceptions for values it cannot represent this way.
+
+Value buffer 2 holds zero-based chunk-relative positions as consecutive little-endian `u16` entries. Value
+buffer 3 holds one raw little-endian IEEE-754 word per position, in the same order. Each word is 4 bytes for
+`f32` or 8 bytes for `f64`. After reconstructing the whole chunk, replace the value at each position with those
+bits. This preserves patterns such as NaN payloads, subnormals, and negative zero. The integer placeholders
+at exception positions participate in the Delta calculation.
+
+For `k` exceptions the buffers must have lengths `2 * k` and `(bits_per_value / 8) * k`, and every position
+must be less than `n`. The writer emits positions in strictly increasing order. The reader applies entries in
+stored order, so on a repeated position the last entry takes effect.
+
+#### ALP-RD
+
+The ALP-RD header is exactly 8 bytes. Bytes 0 through 3 hold `0x04`, the right-part width `d`, the index width
+`index_bits`, and a reserved byte set to zero by the writer and skipped by the reader. Bytes 4 through 7 hold
+the little-endian `u32` dictionary length `dict_len`.
+
+Treat each original `f64` word `b` as an unsigned bit pattern. Its right part is `b & ((1 << d) - 1)` and its
+high part is `(b >> d) << d`. Value buffer 2 stores the distinct high parts in ascending unsigned order as
+`dict_len` little-endian `u64` words. The stored words already have their low `d` bits cleared. Value buffer 0
+stores `n` right parts with packed width `d`. When `index_bits > 0`, value buffer 3 stores `n` zero-based
+indices into the dictionary at that packed width. Both streams use 64-bit words in the
+[ALP packed streams](#alp-packed-streams) layout.
+
+The writer uses the number of bits needed to represent `dict_len - 1` for `index_bits`. A one-entry dictionary
+has `index_bits = 0` and a zero-length buffer 3. Reconstruct each word as `dictionary[index] | right`, using
+index 0 for every value when `index_bits = 0`. This split represents every IEEE-754 bit pattern, including
+NaNs, infinities, and signed zero. The writer sweeps right-part widths from 8 to 56 in steps of 8 and chooses
+the candidate with the fewest value-buffer bytes that fits the chunk budget and is smaller than the raw chunk.
+
+The reader requires `1 <= d <= 63`, `0 <= index_bits <= 31`, `dict_len > 0`, and a dictionary buffer of
+exactly `8 * dict_len` bytes. With `index_bits > 0` the width must cover `dict_len - 1`, the stream must have
+the expected length, and each decoded index must be less than `dict_len`. With `index_bits = 0` the reader
+uses the first entry and skips buffer 3 even if the dictionary contains more entries or buffer 3 has bytes.
+
+#### ALP Packed Streams
+
+ALP uses out-of-line FastLanes bitpacking. The following layout specializes [Bitpacking](#bitpacking) to the
+32-bit and 64-bit words used by ALP. For `m` unsigned values in `B`-bit words and packed width `w` from the
+chunk header, each complete group of 1024 values takes exactly `128 * w` bytes.
+
+Each complete packed group consists of `w * L` little-endian `B`-bit words, where `L = 1024 / B` is the lane
+count. For a lane `l` from 0 to `L - 1`, words `l`, `L + l`, through `(w - 1) * L + l` form one bitstream,
+least significant bit first in each word. Row `r` from 0 to `B - 1` occupies `w` bits at bit offset `r * w`
+in this lane. It holds the logical group value at `16 * O[floor(r / 8)] + 128 * (r mod 8) + l`, where
+`O = [0, 4, 2, 6, 1, 5, 3, 7]`. With `w = 0` a packed group takes zero bytes and yields zeros.
+
+The `floor(m / 1024)` complete groups come first. If `t = m mod 1024` is nonzero, the writer pads the tail
+with zero values to 1024 and packs it when `128 * w < t * (B / 8)`. Otherwise it stores the `t` full-width
+little-endian words in logical order. The reader infers the tail form from the exact buffer length after
+accounting for the complete groups. A remainder of `t * (B / 8)` bytes selects raw words, including ties.
+Otherwise a remainder of `128 * w` bytes selects a packed group whose first `t` values are kept. Any other
+length is invalid. With `t = 0` the buffer ends after the complete groups.
+
+### Pcodec
+
+Pcodec (pco) is a lossless compressor for numerical sequences. It is used in the mini-block context of the
+unstable Lance 2.3 format for float16, float32 and float64 values and for fixed-size lists of them, such as
+vectors sampled over time. It is not transparent, so it cannot be used in the full zip context.
+
+The `Pcodec` message wraps the uncompressed layout of the values: a `Flat` leaf of 16 (float16), 32 (float32) or
+64 (float64) bits without buffer compression, optionally inside one or more `FixedSizeList` layers without item
+validity. Let `d` be the product of the list dimensions, or 1 for a bare `Flat` leaf. Each chunk has a single
+buffer. For a chunk of `n` values (`n * d` items), the writer:
+
+1. Transposes the items to item-major order: item `j` of value `i` moves to position `j * n + i`. Each list
+   position then forms one contiguous sequence of `n` numbers, which compresses far better than the interleaved
+   row-major order.
+2. Compresses the `n * d` numbers as one pco standalone file (standalone version 3, format version 4.1, as
+   written by pco 1.0), following the [pco format specification](https://github.com/pcodec/pcodec/blob/v1.0.4/docs/format.md).
+   The file records its own number type, mode, delta encoding and bins, so the chunk is self-describing.
+
+The reader decompresses the buffer into exactly `n * d` numbers, fails if the file holds any other count, and
+reverses the transpose. Decoding is bit-exact, including NaN payloads and signed zeros.
+
+The writer sizes chunks by uncompressed bytes rather than the usual compressed mini-block budget: each chunk
+holds the largest power of two number of values whose uncompressed size is at most 32KiB, capped at the
+maximum number of mini-block values, and never fewer than two values: only the final chunk of a page may
+hold a single value. pco stores bins and delta state per chunk, so it needs a few hundred
+numbers per list position to amortize that metadata. A random read of one value decodes one chunk.
+
+Pcodec is selected only when a field requests it with `lance-encoding:compression=pcodec`. Such a field is not
+dictionary encoded, since pcodec stores repeated values cheaply. Values wider than the mini-block threshold and
+mostly-null pages also use the dense mini-block layout, because full zip compresses each value on its own and
+cannot exploit similarity between rows; a request that also sets `lance-encoding:structural-encoding=fullzip`
+is rejected. Pages of fixed-size lists with null items are stored without pcodec.
+
+```protobuf
+%%% proto.message.Pcodec %%%
+```
+
+### Axis delta (unstable 2.3)
+
+`AxisDelta` wraps a fixed-size-list encoding, optionally nested, whose leaf is
+plain 8-, 16-, 32-, or 64-bit data. Child validity and other transforms are not
+allowed. The writer restricts input to signed and unsigned integer tensors.
+Outer tensor validity remains in the structural plane.
+
+The descriptor stores positive `axis_length` and `inner_stride`. Their product
+must divide the positive number of elements per tensor. Partition each tensor
+into spans of that product. Preserve the first `inner_stride` elements of each
+span. For every later element, subtract the original element `inner_stride`
+positions earlier, modulo two to the element bit width. Decode by adding the
+reconstructed predecessor with the same modulus. Elements remain little endian
+and retain their order and width. No state crosses tensor boundaries.
+
+This descriptor is valid only in per-value positions, including inside General
+compression. General compression retains one frame per tensor. Selecting and
+reading a tensor does not require other tensors; selecting an individual element
+still requires decoding that tensor's frame.
+
+```protobuf
+%%% proto.message.AxisDelta %%%
+```
+
 ### General
 
 General compression is a catch-all term for classical opaque compression techniques such as LZ4, ZStandard, Snappy,
 etc. These techniques are typically back-referencing compressors which replace values with a "back reference" to
 a spot where we already saw the value.
 
-When applied in a mini-block context we run general compression after all other compression and compress the entire
-mini-block.
+In Lance 2.3, when `General` wraps the whole mini-block codec, `General.values` must describe a valid mini-block
+codec. After that inner codec encodes a chunk, `General` compresses only its first buffer, independently for each
+chunk. The buffer count and order are preserved; remaining buffers are unchanged. Decoding decompresses the first
+buffer before passing all buffers to the inner codec. For a single-buffer codec this compresses the entire chunk;
+for a multi-buffer codec it does not. Within mini-block `Rle`, `values` and `run_lengths` can each independently
+use `General(Flat)` to compress their respective child buffers.
+The wrapper does not permit leaf `BufferCompression` on `Flat.data`, `InlineBitpacking.values`, or `Variable.values`.
+
+In generic unsigned block positions, `General` is permitted only as the root wrapping plain `Flat` of the sequence
+width, as specified in the [generic unsigned block contract](#generic-unsigned-blocks).
 
 When applied in a full zip context we run general compression on each value.
 
@@ -683,6 +1308,7 @@ options. However, they can also be set in the field metadata in the schema.
 | ------------------------------------ | ------------------------------------ | ---------------- | --------------------------------------------------------------------------------------- |
 | `lance-encoding:compression`         | `lz4`, `zstd`, `none`, ...           | `none`           | Opt-in to general compression. The value indicates the scheme.                          |
 | `lance-encoding:compression-level`   | Integers (range is scheme dependent) | Varies by scheme | Higher indicates more work should be done to compress the data.                         |
+| `lance-encoding:minichunk-size`      | Positive integer byte count          | Codec default    | Target uncompressed value bytes per MiniBlock chunk. See below.                         |
 | `lance-encoding:rle-threshold`       | `0.0-1.0`                            | `0.5`            | See below                                                                               |
 | `lance-encoding:bss`                 | `off`, `on`, `auto`                  | `auto`           | See below                                                                               |
 | `lance-encoding:dict-divisor`        | Integers greater than 1              | `2`              | See below                                                                               |
@@ -690,8 +1316,10 @@ options. However, they can also be set in the field metadata in the schema.
 | `lance-encoding:dict-values-compression` | `lz4`, `zstd`, `none`             | `lz4`            | Select general compression scheme for dictionary values                                 |
 | `lance-encoding:dict-values-compression-level` | Integers (scheme dependent) | Varies by scheme | Compression level for dictionary values general compression                             |
 | `lance-encoding:general`             | `off`, `on`                          | `off`            | Whether to apply general compression.                                                   |
+| `lance-encoding:alp`                 | `off`, `on`, `auto`                  | `auto`           | Whether to apply ALP for floating point data (unstable 2.3 format only).                |
+| `lance-encoding:axis-delta`          | `off`, `auto`, `auto:<axis>`, `on:<axis>` | `auto`      | Configures [AxisDelta](#axis-delta-unstable-23) for integer tensors. See [AxisDelta mode](#axisdelta-mode). |
 | `lance-encoding:packed`              | Any string                           | Not set          | Whether to apply packed struct encoding (see above).                                    |
-| `lance-encoding:structural-encoding` | `miniblock`, `fullzip`, `sparse`     | Not set          | Force a structural encoding; `sparse` requires Lance 2.3.                                |
+| `lance-encoding:structural-encoding` | `miniblock`, `fullzip`, `sparse`     | Not set          | Select a structural policy; `sparse` requires Lance 2.3 and retains canonical dense all-valid pages.                                |
 
 ### Configuration Details
 
@@ -703,10 +1331,12 @@ The `lance-encoding:compression` setting enables general-purpose compression alg
 - **`zstd`**: High compression ratios with configurable levels (0-22). Better compression than LZ4 but slower.
 - **`none`**: No general compression applied (default).
 - **`fsst`**: Fast Static Symbol Table compression for string data.
+- **`pcodec`**: Pcodec for float16/float32/float64 values and fixed-size lists of them (unstable 2.3 format only). See
+  the Pcodec section above. It accepts `lance-encoding:compression-level` from 0 to 12 (default 8).
 
 General compression is applied on top of other encoding techniques (RLE, BSS, bitpacking, etc.) to further reduce
-data size. For mini-block layouts, compression is applied to entire mini-blocks. For full-zip layouts with large values
-(≥32KiB), compression is automatically applied per-value.
+data size. For Lance 2.3 mini-block layouts, `General` compresses each chunk's first buffer as described above.
+For full-zip layouts with large values (≥32KiB), compression is automatically applied per-value.
 
 #### Compression Level
 
@@ -719,6 +1349,38 @@ The compression level is scheme dependent. Currently the following schemes suppo
 
 Higher compression levels generally provide better compression at the cost of slower encoding speed. Decoding speed
 is typically less affected by the compression level.
+
+#### MiniBlock Chunk Size
+
+Lance 2.2 and later apply `lance-encoding:minichunk-size` to flat fixed-width,
+plain fixed-size-list, and byte-stream-split MiniBlock values. Set it on the
+field that owns the value buffers. For a variable-length list, this is the
+leaf item field, such as the `int64` item of `struct<value: list<int64>>`.
+A fixed-size list stored as one value takes the option on the fixed-size-list
+field.
+
+Non-final chunks contain the largest power-of-two count that fits the target,
+up to 32,768 values. `LANCE_MINIBLOCK_MAX_VALUES` can set a lower count limit.
+Targets that cannot fit a full chunk for the input are rejected.
+A fixed-size-list value counts as one complete list, including its item
+validity buffers in the byte budget. Dense nested chunks may use fewer values
+to fit repetition and definition levels. The 32,768-value cap limits flat
+`int64` and `float64` chunks to 256 KiB of uncompressed values, `int32` and
+`float32` to 128 KiB, and `int16` to 64 KiB.
+
+For an explicit `zstd` or `lz4` request, the writer gives an incompatible
+automatic inline bitpacking or ALP chunk size lower priority. Explicit ALP
+and Pcodec requests retain their codec-specific chunk sizing. Automatic RLE
+with only singleton runs also yields when its chunk size conflicts with the
+target. RLE with repeated values, dictionaries, and FullZip keep their own
+sizing policies. An unset target uses the selected codec's default.
+
+Lance 2.1 uses its default fixed-width chunking for targets up to 8,186 bytes.
+Reusing a schema with a larger fixed-width target, such as 32 KiB on an
+`int64` list item, now returns an error in 2.1 where earlier writers used
+default chunking. For binary and string values, Lance 2.1 continues to ignore
+field metadata hints of 32 KiB or more. An effective programmatic target for
+those values must be smaller than 32 KiB in 2.1.
 
 #### Run Length Encoding (RLE) Threshold
 
@@ -750,7 +1412,7 @@ BSS is a data transformation that makes floating-point data more compressible; i
 
 **Key points:**
 - Supported types: Only 32-bit and 64-bit data (f32, f64, timestamps)
-- Maximum chunk sizes: 1024 values (f32), 512 values (f64)
+- Default chunk sizes: 1024 values (f32), 512 values (f64). Lance 2.2 and later support an explicit MiniBlock byte target.
 - `auto` mode: Uses entropy analysis with 0.5 sensitivity threshold
 - `on` mode: Always applies BSS for supported types
 - `off` mode: Never applies BSS
@@ -761,8 +1423,42 @@ compress more effectively.
 
 BSS is particularly effective for:
 - Floating-point measurements with similar ranges
+
+#### ALP
+
+The `lance-encoding:alp` variable controls the ALP codec for floating point data. A value of `off` never applies
+ALP, `on` always runs the ALP candidate scan on supported data, and `auto` (the default) gates the candidate scan
+behind a byte-position entropy check with a threshold of 4.6 bits per byte position. The mode is only honored by
+the unstable Lance 2.3 format.
+
+**Key points:**
+- Supported types: `f32` and `f64`
+- Maximum chunk size: 1024 values
+- `auto` mode: Uses the `BytePositionEntropy` statistic; pages whose average entropy is below the threshold enter
+  the ALP candidate scan, the rest skip it
+- For `f64`, the writer tries [ALP-RD](#alp-rd) for the entire page when decimal ALP fails or its value buffers
+  total at least as many bytes as the raw values.
+- The writer falls back to flat encoding if ALP cannot encode a page within the chunk budget with fewer
+  value-buffer bytes than the raw values.
+
+ALP is particularly effective for:
+- Finite-decimal values such as prices and rounded sensor readings
+- Columns where the raw floating point bytes are high-entropy but the values have few significant digits
 - Time-series data with consistent precision
 - Scientific data with correlated mantissa patterns
+
+#### AxisDelta Mode
+
+The unstable Lance 2.3 per-value writer checks `lance-encoding:axis-delta` field metadata first, then the
+per-column `axis_delta` setting, then the per-type setting.
+
+- `auto` (default) samples eligible tensors when LZ4 or Zstandard is configured. It tries the longest physical
+  dimension (innermost on ties) and chooses between raw storage, direct compression, and compression with prediction.
+- `auto:<axis>` makes the same selection using the specified axis.
+- `on:<axis>` requires prediction along the specified axis, with or without general compression.
+- `off` disables prediction and sampling while keeping the configured codec.
+
+Axis numbers are zero-based logical axes within the tensor. The writer rejects invalid metadata values.
 
 #### Dictionary Encoding Controls
 

@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The Lance Authors
+
+"""Delegate IVF_PQ training and encoding to the optional cuVS backend."""
+
+from __future__ import annotations
+
+from importlib import import_module
+
+import pyarrow as pa
+
+
+def is_cuvs_accelerator(accelerator: object) -> bool:
+    return isinstance(accelerator, str) and accelerator.lower() == "cuvs"
+
+
+def _require_lance_cuvs():
+    try:
+        backend = import_module("lance_cuvs")
+    except ModuleNotFoundError as exc:
+        if exc.name != "lance_cuvs":
+            raise
+        raise ModuleNotFoundError(
+            "accelerator='cuvs' requires the optional 'pylance-cuvs' loader. "
+            "Install 'pylance-cuvs' and a matching backend such as "
+            "'pylance-cuvs-cu12'.",
+            name="lance_cuvs",
+        ) from exc
+    for api in ("train_ivf_pq", "build_ivf_pq_artifact"):
+        if not callable(getattr(backend, api, None)):
+            raise ImportError(
+                "Upgrade 'pylance-cuvs' and its backend to versions compatible "
+                f"with this Lance build. The loader is missing {api}()."
+            )
+    return backend
+
+
+def _call_with_dataset_version(backend, api, dataset_uri, column, version, **kwargs):
+    try:
+        return getattr(backend, api)(
+            dataset_uri, column, dataset_version=version, **kwargs
+        )
+    except TypeError as exc:
+        message = f"{api}() got an unexpected keyword argument 'dataset_version'"
+        if not str(exc).endswith(message):
+            raise
+        raise ImportError(
+            "Upgrade 'pylance-cuvs' and its backend to versions compatible with "
+            "this Lance build. The backend must accept 'dataset_version' to read "
+            "the dataset snapshot being indexed."
+        ) from exc
+
+
+def _validate_model_array(
+    name: str, array: object, *, rows: int, width: int
+) -> pa.FixedSizeListArray:
+    if not isinstance(array, pa.FixedSizeListArray) or not pa.types.is_floating(
+        array.type.value_type
+    ):
+        actual = array.type if isinstance(array, pa.Array) else type(array).__name__
+        raise TypeError(
+            f"cuVS backend {name}() must return a FixedSizeListArray of floating "
+            f"values, got {actual}"
+        )
+    if len(array) != rows or array.type.list_size != width:
+        raise ValueError(
+            f"cuVS backend {name}() must return {rows} rows of width {width}, "
+            f"got {len(array)} rows of width {array.type.list_size}"
+        )
+    if array.null_count or array.flatten().null_count:
+        raise ValueError(f"cuVS backend {name}() returned nulls in the model array")
+    return array
+
+
+def _model_arrays(
+    training,
+    *,
+    dimension: int,
+    num_partitions: int,
+    num_sub_vectors: int,
+    num_bits: int,
+) -> tuple[pa.FixedSizeListArray, pa.FixedSizeListArray]:
+    ivf_centroids = _validate_model_array(
+        "ivf_centroids", training.ivf_centroids(), rows=num_partitions, width=dimension
+    )
+    pq_codebook = _validate_model_array(
+        "pq_codebook",
+        training.pq_codebook(),
+        rows=num_sub_vectors * (1 << num_bits),
+        width=dimension // num_sub_vectors,
+    )
+    return ivf_centroids, pq_codebook
+
+
+def build_vector_index_on_cuvs(
+    dataset_uri: str,
+    column: str,
+    artifact_uri: str,
+    *,
+    dataset_version: int,
+    dimension: int,
+    metric_type: str,
+    num_partitions: int,
+    num_sub_vectors: int,
+    sample_rate: int,
+    max_iters: int,
+    num_bits: int,
+    batch_size: int,
+    filter_nan: bool,
+    storage_options: dict[str, str] | None,
+) -> tuple[str, pa.FixedSizeListArray, pa.FixedSizeListArray]:
+    """Encode a snapshot and return its artifact URI, IVF centroids and PQ codebook.
+
+    Both model methods return Arrow ``FixedSizeListArray`` instances with non-null
+    floating-point components. ``ivf_centroids()`` returns ``num_partitions`` rows
+    of width ``dimension`` ordered by partition ID. ``pq_codebook()`` returns
+    ``num_sub_vectors * (1 << num_bits)`` codewords of width
+    ``dimension // num_sub_vectors``. Row ``subspace * (1 << num_bits) + code`` holds
+    the components of codeword ``code`` for ``subspace``. The PQ component type
+    must match the vector column's floating-point type.
+
+    The backend uses this model to write a complete artifact in the supplied
+    ``artifact_uri`` scratch directory before returning. Lance owns the directory,
+    keeps it available through native finalization and removes it when that call
+    finishes or the build fails.
+    """
+    backend = _require_lance_cuvs()
+    training = _call_with_dataset_version(
+        backend,
+        "train_ivf_pq",
+        dataset_uri,
+        column,
+        dataset_version,
+        metric_type=metric_type,
+        num_partitions=num_partitions,
+        num_sub_vectors=num_sub_vectors,
+        sample_rate=sample_rate,
+        max_iters=max_iters,
+        num_bits=num_bits,
+        filter_nan=filter_nan,
+        storage_options=storage_options,
+    )
+    ivf_centroids, pq_codebook = _model_arrays(
+        training,
+        dimension=dimension,
+        num_partitions=num_partitions,
+        num_sub_vectors=num_sub_vectors,
+        num_bits=num_bits,
+    )
+    artifact = _call_with_dataset_version(
+        backend,
+        "build_ivf_pq_artifact",
+        dataset_uri,
+        column,
+        dataset_version,
+        training=training,
+        artifact_uri=artifact_uri,
+        batch_size=batch_size,
+        filter_nan=filter_nan,
+        storage_options=storage_options,
+    )
+    return artifact.artifact_uri, ivf_centroids, pq_codebook
+
+
+def prepare_global_ivf_pq_on_cuvs(
+    dataset_uri: str,
+    column: str,
+    *,
+    dataset_version: int,
+    dimension: int,
+    distance_type: str,
+    num_partitions: int,
+    num_sub_vectors: int,
+    sample_rate: int,
+    max_iters: int,
+    num_bits: int,
+    storage_options: dict[str, str] | None,
+) -> dict[str, pa.FixedSizeListArray]:
+    """Train a snapshot using the same model layout as a delegated index build."""
+    training = _call_with_dataset_version(
+        _require_lance_cuvs(),
+        "train_ivf_pq",
+        dataset_uri,
+        column,
+        dataset_version,
+        metric_type=distance_type,
+        num_partitions=num_partitions,
+        num_sub_vectors=num_sub_vectors,
+        sample_rate=sample_rate,
+        max_iters=max_iters,
+        num_bits=num_bits,
+        filter_nan=True,
+        storage_options=storage_options,
+    )
+    ivf_centroids, pq_codebook = _model_arrays(
+        training,
+        dimension=dimension,
+        num_partitions=num_partitions,
+        num_sub_vectors=num_sub_vectors,
+        num_bits=num_bits,
+    )
+    return {"ivf_centroids": ivf_centroids, "pq_codebook": pq_codebook}

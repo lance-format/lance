@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use core::panic;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
-use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, make_array};
-use arrow_buffer::BooleanBuffer;
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{StreamExt, stream::FuturesOrdered};
+use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
@@ -19,6 +22,7 @@ use lance_encoding::{
         BatchEncoder, EncodeTask, EncodedBatch, EncodedPage, EncodingOptions, FieldEncoder,
         OutOfLineBuffers,
     },
+    format::pb23::value_plane::Codec,
     repdef::RepDefBuilder,
 };
 use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
@@ -32,8 +36,15 @@ use tracing::instrument;
 use crate::{
     datatypes::FieldsWithMeta,
     format::{pb, pbfile},
-    writer::{ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, FileWriterOptions, PAGE_BUFFER_ALIGNMENT},
+    writer::{
+        ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, ExpectedTypes, FileWriterOptions,
+        PAGE_BUFFER_ALIGNMENT,
+    },
 };
+
+mod page_buffer_tail;
+
+use page_buffer_tail::{DEFERRED_BUFFER_OFFSET, PageBufferTail};
 
 const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
 
@@ -50,14 +61,14 @@ struct PageMetadataSpill {
     path: Path,
     position: u64,
     column_buffers: Vec<Vec<u8>>,
-    column_chunks: Vec<Vec<(u64, u32)>>,
-    per_column_limit: usize,
+    column_chunks: Vec<Vec<(u64, usize)>>,
+    buffered_bytes: usize,
+    buffered_columns: Vec<usize>,
 }
 
 impl PageMetadataSpill {
     async fn new(object_store: Arc<ObjectStore>, path: Path, num_columns: usize) -> Result<Self> {
         let writer = object_store.create(&path).await?;
-        let per_column_limit = (DEFAULT_SPILL_BUFFER_LIMIT / num_columns.max(1)).max(64);
         Ok(Self {
             writer,
             object_store,
@@ -65,7 +76,8 @@ impl PageMetadataSpill {
             position: 0,
             column_buffers: vec![Vec::new(); num_columns],
             column_chunks: vec![Vec::new(); num_columns],
-            per_column_limit,
+            buffered_bytes: 0,
+            buffered_columns: Vec::new(),
         })
     }
 
@@ -74,36 +86,50 @@ impl PageMetadataSpill {
         column_index: usize,
         page: &pbfile::column_metadata::Page,
     ) -> Result<()> {
-        page.encode_length_delimited(&mut self.column_buffers[column_index])
+        let column = &mut self.column_buffers[column_index];
+        let previous_len = column.len();
+        page.encode_length_delimited(&mut *column)
             .map_err(|error| {
                 Error::io_source(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     error,
                 )))
             })?;
-        if self.column_buffers[column_index].len() >= self.per_column_limit {
-            self.flush_column(column_index).await?;
+        if previous_len == 0 {
+            self.buffered_columns.push(column_index);
+        }
+        self.buffered_bytes += column.len() - previous_len;
+        if self.buffered_bytes >= DEFAULT_SPILL_BUFFER_LIMIT {
+            self.flush().await?;
         }
         Ok(())
     }
 
-    async fn flush_column(&mut self, column_index: usize) -> Result<()> {
-        let buffer = &self.column_buffers[column_index];
-        if buffer.is_empty() {
+    async fn flush(&mut self) -> Result<()> {
+        if self.buffered_bytes == 0 {
             return Ok(());
         }
-        let len = buffer.len();
-        self.writer.write_all(buffer).await?;
-        self.column_chunks[column_index].push((self.position, len as u32));
-        self.position += len as u64;
-        self.column_buffers[column_index].clear();
+        // A wide schema can have just a few bytes for each column. Pack them
+        // into one write, keeping each column's range independently readable.
+        let mut block = tokio::io::BufWriter::with_capacity(
+            self.buffered_bytes.min(DEFAULT_SPILL_BUFFER_LIMIT),
+            &mut self.writer,
+        );
+        for &index in &self.buffered_columns {
+            block.write_all(&self.column_buffers[index]).await?;
+        }
+        block.flush().await?;
+        for index in self.buffered_columns.drain(..) {
+            let column = std::mem::take(&mut self.column_buffers[index]);
+            self.column_chunks[index].push((self.position, column.len()));
+            self.position += column.len() as u64;
+        }
+        self.buffered_bytes = 0;
         Ok(())
     }
 
     async fn shutdown_writer(&mut self) -> Result<()> {
-        for column_index in 0..self.column_buffers.len() {
-            self.flush_column(column_index).await?;
-        }
+        self.flush().await?;
         ObjectWriter::shutdown(self.writer.as_mut()).await?;
         Ok(())
     }
@@ -151,6 +177,7 @@ pub struct StructuralFileSink {
     num_columns: u32,
     global_buffers: Vec<(u64, u64)>,
     page_spill: Option<PageSpillState>,
+    page_buffer_tail: Option<PageBufferTail>,
 }
 
 impl StructuralFileSink {
@@ -161,7 +188,13 @@ impl StructuralFileSink {
             num_columns: 0,
             global_buffers: Vec::new(),
             page_spill: None,
+            page_buffer_tail: None,
         }
+    }
+
+    pub(crate) fn with_page_buffer_tail(mut self, byte_budget: usize) -> Self {
+        self.page_buffer_tail = Some(PageBufferTail::new(byte_budget));
+        self
     }
 
     pub fn with_page_metadata_spill(&mut self, object_store: Arc<ObjectStore>, path: Path) {
@@ -201,18 +234,47 @@ impl StructuralFileSink {
     }
 
     pub async fn write_page(&mut self, encoded_page: EncodedPage) -> Result<()> {
+        let chunked = match &encoded_page.description {
+            PageEncoding::Planar(layout) => match layout
+                .values
+                .as_ref()
+                .and_then(|plane| plane.codec.as_ref())
+            {
+                Some(Codec::Chunked(chunked)) => Some(chunked),
+                _ => None,
+            },
+            _ => None,
+        };
+        // Chunked values start with metadata and data. Dense lists may put
+        // a repetition index after the optional dictionary. Sparse structure
+        // buffers follow the values plane and have no repetition index.
+        let repetition_index = chunked
+            .filter(|chunked| {
+                chunked
+                    .levels
+                    .as_ref()
+                    .is_some_and(|levels| levels.repetition_index_depth != 0)
+            })
+            .map(|chunked| 2 + usize::from(chunked.dictionary.is_some()));
         let buffers = encoded_page.data;
         let mut buffer_offsets = Vec::with_capacity(buffers.len());
         let mut buffer_sizes = Vec::with_capacity(buffers.len());
-        for buffer in buffers {
-            buffer_offsets.push(self.tell().await?);
+        for (buffer_index, buffer) in buffers.into_iter().enumerate() {
             buffer_sizes.push(buffer.len() as u64);
-            self.write_aligned_buffer(&buffer).await?;
+            if chunked.is_some()
+                && (buffer_index == 0 || Some(buffer_index) == repetition_index)
+                && self
+                    .page_buffer_tail
+                    .as_mut()
+                    .is_some_and(|tail| tail.defer(encoded_page.column_idx, &buffer))
+            {
+                buffer_offsets.push(DEFERRED_BUFFER_OFFSET);
+            } else {
+                buffer_offsets.push(self.tell().await?);
+                self.write_aligned_buffer(&buffer).await?;
+            }
         }
-        let encoded_encoding = match encoded_page.description {
-            PageEncoding::Legacy(array_encoding) => Any::from_msg(&array_encoding)?.encode_to_vec(),
-            PageEncoding::Structural(page_layout) => Any::from_msg(&page_layout)?.encode_to_vec(),
-        };
+        let encoded_encoding = crate::writer::encode_page_encoding(&encoded_page.description)?;
         let page = pbfile::column_metadata::Page {
             buffer_offsets,
             buffer_sizes,
@@ -246,8 +308,24 @@ impl StructuralFileSink {
         &mut self,
         mut encoding_tasks: FuturesOrdered<EncodeTask>,
     ) -> Result<()> {
+        // Encoding futures can already own work in the shared CPU pool.
+        // Dropping them on the first error would detach that work. Stop writes
+        // after failure but retain and drain every accepted encoder join.
+        let mut first_error = None;
         while let Some(encoding_task) = encoding_tasks.next().await {
-            self.write_page(encoding_task?).await?;
+            if first_error.is_some() {
+                continue;
+            }
+            let result = match encoding_task {
+                Ok(page) => self.write_page(page).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                first_error = Some(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         // Reaps any upload that has already failed so the error is attributed to
         // this batch. This does not wait for in-flight uploads; see
@@ -279,6 +357,19 @@ impl StructuralFileSink {
         self.write_aligned_buffer(&buffer).await?;
         self.global_buffers.push((position, len));
         Ok(self.global_buffers.len() as u32)
+    }
+
+    pub(crate) fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        self.page_buffer_tail
+            .as_ref()
+            .map_or(0, |tail| tail.pending_bytes(position))
+    }
+
+    pub(crate) async fn flush_page_buffer_tail(&mut self) -> Result<()> {
+        if let Some(tail) = &mut self.page_buffer_tail {
+            tail.flush(&mut self.writer).await?;
+        }
+        Ok(())
     }
 
     pub async fn write_global_buffers(
@@ -325,15 +416,19 @@ impl StructuralFileSink {
                 let mut pages = Vec::new();
                 for &(offset, len) in &spill_chunks[column_index] {
                     let data = reader
-                        .get_range(offset as usize..(offset as usize + len as usize))
+                        .get_range(offset as usize..(offset as usize + len))
                         .await
                         .map_err(|error| Error::io_source(Box::new(error)))?;
                     pages.extend(decode_spilled_chunk(&data)?);
                 }
                 metadata.pages = pages;
             }
+            if let Some(tail) = &self.page_buffer_tail {
+                tail.relocate(column_index as u32, &mut metadata.pages)?;
+            }
             metadata_positions.push(self.write_column_metadata(metadata).await?);
         }
+        self.page_buffer_tail = None;
         Ok(metadata_positions)
     }
 
@@ -381,24 +476,29 @@ impl StructuralFileSink {
 /// a schema is initialized. This component only executes that decision.
 pub struct EncodingPipeline {
     schema: Option<Schema>,
+    expected_types: Option<ExpectedTypes>,
     field_encoders: Vec<Box<dyn FieldEncoder>>,
     field_id_to_column_indices: Vec<(u32, u32)>,
     rows_written: u64,
     field_rows_written: Vec<u64>,
     schema_metadata: HashMap<String, String>,
     options: FileWriterOptions,
+    /// Set when a deferred batch was rejected after the encoders consumed it.
+    unusable: bool,
 }
 
 impl EncodingPipeline {
     pub fn new(options: FileWriterOptions) -> Self {
         Self {
             schema: None,
+            expected_types: None,
             field_encoders: Vec::new(),
             field_id_to_column_indices: Vec::new(),
             rows_written: 0,
             field_rows_written: Vec::new(),
             schema_metadata: HashMap::new(),
             options,
+            unusable: false,
         }
     }
 
@@ -408,7 +508,13 @@ impl EncodingPipeline {
 
     pub fn encoding_options(&self, schema: &Schema) -> EncodingOptions {
         let cache_bytes_per_column = if let Some(data_cache_bytes) = self.options.data_cache_bytes {
-            data_cache_bytes / schema.fields.len() as u64
+            let cache_owners = schema
+                .fields
+                .iter()
+                .map(crate::reader::structural::physical_column_count)
+                .sum::<usize>()
+                .max(1);
+            data_cache_bytes / cache_owners as u64
         } else {
             8 * 1024 * 1024
         };
@@ -453,6 +559,12 @@ impl EncodingPipeline {
         self.schema.is_some()
     }
 
+    pub fn prepare_for_flush(&mut self) {
+        for encoder in &mut self.field_encoders {
+            encoder.prepare_for_flush();
+        }
+    }
+
     fn verify_field_nullability(array: &dyn Array, field: &Field) -> Result<()> {
         Self::verify_field_nullability_where_reachable(array, field, None)
     }
@@ -460,7 +572,8 @@ impl EncodingPipeline {
     /// `reachable` marks the slots a valid parent can actually see, or `None`
     /// at the top level where every slot is reachable.
     ///
-    /// A null struct slot leaves its children undefined, so a child null there
+    /// A null struct or fixed-size-list slot leaves its children undefined, so
+    /// a child null there
     /// says nothing about whether the child is nullable. Arrow draws the line
     /// the same way -- `StructArray::try_new` rejects only nulls in a
     /// non-nullable child that the parent's null mask does not cover -- and a
@@ -492,9 +605,20 @@ impl EncodingPipeline {
         if field.children.is_empty() {
             return Ok(());
         }
-        // Only a struct's children sit one slot per parent slot. List-like
-        // children are addressed through offsets, so the parent's validity
-        // does not map onto them and they are checked as before.
+        if let Some(parent) = array.as_any().downcast_ref::<FixedSizeListArray>() {
+            // Each list slot covers a fixed number of child slots, including
+            // the undefined children under a null list or ancestor struct.
+            let ancestor_nulls = reachable.map(|reachable| NullBuffer::new(reachable.clone()));
+            let child_nulls = NullBuffer::union(nulls.as_ref(), ancestor_nulls.as_ref())
+                .map(|nulls| nulls.expand(parent.value_length() as usize));
+            return Self::verify_field_nullability_where_reachable(
+                parent.values().as_ref(),
+                &field.children[0],
+                child_nulls.as_ref().map(NullBuffer::inner),
+            );
+        }
+        // Variable-size list children are addressed through offsets, so the
+        // parent's validity does not map directly onto their slots.
         let Some(parent) = array.as_any().downcast_ref::<StructArray>() else {
             for (child_field, child_array) in
                 field.children.iter().zip(array.to_data().child_data())
@@ -527,13 +651,43 @@ impl EncodingPipeline {
         Ok(())
     }
 
-    fn verify_nullability_constraints(&self, batch: &RecordBatch) -> Result<()> {
-        for (column, field) in batch
-            .columns()
+    /// Select, by name, the array that will be encoded for each schema field.
+    ///
+    /// A batch may order its columns differently from the schema or carry extra
+    /// ones, so each field's array is pulled by name rather than by position. A
+    /// column the schema names but the batch lacks is an error. Selecting once
+    /// here lets the nullability check and the encoder share the result, so each
+    /// field is resolved by name a single time per batch rather than once for the
+    /// check and again for the encoder, as the v2.0 writer already does.
+    fn field_arrays(&self, batch: &RecordBatch) -> Result<Vec<(usize, ArrayRef)>> {
+        self.schema
+            .as_ref()
+            .unwrap()
+            .fields
             .iter()
-            .zip(self.schema.as_ref().unwrap().fields.iter())
-        {
-            Self::verify_field_nullability(column.as_ref(), field)?;
+            .enumerate()
+            .map(|(field_index, field)| {
+                let array = batch.column_by_name(&field.name).ok_or_else(|| {
+                    Error::invalid_input_source(
+                        format!(
+                            "Cannot write batch.  The batch was missing the column `{}`",
+                            field.name
+                        )
+                        .into(),
+                    )
+                })?;
+                Ok((field_index, array.clone()))
+            })
+            .collect()
+    }
+
+    /// Verify each selected array against its field's nullability, on the same
+    /// `(field_index, array)` pairs the encoder writes, so the check and the
+    /// encoder never disagree about which array belongs to a field.
+    fn verify_nullability(&self, field_arrays: &[(usize, ArrayRef)]) -> Result<()> {
+        let fields = &self.schema.as_ref().unwrap().fields;
+        for (field_index, array) in field_arrays {
+            Self::verify_field_nullability(array.as_ref(), &fields[*field_index])?;
         }
         Ok(())
     }
@@ -562,50 +716,60 @@ impl EncodingPipeline {
             .collect()
     }
 
-    fn encode_batch(
-        &mut self,
-        batch: &RecordBatch,
-        external_buffers: &mut OutOfLineBuffers,
-    ) -> Result<Vec<Vec<EncodeTask>>> {
-        let field_arrays = self
-            .schema
-            .as_ref()
-            .unwrap()
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(field_index, field)| {
-                let array = batch.column_by_name(&field.name).ok_or_else(|| {
-                    Error::invalid_input_source(
-                        format!(
-                            "Cannot write batch.  The batch was missing the column `{}`",
-                            field.name
-                        )
-                        .into(),
-                    )
-                })?;
-                Ok((field_index, array.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.encode_columns(&field_arrays, external_buffers)
-    }
-
     #[instrument(skip_all, level = "debug")]
     pub async fn write_batch(
         &mut self,
         batch: &RecordBatch,
         sink: &mut StructuralFileSink,
     ) -> Result<()> {
+        match self.schedule_batch(batch, sink, false, false).await? {
+            Some(encoding_tasks) => sink.write_pages(encoding_tasks).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a rejected batch left the encoders holding rows that were never counted.
+    pub fn is_unusable(&self) -> bool {
+        self.unusable
+    }
+
+    /// Start encoding `batch` and return its pending page encodes, in order.
+    ///
+    /// The pages are not written until the caller hands the tasks to
+    /// [`StructuralFileSink::write_pages`], and the caller must do so in the
+    /// order the batches were scheduled. Out-of-line buffers are positioned
+    /// from the sink's current offset, so when earlier batches are still
+    /// unwritten (`pages_pending`) a batch that needs one is rejected instead
+    /// of being written at a stale offset.
+    ///
+    /// Page encodes may be lazy: some encoders return futures that start their
+    /// work only when first polled. With `eager`, each encode is spawned now so it
+    /// runs while earlier batches are written, which is what deferring writes
+    /// needs; without it the encode starts when the pages are written.
+    #[instrument(skip_all, level = "debug")]
+    pub async fn schedule_batch(
+        &mut self,
+        batch: &RecordBatch,
+        sink: &mut StructuralFileSink,
+        pages_pending: bool,
+        eager: bool,
+    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
             batch.num_rows(),
             batch.num_columns(),
             batch.get_array_memory_size()
         );
-        self.verify_nullability_constraints(batch)?;
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("the pipeline is initialized before writing");
+        self.expected_types
+            .get_or_insert_with(|| ExpectedTypes::new(schema))
+            .check_batch(batch)?;
         let num_rows = batch.num_rows() as u64;
         if num_rows == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if num_rows > u32::MAX as u64 {
             return Err(Error::invalid_input_source(
@@ -613,15 +777,31 @@ impl EncodingPipeline {
             ));
         }
 
+        // Resolve each field's array by name once, then both check nullability
+        // and encode from the same arrays: a batch may reorder or duplicate
+        // columns, so the check must see exactly what the encoder writes.
+        let field_arrays = self.field_arrays(batch)?;
+        self.verify_nullability(&field_arrays)?;
+
         let mut external_buffers =
             OutOfLineBuffers::new(sink.tell().await?, PAGE_BUFFER_ALIGNMENT as u64);
-        let encoding_tasks = self.encode_batch(batch, &mut external_buffers)?;
-        for external_buffer in external_buffers.take_buffers() {
+        let encoding_tasks = self.encode_columns(&field_arrays, &mut external_buffers)?;
+        let external_buffers = external_buffers.take_buffers();
+        if pages_pending && !external_buffers.is_empty() {
+            // The encoders already hold this batch's rows, which are not counted as written.
+            self.unusable = true;
+            return Err(Error::invalid_input(
+                "a deferred batch needs out-of-line buffers while earlier batches are unwritten; \
+                 write it with write_batch instead",
+            ));
+        }
+        for external_buffer in external_buffers {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
         let encoding_tasks = encoding_tasks
             .into_iter()
             .flatten()
+            .map(|task| if eager { spawn_eagerly(task) } else { task })
             .collect::<FuturesOrdered<_>>();
 
         if self.rows_written.checked_add(num_rows).is_none() {
@@ -634,7 +814,7 @@ impl EncodingPipeline {
             *field_rows += num_rows;
         }
         self.rows_written += num_rows;
-        sink.write_pages(encoding_tasks).await
+        Ok(Some(encoding_tasks))
     }
 
     pub async fn write_column(
@@ -663,6 +843,9 @@ impl EncodingPipeline {
                 "cannot write Lance files with more than 2^32 rows".into(),
             ));
         }
+        self.expected_types
+            .get_or_insert_with(|| ExpectedTypes::new(schema))
+            .check_column(column_index, &array)?;
         Self::verify_field_nullability(array.as_ref(), field)?;
         if array.is_empty() {
             return Ok(());
@@ -841,14 +1024,7 @@ pub fn encode_batch_body(batch: &EncodedBatch, write_schema: bool) -> Result<Enc
             .page_infos
             .iter()
             .map(|page_info| {
-                let encoded_encoding = match &page_info.encoding {
-                    PageEncoding::Legacy(array_encoding) => {
-                        Any::from_msg(array_encoding)?.encode_to_vec()
-                    }
-                    PageEncoding::Structural(page_layout) => {
-                        Any::from_msg(page_layout)?.encode_to_vec()
-                    }
-                };
+                let encoded_encoding = crate::writer::encode_page_encoding(&page_info.encoding)?;
                 let (buffer_offsets, buffer_sizes): (Vec<_>, Vec<_>) =
                     page_info.buffer_offsets_and_sizes.iter().copied().unzip();
                 Ok(pbfile::column_metadata::Page {
@@ -914,8 +1090,45 @@ mod tests {
     use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
     use lance_core::datatypes::Schema;
+    use tokio::io::AsyncWriteExt;
 
-    use super::EncodingPipeline;
+    use super::{EncodingPipeline, FileWriterOptions, PageBufferTail};
+
+    #[tokio::test]
+    async fn flushed_page_buffers_are_no_longer_pending() {
+        let store = lance_io::object_store::ObjectStore::memory();
+        let path = object_store::path::Path::from("page-buffer-tail.lance");
+        let mut writer = store.create(&path).await.unwrap();
+        let mut tail = PageBufferTail::new(1024);
+        writer.write_all(&[1]).await.unwrap();
+        assert_eq!(tail.pending_bytes(1), 0);
+
+        assert!(tail.defer(0, &[2; 65]));
+        assert_eq!(tail.pending_bytes(1), 63 + 128);
+        tail.flush(&mut writer).await.unwrap();
+        let position = writer.tell().await.unwrap() as u64;
+        assert_eq!(position, 192);
+        assert_eq!(tail.pending_bytes(position), 0);
+
+        writer.write_all(&[3]).await.unwrap();
+        assert_eq!(tail.pending_bytes(193), 0);
+        tail.flush(&mut writer).await.unwrap();
+        assert_eq!(writer.tell().await.unwrap(), 193);
+    }
+
+    #[tokio::test]
+    async fn page_encoder_failure_drains_remaining_work() {
+        let store = lance_io::object_store::ObjectStore::memory();
+        let writer = store
+            .create(&object_store::path::Path::from("failure.lance"))
+            .await
+            .unwrap();
+        let mut sink = super::StructuralFileSink::new(writer);
+        crate::writer::writer_tests::assert_page_encoder_failure_drains(move |tasks| async move {
+            sink.write_pages(tasks).await
+        })
+        .await;
+    }
 
     /// `analysis: struct<changed: bool>` where the child is declared
     /// non-nullable, built with a nullable child so the array can carry the
@@ -937,6 +1150,43 @@ mod tests {
             true,
         )]);
         (array, Schema::try_from(&declared).unwrap())
+    }
+
+    #[tokio::test]
+    async fn sparse_columns_share_the_metadata_spill_budget() {
+        let store = Arc::new(lance_io::object_store::ObjectStore::memory());
+        let path = object_store::path::Path::from("columns.spill");
+        let mut spill = super::PageMetadataSpill::new(store.clone(), path.clone(), 4096)
+            .await
+            .unwrap();
+        let mut page = crate::format::pbfile::column_metadata::Page {
+            buffer_sizes: vec![1024; 128],
+            ..Default::default()
+        };
+        for column in [17, 4095] {
+            spill.append_page(column, &page).await.unwrap();
+        }
+        assert_eq!(spill.position, 0);
+        page.buffer_sizes
+            .resize(super::DEFAULT_SPILL_BUFFER_LIMIT, 1);
+        spill.append_page(17, &page).await.unwrap();
+        assert!(spill.position > 0);
+        spill.append_page(4095, &page).await.unwrap();
+        spill.shutdown_writer().await.unwrap();
+        let reader = store.open(&path).await.unwrap();
+        for column in [17, 4095] {
+            let mut pages = Vec::new();
+            for &(start, len) in &spill.column_chunks[column] {
+                let bytes = reader
+                    .get_range(start as usize..start as usize + len)
+                    .await
+                    .unwrap();
+                pages.extend(super::decode_spilled_chunk(&bytes).unwrap());
+            }
+            assert_eq!(pages.len(), 2);
+            assert_eq!(pages[0].buffer_sizes, vec![1024; 128]);
+            assert_eq!(pages[1], page);
+        }
     }
 
     #[test]
@@ -963,6 +1213,31 @@ mod tests {
             error.to_string().contains("`changed`"),
             "should name the offending child: {error}"
         );
+    }
+
+    #[test]
+    fn explicit_cache_budget_is_aggregate_across_nested_physical_columns() {
+        let nested = DataType::Struct(Fields::from(vec![
+            ArrowField::new("changed", DataType::Boolean, true),
+            ArrowField::new("code", DataType::Int32, true),
+        ]));
+        let scores = DataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            4,
+        );
+        let schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("nested", nested, true),
+            ArrowField::new("scores", scores, true),
+        ]))
+        .unwrap();
+        let pipeline = EncodingPipeline::new(FileWriterOptions {
+            data_cache_bytes: Some(3 * 1024 * 1024),
+            ..Default::default()
+        });
+
+        let options = pipeline.encoding_options(&schema);
+
+        assert_eq!(options.cache_bytes_per_column, 1024 * 1024);
     }
 
     /// A dictionary key can point at a null value, which the physical
@@ -1006,5 +1281,153 @@ mod tests {
         // Dropping the first row leaves the null parent at slot 0.
         let sliced = array.slice(1, 3);
         EncodingPipeline::verify_field_nullability(sliced.as_ref(), &schema.fields[0]).unwrap();
+    }
+    #[rstest::rstest]
+    #[case::list_mask(vec![true, false], None, true)]
+    #[case::ancestor_mask(vec![true, true], Some(vec![true, false]), true)]
+    #[case::visible_null(vec![true, true], None, false)]
+    #[case::different_ancestor_slot(vec![true, true], Some(vec![false, true]), false)]
+    fn fixed_size_list_child_nulls_follow_reachability(
+        #[case] valid: Vec<bool>,
+        #[case] reachable: Option<Vec<bool>>,
+        #[case] accepted: bool,
+    ) {
+        let (entries, _) = analysis(
+            vec![true, true, false, false],
+            vec![Some(true), Some(false), None, None],
+        );
+        let lists = arrow_array::FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", entries.data_type().clone(), true)),
+            2,
+            entries,
+            Some(NullBuffer::from(valid)),
+        );
+        let declared = ArrowSchema::new(vec![ArrowField::new(
+            "lists",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new(
+                    "item",
+                    DataType::Struct(
+                        vec![ArrowField::new("changed", DataType::Boolean, false)].into(),
+                    ),
+                    false,
+                )),
+                2,
+            ),
+            true,
+        )]);
+        let schema = Schema::try_from(&declared).unwrap();
+        let reachable = reachable.map(arrow_buffer::BooleanBuffer::from);
+        let result = EncodingPipeline::verify_field_nullability_where_reachable(
+            &lists,
+            &schema.fields[0],
+            reachable.as_ref(),
+        );
+        if accepted {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("field `item` contained null values")
+            );
+        }
+    }
+}
+
+/// Starts `task` on the runtime now and returns a task that waits for its result.
+///
+/// Dropping the returned task does not cancel the encode.
+fn spawn_eagerly(task: EncodeTask) -> EncodeTask {
+    let handle = lance_core::utils::tokio::spawn(task);
+    async move {
+        handle
+            .await
+            .unwrap_or_else(|err| Err(Error::internal(format!("page encode task failed: {err}"))))
+    }
+    .boxed()
+}
+
+/// The error returned by a writer that discarded accepted rows and so cannot be finished.
+pub fn unusable_writer_error() -> Error {
+    Error::invalid_input(
+        "the file writer is unusable because a failed deferred write discarded accepted rows; \
+         abandon this writer and write the file again",
+    )
+}
+
+/// Runs every pending encode to completion and discards the results.
+///
+/// Called after a failed write so that no spawned encode outlives the call that
+/// failed (matching the care `write_pages` takes for the batch it was writing).
+/// Errors from the drained encodes are ignored; the caller returns the first error.
+pub async fn drain_pending_encodes(pending: &mut VecDeque<FuturesOrdered<EncodeTask>>) {
+    while let Some(mut tasks) = pending.pop_front() {
+        while tasks.next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod eager_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    /// A lazy encode task starts only when polled; `spawn_eagerly` starts it at once.
+    #[tokio::test]
+    async fn test_spawn_eagerly_starts_before_the_task_is_awaited() {
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let lazy: EncodeTask = async move {
+            flag.store(true, Ordering::SeqCst);
+            Err(Error::internal("not a real page"))
+        }
+        .boxed();
+
+        let task = spawn_eagerly(lazy);
+        for _ in 0..100 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            started.load(Ordering::SeqCst),
+            "encode did not start eagerly"
+        );
+        assert!(task.await.is_err());
+    }
+
+    /// Draining runs every pending encode to completion, even failing ones.
+    #[tokio::test]
+    async fn test_drain_pending_encodes_runs_all_tasks() {
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut pending = VecDeque::new();
+        for batch in 0..3 {
+            let mut tasks = FuturesOrdered::new();
+            for i in 0..3 {
+                let finished = finished.clone();
+                let task: EncodeTask = async move {
+                    tokio::task::yield_now().await;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    if batch == 0 && i == 0 {
+                        Err(Error::internal("failing encode"))
+                    } else {
+                        Err(Error::internal("not a real page"))
+                    }
+                }
+                .boxed();
+                tasks.push_back(task);
+            }
+            pending.push_back(tasks);
+        }
+        drain_pending_encodes(&mut pending).await;
+        assert!(pending.is_empty());
+        assert_eq!(finished.load(Ordering::SeqCst), 9);
     }
 }

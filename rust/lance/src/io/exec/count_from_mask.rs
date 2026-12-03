@@ -24,6 +24,9 @@ use std::sync::Arc;
 
 use arrow_array::{Array, BinaryArray, Int64Array, RecordBatch};
 use arrow_schema::{Schema, SchemaRef};
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::apply_expression_roots;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     execution_plan::{Boundedness, EmissionType},
@@ -40,7 +43,7 @@ use tracing::instrument;
 
 use super::utils::InstrumentedRecordBatchStreamAdapter;
 use crate::Dataset;
-use crate::dataset::rowids::load_row_id_sequences;
+use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
 use crate::index::prefilter::DatasetPreFilter;
 
 /// An execution node that computes a `COUNT(*)`-style aggregate from an
@@ -281,7 +284,7 @@ impl CountFromMaskExec {
             .filter(|f| fragments_covered.contains(f.id() as u32));
         let counts = stream::iter(frags)
             .map(|f| async move { f.count_rows(None).await })
-            .buffer_unordered(dataset.object_store.as_ref().io_parallelism())
+            .buffer_unordered(dataset.table_state.object_store.as_ref().io_parallelism())
             .try_collect::<Vec<_>>()
             .await?;
         Ok(counts.iter().sum::<usize>() as i64)
@@ -347,26 +350,119 @@ impl CountFromMaskExec {
             Some(input) => Some(Self::load_prefilter(input, context.clone()).await?),
         };
 
-        // Anchor the deletion mask against either every dataset fragment or
-        // the caller-supplied restricted subset.
-        let dataset_fragments: RoaringBitmap =
-            dataset.fragments().iter().map(|f| f.id as u32).collect();
-        let fragments_covered = match restrict_to_fragments {
-            Some(restrict) => dataset_fragments & restrict,
-            None => dataset_fragments,
-        };
+        let count = Self::count_rows(dataset, prefilter, restrict_to_fragments).await?;
+        // Every aggregate is the same non-distinct COUNT shape — emit the
+        // count once per output column.
+        let arrays: Vec<Arc<dyn Array>> = (0..aggregate_funcs_len)
+            .map(|_| Arc::new(Int64Array::from(vec![count])) as Arc<dyn Array>)
+            .collect();
+        Ok(RecordBatch::try_new(schema, arrays)?)
+    }
 
-        // Under stable row ids the prefilter and deletion masks are in stable-id
-        // space, so the universe must be too (see `stable_id_universe`); the
-        // default path builds it in row-address space.
-        let count = if dataset.manifest.uses_stable_row_ids() {
+    async fn count_rows(
+        dataset: Arc<Dataset>,
+        prefilter: Option<RowAddrMask>,
+        restrict_to_fragments: Option<RoaringBitmap>,
+    ) -> Result<i64> {
+        // ScalarIndexExec serializes physical addresses in both row-id modes.
+        // A block list also selects fragments absent from the map.
+        let (metadata_count, fragments_covered) = if let Some(RowAddrMask::AllowList(rows)) =
+            &prefilter
+        {
+            // Historic manifests may contain duplicate physical IDs. Their count
+            // intersection chooses the last descriptor while find_fragment can
+            // choose the first. Keep the existing reader for these manifests.
+            let safe_metadata = dataset.manifest.writer_version.is_some()
+                && dataset.fragment_bitmap().len() == dataset.fragments().len() as u64;
+            let mut metadata_count = 0;
+            let mut remaining = RoaringBitmap::new();
+            for (&id, selection) in rows.iter() {
+                if restrict_to_fragments
+                    .as_ref()
+                    .is_some_and(|scope| !scope.contains(id))
+                    || matches!(selection, RowAddrSelection::Partial(offsets) if offsets.is_empty())
+                {
+                    continue;
+                }
+                let Some(fragment) = dataset.find_fragment(u64::from(id)) else {
+                    continue;
+                };
+                // Old manifests can have untrusted physical lengths. Retain the existing
+                // intersection when either the physical length or live count is unknown.
+                if safe_metadata
+                    && let Some(n) = fragment.physical_rows
+                    && (matches!(selection, RowAddrSelection::Full)
+                        || matches!(selection, RowAddrSelection::Partial(offsets)
+                            if n == 0 || u32::try_from(n - 1).is_ok_and(|last| offsets.contains_range(0..=last))))
+                {
+                    let deleted = fragment
+                        .deletion_file
+                        .as_ref()
+                        .map_or(Some(0), |d| d.num_deleted_rows);
+                    if let Some(deleted) = deleted {
+                        let live = n.checked_sub(deleted).ok_or_else(|| {
+                            Error::internal(format!(
+                                "fragment {id} has more deleted rows than physical rows"
+                            ))
+                        })?;
+                        metadata_count += live as i64;
+                        continue;
+                    }
+                }
+                remaining.insert(id);
+            }
+            if remaining.is_empty() {
+                return Ok(metadata_count);
+            }
+            (metadata_count, remaining)
+        } else {
+            let dataset_fragments = dataset.fragment_bitmap().as_ref();
+            (
+                0,
+                match restrict_to_fragments {
+                    Some(restrict) => dataset_fragments & &restrict,
+                    None => dataset_fragments.clone(),
+                },
+            )
+        };
+        let remaining = Self::count_in_fragments(dataset, prefilter, fragments_covered).await?;
+        Ok(metadata_count + remaining)
+    }
+
+    async fn count_in_fragments(
+        dataset: Arc<Dataset>,
+        prefilter: Option<RowAddrMask>,
+        fragments_covered: RoaringBitmap,
+    ) -> Result<i64> {
+        // Under stable row ids the deletion mask and `stable_id_universe` are in
+        // stable-id space, but `prefilter` (a `ScalarIndexExec`-produced mask) is
+        // always row-address domain on the wire, so it needs converting first.
+        if dataset.manifest.uses_stable_row_ids() {
             match prefilter {
                 // No prefilter: just the live row count, from metadata.
-                None => Self::count_live_rows(&dataset, &fragments_covered).await?,
+                None => Self::count_live_rows(&dataset, &fragments_covered).await,
                 Some(prefilter) => {
+                    // Restrict to the covered fragments' physical addresses before
+                    // the reverse (address -> id) conversion, which is a per-fragment
+                    // row-id-sequence/deletion-vector load: converting addresses
+                    // outside `fragments_covered` would do real I/O whose result
+                    // the combine step below discards anyway (scoping to `universe`,
+                    // which is already restricted to the same fragments).
+                    let fragments_allow =
+                        Self::address_fragments_allow(&dataset, &fragments_covered)?;
+                    let prefilter = match prefilter {
+                        RowAddrMask::AllowList(set) => RowAddrMask::AllowList(
+                            translate_addr_treemap_to_row_ids(&dataset, &(set & fragments_allow))
+                                .await?,
+                        ),
+                        RowAddrMask::BlockList(set) => RowAddrMask::BlockList(
+                            translate_addr_treemap_to_row_ids(&dataset, &(set & fragments_allow))
+                                .await?,
+                        ),
+                    };
                     let universe = Self::stable_id_universe(&dataset, fragments_covered).await?;
                     let combined = Self::combine_masks(universe, Some(prefilter), None);
-                    Self::count_from_mask(&combined, dataset.as_ref())?
+                    Self::count_from_mask(&combined, dataset.as_ref())
                 }
             }
         } else {
@@ -378,15 +474,8 @@ impl CountFromMaskExec {
                     None => None,
                 };
             let combined = Self::combine_masks(fragments_allow, prefilter, deletion_mask);
-            Self::count_from_mask(&combined, dataset.as_ref())?
-        };
-
-        // Every aggregate is the same non-distinct COUNT shape — emit the
-        // count once per output column.
-        let arrays: Vec<Arc<dyn Array>> = (0..aggregate_funcs_len)
-            .map(|_| Arc::new(Int64Array::from(vec![count])) as Arc<dyn Array>)
-            .collect();
-        Ok(RecordBatch::try_new(schema, arrays)?)
+            Self::count_from_mask(&combined, dataset.as_ref())
+        }
     }
 }
 
@@ -404,6 +493,18 @@ impl ExecutionPlan for CountFromMaskExec {
             Some(input) => vec![input],
             None => vec![],
         }
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>,
+    ) -> datafusion::error::Result<TreeNodeRecursion> {
+        apply_expression_roots(
+            self.aggregate_funcs
+                .iter()
+                .flat_map(|aggregate_func| aggregate_func.expressions()),
+            f,
+        )
     }
 
     fn with_new_children(
@@ -488,10 +589,12 @@ mod tests {
     use datafusion::execution::TaskContext;
     use datafusion::functions_aggregate;
     use datafusion::logical_expr::lit;
+    use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
     use datafusion::physical_expr::execution_props::ExecutionProps;
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::scalar::ScalarValue;
     use futures::TryStreamExt;
+    use lance_core::utils::address::RowAddress;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::gen_batch;
     use lance_index::IndexType;
@@ -507,24 +610,24 @@ mod tests {
     use crate::index::DatasetIndexExt;
     use crate::io::exec::scalar_index::ScalarIndexExec;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
-    #[allow(deprecated)]
-    use datafusion::physical_planner::create_aggregate_expr_and_maybe_filter;
+    use datafusion_physical_expr::aggregate::LoweredAggregateBuilder;
 
     /// Build an `AggregateFunctionExpr` matching `COUNT(*)`.
-    // TODO(datafusion-54): migrate off the deprecated
-    // create_aggregate_expr_and_maybe_filter to LoweredAggregateBuilder.
-    #[allow(deprecated)]
     fn count_star_expr(input_schema: &SchemaRef) -> Arc<AggregateFunctionExpr> {
         let expr = functions_aggregate::count::count(lit(1));
         let df_schema = DFSchema::try_from(input_schema.as_ref().clone()).unwrap();
-        let (agg_expr, _filter, _order_by) = create_aggregate_expr_and_maybe_filter(
+        LoweredAggregateBuilder::new(
             &expr,
             &df_schema,
             input_schema.as_ref(),
             &ExecutionProps::default(),
+            &PhysicalPlanningContext::default(),
         )
-        .unwrap();
-        agg_expr
+        .with_name(expr.schema_name().to_string())
+        .with_human_display(expr.human_display().to_string())
+        .build()
+        .unwrap()
+        .aggregate
     }
 
     struct Fixture {
@@ -703,5 +806,338 @@ mod tests {
             CountFromMaskExec::try_new(dataset, vec![count_star_expr(&schema)], None).unwrap();
         let count = run(plan).await;
         assert_eq!(count, 30);
+    }
+
+    #[tokio::test]
+    async fn count_stable_addresses_after_rewrite() {
+        use crate::dataset::{
+            WriteParams,
+            optimize::{CompactionOptions, compact_files},
+        };
+
+        let tmp = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_dataset_with_params(
+                tmp.as_str(),
+                FragmentCount::from(4),
+                FragmentRowCount::from(10),
+                Some(WriteParams {
+                    max_rows_per_file: 10,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        dataset.delete("ordered IN (0, 10, 20, 30)").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 128,
+                materialize_deletions_threshold: 0.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        let physical_id = dataset.fragments()[0].id as u32;
+        assert!(physical_id >= 4);
+        dataset.delete("ordered IN (3, 23)").await.unwrap();
+        let dataset = Arc::new(dataset);
+        // Physical fragment 0 no longer owns any rows. The BTree predates compaction.
+        for (bound, scope, expected) in [(7, Some(physical_id), 5), (7, Some(0), 0), (40, None, 34)]
+        {
+            let query = ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "ordered".into(),
+                index_name: "ordered_idx".into(),
+                index_type: "BTree".into(),
+                query: Arc::new(SargableQuery::Range(
+                    Bound::Unbounded,
+                    Bound::Excluded(ScalarValue::UInt64(Some(bound))),
+                )),
+                needs_recheck: false,
+                fragment_bitmap: None,
+            });
+            let input =
+                ScalarIndexExec::new(dataset.clone(), query, IndexExprResultWireFormat::default());
+            let plan = CountFromMaskExec::try_new_restricted(
+                dataset.clone(),
+                vec![count_star_expr(&input_schema())],
+                Some(Arc::new(input)),
+                scope.map(|id| [id].into_iter().collect()),
+            )
+            .unwrap();
+            assert_eq!(run(plan).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn count_selected_fragment_deletion_errors() {
+        let fixture = make_fixture().await;
+        let mut dataset = (*fixture.dataset).clone();
+        dataset.delete("ordered IN (3, 13, 23, 33)").await.unwrap();
+        let root = std::path::Path::new(fixture._tmp.as_str());
+        for file in std::fs::read_dir(root.join("_deletions")).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        let cold = Arc::new(Dataset::open(fixture._tmp.as_str()).await.unwrap());
+        let mut rows = RowAddrTreeMap::new();
+        rows.insert_bitmap(0, [1, 3].into_iter().collect());
+        let result =
+            CountFromMaskExec::count_rows(cold, Some(RowAddrMask::from_allowed(rows)), None).await;
+        assert!(
+            result.is_err(),
+            "must propagate the missing selected deletion object"
+        );
+    }
+
+    #[tokio::test]
+    async fn count_legacy_duplicate_and_unknown_metadata() {
+        let fixture = make_fixture().await;
+        let mut dataset = (*fixture.dataset).clone();
+        let mut all_first = RowAddrTreeMap::new();
+        all_first.insert_fragment(0);
+        let rows = Some(RowAddrMask::from_allowed(all_first));
+
+        // The historic address intersection resolves duplicate IDs using the
+        // last descriptor. Use different lengths so a lookup of the first fails.
+        let mut duplicate = dataset.clone();
+        let manifest = Arc::make_mut(&mut duplicate.manifest);
+        let fragments = Arc::make_mut(&mut manifest.fragments);
+        let mut last = fragments[0].clone();
+        last.physical_rows = Some(4);
+        fragments.push(last);
+        assert_eq!(
+            CountFromMaskExec::count_rows(Arc::new(duplicate), rows.clone(), None)
+                .await
+                .unwrap(),
+            4
+        );
+
+        // No stored deletion count: even a Full input needs the actual vector.
+        dataset.delete("ordered = 3").await.unwrap();
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        Arc::make_mut(&mut manifest.fragments)[0]
+            .deletion_file
+            .as_mut()
+            .unwrap()
+            .num_deleted_rows = None;
+        assert_eq!(
+            CountFromMaskExec::count_rows(Arc::new(dataset), rows, None)
+                .await
+                .unwrap(),
+            9
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::address_all(false, false)]
+    #[case::address_restricted(false, true)]
+    #[case::stable_all(true, false)]
+    #[case::stable_restricted(true, true)]
+    #[tokio::test]
+    async fn filtered_count_reads_only_selected_deletion_files(
+        #[case] stable: bool,
+        #[case] restricted: bool,
+    ) {
+        use crate::dataset::{ReadParams, WriteParams, builder::DatasetBuilder};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+        use lance_select::IndexExprResult;
+
+        let tmp = TempStrDir::default();
+        let path = tmp.as_str();
+        let prefix = if path.starts_with('/') { "" } else { "/" };
+        let uri = format!("file-object-store://{prefix}{path}");
+        let mut dataset = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_dataset_with_params(
+                &uri,
+                FragmentCount::from(4),
+                FragmentRowCount::from(10),
+                Some(WriteParams {
+                    max_rows_per_file: 10,
+                    enable_stable_row_ids: stable,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        dataset.delete("ordered IN (3, 13, 23, 33)").await.unwrap();
+        assert_eq!(
+            dataset
+                .fragments()
+                .iter()
+                .filter(|f| f.deletion_file.is_some())
+                .count(),
+            4
+        );
+
+        // Freeze the actual BTree miss, then reopen the dataset to measure only reads by the count.
+        let format = IndexExprResultWireFormat::default();
+        let scalar = ScalarIndexExec::new(
+            Arc::new(dataset),
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "ordered".into(),
+                index_name: "ordered_idx".into(),
+                index_type: "BTree".into(),
+                query: Arc::new(SargableQuery::Equals(ScalarValue::UInt64(Some(100)))),
+                needs_recheck: false,
+                fragment_bitmap: None,
+            }),
+            format,
+        );
+        let mut batches: Vec<_> = scalar
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let miss = batches.pop().unwrap();
+        let (exact, covered) = IndexExprResult::deserialize(&miss).unwrap();
+        assert!(exact.is_exact());
+        assert_eq!(exact.lower.max_len(), Some(0));
+
+        let address = |fragment, offset| u64::from(RowAddress::new_from_parts(fragment, offset));
+        // One live row outside the restriction, and one deleted + one live row inside.
+        let sparse = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+            address(0, 1),
+            address(1, 3),
+            address(2, 4),
+        ]));
+        let serialize = |mask| {
+            IndexExprResult::exact(mask)
+                .serialize(&covered, format)
+                .unwrap()
+        };
+        let io = Arc::new(IOTracker::default());
+        let cold = Arc::new(
+            DatasetBuilder::from_uri(&uri)
+                .with_read_params(ReadParams {
+                    store_options: Some(ObjectStoreParams {
+                        object_store_wrapper: Some(io.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .load()
+                .await
+                .unwrap(),
+        );
+        let scope = restricted.then(|| [1, 2].into_iter().collect::<RoaringBitmap>());
+        for (input, expected, expected_deletion_reads) in [
+            (miss, 0, Some(0)),
+            (
+                serialize(sparse),
+                if restricted { 1 } else { 2 },
+                Some(if restricted { 2 } else { 3 }),
+            ),
+            (
+                serialize(RowAddrMask::all_rows()),
+                if restricted { 18 } else { 36 },
+                None,
+            ),
+        ] {
+            let prefilter =
+                MemorySourceConfig::try_new_exec(&[vec![input]], format.schema().clone(), None)
+                    .unwrap();
+            let count = count_star_expr(&input_schema());
+            let plan = CountFromMaskExec::try_new_restricted(
+                cold.clone(),
+                vec![count.clone(), count],
+                Some(prefilter),
+                scope.clone(),
+            )
+            .unwrap();
+            io.incremental_stats();
+            let output: Vec<_> = plan
+                .execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            // The miss leaves deletion files cold for the following sparse count.
+            if let Some(selected_fragments) = expected_deletion_reads {
+                let reads = io
+                    .incremental_stats()
+                    .requests
+                    .into_iter()
+                    .filter(|r| r.path.as_ref().contains("/_deletions/"))
+                    .count();
+                assert_eq!(reads, selected_fragments);
+            }
+            assert_eq!(output.len(), 1);
+            let batch = &output[0];
+            assert_eq!(batch.schema(), plan.schema());
+            assert_eq!((batch.num_rows(), batch.num_columns()), (1, 2));
+            for column in batch.columns() {
+                assert_eq!(
+                    column.as_any().downcast_ref::<Int64Array>().unwrap(),
+                    &Int64Array::from(vec![expected])
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_empty_count_propagates_late_prefilter_error() {
+        use datafusion::error::DataFusionError;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use lance_datafusion::exec::OneShotExec;
+        use lance_select::IndexExprResult;
+        let fixture = make_fixture().await;
+        let format = IndexExprResultWireFormat::default();
+        let batch = IndexExprResult::exact(RowAddrMask::allow_nothing())
+            .serialize(&RoaringBitmap::new(), format)
+            .unwrap();
+        let input = OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([
+                Ok(batch),
+                Err(DataFusionError::Execution(
+                    "late scalar input failure".into(),
+                )),
+            ]),
+        )));
+        let plan = CountFromMaskExec::try_new(
+            fixture.dataset,
+            vec![count_star_expr(&input_schema())],
+            Some(Arc::new(input)),
+        )
+        .unwrap();
+        let err = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("late scalar input failure"),
+            "{err}"
+        );
     }
 }

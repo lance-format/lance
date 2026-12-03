@@ -6,68 +6,35 @@
 //! File grammar belongs to `lance_file::versions`. This module contains only
 //! operation-level dataset choices whose behavior actually differs by version.
 
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Range,
-    sync::Arc,
-};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use arrow_schema::{DataType, Field as ArrowField};
 use datafusion::catalog::Session;
-use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use futures::{StreamExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
 use lance_core::{
     Error, Result,
-    datatypes::{Field, Projection, Schema, SchemaCompareOptions},
+    datatypes::{Field, Projection, Schema},
 };
-use lance_datafusion::chunker::{
-    break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
-};
-use lance_file::{
-    version::ConcreteFileVersion,
-    versions as file_versions,
-    writer::{FileWriter, FileWriterOptions},
-};
-use lance_index::scalar::seed::IndexSeedWriter;
-use lance_io::object_store::ObjectStore;
-use lance_io::traits::Writer as ObjectWriter;
-use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
-use lance_table::format::{DataFile, DataStorageFormat, Fragment, Manifest};
-use object_store::path::Path;
+use lance_file::version::ConcreteFileVersion;
+use lance_table::format::Fragment;
 
 use super::Dataset;
-use super::fragment::{
-    FileFragment, FragReadConfig, GenericFileReader, MetadataMode, V1FragmentReader,
-    write::FragmentCreateBuilder,
-};
-use super::optimize::CompactionOptions;
+use super::fragment::FileFragment;
 use super::scanner::{PlannedFilteredScan, Scanner};
 use super::schema_evolution::optimize::{
     ChainedNewColumnTransformOptimizer, SqlToAllNullsOptimizer,
 };
 use super::statistics::FieldStatistics;
-use super::utils::SchemaAdapter;
-use super::write::{self, GenericWriter, TargetBaseInfo, WriteParams, WriterOptions};
+use super::write::GenericWriter;
 use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions};
 use crate::io::exec::{
     AddRowAddrExec, FilterPlan as ExprFilterPlan, LanceScanConfig, LanceStream, TakeExec,
 };
+pub use lance_table_runtime::write::{schema_compare_options, writes_blob_v2};
 
-/// Keep per-operation targets within the dataset's existing reader family.
-pub fn validate_write_version(
-    default_version: ConcreteFileVersion,
-    target: ConcreteFileVersion,
-) -> Result<()> {
-    if (default_version == ConcreteFileVersion::V1) != (target == ConcreteFileVersion::V1) {
-        return Err(Error::invalid_input(format!(
-            "Cannot write data files in version {target} to a dataset with default version {default_version}: V1 and V2 storage versions cannot be mixed"
-        )));
-    }
-    Ok(())
-}
+pub use lance_table_runtime::fragment::validate_write_version;
 
 #[allow(clippy::too_many_arguments)]
 pub fn create_scan_stream(
@@ -79,10 +46,18 @@ pub fn create_scan_stream(
     config: LanceScanConfig,
     metrics: &ExecutionPlanMetricsSet,
     partition: usize,
+    fragment_id_column: Option<crate::io::exec::FragmentIdColumn>,
 ) -> datafusion::error::Result<LanceStream> {
     match version {
         ConcreteFileVersion::V1 => LanceStream::try_new_v1(
-            dataset, fragments, offsets, projection, config, metrics, partition,
+            dataset,
+            fragments,
+            offsets,
+            projection,
+            config,
+            metrics,
+            partition,
+            fragment_id_column,
         ),
         ConcreteFileVersion::V2_0
         | ConcreteFileVersion::V2_1
@@ -93,575 +68,19 @@ pub fn create_scan_stream(
     }
 }
 
-pub fn schema_compare_options(version: ConcreteFileVersion) -> SchemaCompareOptions {
-    match version {
-        ConcreteFileVersion::V1 => SchemaCompareOptions {
-            compare_dictionary: true,
-            ..Default::default()
-        },
-        ConcreteFileVersion::V2_0
-        | ConcreteFileVersion::V2_1
-        | ConcreteFileVersion::V2_2
-        | ConcreteFileVersion::V2_3 => SchemaCompareOptions::default(),
-    }
-}
-
-async fn create_seed_writers(
-    version: ConcreteFileVersion,
-    dataset: Option<&Dataset>,
-    params: &WriteParams,
-) -> Result<Vec<Box<dyn IndexSeedWriter>>> {
-    match version {
-        ConcreteFileVersion::V1 => Ok(Vec::new()),
-        ConcreteFileVersion::V2_0
-        | ConcreteFileVersion::V2_1
-        | ConcreteFileVersion::V2_2
-        | ConcreteFileVersion::V2_3 => write::create_seed_writers_current(dataset, params).await,
-    }
-}
-
-fn create_current_file_writer(
-    version: ConcreteFileVersion,
-    object_writer: Box<dyn ObjectWriter>,
-    schema: Schema,
-    filename: String,
-    base_id: Option<u32>,
-    options: FileWriterOptions,
-) -> Result<(FileWriter, DataFile)> {
-    let writer = file_versions::create_writer(version, object_writer, schema, options)?;
-    let mut data_file = DataFile::new_unstarted(filename, version);
-    data_file.base_id = base_id;
-    Ok((writer, data_file))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn write_fragments(
-    version: ConcreteFileVersion,
-    dataset: Option<&Dataset>,
-    object_store: Arc<ObjectStore>,
-    base_dir: &Path,
-    normalized_schema: Schema,
-    data: SendableRecordBatchStream,
-    params: WriteParams,
-    target_bases_info: Option<Vec<TargetBaseInfo>>,
-    file_row_counts: Option<Vec<usize>>,
-) -> Result<(Vec<Fragment>, Schema)> {
-    let version_name = format!("{version:?}");
-    let schema = write::prepare_write_schema(
-        dataset,
-        normalized_schema,
-        &params,
-        schema_compare_options(version),
-    )?;
-    match version {
-        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
-            write::validate_legacy_blob_write_schema(&schema, &version_name)?;
-        }
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            write::validate_blob_v2_write_schema(&schema)?;
-        }
-    }
-    let seed_writers = create_seed_writers(version, dataset, &params).await?;
-    let fragments = write_fragments_direct(
-        version,
-        dataset,
-        object_store,
-        base_dir,
-        &schema,
-        data,
-        params,
-        target_bases_info,
-        seed_writers,
-        file_row_counts,
-    )
-    .await?;
-    Ok((fragments, schema))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn write_fragments_direct(
-    version: ConcreteFileVersion,
-    dataset: Option<&Dataset>,
-    object_store: Arc<ObjectStore>,
-    base_dir: &Path,
-    schema: &Schema,
-    data: SendableRecordBatchStream,
-    params: WriteParams,
-    target_bases_info: Option<Vec<TargetBaseInfo>>,
-    seed_writers: Vec<Box<dyn IndexSeedWriter>>,
-    file_row_counts: Option<Vec<usize>>,
-) -> Result<Vec<Fragment>> {
-    let adapter = SchemaAdapter::new(data.schema());
-    let data = adapter.to_physical_stream(data);
-    let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
-        if file_row_counts.contains(&0) {
-            return Err(Error::invalid_input(
-                "File row counts must be greater than zero",
-            ));
-        }
-        match version {
-            ConcreteFileVersion::V1 => {
-                if params.max_rows_per_group == 0 {
-                    return Err(Error::invalid_input(
-                        "max_rows_per_group must be greater than zero when file row counts are specified",
-                    ));
-                }
-                let max_rows_per_group = params.max_rows_per_group;
-                let batch_row_counts =
-                    file_row_counts
-                        .clone()
-                        .into_iter()
-                        .flat_map(move |file_rows| {
-                            (0..file_rows)
-                                .step_by(max_rows_per_group)
-                                .map(move |offset| (file_rows - offset).min(max_rows_per_group))
-                        });
-                chunk_stream_with_sizes(data, batch_row_counts)
-            }
-            ConcreteFileVersion::V2_0
-            | ConcreteFileVersion::V2_1
-            | ConcreteFileVersion::V2_2
-            | ConcreteFileVersion::V2_3 => break_stream_with_sizes(data, file_row_counts.clone()),
-        }
-    } else {
-        match version {
-            ConcreteFileVersion::V1 => chunk_stream(data, params.max_rows_per_group),
-            ConcreteFileVersion::V2_0
-            | ConcreteFileVersion::V2_1
-            | ConcreteFileVersion::V2_2
-            | ConcreteFileVersion::V2_3 => break_stream(data, params.max_rows_per_file)
-                .map_ok(|batch| vec![batch])
-                .boxed(),
-        }
-    };
-    let external_base_resolver = match version {
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            write::blob_v2_external_base_resolver(dataset, &params, schema).await?
-        }
-        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
-    };
-    write::do_write_fragments_impl(
-        dataset,
-        object_store,
-        base_dir,
-        schema,
-        buffered_reader,
-        params,
-        move |object_store, schema, base_dir, options| async move {
-            open_writer(version, &object_store, &schema, &base_dir, options).await
-        },
-        external_base_resolver,
-        target_bases_info,
-        seed_writers,
-        file_row_counts,
-    )
-    .await
-}
-
-fn binary_copy_files_match(fragments: &[Fragment], expected: ConcreteFileVersion) -> Result<bool> {
-    for fragment in fragments {
-        for data_file in fragment.referenced_lance_files() {
-            if data_file.file_version()? != expected {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
-pub async fn can_use_binary_copy(
-    version: ConcreteFileVersion,
-    dataset: &Dataset,
-    options: &CompactionOptions,
-    fragments: &[Fragment],
-) -> Result<bool> {
-    match version {
-        ConcreteFileVersion::V1 => Ok(false),
-        ConcreteFileVersion::V2_0
-        | ConcreteFileVersion::V2_1
-        | ConcreteFileVersion::V2_2
-        | ConcreteFileVersion::V2_3 => {
-            if !binary_copy_files_match(fragments, version)? {
-                return Ok(false);
-            }
-            super::optimize::can_use_binary_copy_current(dataset, options, fragments).await
-        }
-    }
-}
-
-pub async fn rewrite_files_binary_copy(
-    version: ConcreteFileVersion,
-    dataset: &Dataset,
-    fragments: &[Fragment],
-    params: &WriteParams,
-    read_batch_bytes: Option<usize>,
-) -> Result<Vec<Fragment>> {
-    match version {
-        ConcreteFileVersion::V1 => Err(Error::not_supported(
-            "binary-copy compaction is not supported for Lance file version 1".to_string(),
-        )),
-        ConcreteFileVersion::V2_0
-        | ConcreteFileVersion::V2_1
-        | ConcreteFileVersion::V2_2
-        | ConcreteFileVersion::V2_3 => {
-            super::optimize::binary_copy::rewrite_files_binary_copy(
-                version,
-                dataset,
-                fragments,
-                params,
-                read_batch_bytes,
-            )
-            .await
-        }
-    }
-}
-
-pub fn check_manifest_storage_version(manifest: &mut Manifest) -> Result<()> {
-    check_manifest_storage_contract(manifest, StorageContractMode::Read)
-}
-
-pub fn check_manifest_storage_version_for_commit(manifest: &mut Manifest) -> Result<()> {
-    check_manifest_storage_contract(manifest, StorageContractMode::Commit)
-}
-
-pub fn finalize_manifest_storage_version(manifest: &mut Manifest) -> Result<()> {
-    check_manifest_storage_contract(manifest, StorageContractMode::Finalize)
-}
-
-#[derive(Clone, Copy)]
-enum StorageContractMode {
-    Read,
-    Commit,
-    Finalize,
-}
-
-fn check_manifest_storage_contract(
-    manifest: &mut Manifest,
-    mode: StorageContractMode,
-) -> Result<()> {
-    let default_version = manifest.data_storage_format.lance_file_format();
-    let mixed_enabled = manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0
-        && manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0;
-
-    if mixed_enabled && default_version == ConcreteFileVersion::V1 {
-        return Err(Error::invalid_input(
-            "Dataset has mixed data-file-version capability enabled, which requires a V2 default, but the manifest default is V1",
-        ));
-    }
-
-    let mut saw_v1 = false;
-    let mut saw_v2 = false;
-    let mut first_file_version = None;
-    let mut first_mismatch = None;
-    let mut first_non_default = None;
-    let fields_by_id = field_column_requirements(manifest);
-    let mut validated_lists = HashSet::new();
-
-    for fragment in manifest.fragments.iter() {
-        for data_file in fragment.referenced_lance_files() {
-            let file_version = data_file.file_version()?;
-            match file_version {
-                ConcreteFileVersion::V1 => saw_v1 = true,
-                ConcreteFileVersion::V2_0
-                | ConcreteFileVersion::V2_1
-                | ConcreteFileVersion::V2_2
-                | ConcreteFileVersion::V2_3 => saw_v2 = true,
-            }
-
-            match first_file_version {
-                None => first_file_version = Some(file_version),
-                Some(first_version)
-                    if first_version != file_version && first_mismatch.is_none() =>
-                {
-                    first_mismatch = Some((first_version, file_version));
-                }
-                Some(_) => {}
-            }
-
-            if !mixed_enabled && file_version != default_version && first_non_default.is_none() {
-                first_non_default = Some((data_file.path.clone(), fragment.id, file_version));
-            }
-
-            validate_file_column_indices(
-                &fields_by_id,
-                &mut validated_lists,
-                fragment.id,
-                data_file,
-                file_version,
-            )?;
-        }
-    }
-
-    // Released Lance 0.16 could persist a V1 default while referencing both V1
-    // and V2 files. Keep those snapshots readable, but never publish a new
-    // manifest with that state.
-    if matches!(mode, StorageContractMode::Read)
-        && default_version == ConcreteFileVersion::V1
-        && !mixed_enabled
-        && saw_v1
-        && saw_v2
-    {
-        return Ok(());
-    }
-
-    let mut effective_version = default_version;
-    if default_version == ConcreteFileVersion::V1 {
-        if let Some((first_version, other_version)) = first_mismatch {
-            return Err(Error::internal(format!(
-                "The dataset contains a mixture of file versions. You will need to rollback to an earlier version: All data files must have the same version. Detected both {first_version} and {other_version}"
-            )));
-        }
-        if let Some(actual) = first_file_version
-            && actual != ConcreteFileVersion::V1
-        {
-            effective_version = actual;
-            first_non_default = None;
-            if matches!(mode, StorageContractMode::Finalize) {
-                log::warn!(
-                    "Data storage version {} is less than the actual file version {}. This has been automatically updated.",
-                    default_version,
-                    actual
-                );
-                manifest.data_storage_format = DataStorageFormat::new(actual);
-            }
-        }
-    }
-
-    if saw_v1 && saw_v2 {
-        return Err(Error::invalid_input(
-            "Dataset snapshot mixes V1 and V2 data files",
-        ));
-    }
-
-    if mixed_enabled && saw_v1 {
-        return Err(Error::invalid_input(
-            "Dataset has mixed data-file-version capability enabled but references V1 data files",
-        ));
-    }
-    if let Some((path, fragment_id, file_version)) = first_non_default {
-        if file_version == ConcreteFileVersion::V1 || effective_version == ConcreteFileVersion::V1 {
-            return Err(Error::invalid_input(format!(
-                "Data file '{path}' in fragment {fragment_id} has version {file_version}, but the manifest default is {effective_version}; V1 and V2 storage versions cannot be mixed"
-            )));
-        }
-        match mode {
-            StorageContractMode::Read => {
-                return Err(Error::invalid_input(format!(
-                    "Data file '{path}' in fragment {fragment_id} has version {file_version}, but the manifest default is {effective_version} and mixed data-file-version capability is not enabled"
-                )));
-            }
-            StorageContractMode::Commit => {}
-            StorageContractMode::Finalize => {
-                manifest.reader_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
-                manifest.writer_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(test)]
-pub fn validate_column_indices(manifest: &Manifest) -> Result<()> {
-    let fields_by_id = field_column_requirements(manifest);
-    let mut validated_lists = HashSet::new();
-    for fragment in manifest.fragments.iter() {
-        for data_file in fragment.referenced_lance_files() {
-            validate_file_column_indices(
-                &fields_by_id,
-                &mut validated_lists,
-                fragment.id,
-                data_file,
-                data_file.file_version()?,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn field_column_requirements(manifest: &Manifest) -> HashMap<i32, (&Field, bool)> {
-    let mut fields_by_id = HashMap::new();
-    for field in manifest.schema.fields_pre_order() {
-        let needs_column = field.is_leaf() || field.is_packed_struct() || field.is_blob();
-        fields_by_id
-            .entry(field.id)
-            .or_insert((field, needs_column));
-    }
-    fields_by_id
-}
-
-fn validate_file_column_indices(
-    fields_by_id: &HashMap<i32, (&Field, bool)>,
-    validated_lists: &mut HashSet<(usize, usize)>,
-    fragment_id: u64,
-    data_file: &DataFile,
-    file_version: ConcreteFileVersion,
-) -> Result<()> {
-    if file_version == ConcreteFileVersion::V1 || data_file.column_indices.is_empty() {
-        return Ok(());
-    }
-    if data_file.fields.len() != data_file.column_indices.len() {
-        return Err(Error::invalid_input(format!(
-            "Data file '{}' (fragment {}) has {} field ids but {} column indices. These must be the same length.",
-            data_file.path,
-            fragment_id,
-            data_file.fields.len(),
-            data_file.column_indices.len()
-        )));
-    }
-    if file_version == ConcreteFileVersion::V2_0 {
-        return Ok(());
-    }
-    let list_key = (
-        data_file.fields.as_ptr() as usize,
-        data_file.column_indices.as_ptr() as usize,
-    );
-    if !validated_lists.insert(list_key) {
-        return Ok(());
-    }
-    for (field_id, column_index) in data_file.fields.iter().zip(data_file.column_indices.iter()) {
-        let Some((field, needs_column)) = fields_by_id.get(field_id).copied() else {
-            continue;
-        };
-        if needs_column && *column_index == -1 {
-            return Err(Error::invalid_input(format!(
-                "Field '{}' (id={}) in data file '{}' (fragment {}) has column_index=-1, but leaf fields, packed structs, and blob fields must have a valid column index in file format 2.1+.",
-                field.name, field_id, data_file.path, fragment_id
-            )));
-        }
-        if !needs_column && *column_index != -1 {
-            return Err(Error::invalid_input(format!(
-                "Non-leaf field '{}' (id={}) in data file '{}' (fragment {}) has column_index={}, but non-leaf fields should have column_index=-1 in file format 2.1+.",
-                field.name, field_id, data_file.path, fragment_id, column_index
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub async fn write_fragment(
-    version: ConcreteFileVersion,
-    builder: &FragmentCreateBuilder<'_>,
-    stream: SendableRecordBatchStream,
-    schema: Schema,
-    id: u64,
-) -> Result<Fragment> {
-    match version {
-        ConcreteFileVersion::V1 => builder.write_v1_impl(stream, schema, id).await,
-        ConcreteFileVersion::V2_0
-        | ConcreteFileVersion::V2_1
-        | ConcreteFileVersion::V2_2
-        | ConcreteFileVersion::V2_3 => {
-            let file_writer_options = builder.file_writer_options();
-            builder
-                .write_current_impl(
-                    move |object_writer, schema, filename| {
-                        create_current_file_writer(
-                            version,
-                            object_writer,
-                            schema,
-                            filename,
-                            None,
-                            file_writer_options,
-                        )
-                    },
-                    stream,
-                    schema,
-                    id,
-                )
-                .await
-        }
-    }
-}
-
-pub async fn open_writer(
-    version: ConcreteFileVersion,
-    object_store: &ObjectStore,
-    schema: &Schema,
-    base_dir: &Path,
-    options: WriterOptions,
-) -> Result<Box<dyn GenericWriter>> {
-    match version {
-        ConcreteFileVersion::V1 => {
-            write::open_v1_writer(object_store, schema, base_dir, options).await
-        }
-        ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
-            write::open_current_writer(
-                move |object_writer, schema, filename, base_id, options| {
-                    create_current_file_writer(
-                        version,
-                        object_writer,
-                        schema,
-                        filename,
-                        base_id,
-                        options,
-                    )
-                },
-                object_store,
-                schema,
-                base_dir,
-                options,
-            )
-            .await
-        }
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            let create_file_writer = move |object_writer, schema, filename, base_id, options| {
-                create_current_file_writer(
-                    version,
-                    object_writer,
-                    schema,
-                    filename,
-                    base_id,
-                    options,
-                )
-            };
-            if schema.fields_pre_order().any(Field::is_blob_v2) {
-                write::open_current_blob_v2_writer(
-                    create_file_writer,
-                    object_store,
-                    schema,
-                    base_dir,
-                    options,
-                )
-                .await
-            } else {
-                write::open_current_writer(
-                    create_file_writer,
-                    object_store,
-                    schema,
-                    base_dir,
-                    options,
-                )
-                .await
-            }
-        }
-    }
-}
-
 pub async fn open_update_writer(
     version: ConcreteFileVersion,
     dataset: &Dataset,
     schema: &Schema,
     allow_external_blob_outside_bases: bool,
 ) -> Result<Box<dyn GenericWriter>> {
-    let external_base_resolver = match version {
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            write::blob_v2_external_base_resolver(Some(dataset), &WriteParams::default(), schema)
-                .await?
-        }
-        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
-    };
-    open_writer(
+    let table = dataset.table_view().to_table();
+    Box::pin(lance_table_runtime::write::open_update_writer(
         version,
-        &dataset.object_store,
+        &table,
         schema,
-        &dataset.base,
-        WriterOptions::update(
-            dataset.session.store_registry(),
-            external_base_resolver,
-            allow_external_blob_outside_bases,
-        ),
-    )
+        allow_external_blob_outside_bases,
+    ))
     .await
 }
 
@@ -715,58 +134,15 @@ pub fn index_file_version(version: ConcreteFileVersion) -> ConcreteFileVersion {
     }
 }
 
-pub async fn open_file_reader(
-    version: ConcreteFileVersion,
-    fragment: &FileFragment,
-    data_file: &DataFile,
-    projection: Option<&Schema>,
-    read_config: &FragReadConfig,
-    metadata_mode: MetadataMode,
-) -> Result<Option<Box<dyn GenericFileReader>>> {
-    match version {
-        ConcreteFileVersion::V1 => fragment.open_v1_file_reader(data_file, projection).await,
-        ConcreteFileVersion::V2_0
-        | ConcreteFileVersion::V2_1
-        | ConcreteFileVersion::V2_2
-        | ConcreteFileVersion::V2_3 => {
-            fragment
-                .open_current_file_reader(data_file, projection, read_config, metadata_mode)
-                .await
-        }
-    }
-}
-
-pub async fn open_v1_fragment_reader(
-    fragment: &FileFragment,
-    projection: &Schema,
-    read_config: &FragReadConfig,
-) -> Result<V1FragmentReader> {
-    for data_file in &fragment.metadata().files {
-        let actual = data_file.file_version()?;
-        if actual != ConcreteFileVersion::V1 {
-            return Err(Error::invalid_input(format!(
-                "Cannot open file {} with the v1 reader because it has version {}",
-                data_file.path, actual
-            )));
-        }
-    }
-    fragment
-        .open_v1_fragment_reader(projection, read_config)
-        .await
-}
-
 pub async fn row_group_size_for_rewrite(
     version: ConcreteFileVersion,
     fragment: &FileFragment,
 ) -> Result<Option<u32>> {
     match version {
         ConcreteFileVersion::V1 => {
-            let reader = open_v1_fragment_reader(
-                fragment,
-                fragment.dataset().schema(),
-                &FragReadConfig::default(),
-            )
-            .await?;
+            let reader = fragment
+                .open_v1_fragment_reader(fragment.schema(), &Default::default())
+                .await?;
             Ok(reader.num_rows_in_batch(0))
         }
         ConcreteFileVersion::V2_0
@@ -829,6 +205,7 @@ fn is_upcast_downcast_impl(
 
 pub fn validate_nulls(
     version: ConcreteFileVersion,
+    column_name: &str,
     datatype: &DataType,
     has_nulls: bool,
 ) -> Result<()> {
@@ -847,8 +224,8 @@ pub fn validate_nulls(
     };
     if has_nulls && !supported {
         return Err(Error::invalid_input(format!(
-            "Join produced null values for type: {:?}, but storing nulls for this data type is not supported by the dataset's current Lance file format version: {:?}. This can be caused by an explicit null in the new data.",
-            datatype, version
+            "Column '{}' has null values of type: {:?}, but storing nulls for this data type is not supported by the dataset's current Lance file format version: {:?}. This can be caused by an explicit null in the new data.",
+            column_name, datatype, version
         )));
     }
     Ok(())
@@ -1066,6 +443,14 @@ pub fn merge_insert_indexed_take(
                 Some(index_mapper),
             )?))
         }
+    }
+}
+
+/// Whether the file reader supports structural byte-sized decoding.
+pub fn supports_byte_bounded_decode(version: ConcreteFileVersion) -> bool {
+    match version {
+        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => false,
+        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => true,
     }
 }
 

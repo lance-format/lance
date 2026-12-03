@@ -3,6 +3,10 @@
 
 #![allow(clippy::redundant_pub_crate)]
 
+mod selection;
+pub use selection::load_segments_with_index_name;
+pub(crate) use selection::{ResolvedFtsIndex, resolve_named_fts_index};
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use arrow_array::cast::AsArray;
@@ -16,26 +20,31 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
 use lance_core::{
-    ROW_ID,
+    ROW_ADDR, ROW_ID,
     datatypes::{Field, LogicalType, Schema, format_field_path, parse_field_path},
 };
-use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold::InvertedIndexDetails;
-use lance_index::scalar::index_files_to_table;
+use lance_index::progress::IndexBuildProgress;
+use lance_index::scalar::inverted::builder::{FinalizeOptions, finalize_staged_index_to};
+use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
-    DocumentGranularity, InvertedIndex, InvertedIndexParams, doc_index_storage_column,
+    DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams,
+    doc_index_storage_column,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
+use lance_index::scalar::{IndexFile, IndexStore, index_files_to_table};
 use lance_table::format::IndexMetadata;
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
+use super::segment_merge::{SegmentMerge, open_source};
 use crate::{
     Dataset, Error, Result,
     dataset::index::LanceIndexStoreExt,
     index::{DatasetIndexExt, scalar::fetch_index_details},
+    session::index_caches::InvertedIndexParamsKey,
 };
 
 #[derive(Debug, Clone)]
@@ -551,7 +560,7 @@ pub(crate) async fn indexed_fts_document_granularities(
             continue;
         }
         let details_any = fetch_index_details(dataset, &resolved.canonical_path, index).await?;
-        if !details_any.type_url.ends_with("InvertedIndexDetails") {
+        if !is_inverted_details_type(&details_any.type_url) {
             continue;
         }
         let details =
@@ -609,7 +618,7 @@ pub(crate) async fn indexed_fts_index_params(
             continue;
         }
         let details_any = fetch_index_details(dataset, &resolved.canonical_path, index).await?;
-        if !details_any.type_url.ends_with("InvertedIndexDetails") {
+        if !is_inverted_details_type(&details_any.type_url) {
             continue;
         }
         let details =
@@ -683,10 +692,54 @@ pub(crate) async fn resolve_query_document_granularity(
     Ok(resolved)
 }
 
-pub(crate) fn fts_document_schema(coordinate_rank: usize) -> Arc<ArrowSchema> {
+/// Check that one `combined_fields` target column can take part in a BM25F
+/// blend, and resolve its path.
+///
+/// Cross-field scoring joins the target columns on the row address and sums their
+/// per-row term frequencies and document lengths, so it needs row documents. A
+/// column indexed only at list-element granularity cannot supply them: that index
+/// stores several documents per row, identified by element coordinates a
+/// cross-column scan cannot pair up between columns and the combined result schema
+/// cannot report. A column carrying both granularities is fine; the row index is
+/// the one used.
+///
+/// Any field shape a row-document index accepts is allowed, list nesting included:
+/// the flat sibling scan reaches such a leaf through
+/// [`flatten_fts_document_column`], which uses the same traversal a single-column
+/// match drives through [`FtsDocument`].
+pub(crate) async fn validate_combined_fields_target_column(
+    dataset: &Dataset,
+    column: &str,
+) -> Result<()> {
+    let indices = indexed_fts_document_granularities(dataset, column).await?;
+    if !indices.is_empty()
+        && indices
+            .iter()
+            .all(|(_, granularity)| granularity.is_list_element())
+    {
+        let indexed = indices
+            .iter()
+            .map(|(name, granularity)| format!("'{name}' ({granularity:?})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::not_supported(format!(
+            "combined_fields (BM25F) scores whole rows and needs a Row document granularity FTS \
+             index on every target column, but '{column}' only has: {indexed}"
+        )));
+    }
+    resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
+    Ok(())
+}
+
+/// `row_id_col` is `ROW_ADDR` when training/updating an index (the scan
+/// behind it always yields physical row addresses now) and `ROW_ID` for the
+/// flat/residual query-time path (`FtsDocumentExec`), which must keep
+/// emitting genuine row ids. [`transform_fts_document_stream`] detects which
+/// one its input actually carries and passes it straight through.
+pub(crate) fn fts_document_schema(coordinate_rank: usize, row_id_col: &str) -> Arc<ArrowSchema> {
     let mut fields = vec![
         ArrowField::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
-        ArrowField::new(ROW_ID, DataType::UInt64, false),
+        ArrowField::new(row_id_col, DataType::UInt64, false),
     ];
     fields.extend(
         (0..coordinate_rank)
@@ -695,22 +748,100 @@ pub(crate) fn fts_document_schema(coordinate_rank: usize) -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(fields))
 }
 
+/// Add (or replace) a flat `Utf8` column holding each row's document text for a
+/// list-bearing FTS field path, leaving every other column and row untouched.
+///
+/// A Lance projection cannot address a field that continues past a `List`, so a
+/// scan that needs `docs.content` has to project the `docs` root instead. This
+/// walks the traversal down to the leaf per row, joining the elements exactly the
+/// way the index builder does at row granularity.
+///
+/// Row granularity yields one document per input row, in row order, keeping several
+/// such columns aligned for a cross-field blend. Not valid for list-element
+/// granularity, where a row expands to several documents.
+pub(crate) fn flatten_fts_document_column(
+    input: SendableRecordBatchStream,
+    resolved: ResolvedFtsField,
+) -> Result<SendableRecordBatchStream> {
+    if resolved.document_granularity.is_list_element() {
+        return Err(Error::internal(
+            "flatten_fts_document_column needs row documents to keep one output row per input row"
+                .to_string(),
+        ));
+    }
+    let input_schema = input.schema();
+    if input_schema
+        .column_with_name(&resolved.root_column)
+        .is_none()
+    {
+        return Err(Error::internal(format!(
+            "FTS document input must contain the root source column '{}'",
+            resolved.root_column
+        )));
+    }
+    let text_field = ArrowField::new(&resolved.canonical_path, DataType::Utf8, false);
+    let replaced = input_schema.column_with_name(&resolved.canonical_path);
+    let mut fields = input_schema.fields().to_vec();
+    match replaced {
+        Some((index, _)) => fields[index] = Arc::new(text_field),
+        None => fields.push(Arc::new(text_field)),
+    }
+    let replaced = replaced.map(|(index, _)| index);
+    let output_schema = Arc::new(ArrowSchema::new(fields));
+    let stream_schema = output_schema.clone();
+    let stream = input.map(move |batch| {
+        let batch = batch?;
+        let source = batch
+            .column_by_name(&resolved.root_column)
+            .expect("FTS document input schema was validated");
+        let documents = resolved
+            .documents_from_array(source, batch.num_rows())
+            .map_err(DataFusionError::from)?;
+        let texts = Arc::new(StringArray::from_iter_values(
+            documents.iter().map(|document| document.text.as_str()),
+        )) as ArrayRef;
+        let mut columns = batch.columns().to_vec();
+        match replaced {
+            Some(index) => columns[index] = texts,
+            None => columns.push(texts),
+        }
+        RecordBatch::try_new(stream_schema.clone(), columns).map_err(DataFusionError::from)
+    });
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        output_schema,
+        stream,
+    )))
+}
+
 pub(crate) fn transform_fts_document_stream(
     input: SendableRecordBatchStream,
     resolved: ResolvedFtsField,
 ) -> Result<SendableRecordBatchStream> {
     let input_schema = input.schema();
-    if (input_schema
+    if input_schema
         .column_with_name(&resolved.root_column)
         .is_none()
-        && input_schema.column_with_name(VALUE_COLUMN_NAME).is_none())
-        || input_schema.column_with_name(ROW_ID).is_none()
+        && input_schema.column_with_name(VALUE_COLUMN_NAME).is_none()
     {
         return Err(Error::internal(
-            "FTS document input must contain the root source column and _rowid".to_string(),
+            "FTS document input must contain the root source column".to_string(),
         ));
     }
-    let output_schema = fts_document_schema(resolved.coordinate_rank());
+    // Index training/update scans always yield row addresses now; the
+    // flat/residual query-time path (`FtsDocumentExec`) still scans row ids.
+    // Whichever the input carries, the output keeps the same column so each
+    // consumer gets the domain it needs without this shared transform having
+    // to know which one called it.
+    let row_id_col = if input_schema.column_with_name(ROW_ADDR).is_some() {
+        ROW_ADDR
+    } else if input_schema.column_with_name(ROW_ID).is_some() {
+        ROW_ID
+    } else {
+        return Err(Error::internal(
+            "FTS document input must contain _rowid or _rowaddr".to_string(),
+        ));
+    };
+    let output_schema = fts_document_schema(resolved.coordinate_rank(), row_id_col);
     let stream_schema = output_schema.clone();
     let stream = input.map(move |batch| {
         let batch = batch?;
@@ -718,10 +849,14 @@ pub(crate) fn transform_fts_document_stream(
             .column_by_name(&resolved.root_column)
             .or_else(|| batch.column_by_name(VALUE_COLUMN_NAME))
             .expect("FTS document input schema was validated");
-        let documents = resolved
+        let mut documents = resolved
             .documents_from_array(source, batch.num_rows())
             .map_err(DataFusionError::from)?;
-        let input_row_ids = batch[ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+        let input_row_ids = batch[row_id_col].as_primitive::<arrow_array::types::UInt64Type>();
+        // The row-ID validity bitmap can carry the scan's selection vector.
+        if input_row_ids.null_count() > 0 {
+            documents.retain(|document| input_row_ids.is_valid(document.row_index));
+        }
         let texts =
             StringArray::from_iter_values(documents.iter().map(|document| document.text.as_str()));
         let row_ids = UInt64Array::from_iter_values(
@@ -745,13 +880,25 @@ pub(crate) fn transform_fts_document_stream(
 
 /// Fill legacy posting-format metadata while leaving protobuf-default row
 /// document granularity untouched.
+///
+/// Below [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] the two were one axis: a segment
+/// that predates `details.posting_format_version` has its posting format
+/// implied by its `index_version`, so that is what the fallback recovers.
+///
+/// From [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] they are independent -- the
+/// version records the identity domain and the posting format is whatever the
+/// parameters asked for, V1 included -- so there is nothing to infer. Every
+/// writer of such a segment records the field, so one arriving without it is
+/// rejected rather than guessed at: guessing would mean readers carrying a
+/// lenient fallback for the life of the format, and silently misreading any
+/// segment the guess got wrong.
 pub(crate) fn normalize_inverted_details(
     index: &IndexMetadata,
     mut details: InvertedIndexDetails,
 ) -> Result<InvertedIndexDetails> {
-    if !matches!(index.index_version, 0..=3) {
+    if !matches!(index.index_version, 0..=4) {
         return Err(Error::invalid_input(format!(
-            "FTS index '{}' has unsupported index_version {}; expected 0, 1, 2, or 3",
+            "FTS index '{}' has unsupported index_version {}; expected 0, 1, 2, 3, or 4",
             index.name, index.index_version
         )));
     }
@@ -760,7 +907,14 @@ pub(crate) fn normalize_inverted_details(
             0 | 1 => 1,
             2 => 2,
             3 => 3,
-            _ => unreachable!("index version was validated above"),
+            _ => {
+                return Err(Error::invalid_input(format!(
+                    "FTS index '{}' is at index_version {} but records no \
+                     posting_format_version; from version {} the two are independent and \
+                     every writer records it",
+                    index.name, index.index_version, INVERTED_ROW_ADDR_DOMAIN_VERSION
+                )));
+            }
         };
         details.posting_format_version = Some(posting_format_version);
     }
@@ -771,7 +925,8 @@ pub(crate) fn normalize_inverted_details(
 ///
 /// `InvertedIndex::merge_segments` is shaped as "merge old segments plus new
 /// rows", so even a pure segment merge needs a stream with the document column
-/// and `_rowid` fields. The stream intentionally contains no batches.
+/// and `_rowaddr` fields (training always scans row addresses now). The
+/// stream intentionally contains no batches.
 fn empty_inverted_update_stream(
     dataset: &Dataset,
     resolved: &ResolvedFtsField,
@@ -786,11 +941,11 @@ fn empty_inverted_update_stream(
             ))
         })?;
     let schema = if resolved.has_lists() {
-        fts_document_schema(resolved.coordinate_rank())
+        fts_document_schema(resolved.coordinate_rank(), ROW_ADDR)
     } else {
         Arc::new(ArrowSchema::new(vec![
             ArrowField::new(VALUE_COLUMN_NAME, field.data_type(), true),
-            ArrowField::new(ROW_ID, arrow_schema::DataType::UInt64, false),
+            ArrowField::new(ROW_ADDR, arrow_schema::DataType::UInt64, false),
         ]))
     };
     Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -799,46 +954,178 @@ fn empty_inverted_update_stream(
     )))
 }
 
+impl Dataset {
+    /// Merge fragment-scoped, staged FTS builds into an uncommitted segment with a fresh UUID.
+    /// Concurrent attempts can share the same inputs. Each attempt reads the staged files and
+    /// writes its own finalized partitions. The coordinator can commit the selected result with
+    /// [`DatasetIndexExt::commit_existing_index_segments`] and retire the inputs once every
+    /// attempt has stopped reading them. An abandoned result is an unreferenced index directory.
+    ///
+    /// The callback reports each input's finalization stages followed by the stages of
+    /// the final segment merge, when one is needed. It can also observe individual file copies.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance_table::format::IndexMetadata;
+    /// # async fn worker(dataset: &Dataset, inputs: Vec<IndexMetadata>) -> Result<IndexMetadata> {
+    /// dataset.merge_staged_fts_segments(inputs, lance_index::progress::noop_progress()).await
+    /// # }
+    /// ```
+    pub async fn merge_staged_fts_segments(
+        &self,
+        sources: Vec<IndexMetadata>,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<IndexMetadata> {
+        crate::index::segment::validate_segment_metadata("staged FTS merge", &sources)?;
+        if let Some(segment) = sources
+            .iter()
+            .find(|segment| !crate::index::segment::segment_has_inverted_details(segment))
+        {
+            return Err(Error::invalid_input(format!(
+                "Segment {} does not declare FTS index details",
+                segment.uuid
+            )));
+        }
+        // Only UUIDs allocated by this call are eligible for intermediate cleanup.
+        let mut intermediates = Vec::with_capacity(sources.len());
+        let result = async {
+            let mut finalized = Vec::with_capacity(sources.len());
+            for source in sources {
+                let source_store =
+                    LanceIndexStore::from_dataset_for_existing(self, &source).await?;
+                let uuid = Uuid::new_v4();
+                let destination = LanceIndexStore::from_dataset_for_new(self, &uuid)?;
+                intermediates.push(uuid);
+                let files = finalize_staged_index_to(
+                    self.table_state.object_store.as_ref(),
+                    Arc::new(source_store),
+                    Arc::new(destination),
+                    FinalizeOptions::default(),
+                    progress.clone(),
+                )
+                .await?;
+                finalized.push(IndexMetadata {
+                    uuid,
+                    base_id: None,
+                    files: Some(index_files_to_table(files)),
+                    ..source
+                });
+            }
+            self.merge_existing_index_segments_with_fts_progress(finalized, progress)
+                .await
+        }
+        .await;
+        for uuid in intermediates {
+            // A single input can be promoted as the result of this attempt.
+            if result.as_ref().is_ok_and(|segment| segment.uuid == uuid) {
+                continue;
+            }
+            let dir = self.indices_dir().join(uuid.to_string());
+            if let Err(error) = self.table_state.object_store.remove_dir_all(dir).await {
+                log::warn!("Failed to remove intermediate FTS index {uuid}: {error}");
+            }
+        }
+        result
+    }
+}
+
+/// Finalize a staged segment in place. Returns the final index files, or
+/// `None` when the segment already had its root metadata.
 pub(crate) async fn finalize_segment_files_if_needed(
     dataset: &Dataset,
     segment: &IndexMetadata,
-) -> Result<()> {
+) -> Result<Option<Vec<IndexFile>>> {
     let index_dir = dataset.indices_dir().join(segment.uuid.to_string());
     let metadata_path = index_dir
         .clone()
         .join(lance_index::scalar::inverted::METADATA_FILE);
-    if dataset.object_store.as_ref().exists(&metadata_path).await? {
-        return Ok(());
+    if dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .exists(&metadata_path)
+        .await?
+    {
+        return Ok(None);
     }
 
     let store = Arc::new(LanceIndexStore::from_dataset_for_new(
         dataset,
         &segment.uuid,
     )?);
-    lance_index::scalar::inverted::builder::merge_index_files(
-        dataset.object_store.as_ref(),
+    let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
+        dataset.table_state.object_store.as_ref(),
         &index_dir,
         store,
+        lance_index::scalar::inverted::builder::FinalizeOptions::default(),
         lance_index::progress::noop_progress(),
     )
-    .await
+    .await?;
+    Ok(Some(files))
+}
+
+/// A lone staged segment is the merged segment as it stands only while its
+/// files hold live row addresses: no reuse mapping moved its coverage and no
+/// tagged plan asks to translate it. Anything else must be rewritten.
+fn single_segment_keeps_row_addresses(
+    staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
+    uuid: &Uuid,
+    source_coverage_moved: bool,
+) -> bool {
+    use crate::index::frag_reuse::SegmentRemappingPlan;
+    if source_coverage_moved {
+        return false;
+    }
+    match staged.and_then(|plans| plans.get(uuid)) {
+        None | Some(SegmentRemappingPlan::Identity) => true,
+        Some(SegmentRemappingPlan::Translate { .. })
+        | Some(SegmentRemappingPlan::MissingCoverage(_)) => false,
+    }
+}
+
+/// Promote a lone staged segment under its own uuid: finalize its files in
+/// place and return its metadata with the final file list, with no second
+/// copy of the index.
+async fn promote_finalized_segment(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    details: InvertedIndexDetails,
+) -> Result<IndexMetadata> {
+    let files = match finalize_segment_files_if_needed(dataset, segment).await? {
+        Some(files) => files,
+        None => {
+            let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
+            store
+                .list_files_with_sizes()
+                .await?
+                .into_iter()
+                .filter(|file| !lance_index::scalar::inverted::builder::is_staged_path(&file.path))
+                .collect()
+        }
+    };
+    let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
+        Error::io(format!(
+            "failed to encode InvertedIndexDetails payload: {error}"
+        ))
+    })?;
+    Ok(IndexMetadata {
+        dataset_version: dataset.manifest.version,
+        index_details: Some(Arc::new(details_any)),
+        files: Some(index_files_to_table(files)),
+        ..segment.clone()
+    })
 }
 
 /// Merge one caller-defined group of source FTS segments into a single segment.
 pub(crate) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
+    staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
+    source_coverage_moved: bool,
+    progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
-    if segments.is_empty() {
-        return Err(Error::index("No segment metadata was provided".to_string()));
-    }
-
-    let field_id = *segments[0].fields.first().ok_or_else(|| {
-        Error::invalid_input(format!(
-            "CreateIndex: segment {} is missing field ids",
-            segments[0].uuid
-        ))
-    })?;
+    let merge = SegmentMerge::new(dataset, "Inverted", &segments)?;
+    let field_id = merge.field_id();
     let details = match segments[0].index_details.as_ref() {
         Some(details_any) => {
             let details =
@@ -855,64 +1142,66 @@ pub(crate) async fn merge_segments(
     let resolved = resolve_fts_field_by_id(dataset.schema(), field_id, document_granularity)?;
     load_segment_details(dataset, &resolved.canonical_path, &segments).await?;
 
-    let mut source_indices = Vec::with_capacity(segments.len());
-    let mut fragment_bitmap = RoaringBitmap::new();
-    for segment in &segments {
-        finalize_segment_files_if_needed(dataset, segment).await?;
-        fragment_bitmap |= segment.fragment_bitmap.as_ref().cloned().ok_or_else(|| {
-            Error::invalid_input(format!(
-                "CreateIndex: segment {} is missing fragment coverage",
-                segment.uuid
-            ))
-        })?;
-        if segment.fields != segments[0].fields {
-            return Err(Error::invalid_input(format!(
-                "FTS index {} has inconsistent fields across segments",
-                segments[0].name
-            )));
-        }
-        let scalar_index = super::open_scalar_index(
-            dataset,
-            &resolved.canonical_path,
-            segment,
-            &NoOpMetricsCollector,
-        )
-        .await?;
-        let inverted_index = scalar_index
-            .as_any()
-            .downcast_ref::<InvertedIndex>()
-            .ok_or_else(|| {
-                Error::index(format!(
-                    "merge_existing_index_segments: expected inverted segment {}, got {:?}",
-                    segment.uuid,
-                    scalar_index.index_type()
-                ))
-            })?;
-        source_indices.push(Arc::new(inverted_index.clone()));
+    if let [segment] = segments.as_slice()
+        && single_segment_keeps_row_addresses(staged, &segment.uuid, source_coverage_moved)
+    {
+        return promote_finalized_segment(dataset, segment, details).await;
     }
 
-    let new_uuid = Uuid::new_v4();
-    let new_store = LanceIndexStore::from_dataset_for_new(dataset, &new_uuid)?;
+    let mut source_indices = Vec::with_capacity(segments.len());
+    let fragment_bitmap = merge.stored_coverage_union()?;
+    progress
+        .stage_start("open_fts_segments", Some(segments.len() as u64), "segments")
+        .await?;
+    for segment in merge.segments() {
+        finalize_segment_files_if_needed(dataset, segment).await?;
+        source_indices.push(
+            open_source::<InvertedIndex>(
+                dataset,
+                &resolved.canonical_path,
+                segment,
+                staged.and_then(|plans| plans.get(&segment.uuid)),
+                "Inverted",
+            )
+            .await?,
+        );
+        progress
+            .stage_progress("open_fts_segments", source_indices.len() as u64)
+            .await?;
+    }
+    progress.stage_complete("open_fts_segments").await?;
+
+    // Like the BTree merge, each source keeps only its rows still stored in the
+    // fragments it covers, so a stale posting for a row that moved into another
+    // source's fragment is not carried into the merged segment. The filters are
+    // built in whichever domain the sources actually store, rather than assumed
+    // to be row ids: `shared_segment_domain` resolves the one every segment of
+    // this named index agrees on and refuses a set that disagrees, the same
+    // check NGram's merge makes. (`append.rs`'s `legacy_domain_mismatch` already
+    // forces a rebuild rather than reaching here with a mixed set, so the error
+    // is a backstop.)
+    let segment_refs = segments.iter().collect::<Vec<_>>();
+    let address_domain = super::shared_segment_domain(dataset, "Inverted", &segment_refs)?;
+    let (_, old_data_filters) = merge
+        .per_segment_filters(dataset, staged, address_domain)
+        .await?;
+
+    let (new_uuid, new_store) = merge.new_store(dataset)?;
     let created_index = InvertedIndex::merge_segments(
         &source_indices,
         empty_inverted_update_stream(dataset, &resolved)?,
         &new_store,
-        None,
-        lance_index::progress::noop_progress(),
+        &old_data_filters,
+        progress,
     )
     .await?;
 
-    Ok(IndexMetadata {
-        uuid: new_uuid,
-        dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(fragment_bitmap),
-        index_details: Some(Arc::new(created_index.index_details)),
-        index_version: created_index.index_version as i32,
-        created_at: Some(chrono::Utc::now()),
-        base_id: None,
-        files: Some(index_files_to_table(created_index.files)),
-        ..segments[0].clone()
-    })
+    Ok(merge.build_metadata(
+        new_uuid,
+        dataset.manifest.version,
+        fragment_bitmap,
+        created_index,
+    ))
 }
 
 /// Load all committed inverted-index segments that belong to the same named
@@ -944,9 +1233,8 @@ pub async fn load_segments(
         return Ok(None);
     }
 
-    let expected_fields = indices[0].fields.clone();
     for meta in &indices {
-        if meta.fields != expected_fields {
+        if !meta.declares_same_fields(&indices[0]) {
             return Err(Error::invalid_input(format!(
                 "FTS index {} has inconsistent fields across segments",
                 index_meta.name
@@ -1051,18 +1339,157 @@ fn inverted_index_details_semantically_equal(
     left == right
 }
 
-/// Read one segment's [`InvertedIndexParams`]
+/// Read one segment's [`InvertedIndexParams`], caching decoded values in the
+/// dataset's metadata cache by immutable segment UUID without populating the
+/// index partition cache.
 pub async fn load_segment_params(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<InvertedIndexParams> {
-    let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-    InvertedIndex::load_params(&store).await
+    let params = dataset
+        .table_state
+        .metadata_cache
+        .get_or_insert_with_key(
+            InvertedIndexParamsKey {
+                uuid: &segment.uuid,
+            },
+            || async {
+                let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+                InvertedIndex::load_params(&store).await
+            },
+        )
+        .await?;
+    Ok(params.as_ref().clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::RecordBatchIterator;
+    use lance_io::object_store::ObjectStoreRegistry;
+
+    use crate::dataset::WriteParams;
+    use crate::session::Session;
+
+    #[rstest::rstest]
+    #[case::disabled(0)]
+    #[case::oversized(1024)]
+    #[case::enabled(1024 * 1024)]
+    #[tokio::test]
+    async fn segment_params_cache_respects_budget_and_index_replacement(
+        #[case] cache_bytes: usize,
+    ) {
+        let batch =
+            arrow_array::record_batch!(("text", Utf8, [r#"{"title":"alpha beta"}"#])).unwrap();
+        let session = Arc::new(Session::new(
+            1024 * 1024,
+            cache_bytes,
+            Arc::new(ObjectStoreRegistry::default()),
+        ));
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                session: Some(session),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let json_params = InvertedIndexParams::default()
+            .lance_tokenizer("json".into())
+            .custom_stop_words(Some(vec!["x".repeat(2048)]));
+        dataset
+            .create_index(
+                &["text"],
+                lance_index::IndexType::Inverted,
+                None,
+                &json_params,
+                true,
+            )
+            .await
+            .unwrap();
+        let old_segment = dataset.load_indices().await.unwrap()[0].clone();
+        let old_snapshot = dataset.clone();
+        dataset.index_cache.clear().await;
+        dataset.table_state.metadata_cache.clear().await;
+        let index_entries_before = dataset.index_cache_entry_count().await;
+
+        let before = dataset
+            .table_state
+            .object_store
+            .io_stats_snapshot()
+            .read_iops;
+        let first = load_segment_params(&dataset, &old_segment).await.unwrap();
+        let after_first = dataset
+            .table_state
+            .object_store
+            .io_stats_snapshot()
+            .read_iops;
+        assert!(after_first > before);
+        assert!(first.same_tokenization(&json_params));
+        assert_eq!(
+            dataset.index_cache_entry_count().await,
+            index_entries_before,
+            "load_segment_params must not populate the index cache"
+        );
+        let repeated = load_segment_params(&dataset, &old_segment).await.unwrap();
+        assert_eq!(first, repeated);
+        let after_repeat = dataset
+            .table_state
+            .object_store
+            .io_stats_snapshot()
+            .read_iops;
+        if cache_bytes <= 1024 {
+            assert!(after_repeat > after_first);
+        } else {
+            assert_eq!(after_repeat, after_first);
+        }
+
+        dataset.table_state.metadata_cache.clear().await;
+        let before_reload = dataset
+            .table_state
+            .object_store
+            .io_stats_snapshot()
+            .read_iops;
+        assert_eq!(
+            load_segment_params(&dataset, &old_segment).await.unwrap(),
+            first
+        );
+        assert!(
+            dataset
+                .table_state
+                .object_store
+                .io_stats_snapshot()
+                .read_iops
+                > before_reload
+        );
+
+        // Replacing the index changes its tokenizer but must not invalidate the
+        // immutable old snapshot or reuse its cached parameters for the new one.
+        let text_params = InvertedIndexParams::default().lance_tokenizer("text".into());
+        dataset
+            .create_index(
+                &["text"],
+                lance_index::IndexType::Inverted,
+                None,
+                &text_params,
+                true,
+            )
+            .await
+            .unwrap();
+        let new_segment = dataset.load_indices().await.unwrap()[0].clone();
+        assert_ne!(old_segment.uuid, new_segment.uuid);
+        let replacement = load_segment_params(&dataset, &new_segment).await.unwrap();
+        assert!(replacement.same_tokenization(&text_params));
+        assert!(!replacement.same_tokenization(&first));
+        assert_eq!(
+            load_segment_params(&old_snapshot, &old_segment)
+                .await
+                .unwrap(),
+            first
+        );
+    }
 
     /// A covered FTS index (`fields=[tags, id]`, `id` carried) must still be
     /// recognized by `indexed_fts_document_granularities`: matching on
@@ -1186,6 +1613,8 @@ mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            clustering_id: None,
+            metadata: Default::default(),
         };
         let details =
             normalize_inverted_details(&metadata, InvertedIndexDetails::default()).unwrap();
@@ -1197,7 +1626,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_rejects_unreleased_v4_metadata() {
+    fn normalize_keeps_v4_row_addr_domain_metadata() {
         let metadata = IndexMetadata {
             uuid: Uuid::new_v4(),
             fields: vec![1],
@@ -1210,12 +1639,39 @@ mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+        };
+        let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
+        let posting_format_version = details.posting_format_version;
+
+        let details = normalize_inverted_details(&metadata, details).unwrap();
+
+        assert_eq!(details.posting_format_version, posting_format_version);
+    }
+
+    #[test]
+    fn normalize_rejects_unsupported_metadata() {
+        let metadata = IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fields: vec![1],
+            covering_fields: vec![],
+            name: "tags_idx".to_string(),
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: None,
+            index_version: 5,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
 
         let err = normalize_inverted_details(&metadata, details).unwrap_err();
 
-        assert!(err.to_string().contains("unsupported index_version 4"));
+        assert!(err.to_string().contains("unsupported index_version 5"));
     }
 
     #[test]
@@ -1253,5 +1709,667 @@ mod tests {
         right.with_position = !left.with_position;
 
         assert!(!inverted_index_details_semantically_equal(&left, &right));
+    }
+
+    #[test]
+    fn test_single_segment_keeps_row_addresses_only_without_translation() {
+        use crate::index::frag_reuse::{MissingCoverageReason, SegmentRemappingPlan};
+        let uuid = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        assert!(single_segment_keeps_row_addresses(None, &uuid, false));
+        assert!(!single_segment_keeps_row_addresses(None, &uuid, true));
+
+        let mut plans = crate::index::frag_reuse::StagedRemappingPlans::new();
+        plans.insert(other, SegmentRemappingPlan::Identity);
+        assert!(
+            single_segment_keeps_row_addresses(Some(&plans), &uuid, false),
+            "a plan for another segment says nothing about this one"
+        );
+        plans.insert(uuid, SegmentRemappingPlan::Identity);
+        assert!(single_segment_keeps_row_addresses(
+            Some(&plans),
+            &uuid,
+            false
+        ));
+        plans.insert(
+            uuid,
+            SegmentRemappingPlan::Translate {
+                coverage: RoaringBitmap::new(),
+                excluded_fragments: RoaringBitmap::new(),
+                ownership: None,
+                fingerprint: [0; 32],
+            },
+        );
+        assert!(!single_segment_keeps_row_addresses(
+            Some(&plans),
+            &uuid,
+            false
+        ));
+        plans.insert(
+            uuid,
+            SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Withdrawn),
+        );
+        assert!(!single_segment_keeps_row_addresses(
+            Some(&plans),
+            &uuid,
+            false
+        ));
+    }
+
+    async fn write_text_dataset(uri: &str, rows_per_fragment: usize, fragments: usize) -> Dataset {
+        use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+        let reader = gen_batch()
+            // Named `i` so the fragment-reuse test helpers can label its rows.
+            .col("i", array::step::<arrow_array::types::Int32Type>())
+            .col("text", array::random_sentence(4, 12, false))
+            .into_reader_rows(
+                RowCount::from(rows_per_fragment as u64),
+                BatchCount::from(fragments as u32),
+            );
+        Dataset::write(
+            reader,
+            uri,
+            Some(crate::dataset::WriteParams {
+                max_rows_per_file: rows_per_fragment,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn fts_hits(dataset: &Dataset, column: &str, terms: &str) -> Vec<(u64, u32)> {
+        use lance_index::scalar::FullTextSearchQuery;
+        let mut scan = dataset.scan();
+        scan.full_text_search(
+            FullTextSearchQuery::new(terms.to_string())
+                .with_column(column.to_string())
+                .unwrap()
+                .limit(Some(1_000_000)),
+        )
+        .unwrap();
+        scan.with_row_id();
+        let batch = scan.try_into_batch().await.unwrap();
+        let row_ids = batch
+            .column_by_name(ROW_ID)
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        let scores = batch
+            .column_by_name(lance_index::scalar::inverted::SCORE_COL)
+            .unwrap()
+            .as_primitive::<arrow_array::types::Float32Type>();
+        let mut hits = row_ids
+            .values()
+            .iter()
+            .zip(scores.values())
+            .map(|(row_id, score)| (*row_id, score.to_bits()))
+            .collect::<Vec<_>>();
+        // Score descending, then row id: ties are ordered deterministically
+        // and scores compare bit for bit.
+        hits.sort_by(|a, b| {
+            f32::from_bits(b.1)
+                .total_cmp(&f32::from_bits(a.1))
+                .then(a.0.cmp(&b.0))
+        });
+        hits
+    }
+
+    #[derive(Debug, Default)]
+    struct PauseBeforePartitionWrites {
+        paused: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+        first_write: tokio::sync::OnceCell<()>,
+        copied_files: std::sync::Mutex<BTreeMap<object_store::path::Path, u64>>,
+        merge_progress: std::sync::Mutex<Vec<u64>>,
+        last_completed_stage: std::sync::Mutex<String>,
+    }
+
+    impl lance_io::object_store::CopyObserver for PauseBeforePartitionWrites {
+        fn observe(
+            &self,
+            dest: &object_store::path::Path,
+            total: u64,
+            event: lance_io::object_store::CopyEvent,
+        ) {
+            if event == lance_io::object_store::CopyEvent::Complete {
+                self.copied_files
+                    .lock()
+                    .unwrap()
+                    .insert(dest.clone(), total);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IndexBuildProgress for PauseBeforePartitionWrites {
+        fn copy_observer(&self) -> Option<&dyn lance_io::object_store::CopyObserver> {
+            Some(self)
+        }
+
+        async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
+            if stage == "remap_partition_files" {
+                self.first_write
+                    .get_or_init(|| async {
+                        self.paused.notify_one();
+                        self.resume.notified().await;
+                    })
+                    .await;
+            }
+            Ok(())
+        }
+
+        async fn stage_progress(&self, stage: &str, completed: u64) -> Result<()> {
+            if stage == "merge_fts_partitions" {
+                self.merge_progress.lock().unwrap().push(completed);
+            }
+            Ok(())
+        }
+        async fn stage_complete(&self, stage: &str) -> Result<()> {
+            stage.clone_into(&mut self.last_completed_stage.lock().unwrap());
+            Ok(())
+        }
+    }
+
+    async fn index_file_contents(dataset: &Dataset, uuid: Uuid) -> BTreeMap<String, bytes::Bytes> {
+        let dir = dataset.indices_dir().join(uuid.to_string());
+        let store = &dataset.table_state.object_store;
+        let mut entries = store.read_dir_all(&dir, None);
+        let mut files = BTreeMap::new();
+        while let Some(entry) = entries.next().await {
+            let location = entry.unwrap().location;
+            let path = object_store::path::Path::from_iter(location.prefix_match(&dir).unwrap())
+                .to_string();
+            files.insert(path, store.read_one_all(&location).await.unwrap());
+        }
+        files
+    }
+
+    #[rstest::rstest]
+    #[case::single(1)]
+    #[case::multiple(2)]
+    #[tokio::test]
+    async fn staged_fts_attempts_preserve_shared_files(#[case] input_count: usize) {
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_index::progress::noop_progress;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        let dir = TempStrDir::default();
+        let batch =
+            arrow_array::record_batch!(("text", Utf8, ["one match", "skip", "two match", "other"]))
+                .unwrap();
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                max_rows_per_group: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = InvertedIndexParams::default().num_workers(1);
+        let mut sources = Vec::new();
+        let mut originals = Vec::new();
+        for fragments in [0, 1].chunks(2 / input_count) {
+            let segment = dataset
+                .create_index_builder(&["text"], lance_index::IndexType::Inverted, &params)
+                .fragments(fragments.to_vec())
+                .name("text_idx".into())
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            let files = index_file_contents(&dataset, segment.uuid).await;
+            assert!(!files.is_empty() && files.keys().all(|path| path.starts_with("staging/")));
+            originals.push((segment.uuid, files));
+            sources.push(segment);
+        }
+        let read_snapshot = dataset.clone();
+        let gate = Arc::new(PauseBeforePartitionWrites::default());
+        let late = read_snapshot.merge_staged_fts_segments(sources.clone(), gate.clone());
+        tokio::pin!(late);
+        tokio::select! {
+            _ = gate.paused.notified() => {},
+            result = &mut late => panic!("attempt finished before partition writes: {result:?}"),
+        }
+        let winner = read_snapshot
+            .merge_staged_fts_segments(sources.clone(), noop_progress())
+            .await
+            .unwrap();
+        let uuid = winner.uuid;
+        assert!(sources.iter().all(|source| source.uuid != uuid));
+        let published = index_file_contents(&dataset, uuid).await;
+        let reported: BTreeMap<_, _> = winner
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|file| (file.path.clone(), file.size_bytes))
+            .collect();
+        assert_eq!(
+            reported,
+            published
+                .iter()
+                .map(|(path, bytes)| (path.clone(), bytes.len() as u64))
+                .collect()
+        );
+        dataset
+            .commit_existing_index_segments("text_idx", "text", vec![winner])
+            .await
+            .unwrap();
+
+        // The late worker already planned its writes against the shared input.
+        gate.resume.notify_one();
+        let late = late.await.unwrap();
+        assert_ne!(late.uuid, uuid);
+        // Each input has one partition whose three files were copied to private paths.
+        let copied = gate.copied_files.lock().unwrap().clone();
+        let mut expected_sizes: Vec<_> = originals
+            .iter()
+            .flat_map(|(_, files)| {
+                files
+                    .iter()
+                    .filter(|(path, _)| !path.ends_with("metadata.lance"))
+                    .map(|(_, data)| data.len() as u64)
+            })
+            .collect();
+        expected_sizes.sort_unstable();
+        let mut actual_sizes: Vec<_> = copied.values().copied().collect();
+        actual_sizes.sort_unstable();
+        assert_eq!(actual_sizes, expected_sizes);
+        let expected_partitions = if input_count == 1 { vec![] } else { vec![1, 2] };
+        assert_eq!(*gate.merge_progress.lock().unwrap(), expected_partitions);
+        let final_stage = if input_count == 1 {
+            "write_merged_metadata"
+        } else {
+            "write_metadata"
+        };
+        assert_eq!(
+            gate.last_completed_stage.lock().unwrap().as_str(),
+            final_stage
+        );
+        let store = &dataset.table_state.object_store;
+        store
+            .remove_dir_all(dataset.indices_dir().join(late.uuid.to_string()))
+            .await
+            .unwrap();
+        for (source, files) in originals {
+            assert_eq!(index_file_contents(&dataset, source).await, files);
+            store
+                .remove_dir_all(dataset.indices_dir().join(source.to_string()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(index_file_contents(&dataset, uuid).await, published);
+        let reopened = Dataset::open(&dir).await.unwrap();
+        assert_eq!(
+            reopened.load_indices_by_name("text_idx").await.unwrap()[0].uuid,
+            uuid
+        );
+        let mut scan = reopened.scan();
+        scan.full_text_search(
+            FullTextSearchQuery::new("match".into())
+                .with_column("text".into())
+                .unwrap(),
+        )
+        .unwrap();
+        let plan = scan.explain_plan(true).await.unwrap();
+        assert!(
+            plan.contains("MatchQuery") && !plan.contains("FlatMatchQuery"),
+            "{plan}"
+        );
+        let result = scan.try_into_batch().await.unwrap();
+        let mut texts = result["text"]
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        texts.sort_unstable();
+        assert_eq!(texts, ["one match", "two match"]);
+    }
+
+    /// A single staged intermediate covering every fragment is finalized in
+    /// place and committed under its own uuid (ENT-1419 kept: the root
+    /// metadata exists), with no second copy of the index.
+    #[tokio::test]
+    async fn test_single_intermediate_is_promoted_in_place() {
+        use futures::TryStreamExt;
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_index::IndexType;
+        use lance_index::scalar::inverted::METADATA_FILE;
+
+        let test_dir = TempStrDir::default();
+        let mut dataset = write_text_dataset(&test_dir, 200, 4).await;
+        let fragment_ids = dataset
+            .get_fragments()
+            .iter()
+            .map(|fragment| fragment.id() as u32)
+            .collect::<Vec<_>>();
+        // A tiny worker budget leaves several small staged partitions.
+        let params = InvertedIndexParams::default()
+            .num_workers(2)
+            .memory_limit_mb(1);
+        let segment = dataset
+            .create_index_builder(&["text"], IndexType::Inverted, &params)
+            .name("text_idx".to_string())
+            .fragments(fragment_ids)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let index_dir = dataset.indices_dir().join(segment.uuid.to_string());
+        let staged_paths = dataset
+            .table_state
+            .object_store
+            .read_dir_all(&index_dir, None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(
+            staged_paths
+                .iter()
+                .any(|meta| meta.location.as_ref().contains("/staging/")),
+            "an uncommitted fragment-scoped build must be staged"
+        );
+        assert!(
+            !dataset
+                .table_state
+                .object_store
+                .exists(&index_dir.clone().join(METADATA_FILE))
+                .await
+                .unwrap()
+        );
+
+        let merged = dataset
+            .merge_existing_index_segments(vec![segment.clone()])
+            .await
+            .unwrap();
+        assert_eq!(merged.uuid, segment.uuid, "the lone segment keeps its uuid");
+        assert_eq!(merged.fragment_bitmap, segment.fragment_bitmap);
+        assert!(
+            dataset
+                .table_state
+                .object_store
+                .exists(&index_dir.clone().join(METADATA_FILE))
+                .await
+                .unwrap(),
+            "finalize publishes the root metadata"
+        );
+        let final_paths = dataset
+            .table_state
+            .object_store
+            .read_dir_all(&index_dir, None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(
+            final_paths
+                .iter()
+                .all(|meta| !meta.location.as_ref().contains("/staging/")),
+            "staging is cleared after the root metadata is published"
+        );
+        let listed = final_paths
+            .iter()
+            .map(|meta| meta.location.filename().unwrap().to_string())
+            .collect::<std::collections::BTreeSet<_>>();
+        let reported = merged
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(listed, reported, "metadata lists exactly the final files");
+        let index_dirs = dataset
+            .table_state
+            .object_store
+            .read_dir(dataset.indices_dir())
+            .await
+            .unwrap();
+        assert_eq!(index_dirs.len(), 1, "no second index directory is written");
+
+        dataset
+            .commit_existing_index_segments("text_idx", "text", vec![merged])
+            .await
+            .unwrap();
+        let committed = dataset.load_indices().await.unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].uuid, segment.uuid);
+
+        // Reference: the same column indexed in one committed build.
+        let reference_dir = TempStrDir::default();
+        let mut reference = Dataset::write(
+            dataset
+                .scan()
+                .try_into_batch()
+                .await
+                .map(|batch| {
+                    arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema())
+                })
+                .unwrap(),
+            &reference_dir,
+            Some(crate::dataset::WriteParams {
+                max_rows_per_file: 200,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        reference
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("text_idx".into()),
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let probe = dataset
+            .scan()
+            .limit(Some(1), None)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let first_text = probe
+            .column_by_name("text")
+            .unwrap()
+            .as_string::<i32>()
+            .value(0)
+            .to_string();
+        let first_word = first_text.split_whitespace().next().unwrap().to_string();
+        let expected = fts_hits(&reference, "text", &first_word).await;
+        let actual = fts_hits(&dataset, "text", &first_word).await;
+        assert!(!expected.is_empty());
+        assert_eq!(expected, actual);
+    }
+
+    /// Under a tagged fragment-reuse history a staged segment whose fragments
+    /// no rewrite touched keeps its row addresses, so merging it alone still
+    /// promotes it under its own uuid; a segment over rewritten fragments is
+    /// translated into a new one.
+    #[tokio::test]
+    async fn test_single_intermediate_promotion_under_tagged_history() {
+        use crate::index::frag_reuse_reader::tests::{install, prepare_partition};
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_index::IndexType;
+        use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
+        use prost::Message;
+
+        for rewrite_indexed_fragments in [false, true] {
+            let test_dir = TempStrDir::default();
+            let mut dataset = write_text_dataset(&test_dir, 50, 4).await;
+            let fragment_ids = dataset
+                .get_fragments()
+                .iter()
+                .map(|fragment| fragment.id() as u32)
+                .collect::<Vec<_>>();
+            let (indexed, rewritten): (Vec<u32>, Vec<u32>) = if rewrite_indexed_fragments {
+                (fragment_ids[2..].to_vec(), fragment_ids[2..].to_vec())
+            } else {
+                (fragment_ids[2..].to_vec(), fragment_ids[..2].to_vec())
+            };
+            let segment = dataset
+                .create_index_builder(
+                    &["text"],
+                    IndexType::Inverted,
+                    &InvertedIndexParams::default(),
+                )
+                .name("text_idx".to_string())
+                .fragments(indexed.clone())
+                .execute_uncommitted()
+                .await
+                .unwrap();
+
+            // Reference: the same rows in the same fragments, indexed over the
+            // same fragments through the same staged path, on an untagged
+            // table. Partial coverage is part of the scenario, so a full
+            // fresh index would not score the same.
+            let rows = dataset
+                .scan()
+                .project(&["i", "text"])
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let reference_dir = TempStrDir::default();
+            let mut reference = Dataset::write(
+                arrow_array::RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema()),
+                &reference_dir,
+                Some(crate::dataset::WriteParams {
+                    max_rows_per_file: 50,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let reference_segment = reference
+                .create_index_builder(
+                    &["text"],
+                    IndexType::Inverted,
+                    &InvertedIndexParams::default(),
+                )
+                .name("text_idx".to_string())
+                .fragments(indexed.clone())
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            let reference_merged = reference
+                .merge_existing_index_segments(vec![reference_segment])
+                .await
+                .unwrap();
+            reference
+                .commit_existing_index_segments("text_idx", "text", vec![reference_merged])
+                .await
+                .unwrap();
+
+            // The rewrite replaces the manifest's fragment list with the
+            // destinations, so the fragments it did not touch are carried
+            // over and stay live.
+            let rewritten_ids = rewritten.iter().map(|id| *id as u64).collect::<Vec<_>>();
+            let (transition, mut destinations) =
+                prepare_partition(&dataset, &rewritten_ids, 10).await;
+            destinations.extend(
+                dataset
+                    .fragments()
+                    .iter()
+                    .filter(|fragment| !rewritten_ids.contains(&fragment.id))
+                    .cloned(),
+            );
+            let content = InlineContent {
+                legacy_versions: vec![],
+                transitions: vec![transition],
+            }
+            .encode_to_vec();
+            let reuse_index = install(&mut dataset, content, destinations, false).await;
+
+            let merged = dataset
+                .merge_existing_index_segments(vec![segment.clone()])
+                .await
+                .unwrap();
+            let index_dirs = dataset
+                .table_state
+                .object_store
+                .read_dir(dataset.indices_dir())
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|dir| dir != &reuse_index.uuid.to_string())
+                .count();
+            if rewrite_indexed_fragments {
+                assert_ne!(
+                    merged.uuid, segment.uuid,
+                    "translated rows need a new segment"
+                );
+                assert_eq!(index_dirs, 2, "the staged segment and its rewrite");
+            } else {
+                assert_eq!(
+                    merged.uuid, segment.uuid,
+                    "untouched coverage keeps the uuid"
+                );
+                assert_eq!(index_dirs, 1, "no second index directory is written");
+            }
+
+            // Either way the committed index answers like the reference,
+            // compared by the `i` column since the rewrite changed row addresses.
+            dataset
+                .commit_existing_index_segments("text_idx", "text", vec![merged])
+                .await
+                .unwrap();
+            // A long word: short ones are mostly stop words and match nothing.
+            let texts = rows.column_by_name("text").unwrap().as_string::<i32>();
+            let probe = texts
+                .iter()
+                .flatten()
+                .flat_map(|text| text.split_whitespace())
+                .find(|word| word.len() >= 6)
+                .unwrap()
+                .to_string();
+            let expected = fts_hits_by_id(&reference, "text", &probe).await;
+            let actual = fts_hits_by_id(&dataset, "text", &probe).await;
+            assert!(!expected.is_empty());
+            assert_eq!(
+                expected, actual,
+                "rewrite_indexed_fragments={rewrite_indexed_fragments}"
+            );
+        }
+    }
+
+    /// FTS hits keyed by the `i` column rather than the row address, for
+    /// datasets whose rows were rewritten; ordered by score then id, scores
+    /// compared bit for bit.
+    async fn fts_hits_by_id(dataset: &Dataset, column: &str, terms: &str) -> Vec<(i32, u32)> {
+        use lance_index::scalar::FullTextSearchQuery;
+        let mut scan = dataset.scan();
+        scan.full_text_search(
+            FullTextSearchQuery::new(terms.to_string())
+                .with_column(column.to_string())
+                .unwrap()
+                .limit(Some(1_000_000)),
+        )
+        .unwrap();
+        scan.project(&["i"]).unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let ids = batch
+            .column_by_name("i")
+            .unwrap()
+            .as_primitive::<arrow_array::types::Int32Type>();
+        let scores = batch
+            .column_by_name(lance_index::scalar::inverted::SCORE_COL)
+            .unwrap()
+            .as_primitive::<arrow_array::types::Float32Type>();
+        let mut hits = ids
+            .values()
+            .iter()
+            .zip(scores.values())
+            .map(|(id, score)| (*id, score.to_bits()))
+            .collect::<Vec<_>>();
+        hits.sort_by(|a, b| {
+            f32::from_bits(b.1)
+                .total_cmp(&f32::from_bits(a.1))
+                .then(a.0.cmp(&b.0))
+        });
+        hits
     }
 }

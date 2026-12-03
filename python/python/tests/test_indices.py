@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 from lance.file import LanceFileReader, LanceFileWriter
 from lance.indices import IndicesBuilder, IvfModel, PqModel
+from lance.torch import preferred_device
 
 DIMENSION = 128
 NUM_SUBVECTORS = 8
@@ -231,6 +232,64 @@ def test_ivf_centroids_distance_type(tmpdir, small_float32_dataset):
     check("l2")
     check("cosine")
     check("dot")
+
+
+def test_distributed_index_api_rejects_unknown_distance_type(
+    tmpdir, small_float32_dataset, small_float32_ivf
+):
+    from lance.lance import indices
+
+    codebook = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.random.default_rng(42).random(DIMENSION * 256).astype(np.float32)),
+        DIMENSION,
+    )
+    message = "Metric type 'manhattan' is not supported"
+
+    with pytest.raises(ValueError, match=message):
+        indices.train_ivf_model(
+            small_float32_dataset._ds,
+            "vectors",
+            DIMENSION,
+            4,
+            "manhattan",
+            TRAINING_SAMPLE_RATE,
+            TRAINING_MAX_ITERS,
+        )
+    with pytest.raises(ValueError, match=message):
+        indices.train_pq_model(
+            small_float32_dataset._ds,
+            "vectors",
+            DIMENSION,
+            NUM_SUBVECTORS,
+            "manhattan",
+            TRAINING_SAMPLE_RATE,
+            TRAINING_MAX_ITERS,
+            small_float32_ivf.centroids,
+        )
+    with pytest.raises(ValueError, match=message):
+        indices.transform_vectors(
+            small_float32_dataset._ds,
+            "vectors",
+            DIMENSION,
+            NUM_SUBVECTORS,
+            "manhattan",
+            small_float32_ivf.centroids,
+            codebook,
+            str(tmpdir / "transformed"),
+            [],
+        )
+    with pytest.raises(ValueError, match=message):
+        indices.load_shuffled_vectors(
+            [],
+            str(tmpdir),
+            small_float32_dataset._ds,
+            "vectors",
+            small_float32_ivf.centroids,
+            codebook,
+            DIMENSION,
+            NUM_SUBVECTORS,
+            "manhattan",
+        )
 
 
 def test_num_partitions(small_float32_dataset):
@@ -497,6 +556,20 @@ def test_assign_partitions(small_rand_dataset, small_rand_ivf):
     assert len(found_row_ids) == small_rand_dataset.count_rows()
 
 
+@pytest.mark.gpu
+def test_assign_partitions_float64_on_accelerator(tmp_path):
+    data = np.random.default_rng(0).standard_normal(1024 * 16)
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(data), 16)
+    ds = lance.write_dataset(pa.table({"vectors": vectors}), tmp_path)
+    builder = IndicesBuilder(ds, "vectors")
+    accelerator = preferred_device().type
+
+    ivf = builder.train_ivf(4, accelerator=accelerator)
+    partitions_uri = builder.assign_ivf_partitions(ivf, accelerator=accelerator)
+
+    assert lance.dataset(partitions_uri).count_rows() == ds.count_rows()
+
+
 @pytest.mark.cuda
 @pytest.mark.parametrize("distance_type", ["l2", "cosine", "dot"])
 def test_assign_partitions_mostly_null(mostly_null_dataset, distance_type):
@@ -557,6 +630,50 @@ def test_vector_transform(tmpdir, small_rand_dataset, small_rand_ivf, small_rand
     reader = LanceFileReader(uri)
 
     assert reader.metadata().num_rows == SMALL_NUM_ROWS
+
+
+def test_vector_transform_mismatched_codebook(
+    tmpdir, small_rand_dataset, small_rand_ivf
+):
+    # The dimension comes from the column and the codebook from the caller, and
+    # the codebook is sliced with column-derived offsets.
+    dtype = small_rand_dataset.schema.field("vectors").type.value_type.to_pandas_dtype()
+    codebook = np.random.default_rng(42).random(DIMENSION * 256 * 2).astype(dtype)
+    codebook = pa.FixedSizeListArray.from_arrays(codebook, DIMENSION)
+    pq = PqModel(NUM_SUBVECTORS, codebook)
+
+    builder = IndicesBuilder(small_rand_dataset, "vectors")
+    with pytest.raises(ValueError, match="PQ codebook has"):
+        builder.transform_vectors(
+            small_rand_ivf, pq, str(tmpdir / "transformed"), fragments=None
+        )
+
+
+def test_vector_transform_cosine(tmpdir, small_rand_dataset, small_rand_pq):
+    # A cosine IVF model used to hand Cosine to the PQ quantizer, which has no
+    # Cosine kernel and panicked on the first batch.
+    dtype = small_rand_dataset.schema.field("vectors").type.value_type.to_pandas_dtype()
+    centroids = np.random.default_rng(42).random(DIMENSION * 100).astype(dtype)
+    ivf = IvfModel(pa.FixedSizeListArray.from_arrays(centroids, DIMENSION), "cosine")
+
+    builder = IndicesBuilder(small_rand_dataset, "vectors")
+    uri = str(tmpdir / "transformed")
+    builder.transform_vectors(ivf, small_rand_pq, uri, fragments=None)
+
+    assert LanceFileReader(uri).metadata().num_rows == SMALL_NUM_ROWS
+
+
+def test_vector_transform_codebook_of_another_value_type(tmpdir, small_float32_dataset):
+    # The column is f32 and the codebook f16: the length check passed and
+    # quantization panicked reading the codebook as f32.
+    centroids = np.random.default_rng(42).random(DIMENSION * 100).astype(np.float32)
+    ivf = IvfModel(pa.FixedSizeListArray.from_arrays(centroids, DIMENSION), "l2")
+    codebook = np.random.default_rng(42).random(DIMENSION * 256).astype(np.float16)
+    pq = PqModel(NUM_SUBVECTORS, pa.FixedSizeListArray.from_arrays(codebook, DIMENSION))
+
+    builder = IndicesBuilder(small_float32_dataset, "vectors")
+    with pytest.raises(ValueError, match="PQ codebook value type"):
+        builder.transform_vectors(ivf, pq, str(tmpdir / "transformed"), fragments=None)
 
 
 @pytest.mark.cuda
@@ -642,11 +759,27 @@ def test_load_shuffled_vectors(
     )
 
     sorted_filenames = filenames1 + filenames2
+    dataset_path = pathlib.Path(tmpdir) / "dataset"
+    original_version = small_rand_dataset.version
+    original_indices = small_rand_dataset.describe_indices()
+
+    hamming_ivf = IvfModel(small_rand_ivf.centroids, "hamming")
+    with pytest.raises(ValueError, match="IVF_PQ does not support the hamming metric"):
+        builder.load_shuffled_vectors(
+            sorted_filenames, str(tmpdir), hamming_ivf, small_rand_pq
+        )
+
+    reopened = lance.dataset(dataset_path)
+    assert reopened.version == original_version
+    assert reopened.describe_indices() == original_indices
+    assert not any(path.is_file() for path in (dataset_path / "_indices").rglob("*"))
+
     builder.load_shuffled_vectors(
         sorted_filenames, str(tmpdir), small_rand_ivf, small_rand_pq
     )
 
-    final_ds = lance.dataset(str(tmpdir / "dataset"))
+    final_ds = lance.dataset(dataset_path)
+    assert final_ds.version == original_version + 1
     stats = final_ds.stats.index_stats("vectors_idx")
     assert stats["name"] == "vectors_idx"
     assert stats["num_indexed_fragments"] == NUM_FRAGMENTS

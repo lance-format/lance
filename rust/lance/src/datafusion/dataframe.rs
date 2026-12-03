@@ -15,9 +15,11 @@ use datafusion::{
     physical_plan::{ExecutionPlan, SendableRecordBatchStream, streaming::PartitionStream},
 };
 use lance_arrow::SchemaExt;
-use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD};
+use lance_core::datatypes::Projection;
+use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD};
 
 use crate::Dataset;
+use crate::dataset::scanner::Scanner;
 
 /// A [TableProvider] for Lance datasets.
 ///
@@ -38,6 +40,7 @@ pub struct LanceTableProvider {
     full_schema: Arc<Schema>,
     row_id_idx: Option<usize>,
     row_addr_idx: Option<usize>,
+    row_created_at_idx: Option<usize>,
     ordered: bool,
     blob_handling: Option<lance_core::datatypes::BlobHandling>,
     batch_size: Option<usize>,
@@ -71,6 +74,7 @@ impl LanceTableProvider {
             full_schema: Arc::new(full_schema),
             row_id_idx,
             row_addr_idx,
+            row_created_at_idx: None,
             ordered,
             blob_handling: None,
             batch_size: None,
@@ -82,21 +86,22 @@ impl LanceTableProvider {
     /// When unset, the underlying dataset scan uses its default
     /// [`BlobHandling`](lance_core::datatypes::BlobHandling) policy.
     pub fn with_blob_handling(mut self, handling: lance_core::datatypes::BlobHandling) -> Self {
-        let converted = self
-            .dataset
-            .full_projection()
-            .with_blob_handling(handling.clone())
-            .to_bare_schema();
-        let mut full_schema = Schema::from(&converted);
-        if self.row_id_idx.is_some() {
-            full_schema = full_schema.try_with_column(ROW_ID_FIELD.clone()).unwrap();
-        }
-        if self.row_addr_idx.is_some() {
-            full_schema = full_schema.try_with_column(ROW_ADDR_FIELD.clone()).unwrap();
-        }
-        self.full_schema = Arc::new(full_schema);
         self.blob_handling = Some(handling);
+        self.full_schema = Arc::new(Schema::from(&self.dataset_projection().to_schema()));
         self
+    }
+
+    /// Exposes the target rows' creation versions for rewrite operations that
+    /// carry their lineage into new fragments.
+    pub(crate) fn with_row_created_at_version(mut self) -> crate::Result<Self> {
+        if self.row_created_at_idx.is_none() {
+            let schema = self
+                .full_schema
+                .try_with_column(ROW_CREATED_AT_VERSION_FIELD.clone())?;
+            self.row_created_at_idx = Some(schema.fields.len() - 1);
+            self.full_schema = Arc::new(schema);
+        }
+        Ok(self)
     }
 
     /// Overrides the maximum number of rows produced by each dataset scan batch.
@@ -117,6 +122,28 @@ impl LanceTableProvider {
     pub fn dataset(&self) -> Arc<Dataset> {
         self.dataset.clone()
     }
+
+    pub(crate) fn dataset_projection(&self) -> Projection {
+        let mut projection = self
+            .dataset
+            .full_projection()
+            .with_blob_handling(self.blob_handling.clone().unwrap_or_default());
+        projection.with_row_id = self.row_id_idx.is_some();
+        projection.with_row_addr = self.row_addr_idx.is_some();
+        projection.with_row_created_at_version = self.row_created_at_idx.is_some();
+        projection
+    }
+
+    pub(crate) fn dataset_scanner(&self) -> Scanner {
+        let mut scan = self.dataset.scan();
+        if let Some(batch_size) = self.batch_size {
+            scan.batch_size(batch_size);
+        }
+        if let Some(batch_size_bytes) = self.batch_size_bytes {
+            scan.batch_size_bytes(batch_size_bytes);
+        }
+        scan
+    }
 }
 
 #[async_trait]
@@ -136,18 +163,28 @@ impl TableProvider for LanceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let mut scan = self.dataset.scan();
+        let mut scan = self.dataset_scanner();
         if let Some(handling) = self.blob_handling.clone() {
             scan.blob_handling(handling);
         }
-        if let Some(batch_size) = self.batch_size {
-            scan.batch_size(batch_size);
-        }
-        if let Some(batch_size_bytes) = self.batch_size_bytes {
-            scan.batch_size_bytes(batch_size_bytes);
-        }
-
-        if let Some(projection) = projection {
+        if self.row_created_at_idx.is_some() {
+            // Project all system columns by name to preserve DataFusion's
+            // requested order. The legacy row-id/address setters move those
+            // columns to the end, past the creation versions appended here.
+            let columns = match projection {
+                Some(indices) => indices
+                    .iter()
+                    .map(|i| self.full_schema.field(*i).name())
+                    .collect::<Vec<_>>(),
+                None => self
+                    .full_schema
+                    .fields
+                    .iter()
+                    .map(|field| field.name())
+                    .collect(),
+            };
+            scan.project(&columns)?;
+        } else if let Some(projection) = projection {
             let mut columns = Vec::with_capacity(projection.len());
             for field_idx in projection {
                 if Some(*field_idx) == self.row_id_idx {
@@ -282,16 +319,74 @@ mod tests {
 
     use arrow::{
         array::AsArray,
-        datatypes::{Int32Type, Int64Type},
+        datatypes::{Int32Type, Int64Type, UInt64Type},
     };
+    use arrow_array::record_batch;
+    use datafusion::datasource::TableProvider;
+    use datafusion::physical_plan::collect;
     use datafusion::prelude::SessionContext;
+    use lance_core::datatypes::BlobHandling;
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
     use lance_datagen::array;
+    use rstest::rstest;
 
     use crate::{
         datafusion::LanceTableProvider,
+        dataset::write::{InsertBuilder, WriteParams},
         utils::test::{DatagenExt, FragmentCount, FragmentRowCount},
     };
+
+    #[rstest]
+    #[case::all(None)]
+    #[case::schema_order(Some(vec![0, 1, 2, 3]))]
+    #[case::permuted(Some(vec![3, 1, 0, 2]))]
+    #[case::lineage_only(Some(vec![1, 3]))]
+    #[tokio::test]
+    async fn table_provider_created_at_projection_preserves_order(
+        #[case] projection: Option<Vec<usize>>,
+    ) {
+        let batch = record_batch!(("key", UInt32, [10, 11])).unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 1,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let provider = LanceTableProvider::new(Arc::new(dataset), true, true)
+            .with_row_created_at_version()
+            .unwrap()
+            .with_blob_handling(BlobHandling::default());
+        let context = SessionContext::new();
+        let plan = provider
+            .scan(&context.state(), projection.as_ref(), &[], None)
+            .await
+            .unwrap();
+        let expected_schema = match &projection {
+            Some(projection) => provider.schema().project(projection).unwrap(),
+            None => provider.schema().as_ref().clone(),
+        };
+        assert_eq!(plan.schema().fields(), expected_schema.fields());
+        let batches = collect(plan, context.task_ctx()).await.unwrap();
+        let batch =
+            arrow_select::concat::concat_batches(&Arc::new(expected_schema), &batches).unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        for (name, expected) in [
+            (ROW_ID, vec![0, 1]),
+            (ROW_ADDR, vec![0, 1_u64 << 32]),
+            (ROW_CREATED_AT_VERSION, vec![1, 1]),
+        ] {
+            if let Some(column) = batch.column_by_name(name) {
+                assert_eq!(
+                    column.as_primitive::<UInt64Type>().values().as_ref(),
+                    expected
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     pub async fn test_table_provider() {

@@ -15,8 +15,8 @@ async fn test_bm25_search_uses_global_idf() {
 
     // Partition 0: 3 docs, only one contains "alpha".
     let mut builder0 = InnerBuilder::new(0, false, TokenSetFormat::default());
-    builder0.tokens.add("alpha".to_owned());
-    builder0.tokens.add("beta".to_owned());
+    builder0.tokens.get_or_add("alpha");
+    builder0.tokens.get_or_add("beta");
     builder0.posting_lists.push(PostingListBuilder::new(false));
     builder0.posting_lists.push(PostingListBuilder::new(false));
     builder0.posting_lists[0].add(0, PositionRecorder::Count(1));
@@ -29,7 +29,7 @@ async fn test_bm25_search_uses_global_idf() {
 
     // Partition 1: 1 doc, contains "alpha".
     let mut builder1 = InnerBuilder::new(1, false, TokenSetFormat::default());
-    builder1.tokens.add("alpha".to_owned());
+    builder1.tokens.get_or_add("alpha");
     builder1.posting_lists.push(PostingListBuilder::new(false));
     builder1.posting_lists[0].add(0, PositionRecorder::Count(1));
     builder1.docs.append(200, 1);
@@ -144,7 +144,9 @@ async fn write_test_partition_with_optional_impacts_and_positions(
     token_writer.write_record_batch(token_batch).await.unwrap();
     token_writer.finish().await.unwrap();
 
-    let doc_batch = docs.to_batch().unwrap();
+    // These fixtures are loaded in the default row-address domain, so their
+    // docs file has to name the column that domain uses.
+    let doc_batch = docs.to_batch(ROW_ADDR).unwrap();
     let mut doc_writer = store
         .new_index_file(&doc_file_path(partition_id), doc_batch.schema())
         .await
@@ -218,7 +220,7 @@ async fn load_global_scoring_test_index(
             TokenSetFormat::default(),
             InvertedListFormatVersion::V1,
         );
-        builder.tokens.add("alpha".to_owned());
+        builder.tokens.get_or_add("alpha");
         builder
             .posting_lists
             .push(PostingListBuilder::new_with_posting_tail_codec(
@@ -241,8 +243,10 @@ async fn load_global_scoring_test_index(
     }
 
     write_test_metadata(&store, vec![0, 1], InvertedIndexParams::default()).await;
+    // Prewarming needs headroom beyond the final resident data for both partitions.
+    // Eviction is exercised explicitly with cache.clear().
     let cache = Arc::new(LanceCache::with_backend(Arc::new(
-        QuickCacheBackend::with_capacity(4096),
+        QuickCacheBackend::with_capacity(64 * 1024),
     )));
     let index = InvertedIndex::load(store, None, cache.as_ref())
         .await
@@ -349,7 +353,7 @@ async fn test_no_impact_segments_preserve_global_bm25_top_k() {
         TokenSetFormat::default(),
         InvertedListFormatVersion::V1,
     );
-    alpha_partition.tokens.add("alpha".to_owned());
+    alpha_partition.tokens.get_or_add("alpha");
     alpha_partition
         .posting_lists
         .push(PostingListBuilder::new_with_posting_tail_codec(
@@ -367,7 +371,7 @@ async fn test_no_impact_segments_preserve_global_bm25_top_k() {
         TokenSetFormat::default(),
         InvertedListFormatVersion::V1,
     );
-    beta_partition.tokens.add("beta".to_owned());
+    beta_partition.tokens.get_or_add("beta");
     beta_partition
         .posting_lists
         .push(PostingListBuilder::new_with_posting_tail_codec(
@@ -385,7 +389,7 @@ async fn test_no_impact_segments_preserve_global_bm25_top_k() {
         TokenSetFormat::default(),
         InvertedListFormatVersion::V1,
     );
-    second_segment.tokens.add("beta".to_owned());
+    second_segment.tokens.get_or_add("beta");
     second_segment
         .posting_lists
         .push(PostingListBuilder::new_with_posting_tail_codec(
@@ -479,7 +483,7 @@ async fn test_no_impact_search_rejects_injected_negative_query_weight() {
         TokenSetFormat::default(),
         InvertedListFormatVersion::V1,
     );
-    builder.tokens.add("alpha".to_owned());
+    builder.tokens.get_or_add("alpha");
     builder
         .posting_lists
         .push(PostingListBuilder::new_with_posting_tail_codec(
@@ -520,7 +524,7 @@ async fn test_chunked_modern_search_preserves_cold_and_prewarmed_results() {
     let matching_partitions = 17_u64;
     for partition_id in 0..matching_partitions {
         let mut builder = InnerBuilder::new(partition_id, false, TokenSetFormat::default());
-        builder.tokens.add("pipeline".to_owned());
+        builder.tokens.get_or_add("pipeline");
         builder.posting_lists.push(PostingListBuilder::new(false));
         builder.posting_lists[0].add(0, PositionRecorder::Count(1));
         builder.docs.append(partition_id * 1_000 + 7, 1);
@@ -528,7 +532,7 @@ async fn test_chunked_modern_search_preserves_cold_and_prewarmed_results() {
     }
     let unmatched_partition = matching_partitions;
     let mut builder = InnerBuilder::new(unmatched_partition, false, TokenSetFormat::default());
-    builder.tokens.add("unrelated".to_owned());
+    builder.tokens.get_or_add("unrelated");
     builder.posting_lists.push(PostingListBuilder::new(false));
     builder.posting_lists[0].add(0, PositionRecorder::Count(1));
     builder.docs.append(999_999, 1);
@@ -770,7 +774,6 @@ async fn search_test_impact_partition(
             Operator::Or,
             scorer.as_ref(),
             &NoOpMetricsCollector,
-            false,
         )
         .await
         .unwrap();
@@ -790,6 +793,7 @@ async fn search_test_impact_partition(
             Operator::Or,
             postings,
             Some(scorer),
+            SharedNormAddends::default(),
             &NoOpMetricsCollector,
             shared_threshold,
         )
@@ -820,7 +824,7 @@ async fn load_no_impact_bulk_conjunction_test_index(
     );
     for builder in [&mut floor_partition, &mut winner_partition] {
         for token in ["lead", "follow"] {
-            builder.tokens.add(token.to_owned());
+            builder.tokens.get_or_add(token);
             builder
                 .posting_lists
                 .push(PostingListBuilder::new_with_posting_tail_codec(
@@ -901,6 +905,7 @@ async fn assert_no_impact_bulk_conjunction_preserves_winner(with_phrase: bool) {
             .unwrap(),
     );
     let shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
+    let shared_norm_addends = SharedNormAddends::default();
     let mut results = Vec::new();
     let mut published_floors = Vec::new();
     for partition_id in [0, 1] {
@@ -922,7 +927,6 @@ async fn assert_no_impact_bulk_conjunction_preserves_winner(with_phrase: bool) {
                 Operator::And,
                 scorer.as_ref(),
                 &NoOpMetricsCollector,
-                false,
             )
             .await
             .unwrap();
@@ -943,6 +947,7 @@ async fn assert_no_impact_bulk_conjunction_preserves_winner(with_phrase: bool) {
                     Operator::And,
                     postings,
                     Some(scorer.clone()),
+                    shared_norm_addends.clone(),
                     &NoOpMetricsCollector,
                     shared_threshold.clone(),
                 )
@@ -1181,7 +1186,7 @@ async fn test_and_query_returns_empty_when_exact_term_missing() {
     ));
 
     let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
-    builder.tokens.add("alpha".to_owned());
+    builder.tokens.get_or_add("alpha");
     builder.posting_lists.push(PostingListBuilder::new(false));
     builder.posting_lists[0].add(0, PositionRecorder::Count(1));
     builder.docs.append(100, 1);
@@ -1239,7 +1244,7 @@ async fn test_and_query_accepts_same_position_alternatives() {
 
     let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
     for token in ["getusername", "get", "user", "name"] {
-        builder.tokens.add(token.to_owned());
+        builder.tokens.get_or_add(token);
         builder.posting_lists.push(PostingListBuilder::new(false));
     }
     // Doc 0 only has the split words. Doc 1 has both the complete
@@ -1299,7 +1304,7 @@ async fn test_phrase_query_accepts_same_position_alternatives() {
 
     let mut builder = InnerBuilder::new(0, true, TokenSetFormat::default());
     for token in ["getusername", "get", "user", "name"] {
-        builder.tokens.add(token.to_owned());
+        builder.tokens.get_or_add(token);
         builder.posting_lists.push(PostingListBuilder::new(true));
     }
     // Doc 0 only has split words. Doc 1 has both the complete identifier

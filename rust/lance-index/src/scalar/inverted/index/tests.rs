@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::scalar::inverted::document_tokenizer::DocType;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
+use lance_core::ROW_ADDR;
 use lance_core::cache::{LanceCache, QuickCacheBackend};
 use lance_core::utils::tempfile::TempObjDir;
 use lance_io::object_store::ObjectStore;
@@ -12,14 +13,15 @@ use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
 use crate::prefilter::NoFilter;
 use crate::scalar::ScalarIndex;
 use crate::scalar::inverted::builder::{
-    InnerBuilder, InvertedIndexBuilder, PositionRecorder, doc_file_path, inverted_list_schema,
-    inverted_list_schema_for_version_with_block_size,
+    BLOCK_SIZE, InnerBuilder, InvertedIndexBuilder, PositionRecorder, doc_file_path,
+    inverted_list_schema, inverted_list_schema_for_version_with_block_size,
     inverted_list_schema_for_version_with_block_size_and_impacts, posting_file_path,
     token_file_path,
 };
 use crate::scalar::inverted::encoding::{
     compress_positions, compress_posting_list_with_tail_codec,
-    decompress_posting_list_with_tail_codec, encode_position_stream_block_into,
+    compress_posting_list_with_tail_codec_and_block_size, decompress_posting_list_with_tail_codec,
+    encode_position_stream_block_into,
 };
 use crate::scalar::inverted::query::{FtsSearchParams, Operator};
 use crate::scalar::lance_format::LanceIndexStore;
@@ -39,23 +41,39 @@ use lance_tokenizer::{Language, SimpleTokenizer, StopWordFilter, TextAnalyzer};
 
 use super::*;
 
+const TEST_GROUP_TOKENS: usize = 128;
+
 async fn write_single_partition_index(
     store: Arc<LanceIndexStore>,
     params: InvertedIndexParams,
     token_set_format: TokenSetFormat,
     token: &str,
     row_id: u64,
+    results_are_row_addresses: bool,
 ) -> Result<Arc<InvertedIndex>> {
     let block_size = params.posting_block_size();
     let format_version = params.resolved_format_version();
+    // The fixture is loaded below in the domain `results_are_row_addresses`
+    // names, so its docs file has to carry that domain's column -- a segment
+    // whose file and declared version disagree is rejected at load, which is
+    // the point of writing it coherently here.
     let mut partition = InnerBuilder::new_with_format_version_and_block_size(
         0,
         false,
         token_set_format,
         format_version,
         block_size,
+    )
+    .with_identity_column(
+        crate::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+            if results_are_row_addresses {
+                crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION
+            } else {
+                0
+            },
+        ),
     );
-    partition.tokens.add(token.to_owned());
+    partition.tokens.get_or_add(token);
     let mut posting_list = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
         false,
         format_version.posting_tail_codec(),
@@ -91,17 +109,24 @@ async fn write_single_partition_index(
         .await?;
     writer.finish_with_metadata(metadata).await?;
 
-    InvertedIndex::load(store, None, &LanceCache::no_cache()).await
+    let cache = LanceCache::no_cache();
+    let load = InvertedIndex::load(store, None, &cache);
+    if results_are_row_addresses {
+        load
+    } else {
+        load.in_legacy_row_id_domain()
+    }
+    .await
 }
 
 fn empty_doc_stream() -> SendableRecordBatchStream {
     let schema = Arc::new(Schema::new(vec![
         Field::new("doc", DataType::Utf8, true),
-        Field::new(ROW_ID, DataType::UInt64, false),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
     ]));
     Box::pin(RecordBatchStreamAdapter::new(
         schema,
-        stream::iter(Vec::<datafusion::error::Result<RecordBatch>>::new()),
+        stream::iter(Vec::<datafusion_common::Result<RecordBatch>>::new()),
     ))
 }
 

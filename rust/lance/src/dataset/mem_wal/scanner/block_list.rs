@@ -33,16 +33,16 @@ use uuid::Uuid;
 
 use super::data_source::{FreshTierWatermark, LsmDataSource, LsmGeneration};
 use super::sstable_cache::{DatasetCache, open_sstable};
+use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::index::encode_pk_tuple;
+use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::util::PK_INDEX_DIR;
-use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
 use crate::session::Session;
 use lance_io::object_store::ObjectStoreParams;
 
-/// Default-plugin registry, used only to load the standalone PK BTree by its
-/// `BTreeIndexDetails` type. Built once.
+/// Use the dataset registry when opening the standalone primary-key BTree.
 static PK_BTREE_REGISTRY: LazyLock<Arc<IndexPluginRegistry>> =
-    LazyLock::new(IndexPluginRegistry::with_default_plugins);
+    LazyLock::new(|| crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY.clone());
 
 /// One newer generation's PK membership, used to decide whether it shadows an
 /// older source's row.
@@ -176,9 +176,11 @@ pub async fn compute_source_block_lists(
                 index_store,
                 shard_id,
                 generation,
+                visible_batch_count,
                 ..
             } => {
-                let membership = in_memory_membership(batch_store, index_store);
+                let membership =
+                    in_memory_membership(batch_store, index_store, *visible_batch_count);
                 by_shard
                     .entry(*shard_id)
                     .or_default()
@@ -234,8 +236,8 @@ pub async fn compute_source_block_lists(
 ///
 /// When `watermarks` carries a watermark for a source's shard, membership is
 /// bounded to it (see [`FreshTierWatermark`]): higher generations are excluded,
-/// the active generation is bounded to its first `active_batch_count` batches,
-/// and lower generations (frozen and flushed) are immutable and included whole.
+/// the frontier generation is bounded to its first `active_batch_count` batches,
+/// and lower generations are fully published and included whole.
 /// A shard absent from `watermarks` (or `watermarks == None`) uses the live tier.
 pub async fn fresh_tier_block_list(
     sources: &[LsmDataSource],
@@ -257,29 +259,20 @@ pub async fn fresh_tier_block_list(
                 index_store,
                 shard_id,
                 generation,
+                visible_batch_count,
                 ..
             } => {
-                let membership = match watermarks.and_then(|m| m.get(shard_id)) {
-                    None => Some(in_memory_membership(batch_store, index_store)),
-                    Some(watermark) => {
-                        let g = generation.as_u64();
-                        if g > watermark.active_generation {
-                            // Rolled in after the snapshot; the arm never saw it.
-                            None
-                        } else if g == watermark.active_generation {
-                            // Bound the active generation to the batches the arm saw.
-                            Some(bounded_in_memory_membership(
-                                batch_store,
-                                index_store,
-                                watermark.active_batch_count,
-                            ))
-                        } else {
-                            // Lower (frozen) generations are immutable — include all.
-                            Some(in_memory_membership(batch_store, index_store))
-                        }
-                    }
+                let batch_limit = match watermarks.and_then(|m| m.get(shard_id)) {
+                    None => Some(usize::MAX),
+                    Some(watermark) => watermark.memtable_batch_limit(generation.as_u64()),
                 };
-                slots.push(membership);
+                slots.push(batch_limit.map(|limit| {
+                    in_memory_membership(
+                        batch_store,
+                        index_store,
+                        (*visible_batch_count).min(limit),
+                    )
+                }));
             }
             LsmDataSource::SsTable {
                 path,
@@ -287,12 +280,9 @@ pub async fn fresh_tier_block_list(
                 generation,
                 ..
             } => {
-                // A generation at or above the active one was flushed after the
-                // snapshot; exclude it. Lower generations are immutable. The
-                // `==` case is the active generation flushed between the two
-                // reads: excluding the flushed copy loses nothing, since its
-                // rows are already captured by the in-memory arm above (bounded
-                // to `active_batch_count`).
+                // The frontier's SSTable cannot honor the batch cut. Its
+                // retained in-memory copy supplies membership during the
+                // post-flush grace period.
                 let flushed_after_snapshot = watermarks
                     .and_then(|m| m.get(shard_id))
                     .is_some_and(|watermark| generation.as_u64() >= watermark.active_generation);
@@ -321,35 +311,16 @@ pub async fn fresh_tier_block_list(
 }
 
 /// Cross-source membership of an in-memory (active / frozen) memtable: a
-/// snapshot-bounded probe of its maintained primary-key index. A memtable
-/// without a primary-key index can't be probed, so it blocks nothing — the
-/// production vector-search path always enables the index.
+/// probe of its maintained primary-key index, bounded to the source's
+/// `visible_batch_count` snapshot. A memtable without a primary-key index can't be
+/// probed, so it blocks nothing — the production vector-search path always
+/// enables the index.
 fn in_memory_membership(
     batch_store: &Arc<BatchStore>,
     index_store: &Arc<IndexStore>,
+    visible_batch_count: usize,
 ) -> GenMembership {
-    let max_visible_row = batch_store.max_visible_row(index_store.visible_count());
-    GenMembership::InMemory {
-        index_store: index_store.clone(),
-        max_visible_row,
-    }
-}
-
-/// As-of variant of [`in_memory_membership`] for the active generation under a
-/// watermark: bounds visibility to the first `batch_count` batches — those a
-/// prior scan observed before the memtable grew. A later append lands at a
-/// higher row position and is excluded by the probe, so it can't shadow a base
-/// row whose replacement the scan never delivered. `batch_count == 0` leaves the
-/// membership empty.
-fn bounded_in_memory_membership(
-    batch_store: &Arc<BatchStore>,
-    index_store: &Arc<IndexStore>,
-    batch_count: u64,
-) -> GenMembership {
-    // `batch_count` is already an exclusive count, and so is what
-    // `max_visible_row` takes, so it passes straight through: no
-    // count-to-inclusive-position conversion, and `0` yields `None` on its own.
-    let max_visible_row = batch_store.max_visible_row(batch_count as usize);
+    let max_visible_row = batch_store.max_visible_row(visible_batch_count);
     GenMembership::InMemory {
         index_store: index_store.clone(),
         max_visible_row,
@@ -388,13 +359,20 @@ async fn open_pk_index(
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
 ) -> Result<Arc<dyn ScalarIndex>> {
     let dataset = open_sstable(path, session, store_params, sstable_cache, None).await?;
+    load_pk_index(&dataset).await
+}
+
+/// Open the standalone PK sidecar using the generation's storage and session cache.
+pub(super) async fn load_pk_index(dataset: &crate::Dataset) -> Result<Arc<dyn ScalarIndex>> {
     // Namespace the session index cache by the (immutable) SSTable path so this
     // sidecar's pages live alongside every other index instead of a bespoke
     // cache. `fri_uuid` is None — SSTables carry no fragment-reuse.
-    let index_cache = dataset.index_cache.for_index(&path_cache_uuid(path), None);
-    let index_dir = dataset.base.clone().join(PK_INDEX_DIR);
+    let index_cache = dataset
+        .index_cache
+        .for_index(&path_cache_uuid(dataset.uri()), None);
+    let index_dir = dataset.table_state.base.clone().join(PK_INDEX_DIR);
     let store: Arc<dyn ScalarIndexStore> = Arc::new(LanceIndexStore::new(
-        dataset.object_store.clone(),
+        dataset.table_state.object_store.clone(),
         index_dir,
         Arc::new(index_cache.clone()),
     ));
@@ -410,7 +388,13 @@ async fn open_pk_index(
     let details = prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default())
         .map_err(|e| Error::io(e.to_string()))?;
     let index = plugin
-        .load_index(store.clone(), &details, None, &index_cache)
+        .load_index(
+            store.clone(),
+            &details,
+            lance_index::scalar::btree::BTREE_INDEX_VERSION,
+            None,
+            &index_cache,
+        )
         .await?;
     plugin
         .put_in_cache(store, &index_cache, index.clone())
@@ -475,8 +459,8 @@ pub async fn write_pk_sidecar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::mem_wal::index::IndexStore;
     use crate::dataset::mem_wal::scanner::data_source::{LsmDataSource, LsmGeneration};
-    use crate::dataset::mem_wal::write::IndexStore;
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -499,6 +483,7 @@ mod tests {
             index.insert_with_batch_position(&b, off, Some(bp)).unwrap();
         }
         LsmDataSource::ActiveMemTable {
+            visible_batch_count: index.visible_count(),
             batch_store: Arc::new(store),
             index_store: Arc::new(index),
             schema: id_batch(&[1]).schema(),
@@ -671,6 +656,7 @@ mod tests {
             .insert_with_batch_position(&b1, off1, None) // index updated, watermark unchanged
             .unwrap();
         let g2 = LsmDataSource::ActiveMemTable {
+            visible_batch_count: g2_index.visible_count(),
             batch_store: Arc::new(g2_store),
             index_store: Arc::new(g2_index),
             schema,
@@ -766,6 +752,69 @@ mod tests {
         assert!(blocks(&sets, 20).await); // gen 2, batch 0
         assert!(!blocks(&sets, 21).await); // gen 2, batch 1 — past the watermark
         assert!(!blocks(&sets, 100).await); // gen 3 — after the snapshot
+    }
+
+    /// Regression: a row indexed twice in the memtable (WAL replay re-indexes
+    /// batches the flusher already indexed) used to produce a PK sidecar page
+    /// with a repeated row id. Loading that page builds a `RoaringBitmap` via
+    /// `from_sorted_iter`, which rejects the repeat, so every probe of the
+    /// generation failed with "from_sorted_iter called with non-sorted input"
+    /// and any LSM scan over the store returned 500 (observed in production:
+    /// one 2-row generation broke reads of a 54k-row store for weeks).
+    #[tokio::test]
+    async fn sidecar_from_doubly_indexed_memtable_is_probeable() {
+        use crate::dataset::mem_wal::util::pk_index_path;
+        use crate::dataset::{Dataset, WriteParams};
+        use arrow_array::{RecordBatchIterator, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use lance_core::cache::LanceCache;
+        use lance_index::scalar::btree::train_btree_index;
+        use lance_index::scalar::lance_format::LanceIndexStore;
+        use lance_io::object_store::ObjectStore;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["item:a", "item:b"]))],
+        )
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = format!("{}/gen2", tmp.path().to_str().unwrap());
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone());
+        Dataset::write(reader, &path, Some(WriteParams::default()))
+            .await
+            .unwrap();
+
+        // Index the same batch twice at the same offset, as the flusher +
+        // a replay would, then train the sidecar from that index.
+        let mut index = IndexStore::new();
+        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.insert(&batch, 0).unwrap();
+        index.insert(&batch, 0).unwrap();
+        let training = index.pk_training_batches(8192).unwrap();
+        let (object_store, base_path) = ObjectStore::from_uri(&path).await.unwrap();
+        let store = LanceIndexStore::new(
+            object_store,
+            pk_index_path(&base_path),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            training[0].schema(),
+            futures::stream::iter(training.into_iter().map(Ok)),
+        ));
+        train_btree_index(stream, &store, 8192, None, None)
+            .await
+            .unwrap();
+
+        let membership =
+            GenMembership::OnDisk(open_pk_index(&path, None, None, None).await.unwrap());
+        let keys: Vec<ScalarValue> = ["item:a", "item:b", "item:zzz"]
+            .iter()
+            .map(|k| ScalarValue::Utf8(Some(k.to_string())))
+            .collect();
+        let hits = membership.contains_keys(&keys).await.unwrap();
+        assert_eq!(hits, vec![true, true, false]);
     }
 
     /// An SSTable at or above the active generation was produced by a

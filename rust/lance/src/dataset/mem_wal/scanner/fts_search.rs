@@ -11,10 +11,10 @@
 //!
 //! Each source scores with its own corpus statistics (local BM25), and
 //! the coordinator unions the per-source plans and merges by `_score`
-//! (per-partition top-k sort + sort-preserving merge). The plan is
-//! single-pass and never coordinates statistics across sources, so
-//! cross-source `_score` values are only approximately comparable — but
-//! within each source the ranking is exact. This mirrors the default
+//! (per-partition top-k sort + sort-preserving merge). Each source ranks
+//! its own hits exactly. Scores across sources are only approximately
+//! comparable because their corpus statistics differ.
+//! This mirrors the default
 //! `query_then_fetch` trade-off of distributed search systems.
 //!
 //! A globally-consistent scoring mode (aggregate corpus statistics
@@ -22,44 +22,60 @@
 //! benchmark in this PR shows it carries a real latency penalty, so the
 //! local path lands first and the global option is optimized separately.
 //!
-//! Staleness: within an SSTable, the deletion vector written
-//! at flush time (see #6929) already masks rows superseded by a newer
-//! generation, so per-source results are clean within each tier. The
-//! same primary key can still appear across tiers (active vs SSTable)
-//! when an updated row sits in the active memtable while the older
-//! copy lives in an SSTable; cross-tier deduplication is
-//! left to the caller in local mode.
+//! A row superseded by a newer generation is filtered by primary key before
+//! the global top-k. A bounded search widens a source's candidate budget
+//! only if that filter leaves too few live hits.
+//!
+//! Fuzzy expansion is also per source: each spends `max_expansions` over its
+//! own vocabulary, not the merged one, so under a binding cap a source can
+//! match rows a merged index would not, and results shift as rows change tiers.
 //!
 //! Everything here is contained in the `mem_wal` module — it reuses the
 //! existing per-source FTS read paths (`scanner.full_text_search` for
 //! base/SSTable Lance datasets, `MemTableScanner` for the active
 //! memtable) and requires no changes to `lance-index`.
 
+mod refill;
+
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::Expr;
-use lance_core::{Error, Result, is_system_column};
+use lance_core::datatypes::parse_field_path;
+use lance_core::{Error, ROW_ADDR, Result, is_system_column};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::InvertedIndexParams;
-use lance_index::scalar::inverted::query::{FtsQuery as IndexFtsQuery, Operator};
+use lance_index::scalar::inverted::query::{
+    BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery as IndexFtsQuery, MultiMatchQuery,
+};
 use lance_index::scalar::inverted::{DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity};
 use tracing::instrument;
 
-use super::block_list::compute_source_block_lists;
+use self::refill::{FtsRefillExec, SourceScanner, SourceSearch};
+use super::block_list::{GenMembership, compute_source_block_lists};
 use super::collector::LsmDataSourceCollector;
-use super::data_source::LsmDataSource;
-use super::exec::PkBlockFilterExec;
-use super::projection::{project_to_canonical, validate_projection_names};
+use super::data_source::{LsmDataSource, LsmGeneration};
+use super::exec::{FirstByPkExec, MEMTABLE_GEN_COLUMN, MemtableGenTagExec, PkBlockFilterExec};
+use super::generation_read::{GenerationRead, memtable_matches_table};
+use super::projection::{
+    project_to_canonical, resolve_data_fields, top_level_of, validate_projection_names,
+};
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
-use crate::dataset::mem_wal::memtable::scanner::MemTableScanner;
-use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
+use crate::dataset::mem_wal::index::FtsMemQuery;
+use crate::dataset::mem_wal::index::IndexStore;
+use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+use crate::dataset::mem_wal::memtable::scanner::{MemTableScanner, local_fts_query};
+use crate::dataset::scanner::fts::{
+    apply_dataset_planner_auto_fuzziness_compatibility_gate, zero_candidate_plan,
+};
 use crate::index::scalar::inverted::{
     indexed_fts_document_granularities, indexed_fts_index_params, resolve_fts_field,
 };
@@ -71,10 +87,13 @@ use lance_io::object_store::ObjectStoreParams;
 /// require an import for one string constant.
 pub const SCORE_COLUMN: &str = "_score";
 
-/// Default over-fetch multiple for blocked sources. `1.0` keeps cross-generation
-/// dedup on with no over-fetch; callers (e.g. the sophon WAL handler) raise it
-/// so a blocked source still yields `k` live rows after the block-list filter.
-const DEFAULT_OVERFETCH_FACTOR: f64 = 1.0;
+fn computed_columns(granularity: DocumentGranularity) -> &'static [&'static str] {
+    if granularity.is_list_element() {
+        &[SCORE_COLUMN, DOC_INDEX_COL]
+    } else {
+        &[SCORE_COLUMN]
+    }
+}
 
 fn requested_query_document_granularity(
     query: &IndexFtsQuery,
@@ -122,6 +141,11 @@ fn requested_query_document_granularity(
                 }
                 Ok(())
             }
+            // BM25F blends the target columns per row, so combined_fields is
+            // row-granular by construction and carries no granularity field.
+            // Merging Row still catches a tree that mixes it with a
+            // list-element leaf.
+            IndexFtsQuery::CombinedFields(_) => merge(current, Some(DocumentGranularity::Row)),
         }
     }
 
@@ -160,6 +184,8 @@ fn set_query_document_granularity(
                 child.document_granularity = Some(document_granularity);
             }
         }
+        // Row-granular by construction, and it carries no field to set.
+        IndexFtsQuery::CombinedFields(_) => {}
     }
 }
 
@@ -210,24 +236,148 @@ fn validate_source_document_granularities(
     Ok(())
 }
 
-/// Reject the query shapes the active memtable arm cannot evaluate.
+/// `query` as a source that stores each column under `stored_name` can answer
+/// it: every column renamed to the source's name for it, and the clauses over
+/// a column it does not store taken out. `None` when what is left cannot match.
 ///
-/// Only two remain. A fuzzy Match cannot also require every term: the fuzzy
-/// path expands each term independently and unions the expansions. And
-/// multi-match spans columns, while the memtable holds one inverted index per
-/// column, so there is no single index to search.
+/// A `should` over an absent column contributes nothing, a `must` cannot be
+/// satisfied and a `must_not` is satisfied by every row. `CombinedFields` keeps
+/// its stored columns with their weights: an absent column adds no term
+/// frequency and no length to any row, as an empty one would.
+fn to_stored_columns(
+    query: &IndexFtsQuery,
+    stored_name: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<IndexFtsQuery>> {
+    // `plan_search` refuses a leaf with no column, so none reaches here; one
+    // would be kept as it is.
+    let rebind = |column: &Option<String>| match column {
+        None => Some(None),
+        Some(column) => stored_name(column).map(Some),
+    };
+    Ok(match query {
+        IndexFtsQuery::Match(leaf) => rebind(&leaf.column)
+            .map(|column| IndexFtsQuery::Match(leaf.clone().with_column(column))),
+        IndexFtsQuery::Phrase(leaf) => rebind(&leaf.column)
+            .map(|column| IndexFtsQuery::Phrase(leaf.clone().with_column(column))),
+        IndexFtsQuery::Boost(boost) => {
+            let Some(positive) = to_stored_columns(&boost.positive, stored_name)? else {
+                return Ok(None);
+            };
+            // An unanswerable negative side subtracts nothing.
+            Some(match to_stored_columns(&boost.negative, stored_name)? {
+                Some(negative) => IndexFtsQuery::Boost(BoostQuery {
+                    positive: Box::new(positive),
+                    negative: Box::new(negative),
+                    negative_boost: boost.negative_boost,
+                }),
+                None => positive,
+            })
+        }
+        IndexFtsQuery::MultiMatch(multi) => {
+            let match_queries: Vec<_> = multi
+                .match_queries
+                .iter()
+                .filter_map(|leaf| {
+                    rebind(&leaf.column).map(|column| leaf.clone().with_column(column))
+                })
+                .collect();
+            (!match_queries.is_empty())
+                .then_some(IndexFtsQuery::MultiMatch(MultiMatchQuery { match_queries }))
+        }
+        IndexFtsQuery::CombinedFields(combined) => {
+            remap_combined_fields(combined, |column| stored_name(column))?
+                .map(IndexFtsQuery::CombinedFields)
+        }
+        IndexFtsQuery::Boolean(boolean) => {
+            let narrow_all = |clauses: &[IndexFtsQuery]| -> Result<Vec<IndexFtsQuery>> {
+                let mut kept = Vec::with_capacity(clauses.len());
+                for clause in clauses {
+                    kept.extend(to_stored_columns(clause, stored_name)?);
+                }
+                Ok(kept)
+            };
+            let must = narrow_all(&boolean.must)?;
+            if must.len() != boolean.must.len() {
+                return Ok(None);
+            }
+            let should = narrow_all(&boolean.should)?;
+            if must.is_empty() && should.is_empty() && !boolean.should.is_empty() {
+                return Ok(None);
+            }
+            Some(IndexFtsQuery::Boolean(BooleanQuery {
+                should,
+                must,
+                must_not: narrow_all(&boolean.must_not)?,
+            }))
+        }
+    })
+}
+
+/// `combined` over the columns `rename` keeps, each under the name it returns,
+/// with their weights and operator; `None` when it keeps none.
+fn remap_combined_fields(
+    combined: &CombinedFieldsQuery,
+    rename: impl Fn(&str) -> Option<String>,
+) -> Result<Option<CombinedFieldsQuery>> {
+    let (columns, weights): (Vec<String>, Vec<f32>) = combined
+        .weighted_columns()
+        .filter_map(|(column, weight)| rename(column).map(|renamed| (renamed, weight)))
+        .unzip();
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let remapped = CombinedFieldsQuery::try_new(combined.terms().to_string(), columns)?
+        .try_with_boosts(weights)?
+        .try_with_boost(combined.boost())?
+        .with_operator(combined.operator());
+    Ok(Some(remapped))
+}
+
+/// `query` as one source can answer it.
+struct SourceQuery {
+    /// Under the source's column names.
+    query: FullTextSearchQuery,
+    /// Each column the narrowed query names, as the table names it, paired with
+    /// the name the source stores it under.
+    stored_columns: Vec<(String, String)>,
+}
+
+/// Narrow `query` to a source, `None` when nothing can match there.
+/// `stored_name` maps a table column to the source's name for it.
+fn narrow_to_source(
+    query: &FullTextSearchQuery,
+    stored_name: impl Fn(&str) -> Option<String>,
+) -> Result<Option<SourceQuery>> {
+    let Some(narrowed) = to_stored_columns(&query.query, &stored_name)? else {
+        return Ok(None);
+    };
+    // From the table's columns, keeping those the narrowed query still names: a
+    // dropped clause can take a stored column with it.
+    let kept = collect_query_columns(&narrowed);
+    let stored_columns = collect_query_columns(&query.query)
+        .into_iter()
+        .filter_map(|column| {
+            stored_name(&column)
+                .filter(|stored| kept.contains(stored))
+                .map(|stored| (column, stored))
+        })
+        .collect();
+    Ok(Some(SourceQuery {
+        query: FullTextSearchQuery {
+            query: narrowed,
+            ..query.clone()
+        },
+        stored_columns,
+    }))
+}
+
+/// Reject the query shapes the active memtable arm cannot evaluate.
 fn validate_lsm_fts_query(query: &FullTextSearchQuery) -> Result<()> {
     fn visit(query: &IndexFtsQuery) -> Result<()> {
         match query {
-            IndexFtsQuery::Match(m) => {
-                if m.fuzziness != Some(0) && m.operator != Operator::Or {
-                    return Err(Error::not_supported(
-                        "LSM fuzzy full-text search only supports OR match operators".to_string(),
-                    ));
-                }
+            IndexFtsQuery::Match(_) | IndexFtsQuery::Phrase(_) | IndexFtsQuery::MultiMatch(_) => {
                 Ok(())
             }
-            IndexFtsQuery::Phrase(_) => Ok(()),
             IndexFtsQuery::Boost(b) => {
                 visit(&b.positive)?;
                 visit(&b.negative)
@@ -238,15 +388,32 @@ fn validate_lsm_fts_query(query: &FullTextSearchQuery) -> Result<()> {
                 }
                 Ok(())
             }
-            IndexFtsQuery::MultiMatch(_) => Err(Error::not_supported(
-                "LSM full-text search does not support multi-match queries: the memtable \
-                 holds one inverted index per column, so a cross-column query has no single \
-                 index to search"
-                    .to_string(),
+            // BM25F needs corpus-wide field statistics that the memtable's
+            // in-memory index does not maintain.
+            IndexFtsQuery::CombinedFields(_) => Err(Error::not_supported(
+                "LSM full-text search does not support combined_fields (BM25F)".to_string(),
             )),
         }
     }
     visit(&query.query)
+}
+
+/// Whether the active memtable's own indexes answer this search, asked the
+/// question each index will receive.
+fn active_source_answers_fts(source: &LsmDataSource, query: &FullTextSearchQuery) -> bool {
+    let LsmDataSource::ActiveMemTable {
+        batch_store,
+        index_store,
+        visible_batch_count,
+        ..
+    } = source
+    else {
+        return false;
+    };
+    // A row is visible only once every index holds it.
+    batch_store.max_visible_row(*visible_batch_count).is_some()
+        && local_fts_query(query.clone(), Some(index_store))
+            .is_ok_and(|local| local.is_answered_by(index_store))
 }
 
 fn active_source_can_execute_fts(
@@ -258,13 +425,15 @@ fn active_source_can_execute_fts(
         LsmDataSource::ActiveMemTable {
             batch_store,
             index_store,
+            visible_batch_count,
             ..
         } => {
             index_store
-                .get_fts_by_column_and_granularity(column, document_granularity)
-                .is_some_and(|index| !index.is_empty())
+                .index_answering(column, &FtsMemQuery::probe(document_granularity))
+                .is_some()
+                // A row is visible only once every index holds it.
                 && batch_store
-                    .max_visible_row(index_store.visible_count())
+                    .max_visible_row(*visible_batch_count)
                     .is_some()
         }
         _ => false,
@@ -272,7 +441,7 @@ fn active_source_can_execute_fts(
 }
 
 /// Build a throwaway [`IndexStore`] carrying an inverted index on `column`,
-/// populated from the memtable's visible prefix.
+/// populated from the memtable's first `visible_batch_count` batches.
 ///
 /// The active memtable indexes only the columns in the write spec's maintained
 /// set, and that set is fixed when the spec is installed — an FTS index created
@@ -289,23 +458,30 @@ fn active_source_can_execute_fts(
 /// pays nothing.
 fn transient_fts_index_store(
     batch_store: &Arc<BatchStore>,
-    source: &IndexStore,
+    visible_batch_count: usize,
     schema: &SchemaRef,
-    column: &str,
+    columns: &[String],
     document_granularity: DocumentGranularity,
     pk_columns: &[String],
-    index_params: Option<&InvertedIndexParams>,
+    index_params: &HashMap<&str, InvertedIndexParams>,
 ) -> Result<Option<Arc<IndexStore>>> {
-    let visible_batches = source.visible_count();
-    if visible_batches == 0 {
+    if visible_batch_count == 0 {
         return Ok(None);
     }
 
-    let field_id = schema.index_of(column).map_err(|_| {
-        Error::invalid_input(format!(
-            "FTS query column '{column}' is not in the MemWAL schema"
-        ))
-    })? as i32;
+    let field_ids = columns
+        .iter()
+        .map(|column| {
+            schema
+                .index_of(column)
+                .map(|field_id| (column.as_str(), field_id as i32))
+                .map_err(|_| {
+                    Error::invalid_input(format!(
+                        "FTS query column '{column}' is not in the MemWAL schema"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // PK columns first: `enable_pk_index` refuses to run once a search index
     // holds rows, and the FTS exec needs the PK index to drop superseded
@@ -333,22 +509,29 @@ fn transient_fts_index_store(
     // defaults here would have the active rows disagree with base and SSTable
     // rows about what matches — silently, by returning fewer rows. Defaults are
     // right only when no persisted index covers the column, where there is no
-    // contract to match.
-    let params = index_params
-        .cloned()
-        .unwrap_or_default()
-        .document_granularity(document_granularity);
-    store.add_fts_with_params(
-        format!("__transient_fts_{column}"),
-        field_id,
-        column.to_string(),
-        params,
-    )?;
+    // contract to match — except for positions. The base answers a phrase over
+    // an unindexed column from a flat scan, where positions are implicit, and a
+    // transient index built without them returns no phrase hit for rows the
+    // base finds. The index lives for one query over the visible prefix, so the
+    // extra storage is bounded by that prefix.
+    for (column, field_id) in field_ids {
+        let params = index_params
+            .get(column)
+            .cloned()
+            .unwrap_or_else(|| InvertedIndexParams::default().with_position(true))
+            .document_granularity(document_granularity);
+        store.add_fts_with_params(
+            format!("__transient_fts_{column}"),
+            field_id,
+            column.to_string(),
+            params,
+        )?;
+    }
 
-    // Exactly the prefix the real store publishes. A bare `IndexStore` carries
-    // no durability cursors, so its own `visible_count` is its indexed prefix —
-    // indexing this many batches makes the two agree.
-    for position in 0..visible_batches {
+    // Exactly the query's snapshot of the published prefix. A bare `IndexStore`
+    // carries no durability cursors, so its own `visible_count` is its indexed
+    // prefix — indexing this many batches makes the two agree.
+    for position in 0..visible_batch_count {
         let Some(stored) = batch_store.get(position) else {
             break;
         };
@@ -361,11 +544,133 @@ fn transient_fts_index_store(
     Ok(Some(Arc::new(store)))
 }
 
+/// How the planner routes a query across the columns it names.
+enum FtsPlanShape {
+    /// One predicate, evaluated whole by every source against these columns.
+    /// Usually one; several when the tree's leaves name different fields.
+    Bound(Vec<String>),
+    /// A top-level multi-match spanning columns: one independent search per
+    /// leaf, unioned and collapsed to the best hit per row.
+    PerColumn(Vec<(String, IndexFtsQuery)>),
+}
+
+/// Decide how `query` reaches the columns it names.
+///
+/// A top-level multi-match spanning columns decomposes: its leaves are
+/// independent matches — usually one per column, but a column may carry
+/// several — which is exactly what the base-table path scores separately
+/// before taking the best per row. Naming one column, it is a single-index
+/// query like any other and stays bound: the memtable scores it as a
+/// best-child node and the dataset scanner keeps it on its compound scorer, so
+/// it needs no primary key to collapse by. Every other shape spanning columns
+/// is *one* predicate over several fields — `must: [a in title, b in body]` is
+/// a conjunction, not a union of per-column results — so it stays whole and
+/// each source evaluates it across all of them.
+fn fts_plan_shape(query: &IndexFtsQuery) -> Result<FtsPlanShape> {
+    let columns = collect_query_columns(query);
+    if let IndexFtsQuery::MultiMatch(multi) = query {
+        // Row documents only, whatever the column count: the dataset scanner
+        // refuses element documents for any multi-match, and collapsing arms
+        // per primary key would drop elements anyway.
+        if requested_query_document_granularity(query)?
+            .is_some_and(|granularity| granularity.is_list_element())
+        {
+            return Err(Error::not_supported(
+                "multi-match full-text search supports row documents only, not list elements"
+                    .to_string(),
+            ));
+        }
+        if columns.len() <= 1 {
+            return Ok(FtsPlanShape::Bound(columns));
+        }
+        return multi
+            .match_queries
+            .iter()
+            .map(|leaf| {
+                let column = leaf.column.clone().ok_or_else(|| {
+                    Error::invalid_input(
+                        "multi-match leaf has no bound column; they are bound at construction"
+                            .to_string(),
+                    )
+                })?;
+                Ok((column, IndexFtsQuery::Match(leaf.clone())))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(FtsPlanShape::PerColumn);
+    }
+    if columns.len() <= 1 {
+        return Ok(FtsPlanShape::Bound(columns));
+    }
+    // The on-disk cross-column path accepts Row documents only
+    // (`validate_row_leaf_granularities`); match that contract rather than
+    // inventing a broader one here.
+    if requested_query_document_granularity(query)?
+        .is_some_and(|granularity| granularity.is_list_element())
+    {
+        return Err(Error::not_supported(
+            "cross-column full-text search supports row documents only, not list elements"
+                .to_string(),
+        ));
+    }
+    Ok(FtsPlanShape::Bound(columns))
+}
+
+/// The columns `query` names, in tree order and deduplicated.
+///
+/// `FtsQueryNode::columns` returns a `HashSet`, and the order decides which
+/// column a single-column plan binds to and the order arms are built in, so it
+/// is derived from the tree here instead.
+fn collect_query_columns(query: &IndexFtsQuery) -> Vec<String> {
+    fn visit(query: &IndexFtsQuery, out: &mut Vec<String>) {
+        let mut push = |column: &Option<String>| {
+            if let Some(column) = column
+                && !out.contains(column)
+            {
+                out.push(column.clone());
+            }
+        };
+        match query {
+            IndexFtsQuery::Match(query) => push(&query.column),
+            IndexFtsQuery::Phrase(query) => push(&query.column),
+            IndexFtsQuery::CombinedFields(query) => {
+                for column in query.column_names() {
+                    push(&Some(column.to_string()));
+                }
+            }
+            IndexFtsQuery::MultiMatch(query) => {
+                for leaf in &query.match_queries {
+                    push(&leaf.column);
+                }
+            }
+            IndexFtsQuery::Boost(query) => {
+                visit(&query.positive, out);
+                visit(&query.negative, out);
+            }
+            IndexFtsQuery::Boolean(query) => {
+                for child in query
+                    .must
+                    .iter()
+                    .chain(&query.should)
+                    .chain(&query.must_not)
+                {
+                    visit(child, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(query, &mut out);
+    out
+}
+
 /// Plans local-scoring FTS queries over LSM data.
 pub struct LsmFtsSearchPlanner {
     collector: LsmDataSourceCollector,
     pk_columns: Vec<String>,
     base_schema: SchemaRef,
+    /// The same schema with each field's id, which resolves a generation's
+    /// stored columns to the table's.
+    identity_schema: SchemaRef,
     /// Session threaded into SSTable opens (shared caches).
     session: Option<Arc<Session>>,
     /// Store params for opening SSTables, reusing the base dataset's store.
@@ -374,8 +679,10 @@ pub struct LsmFtsSearchPlanner {
     sstable_cache: Option<Arc<dyn DatasetCache>>,
     /// Optional warmer fired on first open of an SSTable.
     warmer: Option<Arc<dyn SsTableWarmer>>,
-    /// Over-fetch multiple for blocked sources.
-    overfetch_factor: f64,
+    /// Optional candidate budget for a source whose hits may be superseded.
+    overfetch_factor: Option<f64>,
+    with_row_address: bool,
+    with_memtable_gen: bool,
     /// Optional prefilter predicate applied to every source arm so FTS hits
     /// failing the predicate are dropped. Base/SSTable arms use the dataset
     /// scanner's native filter; memtable arms filter the materialized hits.
@@ -392,12 +699,15 @@ impl LsmFtsSearchPlanner {
         Self {
             collector,
             pk_columns,
+            identity_schema: base_schema.clone(),
             base_schema,
             session: None,
             store_params: None,
             sstable_cache: None,
             warmer: None,
-            overfetch_factor: DEFAULT_OVERFETCH_FACTOR,
+            overfetch_factor: None,
+            with_row_address: false,
+            with_memtable_gen: false,
             filter: None,
         }
     }
@@ -410,11 +720,32 @@ impl LsmFtsSearchPlanner {
         self
     }
 
-    /// Set the over-fetch multiple for blocked sources so they still yield `k`
-    /// live rows after cross-generation block-list filtering. Values below
-    /// `1.0` are rejected by [`Self::plan_search`].
+    /// Opt into a bounded candidate fetch on blocked sources. A finite
+    /// multiple can return fewer than `k` live hits when higher-ranked rows
+    /// are stale. By default the limit applies after filtering those rows.
+    /// Values below `1.0` are rejected by [`Self::plan_search`].
     pub fn with_overfetch_factor(mut self, factor: f64) -> Self {
-        self.overfetch_factor = factor;
+        self.overfetch_factor = Some(factor);
+        self
+    }
+
+    pub(super) fn with_system_columns(
+        mut self,
+        with_row_address: bool,
+        with_memtable_gen: bool,
+    ) -> Self {
+        self.with_row_address = with_row_address;
+        self.with_memtable_gen = with_memtable_gen;
+        self
+    }
+
+    /// The table's schema carrying each field's id, which is what resolves a
+    /// generation's stored columns to the table's.
+    ///
+    /// Defaults to the base schema, so a caller that has no ids to give is
+    /// matched by name as it was.
+    pub fn with_identity_schema(mut self, schema: SchemaRef) -> Self {
+        self.identity_schema = schema;
         self
     }
 
@@ -447,41 +778,306 @@ impl LsmFtsSearchPlanner {
     ///
     /// # Arguments
     ///
-    /// * `column` — text column to search.
-    /// * `query` — the FTS query (match / phrase / boolean / fuzzy for
-    ///   base/SSTable Lance sources; the active memtable currently
-    ///   supports `MatchQuery`).
-    /// * `limit` — optional global top-k to return.
-    /// * `projection` — user columns to project. PK columns are
-    ///   auto-included; `_score` is always appended.
+    /// * `query` names the columns to search. Bind them with
+    ///   [`FullTextSearchQuery::with_columns`] if supplied separately.
+    ///   In-memory sources cannot evaluate a combined-fields clause.
+    /// * `limit` bounds the number of merged hits.
+    /// * `projection` selects the output columns. Results also include the
+    ///   primary key and `_score`.
     ///
     /// Each source is scored independently (local BM25), normalized to a
-    /// canonical schema, unioned, and merged by `_score` DESC. When a finite
-    /// limit is supplied, top-k caps are pushed into each partition.
-    #[instrument(
-        name = "lsm_fts_search",
-        level = "info",
-        skip_all,
-        fields(column = %column, limit)
-    )]
+    /// canonical schema, unioned, and merged by `_score` DESC.
+    #[instrument(name = "lsm_fts_search", level = "info", skip_all, fields(limit))]
     pub async fn plan_search(
         &self,
-        column: &str,
-        mut query: FullTextSearchQuery,
+        query: FullTextSearchQuery,
         limit: Option<usize>,
         projection: Option<&[String]>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        // The query is the only source of the columns to search. Unlike the base
+        // scanner, this planner cannot fill them in from the dataset's indexes:
+        // the fresh tier may carry no base table at all, and a memtable's
+        // inverted indexes are built on demand rather than declared up front, so
+        // there is no authoritative set to enumerate.
+        if query.query.is_missing_column() {
+            return Err(Error::invalid_input(
+                "LSM full-text search requires the query to name the columns to search; \
+                 bind them with `FullTextSearchQuery::with_columns` before planning"
+                    .to_string(),
+            ));
+        }
+
+        let per_column = match fts_plan_shape(&query.query)? {
+            FtsPlanShape::Bound(columns) => {
+                // The bound check above rules out a query naming no column.
+                if columns.is_empty() {
+                    return Err(Error::internal(
+                        "full-text query names no column after the bound check".to_string(),
+                    ));
+                }
+                return self
+                    .plan_bound_search(&columns, query, limit, projection)
+                    .await
+                    .map(|(plan, _)| plan);
+            }
+            FtsPlanShape::PerColumn(per_column) => per_column,
+        };
+
+        // Collapsing field hits needs a row identity to collapse *by*. Without
+        // one every matching field contributes its own row, which is not a
+        // partial answer to a multi-match — it is a different one, with inflated
+        // counts and a ranking that double-counts rows matching in two fields.
+        if self.pk_columns.is_empty() {
+            return Err(Error::not_supported(
+                "cross-column full-text search requires a primary key: a row matching in \
+                 several columns is scored once per column, and collapsing those hits to \
+                 one row needs a stable identity to collapse by"
+                    .to_string(),
+            ));
+        }
+
+        // One single-column plan per leaf, unioned and collapsed. Each leaf is
+        // scored independently and a row takes its best leaf's score, which is
+        // what the base-table path does for a MultiMatch
+        // (`DisjunctionScore::Max`). Reusing the single-column planner per leaf
+        // keeps every per-source behavior — granularity resolution, prefilter,
+        // the cross-generation block-list — identical to a single-column search,
+        // at the cost of one pass over the sources per leaf.
+        //
+        // Each arm is cut at `k * leaves` rather than `k`: the final top-k is
+        // over *rows*, and a row can occupy up to one slot per leaf, so a
+        // tighter per-arm cut could leave fewer than `k` rows after the collapse
+        // even when more matching rows exist.
+        let candidate_limit = limit.map(|k| k.saturating_mul(per_column.len().max(1)));
+        let mut per_column_plans = Vec::with_capacity(per_column.len());
+        for (field, sub_query) in per_column {
+            let mut bounded = FullTextSearchQuery::new_query(sub_query);
+            bounded.limit = query.limit;
+            bounded.wand_factor = query.wand_factor;
+            let (plan, granularity) = Box::pin(self.plan_bound_search(
+                std::slice::from_ref(&field),
+                bounded,
+                candidate_limit,
+                projection,
+            ))
+            .await?;
+            // Collapsing by row key would discard distinct matching elements.
+            if granularity.is_list_element() {
+                return Err(Error::not_supported(
+                    "cross-column full-text search supports row documents only: element hits carry a per-element coordinate".to_string(),
+                ));
+            }
+            per_column_plans.push(plan);
+        }
+
+        // `UnionExec::try_new` only rejects inputs with different field counts
+        // and does not compare field types, so check the schemas here and report
+        // any divergence as an unsupported cross-column query.
+        if let Some((first, rest)) = per_column_plans.split_first()
+            && let Some(mismatch) = rest.iter().find(|plan| plan.schema() != first.schema())
+        {
+            return Err(Error::not_supported(format!(
+                "cross-column full-text search requires every column to produce the same \
+                 schema; got {:?} and {:?}",
+                first.schema(),
+                mismatch.schema()
+            )));
+        }
+
+        // `try_new` returns a single plan as is instead of wrapping it in a union.
+        let merged = UnionExec::try_new(per_column_plans)?;
+        // A zero candidate budget is already an empty result; skip the
+        // collapse and outer truncation, which have nothing left to do.
+        if candidate_limit == Some(0) {
+            return self.sort_by_score(merged, candidate_limit);
+        }
+        // Order the candidates, collapse duplicates, *then* cut to k. Cutting
+        // before the collapse spends the budget on repeat hits of the same row.
+        // The input is sorted by `_score` descending, so keeping the first
+        // occurrence per primary key takes the maximum — see `FirstByPkExec`.
+        let sorted = self.sort_by_score(merged, candidate_limit)?;
+        let collapsed: Arc<dyn ExecutionPlan> =
+            Arc::new(FirstByPkExec::new(sorted, self.pk_columns.clone()));
+        Ok(match limit {
+            Some(k) => Arc::new(GlobalLimitExec::new(collapsed, 0, Some(k))),
+            None => collapsed,
+        })
+    }
+
+    /// Plan one query evaluated whole against `columns` on every source.
+    ///
+    /// One column is the ordinary case. Several means the tree's leaves name
+    /// different fields and the predicate spans them — a MUST across columns is
+    /// an intersection, so it cannot be split into per-column arms the way a
+    /// multi-match can. Each source evaluates the whole tree instead: the base
+    /// and SSTable arms through the dataset scanner's own cross-column path,
+    /// the memtable arm by routing each leaf to that column's in-memory index.
+    #[instrument(
+        name = "lsm_fts_search_columns",
+        level = "info",
+        skip_all,
+        fields(columns = ?columns, limit)
+    )]
+    async fn plan_bound_search(
+        &self,
+        columns: &[String],
+        mut query: FullTextSearchQuery,
+        limit: Option<usize>,
+        projection: Option<&[String]>,
+    ) -> Result<(Arc<dyn ExecutionPlan>, DocumentGranularity)> {
         let sources = self.collector.collect()?;
         let requested = requested_query_document_granularity(&query.query)?;
+
+        // Resolve each column independently, then require the results to agree.
+        // The arm emits one schema per source, and `_doc_index` is present for
+        // the whole batch or not at all, so columns that resolved to different
+        // document units could not be merged.
+        let mut document_granularity: Option<DocumentGranularity> = None;
+        let mut index_params: HashMap<&str, InvertedIndexParams> =
+            HashMap::with_capacity(columns.len());
+        for column in columns {
+            let (granularity, params) = self
+                .resolve_column_index_contract(&sources, column, requested)
+                .await?;
+            match document_granularity {
+                None => document_granularity = Some(granularity),
+                Some(previous) if previous != granularity => {
+                    return Err(Error::not_supported(format!(
+                        "cross-column full-text search resolved {previous:?} document \
+                         granularity for an earlier column and {granularity:?} for \
+                         '{column}'; they must agree"
+                    )));
+                }
+                Some(_) => {}
+            }
+            if let Some(params) = params {
+                index_params.insert(column.as_str(), params);
+            }
+        }
+        let document_granularity = document_granularity.ok_or_else(|| {
+            Error::internal("full-text query names no column after the bound check".to_string())
+        })?;
+        // Same contract the committed cross-column scorer enforces
+        // (`validate_row_leaf_granularities`): an element hit carries a
+        // per-element coordinate, and the clauses meet on row identity.
+        if columns.len() > 1 && document_granularity.is_list_element() {
+            return Err(Error::not_supported(
+                "cross-column full-text search supports row documents only: element hits \
+                 carry a per-element coordinate the clauses cannot be joined on"
+                    .to_string(),
+            ));
+        }
+
+        let schema = lance_core::datatypes::Schema::try_from(self.base_schema.as_ref())?;
+        for column in columns {
+            resolve_fts_field(&schema, column, document_granularity)?;
+        }
+        set_query_document_granularity(&mut query.query, document_granularity);
+        // The dataset scanner runs AUTO as exact on the base and SSTable arms;
+        // do the same for the memtable arm.
+        apply_dataset_planner_auto_fuzziness_compatibility_gate(&mut query.query);
+        if sources.iter().any(|source| {
+            columns
+                .iter()
+                .any(|column| active_source_can_execute_fts(source, column, document_granularity))
+        }) {
+            validate_lsm_fts_query(&query)?;
+        }
+        let (target_schema, data_columns) =
+            self.fts_projection(projection, document_granularity)?;
+        let overfetch = self
+            .overfetch_factor
+            .map(super::validate_overfetch_factor)
+            .transpose()?;
+
+        // A physical generation field wins when the caller projects it. A
+        // field read only for a deferred filter is dropped before tagging.
+        let include_generation = self.with_memtable_gen
+            && target_schema
+                .column_with_name(MEMTABLE_GEN_COLUMN)
+                .is_none();
+        let tag = |plan: Arc<dyn ExecutionPlan>, generation| -> Arc<dyn ExecutionPlan> {
+            if include_generation {
+                Arc::new(MemtableGenTagExec::new(plan, generation))
+            } else {
+                plan
+            }
+        };
+        if sources.is_empty() {
+            let empty = self.empty_plan(&target_schema)?;
+            return Ok((tag(empty, LsmGeneration::BASE_TABLE), document_granularity));
+        }
+
+        // Per-source PK block sets for cross-generation dedup (NEWER(G) per
+        // shard; base = union of all gens). Query-type-agnostic — same call the
+        // vector planner makes. `Box::pin` keeps the future off
+        // `clippy::large_futures`.
+        let block_lists = Box::pin(compute_source_block_lists(
+            &sources,
+            self.session.as_ref(),
+            self.store_params.as_ref(),
+            self.sstable_cache.as_ref(),
+        ))
+        .await?;
+
+        // Source scans share one visibility snapshot. A refill reuses that
+        // source's scanner and memberships even if more writes arrive.
+        let built = futures::future::try_join_all(sources.iter().map(|source| {
+            let blocked = block_lists
+                .get(&(source.shard_id(), source.generation()))
+                .filter(|_| !self.pk_columns.is_empty())
+                .map(Vec::as_slice);
+            Box::pin(self.build_source_plan(
+                source,
+                columns,
+                &query,
+                limit,
+                blocked,
+                overfetch,
+                &data_columns,
+                &index_params,
+                &target_schema,
+            )) as futures::future::BoxFuture<'_, _>
+        }))
+        .await?;
+
+        let mut per_source_plans = Vec::with_capacity(sources.len());
+        for (source, plan) in sources.iter().zip(built) {
+            per_source_plans.push(tag(
+                project_to_canonical(plan, &target_schema)?,
+                source.generation(),
+            ));
+        }
+
+        // A single source is returned as is, without a union. Otherwise the
+        // downstream `SortPreservingMergeExec` already spawns one driver task per
+        // input partition (one per union arm) via `spawn_buffered`, so each arm's
+        // per-arm CPU (posting decode, BM25) runs on its own task without an
+        // extra repartition.
+        let merged = UnionExec::try_new(per_source_plans)?;
+
+        Ok((self.sort_by_score(merged, limit)?, document_granularity))
+    }
+
+    /// Resolve one column's document granularity across every source, plus the
+    /// analyzer/positional settings its persisted index was built with.
+    ///
+    /// The settings are part of the query contract — a phrase needs positions,
+    /// and a stemming or n-gram tokenizer changes which terms a document
+    /// produces — so the transient memtable arm rebuilds against them rather
+    /// than against defaults. Which one applies is only known once the
+    /// granularity is settled: row and list-element indexes may coexist on a
+    /// column with different settings.
+    async fn resolve_column_index_contract(
+        &self,
+        sources: &[LsmDataSource],
+        column: &str,
+        requested: Option<DocumentGranularity>,
+    ) -> Result<(DocumentGranularity, Option<InvertedIndexParams>)> {
         let mut available = Vec::new();
         let mut source_granularities = Vec::with_capacity(sources.len());
-        // The analyzer/positional contract each granularity's persisted index
-        // was built with. Which one applies is only known once the query's
-        // granularity is resolved below — row and list-element indexes may
-        // coexist on a column with different settings, so choosing early would
-        // rebuild the transient arm against the wrong one.
         let mut index_params: Vec<(DocumentGranularity, InvertedIndexParams)> = Vec::new();
-        for source in &sources {
+        for source in sources {
             let granularities = match source {
                 LsmDataSource::BaseTable { dataset } => {
                     if index_params.is_empty() {
@@ -502,17 +1098,52 @@ impl LsmFtsSearchPlanner {
                         self.warmer.as_ref(),
                     )
                     .await?;
-                    if index_params.is_empty() {
-                        index_params = indexed_fts_index_params(&dataset, column).await?;
+                    // The index is on this generation's own column, under the
+                    // name it had when the generation was frozen. A generation
+                    // frozen before the column existed has no index on it and
+                    // offers no granularity.
+                    let generation = GenerationRead::new(
+                        dataset.schema(),
+                        &self.identity_schema,
+                        &self.pk_columns,
+                        Vec::new(),
+                    );
+                    match generation.stored_fts_name(column) {
+                        None => Vec::new(),
+                        Some(stored_column) => {
+                            if index_params.is_empty() {
+                                index_params =
+                                    indexed_fts_index_params(&dataset, stored_column).await?;
+                            }
+                            indexed_fts_document_granularities(&dataset, stored_column)
+                                .await?
+                                .into_iter()
+                                .map(|(_, document_granularity)| document_granularity)
+                                .collect::<Vec<_>>()
+                        }
                     }
-                    indexed_fts_document_granularities(&dataset, column)
-                        .await?
-                        .into_iter()
-                        .map(|(_, document_granularity)| document_granularity)
-                        .collect::<Vec<_>>()
                 }
-                LsmDataSource::ActiveMemTable { index_store, .. } => {
-                    index_store.fts_document_granularities_by_column(column)
+                LsmDataSource::ActiveMemTable {
+                    index_store,
+                    schema,
+                    ..
+                } => {
+                    // A memtable created before a schema change indexes the
+                    // column under its old name, or not at all if it is newer.
+                    if memtable_matches_table(schema, &self.identity_schema) {
+                        index_store.fts_granularities_on(column)
+                    } else {
+                        let generation = GenerationRead::for_memtable(
+                            schema,
+                            &self.identity_schema,
+                            &self.pk_columns,
+                            Vec::new(),
+                        );
+                        match generation.stored_fts_name(column) {
+                            None => Vec::new(),
+                            Some(stored_column) => index_store.fts_granularities_on(stored_column),
+                        }
+                    }
                 }
             };
             available.extend(granularities.iter().copied());
@@ -525,130 +1156,27 @@ impl LsmFtsSearchPlanner {
             document_granularity,
             &source_granularities,
         )?;
-        // Now that the granularity is settled, take the settings of the index
-        // the query actually selects — `load_segments` picks the persisted index
-        // the same way.
-        let index_params = index_params
+        // `load_segments` picks the persisted index the same way.
+        let params = index_params
             .into_iter()
             .find(|(granularity, _)| *granularity == document_granularity)
             .map(|(_, params)| params);
-        let schema = lance_core::datatypes::Schema::try_from(self.base_schema.as_ref())?;
-        resolve_fts_field(&schema, column, document_granularity)?;
-        set_query_document_granularity(&mut query.query, document_granularity);
-        if sources
-            .iter()
-            .any(|source| active_source_can_execute_fts(source, column, document_granularity))
-        {
-            validate_lsm_fts_query(&query)?;
-        }
-        let allowed_system_columns: &[&str] = if document_granularity.is_list_element() {
-            &[SCORE_COLUMN, DOC_INDEX_COL]
-        } else {
-            &[SCORE_COLUMN]
-        };
-        validate_projection_names(projection, &self.base_schema, allowed_system_columns)?;
-        let target_schema = self.canonical_fts_schema(projection, document_granularity);
-        let overfetch = super::validate_overfetch_factor(self.overfetch_factor)?;
+        Ok((document_granularity, params))
+    }
 
-        if sources.is_empty() {
-            return self.empty_plan(&target_schema);
-        }
-
-        // Per-source PK block sets for cross-generation dedup (NEWER(G) per
-        // shard; base = union of all gens). Query-type-agnostic — same call the
-        // vector planner makes. `Box::pin` keeps the future off
-        // `clippy::large_futures`.
-        let block_lists = Box::pin(compute_source_block_lists(
-            &sources,
-            self.session.as_ref(),
-            self.store_params.as_ref(),
-            self.sstable_cache.as_ref(),
-        ))
-        .await?;
-
-        // Stage the per-source over-fetch decisions, then build every source
-        // plan concurrently — the builds are independent and a sequential loop
-        // was the dominant serial planning cost at multiple generations.
-        let arm_inputs: Vec<_> = sources
-            .iter()
-            .map(|source| {
-                let is_active = matches!(source, LsmDataSource::ActiveMemTable { .. });
-                let blocked = block_lists.get(&(source.shard_id(), source.generation()));
-                let active_needs_uncapped_recency = match source {
-                    LsmDataSource::ActiveMemTable { index_store, .. }
-                        if !self.pk_columns.is_empty() =>
-                    {
-                        !index_store.has_pk_index() || index_store.pk_has_overrides()
-                    }
-                    _ => false,
-                };
-                // Active PK arms only need to stay uncapped when recency
-                // filtering may drop hits. Append-only PK memtables can safely
-                // pass the limit through and let FtsIndexExec use WAND/top-k.
-                // Blocked non-active sources use heuristic over-fetch because
-                // their newer generation membership may also drop candidates.
-                let fetch_limit = if active_needs_uncapped_recency {
-                    None
-                } else if blocked.is_some() && !self.pk_columns.is_empty() {
-                    limit.map(|limit| ((limit as f64) * overfetch).ceil() as usize)
-                } else {
-                    limit
-                };
-                (source, is_active, blocked, fetch_limit)
-            })
-            .collect();
-        let built =
-            futures::future::try_join_all(arm_inputs.iter().map(|(source, _, _, fetch_limit)| {
-                Box::pin(self.build_source_plan(
-                    source,
-                    column,
-                    &query,
-                    *fetch_limit,
-                    projection,
-                    index_params.as_ref(),
-                ))
-            }))
-            .await?;
-
-        let mut per_source_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(sources.len());
-        for ((_, _, blocked, _), plan) in arm_inputs.iter().zip(built) {
-            let blocked = *blocked;
-            // Dedup, mirroring LsmVectorSearchPlanner:
-            //  * each memtable: `FtsIndexExec` drops superseded PK versions
-            //    within that memtable before the query limit whenever PK
-            //    columns are present.
-            //  * any source with a block-list: drop rows superseded by a newer
-            //    generation, including frozen in-memory memtables.
-            let deduped = if let Some(set) = blocked
-                && !self.pk_columns.is_empty()
-            {
-                Arc::new(PkBlockFilterExec::new(
-                    plan,
-                    self.pk_columns.clone(),
-                    set.clone(),
-                    limit.unwrap_or(usize::MAX),
-                )) as Arc<dyn ExecutionPlan>
-            } else {
-                plan
-            };
-
-            // Normalize to the canonical FTS schema before merging sources.
-            let normalized = project_to_canonical(deduped, &target_schema)?;
-            per_source_plans.push(normalized);
-        }
-
-        // Single source: skip Union and the merge.
-        let merged: Arc<dyn ExecutionPlan> = if per_source_plans.len() == 1 {
-            per_source_plans.into_iter().next().unwrap()
-        } else {
-            #[allow(deprecated)]
-            // The downstream `SortPreservingMergeExec` already spawns one driver
-            // task per input partition (one per union arm) via `spawn_buffered`,
-            // so each arm's per-arm CPU (posting decode, BM25) runs on its own
-            // task without an extra repartition.
-            Arc::new(UnionExec::new(per_source_plans))
-        };
-
+    /// Order a merged FTS result by `_score` descending, capped at `limit`.
+    ///
+    /// Per-partition sort with `fetch=k` so each upstream partition can
+    /// early-terminate at k; the preserving merge then does a K-way heap merge
+    /// also capped at k. Same pattern as `LsmVectorSearchPlanner`.
+    ///
+    /// A zero limit returns a schema-preserving empty plan instead: a zero
+    /// fetch reaches DataFusion's `TopK` heap, which asserts `k > 0`.
+    fn sort_by_score(
+        &self,
+        merged: Arc<dyn ExecutionPlan>,
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let score_idx = merged.schema().index_of(SCORE_COLUMN).map_err(|_| {
             Error::internal(format!(
                 "{SCORE_COLUMN} missing from canonical FTS schema after merge"
@@ -666,37 +1194,56 @@ impl LsmFtsSearchPlanner {
             Error::internal("Failed to build LexOrdering for FTS _score sort".to_string())
         })?;
 
-        // Per-partition sort with `fetch=k` so each upstream partition
-        // can early-terminate at k; the preserving merge then does a
-        // K-way heap merge also capped at k. Same pattern as
-        // LsmVectorSearchPlanner.
+        if limit == Some(0) {
+            return zero_candidate_plan(merged, lex_ordering);
+        }
+
         let per_partition_sorted: Arc<dyn ExecutionPlan> = Arc::new(
             SortExec::new(lex_ordering.clone(), merged)
                 .with_preserve_partitioning(true)
                 .with_fetch(limit),
         );
-        let merged_sorted: Arc<dyn ExecutionPlan> = Arc::new(
+        Ok(Arc::new(
             SortPreservingMergeExec::new(lex_ordering, per_partition_sorted).with_fetch(limit),
-        );
-
-        Ok(merged_sorted)
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn build_source_plan(
         &self,
         source: &LsmDataSource,
-        column: &str,
+        columns: &[String],
         query: &FullTextSearchQuery,
         limit: Option<usize>,
-        projection: Option<&[String]>,
-        index_params: Option<&InvertedIndexParams>,
+        blocked: Option<&[GenMembership]>,
+        overfetch: Option<f64>,
+        data_columns: &[String],
+        index_params: &HashMap<&str, InvertedIndexParams>,
+        // What every arm is normalized to, so an arm with nothing to offer can
+        // stand in for itself.
+        target_schema: &SchemaRef,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        match source {
+        // One column: bind every leaf to it, which is what lets a tree built
+        // from bare terms reach the right field. Several: the leaves already
+        // carry their bindings and rebinding would collapse the query onto one
+        // column, so the dataset scanner gets the tree untouched.
+        let bind = |query: &FullTextSearchQuery| match columns {
+            [column] => query.clone().with_column(column.clone()),
+            _ => Ok(query.clone()),
+        };
+        let document_granularity = query_document_granularity(query)?;
+        let (scanner, bound_query, reconciliation) = match source {
             LsmDataSource::BaseTable { dataset } => {
                 let mut scanner = dataset.scan();
-                let cols = self.fts_scanner_projection(projection);
-                scanner.project(&cols.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
+                // Resolve against the *source* schema so a nested path narrows the
+                // struct rather than flattening it; expressions cannot express a
+                // partial nested projection, only a schema can.
+                scanner.project_with_schema(&dataset.schema().project(data_columns)?)?;
+                // An address in any other source belongs to a different dataset.
+                // Those arms leave it absent for the canonical typed NULL.
+                if target_schema.column_with_name(ROW_ADDR).is_some() {
+                    scanner.with_row_address();
+                }
                 if let Some(ref filter) = self.filter {
                     // `prefilter(true)` is required: without it the scanner
                     // post-filters the unfiltered BM25 top-k, dropping matching
@@ -704,14 +1251,11 @@ impl LsmFtsSearchPlanner {
                     scanner.filter_expr(filter.clone());
                     scanner.prefilter(true);
                 }
-                let mut bound_query = query.clone().with_column(column.to_string())?;
-                if let Some(limit) = limit {
-                    bound_query = bound_query.limit(Some(limit as i64));
-                } else {
-                    bound_query = bound_query.limit(None);
-                }
-                scanner.full_text_search(bound_query)?;
-                scanner.create_plan().await
+                (
+                    SourceScanner::Dataset(Box::new(scanner)),
+                    bind(query)?,
+                    None,
+                )
             }
             LsmDataSource::SsTable { path, .. } => {
                 let dataset = open_sstable(
@@ -723,119 +1267,257 @@ impl LsmFtsSearchPlanner {
                 )
                 .await?;
                 let mut scanner = dataset.scan();
-                let cols = self.fts_scanner_projection(projection);
-                scanner.project(&cols.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
-                if let Some(ref filter) = self.filter {
+                // Asked of this generation under its own names: a rename moved
+                // the table's name while the file still holds the old one.
+                let mut generation = GenerationRead::new(
+                    dataset.schema(),
+                    &self.identity_schema,
+                    &self.pk_columns,
+                    data_columns.to_vec(),
+                );
+                // A rename moves the table's name while the file still holds
+                // the old one; a column added since is absent.
+                let Some(narrowed) = narrow_to_source(query, |column| {
+                    generation.stored_fts_name(column).map(str::to_string)
+                })?
+                else {
+                    return self.empty_plan(target_schema);
+                };
+                // A predicate this generation cannot answer as written runs
+                // above the reconciliation, where the columns it names exist.
+                let (stored_filter, above) = generation.split_fts_filter(
+                    self.filter.as_ref(),
+                    computed_columns(document_granularity),
+                )?;
+                // Resolve against the *source* schema so a nested path narrows the
+                // struct rather than flattening it; expressions cannot express a
+                // partial nested projection, only a schema can.
+                scanner.project_with_schema(
+                    &dataset.schema().project(&generation.stored_projection())?,
+                )?;
+                if let Some(ref stored) = stored_filter {
                     // See the base arm: `prefilter(true)` makes this a true
                     // prefilter rather than a lossy post-filter on the BM25 top-k.
-                    scanner.filter_expr(filter.clone());
+                    scanner.filter_expr(stored.clone());
                     scanner.prefilter(true);
                 }
-                let mut bound_query = query.clone().with_column(column.to_string())?;
-                if let Some(limit) = limit {
-                    bound_query = bound_query.limit(Some(limit as i64));
-                } else {
-                    bound_query = bound_query.limit(None);
-                }
-                scanner.full_text_search(bound_query)?;
-                scanner.create_plan().await
+                (
+                    SourceScanner::Dataset(Box::new(scanner)),
+                    narrowed.query,
+                    Some((generation, above)),
+                )
             }
             LsmDataSource::ActiveMemTable {
                 batch_store,
                 index_store,
                 schema,
+                visible_batch_count,
                 ..
             } => {
-                let document_granularity = query_document_granularity(query)?;
+                // `Some` only for a memtable created before a schema change.
+                let generation =
+                    (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
+                        GenerationRead::for_memtable(
+                            schema,
+                            &self.identity_schema,
+                            &self.pk_columns,
+                            data_columns.to_vec(),
+                        )
+                    });
+                let Some(narrowed) = narrow_to_source(query, |column| match &generation {
+                    None => Some(column.to_string()),
+                    Some(generation) => generation.stored_fts_name(column).map(str::to_string),
+                })?
+                else {
+                    return self.empty_plan(target_schema);
+                };
+                let query = &narrowed.query;
+                let stored_columns = narrowed.stored_columns.as_slice();
+                let stored_names: Vec<String> = stored_columns
+                    .iter()
+                    .map(|(_, stored)| stored.clone())
+                    .collect();
+                let pk_columns = match &generation {
+                    None => self.pk_columns.clone(),
+                    Some(generation) => generation.stored_pk_columns()?,
+                };
+                // The persisted index's settings are keyed by the table's names.
+                let stored_index_params: HashMap<&str, InvertedIndexParams> = stored_columns
+                    .iter()
+                    .filter_map(|(asked, stored)| {
+                        index_params
+                            .get(asked.as_str())
+                            .map(|params| (stored.as_str(), params.clone()))
+                    })
+                    .collect();
+
                 // A column outside the write spec's maintained set has no
                 // in-memory inverted index, so the memtable cannot be searched
                 // through `index_store`. Build one over the visible prefix for
                 // this query rather than contributing nothing: an empty arm is a
                 // silently short answer, since those rows are present and do
                 // match. `None` means there is nothing to index.
-                let index_store =
-                    if active_source_can_execute_fts(source, column, document_granularity) {
-                        index_store.clone()
-                    } else {
-                        match transient_fts_index_store(
-                            batch_store,
-                            index_store,
-                            schema,
-                            column,
-                            document_granularity,
-                            &self.pk_columns,
-                            index_params,
-                        )? {
-                            Some(store) => store,
-                            None => {
-                                return self.empty_plan(
-                                    &self.canonical_fts_schema(projection, document_granularity),
-                                );
-                            }
+                //
+                // One missing column sends every queried column through the
+                // transient store: the arm routes leaves to indexes from a
+                // single store, and re-indexing a maintained column costs one
+                // tokenize pass over a memtable that is already paying for the
+                // missing one.
+                let index_store = if active_source_answers_fts(source, query) {
+                    index_store.clone()
+                } else {
+                    match transient_fts_index_store(
+                        batch_store,
+                        *visible_batch_count,
+                        schema,
+                        &stored_names,
+                        document_granularity,
+                        &pk_columns,
+                        &stored_index_params,
+                    )? {
+                        Some(store) => store,
+                        None => {
+                            return self.empty_plan(target_schema);
                         }
-                    };
+                    }
+                };
                 validate_lsm_fts_query(query)?;
-                let mut scanner =
-                    MemTableScanner::new(batch_store.clone(), index_store, schema.clone());
-                let cols = self.fts_scanner_projection(projection);
-                scanner.project(&cols.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
-                if let Some(ref filter) = self.filter {
-                    // Honored inside `plan_fts_search`: the materialized hits are
-                    // masked by the predicate before projection.
-                    scanner.filter_expr(filter.clone());
-                }
+                // Read the same batches the block lists cover, so every row this arm
+                // returns has its older copies blocked.
+                let mut scanner = MemTableScanner::new_at_readable_count(
+                    batch_store.clone(),
+                    index_store,
+                    schema.clone(),
+                    *visible_batch_count,
+                );
                 // The append-only inverted index keeps an updated row's old
                 // postings live, so the memtable FTS exec needs PK columns to
                 // drop stale hits before it applies the query limit.
-                if !self.pk_columns.is_empty() {
-                    scanner.with_pk_columns(self.pk_columns.clone());
+                if !pk_columns.is_empty() {
+                    scanner.with_pk_columns(pk_columns);
                 }
-                // `MemTableScanner::full_text_search` now takes a structured
-                // `FullTextSearchQuery` (match/phrase); it rejects compound
-                // shapes the MemTable path can't model.
-                let mut bound_query = query.clone().with_column(column.to_string())?;
-                if let Some(limit) = limit {
-                    bound_query = bound_query.limit(Some(limit as i64));
+
+                let (bound_query, reconciliation) = if let Some(mut generation) = generation {
+                    let (stored_filter, above) = generation.split_fts_filter(
+                        self.filter.as_ref(),
+                        computed_columns(document_granularity),
+                    )?;
+                    scanner.project(&generation.stored_projection())?;
+                    if let Some(stored) = stored_filter {
+                        scanner.filter_expr(stored);
+                    }
+                    (narrowed.query, Some((generation, above)))
                 } else {
-                    bound_query = bound_query.limit(None);
-                }
-                scanner.full_text_search(bound_query)?;
-                scanner.create_plan().await
+                    scanner.project(data_columns)?;
+                    if let Some(ref filter) = self.filter {
+                        scanner.filter_expr(filter.clone());
+                    }
+                    (bind(query)?, None)
+                };
+                (
+                    SourceScanner::MemTable(Box::new(scanner)),
+                    bound_query,
+                    reconciliation,
+                )
             }
-        }
-    }
-
-    /// Columns to pass to the underlying scanner: user projection minus
-    /// system / `_score`, with PK columns appended.
-    fn fts_scanner_projection(&self, user_projection: Option<&[String]>) -> Vec<String> {
-        let mut cols: Vec<String> = if let Some(p) = user_projection {
-            p.iter()
-                .filter(|c| !is_system_column(c) && c.as_str() != SCORE_COLUMN)
-                .cloned()
-                .collect()
-        } else {
-            self.base_schema
-                .fields()
-                .iter()
-                .map(|f| f.name().clone())
-                .collect()
         };
-        for pk in &self.pk_columns {
-            if !cols.contains(pk) {
-                cols.push(pk.clone());
+
+        let needs_refill = blocked.is_some() && overfetch.is_none();
+        let can_bound = match source {
+            LsmDataSource::ActiveMemTable {
+                index_store,
+                batch_store,
+                visible_batch_count,
+                ..
+            } => {
+                // Keep exact cross-generation blocking on the single-pass
+                // path for filters, multi-column queries, or a suffix
+                // already known to be outside the requested prefix.
+                let can_prune = self.filter.is_none()
+                    && columns.len() == 1
+                    && batch_store.len() <= *visible_batch_count;
+                (self.pk_columns.is_empty()
+                    || (index_store.has_pk_index() && !index_store.pk_has_overrides()))
+                    && (!needs_refill || can_prune)
             }
+            _ => true,
+        };
+        let deferred_filter = matches!(&reconciliation, Some((_, Some(_))));
+        let fetch = limit.filter(|&k| k == 0 || (can_bound && !deferred_filter));
+        let budget = match (blocked, overfetch) {
+            (Some(_), Some(factor)) => fetch.map(|k| ((k as f64) * factor).ceil() as usize),
+            _ => fetch,
+        };
+        let search = SourceSearch {
+            scanner,
+            query: bound_query,
+            reconciliation,
+        };
+        let first = Box::pin(search.plan(budget)).await?;
+        let Some(blocked) = blocked else {
+            return Ok(first);
+        };
+        if let Some(k) = fetch.filter(|&k| k > 0 && overfetch.is_none()) {
+            return Ok(Arc::new(FtsRefillExec::new(
+                first,
+                search,
+                k,
+                self.pk_columns.clone(),
+                blocked.to_vec(),
+            )));
         }
-        cols
+        Ok(Arc::new(PkBlockFilterExec::new(
+            first,
+            self.pk_columns.clone(),
+            blocked.to_vec(),
+            fetch.unwrap_or(0),
+        )))
     }
 
-    /// Canonical FTS output: user-projected cols + PK + `_score`.
-    fn canonical_fts_schema(
+    /// The merged output schema and the physical columns each source must read.
+    ///
+    /// Data columns resolve through [`resolve_data_fields`], the same
+    /// nested-path resolver [`canonical_output_schema`] uses, so `meta.a`
+    /// contributes `meta: Struct<a>` and sibling leaves collapse into one
+    /// field at the parent's first-mentioned position. The FTS-specific
+    /// columns (`_score`, `_doc_index`) are appended around it.
+    ///
+    /// [`canonical_output_schema`]: super::projection::canonical_output_schema
+    fn fts_projection(
         &self,
         user_projection: Option<&[String]>,
         document_granularity: DocumentGranularity,
-    ) -> SchemaRef {
-        let mut ordered: Vec<String> = if let Some(p) = user_projection {
-            p.to_vec()
+    ) -> Result<(SchemaRef, Vec<String>)> {
+        let computed_columns = computed_columns(document_granularity);
+        if let Some(pk) = self
+            .pk_columns
+            .iter()
+            .find(|pk| computed_columns.contains(&pk.as_str()))
+        {
+            return Err(Error::invalid_input(format!(
+                "full-text search cannot return both the primary key and a computed column named {pk}"
+            )));
+        }
+        let mut ordered: Vec<String> = if let Some(projection) = user_projection {
+            let mut names = Vec::with_capacity(projection.len());
+            for path in projection {
+                let parts = parse_field_path(path)?;
+                let root = &parts[0];
+                if computed_columns.contains(&root.as_str()) || is_system_column(root) {
+                    if parts.len() > 1 {
+                        return Err(Error::invalid_input(format!(
+                            "cannot project {path} within full-text search output column {root}"
+                        )));
+                    }
+                    if !names.contains(root) {
+                        names.push(root.clone());
+                    }
+                } else {
+                    names.push(path.clone());
+                }
+            }
+            validate_projection_names(Some(&names), &self.base_schema, computed_columns)?;
+            names
         } else {
             self.base_schema
                 .fields()
@@ -854,24 +1536,36 @@ impl LsmFtsSearchPlanner {
         if !ordered.iter().any(|c| c == SCORE_COLUMN) {
             ordered.push(SCORE_COLUMN.to_string());
         }
-        let fields: Vec<Arc<Field>> = ordered
+
+        if self.with_row_address && !ordered.iter().any(|name| name == ROW_ADDR) {
+            ordered.push(ROW_ADDR.to_owned());
+        }
+        let data_names: Vec<String> = ordered
             .iter()
-            .filter_map(|name| {
-                if name == SCORE_COLUMN {
-                    Some(Arc::new(Field::new(SCORE_COLUMN, DataType::Float32, true)))
-                } else if name == DOC_INDEX_COL {
-                    Some(Arc::new(DOC_INDEX_FIELD.clone()))
-                } else if is_system_column(name) {
-                    Some(Arc::new(Field::new(name.clone(), DataType::UInt64, true)))
-                } else {
-                    self.base_schema
-                        .field_with_name(name)
-                        .ok()
-                        .map(|f| Arc::new(f.clone()))
-                }
-            })
+            .filter(|name| !computed_columns.contains(&name.as_str()) && !is_system_column(name))
+            .cloned()
             .collect();
-        Arc::new(Schema::new(fields))
+        let mut by_name: HashMap<String, Arc<Field>> =
+            resolve_data_fields(&data_names, &self.base_schema)?
+                .into_iter()
+                .map(|f| (f.name().clone(), f))
+                .collect();
+
+        let mut fields: Vec<Arc<Field>> = Vec::with_capacity(ordered.len());
+        for name in &ordered {
+            if name == SCORE_COLUMN {
+                fields.push(Arc::new(Field::new(SCORE_COLUMN, DataType::Float32, true)));
+            } else if document_granularity.is_list_element() && name == DOC_INDEX_COL {
+                fields.push(Arc::new(DOC_INDEX_FIELD.clone()));
+            } else if is_system_column(name) {
+                fields.push(Arc::new(Field::new(name.clone(), DataType::UInt64, true)));
+            } else if let Some(field) = by_name.remove(&top_level_of(name)?) {
+                // `remove` is what collapses a second mention of the same
+                // parent (`meta.a` then `meta.c`) into the single merged field.
+                fields.push(field);
+            }
+        }
+        Ok((Arc::new(Schema::new(fields)), data_names))
     }
 
     fn empty_plan(&self, schema: &SchemaRef) -> Result<Arc<dyn ExecutionPlan>> {
@@ -883,17 +1577,19 @@ impl LsmFtsSearchPlanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::mem_wal::index::IndexStore;
+    use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
     use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
-    use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
     use crate::dataset::{Dataset, WriteParams};
     use arrow_array::builder::{ListBuilder, StringBuilder};
+    use arrow_array::cast::AsArray;
     use arrow_array::{
-        Array, BooleanArray, Int32Array, ListArray, RecordBatch, RecordBatchIterator, StringArray,
-        UInt32Array,
+        Array, BooleanArray, Float32Array, Int32Array, ListArray, RecordBatch, RecordBatchIterator,
+        StringArray, UInt32Array,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
-    use lance_index::scalar::inverted::query::MatchQuery;
+    use lance_index::scalar::inverted::query::{MatchQuery, Occur, Operator};
     use std::collections::HashMap;
 
     fn fts_schema() -> Arc<ArrowSchema> {
@@ -907,6 +1603,39 @@ mod tests {
             id_field,
             Field::new("text", DataType::Utf8, true),
         ]))
+    }
+
+    /// Two independently searchable text columns, for cross-column queries.
+    fn two_column_fts_schema() -> Arc<ArrowSchema> {
+        let mut id_meta = HashMap::new();
+        id_meta.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        let id_field = Field::new("id", DataType::Int32, false).with_metadata(id_meta);
+        Arc::new(ArrowSchema::new(vec![
+            id_field,
+            Field::new("title", DataType::Utf8, true),
+            Field::new("body", DataType::Utf8, true),
+        ]))
+    }
+
+    fn make_two_column_batch(schema: &ArrowSchema, rows: &[(i32, &str, &str)]) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(Int32Array::from(
+                    rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(_, t, _)| *t).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(_, _, b)| *b).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
     }
 
     fn fts_tombstone_schema() -> Arc<ArrowSchema> {
@@ -967,6 +1696,184 @@ mod tests {
         dataset
     }
 
+    /// `fts_schema` plus `meta: Struct<a: Int64, b: Utf8>`.
+    fn nested_fts_schema() -> Arc<ArrowSchema> {
+        let mut id_meta = HashMap::new();
+        id_meta.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(id_meta),
+            Field::new("text", DataType::Utf8, true),
+            Field::new("meta", DataType::Struct(nested_meta_fields()), true),
+        ]))
+    }
+
+    fn nested_meta_fields() -> arrow_schema::Fields {
+        arrow_schema::Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ])
+    }
+
+    /// The children `meta` carries in `schema`, in order.
+    fn meta_children(schema: &ArrowSchema) -> Vec<String> {
+        let DataType::Struct(fields) = schema
+            .field_with_name("meta")
+            .expect("meta survived canonicalization")
+            .data_type()
+            .clone()
+        else {
+            panic!("meta is not a struct");
+        };
+        fields.iter().map(|f| f.name().clone()).collect()
+    }
+
+    /// The FTS planner builds its own canonical target, so it needs the same
+    /// nested-path resolver as every other arm. A flat `field_with_name`
+    /// lookup misses `meta.a` entirely and `project_to_canonical` then drops
+    /// the column from every source — a silent truncation, since
+    /// `validate_projection_names` accepts the name.
+    #[tokio::test]
+    async fn nested_projection_survives_fts_canonicalization() {
+        let schema = nested_fts_schema();
+        let meta = arrow_array::StructArray::new(
+            nested_meta_fields(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![10i64, 20])) as Arc<dyn Array>,
+                Arc::new(StringArray::from(vec!["b_1", "b_2"])) as Arc<dyn Array>,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["lance rocks", "unrelated"])),
+                Arc::new(meta),
+            ],
+        )
+        .unwrap();
+
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
+        batch_store.append(batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&batch, 0, Some(0))
+            .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: Arc::new(indexes),
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+
+        let projection = vec!["meta.a".to_string()];
+        let plan = planner
+            .plan_search(
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+                Some(10),
+                Some(&projection),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(meta_children(&plan.schema()), vec!["a"]);
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, ctx.task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 1, "only id=1 contains 'lance'");
+        let hit = batches.iter().find(|b| b.num_rows() > 0).unwrap();
+        assert_eq!(meta_children(hit.schema_ref()), vec!["a"]);
+        assert_eq!(
+            hit.column_by_name("meta")
+                .unwrap()
+                .as_struct()
+                .column_by_name("a")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap()
+                .value(0),
+            10
+        );
+
+        let zero_plan = planner
+            .plan_search(
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap()
+                    .limit(Some(0)),
+                Some(0),
+                Some(&projection),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_children(&zero_plan.schema()), vec!["a"]);
+        assert!(zero_plan.schema().column_with_name(SCORE_COLUMN).is_some());
+        let zero_schema = zero_plan.schema();
+        let batches: Vec<RecordBatch> = zero_plan
+            .execute(0, ctx.task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            0
+        );
+        for batch in &batches {
+            assert_eq!(batch.schema(), zero_schema);
+        }
+    }
+
+    /// The no-source arm builds the same canonical target, so an empty result
+    /// still reports the narrowed struct rather than dropping it.
+    #[tokio::test]
+    async fn empty_fts_plan_preserves_nested_projection() {
+        let schema = nested_fts_schema();
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![]);
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+
+        let projection = vec!["meta.a".to_string()];
+        let plan = planner
+            .plan_search(
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+                Some(1),
+                Some(&projection),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(meta_children(&plan.schema()), vec!["a"]);
+    }
+
     #[tokio::test]
     async fn rejects_missing_projection_column() {
         let schema = fts_schema();
@@ -978,8 +1885,9 @@ mod tests {
         let projection = vec!["missing".to_string()];
         let err = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(1),
                 Some(&projection),
             )
@@ -1060,7 +1968,11 @@ mod tests {
         ));
 
         let error = planner
-            .plan_search("text", query, Some(1), None)
+            .plan_search(
+                query.with_column("text".to_string()).unwrap(),
+                Some(1),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("has no List layer"), "{error}");
@@ -1133,10 +2045,11 @@ mod tests {
         let projection = vec!["id".to_string()];
         let plan = planner
             .plan_search(
-                "tags",
                 FullTextSearchQuery::new_query(IndexFtsQuery::Match(MatchQuery::new(
                     "beta".to_string(),
-                ))),
+                )))
+                .with_column("tags".to_string())
+                .unwrap(),
                 Some(10),
                 Some(&projection),
             )
@@ -1261,13 +2174,14 @@ mod tests {
             },
         );
         let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
-        let projection = vec!["id".to_string()];
+        let projection = vec!["id".to_string(), DOC_INDEX_COL.to_string()];
         let plan = planner
             .plan_search(
-                "tags",
                 FullTextSearchQuery::new_query(IndexFtsQuery::Match(MatchQuery::new(
                     "beta".to_string(),
-                ))),
+                )))
+                .with_column("tags".to_string())
+                .unwrap(),
                 Some(10),
                 Some(&projection),
             )
@@ -1371,8 +2285,9 @@ mod tests {
         let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(10),
                 None,
             )
@@ -1479,8 +2394,9 @@ mod tests {
             .with_filter(Some(col("id").gt_eq(lit(2i32))));
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(10),
                 None,
             )
@@ -1510,6 +2426,119 @@ mod tests {
             "prefilter must keep only id>=2 across base (id=2) and active (id=3), \
             dropping base id=1 and active id=0; got {ids:?}"
         );
+    }
+
+    /// A predicate over several columns, one renamed since the generation was
+    /// written, searches each column under the name the generation stores it.
+    #[tokio::test]
+    async fn a_cross_column_predicate_over_a_renamed_generation_searches_each_column() {
+        use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
+        use crate::index::DatasetIndexExt;
+        use lance_core::datatypes::LANCE_FIELD_ID_KEY;
+        use lance_index::IndexType;
+        use lance_index::scalar::inverted::query::{
+            BooleanQuery, MatchQuery, MultiMatchQuery, Occur, PhraseQuery,
+        };
+        use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
+
+        let stored_schema = two_column_fts_schema();
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let shard_id = uuid::Uuid::new_v4();
+
+        // The generation holds `title` and `body`, indexed under those names.
+        let gen1_uri = format!("{}/_mem_wal/{}/gen_1", base_uri, shard_id);
+        let mut gen1 = write_dataset(
+            &gen1_uri,
+            vec![make_two_column_batch(
+                &stored_schema,
+                &[(1, "alpha", "beta")],
+            )],
+        )
+        .await;
+        for column in ["title", "body"] {
+            gen1.create_index(
+                &[column],
+                IndexType::Inverted,
+                Some(format!("{column}_fts")),
+                &InvertedIndexParams::default().with_position(true),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+
+        // The table has since renamed `title` to `heading`. The id stays, which
+        // is what lets the generation be recognised as holding the same column.
+        let stamp = |name: &str, id: i32, nullable: bool| {
+            Field::new(name, DataType::Utf8, nullable).with_metadata(HashMap::from([(
+                LANCE_FIELD_ID_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let mut pk_meta = HashMap::from([(LANCE_FIELD_ID_KEY.to_string(), "0".to_string())]);
+        pk_meta.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        let table_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(pk_meta),
+            stamp("heading", 1, true),
+            stamp("body", 2, true),
+        ]));
+
+        let snapshot = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        let collector =
+            LsmDataSourceCollector::without_base_table(base_uri.clone(), vec![snapshot]);
+        let planner =
+            LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], table_schema.clone())
+                .with_identity_schema(Arc::clone(&table_schema));
+
+        // One predicate over both fields, under the names the table uses now.
+        let query = |in_heading: &str, in_body: &str| {
+            FullTextSearchQuery::new_query(IndexFtsQuery::Boolean(BooleanQuery::new(vec![
+                (
+                    Occur::Must,
+                    MatchQuery::new(in_heading.to_string())
+                        .with_column(Some("heading".to_string()))
+                        .into(),
+                ),
+                (
+                    Occur::Must,
+                    MatchQuery::new(in_body.to_string())
+                        .with_column(Some("body".to_string()))
+                        .into(),
+                ),
+            ])))
+        };
+
+        // `heading` is the generation's `title`, so the row matches.
+        assert_eq!(
+            search_ids(&planner, query("alpha", "beta").query).await,
+            vec![1]
+        );
+        // And not its `body`: `beta` is in `body` only.
+        assert!(
+            search_ids(&planner, query("beta", "beta").query)
+                .await
+                .is_empty()
+        );
+        // The same holds for a phrase, and for one text over both columns
+        // inside a predicate (a top-level one is split per column first).
+        let phrase = PhraseQuery::new("alpha".to_string()).with_column(Some("heading".to_string()));
+        assert_eq!(search_ids(&planner, phrase.into()).await, vec![1]);
+        let both = |text: &str| {
+            IndexFtsQuery::Boolean(BooleanQuery::new(vec![(
+                Occur::Must,
+                MultiMatchQuery::try_new(text.to_string(), vec!["heading".into(), "body".into()])
+                    .unwrap()
+                    .into(),
+            )]))
+        };
+        assert_eq!(search_ids(&planner, both("alpha")).await, vec![1]);
+        assert_eq!(search_ids(&planner, both("beta")).await, vec![1]);
     }
 
     /// The SSTable arm must apply the filter as a true FTS prefilter, and that
@@ -1578,8 +2607,9 @@ mod tests {
             .with_overfetch_factor(2.0);
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(1),
                 None,
             )
@@ -1609,8 +2639,17 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::unrelated_append(&[9], Some(1), 1)]
+    #[case::one_stale(&[1], Some(2), 3)]
+    #[case::two_stale(&[1, 2], Some(3), 7)]
+    #[case::all_stale(&[1, 2, 3, 4], None, 11)]
     #[tokio::test]
-    async fn active_tombstone_masks_base_fts_hit() {
+    async fn bounded_base_fts_refills_after_shadowed_hits(
+        #[case] newer_ids: &[i32],
+        #[case] expected: Option<i32>,
+        #[case] candidates: usize,
+    ) {
         use crate::index::DatasetIndexExt;
         use lance_index::IndexType;
         use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
@@ -1620,11 +2659,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
 
-        let mut base = write_dataset(
+        let base_rows = make_batch(
+            &base_schema,
+            &[1, 2, 3, 4],
+            &[
+                "lance lance lance lance",
+                "lance lance lance x",
+                "lance lance x x",
+                "lance x x x",
+            ],
+        );
+        let mut base = Dataset::write(
+            RecordBatchIterator::new([Ok(base_rows)], base_schema.clone()),
             &base_uri,
-            vec![make_batch(&base_schema, &[1, 2], &["lance lance", "lance"])],
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
         )
-        .await;
+        .await
+        .unwrap();
+        assert_eq!(base.get_fragments().len(), 2);
         base.create_index(
             &["text"],
             IndexType::Inverted,
@@ -1635,14 +2690,24 @@ mod tests {
         .await
         .unwrap();
 
-        let active_tombstone = make_tombstone_batch(&mem_schema, &[(1, None, true)]);
+        let updates: Vec<_> = newer_ids
+            .iter()
+            .map(|&id| {
+                if id == 9 {
+                    (id, Some("other"), false)
+                } else {
+                    (id, None, true)
+                }
+            })
+            .collect();
+        let newer = make_tombstone_batch(&mem_schema, &updates);
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
         index_store.enable_pk_index(&[("id".to_string(), 0)]);
         index_store.add_fts("text_fts".to_string(), 1, "text".to_string());
-        let (_, row_offset, batch_position) = batch_store.append(active_tombstone.clone()).unwrap();
+        let (batch_position, row_offset, _) = batch_store.append(newer.clone()).unwrap();
         index_store
-            .insert_with_batch_position(&active_tombstone, row_offset, Some(batch_position))
+            .insert_with_batch_position(&newer, row_offset, Some(batch_position))
             .unwrap();
         let index_store = Arc::new(index_store);
 
@@ -1659,13 +2724,13 @@ mod tests {
                     frozen: vec![],
                 },
             );
-        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], base_schema)
-            .with_overfetch_factor(2.0);
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], base_schema);
 
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(1),
                 None,
             )
@@ -1676,27 +2741,27 @@ mod tests {
             .unwrap();
         let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
 
-        let mut ids: Vec<i32> = Vec::new();
-        for b in &batches {
-            let col = b
-                .column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            for i in 0..b.num_rows() {
-                ids.push(col.value(i));
-            }
-        }
-        assert_eq!(
-            ids,
-            vec![2],
-            "active tombstone for id=1 must block the older base FTS hit; got {ids:?}"
-        );
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["id"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, expected.into_iter().collect::<Vec<_>>());
+        let mut metrics = Default::default();
+        lance_datafusion::exec::collect_execution_metrics(plan.as_ref(), &mut metrics);
+        assert_eq!(metrics.all_counts.get("candidates_read"), Some(&candidates));
     }
 
+    #[rstest::rstest]
+    #[case::unfiltered(false)]
+    #[case::filtered(true)]
     #[tokio::test]
-    async fn active_update_and_tombstone_mask_frozen_fts_hits() {
+    async fn active_update_and_tombstone_mask_frozen_fts_hits(#[case] filtered: bool) {
         let base_schema = fts_schema();
         let mem_schema = fts_tombstone_schema();
 
@@ -1712,7 +2777,7 @@ mod tests {
         let mut frozen_index_store = IndexStore::new();
         frozen_index_store.enable_pk_index(&[("id".to_string(), 0)]);
         frozen_index_store.add_fts("text_fts".to_string(), 1, "text".to_string());
-        let (_, frozen_row_offset, frozen_batch_position) =
+        let (frozen_batch_position, frozen_row_offset, _) =
             frozen_batch_store.append(frozen_batch.clone()).unwrap();
         frozen_index_store
             .insert_with_batch_position(
@@ -1730,7 +2795,7 @@ mod tests {
         let mut active_index_store = IndexStore::new();
         active_index_store.enable_pk_index(&[("id".to_string(), 0)]);
         active_index_store.add_fts("text_fts".to_string(), 1, "text".to_string());
-        let (_, active_row_offset, active_batch_position) =
+        let (active_batch_position, active_row_offset, _) =
             active_batch_store.append(active_batch.clone()).unwrap();
         active_index_store
             .insert_with_batch_position(
@@ -1761,17 +2826,27 @@ mod tests {
                     }],
                 },
             );
-        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], base_schema);
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], base_schema)
+            .with_filter(filtered.then(|| datafusion::prelude::col("id").is_not_null()));
 
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
-                Some(10),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+                Some(1),
                 None,
             )
             .await
             .unwrap();
+        let displayed = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert_eq!(
+            displayed.contains("FtsRefillExec"),
+            !filtered,
+            "{displayed}"
+        );
         let stream = plan
             .execute(0, datafusion::prelude::SessionContext::new().task_ctx())
             .unwrap();
@@ -1797,9 +2872,18 @@ mod tests {
         );
     }
 
+    /// A single-column multi-match takes the same bound path as a plain match:
+    /// without a primary key there is nothing to collapse by, and nothing that
+    /// needs collapsing.
+    #[rstest::rstest]
+    #[case::match_query(false)]
+    #[case::single_column_multi_match(true)]
     #[tokio::test]
-    async fn active_filtered_search_without_pk_applies_small_limit_after_filter() {
+    async fn active_filtered_search_without_pk_applies_small_limit_after_filter(
+        #[case] multi_match: bool,
+    ) {
         use datafusion::prelude::{col, lit};
+        use lance_index::scalar::inverted::query::MultiMatchQuery;
 
         let schema = fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
@@ -1834,13 +2918,17 @@ mod tests {
 
         let planner = LsmFtsSearchPlanner::new(collector, vec![], schema)
             .with_filter(Some(col("id").gt_eq(lit(1i32))));
+        let query = if multi_match {
+            FullTextSearchQuery::new_query(IndexFtsQuery::MultiMatch(
+                MultiMatchQuery::try_new("lance".to_string(), vec!["text".to_string()]).unwrap(),
+            ))
+        } else {
+            FullTextSearchQuery::new("lance".to_string())
+                .with_column("text".to_string())
+                .unwrap()
+        };
         let plan = planner
-            .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
-                Some(2),
-                None,
-            )
+            .plan_search(query, Some(2), None)
             .await
             .expect("planner should produce an active-only filtered plan");
 
@@ -1869,8 +2957,10 @@ mod tests {
         );
     }
 
+    /// `lance memwel` at distance 1 with AND keeps the row with both words and
+    /// drops the one with only `lance`.
     #[tokio::test]
-    async fn fuzzy_and_query_is_rejected_when_active_memtable_is_present() {
+    async fn fuzzy_and_query_is_served_by_the_active_memtable() {
         use lance_index::scalar::inverted::query::{
             FtsQuery as IndexFtsQuery, MatchQuery, Operator,
         };
@@ -1879,7 +2969,7 @@ mod tests {
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
-        let active_batch = make_batch(&schema, &[1], &["lance memwal"]);
+        let active_batch = make_batch(&schema, &[1, 2], &["lance memwal", "lance other"]);
         let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
         indexes
             .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
@@ -1903,19 +2993,133 @@ mod tests {
             );
         let planner = LsmFtsSearchPlanner::new(collector, vec![], schema);
         let query = FullTextSearchQuery::new_query(IndexFtsQuery::Match(
-            MatchQuery::new("lance memwal".to_string())
+            MatchQuery::new("lance memwel".to_string())
                 .with_operator(Operator::And)
                 .with_fuzziness(Some(1)),
         ));
 
-        let err = planner
-            .plan_search("text", query, Some(10), None)
+        let plan = planner
+            .plan_search(
+                query.with_column("text".to_string()).unwrap(),
+                Some(10),
+                None,
+            )
             .await
-            .expect_err("fuzzy AND should be rejected consistently");
-        assert!(
-            err.to_string().contains("fuzzy full-text search"),
-            "unexpected error for fuzzy AND query: {err}"
+            .expect("fuzzy AND is served by the active memtable");
+        let stream = plan
+            .execute(0, datafusion::prelude::SessionContext::new().task_ctx())
+            .unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![1],
+            "only the row matching every fuzzy term survives"
         );
+    }
+
+    /// Fuzzy AND treats an indexed base row and an identical active row alike.
+    #[rstest::rstest]
+    #[case::fuzzy_and_matches_both_tiers("alphb beta", Some(1), 50, vec![1, 2])]
+    #[case::auto_fuzziness_runs_exact("alphb beta", None, 50, vec![])]
+    #[case::explicit_fuzzy_keeps_stop_words("alpha the", Some(1), 50, vec![])]
+    #[case::expansion_budget_spans_the_leaf("alpha beta", Some(1), 1, vec![])]
+    #[tokio::test]
+    async fn fuzzy_and_matches_identically_on_base_and_active(
+        #[case] terms: &str,
+        #[case] fuzziness: Option<u32>,
+        #[case] max_expansions: usize,
+        #[case] expected_ids: Vec<i32>,
+    ) {
+        use crate::index::DatasetIndexExt;
+        use lance_index::IndexType;
+        use lance_index::scalar::inverted::query::Operator;
+        use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
+
+        let schema = fts_schema();
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let mut base_ds =
+            write_dataset(&base_uri, vec![make_batch(&schema, &[1], &["alpha beta"])]).await;
+        base_ds
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("text_fts".to_string()),
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let base_ds = Arc::new(Dataset::open(&base_uri).await.unwrap());
+
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
+        let active_batch = make_batch(&schema, &[2], &["alpha beta"]);
+        batch_store.append(active_batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&active_batch, 0, Some(0))
+            .unwrap();
+        let collector = LsmDataSourceCollector::new(base_ds, vec![]).with_in_memory_memtables(
+            uuid::Uuid::new_v4(),
+            InMemoryMemTables {
+                active: InMemoryMemTableRef {
+                    batch_store,
+                    index_store: Arc::new(indexes),
+                    schema: schema.clone(),
+                    generation: 1,
+                },
+                frozen: vec![],
+            },
+        );
+
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        let query = FullTextSearchQuery::new_query(IndexFtsQuery::Match(
+            MatchQuery::new(terms.to_string())
+                .with_fuzziness(fuzziness)
+                .with_operator(Operator::And)
+                .with_max_expansions(max_expansions),
+        ));
+        let plan = planner
+            .plan_search(
+                query.with_column("text".to_string()).unwrap(),
+                Some(10),
+                None,
+            )
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, datafusion::prelude::SessionContext::new().task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b["id"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected_ids);
     }
 
     #[tokio::test]
@@ -1957,7 +3161,11 @@ mod tests {
             vec![(Occur::Must, MatchQuery::new("lance".to_string()).into())],
         )));
         let plan = planner
-            .plan_search("text", query, Some(10), Some(&["id".to_string()]))
+            .plan_search(
+                query.with_column("text".to_string()).unwrap(),
+                Some(10),
+                Some(&["id".to_string()]),
+            )
             .await
             .expect("base-only boolean query should be delegated to dataset scanner");
         let ctx = datafusion::prelude::SessionContext::new();
@@ -2043,7 +3251,11 @@ mod tests {
             vec![(Occur::Must, MatchQuery::new("lance".to_string()).into())],
         )));
         let plan = planner
-            .plan_search("text", query, Some(10), Some(&["id".to_string()]))
+            .plan_search(
+                query.with_column("text".to_string()).unwrap(),
+                Some(10),
+                Some(&["id".to_string()]),
+            )
             .await
             .expect("an unmaintained column must be indexed for the query, not skipped");
         let ctx = datafusion::prelude::SessionContext::new();
@@ -2138,7 +3350,11 @@ mod tests {
                 (Occur::MustNot, leaf("beta")),
             ])));
         let plan = planner
-            .plan_search("text", query, Some(10), Some(&["id".to_string()]))
+            .plan_search(
+                query.with_column("text".to_string()).unwrap(),
+                Some(10),
+                Some(&["id".to_string()]),
+            )
             .await
             .expect("an active memtable with an FTS index must serve a boolean query");
         let ctx = datafusion::prelude::SessionContext::new();
@@ -2163,57 +3379,6 @@ mod tests {
             vec![1, 10],
             "id=1 from base and id=10 from the memtable match MUST 'lance'; \
              id=2 lacks it and id=11 is excluded by MUST_NOT 'beta'"
-        );
-    }
-
-    /// Multi-match spans columns and the memtable holds one inverted index per
-    /// column, so it stays refused rather than silently searching one of them.
-    #[tokio::test]
-    async fn multi_match_query_is_refused_by_the_active_memtable() {
-        use lance_index::scalar::inverted::query::{FtsQuery as IndexFtsQuery, MultiMatchQuery};
-
-        let schema = fts_schema();
-        let batch_store = Arc::new(BatchStore::with_capacity(16));
-        let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
-        indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
-        let active_batch = make_batch(&schema, &[1], &["lance memwal"]);
-        let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
-        indexes
-            .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
-            .unwrap();
-        let indexes = Arc::new(indexes);
-        let tmp = tempfile::tempdir().unwrap();
-        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
-        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
-            .with_in_memory_memtables(
-                uuid::Uuid::new_v4(),
-                InMemoryMemTables {
-                    active: InMemoryMemTableRef {
-                        batch_store,
-                        index_store: indexes,
-                        schema: schema.clone(),
-                        generation: 1,
-                    },
-                    frozen: vec![],
-                },
-            );
-        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
-
-        let query = FullTextSearchQuery::new_query(IndexFtsQuery::MultiMatch(
-            MultiMatchQuery::try_new(
-                "lance".to_string(),
-                vec!["text".to_string(), "other".to_string()],
-            )
-            .unwrap(),
-        ));
-        let err = planner
-            .plan_search("text", query, Some(10), Some(&["id".to_string()]))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("multi-match"),
-            "unexpected error for multi-match query: {err}"
         );
     }
 
@@ -2259,9 +3424,7 @@ mod tests {
             .unwrap();
         let indexes = Arc::new(indexes);
         assert!(
-            indexes
-                .fts_document_granularities_by_column("text")
-                .is_empty(),
+            indexes.fts_granularities_on("text").is_empty(),
             "precondition: the memtable maintains no FTS index on the column"
         );
 
@@ -2282,7 +3445,11 @@ mod tests {
             "lance".to_string(),
         )));
         let plan = planner
-            .plan_search("text", query, Some(10), Some(&["id".to_string()]))
+            .plan_search(
+                query.with_column("text".to_string()).unwrap(),
+                Some(10),
+                Some(&["id".to_string()]),
+            )
             .await
             .unwrap();
         let ctx = datafusion::prelude::SessionContext::new();
@@ -2370,7 +3537,11 @@ mod tests {
             "lance rocks".to_string(),
         )));
         let plan = planner
-            .plan_search("text", query, Some(10), Some(&["id".to_string()]))
+            .plan_search(
+                query.with_column("text".to_string()).unwrap(),
+                Some(10),
+                Some(&["id".to_string()]),
+            )
             .await
             .unwrap();
         let ctx = datafusion::prelude::SessionContext::new();
@@ -2525,7 +3696,11 @@ mod tests {
                 .with_document_granularity(DocumentGranularity::ListElement),
         ));
         let plan = planner
-            .plan_search("tags", query, Some(10), Some(&["id".to_string()]))
+            .plan_search(
+                query.with_column("tags".to_string()).unwrap(),
+                Some(10),
+                Some(&["id".to_string()]),
+            )
             .await
             .unwrap();
         let ctx = datafusion::prelude::SessionContext::new();
@@ -2583,7 +3758,11 @@ mod tests {
             "lance".to_string(),
         )));
         let plan = planner
-            .plan_search("text", query, Some(10), Some(&["id".to_string()]))
+            .plan_search(
+                query.with_column("text".to_string()).unwrap(),
+                Some(10),
+                Some(&["id".to_string()]),
+            )
             .await
             .unwrap();
         let ctx = datafusion::prelude::SessionContext::new();
@@ -2592,8 +3771,981 @@ mod tests {
         assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
     }
 
+    /// A multi-match decomposes per leaf only when its leaves span columns.
+    /// Naming one column — through however many leaves — it is a single-index
+    /// query and stays on the bound path, which needs no primary key.
+    #[rstest::rstest]
+    #[case::one_leaf(vec!["text"], false)]
+    #[case::two_leaves_one_column(vec!["text", "text"], false)]
+    #[case::one_leaf_per_column(vec!["title", "body"], true)]
+    #[case::mixed(vec!["title", "title", "body"], true)]
+    fn multi_match_decomposes_only_when_it_spans_columns(
+        #[case] leaves: Vec<&str>,
+        #[case] spans_columns: bool,
+    ) {
+        use lance_index::scalar::inverted::query::MultiMatchQuery;
+
+        let multi = MultiMatchQuery::try_new(
+            "lance".to_string(),
+            leaves.iter().map(|leaf| leaf.to_string()).collect(),
+        )
+        .unwrap();
+        match fts_plan_shape(&IndexFtsQuery::MultiMatch(multi)).unwrap() {
+            FtsPlanShape::Bound(columns) => {
+                assert!(!spans_columns, "expected one arm per leaf for {leaves:?}");
+                assert_eq!(columns, vec![leaves[0].to_string()]);
+            }
+            FtsPlanShape::PerColumn(arms) => {
+                assert!(spans_columns, "expected the bound path for {leaves:?}");
+                assert_eq!(
+                    arms.iter()
+                        .map(|(column, _)| column.as_str())
+                        .collect::<Vec<_>>(),
+                    leaves
+                );
+            }
+        }
+    }
+
+    /// Two leaves on one column evaluate whole on the bound path, each row
+    /// scored by its best leaf — the same rows and scores as the dominating
+    /// leaf alone.
+    #[tokio::test]
+    async fn single_column_multi_match_scores_each_row_by_its_best_leaf() {
+        use lance_index::scalar::inverted::query::MultiMatchQuery;
+
+        let schema = fts_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
+        let active_batch = make_batch(
+            &schema,
+            &[1, 2, 3],
+            &["lance rocks", "lance lance", "nothing"],
+        );
+        let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: indexes,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        let ctx = datafusion::prelude::SessionContext::new();
+        let scores_for = |query: FullTextSearchQuery| {
+            let planner = &planner;
+            let ctx = &ctx;
+            async move {
+                let plan = planner
+                    .plan_search(query, Some(10), Some(&["id".to_string()]))
+                    .await
+                    .expect("plans");
+                let batches: Vec<RecordBatch> = plan
+                    .execute(0, ctx.task_ctx())
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let mut scores: Vec<(i32, f32)> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        let ids = batch
+                            .column_by_name("id")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap();
+                        let scores = batch
+                            .column_by_name(SCORE_COLUMN)
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .unwrap();
+                        (0..batch.num_rows())
+                            .map(|i| (ids.value(i), scores.value(i)))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                scores.sort_by_key(|(id, _)| *id);
+                scores
+            }
+        };
+
+        let multi = MultiMatchQuery::try_new(
+            "lance".to_string(),
+            vec!["text".to_string(), "text".to_string()],
+        )
+        .unwrap()
+        .try_with_boosts(vec![1.0, 2.0])
+        .unwrap();
+        let fused = scores_for(FullTextSearchQuery::new_query(IndexFtsQuery::MultiMatch(
+            multi,
+        )))
+        .await;
+        let dominating = scores_for(FullTextSearchQuery::new_query(IndexFtsQuery::Match(
+            MatchQuery::new("lance".to_string())
+                .with_column(Some("text".to_string()))
+                .with_boost(2.0),
+        )))
+        .await;
+
+        assert_eq!(
+            fused.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1, 2],
+            "each matching row once; id=3 matches nothing"
+        );
+        assert_eq!(fused.len(), dominating.len());
+        for ((id, fused_score), (_, dominating_score)) in fused.iter().zip(&dominating) {
+            assert!(
+                (fused_score - dominating_score).abs() < 1e-6,
+                "id={id}: best-leaf score {fused_score} != boost-2 leaf alone {dominating_score}"
+            );
+        }
+    }
+
+    /// A multi-match below the root is one clause of the enclosing tree. The
+    /// memtable scores it as a best-child node and routes each leaf to its own
+    /// column's index, so a MUST over it excludes what MUST_NOT names.
+    #[tokio::test]
+    async fn nested_multi_match_reaches_the_active_memtable() {
+        use lance_index::scalar::inverted::query::{BooleanQuery, MultiMatchQuery, Occur};
+
+        let schema = two_column_fts_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
+        indexes.add_fts("body_fts".to_string(), 2, "body".to_string());
+        let active_batch = make_two_column_batch(
+            &schema,
+            &[
+                (1, "lance title", "unrelated body"),  // title only
+                (2, "unrelated title", "lance body"),  // body only
+                (3, "lance title", "lance body"),      // both -> once
+                (4, "spam lance title", "lance body"), // excluded by MUST_NOT
+                (5, "nothing", "nothing"),             // neither
+            ],
+        );
+        let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: indexes,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+
+        let multi = IndexFtsQuery::MultiMatch(
+            MultiMatchQuery::try_new(
+                "lance".to_string(),
+                vec!["title".to_string(), "body".to_string()],
+            )
+            .unwrap(),
+        );
+        let spam = IndexFtsQuery::Match(
+            MatchQuery::new("spam".to_string()).with_column(Some("title".to_string())),
+        );
+        let query =
+            FullTextSearchQuery::new_query(IndexFtsQuery::Boolean(BooleanQuery::new(vec![
+                (Occur::Must, multi),
+                (Occur::MustNot, spam),
+            ])));
+        let plan = planner
+            .plan_search(query, Some(10), Some(&["id".to_string()]))
+            .await
+            .expect("a boolean over a multi-match must plan");
+        let ctx = datafusion::prelude::SessionContext::new();
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, ctx.task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![1, 2, 3],
+            "both columns searched through the nested multi-match, id=4 excluded, id=3 once"
+        );
+    }
+
+    /// A column with no FTS index is served by a transient index over the
+    /// visible prefix. The base answers a phrase there from a flat scan, so the
+    /// transient index has to carry positions or every phrase hit in fresh rows
+    /// is silently lost while a plain match on the same rows succeeds.
+    #[tokio::test]
+    async fn phrase_over_an_unindexed_column_reaches_the_active_memtable() {
+        use lance_index::scalar::inverted::query::PhraseQuery;
+
+        let schema = fts_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        // Deliberately no FTS index on `text`.
+        let active_batch = make_batch(
+            &schema,
+            &[1, 2, 3],
+            &["alpha prose here", "prose alpha reversed", "nothing"],
+        );
+        let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: indexes,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        let ctx = datafusion::prelude::SessionContext::new();
+        let ids_for = |query: FullTextSearchQuery| {
+            let planner = &planner;
+            let ctx = &ctx;
+            async move {
+                let plan = planner
+                    .plan_search(query, Some(10), Some(&["id".to_string()]))
+                    .await
+                    .expect("plans");
+                let batches: Vec<RecordBatch> = plan
+                    .execute(0, ctx.task_ctx())
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let mut ids: Vec<i32> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column_by_name("id")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect();
+                ids.sort_unstable();
+                ids
+            }
+        };
+
+        let matched = ids_for(FullTextSearchQuery::new_query(IndexFtsQuery::Match(
+            MatchQuery::new("alpha".to_string()).with_column(Some("text".to_string())),
+        )))
+        .await;
+        assert_eq!(
+            matched,
+            vec![1, 2],
+            "precondition: the transient index serves a match"
+        );
+
+        let phrase = ids_for(FullTextSearchQuery::new_query(IndexFtsQuery::Phrase(
+            PhraseQuery::new("alpha prose".to_string()).with_column(Some("text".to_string())),
+        )))
+        .await;
+        assert_eq!(
+            phrase,
+            vec![1],
+            "the phrase matches row 1 only; row 2 carries the terms reversed"
+        );
+    }
+
+    /// A multi-match reaches the active memtable across every queried column,
+    /// and a row matching in more than one is returned once rather than per
+    /// column.
+    #[tokio::test]
+    async fn multi_match_searches_every_column_and_collapses_duplicates() {
+        use lance_index::scalar::inverted::query::MultiMatchQuery;
+
+        let schema = two_column_fts_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
+        indexes.add_fts("body_fts".to_string(), 2, "body".to_string());
+        let active_batch = make_two_column_batch(
+            &schema,
+            &[
+                (1, "lance title", "unrelated body"), // title only
+                (2, "unrelated title", "lance body"), // body only
+                (3, "lance title", "lance body"),     // both -> must appear once
+                (4, "nothing", "nothing"),            // neither
+            ],
+        );
+        let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: indexes,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+
+        let query = FullTextSearchQuery::new_query(IndexFtsQuery::MultiMatch(
+            MultiMatchQuery::try_new(
+                "lance".to_string(),
+                vec!["title".to_string(), "body".to_string()],
+            )
+            .unwrap(),
+        ));
+        let plan = planner
+            .plan_search(query, Some(10), Some(&["id".to_string()]))
+            .await
+            .expect("a cross-column multi-match must plan");
+        let ctx = datafusion::prelude::SessionContext::new();
+        let stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            vec![1, 2, 3],
+            "every column must be searched; id=4 matches neither"
+        );
+        assert_eq!(
+            ids.len(),
+            3,
+            "id=3 matches in both columns and must collapse to one row, got {ids:?}"
+        );
+    }
+
+    /// The top-k is over *rows*, so the cut has to happen after duplicates
+    /// collapse. Cutting the union to `k` field hits first lets one row that
+    /// ranks highly in several fields spend the whole budget on itself, and the
+    /// query returns fewer than `k` rows while more matching rows exist.
+    #[tokio::test]
+    async fn cross_column_limit_counts_rows_not_field_hits() {
+        use lance_index::scalar::inverted::query::MultiMatchQuery;
+
+        let schema = two_column_fts_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
+        indexes.add_fts("body_fts".to_string(), 2, "body".to_string());
+        let active_batch = make_two_column_batch(
+            &schema,
+            &[
+                // Ranks top in both fields, so it occupies two of the union's
+                // slots on its own.
+                (3, "lance lance lance", "lance lance lance"),
+                (1, "lance title", "unrelated body"),
+                (2, "unrelated title", "lance body"),
+            ],
+        );
+        let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: indexes,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        let query = FullTextSearchQuery::new_query(IndexFtsQuery::MultiMatch(
+            MultiMatchQuery::try_new(
+                "lance".to_string(),
+                vec!["title".to_string(), "body".to_string()],
+            )
+            .unwrap(),
+        ));
+        let plan = planner
+            .plan_search(query, Some(2), Some(&["id".to_string()]))
+            .await
+            .unwrap();
+        let ctx = datafusion::prelude::SessionContext::new();
+        let stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "limit 2 must return two distinct rows, got {ids:?}"
+        );
+        let mut distinct = ids.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 2, "rows must be distinct, got {ids:?}");
+
+        let zero_query = FullTextSearchQuery::new_query(IndexFtsQuery::MultiMatch(
+            MultiMatchQuery::try_new(
+                "lance".to_string(),
+                vec!["title".to_string(), "body".to_string()],
+            )
+            .unwrap(),
+        ))
+        .limit(Some(0));
+        let zero_plan = planner
+            .plan_search(zero_query, Some(0), Some(&["id".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(
+            zero_plan
+                .properties()
+                .output_partitioning()
+                .partition_count(),
+            1,
+            "the zero-candidate plan must keep the sort's single-partition contract"
+        );
+        assert!(zero_plan.schema().column_with_name(SCORE_COLUMN).is_some());
+        let zero_schema = zero_plan.schema();
+        let batches: Vec<RecordBatch> = zero_plan
+            .execute(0, ctx.task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            0
+        );
+        for batch in &batches {
+            assert_eq!(batch.schema(), zero_schema);
+        }
+    }
+
+    /// The query is the only source of the columns to search, so an unbound one
+    /// is a caller error rather than something to fill in from the sources: the
+    /// fresh tier may carry no base table, and a memtable's inverted indexes are
+    /// built on demand rather than declared up front.
+    #[tokio::test]
+    async fn unbound_query_columns_are_refused() {
+        let schema = fts_schema();
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![]);
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+
+        let err = planner
+            .plan_search(
+                FullTextSearchQuery::new("lance".to_string()),
+                Some(10),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("name the columns to search"),
+            "unexpected unbound-column error: {err}"
+        );
+    }
+
+    /// Without a primary key there is no identity to collapse field hits by, so
+    /// the query is refused rather than returning one row per matching field.
+    #[tokio::test]
+    async fn cross_column_without_a_primary_key_is_refused() {
+        use lance_index::scalar::inverted::query::MultiMatchQuery;
+
+        let schema = two_column_fts_schema();
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![]);
+        let planner = LsmFtsSearchPlanner::new(collector, vec![], schema);
+        let query = FullTextSearchQuery::new_query(IndexFtsQuery::MultiMatch(
+            MultiMatchQuery::try_new(
+                "lance".to_string(),
+                vec!["title".to_string(), "body".to_string()],
+            )
+            .unwrap(),
+        ));
+        let err = planner
+            .plan_search(query, Some(10), Some(&["id".to_string()]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires a primary key"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A list-element leaf makes one arm carry `_doc_index` and the other not.
+    /// Refuse it before building the union: the on-disk cross-column contract
+    /// is row documents only.
+    #[tokio::test]
+    async fn cross_column_list_element_granularity_is_refused() {
+        use lance_index::scalar::inverted::query::{MatchQuery, MultiMatchQuery};
+
+        let schema = two_column_fts_schema();
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![]);
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+
+        let mut multi = MultiMatchQuery::try_new(
+            "lance".to_string(),
+            vec!["title".to_string(), "body".to_string()],
+        )
+        .unwrap();
+        multi.match_queries[1] = MatchQuery::new("lance".to_string())
+            .with_column(Some("body".to_string()))
+            .with_document_granularity(DocumentGranularity::ListElement);
+        let query = FullTextSearchQuery::new_query(IndexFtsQuery::MultiMatch(multi));
+        let err = planner
+            .plan_search(query, Some(10), Some(&["id".to_string()]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("row documents only"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// The implicit case the explicit-request guard cannot see: a default
+    /// multi-match names no granularity, so nothing is rejected up front, and
+    /// if every column carries a list-element index each arm resolves to
+    /// `ListElement` on its own. Their schemas then *agree*, so a
+    /// schema-equality check passes too — and the collapse would key element
+    /// hits by row primary key, dropping every matching element of a row but
+    /// one.
+    #[tokio::test]
+    async fn cross_column_implicit_list_element_granularity_is_refused() {
+        use lance_index::scalar::inverted::InvertedIndexParams;
+        use lance_index::scalar::inverted::query::MultiMatchQuery;
+
+        let mut id_meta = HashMap::new();
+        id_meta.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        let id_field = Field::new("id", DataType::Int32, false).with_metadata(id_meta);
+        let list_type = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            id_field,
+            Field::new("tags", list_type.clone(), true),
+            Field::new("notes", list_type, true),
+        ]));
+
+        let mut tags = ListBuilder::new(StringBuilder::new());
+        tags.values().append_value("lance");
+        tags.append(true);
+        let mut notes = ListBuilder::new(StringBuilder::new());
+        notes.values().append_value("lance");
+        notes.append(true);
+        let active_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(tags.finish()),
+                Arc::new(notes.finish()),
+            ],
+        )
+        .unwrap();
+
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        for (name, field_id, column) in [
+            ("tags_element_fts", 1, "tags"),
+            ("notes_element_fts", 2, "notes"),
+        ] {
+            indexes
+                .add_fts_with_params(
+                    name.to_string(),
+                    field_id,
+                    column.to_string(),
+                    InvertedIndexParams::default()
+                        .document_granularity(DocumentGranularity::ListElement),
+                )
+                .unwrap();
+        }
+        let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: indexes,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+
+        // No explicit granularity: both arms resolve to ListElement themselves.
+        let query = FullTextSearchQuery::new_query(IndexFtsQuery::MultiMatch(
+            MultiMatchQuery::try_new(
+                "lance".to_string(),
+                vec!["tags".to_string(), "notes".to_string()],
+            )
+            .unwrap(),
+        ));
+        let err = planner
+            .plan_search(query, Some(10), Some(&["id".to_string()]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("row documents only"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Rows and their `_score`s from a cross-column plan over the standard
+    /// two-column fixture, in plan order.
+    async fn run_cross_column(
+        rows: &[(i32, &str, &str)],
+        indexed_columns: &[&str],
+        query: IndexFtsQuery,
+        limit: usize,
+    ) -> Vec<(i32, f32)> {
+        let schema = two_column_fts_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        for column in indexed_columns {
+            let field_id = match *column {
+                "title" => 1,
+                "body" => 2,
+                other => panic!("unknown fixture column '{other}'"),
+            };
+            indexes.add_fts(format!("{column}_fts"), field_id, column.to_string());
+        }
+        let active_batch = make_two_column_batch(&schema, rows);
+        let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: indexes,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        search(&planner, query, limit, Some(&["id".to_string()]))
+            .await
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let scores = batch
+                    .column_by_name(SCORE_COLUMN)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow_array::Float32Array>()
+                    .unwrap();
+                (0..batch.num_rows())
+                    .map(|row| (ids.value(row), scores.value(row)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn match_leaf(terms: &str, column: &str) -> IndexFtsQuery {
+        use lance_index::scalar::inverted::query::MatchQuery;
+        IndexFtsQuery::Match(
+            MatchQuery::new(terms.to_string()).with_column(Some(column.to_string())),
+        )
+    }
+
+    /// A MUST spanning columns is an intersection: the row has to match in
+    /// *both* fields. Decomposing it into per-column arms and unioning them —
+    /// the way a multi-match decomposes — would return rows matching in only
+    /// one, which is a different query.
+    #[tokio::test]
+    async fn cross_column_boolean_must_intersects_the_columns() {
+        use lance_index::scalar::inverted::query::{BooleanQuery, Occur};
+
+        let results = run_cross_column(
+            &[
+                (1, "alpha title", "beta body"),
+                (2, "alpha title", "unrelated body"),
+                (3, "unrelated title", "beta body"),
+                (4, "unrelated title", "unrelated body"),
+            ],
+            &["title", "body"],
+            IndexFtsQuery::Boolean(BooleanQuery::new(vec![
+                (Occur::Must, match_leaf("alpha", "title")),
+                (Occur::Must, match_leaf("beta", "body")),
+            ])),
+            10,
+        )
+        .await;
+        let ids: Vec<i32> = results.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![1],
+            "only the row matching in both columns satisfies a cross-column MUST"
+        );
+    }
+
+    /// The MUST_NOT clause reaches across columns too: a row matching the
+    /// excluded term in the *other* field is dropped. This is the hazard the
+    /// sophon-side fragment descent used to invert — arming only the MUST_NOT
+    /// clause returns exactly the rows the caller asked to leave out.
+    #[tokio::test]
+    async fn cross_column_boolean_must_not_excludes_across_columns() {
+        use lance_index::scalar::inverted::query::{BooleanQuery, Occur};
+
+        let results = run_cross_column(
+            &[
+                (1, "alpha title", "beta body"),
+                (2, "alpha title", "unrelated body"),
+            ],
+            &["title", "body"],
+            IndexFtsQuery::Boolean(BooleanQuery::new(vec![
+                (Occur::Must, match_leaf("alpha", "title")),
+                (Occur::MustNot, match_leaf("beta", "body")),
+            ])),
+            10,
+        )
+        .await;
+        let ids: Vec<i32> = results.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![2], "id=1 carries the excluded term in `body`");
+    }
+
+    /// A boost demotes rather than drops: the row matching the negative clause
+    /// in the other column still comes back, ranked below the one that does
+    /// not. Dropping it would be a boolean MUST_NOT, a different query.
+    #[tokio::test]
+    async fn cross_column_boost_demotes_rather_than_drops() {
+        use lance_index::scalar::inverted::query::BoostQuery;
+
+        let results = run_cross_column(
+            &[
+                (1, "alpha title", "beta body"),
+                (2, "alpha title", "unrelated body"),
+            ],
+            &["title", "body"],
+            IndexFtsQuery::Boost(BoostQuery::new(
+                match_leaf("alpha", "title"),
+                match_leaf("beta", "body"),
+                Some(1.0),
+            )),
+            10,
+        )
+        .await;
+        let ids: Vec<i32> = results.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![2, 1],
+            "both rows come back, and the demoted one ranks last"
+        );
+        let demoted = results.iter().find(|(id, _)| *id == 1).unwrap().1;
+        let kept = results.iter().find(|(id, _)| *id == 2).unwrap().1;
+        assert!(
+            demoted < kept,
+            "the negative clause must subtract from the score: {demoted} vs {kept}"
+        );
+    }
+
+    /// A column outside the maintained set still contributes: the transient
+    /// store covers every queried column, so the clause on `body` is evaluated
+    /// rather than silently matching nothing — which on a MUST would empty the
+    /// whole result.
+    #[tokio::test]
+    async fn cross_column_builds_transient_indexes_for_unmaintained_columns() {
+        use lance_index::scalar::inverted::query::{BooleanQuery, Occur};
+
+        let results = run_cross_column(
+            &[
+                (1, "alpha title", "beta body"),
+                (2, "alpha title", "unrelated body"),
+            ],
+            // `body` has no maintained in-memory index.
+            &["title"],
+            IndexFtsQuery::Boolean(BooleanQuery::new(vec![
+                (Occur::Must, match_leaf("alpha", "title")),
+                (Occur::Must, match_leaf("beta", "body")),
+            ])),
+            10,
+        )
+        .await;
+        let ids: Vec<i32> = results.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![1],
+            "the unmaintained column must still be searched"
+        );
+    }
+
+    /// A leaf naming no column cannot be routed: once the tree spans fields
+    /// there is no single index to fall back to, and binding it to one of the
+    /// others would silently answer a different query. Refused at planning.
+    #[tokio::test]
+    async fn cross_column_unbound_leaf_is_refused() {
+        use lance_index::scalar::inverted::query::{BooleanQuery, MatchQuery, Occur};
+
+        let schema = two_column_fts_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
+        indexes.add_fts("body_fts".to_string(), 2, "body".to_string());
+        let active_batch = make_two_column_batch(&schema, &[(1, "alpha title", "beta body")]);
+        let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: indexes,
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        let query =
+            FullTextSearchQuery::new_query(IndexFtsQuery::Boolean(BooleanQuery::new(vec![
+                (Occur::Must, match_leaf("alpha", "title")),
+                (
+                    Occur::Must,
+                    IndexFtsQuery::Match(MatchQuery::new("beta".to_string())),
+                ),
+            ])));
+        let err = planner
+            .plan_search(query, Some(10), Some(&["id".to_string()]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("name the columns to search"),
+            "unexpected error for an unbound leaf: {err}"
+        );
+    }
+
     /// The base arm must apply the filter as a true *prefilter*, not a
-    /// post-filter on the BM25 top-k."""""" With `k = 1` and the higher-scoring base
+    /// post-filter on the BM25 top-k. With `k = 1` and the higher-scoring base
     /// doc failing the predicate, a post-filter would return zero rows; a
     /// prefilter restricts BM25 to matching rows and returns the lower-scoring
     /// match. Regression for a missing `scanner.prefilter(true)` on the base arm.
@@ -2639,8 +4791,9 @@ mod tests {
             .with_filter(Some(col("id").gt_eq(lit(2i32))));
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(1),
                 None,
             )
@@ -2731,8 +4884,9 @@ mod tests {
             .with_filter(Some(col("status").eq(lit("active"))));
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(1),
                 None,
             )
@@ -2824,8 +4978,9 @@ mod tests {
             .with_filter(Some(col("status").eq(lit("active"))));
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(1),
                 None,
             )
@@ -2862,8 +5017,9 @@ mod tests {
     /// Regression for filter-before-dedup on the active FTS arm.
     #[tokio::test]
     async fn prefilter_excludes_pk_whose_newest_version_fails() {
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
-        use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
         use arrow_schema::{DataType, Field};
         use datafusion::prelude::{col, lit};
 
@@ -2932,8 +5088,9 @@ mod tests {
             .with_filter(Some(col("status").eq(lit("active"))));
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(10),
                 None,
             )
@@ -2956,8 +5113,9 @@ mod tests {
     /// the newer active copy is archived; pk=5 must not leak from the base arm.
     #[tokio::test]
     async fn prefilter_blocks_base_hit_when_active_newest_fails() {
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
-        use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
         use crate::index::DatasetIndexExt;
         use datafusion::prelude::{col, lit};
         use lance_index::IndexType;
@@ -3043,8 +5201,9 @@ mod tests {
             .with_filter(Some(col("status").eq(lit("active"))));
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(10),
                 None,
             )
@@ -3117,8 +5276,9 @@ mod tests {
         let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(10),
                 None,
             )
@@ -3204,7 +5364,7 @@ mod tests {
                 .with_column(Some("text".to_string())),
         ));
         let plan = planner
-            .plan_search("text", query, Some(10), None)
+            .plan_search(query, Some(10), None)
             .await
             .expect("planner should produce an active-only plan");
 
@@ -3279,8 +5439,9 @@ mod tests {
         let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("lance".to_string()),
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(10),
                 None,
             )
@@ -3372,8 +5533,9 @@ mod tests {
         let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("alpha".to_string()),
+                FullTextSearchQuery::new("alpha".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(10),
                 None,
             )
@@ -3464,8 +5626,9 @@ mod tests {
         let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
         let plan = planner
             .plan_search(
-                "text",
-                FullTextSearchQuery::new("alpha".to_string()),
+                FullTextSearchQuery::new("alpha".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
                 Some(10),
                 None,
             )
@@ -3498,5 +5661,650 @@ mod tests {
             ids.contains(&2),
             "live pk=2 ('alpha foo', only in the frozen gen) must still match; got ids={ids:?}"
         );
+    }
+
+    fn boolean(clauses: Vec<(Occur, IndexFtsQuery)>) -> IndexFtsQuery {
+        IndexFtsQuery::Boolean(BooleanQuery::new(clauses))
+    }
+
+    fn boost(positive: &str, negative: &str) -> IndexFtsQuery {
+        IndexFtsQuery::Boost(BoostQuery::new(
+            match_leaf("lance", positive),
+            match_leaf("lance", negative),
+            Some(0.5),
+        ))
+    }
+
+    /// `lance` over `columns`, weighted 2, 3, ... in order, all terms required.
+    fn combined(columns: &[&str]) -> IndexFtsQuery {
+        combined_weighted(
+            columns,
+            (0..columns.len()).map(|i| 2.0 + i as f32).collect(),
+        )
+    }
+
+    fn combined_weighted(columns: &[&str], weights: Vec<f32>) -> IndexFtsQuery {
+        IndexFtsQuery::CombinedFields(
+            CombinedFieldsQuery::try_new(
+                "lance".to_string(),
+                columns.iter().map(|column| column.to_string()).collect(),
+            )
+            .unwrap()
+            .try_with_boosts(weights)
+            .unwrap()
+            .with_operator(Operator::And),
+        )
+    }
+
+    fn multi_match(columns: &[&str]) -> IndexFtsQuery {
+        IndexFtsQuery::MultiMatch(
+            MultiMatchQuery::try_new(
+                "lance".to_string(),
+                columns.iter().map(|column| column.to_string()).collect(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Queries over `title`, which every source stores, and `body`, which the
+    /// source under test predates, with the ids each should find there.
+    fn predating_cases() -> Vec<(&'static str, IndexFtsQuery, Vec<i32>)> {
+        vec![
+            (
+                "or",
+                boolean(vec![
+                    (Occur::Should, match_leaf("lance", "title")),
+                    (Occur::Should, match_leaf("lance", "body")),
+                ]),
+                vec![1],
+            ),
+            (
+                "must_not",
+                boolean(vec![
+                    (Occur::Must, match_leaf("lance", "title")),
+                    (Occur::MustNot, match_leaf("lance", "body")),
+                ]),
+                vec![1],
+            ),
+            ("combined_fields", combined(&["title", "body"]), vec![1]),
+            (
+                "must",
+                boolean(vec![
+                    (Occur::Must, match_leaf("lance", "body")),
+                    (Occur::Should, match_leaf("lance", "title")),
+                ]),
+                vec![],
+            ),
+        ]
+    }
+
+    /// The table schema, and a source written before `body` was added holding
+    /// one row with `lance` in its `title`.
+    fn predating_source() -> (Arc<ArrowSchema>, Arc<ArrowSchema>, RecordBatch) {
+        let table_schema = two_column_fts_schema();
+        let stored_schema = Arc::new(table_schema.project(&[0, 1]).unwrap());
+        let batch = make_two_column_batch(&table_schema, &[(1, "lance rocks", "")])
+            .project(&[0, 1])
+            .unwrap();
+        (table_schema, stored_schema, batch)
+    }
+
+    async fn search(
+        planner: &LsmFtsSearchPlanner,
+        query: IndexFtsQuery,
+        limit: usize,
+        projection: Option<&[String]>,
+    ) -> Vec<RecordBatch> {
+        let plan = planner
+            .plan_search(
+                FullTextSearchQuery::new_query(query),
+                Some(limit),
+                projection,
+            )
+            .await
+            .unwrap();
+        let ctx = datafusion::prelude::SessionContext::new();
+        plan.execute(0, ctx.task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap()
+    }
+
+    async fn search_scores(planner: &LsmFtsSearchPlanner, query: IndexFtsQuery) -> Vec<f32> {
+        search(planner, query, 10, None)
+            .await
+            .iter()
+            .flat_map(|batch| {
+                batch[SCORE_COLUMN]
+                    .as_primitive::<arrow_array::types::Float32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    async fn search_ids(planner: &LsmFtsSearchPlanner, query: IndexFtsQuery) -> Vec<i32> {
+        let mut ids: Vec<i32> = search(planner, query, 10, None)
+            .await
+            .iter()
+            .flat_map(|batch| {
+                batch["id"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[rstest::rstest]
+    #[case::should_keeps_the_answerable_clause(
+        boolean(vec![(Occur::Should, match_leaf("lance", "title")), (Occur::Should, match_leaf("lance", "body"))]),
+        Some(boolean(vec![(Occur::Should, match_leaf("lance", "title"))]))
+    )]
+    #[case::should_alone_asks_for_nothing(
+        boolean(vec![(Occur::Should, match_leaf("lance", "body"))]),
+        None
+    )]
+    #[case::must_is_unsatisfiable(
+        boolean(vec![(Occur::Must, match_leaf("lance", "body")), (Occur::Should, match_leaf("lance", "title"))]),
+        None
+    )]
+    #[case::must_not_is_dropped(
+        boolean(vec![(Occur::Must, match_leaf("lance", "title")), (Occur::MustNot, match_leaf("lance", "body"))]),
+        Some(boolean(vec![(Occur::Must, match_leaf("lance", "title"))]))
+    )]
+    #[case::multi_match_keeps_its_stored_leaves(
+        multi_match(&["title", "body"]),
+        Some(multi_match(&["title"]))
+    )]
+    #[case::boost_drops_its_negative_side(
+        boost("title", "body"),
+        Some(match_leaf("lance", "title"))
+    )]
+    #[case::boost_without_its_positive_side_is_gone(boost("body", "title"), None)]
+    #[case::combined_fields_keeps_each_columns_weight_and_operator(
+        combined(&["body", "title"]),
+        Some(combined_weighted(&["title"], vec![3.0]))
+    )]
+    #[case::combined_fields_over_absent_columns_is_gone(combined(&["body"]), None)]
+    #[case::a_nested_or_keeps_its_answerable_side(
+        boolean(vec![(
+            Occur::Must,
+            boolean(vec![(Occur::Should, match_leaf("lance", "title")), (Occur::Should, match_leaf("lance", "body"))])
+        )]),
+        Some(boolean(vec![(
+            Occur::Must,
+            boolean(vec![(Occur::Should, match_leaf("lance", "title"))])
+        )]))
+    )]
+    #[case::a_nested_must_sinks_its_parent(
+        boolean(vec![
+            (Occur::Must, boolean(vec![(Occur::Must, match_leaf("lance", "body"))])),
+            (Occur::Should, match_leaf("lance", "title"))
+        ]),
+        None
+    )]
+    fn to_stored_columns_keeps_what_the_source_can_answer(
+        #[case] query: IndexFtsQuery,
+        #[case] expected: Option<IndexFtsQuery>,
+    ) {
+        let stored_name = |column: &str| (column != "body").then(|| column.to_string());
+        assert_eq!(to_stored_columns(&query, &stored_name).unwrap(), expected);
+    }
+
+    /// A boost with nothing to match here is dropped whole, so its negative
+    /// side's column is not one the narrowed query searches.
+    #[test]
+    fn narrow_to_source_pairs_only_the_columns_it_keeps() {
+        let query = FullTextSearchQuery::new_query(boolean(vec![
+            (Occur::Should, match_leaf("lance", "title")),
+            (Occur::Should, boost("body", "heading")),
+        ]));
+        let narrowed = narrow_to_source(&query, |column| {
+            (column != "body").then(|| column.to_string())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            narrowed.stored_columns,
+            vec![("title".to_string(), "title".to_string())]
+        );
+    }
+
+    /// Queries naming a column added since an in-memory memtable was created
+    /// still find what the memtable holds in the columns it does store.
+    #[tokio::test]
+    async fn a_memtable_that_predates_a_column_still_answers_the_rest() {
+        let (table_schema, stored_schema, batch) = predating_source();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
+        batch_store.append(batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&batch, 0, Some(0))
+            .unwrap();
+
+        let collector = LsmDataSourceCollector::without_base_table("memory://".to_string(), vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: Arc::new(indexes),
+                        schema: stored_schema,
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], table_schema);
+        // The memtable arm refuses BM25F whatever the columns.
+        for (case, query, expected) in predating_cases() {
+            if case == "combined_fields" {
+                continue;
+            }
+            assert_eq!(search_ids(&planner, query).await, expected, "{case}");
+        }
+    }
+
+    /// A `CombinedFields` over a renamed column searches the field the name
+    /// now means. The generation holds `title` (id 1) and `heading` (id 2); the
+    /// table dropped `heading`, renamed `title` to `heading` and added `body`,
+    /// so the generation's own `heading` is a different, dropped field.
+    #[rstest::rstest]
+    #[case::alone(&["heading"])]
+    #[case::beside_an_absent_column(&["heading", "body"])]
+    #[tokio::test]
+    async fn combined_fields_over_a_renamed_column_searches_the_field_it_names(
+        #[case] columns: &[&str],
+    ) {
+        use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
+        use crate::index::DatasetIndexExt;
+        use lance_core::datatypes::LANCE_FIELD_ID_KEY;
+        use lance_index::IndexType;
+
+        let stored_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("title", DataType::Utf8, true),
+            Field::new("heading", DataType::Utf8, true),
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let shard_id = uuid::Uuid::new_v4();
+        // Row 1 says `lance` in `title`, row 2 in the old `heading`.
+        let batch = RecordBatch::try_new(
+            stored_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["lance rocks", "other words"])),
+                Arc::new(StringArray::from(vec!["other words", "lance rocks"])),
+            ],
+        )
+        .unwrap();
+        let mut generation = write_dataset(
+            &format!("{base_uri}/_mem_wal/{shard_id}/gen_1"),
+            vec![batch],
+        )
+        .await;
+        for column in ["title", "heading"] {
+            generation
+                .create_index(
+                    &[column],
+                    IndexType::Inverted,
+                    Some(format!("{column}_fts")),
+                    &InvertedIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+
+        let stamp = |name: &str, id: i32| {
+            Field::new(name, DataType::Utf8, true).with_metadata(HashMap::from([(
+                LANCE_FIELD_ID_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let table_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+                LANCE_FIELD_ID_KEY.to_string(),
+                "0".to_string(),
+            )])),
+            stamp("heading", 1),
+            stamp("body", 3),
+        ]));
+        let snapshot = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![snapshot]);
+        let planner =
+            LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], table_schema.clone())
+                .with_identity_schema(table_schema);
+
+        assert_eq!(search_ids(&planner, combined(columns)).await, vec![1]);
+    }
+
+    /// The same queries over a generation frozen before `body` existed.
+    #[tokio::test]
+    async fn a_generation_that_predates_a_column_still_answers_the_rest() {
+        use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
+        use crate::index::DatasetIndexExt;
+        use lance_index::IndexType;
+
+        let (table_schema, _, batch) = predating_source();
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let shard_id = uuid::Uuid::new_v4();
+        let mut generation = write_dataset(
+            &format!("{base_uri}/_mem_wal/{shard_id}/gen_1"),
+            vec![batch],
+        )
+        .await;
+        generation
+            .create_index(
+                &["title"],
+                IndexType::Inverted,
+                Some("title_fts".to_string()),
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let snapshot = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![snapshot]);
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], table_schema);
+        for (case, query, expected) in predating_cases() {
+            assert_eq!(search_ids(&planner, query).await, expected, "{case}");
+        }
+
+        // An absent column adds nothing, so each row scores as it would
+        // without that part of the query.
+        let or = boolean(vec![
+            (Occur::Should, match_leaf("lance", "title")),
+            (Occur::Should, match_leaf("lance", "body")),
+        ]);
+        assert_eq!(
+            search_scores(&planner, or).await,
+            search_scores(&planner, match_leaf("lance", "title")).await
+        );
+        assert_eq!(
+            search_scores(&planner, combined(&["title", "body"])).await,
+            search_scores(&planner, combined(&["title"])).await
+        );
+    }
+
+    /// Full-text search on a field inside a list of structs still matches after
+    /// an unrelated column is added to the table.
+    #[tokio::test]
+    async fn a_list_of_struct_fts_still_matches_after_an_unrelated_column_is_added() {
+        let item_fields: arrow_schema::Fields = vec![
+            Arc::new(Field::new("a", DataType::Int64, true)),
+            Arc::new(Field::new("body", DataType::Utf8, true)),
+        ]
+        .into();
+        let item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(item_fields.clone()),
+            true,
+        ));
+        let stored_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("tags", DataType::List(item.clone()), true),
+        ]));
+        let values = arrow_array::StructArray::new(
+            item_fields,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![10i64])) as Arc<dyn Array>,
+                Arc::new(StringArray::from(vec!["lance rocks"])) as Arc<dyn Array>,
+            ],
+            None,
+        );
+        let tags = arrow_array::ListArray::new(
+            item,
+            arrow_buffer::OffsetBuffer::new(vec![0, 1].into()),
+            Arc::new(values),
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            stored_schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![1])), Arc::new(tags)],
+        )
+        .unwrap();
+
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("list_fts".to_string(), 3, "tags.body".to_string());
+        batch_store.append(batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&batch, 0, Some(0))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+
+        let mut fields = stored_schema.fields().to_vec();
+        fields.push(Arc::new(Field::new("extra", DataType::Int64, true)));
+        let evolved_schema = Arc::new(ArrowSchema::new(fields));
+
+        for table_schema in [stored_schema.clone(), evolved_schema] {
+            let collector =
+                LsmDataSourceCollector::without_base_table("memory://".to_string(), vec![])
+                    .with_in_memory_memtables(
+                        uuid::Uuid::new_v4(),
+                        InMemoryMemTables {
+                            active: InMemoryMemTableRef {
+                                batch_store: batch_store.clone(),
+                                index_store: indexes.clone(),
+                                schema: stored_schema.clone(),
+                                generation: 1,
+                            },
+                            frozen: vec![],
+                        },
+                    );
+            let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], table_schema);
+            let plan = planner
+                .plan_search(
+                    FullTextSearchQuery::new("lance".to_string())
+                        .with_column("tags.body".to_string())
+                        .unwrap(),
+                    Some(10),
+                    None,
+                )
+                .await
+                .unwrap();
+            let ctx = datafusion::prelude::SessionContext::new();
+            let batches: Vec<RecordBatch> = plan
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let count: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+            assert_eq!(
+                count, 1,
+                "the list's text field still matches under its full-text path"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nested_fts_still_matches_after_an_unrelated_column_is_added() {
+        let stored_schema = nested_fts_schema();
+        let meta = arrow_array::StructArray::new(
+            nested_meta_fields(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![10i64])) as Arc<dyn Array>,
+                Arc::new(StringArray::from(vec!["lance rocks"])) as Arc<dyn Array>,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            stored_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["unrelated"])),
+                Arc::new(meta),
+            ],
+        )
+        .unwrap();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("nested_fts".to_string(), 4, "meta.b".to_string());
+        batch_store.append(batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&batch, 0, Some(0))
+            .unwrap();
+        let indexes = Arc::new(indexes);
+        let mut fields = stored_schema.fields().to_vec();
+        fields.push(Arc::new(Field::new("extra", DataType::Int64, true)));
+        let evolved_schema = Arc::new(ArrowSchema::new(fields));
+        for table_schema in [stored_schema.clone(), evolved_schema] {
+            let collector =
+                LsmDataSourceCollector::without_base_table("memory://".to_string(), vec![])
+                    .with_in_memory_memtables(
+                        uuid::Uuid::new_v4(),
+                        InMemoryMemTables {
+                            active: InMemoryMemTableRef {
+                                batch_store: batch_store.clone(),
+                                index_store: indexes.clone(),
+                                schema: stored_schema.clone(),
+                                generation: 1,
+                            },
+                            frozen: vec![],
+                        },
+                    );
+            let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], table_schema);
+            let plan = planner
+                .plan_search(
+                    FullTextSearchQuery::new("lance".to_string())
+                        .with_column("meta.b".to_string())
+                        .unwrap(),
+                    Some(10),
+                    None,
+                )
+                .await
+                .unwrap();
+            let ctx = datafusion::prelude::SessionContext::new();
+            let batches: Vec<RecordBatch> = plan
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let count: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+            assert_eq!(count, 1, "the unchanged nested text field still matches");
+        }
+    }
+
+    /// A row that becomes visible in the active memtable while a search is
+    /// being planned must not be returned alongside the older copy it replaces.
+    #[tokio::test]
+    async fn write_during_planning_returns_key_once() {
+        use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
+        use crate::dataset::mem_wal::scanner::sstable_cache::RunOnOpen;
+        use crate::index::DatasetIndexExt;
+        use lance_index::IndexType;
+        use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
+
+        let schema = fts_schema();
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let shard_id = uuid::Uuid::new_v4();
+
+        // Gen 1 (SSTable) holds id=1; the active gen 2 holds only id=2.
+        let gen1_uri = format!("{}/_mem_wal/{}/gen_1", base_uri, shard_id);
+        let mut gen1 =
+            write_dataset(&gen1_uri, vec![make_batch(&schema, &[1], &["lance old"])]).await;
+        gen1.create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_fts".to_string()),
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        let snapshot = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut index_store = IndexStore::new();
+        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.add_fts("text_fts".to_string(), 1, "text".to_string());
+        let initial = make_batch(&schema, &[2], &["lance other"]);
+        let (position, offset, _) = batch_store.append(initial.clone()).unwrap();
+        index_store
+            .insert_with_batch_position(&initial, offset, Some(position))
+            .unwrap();
+        let index_store = Arc::new(index_store);
+
+        // The concurrent write: a new version of id=1, appended and indexed so
+        // the active memtable's visible count grows mid-plan. The planner's
+        // first open resolves the index contract; the second loads the PK
+        // index for the block lists.
+        let cache = Arc::new(RunOnOpen::new(2, {
+            let batch_store = batch_store.clone();
+            let index_store = index_store.clone();
+            let update = make_batch(&schema, &[1], &["lance new"]);
+            move || {
+                let (position, offset, _) = batch_store.append(update.clone()).unwrap();
+                index_store
+                    .insert_with_batch_position(&update, offset, Some(position))
+                    .unwrap();
+            }
+        }));
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![snapshot])
+            .with_in_memory_memtables(
+                shard_id,
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store: batch_store.clone(),
+                        index_store: index_store.clone(),
+                        schema: schema.clone(),
+                        generation: 2,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema)
+            .with_sstable_cache(cache.clone());
+
+        let plan = planner
+            .plan_search(
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+                Some(10),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(cache.has_run(), "the write must land during planning");
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, datafusion::prelude::SessionContext::new().task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut ids: Vec<i32> = Vec::new();
+        for b in &batches {
+            let col = b
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            ids.extend((0..b.num_rows()).map(|i| col.value(i)));
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2], "each key must be returned once");
     }
 }

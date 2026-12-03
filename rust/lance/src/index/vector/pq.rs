@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_index::scalar::RowAddrTranslator;
+use lance_index::scalar::RowAddrTranslatorRef;
 use std::any::Any;
 use std::sync::Arc;
 
@@ -47,7 +49,7 @@ use tracing::{Level, instrument, span};
 pub use lance_index::vector::pq::PQBuildParams;
 use lance_linalg::kernels::normalize_fsl_owned;
 
-use super::VectorIndex;
+use super::{VectorIndex, reject_hamming_metric};
 use crate::Dataset;
 use crate::index::prefilter::PreFilter;
 use crate::index::vector::utils::maybe_sample_training_data;
@@ -249,6 +251,48 @@ impl Index for PQIndex {
                 "PQIndex::calculate_included_frags: PQ is not initialized".to_string(),
             ))
         }
+    }
+}
+
+impl PQIndex {
+    /// The one remap implementation behind the legacy `remap` and
+    /// `remap_streaming`: this page's addresses are the unit of translation.
+    async fn remap_with(&mut self, mapping: RowAddrTranslatorRef<'_>) -> Result<()> {
+        let num_vectors = self.row_ids.as_ref().unwrap().len();
+        // One page's addresses are the unit of translation.
+        let mapping = mapping
+            .resolve(self.row_ids.as_ref().unwrap().values().iter().copied())
+            .await?;
+        let row_ids = self.row_ids.as_ref().unwrap().values().iter();
+        let transposed_codes = self.code.as_ref().unwrap();
+        let remapped = row_ids
+            .enumerate()
+            .filter_map(|(vec_idx, old_row_id)| {
+                let new_row_id = mapping.get(*old_row_id);
+                // If the row id is not in the mapping then this row is not remapped and we keep as is
+                let new_row_id = new_row_id.unwrap_or(Some(*old_row_id));
+                new_row_id.map(|new_row_id| {
+                    (
+                        new_row_id,
+                        Self::get_pq_codes(transposed_codes, vec_idx, num_vectors),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+
+        self.row_ids = Some(Arc::new(UInt64Array::from_iter_values(
+            remapped.iter().map(|(row_id, _)| *row_id),
+        )));
+
+        let pq_codes =
+            UInt8Array::from_iter_values(remapped.into_iter().flat_map(|(_, code)| code));
+        let transposed_codes = transpose(
+            &pq_codes,
+            self.row_ids.as_ref().unwrap().len(),
+            self.pq.num_sub_vectors,
+        );
+        self.code = Some(Arc::new(transposed_codes));
+        Ok(())
     }
 }
 
@@ -467,37 +511,11 @@ impl VectorIndex for PQIndex {
     }
 
     async fn remap(&mut self, mapping: &RowAddrRemap) -> Result<()> {
-        let num_vectors = self.row_ids.as_ref().unwrap().len();
-        let row_ids = self.row_ids.as_ref().unwrap().values().iter();
-        let transposed_codes = self.code.as_ref().unwrap();
-        let remapped = row_ids
-            .enumerate()
-            .filter_map(|(vec_idx, old_row_id)| {
-                let new_row_id = mapping.get(*old_row_id);
-                // If the row id is not in the mapping then this row is not remapped and we keep as is
-                let new_row_id = new_row_id.unwrap_or(Some(*old_row_id));
-                new_row_id.map(|new_row_id| {
-                    (
-                        new_row_id,
-                        Self::get_pq_codes(transposed_codes, vec_idx, num_vectors),
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
+        self.remap_with(mapping.into()).await
+    }
 
-        self.row_ids = Some(Arc::new(UInt64Array::from_iter_values(
-            remapped.iter().map(|(row_id, _)| *row_id),
-        )));
-
-        let pq_codes =
-            UInt8Array::from_iter_values(remapped.into_iter().flat_map(|(_, code)| code));
-        let transposed_codes = transpose(
-            &pq_codes,
-            self.row_ids.as_ref().unwrap().len(),
-            self.pq.num_sub_vectors,
-        );
-        self.code = Some(Arc::new(transposed_codes));
-        Ok(())
+    async fn remap_streaming(&mut self, translator: &RowAddrTranslator) -> Result<()> {
+        self.remap_with(translator.as_ref()).await
     }
 
     fn ivf_model(&self) -> &IvfModel {
@@ -505,7 +523,7 @@ impl VectorIndex for PQIndex {
     }
 
     fn quantizer(&self) -> Quantizer {
-        unimplemented!("only for IVF")
+        Quantizer::Product(self.pq.clone())
     }
 
     fn partition_size(&self, _: usize) -> usize {
@@ -530,7 +548,8 @@ impl VectorIndex for PQIndex {
 /// - `dim`: The dimension of the vectors.
 /// - `metric_type`: The metric type of the vectors.
 /// - `params`: The parameters to train the PQ model.
-/// - `ivf`: If provided, the IVF model to compute the residual for PQ training.
+/// - `ivf`: Optional IVF model for computing residuals. The model must contain nonempty centroids
+///   when training a new codebook.
 pub async fn build_pq_model(
     dataset: &Dataset,
     column: &str,
@@ -551,9 +570,18 @@ pub async fn build_pq_model_in_fragments(
     ivf: Option<&IvfModel>,
     fragment_ids: Option<&[u32]>,
 ) -> Result<ProductQuantizer> {
-    let num_codes = 2_usize.pow(params.num_bits as u32);
+    reject_hamming_metric("PQ", metric_type)?;
 
     if let Some(codebook) = &params.codebook {
+        let (_, value_type) =
+            crate::index::vector::utils::get_vector_type(dataset.schema(), column)?;
+        lance_index::vector::pq::validate_codebook_value_type(codebook.data_type(), &value_type)?;
+        lance_index::vector::pq::validate_supplied_codebook(
+            codebook.len(),
+            dim,
+            params.num_sub_vectors,
+            params.num_bits,
+        )?;
         let dt = if metric_type == MetricType::Cosine {
             info!("Normalize training data for PQ training: Cosine");
             MetricType::L2
@@ -578,12 +606,26 @@ pub async fn build_pq_model_in_fragments(
             ))),
         };
     }
+
+    let ivf_centroids = ivf
+        .map(|model| {
+            model
+                .centroids_array()
+                .filter(|centroids| !centroids.values().is_empty())
+                .ok_or_else(|| {
+                    Error::invalid_input("PQ residual training requires nonempty IVF centroids")
+                })
+        })
+        .transpose()?;
+
     info!(
         "Start to train PQ code: PQ{}, bits={}",
         params.num_sub_vectors, params.num_bits
     );
-    let expected_sample_size =
-        lance_index::vector::pq::num_centroids(params.num_bits as u32) * params.sample_rate;
+    // 2^num_bits panics on an unrepresentable num_bits, so it stays below the
+    // supplied-codebook branch, which rejects that input instead.
+    let num_codes = lance_index::vector::pq::num_centroids(params.num_bits as u32);
+    let expected_sample_size = num_codes * params.sample_rate;
     info!(
         "Loading training data for PQ. Sample size: {}",
         expected_sample_size
@@ -607,12 +649,12 @@ pub async fn build_pq_model_in_fragments(
         training_data = normalize_fsl_owned(training_data)?;
     }
 
-    let training_data = if let Some(ivf) = ivf {
+    let training_data = if let Some(centroids) = ivf_centroids {
         // Compute residual for PQ training.
         //
         // TODO: consolidate IVF models to `lance_index`.
         let ivf2 = lance_index::vector::ivf::new_ivf_transformer(
-            ivf.centroids.clone().unwrap(),
+            centroids.clone(),
             MetricType::L2,
             vec![],
         );
@@ -671,6 +713,7 @@ pub(crate) fn build_pq_storage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     use std::collections::HashMap;
     use std::{ops::Range, sync::Mutex};
@@ -763,6 +806,38 @@ mod tests {
         (Dataset::write(batches, test_uri, None).await.unwrap(), fsl)
     }
 
+    #[rstest::rstest]
+    #[case::train_codebook(false)]
+    #[case::supplied_codebook(true)]
+    #[tokio::test]
+    async fn test_pq_model_rejects_hamming(#[case] supplied_codebook: bool) {
+        const DIM: usize = 8;
+        let dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                lance_datagen::array::rand_vec::<Float32Type>((DIM as u32).into()),
+            )
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(16))
+            .await
+            .unwrap();
+
+        let mut params = PQBuildParams::new(2, 4);
+        if supplied_codebook {
+            params.codebook = Some(Arc::new(Float32Array::from(vec![0.0; 16 * DIM])));
+        }
+        let error = build_pq_model(&dataset, "vector", DIM, MetricType::Hamming, &params, None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("PQ does not support the hamming metric"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_build_pq_model_l2() {
         let test_dir = TempStrDir::default();
@@ -796,6 +871,22 @@ mod tests {
             .for_each(|v| {
                 assert!((99.0..121.0).contains(v));
             });
+    }
+
+    #[tokio::test]
+    async fn test_build_pq_model_rejects_empty_ivf_centroids() {
+        let (dataset, vectors) = generate_dataset("memory://", 100.0..120.0).await;
+        let ivf = IvfModel::new(vectors.as_ref().slice(0, 0), None);
+        let params = PQBuildParams::new(16, 8);
+        let err = build_pq_model(&dataset, "vector", DIM, MetricType::L2, &params, Some(&ivf))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+        assert!(
+            err.to_string().contains("nonempty IVF centroids"),
+            "got {err}"
+        );
     }
 
     #[tokio::test]
@@ -837,7 +928,6 @@ mod tests {
         assert_eq!(pq.num_bits, 8);
         assert_eq!(pq.dimension, DIM);
 
-        #[allow(clippy::redundant_clone)]
         let codebook = pq.codebook.clone();
         assert_eq!(codebook.len(), 256);
         codebook
@@ -900,6 +990,41 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, Error::Unprocessable { .. }));
+    }
+
+    /// The supplied codebook is checked before 2^num_bits is derived, so a
+    /// num_bits that does not fit reports the input rather than overflowing.
+    #[tokio::test]
+    async fn test_build_pq_model_rejects_unrepresentable_num_bits() {
+        let test_dir = TempStrDir::default();
+        let test_uri = test_dir.as_str();
+
+        let dim = 16;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+            ),
+            false,
+        )]));
+
+        let vectors = generate_random_array_with_seed::<Float32Type>(dim * 10, [11u8; 32]);
+        let fsl = FixedSizeListArray::try_new_from_values(vectors, dim as i32).unwrap();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
+        let dataset = Dataset::write(reader, test_uri, None).await.unwrap();
+
+        let codebook = Arc::new(generate_random_array_with_seed::<Float32Type>(
+            dim, [12u8; 32],
+        ));
+        let params = PQBuildParams::with_codebook(4, usize::BITS as usize, codebook);
+        let err = build_pq_model(&dataset, "vector", dim, MetricType::L2, &params, None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+        assert!(err.to_string().contains("not representable"), "got {err}");
     }
 
     struct TestPreFilter {
@@ -983,6 +1108,7 @@ mod tests {
             upper_bound: None,
             minimum_nprobes: 1,
             maximum_nprobes: None,
+            search_effort: 0.5,
             ef: None,
             refine_factor: None,
             metric_type: Some(DistanceType::L2),
@@ -990,6 +1116,8 @@ mod tests {
             query_parallelism: DEFAULT_QUERY_PARALLELISM,
             dist_q_c: 0.0,
             approx_mode: Default::default(),
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
         };
         let is_empty_threads = Arc::new(Mutex::new(Vec::new()));
         let pre_filter = Arc::new(TestPreFilter::with_thread_capture(
