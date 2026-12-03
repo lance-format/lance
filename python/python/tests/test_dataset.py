@@ -123,6 +123,10 @@ def test_input_data(tmp_path: Path, schema, data):
             id="streaming-scanner",
         ),
         pytest.param(lambda table: iter(table.to_batches()), id="iterator"),
+        pytest.param(
+            lambda table: _ArrowStream(table, ignore_requested_schema=True),
+            id="pycapsule-request-ignored",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -6576,12 +6580,15 @@ def _commit_competing_write(uri, conflict_kind="update"):
 
 
 class _ArrowStream:
-    def __init__(self, data):
+    def __init__(self, data, *, ignore_requested_schema=False):
         self._reader = data.to_reader(max_chunksize=1)
         self.requested_schemas = []
+        self._ignore_requested_schema = ignore_requested_schema
 
     def __arrow_c_stream__(self, requested_schema=None):
         self.requested_schemas.append(requested_schema)
+        if self._ignore_requested_schema:
+            requested_schema = None
         return self._reader.__arrow_c_stream__(requested_schema)
 
 

@@ -184,9 +184,10 @@ def _coerce_source(data_obj, schema: Optional[pa.Schema] = None) -> _WriteSource
                 "Arrow PyCapsule stream input requires pyarrow>=15.0, "
                 f"got {pa.__version__}"
             )
+        # A PyCapsule producer may ignore the requested schema.
         return _WriteSource.from_reader(
             pa.RecordBatchReader.from_stream(data_obj, schema=schema)
-        )
+        ).cast(schema)
     return _iterable_source(data_obj, schema)
 
 
