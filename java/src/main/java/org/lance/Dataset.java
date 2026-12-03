@@ -2937,7 +2937,8 @@ public class Dataset implements Closeable {
 
   /**
    * Execute SQL query on the dataset. The underlying SQL engine is DataFusion. Please refer to the
-   * DataFusion documentation for supported SQL syntax.
+   * DataFusion documentation for supported SQL syntax. The {@code hybrid} table function combines
+   * vector and full-text search on this snapshot using the configured SQL table name.
    *
    * @param sql SELECT statement to execute. The default FROM table name is `dataset`, for example:
    *     SELECT * FROM `dataset` LIMIT 10. If FROM table name is a custom value, the {@link

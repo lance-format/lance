@@ -4,11 +4,12 @@
 use crate::Dataset;
 use crate::datafusion::LanceTableProvider;
 use crate::dataset::scanner::validate_batch_size;
+use crate::dataset::udtf::{HybridQueryUDTF, hybrid::HybridTableProvider};
 use crate::dataset::utils::to_logical_stream;
 use arrow_array::RecordBatch;
-use datafusion::common::{DataFusionError, ParamValues, ResolvedTableReference, TableReference};
+use datafusion::common::{DataFusionError, ParamValues, TableReference};
 use datafusion::dataframe::DataFrame;
-use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::datasource::{MemTable, TableProvider, source_as_provider};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::{Expr as LogicalExpr, LogicalPlan};
 use datafusion::physical_plan::execute_stream;
@@ -293,7 +294,8 @@ impl SqlQueryBuilder {
         if let Some(batch_size_bytes) = self.batch_size_bytes {
             provider = provider.with_batch_size_bytes(batch_size_bytes);
         }
-        ctx.register_table(self.table_name.as_str(), Arc::new(provider))?;
+        let provider = Arc::new(provider);
+        ctx.register_table(self.table_name.as_str(), provider.clone())?;
         // Register the extra tables, keeping the LAST provider for a name registered more than once (registering
         // the same name into the context twice would otherwise error). Iterate in reverse and skip names already
         // registered, so a later duplicate wins.
@@ -319,6 +321,13 @@ impl SqlQueryBuilder {
             }
         }
         register_functions(&ctx);
+        ctx.register_udtf(
+            "hybrid",
+            Arc::new(HybridQueryUDTF::for_dataset_sql(
+                dataset_table,
+                provider.clone(),
+            )),
+        );
         let state = ctx.state();
         let dialect = state.config_options().sql_parser.dialect;
         let statement = state
@@ -330,13 +339,9 @@ impl SqlQueryBuilder {
             .statement_to_plan(statement)
             .await
             .map_err(planning_error)?;
-        let plan = if safe_to_inject_system_columns(
-            &plan,
-            &columns,
-            &dataset_table,
-            &catalog_options.default_catalog,
-            &catalog_options.default_schema,
-        ) && project_system_columns(&mut projected, &columns)
+        let plan = if (row_id || row_addr)
+            && safe_to_inject_system_columns(&plan, &columns, &provider)
+            && project_system_columns(&mut projected, &columns)
         {
             // Fall back to the original plan when the rewritten statement
             // fails to plan (e.g. another expression aliased to a system
@@ -369,22 +374,22 @@ impl SqlQueryBuilder {
 /// 2. Name lineage: no intermediate projection redefines an enabled system
 ///    column name (e.g. `SELECT (_rowid + 1) AS _rowid` in a subquery), so
 ///    the injected identifiers can only bind to the real scan columns.
-/// 3. Table identity: the scan targets the query's resolved dataset table, not
-///    an additional table whose ordinary columns may use system-like names.
+/// 3. Table identity: the scan reads the selected dataset directly or through
+///    its hybrid function. Other registered tables may use system-like names.
 fn safe_to_inject_system_columns(
     plan: &LogicalPlan,
     columns: &[(bool, &str)],
-    dataset_table: &ResolvedTableReference,
-    default_catalog: &str,
-    default_schema: &str,
+    dataset_table: &Arc<LanceTableProvider>,
 ) -> bool {
     match plan {
-        LogicalPlan::TableScan(scan) => {
-            scan.table_name
-                .clone()
-                .resolve(default_catalog, default_schema)
-                == *dataset_table
-        }
+        LogicalPlan::TableScan(scan) => source_as_provider(&scan.source).is_ok_and(|source| {
+            source
+                .downcast_ref::<LanceTableProvider>()
+                .is_some_and(|table| std::ptr::eq(table, dataset_table.as_ref()))
+                || source
+                    .downcast_ref::<HybridTableProvider>()
+                    .is_some_and(|hybrid| hybrid.reads_from(dataset_table))
+        }),
         LogicalPlan::Projection(projection) => {
             let shadows_system_column = projection
                 .schema
@@ -404,26 +409,15 @@ fn safe_to_inject_system_columns(
                     !matches!(expr, LogicalExpr::Column(column) if &column.name == field.name())
                 });
             !shadows_system_column
-                && safe_to_inject_system_columns(
-                    &projection.input,
-                    columns,
-                    dataset_table,
-                    default_catalog,
-                    default_schema,
-                )
+                && safe_to_inject_system_columns(&projection.input, columns, dataset_table)
         }
         LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
-        | LogicalPlan::SubqueryAlias(_) => plan.inputs().iter().all(|input| {
-            safe_to_inject_system_columns(
-                input,
-                columns,
-                dataset_table,
-                default_catalog,
-                default_schema,
-            )
-        }),
+        | LogicalPlan::SubqueryAlias(_) => plan
+            .inputs()
+            .iter()
+            .all(|input| safe_to_inject_system_columns(input, columns, dataset_table)),
         _ => false,
     }
 }
