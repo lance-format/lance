@@ -91,6 +91,7 @@ impl Scanner {
             probe_params: ProbeParams::default(),
             quantized_refine_factor: None,
             warp_imputation_rank: None,
+            match_index: false,
             nearest_query_count: 1,
             is_batch_nearest: false,
             use_stats: true,
@@ -1407,6 +1408,32 @@ impl Scanner {
     /// ```
     pub fn warp_imputation_rank(&mut self, imputation_rank: usize) -> &mut Self {
         self.warp_imputation_rank = Some(imputation_rank);
+        self
+    }
+
+    /// Report which vector of each result row a multivector search matched.
+    ///
+    /// Adds the `_match_index` column: per query vector, the position in the
+    /// row's multivector of the stored vector closest to it. An entry is null
+    /// where the index did not score that query vector against the row.
+    ///
+    /// IVF_FLAT, IVF_PQ and IVF_SQ indices store each vector's position and
+    /// answer this without reading the rows. Rows the index has no position
+    /// for, such as those indexed by an older version, are read and scored
+    /// exactly, as is every result row of a search that has no such index.
+    ///
+    /// ```
+    /// # use arrow_array::Float32Array;
+    /// # use lance::{Dataset, Result};
+    /// # async fn search(dataset: &Dataset) -> Result<()> {
+    /// let query = Float32Array::from(vec![0.0_f32; 128]);
+    /// let mut scanner = dataset.scan();
+    /// scanner.nearest("frames", &query, 10)?.with_match_index();
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_match_index(&mut self) -> &mut Self {
+        self.match_index = true;
         self
     }
 

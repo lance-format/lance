@@ -1295,6 +1295,31 @@ pub struct IvfIndexStatistics {
     centroids: Option<Vec<Vec<f32>>>,
     loss: Option<f64>,
     index_file_version: IndexFileVersion,
+    /// Absent for index types that never store positions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    element_index: Option<ElementIndexStatistics>,
+}
+
+/// Whether a multivector index can say which vector of a row matched. Not
+/// meaningful for a column of single vectors.
+#[derive(Serialize)]
+pub struct ElementIndexStatistics {
+    /// The index has the position column.
+    stored: bool,
+    /// The index was built with positions turned off.
+    disabled: bool,
+    /// Vectors without a position; a search re-scores their rows.
+    num_vectors_missing: u64,
+}
+
+impl ElementIndexStatistics {
+    pub(crate) fn new(stored: bool, disabled: bool, num_vectors_missing: u64) -> Self {
+        Self {
+            stored,
+            disabled,
+            num_vectors_missing,
+        }
+    }
 }
 
 /// Environment variable controlling whether vector index statistics include
@@ -1436,6 +1461,7 @@ impl Index for IVFIndex {
             centroids: centroid_vecs,
             loss: self.ivf.loss(),
             index_file_version: IndexFileVersion::Legacy,
+            element_index: None,
         })?)
     }
 
@@ -6206,6 +6232,7 @@ mod tests {
             centroids: None,
             loss: None,
             index_file_version: IndexFileVersion::V3,
+            element_index: None,
         };
         let json = serde_json::to_value(&stats).unwrap();
         assert!(json.get("centroids").is_none());

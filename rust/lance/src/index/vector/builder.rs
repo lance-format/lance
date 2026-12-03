@@ -13,7 +13,7 @@ use std::{
 use arrow::array::{AsArray as _, PrimitiveBuilder, UInt64Builder};
 use arrow::compute::sort_to_indices;
 use arrow::datatypes::{self};
-use arrow::datatypes::{Float16Type, Float64Type, UInt8Type, UInt64Type};
+use arrow::datatypes::{Float16Type, Float64Type, UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::types::Float32Type;
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, BooleanArray, FixedSizeListArray, PrimitiveArray,
@@ -59,7 +59,10 @@ use lance_index::vector::v3::shuffler::{
     DEFAULT_PARTITION_WINDOW_BYTES, EmptyReader, IvfShufflerReader, create_ivf_shuffler,
 };
 use lance_index::vector::v3::subindex::SubIndexType;
-use lance_index::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN, PQ_CODE_COLUMN, VectorIndex};
+use lance_index::vector::{
+    ELEMENT_INDEX_COLUMN, ELEMENT_INDEX_DISABLED, ELEMENT_INDEX_FIELD, ELEMENT_INDEX_METADATA_KEY,
+    LOSS_METADATA_KEY, PART_ID_COLUMN, PQ_CODE_COLUMN, VectorIndex,
+};
 use lance_index::vector::{PART_ID_FIELD, ivf::IvfTransformer, ivf::storage::IvfModel};
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, pb,
@@ -388,6 +391,10 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     dataset: Option<Dataset>,
     shuffler: Option<Arc<dyn Shuffler>>,
     ivf_params: Option<IvfBuildParams>,
+    /// Positions turned off by the index this build extends.
+    element_index_disabled: bool,
+    /// A remap writes the position column exactly when its source has it.
+    remapped_element_index: Option<bool>,
     quantizer_params: Option<Q::BuildParams>,
     sub_index_params: Option<S::BuildParams>,
     _temp_dir: TempStdDir, // store this for keeping the temp dir alive and clean up after build
@@ -517,8 +524,23 @@ impl BuiltPartition {
 }
 
 /// The `S × Q`-specific facts `merge_partitions` needs to write the index files.
+/// Columns a test indexes the way a writer older than the position column did.
+#[cfg(test)]
+pub(crate) static PRE_POSITION_WRITER_COLUMNS: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// See [`ELEMENT_INDEX_METADATA_KEY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElementIndexLayout {
+    /// Not a multivector index that can store positions: nothing is recorded.
+    Unsupported,
+    Disabled,
+    Stored,
+}
+
 struct MergeLayout {
     quantization_type: QuantizationType,
+    element_index: ElementIndexLayout,
     /// Storage schema fields when the quantizer stores codes (not flat).
     storage_fields: Vec<Field>,
     index_schema: Schema,
@@ -620,6 +642,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             dataset: Some(dataset),
             shuffler: Some(shuffler.into()),
             ivf_params,
+            element_index_disabled: false,
+            remapped_element_index: None,
             quantizer_params,
             sub_index_params: Some(sub_index_params),
             _temp_dir: temp_dir,
@@ -690,6 +714,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             dataset: Some(dataset),
             shuffler: None,
             ivf_params: None,
+            element_index_disabled: false,
+            remapped_element_index: None,
             quantizer_params: None,
             sub_index_params: None,
             _temp_dir: temp_dir,
@@ -806,6 +832,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
         log::info!("remap {} partitions", ivf.num_partitions());
         let existing_index = self.existing_indices[0].index.clone();
+        self.remapped_element_index = Some(existing_index.stores_element_index());
         let owned_fragments = owned_fragments.cloned().map(Arc::new);
         let build_iter = (0..ivf.num_partitions()).map(move |part_id| {
             let existing_index = existing_index.clone();
@@ -894,6 +921,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     /// Read existing rows from `sources`, keeping only the rows each segment is still
     /// allowed to contribute. See [`ExistingIndex`].
+    /// Carry [`IvfBuildParams::element_index`] of the index this build
+    /// extends, for builds that take no IVF parameters.
+    pub fn with_element_index(&mut self, enabled: bool) -> &mut Self {
+        self.element_index_disabled = !enabled;
+        self
+    }
+
     pub fn with_existing_index_sources(&mut self, sources: Vec<ExistingIndex>) -> &mut Self {
         self.existing_indices = sources;
         self
@@ -1196,11 +1230,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     builder.batch_size(batch_size).batch_readahead(readahead);
                     let max_vectors = (RAW_VECTOR_FETCH_BYTES / vector_bytes).max(1);
                     let column = self.column.clone();
+                    let element_index = self.element_index();
                     let slices = builder
                         .try_into_stream()
                         .await?
                         .map(move |batch| {
-                            split_multivector_rows(&batch?, &column, max_vectors)
+                            let batch = with_element_base(batch?, &column, element_index)?;
+                            split_multivector_rows(&batch, &column, max_vectors)
                                 .map(|slices| stream::iter(slices.into_iter().map(Ok)))
                         })
                         .try_flatten();
@@ -1284,6 +1320,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 None,
             )?,
         );
+        let (column, element_index) = (self.column.clone(), self.element_index());
+        let data = data.map(move |batch| with_element_base(batch?, &column, element_index));
 
         let shuffle_reader = shuffle_transformed(
             data.boxed(),
@@ -1500,6 +1538,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             partition_adjustment,
             build_partition,
             load_partition_graphs,
+            self.element_index(),
         ))
     }
 
@@ -1852,7 +1891,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     fn merge_layout(&self, quantizer: &Q) -> Result<MergeLayout> {
         let quantization_type = Q::quantization_type();
-        let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
+        let mut storage_fields = vec![ROW_ID_FIELD.clone()];
+        if self.element_index() {
+            storage_fields.push(ELEMENT_INDEX_FIELD.clone());
+        }
+        storage_fields.push(quantizer.field());
         storage_fields.extend(quantizer.extra_fields());
         let transposed = match quantization_type {
             QuantizationType::Product | QuantizationType::Rabit => self.transpose_codes,
@@ -1868,6 +1911,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         let extra_buffer = metadata.extra_metadata()?;
         Ok(MergeLayout {
             quantization_type,
+            element_index: self.element_index_layout(),
             storage_fields,
             index_schema: S::schema().as_ref().try_into()?,
             sub_index_metadata_key: S::metadata_key(),
@@ -1898,10 +1942,52 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         Ok(index_type.target_partition_size())
     }
 
+    /// What the build records about each vector's position in its row.
+    fn element_index_layout(&self) -> ElementIndexLayout {
+        let multivector = self.dataset.as_ref().is_some_and(|dataset| {
+            is_multivector_column(dataset.schema(), &self.column).unwrap_or(false)
+        });
+        if !multivector || Q::quantization_type() == QuantizationType::Rabit {
+            return ElementIndexLayout::Unsupported;
+        }
+        // Rows encoded ahead of the build carry no positions.
+        if self.ivf_params.as_ref().is_some_and(|p| {
+            p.precomputed_shuffle_buffers.is_some()
+                || p.precomputed_partition_artifact_uri.is_some()
+        }) {
+            return ElementIndexLayout::Unsupported;
+        }
+        #[cfg(test)]
+        if PRE_POSITION_WRITER_COLUMNS
+            .lock()
+            .unwrap()
+            .contains(&self.column)
+        {
+            return ElementIndexLayout::Unsupported;
+        }
+        let disabled = self.element_index_disabled
+            || self.ivf_params.as_ref().is_some_and(|p| !p.element_index)
+            || self
+                .existing_indices
+                .iter()
+                .any(|existing| existing.index.element_index_disabled());
+        match self.remapped_element_index {
+            _ if disabled => ElementIndexLayout::Disabled,
+            Some(false) => ElementIndexLayout::Unsupported,
+            _ => ElementIndexLayout::Stored,
+        }
+    }
+
+    /// Whether the index stores each vector's position in its multivector row.
+    fn element_index(&self) -> bool {
+        self.element_index_layout() == ElementIndexLayout::Stored
+    }
+
     fn partition_adjuster(&self) -> PartitionAdjuster<'_> {
         PartitionAdjuster {
             store: &self.store,
             column: self.column.clone(),
+            element_index: self.element_index(),
             temp_dir: &self.temp_dir,
             distance_type: self.distance_type,
             dataset: self.dataset.as_ref(),
@@ -1922,6 +2008,7 @@ fn build_merged_partitions(
     partition_adjustment: Option<PartitionAdjustment>,
     build_partition: BuildPartitionFn,
     load_partition_graphs: Option<LoadPartitionGraphsFn>,
+    element_index: bool,
 ) -> BuildStream {
     let partition_adjustment = Arc::new(partition_adjustment);
     let build_iter = (0..num_partitions).map(move |partition| {
@@ -1961,10 +2048,17 @@ fn build_merged_partitions(
                     partition,
                     &[],
                     Some(split_reader.as_ref().unwrap().as_ref()),
+                    element_index,
                 )
                 .await?
             } else {
-                take_partition_batches(partition, indices.as_ref(), Some(reader.as_ref())).await?
+                take_partition_batches(
+                    partition,
+                    indices.as_ref(),
+                    Some(reader.as_ref()),
+                    element_index,
+                )
+                .await?
             };
 
             // For unaffected partitions during a split, vectors from
@@ -1976,7 +2070,8 @@ fn build_merged_partitions(
                     drop_row_ids(&mut batches, reindexed_row_ids)?;
                 }
                 let (extra, extra_loss) =
-                    take_partition_batches(partition, &[], Some(sr.as_ref())).await?;
+                    take_partition_batches(partition, &[], Some(sr.as_ref()), element_index)
+                        .await?;
                 batches.extend(extra);
                 loss += extra_loss;
             }
@@ -1990,9 +2085,13 @@ fn build_merged_partitions(
             }) = partition_adjustment.as_ref()
             {
                 drop_row_ids(&mut batches, reindexed_row_ids)?;
-                let (extra, extra_loss) =
-                    take_partition_batches(partition, &[], Some(join_shuffle_reader.as_ref()))
-                        .await?;
+                let (extra, extra_loss) = take_partition_batches(
+                    partition,
+                    &[],
+                    Some(join_shuffle_reader.as_ref()),
+                    element_index,
+                )
+                .await?;
                 batches.extend(extra);
                 loss += extra_loss;
             }
@@ -2239,6 +2338,7 @@ async fn take_partition_batches(
     part_id: usize,
     existing_indices: &[ExistingIndex],
     reader: Option<&dyn ShuffleReader>,
+    element_index: bool,
 ) -> Result<(Vec<RecordBatch>, f64)> {
     let mut batches = Vec::new();
     for source in existing_indices.iter() {
@@ -2305,6 +2405,21 @@ async fn take_partition_batches(
             }
         }
 
+        // The output has the position column or it does not; a source that
+        // lacks it contributes nulls.
+        for batch in part_batches.iter_mut() {
+            let has_elements = batch.column_by_name(ELEMENT_INDEX_COLUMN).is_some();
+            if has_elements && !element_index {
+                *batch = batch.drop_column(ELEMENT_INDEX_COLUMN)?;
+            } else if !has_elements && element_index {
+                let row_id = batch.schema().index_of(ROW_ID)?;
+                *batch = batch.try_with_column_at(
+                    row_id + 1,
+                    ELEMENT_INDEX_FIELD.clone(),
+                    Arc::new(UInt32Array::new_null(batch.num_rows())),
+                )?;
+            }
+        }
         batches.extend(part_batches);
     }
 
@@ -2370,6 +2485,7 @@ async fn merge_partitions(
     } = target;
     let MergeLayout {
         quantization_type,
+        element_index,
         storage_fields,
         index_schema,
         sub_index_metadata_key,
@@ -2412,6 +2528,7 @@ async fn merge_partitions(
     let num_partitions = ivf.num_partitions();
     let mut ordered_results = OrderedPartitionResults::new(num_partitions);
     let mut total_loss = 0.0;
+    let mut vectors_without_element = 0u64;
     log::info!("merging {} partitions", num_partitions);
     while let Some(result) = build_stream.try_next().await? {
         let partition_id = result.value.partition_id;
@@ -2483,6 +2600,9 @@ async fn merge_partitions(
                             batch = batch.replace_column_by_name(RABIT_CODE_COLUMN, unpacked)?;
                         }
 
+                        if let Some(elements) = batch.column_by_name(ELEMENT_INDEX_COLUMN) {
+                            vectors_without_element += elements.null_count() as u64;
+                        }
                         if storage_writer.is_none() {
                             let storage_schema: Schema = batch.schema_ref().as_ref().try_into()?;
                             storage_writer = Some(file_versions::create_writer(
@@ -2569,6 +2689,16 @@ async fn merge_partitions(
         .expect("storage writer must be initialized before final metadata write");
     let storage_ivf_pb = pb::Ivf::try_from(&storage_ivf)?;
     storage_writer.add_schema_metadata(DISTANCE_TYPE_KEY, distance_type.to_string());
+    match element_index {
+        ElementIndexLayout::Unsupported => {}
+        ElementIndexLayout::Disabled => {
+            storage_writer.add_schema_metadata(ELEMENT_INDEX_METADATA_KEY, ELEMENT_INDEX_DISABLED)
+        }
+        ElementIndexLayout::Stored => storage_writer.add_schema_metadata(
+            ELEMENT_INDEX_METADATA_KEY,
+            vectors_without_element.to_string(),
+        ),
+    }
     let ivf_buffer_pos = storage_writer
         .add_global_buffer(storage_ivf_pb.encode_to_vec().into())
         .await?;
@@ -2765,6 +2895,7 @@ async fn shuffle_transformed(
 struct PartitionAdjuster<'a> {
     store: &'a ObjectStore,
     column: String,
+    element_index: bool,
     temp_dir: &'a Path,
     distance_type: DistanceType,
     dataset: Option<&'a Dataset>,
@@ -2829,9 +2960,13 @@ impl PartitionAdjuster<'_> {
     fn flatten_raw_vectors(
         &self,
         batch: &RecordBatch,
-    ) -> Result<(UInt64Array, FixedSizeListArray)> {
-        let batch = Flatten::new(&self.column).transform(batch)?;
+    ) -> Result<(UInt64Array, Option<UInt32Array>, FixedSizeListArray)> {
+        let batch = with_element_base(batch.clone(), &self.column, self.element_index)?;
+        let batch = Flatten::new(&self.column).transform(&batch)?;
         let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().clone();
+        let elements = batch
+            .column_by_name(ELEMENT_INDEX_COLUMN)
+            .map(|elements| elements.as_primitive::<UInt32Type>().clone());
         let vectors = batch
             .column_by_qualified_name(&self.column)
             .ok_or(Error::invalid_input(format!(
@@ -2841,7 +2976,7 @@ impl PartitionAdjuster<'_> {
             )))?
             .as_fixed_size_list()
             .clone();
-        Ok((row_ids, vectors))
+        Ok((row_ids, elements, vectors))
     }
 
     /// Decide which partitions to split and which to join away, from the
@@ -3064,11 +3199,13 @@ impl PartitionAdjuster<'_> {
         // worker. The rows held at once are then bounded by the fetch budget,
         // not by the number of affected rows or CPUs.
         let column = self.column.clone();
+        let element_index = self.element_index;
         let num_workers = get_num_compute_intensive_cpus().max(1);
         let slices = regroup_by_bytes(Box::pin(fetched), RAW_VECTOR_FETCH_BYTES)
             .map(move |batch| -> Result<_> {
                 // For multivector, flatten
-                let batch = Flatten::new(&column).transform(&batch?)?;
+                let batch = with_element_base(batch?, &column, element_index)?;
+                let batch = Flatten::new(&column).transform(&batch)?;
                 Ok(stream::iter(
                     slice_evenly(batch, num_workers).map(Ok::<_, Error>),
                 ))
@@ -3494,7 +3631,7 @@ impl PartitionAdjuster<'_> {
                 .await?;
                 let mut chunks = Box::pin(regroup_by_bytes(fetched, RAW_VECTOR_FETCH_BYTES));
                 while let Some(chunk) = chunks.try_next().await? {
-                    let (row_ids, vectors) = self.flatten_raw_vectors(&chunk)?;
+                    let (row_ids, elements, vectors) = self.flatten_raw_vectors(&chunk)?;
                     for start in (0..row_ids.len()).step_by(JOIN_VECTORS_PER_BATCH) {
                         let end = (start + JOIN_VECTORS_PER_BATCH).min(row_ids.len());
                         let mut assign_ops: BTreeMap<u32, Vec<AssignOp>> = BTreeMap::new();
@@ -3522,10 +3659,11 @@ impl PartitionAdjuster<'_> {
                             } else {
                                 overflowed += 1;
                             }
-                            assign_ops
-                                .entry(target)
-                                .or_default()
-                                .push(AssignOp::Add((row_ids.value(i), vector)));
+                            assign_ops.entry(target).or_default().push(AssignOp::Add((
+                                row_ids.value(i),
+                                elements.as_ref().map(|elements| elements.value(i)),
+                                vector,
+                            )));
                         }
                         for (target, ops) in assign_ops {
                             let batch = Self::build_assign_batch::<T>(
@@ -3610,23 +3748,25 @@ impl PartitionAdjuster<'_> {
         // build the input batch with schema | row_id | vector | part_id |
         let mut row_ids_builder = UInt64Builder::with_capacity(num_rows);
         let mut vector_builder = PrimitiveBuilder::<T>::with_capacity(num_rows * dimension);
-        for AssignOp::Add((row_id, vector)) in ops {
+        let mut elements = Vec::with_capacity(num_rows);
+        for AssignOp::Add((row_id, element, vector)) in ops {
             row_ids_builder.append_value(*row_id);
+            elements.extend(*element);
             vector_builder.append_array(vector.as_primitive::<T>());
         }
         let row_ids = row_ids_builder.finish();
         let vector =
             FixedSizeListArray::try_new_from_values(vector_builder.finish(), dimension as i32)?;
         let part_ids = UInt32Array::from(vec![part_id; num_rows]);
-        let schema = arrow_schema::Schema::new(vec![
-            ROW_ID_FIELD.clone(),
-            vector_field.clone(),
-            PART_ID_FIELD.clone(),
-        ]);
-        let batch = RecordBatch::try_new(
-            Arc::new(schema),
-            vec![Arc::new(row_ids), Arc::new(vector), Arc::new(part_ids)],
-        )?;
+        let mut fields = vec![ROW_ID_FIELD.clone()];
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(row_ids)];
+        if elements.len() == num_rows && num_rows > 0 {
+            fields.push(ELEMENT_INDEX_FIELD.clone());
+            columns.push(Arc::new(UInt32Array::from(elements)));
+        }
+        fields.extend([vector_field.clone(), PART_ID_FIELD.clone()]);
+        columns.extend([Arc::new(vector) as ArrayRef, Arc::new(part_ids)]);
+        let batch = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)?;
         transformer.transform(&batch)
     }
 
@@ -3835,6 +3975,20 @@ fn multivector_scan_shape(row_bytes: usize, cpus: usize) -> (usize, usize) {
     (batch_size, readahead.clamp(1, cpus.max(1)))
 }
 
+/// With `element_index`, give a batch of multivector rows the
+/// [`ELEMENT_INDEX_COLUMN`] `Flatten` numbers each row's vectors from: zero,
+/// unless the batch already says where its rows start.
+fn with_element_base(batch: RecordBatch, column: &str, element_index: bool) -> Result<RecordBatch> {
+    let is_multivector = batch
+        .column_by_name(column)
+        .is_some_and(|vectors| matches!(vectors.data_type(), DataType::List(_)));
+    if !element_index || !is_multivector || batch.column_by_name(ELEMENT_INDEX_COLUMN).is_some() {
+        return Ok(batch);
+    }
+    let bases = UInt32Array::from(vec![0; batch.num_rows()]);
+    Ok(batch.try_with_column(ELEMENT_INDEX_FIELD.clone(), Arc::new(bases))?)
+}
+
 /// Split `batch` so that no row holds more than `max_vectors` vectors of the
 /// multivector `column`: a longer row becomes several one-row batches, each
 /// carrying the row's other columns and a slice of its vectors. Rows between
@@ -3883,6 +4037,10 @@ fn split_multivector_rows(
             );
             let mut columns = batch.slice(row, 1).columns().to_vec();
             columns[index] = Arc::new(slice);
+            if let Some((base_index, _)) = batch.schema().column_with_name(ELEMENT_INDEX_COLUMN) {
+                let base = columns[base_index].as_primitive::<UInt32Type>().value(0);
+                columns[base_index] = Arc::new(UInt32Array::from(vec![base + offset as u32]));
+            }
             slices.push(RecordBatch::try_new(batch.schema(), columns)?);
         }
     }
@@ -4081,7 +4239,9 @@ struct SplitResult {
 
 #[derive(Debug, Clone)]
 enum AssignOp {
-    Add((u64, ArrayRef)),
+    /// A vector to add: its row id, its position in a multivector row when
+    /// the index stores positions, and its values.
+    Add((u64, Option<u32>, ArrayRef)),
 }
 
 enum PartitionAdjustment {
@@ -6066,6 +6226,38 @@ mod tests {
         assert_eq!(slices.len(), expected_batches);
     }
 
+    /// A sliced long row still numbers its vectors by their place in the row.
+    #[rstest::rstest]
+    fn split_multivector_rows_keeps_positions(#[values(1, 2, 3, 100)] max_vectors: usize) {
+        const A: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+        let lengths = [5, 0, 1, 3, 2];
+        let rows: Vec<Vec<[f32; 4]>> = lengths.iter().map(|&len| vec![A; len]).collect();
+        let batch = multivector_batch(&rows, 0)
+            .try_with_column(
+                ROW_ID_FIELD.clone(),
+                Arc::new(UInt64Array::from_iter_values(0..5)),
+            )
+            .unwrap();
+        let batch = with_element_base(batch, "vec", true).unwrap();
+
+        let mut positions = vec![Vec::new(); lengths.len()];
+        for slice in split_multivector_rows(&batch, "vec", max_vectors).unwrap() {
+            let flat = Flatten::new("vec").transform(&slice).unwrap();
+            let row_ids = flat[ROW_ID].as_primitive::<UInt64Type>();
+            let elements = flat[ELEMENT_INDEX_COLUMN].as_primitive::<datatypes::UInt32Type>();
+            for (row_id, element) in row_ids.values().iter().zip(elements.values()) {
+                positions[*row_id as usize].push(*element);
+            }
+        }
+        for (row, &len) in lengths.iter().enumerate() {
+            assert_eq!(
+                positions[row],
+                (0..len as u32).collect::<Vec<_>>(),
+                "row {row}"
+            );
+        }
+    }
+
     #[rstest::rstest]
     fn raw_vector_fetch_shape_fetches_multivectors_one_row_at_a_time(
         #[values(64 * 1024, 4 * 1024)] block_size: usize,
@@ -6501,7 +6693,9 @@ mod tests {
             partition_id: 0,
         };
 
-        let (batches, loss) = take_partition_batches(0, &[], Some(&reader)).await.unwrap();
+        let (batches, loss) = take_partition_batches(0, &[], Some(&reader), false)
+            .await
+            .unwrap();
 
         assert_eq!(loss, 0.0);
         assert_eq!(batches.len(), 1);
@@ -6566,6 +6760,7 @@ mod tests {
             true,
         );
         let layout = MergeLayout {
+            element_index: ElementIndexLayout::Unsupported,
             quantization_type: QuantizationType::Product,
             storage_fields: vec![ROW_ID_FIELD.clone(), quantizer_field],
             index_schema: FlatIndex::schema().as_ref().try_into().unwrap(),

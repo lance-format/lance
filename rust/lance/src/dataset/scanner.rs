@@ -535,6 +535,8 @@ pub struct Scanner {
     quantized_refine_factor: Option<u32>,
     /// WARP's `t'`; `None` scales it with the indexed corpus.
     warp_imputation_rank: Option<usize>,
+    /// Report which vector of a multivector row matched, as `_match_index`.
+    match_index: bool,
     nearest_query_count: usize,
     /// True when the query shape represents a batch of single-vector queries
     /// (list-like query on a fixed-size vector column, or multiple concatenated vectors).

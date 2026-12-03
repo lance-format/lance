@@ -93,12 +93,14 @@ use super::utils::{
 mod adaptive_probe;
 mod batch;
 mod batch_probe;
+mod match_index;
 mod refine;
 mod unordered;
 pub use unordered::UnorderedAnnTopK;
 pub mod warp;
 
 pub use batch::{ANNIvfBatchExec, new_knn_batch_exec};
+pub use match_index::MatchIndexExec;
 pub use refine::BatchRefineExec;
 
 use adaptive_probe::AutoProbePolicy;

@@ -133,6 +133,13 @@ pub struct IvfBuildParams {
 
     /// Storage options used to load precomputed partitions or a partition artifact.
     pub storage_options: Option<HashMap<String, String>>,
+
+    /// For a multivector column, store each vector's position in its row, so
+    /// a search can report which vector matched
+    /// ([`MATCH_INDEX_COL`](crate::vector::MATCH_INDEX_COL)) without reading
+    /// the row. Costs four bytes per vector. IVF_FLAT, IVF_PQ and IVF_SQ only.
+    /// Default: true.
+    pub element_index: bool,
 }
 
 impl Default for IvfBuildParams {
@@ -154,6 +161,7 @@ impl Default for IvfBuildParams {
             shuffle_partition_batches: 1024 * 10,
             shuffle_partition_concurrency: 2,
             storage_options: None,
+            element_index: true,
         }
     }
 }

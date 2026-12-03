@@ -15,7 +15,7 @@ use std::{
 use arrow::datatypes::{self, UInt8Type};
 use arrow_array::{ArrayRef, ArrowPrimitiveType, PrimitiveArray};
 use arrow_array::{
-    FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
+    FixedSizeListArray, RecordBatch, UInt8Array, UInt32Array, UInt64Array,
     cast::AsArray,
     types::{Float32Type, UInt64Type},
 };
@@ -53,15 +53,32 @@ use crate::vector::graph::{OrderedFloat, OrderedNode};
 use crate::{
     INDEX_METADATA_SCHEMA_KEY, IndexMetadata, pb,
     vector::{
-        PQ_CODE_COLUMN,
+        ELEMENT_INDEX_COLUMN, PQ_CODE_COLUMN,
         pq::transform::PQTransformer,
         quantizer::{Quantizer, QuantizerMetadata, QuantizerStorage},
-        storage::{DistCalculator, VectorStore, accumulate_distances_into_heap},
+        storage::{DistCalculator, VectorStore, accumulate_distances_into_heap, element_indices},
         transform::Transformer,
     },
 };
 
 pub const PQ_METADATA_KEY: &str = "lance:pq";
+
+/// A storage batch with `old`'s schema holding its `kept` rows under new row
+/// ids and re-transposed codes.
+fn storage_batch(
+    old: &RecordBatch,
+    kept: &[u32],
+    row_ids: Arc<UInt64Array>,
+    codes: Arc<FixedSizeListArray>,
+) -> Result<RecordBatch> {
+    let mut columns: Vec<ArrayRef> = vec![row_ids];
+    if let Some(elements) = element_indices(old) {
+        let kept = UInt32Array::from(kept.to_vec());
+        columns.push(arrow_select::take::take(&elements, &kept, None)?);
+    }
+    columns.push(codes);
+    Ok(RecordBatch::try_new(old.schema(), columns)?)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProductQuantizationMetadata {
@@ -198,6 +215,7 @@ pub struct ProductQuantizationStorage {
     // For easy access
     pq_code: Arc<UInt8Array>,
     row_ids: Arc<UInt64Array>,
+    elements: Option<UInt32Array>,
     pairwise_distance_table: Arc<OnceLock<Vec<f32>>>,
     // Current-format IVF loaders install targets shared with the retained
     // index-level quantizer. Legacy construction keeps them empty.
@@ -271,16 +289,15 @@ impl ProductQuantizationStorage {
         transposed: bool,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Self> {
+        let element_idx = batch.schema().index_of(ELEMENT_INDEX_COLUMN).ok();
+        if batch.num_columns() != 2 + usize::from(element_idx.is_some()) {
+            log::warn!("PQ storage got unexpected columns: {}", batch.schema(),);
+        }
         if batch.num_columns() != 2 {
-            log::warn!(
-                "PQ storage should have 2 columns, but got {} columns: {}",
-                batch.num_columns(),
-                batch.schema(),
-            );
-            batch = batch.project(&[
-                batch.schema().index_of(ROW_ID)?,
-                batch.schema().index_of(PQ_CODE_COLUMN)?,
-            ])?;
+            let mut columns = vec![batch.schema().index_of(ROW_ID)?];
+            columns.extend(element_idx);
+            columns.push(batch.schema().index_of(PQ_CODE_COLUMN)?);
+            batch = batch.project(&columns)?;
         }
 
         let Some(row_ids) = batch.column_by_name(ROW_ID) else {
@@ -326,10 +343,12 @@ impl ProductQuantizationStorage {
             let transposed_codes = pq_code.values();
             let mut new_row_ids = Vec::with_capacity(row_ids.len());
             let mut new_codes = Vec::with_capacity(row_ids.len() * num_sub_vectors);
+            let mut kept = Vec::with_capacity(row_ids.len());
 
             let row_ids_values = row_ids.values();
             for (i, row_id) in row_ids_values.iter().enumerate() {
                 if let Some(mapped_value) = frag_reuse_index_ref.remap_row_id(*row_id) {
+                    kept.push(i as u32);
                     new_row_ids.push(mapped_value);
                     new_codes.extend(get_pq_code(
                         transposed_codes,
@@ -352,7 +371,7 @@ impl ProductQuantizationStorage {
                     new_transposed_codes,
                     num_bytes_in_code as i32,
                 )?);
-                RecordBatch::try_new(batch.schema(), vec![new_row_ids, codes_fsl])?
+                storage_batch(&batch, &kept, new_row_ids, codes_fsl)?
             };
             pq_code = batch[PQ_CODE_COLUMN]
                 .as_fixed_size_list()
@@ -383,6 +402,7 @@ impl ProductQuantizationStorage {
         Ok(Self {
             metadata,
             distance_type,
+            elements: element_indices(&batch),
             batch,
             pq_code,
             row_ids,
@@ -685,11 +705,13 @@ impl QuantizerStorage for ProductQuantizationStorage {
         let transposed_codes = self.pq_code.values();
         let mut new_row_ids = Vec::with_capacity(self.len());
         let mut new_codes = Vec::with_capacity(self.len() * self.metadata.num_sub_vectors);
+        let mut kept = Vec::with_capacity(self.len());
 
         let row_ids = self.row_ids.values();
         for (i, row_id) in row_ids.iter().enumerate() {
             match mapping.get(*row_id) {
                 Some(Some(new_id)) => {
+                    kept.push(i as u32);
                     new_row_ids.push(new_id);
                     new_codes.extend(get_pq_code(
                         transposed_codes,
@@ -700,6 +722,7 @@ impl QuantizerStorage for ProductQuantizationStorage {
                 }
                 Some(None) => {}
                 None => {
+                    kept.push(i as u32);
                     new_row_ids.push(*row_id);
                     new_codes.extend(get_pq_code(
                         transposed_codes,
@@ -722,7 +745,7 @@ impl QuantizerStorage for ProductQuantizationStorage {
                 new_transposed_codes,
                 num_bytes_in_code as i32,
             )?);
-            RecordBatch::try_new(self.schema(), vec![new_row_ids.clone(), codes_fsl])?
+            storage_batch(&self.batch, &kept, new_row_ids.clone(), codes_fsl)?
         };
         let transposed_codes = batch[PQ_CODE_COLUMN]
             .as_fixed_size_list()
@@ -733,6 +756,7 @@ impl QuantizerStorage for ProductQuantizationStorage {
         Ok(Self {
             metadata: self.metadata.clone(),
             distance_type: self.distance_type,
+            elements: element_indices(&batch),
             batch,
             pq_code: Arc::new(transposed_codes),
             row_ids: new_row_ids,
@@ -813,6 +837,15 @@ impl VectorStore for ProductQuantizationStorage {
 
     fn row_id(&self, id: u32) -> u64 {
         self.row_ids.values()[id as usize]
+    }
+
+    fn has_element_index(&self) -> bool {
+        self.elements.is_some()
+    }
+
+    fn element_index(&self, id: u32) -> Option<u32> {
+        let elements = self.elements.as_ref()?;
+        arrow_array::Array::is_valid(elements, id as usize).then(|| elements.value(id as usize))
     }
 
     fn row_ids(&self) -> impl Iterator<Item = &u64> {
@@ -1937,7 +1970,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn create_pq_storage_with_extra_column() -> ProductQuantizationStorage {
+    async fn create_pq_storage_with_extra_column(extra: &str) -> ProductQuantizationStorage {
         let codebook = Float32Array::from_iter_values((0..256 * DIM).map(|_| rand::random()));
         let codebook = FixedSizeListArray::try_new_from_values(codebook, DIM as i32).unwrap();
         let pq = ProductQuantizer::new(NUM_SUB_VECTORS, 8, DIM, codebook, DistanceType::Dot);
@@ -1952,7 +1985,7 @@ mod tests {
                 true,
             ),
             ROW_ID_FIELD.clone(),
-            Field::new("extra", DataType::UInt32, true),
+            Field::new(extra, DataType::UInt32, true),
         ]);
         let vectors = Float32Array::from_iter_values((0..TOTAL * DIM).map(|_| rand::random()));
         let row_ids = UInt64Array::from_iter_values((0..TOTAL).map(|v| v as u64));
@@ -2634,20 +2667,28 @@ mod tests {
         assert_eq!(actual.pq_code, expected.pq_code);
     }
 
+    /// A remap drops unknown columns but keeps each vector's position.
     #[rstest]
-    #[case(pq_remap_compact())]
-    #[case(pq_remap_explicit())]
     #[tokio::test]
-    async fn test_remap_with_extra_column(#[case] remap: RowAddrRemap) {
-        let storage = create_pq_storage_with_extra_column().await;
+    async fn test_remap_with_extra_column(
+        #[values(pq_remap_compact(), pq_remap_explicit())] remap: RowAddrRemap,
+        #[values("extra", ELEMENT_INDEX_COLUMN)] extra: &str,
+    ) {
+        let storage = create_pq_storage_with_extra_column(extra).await;
+        let keeps = extra == ELEMENT_INDEX_COLUMN;
+        assert_eq!(storage.element_index(3), keeps.then_some(3));
         let new_storage = storage.remap(&remap).unwrap();
         assert_eq!(new_storage.len(), TOTAL / 2);
         assert_eq!(new_storage.row_ids.len(), TOTAL / 2);
         for (i, row_id) in new_storage.row_ids().enumerate() {
             // Rewritten row i lands at offset i of frag 1.
             assert_eq!(*row_id, (1u64 << 32) | i as u64);
+            assert_eq!(
+                new_storage.element_index(i as u32),
+                keeps.then_some(i as u32)
+            );
         }
-        assert_eq!(new_storage.batch.num_columns(), 2);
+        assert_eq!(new_storage.batch.num_columns(), 2 + keeps as usize);
         assert!(new_storage.batch.column_by_name(ROW_ID).is_some());
         assert!(new_storage.batch.column_by_name(PQ_CODE_COLUMN).is_some());
     }

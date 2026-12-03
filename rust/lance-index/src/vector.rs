@@ -65,6 +65,20 @@ pub const CENTROID_DIST_COLUMN: &str = "__centroid_dist";
 pub const PQ_CODE_COLUMN: &str = "__pq_code";
 pub const SQ_CODE_COLUMN: &str = "__sq_code";
 pub const LOSS_METADATA_KEY: &str = "_loss";
+/// Partition storage column: the position of each vector in its row's
+/// multivector, null for vectors merged from an index built without it. See
+/// [`IvfBuildParams::element_index`](ivf::IvfBuildParams::element_index).
+pub const ELEMENT_INDEX_COLUMN: &str = "__element_index";
+/// Storage file metadata: how many vectors have a null
+/// [`ELEMENT_INDEX_COLUMN`], or [`ELEMENT_INDEX_DISABLED`].
+pub const ELEMENT_INDEX_METADATA_KEY: &str = "lance:element_index";
+/// [`ELEMENT_INDEX_METADATA_KEY`] of an index built with positions turned off.
+pub const ELEMENT_INDEX_DISABLED: &str = "disabled";
+/// In memory, the position of a vector whose [`ELEMENT_INDEX_COLUMN`] is null.
+pub const NO_ELEMENT: u32 = u32::MAX;
+/// Search result column: per query vector, the position in the row's
+/// multivector of the vector that matched it best.
+pub const MATCH_INDEX_COL: &str = "_match_index";
 
 pub type PreparedPartitionSearchHandle = Box<dyn Any + Send>;
 
@@ -84,6 +98,23 @@ pub static VECTOR_RESULT_SCHEMA: LazyLock<arrow_schema::SchemaRef> = LazyLock::n
 
 pub static PART_ID_FIELD: LazyLock<arrow_schema::Field> = LazyLock::new(|| {
     arrow_schema::Field::new(PART_ID_COLUMN, arrow_schema::DataType::UInt32, true)
+});
+
+pub static ELEMENT_INDEX_FIELD: LazyLock<arrow_schema::Field> = LazyLock::new(|| {
+    arrow_schema::Field::new(ELEMENT_INDEX_COLUMN, arrow_schema::DataType::UInt32, true)
+});
+
+/// The [`MATCH_INDEX_COL`] field: null where no position is known.
+pub static MATCH_INDEX_FIELD: LazyLock<arrow_schema::Field> = LazyLock::new(|| {
+    arrow_schema::Field::new(
+        MATCH_INDEX_COL,
+        arrow_schema::DataType::List(Arc::new(arrow_schema::Field::new(
+            "item",
+            arrow_schema::DataType::UInt32,
+            true,
+        ))),
+        true,
+    )
 });
 
 pub static CENTROID_DIST_FIELD: LazyLock<arrow_schema::Field> = LazyLock::new(|| {
@@ -330,6 +361,9 @@ pub struct PreparedPartitionRows {
     /// Bytes of partition storage the preparation keeps alive until it is
     /// scored, so callers can bound how much they hold at once.
     pub size_bytes: usize,
+    /// Ask the scoring for [`PartitionRowDistances::elements`]. Off by
+    /// default; the caller sets it.
+    pub match_elements: bool,
     /// Index-specific state consumed by
     /// [`VectorIndex::score_prepared_partition_rows`].
     pub handle: PreparedPartitionSearchHandle,
@@ -353,6 +387,11 @@ pub struct PartitionRowDistances {
     /// `distances[j][r]` is the smallest distance between query `j` and the
     /// vectors of row `row_ids[r]` in the partition.
     pub distances: Vec<Vec<f32>>,
+    /// `elements[j][r]` is the position in the row's multivector of the vector
+    /// behind `distances[j][r]`, or [`NO_ELEMENT`]. `None` unless asked for
+    /// through [`PreparedPartitionRows::match_elements`] and stored by the
+    /// index.
+    pub elements: Option<Vec<Vec<u32>>>,
 }
 
 #[async_trait]
@@ -483,6 +522,17 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         Err(Error::not_supported(
             "scoring every row of a partition is not supported for this index",
         ))
+    }
+
+    /// Whether the index stores [`ELEMENT_INDEX_COLUMN`].
+    fn stores_element_index(&self) -> bool {
+        false
+    }
+
+    /// Whether the index was built with positions turned off, which its
+    /// later segments inherit.
+    fn element_index_disabled(&self) -> bool {
+        false
     }
 
     /// Score a partition prepared by [`VectorIndex::prepare_partition_rows`]:
