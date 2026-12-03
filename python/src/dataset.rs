@@ -25,7 +25,7 @@ use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
-use pyo3::exceptions::{PyAttributeError, PyStopIteration, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyStopIteration, PyTypeError};
 use pyo3::types::{PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{
@@ -2705,6 +2705,18 @@ impl Dataset {
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<PyLance<IndexMetadata>> {
+        // An external encoder can release Python while it reads a pinned snapshot.
+        if let Some(kwargs) = kwargs
+            && let Some(expected) = get_dict_opt::<u64>(kwargs, "_expected_dataset_version")?
+        {
+            let current = self.ds.version_id();
+            if current != expected {
+                return Err(PyRuntimeError::new_err(format!(
+                    "The dataset changed during cuVS index preparation from version {expected} to {current}. Retry create_index on the current dataset."
+                )));
+            }
+        }
+
         let columns: Vec<&str> = columns.iter().map(|s| &**s).collect();
         let index_type = index_type.to_uppercase();
         let idx_type = match index_type.as_str() {
@@ -3100,10 +3112,22 @@ impl Dataset {
             .map_err(|err| PyIOError::new_err(err.to_string()))
     }
 
-    fn data_stats(&self) -> PyResult<PyLance<DataStatistics>> {
-        rt().block_on(None, self.ds.calculate_data_stats())?
-            .infer_error()
-            .map(PyLance)
+    #[pyo3(signature = (*, include_blob_objects = false))]
+    fn data_stats(
+        &self,
+        include_blob_objects: bool,
+    ) -> PyResult<PyLance<(DataStatistics, Option<u64>)>> {
+        rt().block_on(None, async {
+            let fields = self.ds.calculate_data_stats().await?;
+            let bytes = if include_blob_objects {
+                Some(self.ds.referenced_blob_object_bytes().await?)
+            } else {
+                None
+            };
+            Ok::<_, lance::Error>((fields, bytes))
+        })?
+        .infer_error()
+        .map(PyLance)
     }
 
     /// Global `[min, max]` for `column` from its ZoneMap index, without a scan.
@@ -5036,6 +5060,12 @@ fn prepare_vector_index_params(
             ivf_params.precomputed_partitions_file = Some(f.to_string());
         };
 
+        ivf_params.precomputed_partition_artifact_uri =
+            get_dict_opt(kwargs, "precomputed_partition_artifact_uri")?;
+        if ivf_params.precomputed_partition_artifact_uri.is_some() {
+            ivf_params.retrain = get_dict_opt(kwargs, "retrain")?.unwrap_or_default();
+        }
+
         if let Some(storage_options) = storage_options {
             ivf_params.storage_options = Some(storage_options);
         }
@@ -5181,7 +5211,6 @@ mod tests {
     use std::ffi::CStr;
     use std::time::Instant;
 
-    use pyo3::exceptions::PyRuntimeError;
     use pyo3::types::{PyCFunction, PyDictMethods};
 
     use crate::executor::SIGNAL_CHECK_INTERVAL;

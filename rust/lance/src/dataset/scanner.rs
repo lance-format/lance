@@ -928,9 +928,69 @@ impl From<DatasetRecordBatchStream> for SendableRecordBatchStream {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::{BooleanArray, RecordBatchIterator, record_batch};
+    use arrow_select::{concat::concat_batches, filter::filter_record_batch};
+    use lance_file::{version::LanceFileVersion, writer::FileWriterOptions};
+    use rstest::rstest;
+
     use super::*;
     use crate::utils::test::rerun_in_child_process;
-    use rstest::rstest;
+
+    #[rstest]
+    #[case::explicit_batch_size(false)]
+    #[case::filtered_scan(true)]
+    #[tokio::test]
+    async fn repeated_variable_values_scan_across_pages(#[case] filtered: bool) {
+        let batches = (0..4)
+            .map(|page| {
+                let ids = page * 128..(page + 1) * 128;
+                let values = ids.clone().map(|id| {
+                    (id % 17 != 0).then_some(match (page % 2, id % 2) {
+                        (0, _) => "constant page value",
+                        (_, 0) => "",
+                        _ => "dictionary value β",
+                    })
+                });
+                record_batch!(
+                    ("id", UInt32, ids.collect::<Vec<_>>()),
+                    ("payload", Utf8, values.collect::<Vec<_>>())
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let schema = batches[0].schema();
+        let expected = concat_batches(&schema, &batches).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+            "memory://",
+            Some(crate::dataset::WriteParams {
+                max_rows_per_file: 512,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                file_writer_options: Some(FileWriterOptions {
+                    data_cache_bytes: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 1);
+        let mut scan = dataset.scan();
+        scan.batch_size(512).batch_readahead(1).scan_in_order(true);
+        let expected = if filtered {
+            scan.filter("id % 4 != 1").unwrap();
+            filter_record_batch(
+                &expected,
+                &BooleanArray::from((0..512).map(|id| id % 4 != 1).collect::<Vec<_>>()),
+            )
+            .unwrap()
+        } else {
+            expected
+        };
+        let actual = scan.try_into_batch().await.unwrap();
+        assert_eq!(actual.columns(), expected.columns());
+    }
 
     // Invalid values of LANCE_DEFAULT_BATCH_SIZE must not panic.
     #[rstest]

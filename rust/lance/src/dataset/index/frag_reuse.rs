@@ -18,6 +18,7 @@ use lance_index::frag_reuse::{
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
+#[cfg(test)]
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::retention::{
     is_index_remap_caught_up, reuse_chain_frag_bitmap,
@@ -134,12 +135,10 @@ impl Dataset {
 /// [`remap_column_index`]: crate::dataset::optimize::remapping::remap_column_index
 pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Result<()> {
     // check against index metadata before auto-remap
-    let indices = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
-        &dataset.manifest,
-    )
-    .await?;
+    let indices = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?;
     let Some(frag_reuse_index_meta) = indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
     else {
         return Ok(());
@@ -281,12 +280,10 @@ async fn cleanup_stable_row_id_history(
 pub(crate) async fn derive_superseded_segments(
     dataset: &Dataset,
 ) -> lance_core::Result<Vec<IndexMetadata>> {
-    let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
-        &dataset.manifest,
-    )
-    .await?;
+    let stored = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?;
     // The coverage derivation below flows through `load_indices`, the lenient
     // reader path: a segment whose coverage crosses an unsupported transition
     // (or an unknown envelope record) gets an empty translated bitmap, so its

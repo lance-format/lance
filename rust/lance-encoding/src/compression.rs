@@ -26,6 +26,10 @@ pub use crate::encodings::physical::axis_delta::try_tensor_per_value;
 use crate::encodings::physical::bitpacking::{
     ELEMS_PER_CHUNK, InlineBitpacking, OutOfLineBitpacking,
 };
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::integer_bitpacking::{
+    IntegerMiniBlockCompressor, IntegerMiniBlockDecompressor, physical_width,
+};
 #[cfg(feature = "pcodec")]
 use crate::encodings::physical::pcodec::{PcodecMiniBlockDecompressor, PcodecMiniBlockEncoder};
 use crate::{
@@ -956,6 +960,28 @@ pub fn try_wide_bitpacking_miniblock(data: &DataBlock) -> Option<Box<dyn MiniBlo
     try_bitpack_for_mini_block(data, BitpackWidths::WithU128)
 }
 
+/// Consider unstable Lance 2.3 integer bitpacking in place of the default
+/// Flat or InlineBitpacking mini-block compressor. Explicit compression and
+/// mini-block size settings keep the selected compressor and its sizing policy.
+pub fn with_integer_bitpacking_miniblock(
+    _field: &Field,
+    _data: &DataBlock,
+    _params: &CompressionFieldParams,
+    fallback: Box<dyn MiniBlockCompressor>,
+) -> Box<dyn MiniBlockCompressor> {
+    #[cfg(feature = "bitpacking")]
+    if _params.compression.is_none()
+        && _params.compression_level.is_none()
+        && _params.rle_threshold.is_none()
+        && _params.minichunk_size.is_none()
+        && let DataBlock::FixedWidth(data) = _data
+        && physical_width(&_field.data_type()).map(u64::from) == Some(data.bits_per_value)
+    {
+        return Box::new(IntegerMiniBlockCompressor { fallback });
+    }
+    fallback
+}
+
 /// Select inline bitpacking unless its fixed group size conflicts with an
 /// explicit General compression byte target.
 pub fn try_bitpacking_miniblock_with_target(
@@ -1748,6 +1774,14 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
             Compression::InlineBitpacking(_) => Err(Error::not_supported_source(
                 "this runtime was not built with bitpacking support".into(),
             )),
+            #[cfg(feature = "bitpacking")]
+            Compression::IntegerBitpacking(description) => Ok(Box::new(
+                IntegerMiniBlockDecompressor::new(description.bits_per_value)?,
+            )),
+            #[cfg(not(feature = "bitpacking"))]
+            Compression::IntegerBitpacking(_) => Err(Error::not_supported_source(
+                "this runtime was not built with bitpacking support".into(),
+            )),
             Compression::Variable(variable) => Ok(Box::new(
                 BinaryMiniBlockDecompressor::from_variable(variable)?,
             )),
@@ -1812,13 +1846,16 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
                     .into(),
             )),
             Compression::General(general) => {
-                // Create inner decompressor
-                let inner_decompressor = self.create_miniblock_decompressor(
-                    general.values.as_ref().ok_or_else(|| {
-                        Error::invalid_input("GeneralMiniBlock missing inner encoding")
-                    })?,
-                    decompression_strategy,
-                )?;
+                let values = general.values.as_ref().ok_or_else(|| {
+                    Error::invalid_input("GeneralMiniBlock missing inner encoding")
+                })?;
+                if matches!(values.compression, Some(Compression::IntegerBitpacking(_))) {
+                    return Err(Error::invalid_input(
+                        "Integer bitpacking requires direct chunked values",
+                    ));
+                }
+                let inner_decompressor =
+                    self.create_miniblock_decompressor(values, decompression_strategy)?;
 
                 // Parse compression config
                 let compression = general.compression.as_ref().ok_or_else(|| {

@@ -2830,9 +2830,12 @@ mod tests {
     };
 
     use arrow_array::{
-        Array, DictionaryArray, FixedSizeListArray, Float32Array, Int8Array, Int32Array,
+        Array, ArrayRef, Date32Array, Date64Array, DictionaryArray, DurationNanosecondArray,
+        FixedSizeListArray, Float32Array, Int8Array, Int16Array, Int32Array, Int64Array,
         LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
-        UInt8Array, UInt32Array, UInt64Array,
+        Time32SecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+        TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        builder::{ListBuilder, StringBuilder},
         cast::AsArray,
         types::{Float64Type, Int8Type, Int32Type, UInt8Type, UInt32Type, UInt64Type},
     };
@@ -2854,7 +2857,8 @@ mod tests {
             PageEncoding, ReadBatchTask, decode_batch,
         },
         encoder::{EncodedBatch, EncodingOptions, encode_batch},
-        format::metadata,
+        encodings::logical::primitive::miniblock::MAX_MINIBLOCK_VALUES,
+        format::metadata::{self, page_layout::Layout},
     };
     use lance_io::{
         ReadBatchParams, scheduler::IoStats, stream::RecordBatchStream, utils::CachedFileSize,
@@ -2872,12 +2876,560 @@ mod tests {
     use crate::writer::{FileWriterOptions, PAGE_BUFFER_ALIGNMENT};
     use lance_encoding::decoder::DecoderConfig;
 
+    async fn open_integer_bitpacking_file(fs: &FsFixture) -> FileReader {
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        FileReader::try_open(
+            scheduler,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn integer_bitpacking_file_compression(
+        encoding: &PageEncoding,
+    ) -> &metadata::compressive_encoding::Compression {
+        match encoding {
+            PageEncoding::Planar(layout) => {
+                use lance_encoding::format::pb23::value_plane::Codec;
+                let Some(Codec::Chunked(values)) = layout
+                    .values
+                    .as_ref()
+                    .and_then(|plane| plane.codec.as_ref())
+                else {
+                    panic!("expected planar chunked values in {layout:?}");
+                };
+                values
+                    .compression
+                    .as_ref()
+                    .unwrap()
+                    .compression
+                    .as_ref()
+                    .unwrap()
+            }
+            PageEncoding::Structural(layout) => {
+                let Some(metadata::page_layout::Layout::MiniBlockLayout(layout)) =
+                    layout.layout.as_ref()
+                else {
+                    panic!("expected structural mini-block values in {layout:?}");
+                };
+                layout
+                    .value_compression
+                    .as_ref()
+                    .unwrap()
+                    .compression
+                    .as_ref()
+                    .unwrap()
+            }
+            PageEncoding::Legacy(_) => panic!("expected mini-block values"),
+        }
+    }
+
+    async fn read_integer_bitpacking_file(
+        reader: &FileReader,
+        params: ReadBatchParams,
+    ) -> RecordBatch {
+        let stream = reader
+            .read_stream(params, 941, 2, FilterExpression::no_filter())
+            .await
+            .unwrap();
+        let schema = stream.schema();
+        concat_batches(&schema, &stream.try_collect::<Vec<_>>().await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_integer_bitpacking_file_physical_types() {
+        let narrow = || (0..283).map(|i| (i * 5 % 11) as i64 - 5);
+        // High cardinality keeps the default writer from using dictionary indices for 64-bit values.
+        let stride = || -141i64..142;
+        let base = 1_700_000_000_000_000i64;
+        let arrays: Vec<(&str, ArrayRef)> = vec![
+            (
+                "i8",
+                Arc::new(Int8Array::from(
+                    narrow().map(|v| v as i8).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "i16",
+                Arc::new(Int16Array::from(
+                    narrow().map(|v| v as i16).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "i32",
+                Arc::new(Int32Array::from(
+                    narrow().map(|v| v as i32).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "i64",
+                Arc::new(Int64Array::from(stride().collect::<Vec<_>>())),
+            ),
+            (
+                "u8",
+                Arc::new(UInt8Array::from(
+                    narrow().map(|v| (240 + v) as u8).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "u16",
+                Arc::new(UInt16Array::from(
+                    narrow().map(|v| (60_000 + v) as u16).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "u32",
+                Arc::new(UInt32Array::from(
+                    narrow()
+                        .map(|v| (3_000_000_000 + v) as u32)
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "u64",
+                Arc::new(UInt64Array::from(
+                    stride().map(|v| (base + v) as u64).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "date32",
+                Arc::new(Date32Array::from(
+                    narrow().map(|v| v as i32).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "date64",
+                Arc::new(Date64Array::from(
+                    stride().map(|v| 86_400_000 * v).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "time32",
+                Arc::new(Time32SecondArray::from(
+                    narrow().map(|v| (40_000 + v) as i32).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "time64",
+                Arc::new(Time64NanosecondArray::from(
+                    stride().map(|v| 40_000_000_000 + v).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "duration",
+                Arc::new(DurationNanosecondArray::from(stride().collect::<Vec<_>>())),
+            ),
+            (
+                "timestamp_ns",
+                Arc::new(
+                    TimestampNanosecondArray::from(
+                        stride().map(|v| base * 1000 + v).collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "timestamp_us",
+                Arc::new(TimestampMicrosecondArray::from(
+                    stride().map(|v| base + v).collect::<Vec<_>>(),
+                )),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(arrays).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch.clone())].into_iter(), batch.schema()),
+            &fs,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let reader = open_integer_bitpacking_file(&fs).await;
+        for (column, field) in reader
+            .metadata()
+            .column_infos
+            .iter()
+            .zip(batch.schema().fields())
+        {
+            for page in column.page_infos.iter() {
+                let metadata::compressive_encoding::Compression::IntegerBitpacking(desc) =
+                    integer_bitpacking_file_compression(&page.encoding)
+                else {
+                    panic!(
+                        "{} did not select integer bitpacking: {:?}",
+                        field.name(),
+                        page.encoding
+                    );
+                };
+                assert_eq!(
+                    Some(desc.bits_per_value as usize / 8),
+                    field.data_type().primitive_width()
+                );
+            }
+        }
+        let actual = read_integer_bitpacking_file(&reader, ReadBatchParams::RangeFull).await;
+        assert_eq!(actual.columns(), batch.columns());
+    }
+
+    #[rstest]
+    #[case::dense(false)]
+    #[case::sparse(true)]
+    #[tokio::test]
+    async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
+        use lance_encoding::format::pb23;
+        let mut field = Field::new("id", DataType::Int64, true);
+        if sparse {
+            field = field.with_metadata(HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_SPARSE.to_string(),
+            )]));
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        const BATCH_ROWS: usize = 2317;
+        let batches = (0..3)
+            .map(|batch_id| {
+                let rows = batch_id * BATCH_ROWS..(batch_id + 1) * BATCH_ROWS;
+                let validity =
+                    NullBuffer::from(rows.clone().map(|i| i % 113 != 0).collect::<Vec<_>>());
+                let values = rows
+                    .map(|i| {
+                        let value = 1_700_000_000_000i64 + i as i64 * 100 + (i % 7) as i64;
+                        if i == 93 {
+                            value.wrapping_add(i64::MIN)
+                        } else {
+                            value
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let array = Int64Array::new(values.into(), Some(validity));
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let expected = concat_batches(&schema, &batches).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+            &fs,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let reader = open_integer_bitpacking_file(&fs).await;
+        let file = fs.object_store.read_one_all(&fs.tmp_path).await.unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 3);
+        let max_chunk_values = (*MAX_MINIBLOCK_VALUES).min(1024);
+        for page in pages.iter() {
+            let PageEncoding::Planar(layout) = &page.encoding else {
+                panic!("expected planar pages")
+            };
+            assert_eq!(layout.sparse().is_some(), sparse);
+            assert!(matches!(
+                integer_bitpacking_file_compression(&page.encoding),
+                metadata::compressive_encoding::Compression::IntegerBitpacking(_)
+            ));
+            let Some(pb23::value_plane::Codec::Chunked(values)) =
+                layout.values.as_ref().unwrap().codec.as_ref()
+            else {
+                panic!()
+            };
+            assert_eq!(values.levels.is_some(), !sparse);
+
+            let (offset, size) = page.buffer_offsets_and_sizes[0];
+            let (words, remainder) =
+                file[offset as usize..(offset + size) as usize].as_chunks::<4>();
+            assert!(remainder.is_empty());
+            let (last, nonfinal) = words.split_last().unwrap();
+            let mut remaining = BATCH_ROWS as u64;
+            for word in nonfinal {
+                let count = 1_u64 << (u32::from_le_bytes(*word) & 15);
+                assert!(
+                    count <= max_chunk_values,
+                    "chunk count {count} exceeds {max_chunk_values}"
+                );
+                remaining = remaining.checked_sub(count).unwrap();
+            }
+            assert_eq!(u32::from_le_bytes(*last) & 15, 0);
+            assert!(
+                (1..=max_chunk_values).contains(&remaining),
+                "invalid tail count {remaining}"
+            );
+        }
+        let all = read_integer_bitpacking_file(&reader, ReadBatchParams::RangeFull).await;
+        assert_eq!(all.columns(), expected.columns());
+        let selection = 1019..(BATCH_ROWS + 1072);
+        let range =
+            read_integer_bitpacking_file(&reader, ReadBatchParams::Range(selection.clone())).await;
+        assert_eq!(
+            range.columns(),
+            expected.slice(selection.start, selection.len()).columns()
+        );
+        let points =
+            UInt32Array::from(vec![0, 1, 93, 113, 513, 1023, 1024, 2316, 2317, 4471, 6950]);
+        let taken =
+            read_integer_bitpacking_file(&reader, ReadBatchParams::Indices(points.clone())).await;
+        assert_eq!(
+            taken.column(0),
+            &arrow_select::take::take(expected.column(0), &points, None).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_integer_bitpacking_file_selection_accounts_for_levels() {
+        // The 19 values span 44 bits. With no levels, the Flat and FOR chunk data
+        // both round up to 192 bytes. With definition levels, Flat needs 256
+        // bytes while FOR still fits in 192.
+        let extreme = (1i64 << 43) - 1;
+        let values = Int64Array::from(
+            (0..19)
+                .map(|row| match row {
+                    1 => Some(-extreme),
+                    2 => Some(extreme),
+                    // Keep the definition stream large enough to cross a buffer boundary.
+                    row if row > 3 && row % 2 == 0 => None,
+                    _ => Some(i64::from(row)),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(values) as ArrayRef)]).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch.clone())].into_iter(), batch.schema()),
+            &fs,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let reader = open_integer_bitpacking_file(&fs).await;
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        assert!(
+            matches!(
+                integer_bitpacking_file_compression(&page.encoding),
+                metadata::compressive_encoding::Compression::IntegerBitpacking(_)
+            ),
+            "unexpected page encoding {:?}",
+            page.encoding
+        );
+        assert_eq!(page.buffer_offsets_and_sizes[1].1.next_multiple_of(64), 192);
+        let actual = read_integer_bitpacking_file(&reader, ReadBatchParams::RangeFull).await;
+        assert_eq!(actual.columns(), batch.columns());
+    }
+
+    #[rstest]
+    #[case::full_width(ConcreteFileVersion::V2_3, "random", None, "flat")]
+    #[case::existing_bitpacking(ConcreteFileVersion::V2_3, "narrow", None, "inline")]
+    #[case::explicit_none(ConcreteFileVersion::V2_3, "stride", Some("none"), "flat")]
+    #[case::explicit_zstd(ConcreteFileVersion::V2_3, "stride", Some("zstd"), "general")]
+    #[case::v2_0(ConcreteFileVersion::V2_0, "stride", None, "legacy")]
+    #[case::v2_1(ConcreteFileVersion::V2_1, "stride", None, "inline")]
+    #[case::v2_2(ConcreteFileVersion::V2_2, "stride", None, "inline")]
+    #[tokio::test]
+    async fn test_integer_bitpacking_file_fallback(
+        #[case] version: ConcreteFileVersion,
+        #[case] workload: &str,
+        #[case] compression: Option<&str>,
+        #[case] expected_codec: &str,
+    ) {
+        use metadata::compressive_encoding::Compression;
+        let mut state = 0x432f_27b0_d619_50bau64;
+        let values = (0..2048)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                match workload {
+                    "random" => state,
+                    "narrow" => state & 2047,
+                    "stride" => 1_700_000_000_000_000 + 177 * i,
+                    _ => unreachable!(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut field = Field::new("values", DataType::UInt64, false);
+        if let Some(compression) = compression {
+            field = field.with_metadata(HashMap::from([(
+                lance_encoding::constants::COMPRESSION_META_KEY.to_string(),
+                compression.to_string(),
+            )]));
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(UInt64Array::from(values))])
+            .unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch.clone())].into_iter(), schema),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let reader = open_integer_bitpacking_file(&fs).await;
+        assert_eq!(reader.metadata().version, version);
+        for page in reader.metadata().column_infos[0].page_infos.iter() {
+            let actual_codec = if matches!(page.encoding, PageEncoding::Legacy(_)) {
+                "legacy"
+            } else {
+                match integer_bitpacking_file_compression(&page.encoding) {
+                    Compression::Flat(_) => "flat",
+                    Compression::InlineBitpacking(_) => "inline",
+                    Compression::General(_) => "general",
+                    other => panic!("unexpected compression {other:?}"),
+                }
+            };
+            assert_eq!(actual_codec, expected_codec);
+        }
+        let actual = read_integer_bitpacking_file(&reader, ReadBatchParams::RangeFull).await;
+        assert_eq!(actual.columns(), batch.columns());
+    }
+
     fn footer_version(bytes: &[u8]) -> (u16, u16) {
         let version_start = bytes.len() - 8;
         (
             u16::from_le_bytes([bytes[version_start], bytes[version_start + 1]]),
             u16::from_le_bytes([bytes[version_start + 2], bytes[version_start + 3]]),
         )
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn repeated_variable_values_across_pages(
+        #[values(
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Binary,
+            DataType::LargeBinary
+        )]
+        data_type: DataType,
+    ) {
+        let batches = (0..4)
+            .map(|page| {
+                let values = StringArray::from_iter((0..128).map(|row| {
+                    if row % 13 == 0 {
+                        return None;
+                    }
+                    Some(match page {
+                        0 => "left".to_owned(),
+                        1 if row % 2 == 0 => String::new(),
+                        1 => "dictionary entry β".to_owned(),
+                        2 => "right".to_owned(),
+                        _ => format!("unique value {row}"),
+                    })
+                }));
+                let array = arrow_cast::cast(&values, &data_type).unwrap();
+                RecordBatch::try_from_iter([("payload", array)]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let schema = batches[0].schema();
+        let expected = concat_batches(&schema, &batches).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let reader = FileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 4);
+        let layouts = pages
+            .iter()
+            .map(|page| match &page.encoding {
+                PageEncoding::Structural(layout) => layout.layout.as_ref().unwrap(),
+                other => panic!("unexpected page encoding: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(layouts[0], Layout::ConstantLayout(_)));
+        assert!(
+            matches!(layouts[1], Layout::MiniBlockLayout(layout) if layout.dictionary.is_some())
+        );
+        assert!(matches!(layouts[2], Layout::ConstantLayout(_)));
+        assert!(
+            matches!(layouts[3], Layout::MiniBlockLayout(layout) if layout.dictionary.is_none())
+        );
+
+        // The first read bridges three pages. The second reaches a page without
+        // a direct decode plan and must preserve the already prepared dictionary.
+        for end in [350, 500] {
+            let range = 64..end;
+            let batch = reader
+                .read_stream(
+                    ReadBatchParams::Range(range.clone()),
+                    range.len() as u32,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(
+                batch[0].column(0),
+                expected.slice(range.start, range.len()).column(0)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn constant_list_leaves_across_pages() {
+        let batches = ["", "β"].map(|scalar| {
+            let mut list = ListBuilder::new(StringBuilder::new());
+            list.append(false);
+            list.append(true);
+            list.values().append_value(scalar);
+            list.values().append_null();
+            list.values().append_value(scalar);
+            list.append(true);
+            RecordBatch::try_from_iter([("payload", Arc::new(list.finish()) as _)]).unwrap()
+        });
+        let schema = batches[0].schema();
+        let expected = concat_batches(&schema, &batches).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let batches = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].column(0), expected.column(0));
     }
 
     #[rstest]
