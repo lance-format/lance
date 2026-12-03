@@ -2240,7 +2240,7 @@ fn create_fixed_width_block_decompressor_inner(
                     bitpacking.uncompressed_bits_per_value
                 )));
             }
-            let compressed_bits = bitpacking.compressed_bits_per_value;
+            let compressed_bits = bitpacking.packed_width()?;
             if compressed_bits == 0 || compressed_bits >= expected_bits_per_value {
                 return Err(Error::invalid_input(format!(
                     "Out-of-line bitpacking width {compressed_bits} is invalid for {expected_bits_per_value}-bit values"
@@ -4302,7 +4302,8 @@ mod tests {
         #[case] encoding: CompressiveEncoding,
         #[case] message: &str,
     ) {
-        let strategy = DefaultDecompressionStrategy::default();
+        let base = DefaultDecompressionStrategy::default();
+        let strategy = PlanarDecompressionStrategy::new(&base);
         let mut errors = vec![strategy.create_block_decompressor(&encoding).unwrap_err()];
         if matches!(encoding.compression, Some(Compression::InlineBitpacking(_))) {
             errors.push(
@@ -4315,6 +4316,36 @@ mod tests {
             assert!(matches!(error, Error::InvalidInput { .. }));
             assert!(error.to_string().contains(message), "{error}");
         }
+    }
+
+    #[cfg(feature = "bitpacking")]
+    #[test]
+    fn out_of_line_packed_width_presence() {
+        use crate::format::pb23::OutOfLineBitpacking;
+        use prost::Message;
+
+        let base = DefaultDecompressionStrategy::default();
+        let strategy = PlanarDecompressionStrategy::new(&base);
+        let encoding = |wire: &[u8]| CompressiveEncoding {
+            compression: Some(Compression::OutOfLineBitpacking(
+                OutOfLineBitpacking::decode(wire).unwrap(),
+            )),
+        };
+        let missing = encoding(&[8, 32]);
+        let error = strategy.create_block_decompressor(&missing).unwrap_err();
+        assert!(error.to_string().contains("missing its packed width"));
+
+        let zero = encoding(&[8, 32, 24, 0]);
+        assert_eq!(zero, EncodingUtils::out_of_line_bitpacking(32, 0));
+        let block = strategy
+            .create_block_decompressor(&zero)
+            .unwrap()
+            .decompress(Some(LanceBuffer::empty()), 3)
+            .unwrap()
+            .as_fixed_width()
+            .unwrap();
+        assert_eq!(block.num_values, 3);
+        assert_eq!(block.data.as_ref(), &[0; 12]);
     }
 
     /// A 128-bit block of low-magnitude values, the shape a `Decimal128` column produces.

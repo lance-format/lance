@@ -357,8 +357,8 @@ message MonotonicDelta {
 message OutOfLineBitpacking {
   // the number of bits of the uncompressed value. e.g. for a u32, this will be 32
   uint64 uncompressed_bits_per_value = 1;
-  // Number of packed bits per value, shared by all blocks in the buffer.
-  uint64 compressed_bits_per_value = 3;
+  // Required packed width shared by all blocks. Set to zero for all-zero values.
+  optional uint64 compressed_bits_per_value = 3;
 }
 
 /* Bitpacking variant where the bits per value are stored inline in the chunks themselves

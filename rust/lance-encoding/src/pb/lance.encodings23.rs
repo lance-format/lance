@@ -650,9 +650,9 @@ pub struct OutOfLineBitpacking {
     /// the number of bits of the uncompressed value. e.g. for a u32, this will be 32
     #[prost(uint64, tag = "1")]
     pub uncompressed_bits_per_value: u64,
-    /// Number of packed bits per value, shared by all blocks in the buffer.
-    #[prost(uint64, tag = "3")]
-    pub compressed_bits_per_value: u64,
+    /// Required packed width shared by all blocks. Set to zero for all-zero values.
+    #[prost(uint64, optional, tag = "3")]
+    pub compressed_bits_per_value: ::core::option::Option<u64>,
 }
 impl ::prost::Name for OutOfLineBitpacking {
     const NAME: &'static str = "OutOfLineBitpacking";

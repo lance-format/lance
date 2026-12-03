@@ -983,7 +983,8 @@ header above the uncompressed width and a packed block of any other length. Lanc
 width minus the leading zero bits of the bitwise OR of the chunk's values.
 
 An `OutOfLineBitpacking` payload of `n` values packs every block at one width `w`. Lance 2.3 stores `w` in
-`compressed_bits_per_value`. Lance 2.1 and 2.2 store it in `values.flat.bits_per_value` with no buffer compression.
+`compressed_bits_per_value`. Writers must set this field even when `w = 0`, and readers reject a missing width.
+Lance 2.1 and 2.2 store it in `values.flat.bits_per_value` with no buffer compression.
 `w` is from 0 to the uncompressed width, which is
 0 to 128 for 128-bit values. Inside a [generic unsigned block](#generic-unsigned-blocks), which only holds `u32` or
 `u64` values, `w` is from 1 to the uncompressed width minus 1. The payload is `n / 1024` (rounded down) packed blocks

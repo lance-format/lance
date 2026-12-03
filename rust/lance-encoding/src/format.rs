@@ -395,7 +395,7 @@ impl EncodingUtils {
                 metadata::compressive_encoding::Compression::OutOfLineBitpacking(
                     metadata::OutOfLineBitpacking {
                         uncompressed_bits_per_value,
-                        compressed_bits_per_value,
+                        compressed_bits_per_value: Some(compressed_bits_per_value),
                     },
                 ),
             ),

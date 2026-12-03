@@ -12,6 +12,13 @@ fn missing(label: &str) -> Error {
     Error::invalid_input(format!("Planar page is missing {label}"))
 }
 
+impl pb23::OutOfLineBitpacking {
+    pub(crate) fn packed_width(&self) -> Result<u64> {
+        self.compressed_bits_per_value
+            .ok_or_else(|| Error::invalid_input("OutOfLineBitpacking is missing its packed width"))
+    }
+}
+
 impl pb23::ChunkedDictionary {
     /// Return the shared dictionary's item encoding after validating its descriptor.
     pub fn encoding(&self) -> Result<&pb23::CompressiveEncoding> {

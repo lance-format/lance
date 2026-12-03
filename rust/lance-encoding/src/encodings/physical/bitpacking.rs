@@ -1697,10 +1697,10 @@ impl OutOfLineBitpacking {
     }
 
     pub(crate) fn from_description(description: &metadata::OutOfLineBitpacking) -> Result<Self> {
-        let packed = description.compressed_bits_per_value;
-        let width = description.uncompressed_bits_per_value;
-        out_of_line_payload_byte_lengths(0, width, packed)?;
-        Ok(Self::new(packed, width))
+        Ok(Self::new(
+            description.packed_width()?,
+            description.uncompressed_bits_per_value,
+        ))
     }
 
     pub(crate) fn from_fsl(description: &metadata::OutOfLineBitpacking) -> Result<Self> {
@@ -1710,7 +1710,9 @@ impl OutOfLineBitpacking {
                 "FSL out-of-line bitpacking requires an 8, 16, 32, or 64-bit word, got {width}"
             )));
         }
-        Self::from_description(description)
+        let packed = description.packed_width()?;
+        out_of_line_payload_byte_lengths(0, width, packed)?;
+        Ok(Self::new(packed, width))
     }
 
     pub(crate) fn decoded_bits_per_item(&self) -> u64 {
