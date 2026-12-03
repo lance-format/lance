@@ -33,9 +33,7 @@ pub(super) struct OpendalStore {
     snapshot_reads: Option<InnerOpendalStore>,
     #[cfg(feature = "aws")]
     s3: Option<Operator>,
-    /// Mark rate-limit errors so Hugging Face's outer retry loops stop repeating
-    /// requests that OpenDAL has already retried.
-    marks_huggingface_rate_limit: bool,
+    is_huggingface: bool,
 }
 
 impl OpendalStore {
@@ -43,7 +41,7 @@ impl OpendalStore {
         Self {
             inner: InnerOpendalStore::new(operator),
             snapshot_reads: None,
-            marks_huggingface_rate_limit: false,
+            is_huggingface: false,
             #[cfg(feature = "aws")]
             s3: None,
         }
@@ -61,9 +59,20 @@ impl OpendalStore {
     }
 
     #[cfg(feature = "huggingface")]
-    pub(super) fn with_huggingface_rate_limit(mut self) -> Self {
-        self.marks_huggingface_rate_limit = true;
+    pub(super) fn with_huggingface_metadata(mut self) -> Self {
+        self.is_huggingface = true;
         self
+    }
+}
+
+fn normalize_huggingface_etag(meta: &mut ObjectMeta) {
+    // The tree API returns an unquoted OID. The download supplies an HTTP ETag.
+    if let Some(etag) = &mut meta.e_tag
+        && let Some(oid) = etag
+            .strip_prefix('"')
+            .and_then(|etag| etag.strip_suffix('"'))
+    {
+        *etag = oid.to_owned();
     }
 }
 
@@ -107,8 +116,12 @@ fn normalize_location(location: &Path, prefix: Option<&Path>) -> object_store::R
 fn normalize_object_meta(
     mut meta: ObjectMeta,
     prefix: Option<&Path>,
+    is_huggingface: bool,
 ) -> object_store::Result<ObjectMeta> {
     meta.location = normalize_location(&meta.location, prefix)?;
+    if is_huggingface {
+        normalize_huggingface_etag(&mut meta);
+    }
     Ok(meta)
 }
 
@@ -171,8 +184,11 @@ impl OSObjectStore for OpendalStore {
             {
                 return error;
             }
-            maybe_mark_huggingface_rate_limit(self.marks_huggingface_rate_limit, error)
+            maybe_mark_huggingface_rate_limit(self.is_huggingface, error)
         })?;
+        if self.is_huggingface {
+            normalize_huggingface_etag(&mut result.meta);
+        }
         // The bridge can fall back to stat, passing the same conditions to both
         // operations. Require support on both before using a guard to resume.
         let capability = inner.info().capability();
@@ -194,9 +210,7 @@ impl OSObjectStore for OpendalStore {
         self.inner
             .get_ranges(location, ranges)
             .await
-            .map_err(|error| {
-                maybe_mark_huggingface_rate_limit(self.marks_huggingface_rate_limit, error)
-            })
+            .map_err(|error| maybe_mark_huggingface_rate_limit(self.is_huggingface, error))
     }
 
     fn delete_stream(
@@ -209,12 +223,12 @@ impl OSObjectStore for OpendalStore {
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let listed = self.inner.list(prefix);
         let prefix = prefix.cloned();
-        let mark = self.marks_huggingface_rate_limit;
+        let is_huggingface = self.is_huggingface;
         listed
             .map(move |result| {
                 result
-                    .map_err(|error| maybe_mark_huggingface_rate_limit(mark, error))
-                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref()))
+                    .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
             })
             .boxed()
     }
@@ -227,12 +241,14 @@ impl OSObjectStore for OpendalStore {
         if self.inner.info().capability().list_with_start_after {
             let listed = self.inner.list_with_offset(prefix, offset);
             let prefix = prefix.cloned();
-            let mark = self.marks_huggingface_rate_limit;
+            let is_huggingface = self.is_huggingface;
             listed
                 .map(move |result| {
                     result
-                        .map_err(|error| maybe_mark_huggingface_rate_limit(mark, error))
-                        .and_then(|meta| normalize_object_meta(meta, prefix.as_ref()))
+                        .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+                        .and_then(|meta| {
+                            normalize_object_meta(meta, prefix.as_ref(), is_huggingface)
+                        })
                 })
                 .boxed()
         } else {
@@ -250,9 +266,7 @@ impl OSObjectStore for OpendalStore {
             .inner
             .list_with_delimiter(prefix)
             .await
-            .map_err(|error| {
-                maybe_mark_huggingface_rate_limit(self.marks_huggingface_rate_limit, error)
-            })?;
+            .map_err(|error| maybe_mark_huggingface_rate_limit(self.is_huggingface, error))?;
         if let Some(prefix) = prefix
             && let Some(first) = result.objects.first()
             && !first.location.prefix_matches(prefix)
@@ -268,6 +282,9 @@ impl OSObjectStore for OpendalStore {
         }
         for object in &mut result.objects {
             object.location = normalize_location(&object.location, prefix)?;
+            if self.is_huggingface {
+                normalize_huggingface_etag(object);
+            }
         }
         for common_prefix in &mut result.common_prefixes {
             *common_prefix = normalize_location(common_prefix, prefix)?;

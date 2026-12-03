@@ -513,6 +513,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_full_get_rejects_partial_content_range() {
+        let shifted =
+            response(4..16, false, "original").replacen("206 Partial Content", "200 OK", 1);
+        let server = PartialBodyServer::start(vec![shifted], usize::MAX).await;
+        let store = gcs_store(&server, 3, 1).await;
+        let error = store
+            .read_snapshot_stream(&Path::from("data.lance"), Default::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, object_store::Error::Precondition { .. }));
+        assert!(error.to_string().contains("Content-Range"), "{error}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn expected_generation_does_not_resume_inside_opendal() {
         let server = PartialBodyServer::start(
             vec![
@@ -546,6 +562,7 @@ mod tests {
     async fn snapshot_huggingface_respects_retry_after(
         #[case] retry_after: u32,
         #[case] retryable: bool,
+        #[values(0, 3)] client_retries: usize,
     ) {
         let throttled = format!(
             "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -556,7 +573,7 @@ mod tests {
         )
         .await;
         let options = HashMap::from([
-            ("client_max_retries".into(), "3".into()),
+            ("client_max_retries".into(), client_retries.to_string()),
             ("download_retry_count".into(), "1".into()),
             ("download_mode".into(), "http".into()),
         ]);

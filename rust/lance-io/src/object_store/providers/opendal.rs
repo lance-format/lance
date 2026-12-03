@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use http::header::{ACCEPT_ENCODING, ETAG, HeaderValue, IF_MATCH, RANGE, RETRY_AFTER};
+use http::header::{
+    ACCEPT_ENCODING, CONTENT_RANGE, ETAG, HeaderValue, IF_MATCH, RANGE, RETRY_AFTER,
+};
 use http::{Method, Request, Response, StatusCode};
 use object_store::GetRange;
 use opendal::layers::RetryLayer;
@@ -103,7 +105,10 @@ impl HttpTransport for IdentityEncodingTransport {
                     "snapshot response did not match its requested ETag",
                 ));
             }
-            if requested.is_some() || response.status() == StatusCode::PARTIAL_CONTENT {
+            if requested.is_some()
+                || response.status() == StatusCode::PARTIAL_CONTENT
+                || response.headers().contains_key(CONTENT_RANGE)
+            {
                 validate_snapshot_range(requested.as_ref(), &response)?;
             }
         }
@@ -174,7 +179,9 @@ fn validate_snapshot_range(
         };
         Some(*range.start() == expected.start && range.end().checked_add(1)? == expected.end)
     };
-    if response.status() != StatusCode::PARTIAL_CONTENT || matches_request() != Some(true) {
+    if (requested.is_some() && response.status() != StatusCode::PARTIAL_CONTENT)
+        || matches_request() != Some(true)
+    {
         return Err(snapshot_error(
             "snapshot response Content-Range does not match the request",
         ));
@@ -200,7 +207,7 @@ pub(in crate::object_store) fn finish_huggingface_store(
     operator: Operator,
     max_retries: usize,
 ) -> OpendalStore {
-    finish_opendal_store_inner(operator, max_retries, true).with_huggingface_rate_limit()
+    finish_opendal_store_inner(operator, max_retries, true).with_huggingface_metadata()
 }
 
 fn finish_opendal_store_inner(
@@ -208,9 +215,8 @@ fn finish_opendal_store_inner(
     max_retries: usize,
     honor_retry_after: bool,
 ) -> OpendalStore {
-    let honor_retry_after = honor_retry_after && max_retries > 0;
     let snapshot_reads = configure_transport(operator.clone(), honor_retry_after, true);
-    let operator = configure_opendal_transport(operator, honor_retry_after);
+    let operator = configure_opendal_transport(operator, honor_retry_after && max_retries > 0);
     if max_retries == 0 {
         return OpendalStore::new(operator).with_snapshot_reads(snapshot_reads);
     }

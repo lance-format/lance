@@ -955,6 +955,48 @@ mod tests {
             .unwrap()
     }
 
+    #[rstest]
+    #[case::same_oid("\"abcdef\"", true)]
+    #[case::different_oid("\"fedcba\"", false)]
+    #[tokio::test]
+    async fn snapshot_huggingface_normalizes_listing_and_download_etags(
+        #[case] header: &str,
+        #[case] is_same_generation: bool,
+    ) {
+        use futures::TryStreamExt as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/datasets/acme/repo/tree/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"[{"type":"file","oid":"abcdef","size":8,"path":"data.manifest"}]"#,
+                "application/json",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/datasets/acme/repo/resolve/main/data.manifest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", header)
+                    .set_body_bytes(b"manifest".to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = hf_store(&server, &[("download_mode", "http")]).await;
+        let listed = store.inner.list(None).try_next().await.unwrap().unwrap();
+        let (downloaded, _, _) = store
+            .read_snapshot_stream(&listed.location, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(listed.e_tag.as_deref(), Some("abcdef"));
+        assert_eq!(listed.e_tag == downloaded.e_tag, is_same_generation);
+    }
+
     #[tokio::test]
     async fn hf_store_honors_retry_after_before_first_retry() {
         use std::sync::Mutex;
