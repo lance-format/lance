@@ -220,8 +220,13 @@ where
             true,
         )))
     };
+    let len = offsets.len().checked_sub(1).ok_or_else(|| {
+        ArrowError::InvalidArgumentError(
+            "ListArray offsets must contain at least one offset".to_string(),
+        )
+    })?;
     let data = ArrayDataBuilder::new(data_type)
-        .len(offsets.len() - 1)
+        .len(len)
         .add_buffer(offsets.into_data().buffers()[0].clone())
         .add_child_data(values.into_data())
         .build()?;
@@ -1698,6 +1703,13 @@ mod tests {
     use arrow_buffer::OffsetBuffer;
     use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
     use std::io::Cursor;
+
+    #[test]
+    fn test_try_new_generic_list_array_rejects_empty_offsets() {
+        let values = Int32Array::from(Vec::<i32>::new());
+        let offsets = Int32Array::from(Vec::<i32>::new());
+        assert!(try_new_generic_list_array(values, &offsets).is_err());
+    }
 
     #[test]
     fn test_try_new_from_values_rejects_invalid_stride() {
