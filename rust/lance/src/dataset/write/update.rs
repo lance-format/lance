@@ -18,10 +18,9 @@ use crate::{Dataset, io::exec::Planner};
 use crate::{Error, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, GenericListArray, LargeListArray, ListArray, OffsetSizeTrait, RecordBatch,
-    StructArray, new_null_array,
+    Array, ArrayRef, LargeListArray, ListArray, RecordBatch, StructArray, new_null_array,
 };
-use arrow_buffer::{BooleanBufferBuilder, NullBuffer};
+use arrow_buffer::NullBuffer;
 use arrow_cast::CastOptions;
 use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::DFSchema;
@@ -1050,7 +1049,7 @@ fn map_blob_values(
         }
         (DataType::List(item), DataType::List(output)) => {
             let values = values.as_list::<i32>();
-            let live = live_list_items(values, live);
+            let live = crate::dataset::blob::live_list_items(values, live);
             Arc::new(ListArray::try_new(
                 output.clone(),
                 values.offsets().clone(),
@@ -1060,7 +1059,7 @@ fn map_blob_values(
         }
         (DataType::LargeList(item), DataType::LargeList(output)) => {
             let values = values.as_list::<i64>();
-            let live = live_list_items(values, live);
+            let live = crate::dataset::blob::live_list_items(values, live);
             Arc::new(LargeListArray::try_new(
                 output.clone(),
                 values.offsets().clone(),
@@ -1070,33 +1069,6 @@ fn map_blob_values(
         }
         _ => values.clone(),
     })
-}
-
-/// The items of `list` that belong to a live, non-null row; items outside
-/// every such row's offsets are dead.
-fn live_list_items<O: OffsetSizeTrait>(
-    list: &GenericListArray<O>,
-    live: Option<&NullBuffer>,
-) -> Option<NullBuffer> {
-    let rows = NullBuffer::union(live, list.nulls());
-    let offsets = list.offsets();
-    let items = list.values().len();
-    let first = offsets[0].as_usize();
-    let last = offsets[offsets.len() - 1].as_usize();
-    if rows.is_none() && first == 0 && last == items {
-        return None;
-    }
-    let mut builder = BooleanBufferBuilder::new(items);
-    builder.append_n(first, false);
-    for (row, bounds) in offsets.windows(2).enumerate() {
-        let row_live = match &rows {
-            Some(rows) => rows.is_valid(row),
-            None => true,
-        };
-        builder.append_n(bounds[1].as_usize() - bounds[0].as_usize(), row_live);
-    }
-    builder.append_n(items - last, false);
-    Some(NullBuffer::new(builder.finish()))
 }
 
 /// Lay out values assigned to the blob v2 field `blob` of `column` as logical
