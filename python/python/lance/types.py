@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import singledispatch
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Optional, Union
@@ -292,7 +293,34 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
     from .dependencies import datasets as hf_datasets
 
     if isinstance(data_obj, hf_datasets.Dataset):
-        return _WriteSource.from_reader(data_obj.data.to_reader())
+        if data_obj._indices is None:
+            return _WriteSource.from_reader(data_obj.data.to_reader())
+
+        from datasets.formatting import query_table
+
+        # Use the same row mapping as Hugging Face's Parquet writer.
+        def selected_batches():
+            batch_size = 1000
+            for start in range(0, len(data_obj), batch_size):
+                table = query_table(
+                    data_obj.data,
+                    slice(start, start + batch_size),
+                    indices=data_obj._indices,
+                )
+                # Indexed lookups often produce one chunk per row. Coalesce
+                # small windows when their Arrow types allow it.
+                if table.nbytes <= 16 * 1024**2:
+                    with suppress(
+                        pa.ArrowInvalid,
+                        pa.ArrowCapacityError,
+                        pa.ArrowNotImplementedError,
+                    ):
+                        table = table.combine_chunks()
+                yield from table.to_batches()
+
+        return _WriteSource.from_reader(
+            pa.RecordBatchReader.from_batches(data_obj.data.schema, selected_batches())
+        )
     if isinstance(data_obj, hf_datasets.DatasetDict):
         raise ValueError(
             "DatasetDict is not yet supported. For now please "
