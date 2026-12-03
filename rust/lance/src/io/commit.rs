@@ -40,14 +40,30 @@ mod hooks;
 
 pub(crate) use hooks::LanceCommitHook;
 pub use lance_table_runtime::namespace_manifest;
+/// Directory, relative to the dataset root, that holds transaction files.
+pub use lance_table_runtime::paths::TRANSACTIONS_DIR;
+/// Largest serialized transaction size that is embedded in the manifest.
+///
+/// A larger transaction is not inlined; [`CommitHandler::commit`] receives
+/// `None` for it, and it is reachable only through its transaction file
+/// (see [`read_transaction_file`]). This crate's own unit tests use a smaller
+/// threshold.
+#[cfg(not(test))]
+pub use runtime::MAX_INLINE_TRANSACTION_BYTES;
 pub(crate) use runtime::TransactionReadSource;
 pub use runtime::manifest_needs_migration;
+/// Read the transaction a manifest names in `Manifest::transaction_file`.
+///
+/// `transaction_file` is resolved under [`TRANSACTIONS_DIR`] of `base_path`.
+/// A [`CommitHandler`] that receives no inline transaction can use this to
+/// load it.
+pub use runtime::read_transaction_file;
+#[cfg(test)]
+pub(crate) use runtime::write_transaction_file;
 pub(crate) use runtime::{
     CommitTransactionOptions, ConcurrentVersion, ReclaimOnLoss, commit_attempt_budget,
     detect_overlapping_fragments, fix_schema,
 };
-#[cfg(test)]
-pub(crate) use runtime::{read_transaction_file, write_transaction_file};
 
 pub mod conflict_resolver;
 
