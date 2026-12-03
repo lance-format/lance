@@ -19,16 +19,16 @@ requests. Other columns are seeded only when the table sets
 controlled by `lance.zone_write_seeds.rows_per_zone` and
 `lance.zone_write_seeds.store_null_bitmap`. These keys only choose which
 columns are seeded; the seed version follows `lance.zone_write_seeds.version`.
-No seed is collected by the write that creates the dataset, by an overwrite,
-for data files in the legacy file format, or for a column whose seed another
-index type provides.
+Which column types are seeded is up to the writer. A writer may also skip
+configured seeds in the write that creates the dataset, in an overwrite, for data
+files in the legacy file format, or for a column whose seed another index type
+provides.
 An index build reads these seeds only when the index uses seeds. An index created
 without an explicit `use_seeds` takes the default for the column's type: `false`
 for fixed-width types of 8 bytes or less, so reusing the configured seeds for those
 columns requires creating the index with `use_seeds=true`, and `true` for
 variable-length and wider types.
-See [Table Config](../../table/table_config.md) for types, defaults, and
-supported column types.
+See [Table Config](../../table/table_config.md) for types and defaults.
 
 ## Arrow Rust ordering
 
