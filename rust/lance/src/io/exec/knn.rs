@@ -1720,6 +1720,14 @@ struct ANNIvfEarlySearchResults {
     num_results_found: AtomicUsize,
     deltas_remaining: AtomicUsize,
     all_deltas_done: Notify,
+    /// Set after the last delta has published `num_results_found`.
+    ///
+    /// `Notify::notify_waiters()` only wakes waiters registered when it is
+    /// called, so a delta that decremented the counter but has not yet polled
+    /// `notified()` would otherwise miss the notification. Waiters check this
+    /// flag after registering, which also covers a delta that arrives after
+    /// the last one has already finished.
+    deltas_finished: AtomicBool,
     took_no_rows_shortcut: AtomicBool,
 }
 
@@ -1731,6 +1739,7 @@ impl ANNIvfEarlySearchResults {
             num_results_found: AtomicUsize::new(0),
             deltas_remaining: AtomicUsize::new(deltas_remaining),
             all_deltas_done: Notify::new(),
+            deltas_finished: AtomicBool::new(false),
             took_no_rows_shortcut: AtomicBool::new(false),
         }
     }
@@ -1755,16 +1764,34 @@ impl ANNIvfEarlySearchResults {
 
     async fn wait_for_minimum_to_finish(&self) -> usize {
         if self.deltas_remaining.fetch_sub(1, Ordering::Relaxed) == 1 {
-            {
-                let new_num_results_found = self.initial_ids.lock().unwrap().len();
-                self.num_results_found
-                    .store(new_num_results_found, Ordering::Relaxed);
-            }
+            let new_num_results_found = self.initial_ids.lock().unwrap().len();
+            self.num_results_found
+                .store(new_num_results_found, Ordering::Release);
+            // Publish completion before waking anyone: a waiter that observes
+            // this flag must also observe `num_results_found`.
+            self.deltas_finished.store(true, Ordering::Release);
             self.all_deltas_done.notify_waiters();
         } else {
-            self.all_deltas_done.notified().await;
+            self.wait_until_all_deltas_done().await;
         }
-        self.num_results_found.load(Ordering::Relaxed)
+        self.num_results_found.load(Ordering::Acquire)
+    }
+
+    /// Wait until the last delta has published its result.
+    ///
+    /// Register the waiter *before* checking the flag. Otherwise the last
+    /// delta could run `notify_waiters()` between the check and the await, and
+    /// this waiter would never be woken.
+    async fn wait_until_all_deltas_done(&self) {
+        loop {
+            let notified = self.all_deltas_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.deltas_finished.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -5237,6 +5264,42 @@ mod tests {
         result_b.unwrap();
         assert!(searched_a.lock().unwrap().is_empty());
         assert!(!searched_b.lock().unwrap().is_empty());
+    }
+
+    /// Regression test for the lost wakeup in `wait_for_minimum_to_finish`.
+    ///
+    /// The last delta calls `Notify::notify_waiters()`, which does not store a
+    /// permit for waiters that have decremented the counter but have not yet
+    /// polled `notified()`. This test reproduces that window: it performs the
+    /// first delta's `fetch_sub`, then lets the last delta run to completion and
+    /// notify, and only then registers the first delta's waiter (the `else`
+    /// branch of `wait_for_minimum_to_finish`). On the buggy code the waiter
+    /// never wakes.
+    #[tokio::test]
+    async fn test_wait_for_minimum_to_finish_does_not_lose_late_waiter() {
+        let state = Arc::new(ANNIvfEarlySearchResults::new(2, 4));
+
+        // First delta decrements the counter, then is descheduled before it
+        // polls `notified()`. This is the exact window the bug needs.
+        assert_eq!(
+            state.deltas_remaining.fetch_sub(1, Ordering::Relaxed),
+            2,
+            "test setup assumes the first delta is not the last"
+        );
+
+        // Last delta decrements to zero, records the result, and notifies.
+        let found = state.wait_for_minimum_to_finish().await;
+        assert_eq!(found, 0);
+
+        // First delta now enters the waiting path. `notify_waiters()` stored no
+        // permit, so the waiter must observe the published completion flag
+        // instead of relying on the notification alone.
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            state.wait_until_all_deltas_done(),
+        )
+        .await
+        .expect("lost wakeup: a waiter that registered after notify_waiters() was never woken");
     }
 
     #[tokio::test]
