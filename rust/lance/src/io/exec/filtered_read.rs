@@ -79,7 +79,7 @@ use lance_select::{
 use lance_table::format::Fragment;
 use lance_table::rowids::RowIdSequence;
 use lance_table::utils::stream::ReadBatchFut;
-use lance_table_runtime::fragment::read_defaults::fragment_readahead_for_budget;
+use lance_table_runtime::fragment::read_defaults::{self, fragment_readahead_for_budget};
 use lance_table_runtime::{Table, rowids::load_row_id_sequence};
 use roaring::RoaringBitmap;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -91,7 +91,6 @@ use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig, Fra
 use crate::dataset::fragment_slice::validate_physical_rows;
 use crate::dataset::scanner::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size,
-    get_default_io_buffer_size_override,
 };
 use crate::dataset::versions;
 use read_schemas::FragmentReadSchemas;
@@ -469,19 +468,13 @@ pub enum FilteredReadThreadingMode {
     MultiplePartitions(usize),
 }
 
-/// The I/O buffer of a read: the explicit option, else none under a
-/// session read memory limit, else the env override; `None` means max
-/// bandwidth. The limit's admissions already count the bytes a read has
-/// in flight, so a per-scan buffer would only hold back read-ahead the
-/// limit allows.
+/// The I/O buffer of a filtered read, which a session read memory limit
+/// admits: see [`read_defaults::io_buffer_size`].
 pub(crate) fn io_buffer_size(dataset: &Dataset, options: &FilteredReadOptions) -> Option<u64> {
-    options.io_buffer_size_bytes.or_else(|| {
-        if dataset.session.read_budget().is_some() {
-            Some(0)
-        } else {
-            get_default_io_buffer_size_override()
-        }
-    })
+    read_defaults::io_buffer_size(
+        options.io_buffer_size_bytes,
+        dataset.session.read_budget().is_some(),
+    )
 }
 
 /// The stream of filtered rows that satisfies the FilteredReadExec node

@@ -26,11 +26,12 @@ use lance_core::{Error, Result};
 use lance_table::transaction::{DataReplacementGroup, Operation, TransactionBuilder};
 
 use super::commit::publish_compaction;
-use super::reader::with_read_budget;
+use super::reader::with_io_schedulers;
 use super::{
     CompactionHooks, CompactionMetrics, CompactionOptions, RepackedFiles, RewriteResult, TaskData,
 };
-use crate::fragment::{read_defaults::get_default_batch_size, validate_write_version};
+use crate::fragment::read_defaults::{get_default_batch_size, io_buffer_size};
+use crate::fragment::validate_write_version;
 use crate::write::cleanup_data_fragments;
 use crate::{FileFragment, FragReadConfig, Table, WriteSeedHook};
 
@@ -340,13 +341,13 @@ async fn discard(dataset: &Table, fragment_id: u64, files: Vec<DataFile>) {
 
 /// How a repack task reads its fragment: through one scheduler for the
 /// dataset's own files and one per base for files in other bases, such as the
-/// source of a shallow clone, each sized from `io_buffer_size` the way a
-/// rewrite's scan is.
+/// source of a shallow clone. Repack reads are not admitted by a read memory
+/// limit, so they keep their I/O buffer.
 fn task_read_config(table: &Table, options: &CompactionOptions) -> FragReadConfig {
-    with_read_budget(
+    with_io_schedulers(
         FragReadConfig::default(),
         &table.state.object_store,
-        options.io_buffer_size,
+        io_buffer_size(options.io_buffer_size, false),
     )
 }
 
