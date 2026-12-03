@@ -4918,24 +4918,37 @@ def test_distributed_ivf_rq_shared_rotation(tmp_path):
     assert 0 < len(results) <= 5
 
 
-def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(tmp_path):
-    dim = 32
+@pytest.mark.parametrize(
+    "model_ids, expected_partitions_ranked",
+    [
+        pytest.param((0, 0, 0), 8, id="shared-model"),
+        pytest.param((0, 0, 1), 16, id="partially-shared-models"),
+        pytest.param((0, 1, 2), 24, id="distinct-models"),
+    ],
+)
+def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(
+    tmp_path, model_ids, expected_partitions_ranked
+):
+    dim = 16
+    num_partitions = 8
     ds = _make_sample_dataset_base(
         tmp_path,
         "segment_commit_ds",
-        n_rows=512,
+        n_rows=384,
         dim=dim,
-        max_rows_per_file=256,
+        max_rows_per_file=128,
     )
     frags = ds.get_fragments()
-    assert len(frags) == 2
+    assert len(frags) == 3
     ivf_model = IndicesBuilder(ds, "vector").train_ivf(
-        num_partitions=2,
+        num_partitions=num_partitions,
         distance_type="l2",
         sample_rate=8,
         max_iters=2,
     )
 
+    # Reordering centroids changes partition IDs and therefore routing identity,
+    # without relying on independently trained models being different by chance.
     segments = [
         ds.create_index_uncommitted(
             "vector",
@@ -4943,18 +4956,49 @@ def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(tmp_
             name="vector_idx",
             train=True,
             fragment_ids=[fragment.fragment_id],
-            num_partitions=2,
-            ivf_centroids=ivf_model.centroids,
+            num_partitions=num_partitions,
+            ivf_centroids=ivf_model.centroids.take(
+                np.roll(np.arange(num_partitions), model_id)
+            ),
         )
-        for fragment in frags
+        for fragment, model_id in zip(frags, model_ids)
     ]
 
-    assert len(segments) == 2
     ds = ds.commit_existing_index_segments("vector_idx", "vector", segments)
+    del ds, frags
+    ds = lance.dataset(tmp_path / "segment_commit_ds")
 
-    q = np.random.rand(dim).astype(np.float32)
-    results = ds.to_table(nearest={"column": "vector", "q": q, "k": 5})
-    assert 0 < len(results) <= 5
+    nearest = {
+        "column": "vector",
+        "q": np.random.default_rng(43).random(dim, dtype=np.float32),
+        "k": 10,
+        "minimum_nprobes": num_partitions,
+        "maximum_nprobes": num_partitions,
+    }
+    captured = []
+    results = ds.scanner(
+        columns=[],
+        with_row_id=True,
+        nearest=nearest,
+        scan_stats_callback=captured.append,
+    ).to_table()
+    # Exhaustive IVF_FLAT probing must agree with exact search (Recall@10 = 1).
+    expected = ds.to_table(
+        columns=[], with_row_id=True, nearest={**nearest, "use_index": False}
+    )
+    assert len(results) == len(expected) == nearest["k"]
+    assert results["_rowid"] == expected["_rowid"]
+    np.testing.assert_allclose(
+        results["_distance"].to_numpy(), expected["_distance"].to_numpy(), rtol=1e-5
+    )
+    assert ds.stats.index_stats("vector_idx")["num_segments"] == 3
+    assert len(captured) == 1
+    assert captured[0].all_counts["partitions_ranked"] == expected_partitions_ranked
+    assert captured[0].all_counts["partitions_searched"] == 3 * num_partitions
+
+    plan = ds.scanner(columns=[], with_row_id=True, nearest=nearest).analyze_plan()
+    assert "ANNIvfPartition:" in plan
+    assert "ANNSubIndex:" in plan
 
 
 def test_distributed_ivf_pq_order_invariance(tmp_path: Path):
