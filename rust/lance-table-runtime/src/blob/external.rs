@@ -312,9 +312,21 @@ pub async fn validate_external_blob_references(
 
     let mut validated_uris = HashSet::new();
     for (field_path, uri) in external_uris {
-        if validated_uris.insert(uri.clone())
-            && resolver.resolve_external_uri(&uri).await?.is_none()
-        {
+        if !validated_uris.insert(uri.clone()) {
+            continue;
+        }
+        let resolved = resolver
+            .resolve_external_uri(&uri)
+            .await
+            .map_err(|error| match error {
+                // Resolver input errors, such as an unknown scheme, do not name the URI.
+                Error::InvalidInput { .. } => Error::invalid_input(format!(
+                    "External blob URI '{}' in field '{}' cannot be resolved: {}",
+                    uri, field_path, error
+                )),
+                error => error,
+            })?;
+        if resolved.is_none() {
             return Err(Error::invalid_input(format!(
                 "External blob URI '{}' in field '{}' is outside registered external bases (dataset root is not allowed)",
                 uri, field_path
