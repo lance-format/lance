@@ -44,6 +44,7 @@ use crate::encoder::{
 use crate::encodings::logical::primitive::fullzip::{PerValueCompressor, PerValueDataBlock};
 use crate::encodings::logical::primitive::miniblock::{
     MAX_LARGE_MINIBLOCK_BYTES, MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext,
+    MiniBlockLevelSizes,
 };
 use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
 use crate::format::metadata::CompressiveEncoding;
@@ -56,11 +57,17 @@ use crate::statistics::{ComputeStat, GetStat, Stat};
 use crate::utils::accumulation::AccumulationQueue;
 use crate::utils::bytepack::BytepackedIntegerEncoder;
 
+use super::wide_value_split::wide_value_page_counts;
 use super::{
     DEFAULT_DICT_DIVISOR, DEFAULT_DICT_MAX_CARDINALITY, DEFAULT_DICT_MAX_SIZE_BYTES,
     DEFAULT_DICT_SIZE_RATIO, DEFAULT_DICT_VALUES_COMPRESSION, FILL_BYTE, MINIBLOCK_ALIGNMENT,
 };
 use super::{constant, dict, miniblock, planar, sparse};
+
+#[cfg(feature = "bitpacking")]
+mod fixed_size_list;
+#[cfg(feature = "bitpacking")]
+pub(super) use fixed_size_list::{IntegerListLayouts, IntegerListPage};
 
 /// The serialized representation of full-zip data
 struct SerializedFullZip {
@@ -214,7 +221,10 @@ pub struct PrimitiveStructuralEncoder {
     // Accumulates arrays until we have enough data to justify a disk page
     accumulation_queue: AccumulationQueue,
 
+    max_page_bytes: u64,
     keep_original_array: bool,
+    #[cfg(feature = "bitpacking")]
+    buffer_alignment: u64,
     flush_next: bool,
     accumulated_repdefs: Vec<RepDefBuilder>,
     page_encodings: Arc<[PrimitivePageEncoding]>,
@@ -238,6 +248,46 @@ struct CompressedLevels {
     data: Vec<CompressedLevelsChunk>,
     compression: CompressiveEncoding,
     rep_index: Option<LanceBuffer>,
+}
+
+impl CompressedLevels {
+    fn aligned_chunk_bytes(&self) -> u64 {
+        self.data
+            .iter()
+            .map(|chunk| chunk.data.len().next_multiple_of(MINIBLOCK_ALIGNMENT) as u64)
+            .sum()
+    }
+}
+
+struct CompressedMiniBlockLevels {
+    repetition: Option<CompressedLevels>,
+    definition: Option<CompressedLevels>,
+}
+
+impl CompressedMiniBlockLevels {
+    fn fits_chunk_header(&self) -> bool {
+        self.repetition
+            .iter()
+            .chain(self.definition.iter())
+            .flat_map(|levels| &levels.data)
+            .all(CompressedLevelsChunk::fits_chunk_header)
+    }
+
+    fn sizes(&self) -> MiniBlockLevelSizes {
+        MiniBlockLevelSizes {
+            chunk_bytes: self
+                .repetition
+                .iter()
+                .chain(self.definition.iter())
+                .map(CompressedLevels::aligned_chunk_bytes)
+                .sum(),
+            repetition_index_bytes: self
+                .repetition
+                .as_ref()
+                .and_then(|rep| rep.rep_index.as_ref())
+                .map_or(0, |index| index.len() as u64),
+        }
+    }
 }
 
 // General compression wraps the selected value chunks without changing their boundaries.
@@ -366,6 +416,7 @@ pub(super) struct PrimitivePageData {
 pub(super) struct PrimitivePlanContext<'a> {
     pub(super) field: &'a Field,
     pub(super) encoding_metadata: &'a HashMap<String, String>,
+    pub(super) max_page_bytes: u64,
 }
 
 pub(super) enum PrimitiveEncodeAttempt {
@@ -413,6 +464,8 @@ pub(super) struct PrimitiveEncodeContext {
     pub(super) encoding_metadata: Arc<HashMap<String, String>>,
     pub(super) is_simple_validity: bool,
     pub(super) has_repdef_info: bool,
+    #[cfg(feature = "bitpacking")]
+    pub(super) buffer_alignment: u64,
 }
 
 impl PrimitiveStructuralEncoder {
@@ -434,7 +487,10 @@ impl PrimitiveStructuralEncoder {
                 column_index,
                 options.keep_original_array,
             ),
+            max_page_bytes: options.max_page_bytes,
             keep_original_array: options.keep_original_array,
+            #[cfg(feature = "bitpacking")]
+            buffer_alignment: options.buffer_alignment,
             flush_next: false,
             accumulated_repdefs: Vec::new(),
             column_index,
@@ -749,20 +805,57 @@ impl PrimitiveStructuralEncoder {
         })
     }
 
+    fn compress_miniblock_levels(
+        repdef: &SerializedRepDefs,
+        num_items: u64,
+        compression_strategy: &dyn CompressionStrategy,
+        chunks: &[MiniBlockChunk],
+    ) -> Result<CompressedMiniBlockLevels> {
+        let mut values_before = 0;
+        let counts = chunks.iter().map(move |chunk| {
+            let count = chunk.num_values(values_before, num_items);
+            values_before += count;
+            count
+        });
+        Self::compress_miniblock_levels_for_counts(repdef, compression_strategy, counts)
+    }
+
+    fn compress_miniblock_levels_for_counts(
+        repdef: &SerializedRepDefs,
+        compression_strategy: &dyn CompressionStrategy,
+        counts: impl ExactSizeIterator<Item = u64> + Clone,
+    ) -> Result<CompressedMiniBlockLevels> {
+        let max_rep = repdef.def_meaning.iter().filter(|l| l.is_list()).count() as u16;
+        let repetition = repdef
+            .rep_slicer()
+            .map(|slicer| {
+                Self::compress_levels(slicer, compression_strategy, counts.clone(), max_rep)
+            })
+            .transpose()?;
+        let definition = repdef
+            .def_slicer()
+            .map(|slicer| Self::compress_levels(slicer, compression_strategy, counts, 0))
+            .transpose()?;
+        Ok(CompressedMiniBlockLevels {
+            repetition,
+            definition,
+        })
+    }
+
     /// Compresses a buffer of levels into chunks
     ///
     /// If these are repetition levels then we also calculate the repetition index here (that
     /// is the third return value)
     fn compress_levels(
         mut levels: RepDefSlicer<'_>,
-        num_elements: u64,
         compression_strategy: &dyn CompressionStrategy,
-        chunks: &[MiniBlockChunk],
+        counts: impl ExactSizeIterator<Item = u64>,
         // This will be 0 if we are compressing def levels
         max_rep: u16,
     ) -> Result<CompressedLevels> {
+        let num_chunks = counts.len();
         let mut rep_index = if max_rep > 0 {
-            Vec::with_capacity(chunks.len())
+            Vec::with_capacity(num_chunks * 2)
         } else {
             vec![]
         };
@@ -786,13 +879,11 @@ impl PrimitiveStructuralEncoder {
             compression_strategy.create_block_compressor(&levels_field, &levels_block)?;
         let mut compressor_desc = None;
         // Compress blocks of levels (sized according to the chunks)
-        let mut level_chunks = Vec::with_capacity(chunks.len());
-        let mut values_counter = 0;
-        for (chunk_idx, chunk) in chunks.iter().enumerate() {
-            let chunk_num_values = chunk.num_values(values_counter, num_elements);
+        let mut level_chunks = Vec::with_capacity(num_chunks);
+        for (chunk_idx, chunk_num_values) in counts.enumerate() {
             debug_assert!(chunk_num_values > 0);
-            values_counter += chunk_num_values;
-            let chunk_levels = if chunk_idx < chunks.len() - 1 {
+            let is_final_chunk = chunk_idx + 1 == num_chunks;
+            let chunk_levels = if !is_final_chunk {
                 levels.slice_next(chunk_num_values as usize)
             } else {
                 levels.slice_rest()
@@ -814,7 +905,7 @@ impl PrimitiveStructuralEncoder {
                 // We skip 1 here because a max_rep at spot 0 doesn't count as a finished list (we
                 // will count it in the previous chunk)
                 let mut num_rows = rep_values.iter().skip(1).filter(|v| **v == max_rep).count();
-                let num_leftovers = if chunk_idx < chunks.len() - 1 {
+                let num_leftovers = if !is_final_chunk {
                     rep_values
                         .iter()
                         .rev()
@@ -839,7 +930,7 @@ impl PrimitiveStructuralEncoder {
                     }
                 }
 
-                if chunk_idx == chunks.len() - 1 {
+                if is_final_chunk {
                     // The final list
                     num_rows += 1;
                 }
@@ -1269,52 +1360,101 @@ impl PrimitiveStructuralEncoder {
         // compressed level buffer has its own u16 length in the chunk header.
         let retry_data =
             (minichunk_size.is_some() && common_chunk_buffers > 0).then(|| data.clone());
-        let max_rep = repdef.def_meaning.iter().filter(|l| l.is_list()).count() as u16;
         let mut data = data;
-        let (compressed_data, value_encoding, mut compressed_rep, mut compressed_def) = loop {
-            let (compressed_data, value_encoding) =
-                compressor.compress(compression_context, data)?;
-            let compress = |slicer, max_rep| {
-                Self::compress_levels(
-                    slicer,
+        let (compressed_data, value_encoding, levels) = loop {
+            let mut sized_levels = Vec::<(u64, CompressedMiniBlockLevels)>::new();
+            let (compressed_data, value_encoding) = if common_chunk_buffers == 0 {
+                compressor.compress(compression_context, data)?
+            } else {
+                compressor.compress_with_level_sizes(compression_context, data, &mut |stride| {
+                    let stride = num_items.min(stride);
+                    if let Some((_, levels)) = sized_levels.iter().find(|(count, _)| *count == stride) {
+                        return Ok(levels.sizes());
+                    }
+                    let counts = (0..num_items.div_ceil(stride) as usize)
+                        .map(|i| stride.min(num_items - i as u64 * stride));
+                    let levels = Self::compress_miniblock_levels_for_counts(&repdef, compression_strategy, counts)?;
+                    if !levels.fits_chunk_header() {
+                        return Err(Error::invalid_input(
+                            "Mini-block repetition or definition levels exceed the chunk header limits",
+                        ));
+                    }
+                    let sizes = levels.sizes();
+                    sized_levels.push((stride, levels));
+                    Ok(sizes)
+                })?
+            };
+
+            // Only the integer codec supplies uniform partitions for sizing.
+            let chunks = &compressed_data.chunks;
+            let cached = sized_levels.into_iter().find_map(|(stride, levels)| {
+                let nonfinal = &chunks[..chunks.len().saturating_sub(1)];
+                let candidate_stride = nonfinal
+                    .first()
+                    .map_or(num_items, |chunk| chunk.num_values(0, num_items));
+                (candidate_stride == stride
+                    && nonfinal
+                        .iter()
+                        .all(|chunk| chunk.num_values(0, num_items) == stride))
+                .then_some(levels)
+            });
+            let levels = match cached {
+                Some(levels) => levels,
+                None => Self::compress_miniblock_levels(
+                    &repdef,
                     num_items,
                     compression_strategy,
-                    &compressed_data.chunks,
-                    max_rep,
-                )
+                    chunks,
+                )?,
             };
-            let compressed_rep = repdef
-                .rep_slicer()
-                .map(|slicer| compress(slicer, max_rep))
-                .transpose()?;
-            let compressed_def = repdef
-                .def_slicer()
-                .map(|slicer| compress(slicer, 0))
-                .transpose()?;
-            // Only codecs using the variable fixed-width target can retry
-            // with smaller chunks. The selection is encoded in the page.
             if let Some(raw) = &retry_data
                 && fixed_width_chunk_size_is_configurable(&value_encoding)
-                && [&compressed_rep, &compressed_def]
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|levels| &levels.data)
-                    .any(|chunk| !chunk.fits_chunk_header())
-                && let Some(first_chunk) = compressed_data.chunks.first()
+                && !levels.fits_chunk_header()
+                && let Some(first_chunk) = chunks.first()
                 && compression_context
                     .reduce_fixed_width_chunk_limit(first_chunk.num_values(0, num_items))
             {
                 data = raw.clone();
                 continue;
             }
-            break (
-                compressed_data,
-                value_encoding,
-                compressed_rep,
-                compressed_def,
-            );
+            break (compressed_data, value_encoding, levels);
         };
 
+        Self::finish_miniblock(
+            column_idx,
+            field,
+            compression_strategy,
+            &repdef,
+            row_number,
+            dictionary_data,
+            num_rows,
+            num_items,
+            miniblock_chunk_size,
+            compressed_data,
+            value_encoding,
+            levels,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_miniblock(
+        column_idx: u32,
+        field: &Field,
+        compression_strategy: &dyn CompressionStrategy,
+        repdef: &SerializedRepDefs,
+        row_number: u64,
+        dictionary_data: Option<DataBlock>,
+        num_rows: u64,
+        num_items: u64,
+        miniblock_chunk_size: MiniblockChunkSize,
+        compressed_data: MiniBlockCompressed,
+        value_encoding: CompressiveEncoding,
+        levels: CompressedMiniBlockLevels,
+    ) -> Result<EncodedPage> {
+        let CompressedMiniBlockLevels {
+            repetition: mut compressed_rep,
+            definition: mut compressed_def,
+        } = levels;
         let rep_index = compressed_rep
             .as_mut()
             .and_then(|levels| levels.rep_index.take());
@@ -1702,7 +1842,7 @@ impl PrimitiveStructuralEncoder {
             compressor.compress_with_validity(data, validity.as_ref())?;
         Self::finish_full_zip(
             column_idx,
-            repdef,
+            &repdef,
             compressed_data,
             value_encoding,
             num_items,
@@ -1792,7 +1932,7 @@ impl PrimitiveStructuralEncoder {
         spawn_cpu(move || {
             Self::finish_full_zip(
                 column_idx,
-                repdef,
+                &repdef,
                 compressed_data,
                 value_encoding,
                 num_items,
@@ -1805,18 +1945,10 @@ impl PrimitiveStructuralEncoder {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn finish_full_zip(
-        column_idx: u32,
-        repdef: SerializedRepDefs,
-        compressed_data: PerValueDataBlock,
-        value_encoding: CompressiveEncoding,
+    fn full_zip_control_words(
+        repdef: &SerializedRepDefs,
         num_items: u64,
-        num_visible_items: u64,
-        row_number: u64,
-        num_lists: u64,
-        planar: bool,
-    ) -> Result<EncodedPage> {
+    ) -> ControlWordIterator<'_> {
         let max_rep = repdef
             .repetition_levels
             .as_ref()
@@ -1826,14 +1958,29 @@ impl PrimitiveStructuralEncoder {
             .as_ref()
             .map_or(0, |d| d.iter().max().copied().unwrap_or(0));
         let max_visible_def = repdef.max_visible_level.unwrap_or(u16::MAX);
-        let repdef_iter = build_control_word_iterator(
+        build_control_word_iterator(
             repdef.repetition_levels.as_deref(),
             max_rep,
             repdef.definition_levels.as_deref(),
             max_def,
             max_visible_def,
             num_items as usize,
-        );
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_full_zip(
+        column_idx: u32,
+        repdef: &SerializedRepDefs,
+        compressed_data: PerValueDataBlock,
+        value_encoding: CompressiveEncoding,
+        num_items: u64,
+        num_visible_items: u64,
+        row_number: u64,
+        num_lists: u64,
+        planar: bool,
+    ) -> Result<EncodedPage> {
+        let repdef_iter = Self::full_zip_control_words(repdef, num_items);
         let bits_rep = repdef_iter.bits_rep();
         let bits_def = repdef_iter.bits_def();
 
@@ -1878,6 +2025,30 @@ impl PrimitiveStructuralEncoder {
             description,
             row_number,
         })
+    }
+
+    /// Configured dictionary entry limit for the physical values in the candidate page.
+    pub(super) fn dictionary_entry_limit(num_values: u64, field: &Field) -> u64 {
+        let divisor: u64 = field
+            .metadata
+            .get(DICT_DIVISOR_META_KEY)
+            .and_then(|val| val.parse().ok())
+            .or_else(|| {
+                env::var("LANCE_ENCODING_DICT_DIVISOR")
+                    .ok()
+                    .and_then(|val| val.parse().ok())
+            })
+            .unwrap_or(DEFAULT_DICT_DIVISOR);
+
+        let max_cardinality: u64 = env::var("LANCE_ENCODING_DICT_MAX_CARDINALITY")
+            .ok()
+            .and_then(|val| val.parse().ok())
+            .unwrap_or(DEFAULT_DICT_MAX_CARDINALITY);
+
+        num_values
+            .checked_div(divisor.max(1))
+            .unwrap_or(0)
+            .min(max_cardinality)
     }
 
     pub(super) fn dictionary_min_values() -> u64 {
@@ -2013,27 +2184,7 @@ impl PrimitiveStructuralEncoder {
 
         let num_values = data_block.num_values();
 
-        // Bound actual dictionary construction by the configured cardinality and size budgets.
-        let divisor: u64 = field
-            .metadata
-            .get(DICT_DIVISOR_META_KEY)
-            .and_then(|val| val.parse().ok())
-            .or_else(|| {
-                env::var("LANCE_ENCODING_DICT_DIVISOR")
-                    .ok()
-                    .and_then(|val| val.parse().ok())
-            })
-            .unwrap_or(DEFAULT_DICT_DIVISOR);
-
-        let max_cardinality: u64 = env::var("LANCE_ENCODING_DICT_MAX_CARDINALITY")
-            .ok()
-            .and_then(|val| val.parse().ok())
-            .unwrap_or(DEFAULT_DICT_MAX_CARDINALITY);
-
-        let threshold_cardinality = num_values
-            .checked_div(divisor.max(1))
-            .unwrap_or(0)
-            .min(max_cardinality);
+        let threshold_cardinality = Self::dictionary_entry_limit(num_values, field);
         if threshold_cardinality == 0 {
             return None;
         }
@@ -2375,7 +2526,38 @@ impl PrimitiveStructuralEncoder {
         Ok(sliced)
     }
 
-    pub(super) fn split_pages_for_miniblock_repdef_budget(
+    pub(super) fn split_dense_pages(
+        ctx: &PrimitivePlanContext<'_>,
+        arrays: Vec<ArrayRef>,
+        repdef: SerializedRepDefs,
+        budget: MiniBlockRepDefBudget,
+        row_number: u64,
+        num_rows: u64,
+    ) -> Result<Vec<PrimitivePageData>> {
+        if budget == MiniBlockRepDefBudget::WithinBudget
+            && let Some(counts) = wide_value_page_counts(ctx, &arrays, &repdef, num_rows)?
+        {
+            let mut pages = Vec::with_capacity(counts.len());
+            let mut start = 0;
+            for count in counts {
+                let end = start + count;
+                pages.push(PrimitivePageData {
+                    arrays: Self::slice_arrays(&arrays, start as u64, count as u64)?,
+                    structure: PrimitivePageStructure::Dense {
+                        repdef: Self::slice_repdef(&repdef, start..end),
+                        single_row_miniblock_repdef_levels: None,
+                    },
+                    row_number: row_number + start as u64,
+                    num_rows: count as u64,
+                });
+                start = end;
+            }
+            return Ok(pages);
+        }
+        Self::split_pages_for_miniblock_repdef_budget(arrays, repdef, budget, row_number, num_rows)
+    }
+
+    fn split_pages_for_miniblock_repdef_budget(
         arrays: Vec<ArrayRef>,
         repdef: SerializedRepDefs,
         budget: MiniBlockRepDefBudget,
@@ -2440,6 +2622,8 @@ impl PrimitiveStructuralEncoder {
             encoding_metadata,
             is_simple_validity,
             has_repdef_info,
+            #[cfg(feature = "bitpacking")]
+            buffer_alignment,
         } = ctx;
         let PrimitivePageData {
             arrays,
@@ -2716,7 +2900,7 @@ impl PrimitiveStructuralEncoder {
         )?;
 
         if let Some((indices_data_block, dictionary_data_block)) = dict_result {
-            Self::encode_miniblock(
+            return Self::encode_miniblock(
                 column_idx,
                 &field,
                 compression_strategy.as_ref(),
@@ -2727,8 +2911,28 @@ impl PrimitiveStructuralEncoder {
                 num_rows,
                 miniblock_chunk_size,
             )
-            .map(DensePageEncoding::Encoded)
-        } else if Self::prefers_miniblock(&data_block, encoding_metadata.as_ref()) {
+            .map(DensePageEncoding::Encoded);
+        }
+        #[cfg(feature = "bitpacking")]
+        if dictionary_policy == DictionaryEncodingPolicy::Planar
+            && compression_strategy.default_integer_fsl_bitpacking(&field)
+            && let Some(layouts) = IntegerListLayouts::dense(&data_block, &encoding_metadata)
+            && let Some(encoded) = (IntegerListPage {
+                column_idx,
+                field: &field,
+                strategy: compression_strategy.as_ref(),
+                repdef: &repdef,
+                row_number,
+                num_rows,
+                buffer_alignment,
+                layouts,
+                is_sparse: false,
+            })
+            .try_encode(&data_block, None, leaf_validity.as_ref())?
+        {
+            return Ok(DensePageEncoding::Encoded(encoded));
+        }
+        if Self::prefers_miniblock(&data_block, encoding_metadata.as_ref()) {
             log::debug!(
                 "Encoding column {} with {} items using mini-block layout",
                 column_idx,
@@ -2868,6 +3072,7 @@ impl PrimitiveStructuralEncoder {
         let plan_ctx = PrimitivePlanContext {
             field: &self.field,
             encoding_metadata: &self.encoding_metadata,
+            max_page_bytes: self.max_page_bytes,
         };
         let mut pages = None;
         for page_encoding in self.page_encodings.iter() {
@@ -2900,6 +3105,8 @@ impl PrimitiveStructuralEncoder {
             encoding_metadata: self.encoding_metadata.clone(),
             is_simple_validity,
             has_repdef_info,
+            #[cfg(feature = "bitpacking")]
+            buffer_alignment: self.buffer_alignment,
         };
         for page in pages {
             let ctx = ctx.clone();
@@ -2983,6 +3190,7 @@ impl PrimitivePageEncodingBehavior for RejectSparsePrimitiveEncoding {
 }
 
 fn plan_dense_primitive_pages(
+    ctx: &PrimitivePlanContext<'_>,
     arrays: &[ArrayRef],
     normalized: &NormalizedStructuralPlan,
     row_number: u64,
@@ -2994,7 +3202,8 @@ fn plan_dense_primitive_pages(
         num_rows,
         num_values,
     )?;
-    PrimitiveStructuralEncoder::split_pages_for_miniblock_repdef_budget(
+    PrimitiveStructuralEncoder::split_dense_pages(
+        ctx,
         arrays.to_vec(),
         repdef,
         miniblock_repdef_budget,
@@ -3010,7 +3219,7 @@ impl PrimitivePageEncodingBehavior for DenseU16PrimitiveEncoding {
 
     fn try_plan_pages(
         &self,
-        _ctx: &PrimitivePlanContext<'_>,
+        ctx: &PrimitivePlanContext<'_>,
         arrays: &[ArrayRef],
         normalized: &NormalizedStructuralPlan,
         row_number: u64,
@@ -3018,7 +3227,7 @@ impl PrimitivePageEncodingBehavior for DenseU16PrimitiveEncoding {
         num_values: u64,
     ) -> Result<Option<Vec<PrimitivePageData>>> {
         Ok(Some(plan_dense_primitive_pages(
-            arrays, normalized, row_number, num_rows, num_values,
+            ctx, arrays, normalized, row_number, num_rows, num_values,
         )?))
     }
 
@@ -3049,7 +3258,7 @@ impl PrimitivePageEncodingBehavior for DenseU32PrimitiveEncoding {
 
     fn try_plan_pages(
         &self,
-        _ctx: &PrimitivePlanContext<'_>,
+        ctx: &PrimitivePlanContext<'_>,
         arrays: &[ArrayRef],
         normalized: &NormalizedStructuralPlan,
         row_number: u64,
@@ -3057,7 +3266,7 @@ impl PrimitivePageEncodingBehavior for DenseU32PrimitiveEncoding {
         num_values: u64,
     ) -> Result<Option<Vec<PrimitivePageData>>> {
         Ok(Some(plan_dense_primitive_pages(
-            arrays, normalized, row_number, num_rows, num_values,
+            ctx, arrays, normalized, row_number, num_rows, num_values,
         )?))
     }
 

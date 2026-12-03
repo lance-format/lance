@@ -99,12 +99,15 @@ use crate::index::append::build_old_data_filter;
 use crate::index::vector::bounded_partition_stream::{
     BoundedPartitionStream, Budgeted, OrderedPartitionResults, WeightedJob,
 };
-use crate::index::vector::utils::infer_vector_dim;
+use crate::index::vector::utils::{
+    estimate_multivector_vectors_per_row, infer_vector_dim, multivector_row_bytes,
+};
 
 use super::v2::IVFIndex;
 use super::{
     has_unowned_fragment_rows,
     ivf::load_precomputed_partitions_if_available,
+    partition_artifact::PartitionArtifactShuffleReader,
     remap_for_owned_fragments, resolve_shared_remap,
     utils::{self, get_vector_type},
 };
@@ -421,6 +424,10 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     format_version: ConcreteFileVersion,
 
     progress: Arc<dyn IndexBuildProgress>,
+
+    /// Storage batches whose page writes `merge_partitions` may leave pending behind the next
+    /// batch's encodes (see `FileWriter::write_batch_deferred`); 0 writes each batch first.
+    merge_write_pipeline_depth: usize,
 }
 
 type BuildStream = Pin<Box<dyn Stream<Item = Result<Budgeted<PartitionBuildResult>>> + Send>>;
@@ -631,6 +638,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             transpose_codes: true,
             format_version,
             progress: Arc::new(NoopIndexBuildProgress),
+            merge_write_pipeline_depth: 0,
         })
     }
 
@@ -699,6 +707,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             transpose_codes: true,
             format_version,
             progress: Arc::new(NoopIndexBuildProgress),
+            merge_write_pipeline_depth: 0,
         })
     }
 
@@ -720,13 +729,20 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
         // step 2. shuffle the dataset
         if self.shuffle_reader.is_none() {
-            let num_rows = self.num_rows_to_shuffle().await?;
-            progress.stage_start("shuffle", num_rows, "rows").await?;
-            let input = self.shuffle_data_input.lock().unwrap().take();
-            if let Some(input) = input {
-                self.shuffle_data(Some(input)).boxed().await?;
+            if let Some(reader) = self.open_precomputed_partition_artifact().boxed().await? {
+                progress
+                    .stage_start("shuffle", Some(reader.num_rows() as u64), "rows")
+                    .await?;
+                self.shuffle_reader = Some(Arc::new(reader));
             } else {
-                self.shuffle_dataset().boxed().await?;
+                let num_rows = self.num_rows_to_shuffle().await?;
+                progress.stage_start("shuffle", num_rows, "rows").await?;
+                let input = self.shuffle_data_input.lock().unwrap().take();
+                if let Some(input) = input {
+                    self.shuffle_data(Some(input)).boxed().await?;
+                } else {
+                    self.shuffle_dataset().boxed().await?;
+                }
             }
             progress.stage_complete("shuffle").await?;
         }
@@ -928,6 +944,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         self
     }
 
+    /// Let the merge step leave up to `depth` storage batches' page writes pending while the
+    /// next batches are encoded. The default, 0, writes each batch before starting the next.
+    /// A deeper pipeline holds roughly `depth` partitions of encoded pages in memory.
+    pub fn with_merge_write_pipeline_depth(&mut self, depth: usize) -> &mut Self {
+        self.merge_write_pipeline_depth = depth;
+        self
+    }
+
     #[instrument(name = "load_or_build_ivf", level = "debug", skip_all)]
     async fn load_or_build_ivf(&self) -> Result<IvfModel> {
         match &self.ivf {
@@ -1035,6 +1059,66 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         Ok(quantizer)
     }
 
+    async fn open_precomputed_partition_artifact(
+        &self,
+    ) -> Result<Option<PartitionArtifactShuffleReader>> {
+        let Some(params) = &self.ivf_params else {
+            return Ok(None);
+        };
+        let Some(uri) = params.precomputed_partition_artifact_uri.as_deref() else {
+            return Ok(None);
+        };
+        let (Some(dataset), Some(ivf), Some(quantizer)) =
+            (&self.dataset, &self.ivf, &self.quantizer)
+        else {
+            return Err(Error::internal(
+                "dataset, IVF model, and quantizer must be set before opening a partition artifact",
+            ));
+        };
+        if self.shuffle_data_input.lock().unwrap().is_some() {
+            return Err(Error::invalid_input(
+                "precomputed_partition_artifact_uri cannot be combined with an input stream",
+            ));
+        }
+        // Use the quantizer's physical code width, including packed 4-bit codes.
+        let code_field = quantizer.field();
+        let code_width = match code_field.data_type() {
+            DataType::FixedSizeList(_, width)
+                if Q::quantization_type() == QuantizationType::Product && *width > 0 =>
+            {
+                *width
+            }
+            _ => {
+                return Err(Error::invalid_input(
+                    "precomputed_partition_artifact_uri requires product quantization with a positive code width",
+                ));
+            }
+        };
+        let reader = PartitionArtifactShuffleReader::try_open(
+            dataset.session().store_registry(),
+            uri,
+            params.storage_options.as_ref(),
+            ivf.num_partitions(),
+            code_width,
+        )
+        .await?;
+        // A fixed-size list contributes at most one vector per live row. A
+        // multivector list can contribute more, and either can omit invalid vectors.
+        let (vector_type, _) = get_vector_type(dataset.schema(), &self.column)?;
+        if matches!(vector_type, DataType::FixedSizeList(_, _)) {
+            let live_rows = dataset.count_rows(None).await?;
+            if reader.num_rows() > live_rows {
+                return Err(Error::invalid_input(format!(
+                    "partition artifact has {} encoded vectors for column '{}', exceeding the {live_rows} live rows in dataset version {}",
+                    reader.num_rows(),
+                    self.column,
+                    dataset.version().version
+                )));
+            }
+        }
+        Ok(Some(reader))
+    }
+
     async fn num_rows_to_shuffle(&self) -> Result<Option<u64>> {
         let Some(dataset) = self.dataset.as_ref() else {
             return Ok(None);
@@ -1090,7 +1174,38 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 let (vector_type, _) = get_vector_type(dataset.schema(), &self.column)?;
                 let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
                 if is_multivector {
-                    builder.batch_size(64);
+                    // A scan batch stays near RAW_VECTOR_FETCH_BYTES however many
+                    // vectors a row holds, and a row over that is sliced, so the
+                    // read-ahead and each transform are bounded in bytes.
+                    let num_rows = self.num_rows_to_shuffle().await?.unwrap_or(0) as usize;
+                    let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
+                        dataset,
+                        &self.column,
+                        num_rows,
+                        self.fragment_filter.as_deref(),
+                    ))
+                    .await?;
+                    let field = dataset.schema().field(&self.column).ok_or_else(|| {
+                        Error::invalid_input(format!("column {} not found", self.column))
+                    })?;
+                    let vector_bytes = multivector_row_bytes(&field.data_type(), 1)?;
+                    let (batch_size, readahead) = multivector_scan_shape(
+                        vectors_per_row.saturating_mul(vector_bytes),
+                        get_num_compute_intensive_cpus(),
+                    );
+                    builder.batch_size(batch_size).batch_readahead(readahead);
+                    let max_vectors = (RAW_VECTOR_FETCH_BYTES / vector_bytes).max(1);
+                    let column = self.column.clone();
+                    let slices = builder
+                        .try_into_stream()
+                        .await?
+                        .map(move |batch| {
+                            split_multivector_rows(&batch?, &column, max_vectors)
+                                .map(|slices| stream::iter(slices.into_iter().map(Ok)))
+                        })
+                        .try_flatten();
+                    self.shuffle_data(Some(slices.boxed())).await?;
+                    return Ok(());
                 }
                 builder.try_into_stream().await?
             }
@@ -1730,6 +1845,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .shuffle_reader
                 .as_ref()
                 .map(|reader| reader.total_loss()),
+            write_pipeline_depth: self.merge_write_pipeline_depth,
         };
         merge_partitions(ivf, target, layout, build_stream).await
     }
@@ -2230,6 +2346,9 @@ struct MergeTarget<'a> {
     /// `Some` when building from a shuffle, holding the loss the shuffle
     /// computed; `None` when remapping, which keeps the loss unchanged.
     shuffle_loss: Option<Option<f64>>,
+    /// Storage batches whose page writes may stay pending behind the next batch's encodes
+    /// (`FileWriter::write_batch_deferred`); 0 writes each batch before the next.
+    write_pipeline_depth: usize,
 }
 
 #[instrument(name = "merge_partitions", level = "debug", skip_all)]
@@ -2247,6 +2366,7 @@ async fn merge_partitions(
         transpose_codes,
         progress,
         shuffle_loss,
+        write_pipeline_depth,
     } = target;
     let MergeLayout {
         quantization_type,
@@ -2372,11 +2492,16 @@ async fn merge_partitions(
                                 writer_options.clone(),
                             )?);
                         }
-                        storage_writer
+                        let writer = storage_writer
                             .as_mut()
-                            .expect("storage writer must be initialized before write")
-                            .write_batch(&batch)
-                            .await?;
+                            .expect("storage writer must be initialized before write");
+                        if write_pipeline_depth == 0 {
+                            writer.write_batch(&batch).await?;
+                        } else {
+                            writer
+                                .write_batch_deferred(&batch, write_pipeline_depth)
+                                .await?;
+                        }
                         storage_ivf.add_partition(batch.num_rows() as u32);
                     }
                 }
@@ -3697,6 +3822,74 @@ where
     })?
     .ok_or_else(|| Error::internal("a joined partition has no neighbor to receive its rows"))?;
     Ok((target, false))
+}
+
+/// Rows per batch and batches of read-ahead for scanning a multivector column
+/// of about `row_bytes` a row into the shuffle: 64 rows and one batch per CPU
+/// while that fits `RAW_VECTOR_FETCH_BYTES` per CPU, fewer of each for larger rows.
+fn multivector_scan_shape(row_bytes: usize, cpus: usize) -> (usize, usize) {
+    let row_bytes = row_bytes.max(1);
+    let batch_size = (RAW_VECTOR_FETCH_BYTES / row_bytes).clamp(1, 64);
+    let budget = cpus.saturating_mul(RAW_VECTOR_FETCH_BYTES);
+    let readahead = budget / batch_size.saturating_mul(row_bytes);
+    (batch_size, readahead.clamp(1, cpus.max(1)))
+}
+
+/// Split `batch` so that no row holds more than `max_vectors` vectors of the
+/// multivector `column`: a longer row becomes several one-row batches, each
+/// carrying the row's other columns and a slice of its vectors. Rows between
+/// long rows stay together.
+fn split_multivector_rows(
+    batch: &RecordBatch,
+    column: &str,
+    max_vectors: usize,
+) -> Result<Vec<RecordBatch>> {
+    let Some((index, _)) = batch.schema().column_with_name(column) else {
+        return Ok(vec![batch.clone()]);
+    };
+    let Some(lists) = batch.column(index).as_list_opt::<i32>() else {
+        return Ok(vec![batch.clone()]);
+    };
+    let is_long =
+        |row: usize| lists.is_valid(row) && lists.value_length(row) as usize > max_vectors;
+    if !(0..batch.num_rows()).any(is_long) {
+        return Ok(vec![batch.clone()]);
+    }
+    let DataType::List(item) = lists.data_type() else {
+        unreachable!("an i32 list array has the List type")
+    };
+    let mut slices = Vec::new();
+    let mut short_rows = 0..0;
+    for row in 0..batch.num_rows() {
+        if !is_long(row) {
+            short_rows.end = row + 1;
+            continue;
+        }
+        if !short_rows.is_empty() {
+            slices.push(batch.slice(short_rows.start, short_rows.len()));
+        }
+        short_rows = row + 1..row + 1;
+        let (start, len) = (
+            lists.value_offsets()[row] as usize,
+            lists.value_length(row) as usize,
+        );
+        for offset in (0..len).step_by(max_vectors) {
+            let count = max_vectors.min(len - offset);
+            let slice = arrow_array::ListArray::new(
+                item.clone(),
+                arrow::buffer::OffsetBuffer::from_lengths([count]),
+                lists.values().slice(start + offset, count),
+                None,
+            );
+            let mut columns = batch.slice(row, 1).columns().to_vec();
+            columns[index] = Arc::new(slice);
+            slices.push(RecordBatch::try_new(batch.schema(), columns)?);
+        }
+    }
+    if !short_rows.is_empty() {
+        slices.push(batch.slice(short_rows.start, short_rows.len()));
+    }
+    Ok(slices)
 }
 
 /// Regroup `batches` so that each yielded batch holds up to `budget` bytes of
@@ -5801,6 +5994,79 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::small_rows(16 * 1024, (64, 8))]
+    #[case::one_batch_per_fetch(RAW_VECTOR_FETCH_BYTES / 4, (4, 8))]
+    #[case::row_fills_a_fetch(RAW_VECTOR_FETCH_BYTES, (1, 8))]
+    #[case::row_over_a_fetch(4 * RAW_VECTOR_FETCH_BYTES, (1, 2))]
+    #[case::row_over_the_budget(64 * RAW_VECTOR_FETCH_BYTES, (1, 1))]
+    fn multivector_scan_shape_bounds_read_ahead_bytes(
+        #[case] row_bytes: usize,
+        #[case] expected: (usize, usize),
+    ) {
+        assert_eq!(multivector_scan_shape(row_bytes, 8), expected);
+    }
+
+    /// Every vector comes back once, in order, under its own row id, and no
+    /// output row holds more than the limit.
+    #[rstest::rstest]
+    #[case(1, 11)]
+    #[case(2, 7)]
+    #[case(3, 3)]
+    #[case(100, 1)]
+    fn split_multivector_rows_slices_long_rows(
+        #[case] max_vectors: usize,
+        #[case] expected_batches: usize,
+    ) {
+        const A: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+        let lengths = [5, 0, 1, 3, 2];
+        let rows: Vec<Vec<[f32; 4]>> = lengths.iter().map(|&len| vec![A; len]).collect();
+        let batch = multivector_batch(&rows, 0)
+            .try_with_column(
+                ROW_ID_FIELD.clone(),
+                Arc::new(UInt64Array::from_iter_values(10..15)),
+            )
+            .unwrap();
+        // Tell the vectors of a row apart.
+        let lists = batch["vec"].as_list::<i32>();
+        let numbered = Float32Array::from_iter_values((0..11 * 4).map(|i| i as f32));
+        let vectors = FixedSizeListArray::try_new_from_values(numbered, 4).unwrap();
+        let DataType::List(item) = lists.data_type() else {
+            unreachable!()
+        };
+        let lists = arrow_array::ListArray::new(
+            item.clone(),
+            lists.offsets().clone(),
+            Arc::new(vectors),
+            None,
+        );
+        let batch =
+            RecordBatch::try_new(batch.schema(), vec![Arc::new(lists), batch[ROW_ID].clone()])
+                .unwrap();
+
+        let slices = split_multivector_rows(&batch, "vec", max_vectors).unwrap();
+        let mut regrouped = vec![Vec::<f32>::new(); lengths.len()];
+        for slice in &slices {
+            let lists = slice["vec"].as_list::<i32>();
+            let row_ids = slice[ROW_ID].as_primitive::<UInt64Type>();
+            for row in 0..slice.num_rows() {
+                let vectors = lists.value(row);
+                assert!(vectors.len() <= max_vectors);
+                let values = vectors.as_fixed_size_list().values().clone();
+                regrouped[row_ids.value(row) as usize - 10]
+                    .extend(values.as_primitive::<Float32Type>().values());
+            }
+        }
+        let mut next = 0;
+        for (row, &len) in lengths.iter().enumerate() {
+            let expected: Vec<f32> = (next..next + len * 4).map(|i| i as f32).collect();
+            assert_eq!(regrouped[row], expected, "row {row}");
+            next += len * 4;
+        }
+        // Short rows between long ones stay in one batch.
+        assert_eq!(slices.len(), expected_batches);
+    }
+
+    #[rstest::rstest]
     fn raw_vector_fetch_shape_fetches_multivectors_one_row_at_a_time(
         #[values(64 * 1024, 4 * 1024)] block_size: usize,
         #[values(8, 1024)] dimension: usize,
@@ -6242,5 +6508,216 @@ mod tests {
         assert!(batches[0].column_by_name(PART_ID_COLUMN).is_none());
         let row_ids = batches[0][ROW_ID].as_primitive::<UInt64Type>();
         assert_eq!(row_ids.values(), &[4, 3, 2, 1, 0]);
+    }
+
+    /// Synthetic partitions of `rows` PQ codes each, as the build stage hands them to the merge.
+    fn synthetic_partition(partition_id: usize, rows: usize, code_width: i32) -> BuiltPartition {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            ROW_ID_FIELD.as_ref().clone(),
+            arrow_schema::Field::new(
+                PQ_CODE_COLUMN,
+                DataType::FixedSizeList(
+                    Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
+                    code_width,
+                ),
+                true,
+            ),
+        ]));
+        let ids = arrow_array::UInt64Array::from_iter_values(
+            (0..rows as u64).map(|r| r + (partition_id * rows) as u64),
+        );
+        let bytes = arrow_array::UInt8Array::from_iter_values(
+            (0..rows * code_width as usize).map(|b| (b as u64).wrapping_mul(2_654_435_761) as u8),
+        );
+        let codes = FixedSizeListArray::try_new_from_values(bytes, code_width).unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(codes)]).unwrap();
+        BuiltPartition {
+            storage_batches: Some(vec![batch]),
+            index_batch: RecordBatch::new_empty(FlatIndex::schema()),
+            loss: 0.0,
+        }
+    }
+
+    /// Runs `merge_partitions` over synthetic PQ partitions whose "build" burns `build_ms` of CPU
+    /// on the shared pool, `concurrency` at a time. Returns (wall, bytes of the storage file).
+    async fn run_synthetic_merge(
+        dir: &Path,
+        num_partitions: usize,
+        rows: usize,
+        build_ms: u64,
+        concurrency: usize,
+        depth: usize,
+        version: ConcreteFileVersion,
+    ) -> (std::time::Duration, usize) {
+        let code_width = 256;
+        let centroids = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from_iter_values((0..num_partitions * 4).map(|v| v as f32)),
+            4,
+        )
+        .unwrap();
+        let ivf = IvfModel::new(centroids, None);
+        let store = ObjectStore::local();
+        let quantizer_field = arrow_schema::Field::new(
+            PQ_CODE_COLUMN,
+            DataType::FixedSizeList(
+                Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
+                code_width,
+            ),
+            true,
+        );
+        let layout = MergeLayout {
+            quantization_type: QuantizationType::Product,
+            storage_fields: vec![ROW_ID_FIELD.clone(), quantizer_field],
+            index_schema: FlatIndex::schema().as_ref().try_into().unwrap(),
+            sub_index_metadata_key: "flat",
+            empty_partition_metadata: String::new(),
+            index_type: "IVF_PQ".to_string(),
+            quantizer_metadata: QuantizerMetadataWriter {
+                extra_buffer: None,
+                serialize: Box::new(|_| Ok("{}".to_string())),
+            },
+        };
+        let target = MergeTarget {
+            store: &store,
+            index_dir: dir,
+            format_version: version,
+            distance_type: DistanceType::L2,
+            transpose_codes: true,
+            progress: Arc::new(NoopIndexBuildProgress),
+            shuffle_loss: None,
+            write_pipeline_depth: depth,
+        };
+        let stream: BuildStream = stream::iter(0..num_partitions)
+            .map(move |partition_id| async move {
+                spawn_cpu(move || -> Result<_> {
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < std::time::Duration::from_millis(build_ms) {
+                        std::hint::spin_loop();
+                    }
+                    Ok(Budgeted::untracked(PartitionBuildResult {
+                        partition_id,
+                        built: Some(synthetic_partition(partition_id, rows, code_width)),
+                    }))
+                })
+                .await
+            })
+            .buffered(concurrency)
+            .boxed();
+        let start = std::time::Instant::now();
+        let files = merge_partitions(&ivf, target, layout, stream)
+            .await
+            .unwrap();
+        (start.elapsed(), files[0].size_bytes as usize)
+    }
+
+    /// Deferring the storage file's page writes in `merge_partitions` writes the same page data.
+    /// Nine partitions of about 1 MB each are enough for a page to be emitted before the last one.
+    #[rstest::rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_merge_partitions_deferred_writes_match_inline(
+        #[case] version: ConcreteFileVersion,
+    ) {
+        let mut outputs = Vec::new();
+        // The first two runs are both depth 0: a control for nondeterministic output.
+        for depth in [0_usize, 0, 1, 4, 100] {
+            let dir = lance_core::utils::tempfile::TempStdDir::default();
+            let path = Path::from_filesystem_path(dir.as_ref()).unwrap();
+            run_synthetic_merge(&path, 9, 3_700, 0, 4, depth, version).await;
+            let storage = std::fs::read(dir.as_ref().join(INDEX_AUXILIARY_FILE_NAME)).unwrap();
+            let index = std::fs::read(dir.as_ref().join(INDEX_FILE_NAME)).unwrap();
+            outputs.push((storage, index));
+        }
+        // The global buffers hold the schema metadata in a HashMap, so their byte order varies
+        // from run to run even at depth 0. Compare everything else: the page data before the
+        // first global buffer, and the column metadata, offsets and footer after the global
+        // buffers (the 40-byte footer starts with `column_meta_start`, and its third field
+        // locates the table of global buffer offsets).
+        let comparable = |file: &[u8]| -> (Vec<u8>, usize) {
+            let footer = &file[file.len() - 40..];
+            let column_meta_start = u64::from_le_bytes(footer[..8].try_into().unwrap()) as usize;
+            let global_offsets = u64::from_le_bytes(footer[16..24].try_into().unwrap()) as usize;
+            let first_global =
+                u64::from_le_bytes(file[global_offsets..global_offsets + 8].try_into().unwrap())
+                    as usize;
+            assert!(first_global <= column_meta_start && column_meta_start <= file.len());
+            let mut bytes = file[..first_global].to_vec();
+            bytes.extend_from_slice(&file[column_meta_start..]);
+            (bytes, column_meta_start - first_global)
+        };
+        let (expected, expected_globals_len) = comparable(&outputs[0].0);
+        assert!(
+            expected.len() > 1_000,
+            "page data should hold the written codes"
+        );
+        for (i, output) in outputs.iter().enumerate().skip(1) {
+            let depth = [0_usize, 0, 1, 4, 100][i];
+            let (actual, globals_len) = comparable(&output.0);
+            let first_diff = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            assert!(
+                actual == expected && globals_len == expected_globals_len,
+                "storage file differs at depth {depth} outside the global buffers: lengths {} vs {}, first difference {first_diff:?}",
+                actual.len(),
+                expected.len()
+            );
+            // The index file only carries empty partitions here, so just check its size.
+            assert_eq!(
+                output.1.len(),
+                outputs[0].1.len(),
+                "index file length differs at depth {depth}"
+            );
+        }
+    }
+
+    /// Benchmark, not a test: `cargo test -p lance --release --lib synthetic_merge -- --ignored
+    /// --nocapture`. Depth only changes timing, so every depth must write the same bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    #[allow(clippy::print_stderr)]
+    async fn bench_synthetic_merge_write_pipeline() {
+        let partitions = 1024;
+        let rows = 3_700;
+        let pool = get_num_compute_intensive_cpus();
+        for version in [
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3,
+        ] {
+            for (build_ms, concurrency) in [(0_u64, 1_usize), (5, pool), (20, pool)] {
+                let mut sizes = Vec::new();
+                for depth in [0_usize, 1, 4, 8] {
+                    let mut walls = Vec::new();
+                    for _ in 0..3 {
+                        let dir = lance_core::utils::tempfile::TempStdDir::default();
+                        let path = Path::from_filesystem_path(dir.as_ref()).unwrap();
+                        let (wall, size) = run_synthetic_merge(
+                            &path,
+                            partitions,
+                            rows,
+                            build_ms,
+                            concurrency,
+                            depth,
+                            version,
+                        )
+                        .await;
+                        walls.push(wall.as_secs_f64());
+                        sizes.push(size);
+                    }
+                    walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    eprintln!(
+                        "{version} build_ms={build_ms} conc={concurrency} depth={depth}: median {:.2}s (min {:.2}, max {:.2})",
+                        walls[1], walls[0], walls[2]
+                    );
+                }
+                assert!(
+                    sizes.windows(2).all(|w| w[0] == w[1]),
+                    "sizes differ: {sizes:?}"
+                );
+            }
+        }
     }
 }

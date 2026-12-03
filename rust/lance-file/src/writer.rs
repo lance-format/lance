@@ -7,7 +7,6 @@ use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
-use lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT;
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
 use prost::Message;
@@ -22,7 +21,8 @@ pub(crate) use field_types::ExpectedTypes;
 pub use field_types::FieldTypeMismatch;
 
 /// Page buffers in current Lance files are aligned to 64 bytes.
-pub(crate) const PAGE_BUFFER_ALIGNMENT: usize = DEFAULT_PAGE_BUFFER_ALIGNMENT as usize;
+pub(crate) const PAGE_BUFFER_ALIGNMENT: usize =
+    lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT as usize;
 pub(crate) const ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES: &str = "LANCE_FILE_WRITER_MAX_PAGE_BYTES";
 
 /// Summary of a completed Lance file write.
@@ -46,7 +46,10 @@ pub struct FileWriterOptions {
     /// encoders, including encoders nested inside structs, lists, and maps.
     /// The default is 8 MiB per cache owner.
     pub data_cache_bytes: Option<u64>,
-    /// A best-effort maximum encoded page size.
+    /// Best-effort target page size in bytes. The 2.0 writer estimates page count
+    /// from the in-memory Arrow buffer size when flushing a single array. In 2.1 and
+    /// later, this option plans splits by uncompressed value bytes for eligible wide
+    /// variable-width values only.
     pub max_page_bytes: Option<u64>,
     /// Keep input arrays instead of copying buffered slices.
     ///
@@ -188,6 +191,55 @@ impl FileWriter {
             Self::V2_1(writer) => writer.write_batch(batch).await,
             Self::V2_2(writer) => writer.write_batch(batch).await,
             Self::V2_3(writer) => writer.write_batch(batch).await,
+        }
+    }
+
+    /// Schedule a batch of data and defer writing its pages.
+    ///
+    /// Page encoding of up to `max_pending` batches overlaps with the in-order
+    /// writes of earlier ones, which helps when a caller writes many batches in
+    /// sequence and encoding and writing are both significant. The file written
+    /// is identical to one produced by [`Self::write_batch`]. Pending batches are
+    /// written by [`Self::write_pending`] or by any other operation on the writer
+    /// (including [`Self::write_batch`] and [`Self::finish`]).
+    ///
+    /// A batch whose encoding needs out-of-line buffers (for example blob columns)
+    /// cannot be deferred while earlier batches are unwritten and returns an error;
+    /// the writer should be abandoned in that case. Use [`Self::write_batch`] for
+    /// such schemas.
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lance_core::Result;
+    /// # use lance_file::writer::FileWriter;
+    /// # async fn example(writer: &mut FileWriter, batches: &[RecordBatch]) -> Result<()> {
+    /// for batch in batches {
+    ///     writer.write_batch_deferred(batch, 4).await?;
+    /// }
+    /// writer.write_pending().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn write_batch_deferred(
+        &mut self,
+        batch: &RecordBatch,
+        max_pending: usize,
+    ) -> Result<()> {
+        match self {
+            Self::V2_0(writer) => writer.write_batch_deferred(batch, max_pending).await,
+            Self::V2_1(writer) => writer.write_batch_deferred(batch, max_pending).await,
+            Self::V2_2(writer) => writer.write_batch_deferred(batch, max_pending).await,
+            Self::V2_3(writer) => writer.write_batch_deferred(batch, max_pending).await,
+        }
+    }
+
+    /// Write every batch deferred by [`Self::write_batch_deferred`].
+    pub async fn write_pending(&mut self) -> Result<()> {
+        match self {
+            Self::V2_0(writer) => writer.write_pending().await,
+            Self::V2_1(writer) => writer.write_pending().await,
+            Self::V2_2(writer) => writer.write_pending().await,
+            Self::V2_3(writer) => writer.write_pending().await,
         }
     }
 

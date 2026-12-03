@@ -52,11 +52,14 @@ macro_rules! scalar_variants {
 }
 
 macro_rules! variants {
-    ($old:path, $new:path, [$($variant:ident),*] $(, unsupported: [$($unsupported:ident),*])?) => {
+    ($old:path, $new:path, [$($variant:ident),*] $(, unboxed: [$($unboxed:ident),*])? $(, unsupported: [$($unsupported:ident),*])?) => {
         impl From<$old> for $new {
             fn from(value: $old) -> Self {
                 use $old as Old;
-                match value { $(Old::$variant(v) => Self::$variant(v.into()),)* }
+                match value {
+                    $(Old::$variant(v) => Self::$variant(v.into()),)*
+                    $($(Old::$unboxed(v) => Self::$unboxed((*v).into()),)*)?
+                }
             }
         }
         impl TryFrom<$new> for $old {
@@ -65,6 +68,7 @@ macro_rules! variants {
                 use $new as New;
                 match value {
                     $(New::$variant(v) => Ok(Self::$variant(v.try_into()?)),)*
+                    $($(New::$unboxed(v) => Ok(Self::$unboxed(Box::new(v.try_into()?))),)*)?
                     $($(New::$unsupported(_) => Err(Error::invalid_input(concat!(stringify!($unsupported), " is not part of the stable encoding grammar"))),)*)?
                 }
             }
@@ -120,14 +124,44 @@ message!(
     boxed: [],
     repeated: []
 );
-message!(
-    pb21::OutOfLineBitpacking,
-    metadata::OutOfLineBitpacking,
-    direct: [uncompressed_bits_per_value],
-    optional: [],
-    boxed: [values],
-    repeated: []
-);
+// Stable descriptors are normalized before the decoder validates its inputs.
+// Only a plain Flat child supplies a width, including an explicit packed width of zero.
+fn flat_width(values: Option<&pb21::CompressiveEncoding>) -> Option<u64> {
+    match values.and_then(|v| v.compression.as_ref()) {
+        Some(pb21::compressive_encoding::Compression::Flat(flat)) if flat.data.is_none() => {
+            Some(flat.bits_per_value)
+        }
+        _ => None,
+    }
+}
+
+fn flat_values(bits_per_value: u64) -> Box<pb21::CompressiveEncoding> {
+    Box::new(pb21::CompressiveEncoding {
+        compression: Some(pb21::compressive_encoding::Compression::Flat(pb21::Flat {
+            bits_per_value,
+            data: None,
+        })),
+    })
+}
+
+impl From<pb21::OutOfLineBitpacking> for metadata::OutOfLineBitpacking {
+    fn from(value: pb21::OutOfLineBitpacking) -> Self {
+        Self {
+            uncompressed_bits_per_value: value.uncompressed_bits_per_value,
+            compressed_bits_per_value: flat_width(value.values.as_deref()),
+        }
+    }
+}
+
+impl TryFrom<metadata::OutOfLineBitpacking> for pb21::OutOfLineBitpacking {
+    type Error = Error;
+    fn try_from(value: metadata::OutOfLineBitpacking) -> Result<Self> {
+        Ok(Self {
+            uncompressed_bits_per_value: value.uncompressed_bits_per_value,
+            values: value.compressed_bits_per_value.map(flat_values),
+        })
+    }
+}
 message!(
     pb21::InlineBitpacking,
     metadata::InlineBitpacking,
@@ -192,14 +226,23 @@ message!(
     boxed: [values],
     repeated: []
 );
-message!(
-    pb21::ByteStreamSplit,
-    metadata::ByteStreamSplit,
-    direct: [],
-    optional: [],
-    boxed: [values],
-    repeated: []
-);
+impl From<pb21::ByteStreamSplit> for metadata::ByteStreamSplit {
+    fn from(value: pb21::ByteStreamSplit) -> Self {
+        Self {
+            // Only 32 and 64 are valid split widths. A missing width stays invalid.
+            bits_per_value: flat_width(value.values.as_deref()).unwrap_or_default(),
+        }
+    }
+}
+
+impl TryFrom<metadata::ByteStreamSplit> for pb21::ByteStreamSplit {
+    type Error = Error;
+    fn try_from(value: metadata::ByteStreamSplit) -> Result<Self> {
+        Ok(Self {
+            values: Some(flat_values(value.bits_per_value)),
+        })
+    }
+}
 message!(
     pb21::CompressiveEncoding,
     metadata::CompressiveEncoding,
@@ -302,8 +345,9 @@ boxed!(pb21::BlobLayout, metadata::BlobLayout);
 variants!(
     pb21::compressive_encoding::Compression,
     metadata::compressive_encoding::Compression,
-    [Flat, Variable, Constant, OutOfLineBitpacking, InlineBitpacking, Fsst, Dictionary,
-     Rle, ByteStreamSplit, General, FixedSizeList, PackedStruct, VariablePackedStruct],
+    [Flat, Variable, Constant, InlineBitpacking, Fsst, Dictionary,
+     Rle, General, FixedSizeList, PackedStruct, VariablePackedStruct],
+    unboxed: [OutOfLineBitpacking, ByteStreamSplit],
     unsupported: [Range, MonotonicDelta, AxisDelta, Alp, Pcodec, IntegerBitpacking]
 );
 variants!(
@@ -321,3 +365,74 @@ scalar_variants!(
     metadata::variable_packed_struct::field_encoding::Layout,
     [BitsPerValue, BitsPerLength]
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::EncodingUtils;
+    use prost::Message;
+
+    // Stable descriptors carry the packed or split width in values.flat.bits_per_value.
+    #[rstest::rstest]
+    #[case::split32(&[0x4a, 6, 0x0a, 4, 0x0a, 2, 8, 32], EncodingUtils::byte_stream_split(32))]
+    #[case::split64(&[0x4a, 6, 0x0a, 4, 0x0a, 2, 8, 64], EncodingUtils::byte_stream_split(64))]
+    #[case::packed(&[0x22, 8, 8, 32, 0x1a, 4, 0x0a, 2, 8, 7], EncodingUtils::out_of_line_bitpacking(32, 7))]
+    #[case::zero_packed_width(&[0x22, 6, 8, 64, 0x1a, 2, 0x0a, 0], EncodingUtils::out_of_line_bitpacking(64, 0))]
+    fn stable_width_descriptors_round_trip(
+        #[case] wire: &[u8],
+        #[case] expected: metadata::CompressiveEncoding,
+    ) {
+        let stable = pb21::CompressiveEncoding::decode(wire).unwrap();
+        assert_eq!(metadata::CompressiveEncoding::from(stable), expected);
+        assert_eq!(
+            pb21::CompressiveEncoding::try_from(expected)
+                .unwrap()
+                .encode_to_vec(),
+            wire
+        );
+    }
+
+    #[cfg(feature = "bitpacking")]
+    #[rstest::rstest]
+    #[case::missing_values(&[0x4a, 0], "ByteStreamSplit")]
+    #[case::constant_values(&[0x22, 6, 8, 32, 0x1a, 2, 0x1a, 0], "OutOfLineBitpacking")]
+    #[case::compressed_flat(&[0x4a, 8, 0x0a, 6, 0x0a, 4, 8, 32, 0x12, 0], "ByteStreamSplit")]
+    fn stable_width_descriptors_are_checked_by_the_decoder(
+        #[case] wire: &[u8],
+        #[case] codec: &str,
+    ) {
+        use crate::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
+
+        let stable = pb21::CompressiveEncoding::decode(wire).unwrap();
+        let encoding = metadata::CompressiveEncoding::from(stable);
+        let strategy = DefaultDecompressionStrategy::default();
+        let error = match encoding.compression {
+            Some(metadata::compressive_encoding::Compression::ByteStreamSplit(_)) => strategy
+                .create_miniblock_decompressor(&encoding, &strategy)
+                .unwrap_err(),
+            Some(metadata::compressive_encoding::Compression::OutOfLineBitpacking(_)) => {
+                strategy.create_block_decompressor(&encoding).unwrap_err()
+            }
+            other => panic!("unexpected descriptor {other:?}"),
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(codec), "{error}");
+    }
+
+    #[cfg(feature = "bitpacking")]
+    #[test]
+    fn stable_block_checks_packed_width_bounds_when_reading_the_payload() {
+        use crate::buffer::LanceBuffer;
+        use crate::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
+
+        let wire = &[0x22, 8, 8, 32, 0x1a, 4, 0x0a, 2, 8, 33][..];
+        let encoding = pb21::CompressiveEncoding::decode(wire).unwrap().into();
+        let decoder = DefaultDecompressionStrategy::default()
+            .create_block_decompressor(&encoding)
+            .unwrap();
+        let error = decoder
+            .decompress(Some(LanceBuffer::empty()), 0)
+            .unwrap_err();
+        assert!(error.to_string().contains("width 33"), "{error}");
+    }
+}

@@ -128,10 +128,7 @@ impl MiniBlockCompressor for ByteStreamSplitEncoder {
                             chunks: vec![],
                             num_values: 0,
                         },
-                        EncodingUtils::byte_stream_split(EncodingUtils::flat(
-                            self.bits_per_value as u64,
-                            None,
-                        )),
+                        EncodingUtils::byte_stream_split(self.bits_per_value as u64),
                     ));
                 }
 
@@ -214,11 +211,7 @@ impl MiniBlockCompressor for ByteStreamSplitEncoder {
 
                 let data_buffers = vec![LanceBuffer::from(global_buffer)];
 
-                // TODO: Should support underlying compression
-                let encoding = EncodingUtils::byte_stream_split(EncodingUtils::flat(
-                    self.bits_per_value as u64,
-                    None,
-                ));
+                let encoding = EncodingUtils::byte_stream_split(self.bits_per_value as u64);
 
                 Ok((
                     MiniBlockCompressed {

@@ -114,6 +114,7 @@ mod tests {
     use super::corpus::SharedFtsScorerProducer;
     use super::query_tokens::tokenizer_for_match_query;
     use super::segments::open_fts_segments;
+    use super::selection::FtsSegmentSelection;
     use super::{
         BoolSlot, BoostQueryExec, CombinedFieldsQueryExec, CompoundQueryExec,
         CrossColumnCompoundQueryExec, FlatCombinedFieldsExec, FlatMatchQueryExec,
@@ -402,6 +403,132 @@ mod tests {
     }
 
     #[rstest]
+    #[case::matching_name("raw_idx")]
+    #[case::different_name("simple_idx")]
+    #[case::missing_name("missing_idx")]
+    #[case::empty_name("")]
+    #[tokio::test]
+    async fn test_fts_segment_selection_validates_explicit_index_name(
+        #[case] index_name: &str,
+        #[values(false, true)] use_uuids: bool,
+    ) {
+        let (dataset, _, segments, _) = create_named_segment_selection_fixture().await;
+        let selection = if use_uuids {
+            FtsSegmentSelection::exact_uuids(segments.iter().map(|segment| segment.uuid).collect())
+        } else {
+            FtsSegmentSelection::exact_resolved(Arc::from(segments.clone()))
+        };
+        let selection = selection.with_index_name(index_name.to_owned());
+        if use_uuids && !index_name.is_empty() {
+            assert!(
+                selection.is_ok(),
+                "UUID name validation must remain deferred"
+            );
+        }
+        let result = match selection {
+            Ok(selection) => {
+                assert_eq!(selection.index_name(), Some(index_name));
+                let metrics =
+                    super::selection::FtsIndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+                selection
+                    .resolve(
+                        &dataset,
+                        "text",
+                        DocumentGranularity::Row,
+                        &metrics.segment_bind_duration,
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if index_name.is_empty() {
+            let error = result.unwrap_err();
+            assert!(matches!(error, DataFusionError::Plan(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains("FTS index_name must not be empty")
+            );
+        } else if index_name == "raw_idx" {
+            assert_eq!(
+                result
+                    .unwrap()
+                    .iter()
+                    .map(|segment| segment.uuid)
+                    .collect::<Vec<_>>(),
+                segments
+                    .iter()
+                    .map(|segment| segment.uuid)
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            assert_execution_error(
+                result.unwrap_err(),
+                &format!("belongs to index 'raw_idx', not requested index_name '{index_name}'"),
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::all_committed(false)]
+    #[case::exact_uuids(true)]
+    #[tokio::test]
+    async fn test_named_match_selection_survives_plan_reconstruction(#[case] use_uuids: bool) {
+        let (dataset, _, segments, fragments) = create_named_segment_selection_fixture().await;
+        let query = MatchQuery::new("quick brown".into())
+            .with_column(Some("text".into()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let params = FtsSearchParams::default();
+        let mut exec = if use_uuids {
+            MatchQueryExec::new_with_segment_uuids(
+                dataset,
+                query,
+                params,
+                PreFilterSource::None,
+                segments.iter().map(|segment| segment.uuid).collect(),
+            )
+        } else {
+            MatchQueryExec::new(dataset, query, params, PreFilterSource::None)
+        }
+        .unwrap();
+        if !use_uuids {
+            exec = exec.with_index_name("simple_idx").unwrap();
+            assert_eq!(execute_results(&exec).await.unwrap().len(), 4);
+        }
+        let exec = exec
+            .with_limit(10)
+            .with_index_name("raw_idx")
+            .unwrap()
+            .with_limit(10);
+        assert_eq!(exec.index_name(), Some("raw_idx"));
+        let rebuilt = Arc::new(exec)
+            .replace_children(
+                vec![],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .unwrap();
+        let rebuilt_exec = rebuilt.downcast_ref::<MatchQueryExec>().unwrap();
+        assert_eq!(rebuilt_exec.index_name(), Some("raw_idx"));
+        let result = execute_results(rebuilt.as_ref()).await.unwrap();
+        let row_id = |fragment, offset| u64::from(RowAddress::new_from_parts(fragment, offset));
+        assert_eq!(
+            result.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![
+                row_id(fragments[0], 0),
+                row_id(fragments[1], 0),
+                row_id(fragments[1], 1)
+            ]
+        );
+        let description = datafusion::physical_plan::displayable(rebuilt.as_ref())
+            .one_line()
+            .to_string();
+        assert!(
+            description.contains("tokenized_query=[(\"quick brown\", 0)]"),
+            "{description}"
+        );
+    }
+
+    #[rstest]
     #[case::match_query(false)]
     #[case::compound_query(true)]
     #[tokio::test]
@@ -589,7 +716,7 @@ mod tests {
         exec: &HybridCompoundQueryExec,
         residual: Arc<dyn ExecutionPlan>,
     ) -> DataFusionResult<HybridCompoundQueryExec> {
-        let rebuilt = HybridCompoundQueryExec::new(
+        let mut rebuilt = HybridCompoundQueryExec::new(
             exec.dataset().clone(),
             exec.query().clone(),
             exec.params().clone(),
@@ -597,6 +724,9 @@ mod tests {
             exec.segments().to_vec(),
             residual,
         );
+        if let Some(index_name) = exec.index_name() {
+            rebuilt = rebuilt.with_index_name(index_name)?;
+        }
         match exec.indexed_input() {
             Some((input, scorer)) => rebuilt.with_indexed_input(
                 input.clone(),
@@ -826,12 +956,15 @@ mod tests {
             "text".into(),
             selected.clone(),
             residual(fixture.dataset().clone()).await,
-        );
+        )
+        .with_index_name(&selected[0].name)
+        .unwrap();
         if has_indexed_input {
             original = original.with_indexed_input(indexed, committed).unwrap();
         }
         let restored =
             reconstruct_hybrid(&original, residual(fixture.dataset().clone()).await).unwrap();
+        assert_eq!(restored.index_name(), original.index_name());
         assert_eq!(restored.indexed_input().is_some(), has_indexed_input);
         let actual = execute_results(&restored).await.unwrap();
         assert_eq!(actual, execute_results(&original).await.unwrap());

@@ -1633,16 +1633,17 @@ impl MiniBlockScheduler {
             None
         };
 
-        let repetition_index_depth = layout.repetition_index_depth as u16;
-        let repetition_index = if repetition_index_depth > 0 || layout.repetition_index.is_some() {
+        let repetition_index = if layout.repetition_index_depth > 0
+            || layout.repetition_index.is_some()
+        {
             let buffer = buffer_offsets_and_sizes.last().copied().ok_or_else(|| {
                 Error::corrupt_file_named("miniblock", "repetition index buffer is missing")
             })?;
-            let index = RepetitionIndex::flat(buffer, repetition_index_depth)?;
+            // The index maps the page's top-level rows, so both representations are
+            // validated against the page row count.
+            let index = RepetitionIndex::flat(buffer, layout.repetition_index_depth, num_rows)?;
             Some(match layout.repetition_index.as_deref() {
-                Some(encoding) => {
-                    index.with_encoding(encoding, buffer_offsets_and_sizes[0].1, num_rows)?
-                }
+                Some(encoding) => index.with_encoding(encoding, buffer_offsets_and_sizes[0].1)?,
                 None => index,
             })
         } else {
@@ -3656,7 +3657,7 @@ mod tests {
         // Convert repetition index to bytes for testing
         let rep_data: Vec<u64> = vec![5, 2, 3, 0, 4, 7, 2, 0];
         let rep_bytes: Vec<u8> = rep_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2);
+        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2, 14);
 
         let check = |user_ranges, expected_instructions| {
             let instructions = ChunkInstructions::schedule_instructions(&chunk_index, user_ranges);
@@ -3802,7 +3803,7 @@ mod tests {
             1, 0, // chunk 2: the next row starts
         ];
         let rep_bytes: Vec<u8> = rep_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2);
+        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2, 2);
 
         let instructions = ChunkInstructions::schedule_instructions(&chunk_index, &[0..1]);
 
@@ -3853,7 +3854,7 @@ mod tests {
         // Convert repetition index to bytes for testing
         let rep_data: Vec<u64> = vec![5, 2, 3, 0, 4, 7, 2, 0];
         let rep_bytes: Vec<u8> = rep_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2);
+        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2, 14);
         let user_ranges = vec![1..7, 10..14];
 
         // First, schedule the ranges
@@ -3938,7 +3939,7 @@ mod tests {
         // Regression case.  Need a chunk with preamble, rows, and trailer (the middle chunk here)
         let rep_data: Vec<u64> = vec![5, 2, 3, 3, 20, 0];
         let rep_bytes: Vec<u8> = rep_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2);
+        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2, 28);
         let user_ranges = vec![0..28];
 
         // First, schedule the ranges
@@ -4018,12 +4019,12 @@ mod tests {
         (Words::from_bytes(Bytes::from(raw), false).unwrap(), total)
     }
 
-    fn flat_repetition_index(values: &[u64]) -> (RepetitionIndex, Option<Bytes>) {
+    fn flat_repetition_index(values: &[u64], page_rows: u64) -> (RepetitionIndex, Option<Bytes>) {
         let bytes = values
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<_>>();
-        let index = RepetitionIndex::flat((0, bytes.len() as u64), 1).unwrap();
+        let index = RepetitionIndex::flat((0, bytes.len() as u64), 1, page_rows).unwrap();
         (index, Some(Bytes::from(bytes)))
     }
 
@@ -4091,7 +4092,7 @@ mod tests {
     #[test]
     fn test_nested_detection_and_axes() {
         // Repetition index (stride 2): three chunks holding 5, 4, 3 rows, no trailers.
-        let (index_encoding, rep) = flat_repetition_index(&[5, 0, 4, 0, 3, 0]);
+        let (index_encoding, rep) = flat_repetition_index(&[5, 0, 4, 0, 3, 0], 12);
 
         // Uniform leaf chunking: value counts 4, 4, 2.
         let (words, data_buf_size) = words_from(&[(2, 8), (2, 8), (0, 8)]);
@@ -4197,7 +4198,7 @@ mod tests {
         // Flat carries a value-starts array that UniformFlat derives arithmetically.
         assert!(size(&flat) > size(&uniform));
 
-        let (index_encoding, rep) = flat_repetition_index(&[4, 0, 3, 0, 3, 0]);
+        let (index_encoding, rep) = flat_repetition_index(&[4, 0, 3, 0, 3, 0], 10);
         let (nested_words, nested_dbs) = words_from(&[(2, 8), (2, 8), (0, 8)]);
         let nested = build_chunk_index(
             &nested_words,
@@ -4220,8 +4221,7 @@ mod tests {
         let rows = 10_000;
         let unique_values = 2_000;
 
-        let dictionary_encoding =
-            EncodingUtils::out_of_line_bitpacking(64, EncodingUtils::flat(11, None));
+        let dictionary_encoding = EncodingUtils::out_of_line_bitpacking(64, 11);
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,

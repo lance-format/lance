@@ -4340,7 +4340,7 @@ mod tests {
             match expr {
                 Expr::Literal(ScalarValue::LargeBinary(Some(bytes)), _) => {
                     assert_eq!(
-                        lance_arrow::json::decode_json(&bytes),
+                        lance_arrow::json::try_decode_json(&bytes).unwrap(),
                         expected,
                         "failed for: {sql}"
                     );

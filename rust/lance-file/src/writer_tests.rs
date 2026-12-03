@@ -73,8 +73,8 @@ mod tests {
         DataType, Field, Field as ArrowField, Fields as ArrowFields, Schema, Schema as ArrowSchema,
     };
     use futures::TryStreamExt;
-    use lance_arrow::ARROW_EXT_NAME_KEY;
     use lance_arrow::json::{ARROW_JSON_EXT_NAME, JSON_EXT_NAME, JsonArray, json_field};
+    use lance_arrow::{ARROW_EXT_NAME_KEY, FixedSizeListArrayExt};
     use lance_core::cache::LanceCache;
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_core::utils::tempfile::TempObjFile;
@@ -347,6 +347,55 @@ mod tests {
                 assert!(matches!(inner, Compression::Flat(_)), "{inner:?}");
             }
             assert!(page.buffer_offsets_and_sizes[1].1 < (rows * 8) as u64);
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    #[tokio::test]
+    async fn test_integer_bitpacking_respects_explicit_minichunk_size() {
+        // Unique, full-width values select Flat on the configured paths. Their
+        // constant stride selects IntegerBitpacking with the default settings.
+        let rows = 769_usize;
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..rows).map(|row| i64::MIN + row as i64),
+        ));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("default", DataType::Int64, false),
+            ArrowField::new("metadata", DataType::Int64, false).with_metadata(HashMap::from([(
+                MINICHUNK_SIZE_META_KEY.into(),
+                "2048".into(),
+            )])),
+            ArrowField::new("programmatic", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![values; 3]).unwrap();
+        let mut params = CompressionParams::new();
+        params.columns.insert(
+            "programmatic".into(),
+            CompressionFieldParams {
+                minichunk_size: Some(1024),
+                ..Default::default()
+            },
+        );
+        let fs = FsFixture::default();
+        let version = ConcreteFileVersion::V2_3;
+        let reader = write_minichunk_fixture(&fs, version, &batch, params).await;
+        let columns = &reader.metadata().column_infos;
+        assert!(matches!(
+            minichunk_value_encoding(&columns[0].page_infos[0]),
+            Compression::IntegerBitpacking(_)
+        ));
+        for (column, log_values) in columns[1..].iter().zip([8, 7]) {
+            assert_eq!(column.page_infos.len(), 1);
+            let page = &column.page_infos[0];
+            assert!(matches!(
+                minichunk_value_encoding(page),
+                Compression::Flat(_)
+            ));
+            let words = minichunk_words(&fs, page, version).await;
+            assert_eq!(words.len(), rows.div_ceil(1 << log_values));
+            let (tail, full) = words.split_last().unwrap();
+            assert!(full.iter().all(|word| word & 15 == log_values));
+            assert_eq!(tail & 15, 0);
         }
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
@@ -2970,6 +3019,64 @@ mod tests {
         assert_eq!(total_page_num, 8)
     }
 
+    #[rstest]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_max_page_bytes_splits_wide_values(#[case] version: ConcreteFileVersion) {
+        let suffix = "x".repeat(40 * 1024 - 8);
+        let values: Vec<_> = (0..20).map(|row| format!("{row:08}{suffix}")).collect();
+        let batch = arrow_array::record_batch!(("data", LargeUtf8, values)).unwrap();
+        let lance_schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
+        let options = FileWriterOptions {
+            max_page_bytes: Some(200 * 1024),
+            ..Default::default()
+        };
+
+        let fs = FsFixture::default();
+        let mut writer = create_writer(
+            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            lance_schema,
+            version,
+            options,
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let file_scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let file_reader = FileReader::try_open(
+            file_scheduler,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(file_reader.metadata().column_metadatas[0].pages.len(), 4);
+
+        let batches: Vec<RecordBatch> = file_reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                20,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let read = arrow_select::concat::concat_batches(&batch.schema(), &batches).unwrap();
+        assert_eq!(read, batch);
+    }
+
     fn assert_zero_max_page_bytes_error(error: lance_core::Error) {
         assert!(
             matches!(error, lance_core::Error::InvalidInput { .. }),
@@ -3100,7 +3207,6 @@ mod tests {
 
         let path = TempObjFile::default();
         let object_store = ObjectStore::local();
-        // Only the 2.0 encoder splits pages by `max_page_bytes`.
         let mut writer = create_writer(
             object_store.create(&path).await.unwrap(),
             lance_schema.clone(),
@@ -4266,5 +4372,320 @@ mod tests {
             .unwrap();
         let actual = arrow_select::concat::concat_batches(&batch.schema(), &batches).unwrap();
         assert_eq!(actual, batch);
+    }
+
+    fn pq_code_batches(
+        arrow_schema: &Arc<Schema>,
+        num_batches: u64,
+        width: i32,
+    ) -> Vec<RecordBatch> {
+        (0..num_batches)
+            .map(|i| {
+                let rows = 300 + (i as usize * 37) % 200;
+                let ids = UInt64Array::from_iter_values((0..rows as u64).map(|r| i * 10_000 + r));
+                let bytes = arrow_array::UInt8Array::from_iter_values(
+                    (0..rows * width as usize).map(|b| (b as u64 * 31 + i * 7) as u8),
+                );
+                let codes = FixedSizeListArray::try_new_from_values(bytes, width).unwrap();
+                RecordBatch::try_new(
+                    arrow_schema.clone(),
+                    vec![Arc::new(ids) as ArrayRef, Arc::new(codes) as ArrayRef],
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// Deferring page writes behind later batches' encodes writes the same bytes.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_deferred_batch_writes_match_inline(#[case] version: ConcreteFileVersion) {
+        let obj_store = Arc::new(ObjectStore::local());
+        let width = 64_i32;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new(
+                "pq_code",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), width),
+                true,
+            ),
+        ]));
+        let batches = pq_code_batches(&arrow_schema, 12, width);
+
+        let mut outputs = Vec::new();
+        for max_pending in [None, Some(0), Some(1), Some(4), Some(100)] {
+            let tmp_path = TempObjFile::default();
+            let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let mut writer = create_writer(
+                obj_store.create(&tmp_path).await.unwrap(),
+                lance_schema,
+                version,
+                FileWriterOptions::default(),
+            )
+            .unwrap();
+            for batch in &batches {
+                match max_pending {
+                    None => writer.write_batch(batch).await.unwrap(),
+                    Some(n) => writer.write_batch_deferred(batch, n).await.unwrap(),
+                }
+            }
+            writer.add_schema_metadata("foo", "bar");
+            writer.finish().await.unwrap();
+            outputs.push(obj_store.read_one_all(&tmp_path).await.unwrap());
+        }
+        for output in &outputs[1..] {
+            assert_eq!(&outputs[0], output);
+        }
+    }
+
+    /// A writer that fails every write once `fail_after` bytes were accepted.
+    struct FailingWriter {
+        written: usize,
+        fail_after: usize,
+    }
+
+    impl tokio::io::AsyncWrite for FailingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.written >= self.fail_after {
+                return std::task::Poll::Ready(Err(std::io::Error::other(
+                    "injected write failure",
+                )));
+            }
+            self.written += buf.len();
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Writer for FailingWriter {
+        async fn tell(&mut self) -> lance_core::Result<usize> {
+            Ok(self.written)
+        }
+
+        async fn shutdown(&mut self) -> lance_core::Result<lance_io::object_writer::WriteResult> {
+            Ok(lance_io::object_writer::WriteResult {
+                size: self.written,
+                e_tag: None,
+            })
+        }
+    }
+
+    /// When a deferred page write fails, the error is returned, the encodes
+    /// still pending are drained, and the writer can no longer be finished.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_deferred_batch_write_failure_drains_pending(
+        #[case] version: ConcreteFileVersion,
+    ) {
+        let width = 64_i32;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new(
+                "pq_code",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), width),
+                true,
+            ),
+        ]));
+        let batches = pq_code_batches(&arrow_schema, 40, width);
+        let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        // Small buffers make every batch emit pages, so writes (and failures) happen early.
+        let options = FileWriterOptions {
+            data_cache_bytes: Some(1024),
+            max_page_bytes: Some(1024),
+            keep_original_array: None,
+        };
+        let mut writer = create_writer(
+            Box::new(FailingWriter {
+                written: 0,
+                fail_after: 4096,
+            }),
+            lance_schema,
+            version,
+            options,
+        )
+        .unwrap();
+
+        let mut failed = false;
+        for batch in &batches {
+            if writer.write_batch_deferred(batch, 4).await.is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "the injected write failure was never hit");
+        // The failed call drained the pending encodes and discarded their pages, so the
+        // writer must refuse to produce a file that is missing them.
+        assert!(writer.write_pending().await.is_err());
+        assert!(writer.write_batch_deferred(&batches[0], 4).await.is_err());
+        assert!(writer.write_batch(&batches[0]).await.is_err());
+        assert!(writer.finish().await.is_err());
+    }
+
+    /// Interleaving deferred writes with `write_batch`, `tell` and
+    /// `add_global_buffer` writes the same bytes as writing everything inline.
+    #[tokio::test]
+    async fn test_deferred_batch_writes_mixed_with_other_operations() {
+        let obj_store = Arc::new(ObjectStore::local());
+        let width = 8_i32;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new(
+                "pq_code",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), width),
+                true,
+            ),
+        ]));
+        let batches = pq_code_batches(&arrow_schema, 6, width);
+
+        let mut outputs = Vec::new();
+        for deferred in [false, true] {
+            let tmp_path = TempObjFile::default();
+            let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let mut writer = create_writer(
+                obj_store.create(&tmp_path).await.unwrap(),
+                lance_schema,
+                ConcreteFileVersion::V2_1,
+                FileWriterOptions::default(),
+            )
+            .unwrap();
+            for (i, batch) in batches.iter().enumerate() {
+                if deferred && i % 3 != 2 {
+                    writer.write_batch_deferred(batch, 4).await.unwrap();
+                } else {
+                    writer.write_batch(batch).await.unwrap();
+                }
+                if i == 1 {
+                    writer.tell().await.unwrap();
+                }
+                if i == 3 {
+                    writer
+                        .add_global_buffer(bytes::Bytes::from_static(b"gb"))
+                        .await
+                        .unwrap();
+                }
+            }
+            let summary = writer.finish().await.unwrap();
+            let expected_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(summary.num_rows, expected_rows as u64);
+            outputs.push(obj_store.read_one_all(&tmp_path).await.unwrap());
+        }
+        assert_eq!(outputs[0], outputs[1]);
+    }
+
+    /// A deferred batch that needs out-of-line buffers cannot be positioned
+    /// while earlier batches are unwritten, so it is rejected.
+    #[tokio::test]
+    async fn test_deferred_batch_with_out_of_line_buffers_is_rejected() {
+        let obj_store = Arc::new(ObjectStore::local());
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                lance_arrow::BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(arrow_array::LargeBinaryArray::from_iter_values([
+                    b"abc".as_slice(),
+                    b"defg".as_slice(),
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let tmp_path = TempObjFile::default();
+        let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let mut writer = create_writer(
+            obj_store.create(&tmp_path).await.unwrap(),
+            lance_schema,
+            ConcreteFileVersion::V2_1,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        // With nothing pending the first batch is positioned correctly.
+        writer.write_batch_deferred(&batch, 4).await.unwrap();
+        let err = writer.write_batch_deferred(&batch, 4).await.unwrap_err();
+        assert!(
+            err.to_string().contains("out-of-line buffers"),
+            "unexpected error: {err}"
+        );
+        // The encoders consumed the rejected batch, so the file cannot be completed.
+        assert!(writer.write_batch_deferred(&batch, 4).await.is_err());
+        assert!(writer.finish().await.is_err());
+    }
+
+    /// The number of rows stored in the pages of the first column of a finished file.
+    async fn stored_rows(obj_store: &ObjectStore, path: &object_store::path::Path) -> u64 {
+        use prost::Message;
+        let file = obj_store.read_one_all(path).await.unwrap();
+        let footer = &file[file.len() - 40..];
+        let table = u64::from_le_bytes(footer[8..16].try_into().unwrap()) as usize;
+        let offset = u64::from_le_bytes(file[table..table + 8].try_into().unwrap()) as usize;
+        let length = u64::from_le_bytes(file[table + 8..table + 16].try_into().unwrap()) as usize;
+        let column =
+            crate::format::pbfile::ColumnMetadata::decode(&file[offset..offset + length]).unwrap();
+        column.pages.iter().map(|page| page.length).sum()
+    }
+
+    /// A batch rejected by validation leaves the accepted batches intact, so skipping it
+    /// and finishing writes every accepted row.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_deferred_batch_rejected_by_validation_keeps_accepted_rows(
+        #[case] version: ConcreteFileVersion,
+    ) {
+        let obj_store = Arc::new(ObjectStore::local());
+        let good =
+            arrow_array::record_batch!(("id", UInt64, (0..2048_u64).collect::<Vec<_>>())).unwrap();
+        let bad = arrow_array::record_batch!(("id", Utf8, ["bad"])).unwrap();
+        let tmp_path = TempObjFile::default();
+        let mut writer = create_writer(
+            obj_store.create(&tmp_path).await.unwrap(),
+            LanceSchema::try_from(good.schema().as_ref()).unwrap(),
+            version,
+            FileWriterOptions {
+                data_cache_bytes: Some(1024),
+                max_page_bytes: Some(1024),
+                keep_original_array: None,
+            },
+        )
+        .unwrap();
+        writer.write_batch_deferred(&good, 4).await.unwrap();
+        assert!(writer.write_batch_deferred(&bad, 4).await.is_err());
+        let summary = writer.finish().await.unwrap();
+        assert_eq!(summary.num_rows, 2048);
+        assert_eq!(stored_rows(&obj_store, &tmp_path).await, 2048);
     }
 }

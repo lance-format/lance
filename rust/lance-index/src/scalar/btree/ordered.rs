@@ -218,14 +218,8 @@ impl BTreeIndex {
             }
             SargableQuery::IsIn(values) => lookup
                 .0
-                .pages_in(
-                    values
-                        .iter()
-                        .filter(|value| !value.is_null())
-                        .cloned()
-                        .map(OrderableScalarValue),
-                )
-                .map(ValuePages::Matched),
+                .candidate_pages_for_values(values.as_ref())
+                .map(|pages| ValuePages::Matched(pages.into_iter().map(Matches::Some).collect())),
             SargableQuery::LikePrefix(
                 prefix @ (ScalarValue::Utf8(Some(text))
                 | ScalarValue::LargeUtf8(Some(text))
@@ -362,9 +356,14 @@ fn strings_in_key_type(query: &SargableQuery, key_type: &DataType) -> Result<Sar
         SargableQuery::Range(start, end) => {
             SargableQuery::Range(cast_bound(start)?, cast_bound(end)?)
         }
-        SargableQuery::IsIn(values) => {
-            SargableQuery::IsIn(values.iter().map(cast).collect::<Result<_>>()?)
+        SargableQuery::IsIn(values)
+            if values.data_type() != key_type
+                && is_string(key_type)
+                && is_string(values.data_type()) =>
+        {
+            SargableQuery::IsIn(arrow::compute::cast(values, key_type)?)
         }
+        SargableQuery::IsIn(_) => query.clone(),
         SargableQuery::LikePrefix(prefix) => SargableQuery::LikePrefix(cast(prefix)?),
         SargableQuery::IsNull() | SargableQuery::FullTextSearch(_) => query.clone(),
     })
@@ -812,14 +811,17 @@ mod tests {
                     Bound::Excluded(key(3 * max_key / 4)),
                 )),
                 Self::Unbounded => Some(SargableQuery::Range(Bound::Unbounded, Bound::Unbounded)),
-                Self::In => Some(SargableQuery::IsIn(vec![
-                    key(1),
-                    key(max_key / 2),
-                    key(max_key / 2),
-                    key(max_key + 5),
-                    ScalarValue::Int32(None),
-                    key(max_key),
-                ])),
+                Self::In => Some(SargableQuery::IsIn(
+                    ScalarValue::iter_to_array([
+                        key(1),
+                        key(max_key / 2),
+                        key(max_key / 2),
+                        key(max_key + 5),
+                        ScalarValue::Int32(None),
+                        key(max_key),
+                    ])
+                    .unwrap(),
+                )),
                 Self::IsNull => Some(SargableQuery::IsNull()),
             }
         }
@@ -1185,13 +1187,16 @@ mod tests {
             .collect();
         let (index, _tmpdir) = build_index(&rows, PAGE_SIZE).await;
         let key = |key: Option<i32>| ScalarValue::Int32(key);
-        let query = SargableQuery::IsIn(vec![
-            key(Some(39)),
-            key(Some(0)),
-            key(Some(20)),
-            key(Some(20)),
-            key(None),
-        ]);
+        let query = SargableQuery::IsIn(
+            ScalarValue::iter_to_array([
+                key(Some(39)),
+                key(Some(0)),
+                key(Some(20)),
+                key(Some(20)),
+                key(None),
+            ])
+            .unwrap(),
+        );
         let metrics = Arc::new(LocalMetricsCollector::default());
 
         let actual = ordered_rows_with_metrics(
@@ -1220,7 +1225,7 @@ mod tests {
         Bound::Unbounded,
         Bound::Excluded(ScalarValue::Int32(None))
     ))]
-    #[case::in_only_null(SargableQuery::IsIn(vec![ScalarValue::Int32(None)]))]
+    #[case::in_only_null(SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![None]))))]
     #[case::null_string_prefix(SargableQuery::LikePrefix(ScalarValue::Utf8(None)))]
     #[tokio::test]
     async fn test_ordered_null_operands_read_nothing(#[case] query: SargableQuery) {
@@ -1256,9 +1261,10 @@ mod tests {
                     Bound::Included(literal("ap")),
                     Bound::Excluded(literal("aq")),
                 ),
-                Self::In => {
-                    SargableQuery::IsIn(vec![literal("apple"), literal("zebra"), literal("ap")])
-                }
+                Self::In => SargableQuery::IsIn(
+                    ScalarValue::iter_to_array([literal("apple"), literal("zebra"), literal("ap")])
+                        .unwrap(),
+                ),
             }
         }
     }

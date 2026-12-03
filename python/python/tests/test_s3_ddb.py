@@ -20,6 +20,9 @@ import pyarrow as pa
 import pytest
 from lance.file import LanceFileReader, LanceFileSession, LanceFileWriter
 from lance.fragment import write_fragments
+from lance.namespace import DirectoryNamespace
+from lance_namespace import GetTableTagVersionRequest
+from lance_namespace.errors import TableTagNotFoundError
 
 # These are all keys that are accepted by storage_options
 CONFIG = {
@@ -406,21 +409,57 @@ def test_opendal_session_lists_nested_unicode_path(s3_bucket: str, tmp_path):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("writer,reader", [("true", "false"), ("false", "true")])
-@pytest.mark.parametrize("prefix", ["plain", "run~1"])
+@pytest.mark.parametrize("prefix", ["plain", "run~1", "run%25FF"])
 def test_list_unicode_tags_across_s3_adapters(s3_bucket, writer, reader, prefix):
     uri = f"s3://{s3_bucket}/{prefix}/tags-{writer}.lance"
     table = pa.table({"id": [1]})
     write_options = {**CONFIG, "use_opendal": writer}
     ds = lance.write_dataset(table, uri, storage_options=write_options)
     ds.tags.create("release", 1)
-    ds = lance.write_dataset(table, uri, mode="append", storage_options=write_options)
-    ds.tags.create("é", 2)
+    dev = ds.create_branch("dev", 1)
+    dev = lance.write_dataset(
+        pa.table({"id": [23]}), dev, mode="append", storage_options=write_options
+    )
+    dev.tags.create("é", 2)
+    lance.write_dataset(table, uri, mode="append", storage_options=write_options)
 
-    reopened = lance.dataset(uri, storage_options={**CONFIG, "use_opendal": reader})
-    assert {name: tag["version"] for name, tag in reopened.tags.list().items()} == {
+    read_options = {**CONFIG, "use_opendal": reader}
+    reopened = lance.dataset(uri, storage_options=read_options)
+    listed = reopened.tags.list()
+    assert {name: tag["version"] for name, tag in listed.items()} == {
         "release": 1,
         "é": 2,
     }
+    namespace = DirectoryNamespace(
+        root=uri.rsplit("/", 1)[0],
+        manifest_enabled="false",
+        **{f"storage.{key}": value for key, value in read_options.items()},
+    )
+    table_id = [f"tags-{writer}"]
+    if prefix == "run%25FF":
+        # With an invalid UTF-8 escape in the parent, both adapters use the
+        # literal request path and the original name reaches the same object.
+        selector = "é"
+    else:
+        selector = "%C3%A9" if reader == "false" else "%25C3%25A9"
+        with pytest.raises(ValueError, match=selector):
+            reopened.tags.get("é")
+        with pytest.raises(TableTagNotFoundError, match=selector):
+            namespace.get_table_tag_version(
+                GetTableTagVersionRequest(id=table_id, tag="é")
+            )
+    target = namespace.get_table_tag_version(
+        GetTableTagVersionRequest(id=table_id, tag=selector)
+    )
+    assert (target.branch, target.version) == ("dev", 2)
+    assert reopened.tags.get_version("release") == 1
+    assert reopened.tags.get(selector) == listed["é"]
+    assert listed["é"]["branch"] == "dev"
+    for snapshot in (
+        reopened.checkout_version(selector),
+        lance.dataset(uri, version=selector, storage_options=read_options),
+    ):
+        assert snapshot.to_table()["id"].to_pylist() == [1, 23]
 
 
 @pytest.mark.integration
@@ -449,11 +488,18 @@ def test_list_historical_unicode_tag_collision(s3_bucket, use_opendal, expected,
     assert ds.tags.get_version("é") == listed["é"] == expected
     assert listed["release"] == 3
     assert sorted(listed.values()) == [1, 2, 3]
+    (selector,) = listed.keys() - {"release", "é"}
+    assert ds.tags.get_version(selector) == listed[selector] == other
     ds.tags.delete("é")
     assert {name: tag["version"] for name, tag in ds.tags.list().items()} == {
         "release": 3,
         "é": other,
     }
+    with pytest.raises(ValueError, match="does not exist"):
+        ds.tags.delete("é")
+    assert ds.tags.get_version(selector) == other
+    ds.tags.create("recovered", selector)
+    assert ds.tags.get_version("recovered") == other
 
 
 @pytest.mark.integration

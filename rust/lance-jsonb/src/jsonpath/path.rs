@@ -6,10 +6,10 @@
 use crate::RawJsonb;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Write;
+use std::ops::RangeInclusive;
 
 use crate::number::Number;
 
@@ -86,7 +86,7 @@ pub enum ArrayIndex {
 }
 
 impl ArrayIndex {
-    /// Converts an `ArrayIndex` to a `HashSet` of indices that should be selected from an Array.
+    /// Resolves this index against an Array of `length` elements.
     ///
     /// # Arguments
     ///
@@ -94,29 +94,25 @@ impl ArrayIndex {
     ///
     /// # Returns
     ///
-    /// A `HashSet<usize>` containing the indices to select.
-    pub(crate) fn to_indices(&self, length: usize) -> HashSet<usize> {
+    /// The range of positions to select, clamped to the array bounds, or
+    /// `None` when the index selects nothing: an out-of-bounds position, or
+    /// an empty range.
+    pub(crate) fn to_range(&self, length: usize) -> Option<RangeInclusive<usize>> {
         // `i64` arithmetic avoids overflow for extreme `i32` indices.
         let length = length as i64;
-
-        let mut indices = HashSet::new();
         match self {
             Self::Index(idx) => {
                 let idx = Self::convert_index(idx, length);
-                if (0..length).contains(&idx) {
-                    indices.insert(idx as usize);
-                }
+                (0..length)
+                    .contains(&idx)
+                    .then_some(idx as usize..=idx as usize)
             }
             Self::Slice((start, end)) => {
-                // Clamp to the array bounds; an empty range selects nothing.
                 let start_idx = Self::convert_index(start, length).max(0);
                 let end_idx = Self::convert_index(end, length).min(length - 1);
-                for idx in start_idx..=end_idx {
-                    indices.insert(idx as usize);
-                }
+                (start_idx <= end_idx).then_some(start_idx as usize..=end_idx as usize)
             }
         }
-        indices
     }
 
     fn convert_index(index: &Index, length: i64) -> i64 {
