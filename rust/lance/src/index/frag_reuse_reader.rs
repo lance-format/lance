@@ -699,7 +699,6 @@ async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReu
         let end = file
             .offset
             .checked_add(file.size)
-            .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| corrupt("external FRI range overflow"))?;
         let path = dataset
             .indice_files_dir(index)?
@@ -710,7 +709,7 @@ async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReu
             .await?
             .open(&path)
             .await?
-            .get_range(file.offset as usize..end)
+            .get_range_u64(file.offset..end)
             .await
             .map_err(Error::from)
     })
@@ -3055,7 +3054,7 @@ pub mod tests {
                 .open(&details_path)
                 .await
                 .unwrap()
-                .get_range(0..content.len())
+                .get_range_u64(0..content.len() as u64)
                 .await
                 .unwrap();
             assert_eq!(bytes.as_ref(), content);
