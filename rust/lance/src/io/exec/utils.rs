@@ -1652,6 +1652,73 @@ pub(crate) fn estimated_batching_bytes_per_row(
     projection_width(schema, dataset_schema, measured, DictionarySizing::KeysOnly)
 }
 
+/// A decoded width estimate for an unaliased projection. Unknown columns, such
+/// as materialized blob payloads, do not count toward admission. Their presence
+/// does not erase the contribution of other projected columns.
+pub(crate) fn estimated_projected_bytes_per_row(
+    schema: &arrow_schema::Schema,
+    dataset_schema: &LanceSchema,
+    measured: &MeasuredWidths,
+) -> f64 {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let dataset_field = dataset_schema
+                .fields
+                .iter()
+                .find(|candidate| candidate.name == *field.name());
+            known_arrow_bytes_per_row(field, dataset_field, Some(measured))
+        })
+        .sum()
+}
+
+fn known_arrow_bytes_per_row(
+    field: &arrow_schema::Field,
+    dataset_field: Option<&LanceField>,
+    measured: Option<&MeasuredWidths>,
+) -> f64 {
+    let has_blob_payload = dataset_field.is_some_and(|f| carried(field.data_type(), f));
+    if !has_blob_payload {
+        // A cached width describes this top-level layout only. Use the shared
+        // estimator with an empty cache for schema-based sizing of its children.
+        let measured_width = measured
+            .filter(|_| !schema_fixes_width(field.data_type()))
+            .and_then(|widths| widths.get(field));
+        if let Some(width) = measured_width.or_else(|| {
+            arrow_bytes_per_row(
+                field,
+                &MeasuredWidths::default(),
+                DictionarySizing::SharedValues,
+            )
+        }) {
+            return width;
+        }
+    }
+
+    // A whole struct can have an unknown width while its siblings still have
+    // useful estimates. Cached widths apply only to full top-level layouts.
+    match field.data_type() {
+        DataType::Struct(children) => children
+            .iter()
+            .map(|child| {
+                let dataset_child = dataset_field
+                    .and_then(|field| field.children.iter().find(|f| f.name == *child.name()));
+                known_arrow_bytes_per_row(child, dataset_child, None)
+            })
+            .sum(),
+        DataType::FixedSizeList(child, length) => {
+            *length as f64
+                * known_arrow_bytes_per_row(
+                    child,
+                    dataset_field.and_then(|field| field.children.first()),
+                    None,
+                )
+        }
+        _ => 0.0,
+    }
+}
+
 fn projection_width(
     schema: &arrow_schema::Schema,
     dataset_schema: &LanceSchema,
@@ -2943,6 +3010,58 @@ mod tests {
         assert_eq!(
             super::carries_blob_payload(emitted.fields(), std::slice::from_ref(&lance)),
             expected
+        );
+    }
+
+    #[test]
+    fn projected_width_counts_nested_vector_beside_an_unknown_blob() {
+        let blob = Field::new("blob.with.dot", DataType::LargeBinary, false)
+            .with_metadata([(BLOB_META_KEY.to_string(), "true".to_string())].into());
+        let vector = Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 768),
+            false,
+        );
+        let nested = |blob: Field| {
+            Schema::new(vec![Field::new(
+                "nested",
+                DataType::Struct(Fields::from(vec![blob, vector.clone()])),
+                false,
+            )])
+        };
+        let payload = nested(blob);
+        let dataset = LanceSchema::try_from(&payload).unwrap();
+        let descriptor = nested(Field::new(
+            "blob.with.dot",
+            DataType::Struct(Fields::from(vec![
+                Field::new("position", DataType::UInt64, false),
+                Field::new("size", DataType::UInt64, false),
+            ])),
+            false,
+        ));
+        let measured = MeasuredWidths::from_iter([(payload.field(0).clone(), 4_096.0)]);
+        assert_eq!(
+            super::estimated_projected_bytes_per_row(&payload, &dataset, &measured),
+            3072.0
+        );
+        assert_eq!(
+            super::estimated_projected_bytes_per_row(&descriptor, &dataset, &measured),
+            3088.0
+        );
+    }
+
+    #[test]
+    fn projected_width_does_not_reuse_a_top_level_measurement_for_a_nested_field() {
+        let name = Field::new("name", DataType::Utf8, false);
+        let schema = Schema::new(vec![Field::new(
+            "nested",
+            DataType::Struct(Fields::from(vec![name.clone()])),
+            false,
+        )]);
+        let measured = MeasuredWidths::from_iter([(name, 4_096.0)]);
+        assert_eq!(
+            super::estimated_projected_bytes_per_row(&schema, &LanceSchema::default(), &measured),
+            68.0
         );
     }
 
