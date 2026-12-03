@@ -92,15 +92,23 @@ impl RawJsonb<'_> {
     /// assert!(element.is_none()); // Not an array
     /// ```
     pub fn get_by_index(&self, index: usize) -> Result<Option<OwnedJsonb>> {
-        let array_iter_opt = ArrayIterator::new(*self)?;
-        if let Some(mut array_iter) = array_iter_opt
-            && let Some(item_result) = array_iter.nth(index)
-        {
-            let item = item_result?;
-            let value = OwnedJsonb::from_item(item)?;
-            return Ok(Some(value));
+        let Some(mut array_iter) = ArrayIterator::new(*self)? else {
+            return Ok(None);
+        };
+        if index >= array_iter.len() {
+            return Ok(None);
         }
-        Ok(None)
+        // Consume the elements before `index` one by one. `nth` would call
+        // `next` past a value that does not decode, and the iterator ends on
+        // that error, so it would report a missing element instead.
+        for _ in 0..index {
+            array_iter.next().transpose()?;
+        }
+        let Some(item_result) = array_iter.next() else {
+            return Ok(None);
+        };
+        let value = OwnedJsonb::from_item(item_result?)?;
+        Ok(Some(value))
     }
 
     /// Gets the number of elements in a JSONB array.
