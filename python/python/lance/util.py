@@ -41,7 +41,7 @@ def _check_take_indices(indices) -> None:
         ):
             import pyarrow.compute as pc
 
-            smallest = pc.min(indices).as_py()
+            smallest = pc.call_function("min", [indices]).as_py()
             if smallest < 0:
                 raise ValueError(
                     f"indices must be non-negative integers, got {smallest}"
@@ -57,7 +57,10 @@ def _check_take_indices(indices) -> None:
         return
     if isinstance(indices, (list, tuple)):
         for i in indices:
-            if isinstance(i, int) and i < 0:
+            is_integer = isinstance(i, int) or (
+                _check_for_numpy(i) and isinstance(i, np.integer)
+            )
+            if is_integer and i < 0:
                 raise ValueError(f"indices must be non-negative integers, got {i}")
 
 

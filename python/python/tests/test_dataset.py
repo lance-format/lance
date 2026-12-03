@@ -1718,6 +1718,7 @@ def test_take_index_out_of_bounds(tmp_path: Path, indices: List[int]):
     "indices",
     [
         [0, -1],
+        [np.int64(0), np.int64(-1)],
         np.array([2, -3]),
         pa.array([1, -2], pa.int64()),
         pa.chunked_array([[0], [-1]]),
