@@ -703,11 +703,22 @@ impl Field {
         self.is_blob() && other.is_blob() && self.is_blob_v2() == other.is_blob_v2()
     }
 
-    /// If the field is a blob, update this field with the same name and id
-    /// but with the data type set to a struct of the blob description fields.
+    /// Convert a blob field to its descriptor in place, preserving its name and ID.
     ///
-    /// If the field is not a blob, return the field itself.
-    pub fn unloaded_mut(&mut self) {
+    /// Fields without a blob marker are left unchanged, including their children.
+    ///
+    /// ```
+    /// use arrow_schema::DataType;
+    /// use lance_arrow::BLOB_META_KEY;
+    /// use lance_core::datatypes::{BLOB_DESC_TYPE, Field};
+    ///
+    /// let mut field = Field::new_arrow("image", DataType::LargeBinary, true)?;
+    /// field.metadata.insert(BLOB_META_KEY.into(), "true".into());
+    /// field.unload();
+    /// assert_eq!(field.data_type(), *BLOB_DESC_TYPE);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn unload(&mut self) {
         if self.is_blob_v2() {
             self.logical_type = BLOB_V2_DESC_LANCE_FIELD.logical_type.clone();
             self.children = BLOB_V2_DESC_LANCE_FIELD.children.clone();
@@ -717,6 +728,12 @@ impl Field {
             self.children = BLOB_DESC_LANCE_FIELD.children.clone();
             self.metadata = BLOB_DESC_LANCE_FIELD.metadata.clone();
         }
+    }
+
+    /// Deprecated alias for [`Self::unload`].
+    #[deprecated(note = "Use `Field::unload` instead")]
+    pub fn unloaded_mut(&mut self) {
+        self.unload();
     }
 
     /// Convert a blob field to the materialized binary payload view.
@@ -747,7 +764,7 @@ impl Field {
     /// Convert blob v2 fields in this field tree to their descriptor view.
     pub fn unload_blobs_recursive(&mut self) {
         if self.is_blob_v2() {
-            self.unloaded_mut();
+            self.unload();
             return;
         }
 
@@ -2324,7 +2341,7 @@ mod tests {
     }
 
     #[test]
-    fn blob_unloaded_mut_selects_layout_from_metadata() {
+    fn blob_unload_selects_layout_from_metadata() {
         let metadata = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
         let mut binary_field: Field = ArrowField::new("blob", DataType::LargeBinary, true)
             .with_metadata(metadata.clone())
@@ -2338,12 +2355,16 @@ mod tests {
             .with_metadata(metadata)
             .try_into()
             .unwrap();
-        field.unloaded_mut();
+        let mut via_old_name = field.clone();
+        #[expect(deprecated)]
+        via_old_name.unloaded_mut();
+        field.unload();
+        assert_eq!(via_old_name, field);
         assert_eq!(field.children.len(), 2);
         assert_eq!(field.logical_type, BLOB_DESC_LANCE_FIELD.logical_type);
         assert!(field.is_blob());
         assert!(!field.is_blob_v2());
-        field.unloaded_mut();
+        field.unload();
         assert_eq!(field.children.len(), 2);
         assert_eq!(field.logical_type, BLOB_DESC_LANCE_FIELD.logical_type);
         assert!(!field.is_blob_v2());
@@ -2364,12 +2385,12 @@ mod tests {
         .with_metadata(metadata)
         .try_into()
         .unwrap();
-        field.unloaded_mut();
+        field.unload();
         assert_eq!(field.children.len(), 5);
         assert_eq!(field.logical_type, BLOB_V2_DESC_LANCE_FIELD.logical_type);
         assert!(!field.metadata.contains_key(ARROW_EXT_NAME_KEY));
         assert!(field.is_blob_v2());
-        field.unloaded_mut();
+        field.unload();
         assert_eq!(field.children.len(), 5);
         assert_eq!(field.logical_type, BLOB_V2_DESC_LANCE_FIELD.logical_type);
         assert!(!field.metadata.contains_key(ARROW_EXT_NAME_KEY));
@@ -2404,6 +2425,10 @@ mod tests {
         .try_into()
         .unwrap();
 
+        let original = field.clone();
+        field.unload();
+        assert_eq!(field, original);
+
         field.unload_blobs_recursive();
 
         let legacy_blob = field
@@ -2431,7 +2456,7 @@ mod tests {
             .try_into()
             .unwrap();
         let mut unloaded = field.clone();
-        unloaded.unloaded_mut();
+        unloaded.unload();
 
         let projected = field
             .project_by_field(&unloaded, OnTypeMismatch::Error)

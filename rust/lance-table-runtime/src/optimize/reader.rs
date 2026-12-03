@@ -17,7 +17,8 @@ use lance_table::format::Fragment;
 use crate::blob::split_batch_by_bytes;
 use crate::fragment::read_defaults::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, LEGACY_DEFAULT_FRAGMENT_READAHEAD,
-    get_default_batch_size, get_default_io_buffer_size_override, validate_batch_size,
+    fragment_readahead_for_budget, get_default_batch_size, get_default_io_buffer_size_override,
+    validate_batch_size,
 };
 use crate::rowids::{CapturedRowIds, make_rowid_capture_stream};
 use crate::{BaseSchedulers, FileFragment, FragReadConfig, Table};
@@ -104,7 +105,12 @@ pub(super) fn prepare_reader(
         LEGACY_DEFAULT_FRAGMENT_READAHEAD
     } else {
         DEFAULT_FRAGMENT_READAHEAD
-            .unwrap_or_else(|| store.io_parallelism() * 2)
+            .unwrap_or_else(|| {
+                let bytes = io_buffer_size
+                    .or_else(get_default_io_buffer_size_override)
+                    .unwrap_or_else(SchedulerConfig::default_io_buffer_bytes);
+                fragment_readahead_for_budget(bytes)
+            })
             .max(1)
     };
 

@@ -15,7 +15,9 @@ pub mod builder;
 pub mod dedup;
 pub(crate) mod details;
 pub mod hamming;
+pub(super) mod hnsw_statistics;
 pub mod ivf;
+mod partition_artifact;
 pub mod pq;
 pub mod utils;
 
@@ -43,6 +45,7 @@ use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use lance_index::vector::ivf::storage::IvfModel;
 use object_store::path::Path;
+pub use partition_artifact::PartitionArtifactBuilder;
 
 use lance_arrow::FixedSizeListArrayExt;
 use lance_index::vector::pq::ProductQuantizer;
@@ -548,6 +551,32 @@ impl VectorIndexParams {
 
     pub(super) fn validate_quantizer_params(&self) -> Result<()> {
         let index_type = self.index_type();
+        if let Some(StageParams::Ivf(ivf)) = self.stages.first()
+            && ivf.precomputed_partition_artifact_uri.is_some()
+        {
+            ivf.validate()?;
+            if index_type != IndexType::IvfPq || !matches!(self.version, IndexFileVersion::V3) {
+                return Err(Error::invalid_input(
+                    "precomputed_partition_artifact_uri requires a V3 IVF_PQ index",
+                ));
+            }
+            let Some(StageParams::PQ(pq)) = self.stages.last() else {
+                return Err(Error::internal("IVF_PQ parameters are missing a PQ stage"));
+            };
+            if pq.codebook.is_none() {
+                return Err(Error::invalid_input(
+                    "precomputed_partition_artifact_uri requires the PQ codebook used to encode it",
+                ));
+            }
+            if !matches!(pq.num_bits, 4 | 8)
+                || (pq.num_bits == 4 && !pq.num_sub_vectors.is_multiple_of(2))
+            {
+                return Err(Error::invalid_input(format!(
+                    "partition artifacts require 8-bit PQ or 4-bit PQ with an even number of sub-vectors, got num_bits={} and num_sub_vectors={}",
+                    pq.num_bits, pq.num_sub_vectors
+                )));
+            }
+        }
         match (index_type, self.stages.last()) {
             (IndexType::IvfPq | IndexType::IvfHnswPq, _) => {
                 reject_hamming_metric(index_type, self.metric_type)
@@ -634,13 +663,21 @@ pub(crate) async fn count_trainable_vectors(
         return Ok(0);
     }
 
+    // A multivector batch is sized in bytes, from rows that hold vectors: a
+    // run of null rows says nothing about the size of the rows after it.
+    let batch_size = if is_multivector {
+        // Boxed so it adds nothing to the size of an index build's future.
+        Box::pin(multivector_count_batch_rows(dataset, column, total_rows)).await?
+    } else {
+        1024
+    };
     let mut scanner = dataset.scan();
     scanner.project(&[column])?;
     // These callers need a threshold, not a full count. Bound prefetch so a
     // small training floor does not schedule reads from the rest of the table.
     // Keep batches large enough to also scan sparse or all-null inputs efficiently.
     scanner
-        .batch_size(1024)
+        .batch_size(batch_size)
         .batch_readahead(1)
         .fragment_readahead(1);
     let mut batches = scanner.try_into_stream().await?;
@@ -665,6 +702,22 @@ pub(crate) async fn count_trainable_vectors(
         }
     }
     Ok(vectors)
+}
+
+/// Bytes of multivector rows in one batch while counting their vectors.
+const COUNT_VECTORS_READ_BYTES: usize = 32 * 1024 * 1024;
+
+/// Rows of multivector `column` that fit one `COUNT_VECTORS_READ_BYTES` batch.
+async fn multivector_count_batch_rows(
+    dataset: &Dataset,
+    column: &str,
+    total_rows: usize,
+) -> Result<usize> {
+    let vectors_per_row =
+        utils::estimate_multivector_vectors_per_row(dataset, column, total_rows, None).await?;
+    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    let row_bytes = utils::multivector_row_bytes(&vector_type, vectors_per_row)?;
+    Ok((COUNT_VECTORS_READ_BYTES / row_bytes).clamp(1, 1024))
 }
 
 fn is_multivector(dataset: &Dataset, column: &str) -> Result<bool> {
@@ -790,6 +843,20 @@ async fn prepare_vector_segment_build(
         )));
     };
 
+    // Checked against the index metric: supplied IVF centroids skip IVF
+    // training, and PQ trains with L2 whatever the metric.
+    for stage in stages {
+        match stage {
+            StageParams::Ivf(ivf) => ivf
+                .kmeans_algorithm
+                .validate_metric(params.metric_type, "IVF")?,
+            StageParams::PQ(pq) => pq
+                .kmeans_algorithm
+                .validate_metric(params.metric_type, "PQ")?,
+            _ => {}
+        }
+    }
+
     if ivf_params0.target_partition_size == Some(0) {
         return Err(Error::invalid_input(
             "target_partition_size must be greater than zero",
@@ -813,6 +880,13 @@ async fn prepare_vector_segment_build(
     }
 
     params.validate_quantizer_params()?;
+    if ivf_params0.precomputed_partition_artifact_uri.is_some()
+        && (require_precomputed_ivf || fragment_ids.is_some())
+    {
+        return Err(Error::invalid_input(
+            "precomputed_partition_artifact_uri requires a whole-dataset build",
+        ));
+    }
     let index_type = params.index_type();
 
     let num_partitions = match (ivf_params0.num_partitions, ivf_params0.centroids.as_ref()) {
@@ -1373,6 +1447,11 @@ async fn build_vector_index_impl(
     .await?;
     let stages = &params.stages;
 
+    if train_only && ivf_params.precomputed_partition_artifact_uri.is_some() {
+        return Err(Error::invalid_input(
+            "precomputed_partition_artifact_uri cannot be used for a model-only build",
+        ));
+    }
     let explicit_target = ivf_params.target_partition_size;
     let num_partitions = ivf_params.num_partitions.unwrap_or(0);
     let summary = match index_type {
@@ -1996,8 +2075,14 @@ pub(crate) async fn build_empty_vector_index(
     _column: &str,
     _name: &str,
     _uuid: Uuid,
-    _params: &VectorIndexParams,
+    params: &VectorIndexParams,
 ) -> Result<Vec<IndexFile>> {
+    if matches!(params.stages.first(), Some(StageParams::Ivf(ivf)) if ivf.precomputed_partition_artifact_uri.is_some())
+    {
+        return Err(Error::invalid_input(
+            "precomputed_partition_artifact_uri requires building an index with rows",
+        ));
+    }
     Ok(Vec::new())
 }
 
@@ -2138,7 +2223,7 @@ pub(crate) async fn open_index_file(
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Box<dyn Reader>> {
     match file_sizes.get(file_name) {
-        Some(&size) => object_store.open_with_size(path, size as usize).await,
+        Some(&size) => object_store.open_with_size_u64(path, size).await,
         None => object_store.open(path).await,
     }
 }
@@ -2159,8 +2244,8 @@ pub(crate) async fn open_cache_reader(
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Arc<dyn Reader>> {
     if object_store.scheme().starts_with("file") {
-        let known_size = file_sizes.get(file_name).map(|&size| size as usize);
-        Ok(Arc::new(LazyReader::new(
+        let known_size = file_sizes.get(file_name).copied();
+        Ok(Arc::new(LazyReader::new_with_size_u64(
             object_store,
             path.clone(),
             known_size,
@@ -2466,8 +2551,10 @@ fn derive_ivf_params(ivf_model: &IvfModel) -> IvfBuildParams {
         streaming_sample_rate: None,
         streaming_coreset_rate: None,
         streaming_refine_passes: 0,
+        kmeans_algorithm: Default::default(),
         precomputed_partitions_file: None,
         precomputed_shuffle_buffers: None,
+        precomputed_partition_artifact_uri: None,
         shuffle_partition_batches: 1024 * 10, // Default
         shuffle_partition_concurrency: 2,     // Default
         storage_options: None,
@@ -2482,6 +2569,7 @@ fn derive_pq_params(pq_quantizer: &ProductQuantizer) -> PQBuildParams {
         num_bits: pq_quantizer.num_bits as usize,
         max_iters: 50,   // Default
         kmeans_redos: 1, // Default
+        kmeans_algorithm: Default::default(),
         codebook: Some(Arc::new(pq_quantizer.codebook.clone())),
         sample_rate: 256, // Default
     }
@@ -2682,6 +2770,7 @@ mod tests {
     use lance_file::writer::FileWriterOptions;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::vector::ivf::builder::IvfBuildParams;
+    use lance_index::vector::kmeans::KMeansAlgorithm;
     use lance_linalg::distance::MetricType;
     use roaring::RoaringTreemap;
 
@@ -2838,6 +2927,89 @@ mod tests {
                 .contains(&format!("{index_type} does not support the hamming metric")),
             "expected the up-front metric rejection, got: {err}"
         );
+    }
+
+    /// e-means supports only L2 and cosine. Supplied IVF centroids skip IVF
+    /// training, and PQ trains with L2 whatever the metric, so neither trainer
+    /// would see the dot metric unless the build checks it first.
+    #[rstest::rstest]
+    #[case::trained_lloyd(false, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
+    #[case::supplied_lloyd(true, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
+    #[case::trained_emeans(
+        false,
+        KMeansAlgorithm::EMeans(Default::default()),
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("IVF")
+    )]
+    #[case::supplied_emeans(
+        true,
+        KMeansAlgorithm::EMeans(Default::default()),
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("IVF")
+    )]
+    #[case::trained_pq_emeans(
+        false,
+        KMeansAlgorithm::Lloyd,
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("PQ")
+    )]
+    #[case::supplied_pq_emeans(
+        true,
+        KMeansAlgorithm::Lloyd,
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("PQ")
+    )]
+    #[tokio::test]
+    async fn test_build_ivf_pq_checks_kmeans_algorithm_metric(
+        #[case] supply_centroids: bool,
+        #[case] ivf_algorithm: KMeansAlgorithm,
+        #[case] pq_algorithm: KMeansAlgorithm,
+        #[case] rejected_trainer: Option<&str>,
+    ) {
+        let dim = 8;
+        let mut dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(dim)),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(512))
+            .await
+            .unwrap();
+
+        let mut ivf = if supply_centroids {
+            let centroid =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 8]), 8)
+                    .unwrap();
+            IvfBuildParams::try_with_centroids(1, Arc::new(centroid)).unwrap()
+        } else {
+            IvfBuildParams::new(1)
+        };
+        ivf.kmeans_algorithm = ivf_algorithm;
+        let pq = PQBuildParams {
+            num_sub_vectors: 2,
+            num_bits: 4,
+            kmeans_algorithm: pq_algorithm,
+            ..Default::default()
+        };
+        let params = VectorIndexParams::with_ivf_pq_params(MetricType::Dot, ivf, pq);
+        let result = dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await;
+        match rejected_trainer {
+            None => {
+                result.unwrap();
+            }
+            Some(trainer) => {
+                let err = result.unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+                assert!(
+                    err.to_string().contains(&format!(
+                        "{trainer} kmeans_algorithm e-means supports only the l2 and cosine metrics, got dot"
+                    )),
+                    "{err}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3091,7 +3263,7 @@ mod tests {
         let reader = open_index_file(store.as_ref(), &path, INDEX_FILE_NAME, &file_sizes)
             .await
             .unwrap();
-        assert_eq!(reader.size().await.unwrap(), data.len());
+        assert_eq!(reader.size_u64().await.unwrap(), data.len() as u64);
         let stats = store.io_stats_incremental();
         assert_io_eq!(
             stats,
@@ -3105,7 +3277,7 @@ mod tests {
         let reader = open_index_file(store.as_ref(), &path, INDEX_FILE_NAME, &HashMap::new())
             .await
             .unwrap();
-        assert_eq!(reader.size().await.unwrap(), data.len());
+        assert_eq!(reader.size_u64().await.unwrap(), data.len() as u64);
         let stats = store.io_stats_incremental();
         assert_io_eq!(
             stats,

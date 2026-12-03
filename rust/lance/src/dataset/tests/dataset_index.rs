@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod composition;
+mod total_hits;
 
 #[path = "dataset_index_json_recovery.rs"]
 mod json_recovery;
@@ -2485,6 +2486,65 @@ async fn test_multimatch_shared_prefilter_when_first_field_is_flat_only() {
         "the later indexed field must retain the declared shared source:\n{plan}"
     );
     scanner.try_into_batch().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_fuzzy_and_budget_preserves_exact_groups_across_index_coverage() {
+    // All neighbors sort before "alpa", which occurs only in the indexed fragment.
+    let indexed = arrow_array::record_batch!(
+        ("body", Utf8, ["alpa beta", "aapa", "abpa", "acpa"]),
+        ("title", Utf8, ["target", "other", "other", "other"])
+    )
+    .unwrap();
+    let batch_reader = |batch: RecordBatch| {
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)].into_iter(), schema)
+    };
+    let mut dataset = Dataset::write(batch_reader(indexed), "memory://", None)
+        .await
+        .unwrap();
+    create_fragmented_fts_index(&mut dataset, "body", true).await;
+    let tail =
+        arrow_array::record_batch!(("body", Utf8, ["adpa"]), ("title", Utf8, ["other"])).unwrap();
+    dataset.append(batch_reader(tail), None).await.unwrap();
+    create_fragmented_fts_index(&mut dataset, "title", true).await;
+
+    let mut previous = Vec::new();
+    for full in [false, true] {
+        if full {
+            dataset
+                .optimize_indices(&OptimizeOptions::default())
+                .await
+                .unwrap();
+        }
+        for terms in ["alpa beta", "beta alpa"] {
+            let query: FtsQuery = MatchQuery::new(terms.into())
+                .with_column(Some("body".into()))
+                .with_operator(Operator::And)
+                .with_fuzziness(Some(1))
+                .with_max_expansions(2)
+                .into();
+            let plan = compound_fts_plan(&dataset, query.clone(), 10).await;
+            assert_eq!(plan.contains("FlatMatchQuery"), !full, "{plan}");
+            let hits = compound_fts_results(&dataset, query.clone(), Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+            assert!(hits[0].1 > 0.0);
+            if previous.is_empty() {
+                previous = hits;
+            } else {
+                assert_scored_rows_close("fair_fuzzy_budget", &hits, &previous);
+            }
+            let title: FtsQuery = MatchQuery::new("target".into())
+                .with_column(Some("title".into()))
+                .into();
+            let nested: FtsQuery =
+                BooleanQuery::new([(Occur::Must, query), (Occur::Must, title)]).into();
+            let hits = compound_fts_results(&dataset, nested, Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+        }
+    }
 }
 
 #[tokio::test]
@@ -8434,6 +8494,161 @@ async fn test_label_list_index_on_int32_items() {
             "{filter}: {plan}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_nested_index_sibling_projection() {
+    let nested = StructArray::from(vec![
+        (
+            Arc::new(Field::new("x", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![1, 2, 1, 2])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("text", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec!["one", "two", "three", "four"])) as ArrayRef,
+        ),
+    ]);
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("s", Arc::new(nested) as ArrayRef),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["s.x"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.project(&["s.text"])
+        .unwrap()
+        .filter("s.x = 1 AND id > 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery") && plan.contains("projection=[id]"),
+        "{plan}"
+    );
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(result.column(0).as_string::<i32>().value(0), "three");
+}
+
+#[tokio::test]
+async fn test_projected_ngram_recheck_is_materialized_once() {
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..64)) as ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from_iter_values(
+                (0..64).map(|i| format!("needle {i}")),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 32,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::NGram,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.project(&["id", "text"])
+        .unwrap()
+        .filter("contains(text, 'needle') AND id > 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery") && plan.contains("projection=[id, text]"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Take:"), "{plan}");
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 63);
+}
+
+#[tokio::test]
+async fn test_label_list_refine_projection_with_partial_coverage() {
+    let batch = |start: i32| {
+        let labels = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some(vec![Some(7)]),
+            Some(vec![Some(9)]),
+            Some(vec![Some(7)]),
+        ]);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(start..start + 3)) as ArrayRef,
+            ),
+            ("labels", Arc::new(labels) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)], schema)
+    };
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(batch(0), &dir, None).await.unwrap();
+    dataset
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset.append(batch(3), None).await.unwrap();
+
+    let mut scan = dataset.scan();
+    scan.project(&["id"])
+        .unwrap()
+        .filter("array_has(labels, 7) AND id > 0")
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("LabelList") && plan.contains("projection=[id], num_fragments=2"),
+        "{plan}"
+    );
+    let result = scan.try_into_batch().await.unwrap();
+    let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3, 5]);
 }
 
 /// LabelList analogue: after prewarming, an `array_has_any` query against a

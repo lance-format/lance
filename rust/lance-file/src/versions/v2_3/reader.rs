@@ -6,10 +6,17 @@ use std::{collections::BTreeMap, sync::Arc};
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::{
     compression::{
-        DecompressionStrategy, DefaultDecompressionStrategy, create_fixed_width_block_decompressor,
+        DecompressionStrategy, DefaultDecompressionStrategy, PlanarDecompressionStrategy,
+        create_fixed_width_block_decompressor,
     },
     decoder::ColumnInfo,
-    format::{metadata, metadata::compressive_encoding::Compression, pb23},
+    format::{
+        metadata::{
+            self, compressive_encoding::Compression,
+            variable_packed_struct::field_encoding::Layout as PackedFieldLayout,
+        },
+        pb23,
+    },
 };
 
 use crate::{
@@ -34,7 +41,8 @@ enum EncodingPosition {
     OptionalPayloadBlock,
     BufferBackedBlock,
     MiniBlock,
-    PerValue { is_variable: bool },
+    FixedPerValue,
+    VariablePerValue,
 }
 
 impl EncodingPosition {
@@ -43,8 +51,16 @@ impl EncodingPosition {
             Self::OptionalPayloadBlock => "optional-payload block",
             Self::BufferBackedBlock => "buffer-backed block",
             Self::MiniBlock => "mini-block",
-            Self::PerValue { .. } => "per-value",
+            Self::FixedPerValue => "fixed per-value",
+            Self::VariablePerValue => "variable per-value",
         }
+    }
+
+    fn invalid_encoding(self, error: Error) -> Error {
+        Error::invalid_input(format!(
+            "Lance v2.3 encoding is invalid in {} positions: {error}",
+            self.name()
+        ))
     }
 }
 
@@ -52,11 +68,12 @@ fn validate_compressive_encoding(
     encoding: &metadata::CompressiveEncoding,
     position: EncodingPosition,
 ) -> Result<()> {
-    let strategy = DefaultDecompressionStrategy::default();
+    let base = DefaultDecompressionStrategy::default();
+    let strategy = PlanarDecompressionStrategy::new(&base);
     let validate = || -> Result<()> {
         match position {
-            // Indexed sparse values use the typed UInt32 block grammar, not the
-            // buffer-backed grammar used for dense levels and dictionary items.
+            // Packed repetition indices and sparse dictionary indices use the
+            // typed UInt32 block grammar with an optional payload.
             EncodingPosition::OptionalPayloadBlock => {
                 create_fixed_width_block_decompressor(encoding, 32).map(|_| ())
             }
@@ -87,13 +104,12 @@ fn validate_compressive_encoding(
             EncodingPosition::MiniBlock => strategy
                 .create_miniblock_decompressor(encoding, &strategy)
                 .map(|_| ()),
-            EncodingPosition::PerValue { is_variable: false } => strategy
+            EncodingPosition::FixedPerValue => strategy
                 .create_fixed_per_value_decompressor(encoding)
                 .map(|_| ()),
-            EncodingPosition::PerValue { is_variable: true } => {
-                // These factories do not all inspect their child descriptors:
-                // FSST uses VariableDecoder directly, and General only builds a
-                // child decoder for fixed-width tensors.
+            EncodingPosition::VariablePerValue => {
+                // Variable factories can delegate directly to scalar decoders.
+                // Validate any child descriptors they do not inspect themselves.
                 match encoding.compression.as_ref() {
                     Some(Compression::Variable(variable)) => {
                         validate_variable_encoding(variable)?;
@@ -112,10 +128,10 @@ fn validate_compressive_encoding(
                     Some(Compression::General(general)) => {
                         let values =
                             required(general.values.as_deref(), "general-compression values")?;
-                        let is_variable = match values.compression.as_ref() {
-                            Some(Compression::Variable(_)) => true,
+                        let child_position = match values.compression.as_ref() {
+                            Some(Compression::Variable(_)) => EncodingPosition::VariablePerValue,
                             Some(Compression::FixedSizeList(_) | Compression::AxisDelta(_)) => {
-                                false
+                                EncodingPosition::FixedPerValue
                             }
                             _ => {
                                 return Err(Error::invalid_input(
@@ -123,23 +139,24 @@ fn validate_compressive_encoding(
                                 ));
                             }
                         };
-                        validate_compressive_encoding(
-                            values,
-                            EncodingPosition::PerValue { is_variable },
-                        )?;
+                        validate_compressive_encoding(values, child_position)?;
                     }
                     Some(Compression::VariablePackedStruct(packed)) => {
                         for field in &packed.fields {
-                            let is_variable = match required(
+                            let child_position = match required(
                                 field.layout.as_ref(),
                                 "packed-struct field layout",
                             )? {
-                                metadata::variable_packed_struct::field_encoding::Layout::BitsPerValue(_) => false,
-                                metadata::variable_packed_struct::field_encoding::Layout::BitsPerLength(_) => true,
+                                PackedFieldLayout::BitsPerValue(_) => {
+                                    EncodingPosition::FixedPerValue
+                                }
+                                PackedFieldLayout::BitsPerLength(_) => {
+                                    EncodingPosition::VariablePerValue
+                                }
                             };
                             validate_compressive_encoding(
                                 required(field.value.as_ref(), "variable packed-struct field")?,
-                                EncodingPosition::PerValue { is_variable },
+                                child_position,
                             )?;
                         }
                     }
@@ -151,12 +168,7 @@ fn validate_compressive_encoding(
             }
         }
     };
-    validate().map_err(|error| {
-        Error::invalid_input(format!(
-            "Lance v2.3 encoding is invalid in {} positions: {error}",
-            position.name()
-        ))
-    })
+    validate().map_err(|error| position.invalid_encoding(error))
 }
 
 fn validate_variable_encoding(variable: &metadata::Variable) -> Result<()> {
@@ -224,6 +236,23 @@ fn validate_sparse_structure(layout: &pb23::SparseStructure) -> Result<()> {
     Ok(())
 }
 
+fn validate_chunked_compression(
+    encoding: &metadata::CompressiveEncoding,
+    num_buffers: u64,
+    has_dictionary: bool,
+) -> Result<()> {
+    if matches!(
+        encoding.compression,
+        Some(Compression::IntegerBitpacking(_))
+    ) && (num_buffers != 1 || has_dictionary)
+    {
+        return Err(Error::invalid_input(format!(
+            "Integer bitpacking requires one value buffer and no dictionary, found {num_buffers} buffers (dictionary: {has_dictionary})",
+        )));
+    }
+    validate_compressive_encoding(encoding, EncodingPosition::MiniBlock)
+}
+
 fn validate_page_layout(layout: &metadata::PageLayout) -> Result<()> {
     use metadata::page_layout::Layout;
 
@@ -240,23 +269,27 @@ fn validate_page_layout(layout: &metadata::PageLayout) -> Result<()> {
             if let Some(def) = miniblock.def_compression.as_ref() {
                 validate_compressive_encoding(def, EncodingPosition::BufferBackedBlock)?;
             }
-            validate_compressive_encoding(
+            validate_chunked_compression(
                 required(miniblock.value_compression.as_ref(), "miniblock values")?,
-                EncodingPosition::MiniBlock,
+                miniblock.num_buffers,
+                miniblock.dictionary.is_some() || miniblock.num_dictionary_items != 0,
             )?;
             if let Some(dictionary) = miniblock.dictionary.as_ref() {
                 validate_compressive_encoding(dictionary, EncodingPosition::BufferBackedBlock)?;
             }
+            if let Some(index) = miniblock.repetition_index.as_deref() {
+                validate_compressive_encoding(index, EncodingPosition::OptionalPayloadBlock)?;
+            }
             Ok(())
         }
         Some(Layout::FullZipLayout(fullzip)) => {
-            let is_variable = match required(fullzip.details.as_ref(), "full-zip details")? {
-                metadata::full_zip_layout::Details::BitsPerValue(_) => false,
-                metadata::full_zip_layout::Details::BitsPerOffset(_) => true,
+            let bits_per_row = match required(fullzip.details.as_ref(), "full-zip details")? {
+                metadata::full_zip_layout::Details::BitsPerValue(bits) => Some(*bits),
+                metadata::full_zip_layout::Details::BitsPerOffset(_) => None,
             };
-            validate_compressive_encoding(
+            validate_zipped_encoding(
                 required(fullzip.value_compression.as_ref(), "full-zip values")?,
-                EncodingPosition::PerValue { is_variable },
+                bits_per_row,
             )
         }
         Some(Layout::ConstantLayout(constant)) => {
@@ -283,12 +316,16 @@ fn validate_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
         use pb23::value_plane::Codec;
         match layout.values.as_ref().and_then(|v| v.codec.as_ref()) {
             Some(Codec::Chunked(v)) => {
-                validate_compressive_encoding(
+                validate_chunked_compression(
                     required(v.compression.as_ref(), "chunked values")?,
-                    EncodingPosition::MiniBlock,
+                    v.num_buffers,
+                    v.dictionary.is_some(),
                 )?;
                 if let Some(dictionary) = &v.dictionary {
-                    validate_compressive_encoding(dictionary, EncodingPosition::BufferBackedBlock)?;
+                    validate_compressive_encoding(
+                        dictionary.encoding()?,
+                        EncodingPosition::BufferBackedBlock,
+                    )?;
                 }
                 Ok(())
             }
@@ -319,14 +356,28 @@ fn validate_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
 }
 
 fn validate_zipped_values(values: &pb23::ZippedValues) -> Result<()> {
-    let is_variable = match required(values.addressing.as_ref(), "zipped addressing")? {
-        pb23::zipped_values::Addressing::BitsPerValue(_) => false,
-        pb23::zipped_values::Addressing::BitsPerOffset(_) => true,
+    let bits_per_row = match required(values.addressing.as_ref(), "zipped addressing")? {
+        pb23::zipped_values::Addressing::BitsPerValue(bits) => Some(*bits),
+        pb23::zipped_values::Addressing::BitsPerOffset(_) => None,
     };
-    validate_compressive_encoding(
+    validate_zipped_encoding(
         required(values.compression.as_ref(), "zipped values")?,
-        EncodingPosition::PerValue { is_variable },
+        bits_per_row,
     )
+}
+
+fn validate_zipped_encoding(
+    encoding: &metadata::CompressiveEncoding,
+    bits_per_row: Option<u32>,
+) -> Result<()> {
+    if let Some(bits) = bits_per_row {
+        let base = DefaultDecompressionStrategy::default();
+        PlanarDecompressionStrategy::new(&base)
+            .validate_fixed_zip_width(encoding, bits.into())
+            .map_err(|error| EncodingPosition::FixedPerValue.invalid_encoding(error))
+    } else {
+        validate_compressive_encoding(encoding, EncodingPosition::VariablePerValue)
+    }
 }
 
 pub fn decode_column(
@@ -348,7 +399,7 @@ pub fn decode_column(
                 column_index,
                 page_index,
                 page,
-                lance_encoding::decoder::PageEncoding::Planar(layout),
+                lance_encoding::decoder::PageEncoding::from(layout),
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -468,6 +519,60 @@ mod grammar_tests {
         }
     }
 
+    fn bitpacked_fsl() -> CompressiveEncoding {
+        EncodingUtils::fsl(2, false, EncodingUtils::out_of_line_bitpacking(32, 4))
+    }
+
+    #[test]
+    fn integer_bitpacking_requires_direct_chunked_values() {
+        let encoding = |bits_per_value| CompressiveEncoding {
+            compression: Some(Compression::IntegerBitpacking(pb23::IntegerBitpacking {
+                bits_per_value,
+            })),
+        };
+        let values = encoding(64);
+        validate_chunked_compression(&values, 1, false).unwrap();
+        for (buffers, dictionary) in [(0, false), (2, false), (1, true)] {
+            let error = validate_chunked_compression(&values, buffers, dictionary).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("one value buffer and no dictionary")
+            );
+        }
+        for bits in [0, 1, 128] {
+            let error = validate_chunked_compression(&encoding(bits), 1, false).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("invalid physical width"));
+        }
+        for position in [
+            EncodingPosition::OptionalPayloadBlock,
+            EncodingPosition::BufferBackedBlock,
+            EncodingPosition::FixedPerValue,
+            EncodingPosition::VariablePerValue,
+        ] {
+            let error = validate_compressive_encoding(&values, position).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(position.name()));
+        }
+        for (nested, expected) in [
+            (general(values.clone()), "requires direct chunked values"),
+            (
+                general(general(values.clone())),
+                "requires direct chunked values",
+            ),
+            (
+                EncodingUtils::fsl(2, false, values),
+                "Unsupported FSL mini-block leaf encoding: integer bitpacking",
+            ),
+        ] {
+            let error = validate_chunked_compression(&nested, 1, false).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
     // Expected support: optional-payload block, buffer-backed block, mini-block,
     // fixed per-value, variable per-value.
     #[rstest::rstest]
@@ -475,16 +580,19 @@ mod grammar_tests {
     #[case::constant(EncodingUtils::constant(Some(0_u32.to_le_bytes().to_vec().into())), [true, false, false, true, false])]
     #[case::variable(EncodingUtils::variable(flat(32), None), [false, true, true, false, true])]
     #[case::inline(EncodingUtils::inline_bitpacking(32, None), [true, true, true, false, false])]
-    #[case::out_of_line(EncodingUtils::out_of_line_bitpacking(32, flat(4)), [true, true, false, false, false])]
+    #[case::out_of_line(EncodingUtils::out_of_line_bitpacking(32, 4), [true, true, false, false, false])]
     #[case::fsst(EncodingUtils::fsst(EncodingUtils::variable(flat(32), None), vec![1]), [false, false, true, false, true])]
     #[case::dictionary(EncodingUtils::dictionary(flat(32), flat(32), 1), [true, false, false, false, false])]
     #[case::rle(EncodingUtils::rle(flat(32), flat(32)), [true, true, true, false, false])]
-    #[case::byte_stream_split(EncodingUtils::byte_stream_split(flat(32)), [false, false, true, false, false])]
+    #[case::byte_stream_split(EncodingUtils::byte_stream_split(32), [false, false, true, false, false])]
     #[case::alp(EncodingUtils::alp(32), [false, false, true, false, false])]
     #[case::pcodec(EncodingUtils::pcodec(flat(32)), [false, false, true, false, false])]
     #[case::general_flat(general(flat(32)), [true, true, true, false, false])]
     #[case::general_variable(general(EncodingUtils::variable(flat(32), None)), [false, true, true, false, true])]
     #[case::fixed_size_list(EncodingUtils::fsl(2, false, flat(32)), [false, true, true, true, false])]
+    #[case::fsl_rle(EncodingUtils::fsl(2, false, EncodingUtils::rle(flat(32), flat(16))), [false, false, true, false, false])]
+    #[case::fsl_bitpacking(bitpacked_fsl(), [false, false, true, true, false])]
+    #[case::general_fsl_bitpacking(general(bitpacked_fsl()), [false, false, false, false, true])]
     #[case::packed_struct(EncodingUtils::packed_struct(flat(32), vec![32]), [false, false, true, true, false])]
     #[case::variable_packed_struct(EncodingUtils::packed_struct_variable(vec![
         EncodingUtils::packed_struct_field_fixed(flat(32), 32),
@@ -492,6 +600,7 @@ mod grammar_tests {
     ]), [false, false, false, false, true])]
     #[case::range(EncodingUtils::range(32, 0, 1), [true, false, false, false, false])]
     #[case::monotonic_delta(EncodingUtils::delta(32, 0, flat(32)), [true, false, false, false, false])]
+    #[case::monotonic_delta_range(EncodingUtils::delta(32, 0, EncodingUtils::range(32, 0, 1)), [true, false, false, false, false])]
     #[case::axis_delta(axis_delta(), [false, false, false, true, false])]
     #[case::missing(CompressiveEncoding::default(), [false; 5])]
     fn codec_roots_match_decoder_contracts(
@@ -501,8 +610,8 @@ mod grammar_tests {
             EncodingPosition::OptionalPayloadBlock,
             EncodingPosition::BufferBackedBlock,
             EncodingPosition::MiniBlock,
-            EncodingPosition::PerValue { is_variable: false },
-            EncodingPosition::PerValue { is_variable: true }
+            EncodingPosition::FixedPerValue,
+            EncodingPosition::VariablePerValue
         )]
         position: EncodingPosition,
     ) {
@@ -510,8 +619,8 @@ mod grammar_tests {
             EncodingPosition::OptionalPayloadBlock => 0,
             EncodingPosition::BufferBackedBlock => 1,
             EncodingPosition::MiniBlock => 2,
-            EncodingPosition::PerValue { is_variable: false } => 3,
-            EncodingPosition::PerValue { is_variable: true } => 4,
+            EncodingPosition::FixedPerValue => 3,
+            EncodingPosition::VariablePerValue => 4,
         };
         let result = validate_compressive_encoding(&encoding, position);
         if supported[index] {
@@ -536,6 +645,20 @@ mod grammar_tests {
         }
         let encoding = EncodingUtils::inline_bitpacking(128, None);
         validate_compressive_encoding(&encoding, EncodingPosition::MiniBlock).unwrap();
+    }
+
+    #[rstest::rstest]
+    fn rejects_128_bit_out_of_line_fsl_leaf(
+        #[values(EncodingPosition::MiniBlock, EncodingPosition::FixedPerValue)]
+        position: EncodingPosition,
+    ) {
+        let encoding = EncodingUtils::fsl(2, false, EncodingUtils::out_of_line_bitpacking(128, 4));
+        let error = validate_compressive_encoding(&encoding, position).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("64-bit word, got 128"),
+            "{error}"
+        );
     }
 
     #[rstest::rstest]
@@ -578,6 +701,37 @@ mod grammar_tests {
         }
     }
 
+    #[test]
+    fn packed_repetition_index_rejects_non_u32_block() {
+        let layout = pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                    layers: vec![
+                        metadata::RepDefLayer::RepdefAllValidItem as i32,
+                        metadata::RepDefLayer::RepdefAllValidList as i32,
+                    ],
+                })),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Chunked(pb23::ChunkedValues {
+                    compression: Some(flat(32)),
+                    levels: Some(pb23::DenseChunkLevels {
+                        repetition: Some(flat(16)),
+                        repetition_index_depth: 1,
+                        repetition_index: Some(flat(64)),
+                        ..Default::default()
+                    }),
+                    num_buffers: 1,
+                    num_items: 1,
+                    ..Default::default()
+                })),
+            }),
+        };
+        let error = validate_planar_layout(&layout).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("64-bit values, expected 32"));
+    }
+
     #[rstest::rstest]
     #[case::fixed(false)]
     #[case::variable(true)]
@@ -609,9 +763,9 @@ mod grammar_tests {
         EncodingPosition::OptionalPayloadBlock,
         EncodingUtils::dictionary(EncodingUtils::rle(flat(32), flat(32)), flat(32), 1)
     )]
-    #[case::bitpacking_of_rle(
+    #[case::invalid_packed_width(
         EncodingPosition::BufferBackedBlock,
-        EncodingUtils::out_of_line_bitpacking(32, EncodingUtils::rle(flat(32), flat(16)))
+        EncodingUtils::out_of_line_bitpacking(32, 33)
     )]
     #[case::buffer_range(
         EncodingPosition::BufferBackedBlock,
@@ -621,27 +775,41 @@ mod grammar_tests {
         EncodingPosition::BufferBackedBlock,
         general(EncodingUtils::delta(32, 0, flat(32)))
     )]
-    #[case::miniblock_fsst(EncodingPosition::MiniBlock, EncodingUtils::fsst(flat(32), vec![1]))]
-    #[case::miniblock_split(
-        EncodingPosition::MiniBlock,
-        EncodingUtils::byte_stream_split(EncodingUtils::rle(flat(32), flat(16)))
+    #[case::buffer_fsl_range(
+        EncodingPosition::BufferBackedBlock,
+        EncodingUtils::fsl(1, false, EncodingUtils::range(32, 0, 1))
     )]
+    #[case::miniblock_fsst(EncodingPosition::MiniBlock, EncodingUtils::fsst(flat(32), vec![1]))]
+    #[case::miniblock_split(EncodingPosition::MiniBlock, EncodingUtils::byte_stream_split(16))]
     #[case::miniblock_rle(
         EncodingPosition::MiniBlock,
         EncodingUtils::rle(EncodingUtils::inline_bitpacking(32, None), flat(16))
     )]
-    #[case::miniblock_fsl(
+    #[case::miniblock_fsl_invalid_rle_width(
         EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::rle(flat(32), flat(64)))
+    )]
+    #[case::miniblock_wrapped_fsl(
+        EncodingPosition::MiniBlock,
+        general(general(EncodingUtils::fsl(2, false, flat(32))))
+    )]
+    #[case::per_value_fsl(
+        EncodingPosition::FixedPerValue,
         EncodingUtils::fsl(2, false, EncodingUtils::rle(flat(32), flat(16)))
     )]
-    #[case::per_value_fsl(EncodingPosition::PerValue { is_variable: false }, EncodingUtils::fsl(2, false, EncodingUtils::rle(flat(32), flat(16))))]
-    #[case::per_value_offsets(EncodingPosition::PerValue { is_variable: true }, EncodingUtils::variable(EncodingUtils::rle(flat(32), flat(16)), None))]
-    #[case::per_value_fsst(EncodingPosition::PerValue { is_variable: true }, EncodingUtils::fsst(flat(32), vec![1]))]
-    #[case::per_value_general(EncodingPosition::PerValue { is_variable: true }, general(EncodingUtils::rle(flat(32), flat(16))))]
-    #[case::packed_fixed_field(EncodingPosition::PerValue { is_variable: true }, EncodingUtils::packed_struct_variable(vec![
+    #[case::per_value_offsets(
+        EncodingPosition::VariablePerValue,
+        EncodingUtils::variable(EncodingUtils::rle(flat(32), flat(16)), None)
+    )]
+    #[case::per_value_fsst(EncodingPosition::VariablePerValue, EncodingUtils::fsst(flat(32), vec![1]))]
+    #[case::per_value_general(
+        EncodingPosition::VariablePerValue,
+        general(EncodingUtils::rle(flat(32), flat(16)))
+    )]
+    #[case::packed_fixed_field(EncodingPosition::VariablePerValue, EncodingUtils::packed_struct_variable(vec![
         EncodingUtils::packed_struct_field_fixed(EncodingUtils::variable(flat(32), None), 32),
     ]))]
-    #[case::packed_variable_field(EncodingPosition::PerValue { is_variable: true }, EncodingUtils::packed_struct_variable(vec![
+    #[case::packed_variable_field(EncodingPosition::VariablePerValue, EncodingUtils::packed_struct_variable(vec![
         EncodingUtils::packed_struct_field_variable(flat(32), 32),
     ]))]
     fn rejects_invalid_codec_nesting(

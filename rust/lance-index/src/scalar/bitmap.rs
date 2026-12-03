@@ -2,13 +2,14 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::scalar::RowAddrTranslatorRef;
+use crate::scalar::in_list_bytes::{BorrowedBytes, dictionary_value_at};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_addrs_tree_map_async};
 use std::{
     any::Any,
-    borrow::Cow,
-    cmp::Reverse,
+    borrow::{Borrow, Cow},
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, BinaryHeap, HashMap},
     fmt::Debug,
     ops::Bound,
@@ -17,6 +18,8 @@ use std::{
 };
 
 use arrow::array::BinaryBuilder;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, UInt64Array, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -168,6 +171,98 @@ impl LazyIndexReader {
         }
         Ok(reader.as_ref().unwrap().clone())
     }
+}
+
+// BTreeMap requires its stored keys and its lookup keys to share an Ord
+// implementation through Borrow. Expose the byte contents of either key
+// without making a temporary owned ScalarValue for each query string.
+#[derive(Clone, Copy)]
+enum BitmapKeyRef<'a> {
+    Bytes(BorrowedBytes<'a>),
+    Scalar(&'a ScalarValue),
+}
+
+trait BitmapLookupKey {
+    fn as_key(&self) -> BitmapKeyRef<'_>;
+}
+
+impl BitmapLookupKey for OrderableScalarValue {
+    fn as_key(&self) -> BitmapKeyRef<'_> {
+        let mut value = &self.0;
+        while let ScalarValue::Dictionary(_, inner) = value {
+            value = inner;
+        }
+        if let Some(bytes) = BorrowedBytes::from_scalar(value) {
+            BitmapKeyRef::Bytes(bytes)
+        } else {
+            BitmapKeyRef::Scalar(value)
+        }
+    }
+}
+
+impl BitmapLookupKey for BitmapKeyRef<'_> {
+    fn as_key(&self) -> BitmapKeyRef<'_> {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn BitmapLookupKey + 'a> for OrderableScalarValue {
+    fn borrow(&self) -> &(dyn BitmapLookupKey + 'a) {
+        self
+    }
+}
+
+impl Ord for dyn BitmapLookupKey + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.as_key(), other.as_key()) {
+            (BitmapKeyRef::Bytes(a), BitmapKeyRef::Bytes(b)) => a.cmp(&b),
+            (BitmapKeyRef::Scalar(a), BitmapKeyRef::Scalar(b)) => {
+                OrderableScalarValue::cmp_values(a, b)
+            }
+            // A bitmap stores one key type. On a byte-valued index the
+            // only scalar comparable to the bytes would be a NULL.
+            (BitmapKeyRef::Scalar(_), BitmapKeyRef::Bytes(_)) => Ordering::Less,
+            (BitmapKeyRef::Bytes(_), BitmapKeyRef::Scalar(_)) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for dyn BitmapLookupKey + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for dyn BitmapLookupKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for dyn BitmapLookupKey + '_ {}
+
+fn in_list_offset(
+    index_map: &BTreeMap<OrderableScalarValue, usize>,
+    values: &dyn Array,
+    row: usize,
+) -> Result<Option<usize>> {
+    let Some((leaf, row)) = dictionary_value_at(values, row) else {
+        return Ok(None);
+    };
+    let offset = if let Some(bytes) = BorrowedBytes::from_array(leaf, row) {
+        index_map.get(&BitmapKeyRef::Bytes(bytes) as &dyn BitmapLookupKey)
+    } else {
+        let value = ScalarValue::try_from_array(leaf, row)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        if matches!(values.data_type(), DataType::Dictionary(_, _)) {
+            index_map.get(&BitmapKeyRef::Scalar(&value) as &dyn BitmapLookupKey)
+        } else {
+            index_map.get(&OrderableScalarValue(value))
+        }
+    };
+    Ok(offset.copied())
 }
 
 /// A scalar index that stores a bitmap for each possible value
@@ -749,6 +844,14 @@ impl BitmapIndex {
             Some(loc) => *loc,
             None => return Ok(Arc::new(RowAddrTreeMap::default())),
         };
+        self.load_bitmap_at(row_offset, metrics).await
+    }
+
+    async fn load_bitmap_at(
+        &self,
+        row_offset: usize,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Arc<RowAddrTreeMap>> {
         let cache_key = BitmapKey::try_new(row_offset)?;
 
         // Concurrent misses on one value share a single load, and the caller
@@ -972,14 +1075,27 @@ struct BitmapTrainingRequest {
 }
 
 impl BitmapTrainingRequest {
-    fn new(parameters: BitmapParameters) -> Self {
+    fn new(parameters: BitmapParameters, value_type: &DataType) -> Self {
         Self {
             parameters,
-            // Bitmap indexes store physical row addresses rather than row
-            // ids, so an FRI can repair them after a rewrite.
-            criteria: TrainingCriteria::new(TrainingOrdering::Values).with_row_addr(),
+            criteria: bitmap_training_criteria(value_type),
         }
     }
+}
+
+/// Bitmap indexes store physical row addresses rather than row ids, so an FRI
+/// can repair them after a rewrite.
+///
+/// Boolean input is grouped in memory instead of sorted: DataFusion merges
+/// boolean sort keys through row-format cursors whose memory is not spillable,
+/// so a large boolean sort can exhaust the pool instead of spilling.
+fn bitmap_training_criteria(value_type: &DataType) -> TrainingCriteria {
+    let ordering = if value_type == &DataType::Boolean {
+        TrainingOrdering::None
+    } else {
+        TrainingOrdering::Values
+    };
+    TrainingCriteria::new(ordering).with_row_addr()
 }
 
 impl TrainingRequest for BitmapTrainingRequest {
@@ -1199,30 +1315,13 @@ impl ScalarIndex for BitmapIndex {
             SargableQuery::IsIn(values) => {
                 metrics.record_comparisons(values.len());
 
-                // Collect keys that exist in the index, tracking if we need nulls
-                let mut has_null = false;
-                let keys: Vec<_> = values
-                    .iter()
-                    .filter_map(|val| {
-                        if val.is_null() {
-                            has_null = true;
-                            None
-                        } else {
-                            let key = OrderableScalarValue(val.clone());
-                            if self.index_map.contains_key(&key) {
-                                Some(key)
-                            } else {
-                                None
-                            }
-                        }
-                    })
-                    .collect();
-
-                // Load bitmaps in parallel
-                let mut bitmaps: Vec<_> = stream::iter(
-                    keys.into_iter()
-                        .map(|key| async move { self.load_bitmap(&key, Some(metrics)).await }),
-                )
+                let has_null = values.logical_null_count() > 0;
+                let row_offsets = (0..values.len()).filter_map(|row| {
+                    in_list_offset(&self.index_map, values.as_ref(), row).transpose()
+                });
+                let mut bitmaps: Vec<_> = stream::iter(row_offsets.map(|offset| async move {
+                    self.load_bitmap_at(offset?, Some(metrics)).await
+                }))
                 .buffer_unordered(get_num_compute_intensive_cpus())
                 .try_collect()
                 .await?;
@@ -1386,9 +1485,7 @@ impl ScalarIndex for BitmapIndex {
     }
 
     fn update_criteria(&self) -> UpdateCriteria {
-        UpdateCriteria::only_new_data(
-            TrainingCriteria::new(TrainingOrdering::Values).with_row_addr(),
-        )
+        UpdateCriteria::only_new_data(bitmap_training_criteria(&self.value_type))
     }
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
@@ -1588,7 +1685,7 @@ fn extract_bitmap_shard_id(filename: &str) -> Result<u64> {
     })
 }
 
-fn deserialize_bitmap(bitmap_bytes: &[u8], file_name: &str) -> Result<RowAddrTreeMap> {
+pub(super) fn deserialize_bitmap(bitmap_bytes: &[u8], file_name: &str) -> Result<RowAddrTreeMap> {
     RowAddrTreeMap::deserialize_from(bitmap_bytes).map_err(|error| {
         Error::corrupt_file(
             Path::from(file_name),
@@ -2255,7 +2352,9 @@ fn check_run_order(
 ///
 /// Input must be sorted ascending by value, with nulls in a single run that may
 /// lead or trail; see [`check_run_order`] for what is rejected. This function's
-/// transient aggregation state is one key's bitmap at a time. `old_segments`
+/// transient aggregation state is one key's bitmap at a time. Boolean input is
+/// the exception: it may be unordered, and is grouped into at most three
+/// bitmaps, all resident at once, before anything is written. `old_segments`
 /// are merge-joined in through [`OldSegments`], loading each old bitmap on
 /// demand; their already-loaded `index_map`s remain resident separately,
 /// outside that state.
@@ -2269,12 +2368,52 @@ pub(crate) async fn build_index_map(
 
     let mut old = OldSegments::new(old_segments).await?;
 
-    // Current value being accumulated from the new data stream.
-    let mut current_key: Option<ScalarValue> = None;
-    let mut current_bitmap = RowAddrTreeMap::default();
     // Track whether we emitted a null bitmap (old index stores nulls
     // separately in null_map, not in index_map).
     let mut emitted_null = false;
+
+    if value_type == DataType::Boolean {
+        for (key, mut bitmap) in group_boolean_runs(&mut data_source, id_column).await? {
+            BitmapIndexPlugin::finish_run(key, &mut bitmap, &mut old, &mut emitted_null, writer)
+                .await?;
+        }
+    } else {
+        emit_sorted_runs(
+            &mut data_source,
+            id_column,
+            &mut old,
+            &mut emitted_null,
+            writer,
+        )
+        .await?;
+    }
+
+    // Emit any remaining old-only entries.
+    while let Some((key, bitmap)) = old.take_smallest_if(|_| true).await? {
+        writer.emit(key, &bitmap).await?;
+    }
+
+    // Emit old null bitmap if we didn't already merge it with new nulls.
+    if !emitted_null && let Some(null_bitmap) = old.take_null_bitmap() {
+        let null_key = new_null_array(&value_type, 1);
+        let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
+        writer.emit(null_key, &null_bitmap).await?;
+    }
+
+    Ok(())
+}
+
+/// Emit the runs of value-sorted new data, merging each with `old`.
+async fn emit_sorted_runs(
+    data_source: &mut SendableRecordBatchStream,
+    id_column: &str,
+    old: &mut OldSegments<'_>,
+    emitted_null: &mut bool,
+    writer: &mut BitmapBatchWriter,
+) -> Result<()> {
+    // Current value being accumulated from the new data stream.
+    let mut current_key: Option<ScalarValue> = None;
+    let mut current_bitmap = RowAddrTreeMap::default();
     // The most recent non-null key, kept across a null run so the ordering check
     // still sees the whole non-null sequence.
     let mut last_non_null_key: Option<ScalarValue> = None;
@@ -2296,13 +2435,13 @@ pub(crate) async fn build_index_map(
                 _ => {
                     // Value changed — flush the previous run.
                     if let Some(prev_key) = current_key.take() {
-                        check_run_order(last_non_null_key.as_ref(), &key, emitted_null)?;
+                        check_run_order(last_non_null_key.as_ref(), &key, *emitted_null)?;
                         let mut prev_bitmap = std::mem::take(&mut current_bitmap);
                         BitmapIndexPlugin::finish_run(
                             prev_key,
                             &mut prev_bitmap,
-                            &mut old,
-                            &mut emitted_null,
+                            old,
+                            emitted_null,
                             writer,
                         )
                         .await?;
@@ -2321,29 +2460,53 @@ pub(crate) async fn build_index_map(
     // Flush the last accumulated run from new data.
     if let Some(last_key) = current_key.take() {
         let mut last_bitmap = std::mem::take(&mut current_bitmap);
-        BitmapIndexPlugin::finish_run(
-            last_key,
-            &mut last_bitmap,
-            &mut old,
-            &mut emitted_null,
-            writer,
-        )
-        .await?;
+        BitmapIndexPlugin::finish_run(last_key, &mut last_bitmap, old, emitted_null, writer)
+            .await?;
     }
-
-    // Emit any remaining old-only entries.
-    while let Some((key, bitmap)) = old.take_smallest_if(|_| true).await? {
-        writer.emit(key, &bitmap).await?;
-    }
-
-    // Emit old null bitmap if we didn't already merge it with new nulls.
-    if !emitted_null && let Some(null_bitmap) = old.take_null_bitmap() {
-        let null_key = new_null_array(&value_type, 1);
-        let null_key = ScalarValue::try_from_array(null_key.as_ref(), 0)?;
-        writer.emit(null_key, &null_bitmap).await?;
-    }
-
     Ok(())
+}
+
+/// Drains `data_source` into one row set per boolean key, in index order
+/// (null, false, true); input order does not matter.
+async fn group_boolean_runs(
+    data_source: &mut SendableRecordBatchStream,
+    id_column: &str,
+) -> Result<Vec<(ScalarValue, RowAddrTreeMap)>> {
+    let mut groups: [RowAddrTreeMap; 3] = Default::default();
+    while let Some(batch) = data_source.try_next().await? {
+        let values = batch.column_by_name(VALUE_COLUMN_NAME).expect_ok()?;
+        let values = values.as_boolean_opt().ok_or_else(|| {
+            Error::internal(format!(
+                "bitmap index: expected boolean values, got {}",
+                values.data_type()
+            ))
+        })?;
+        let row_ids = batch.column_by_name(id_column).expect_ok()?;
+        let row_ids = row_ids.as_primitive_opt::<UInt64Type>().ok_or_else(|| {
+            Error::internal(format!(
+                "bitmap index: expected UInt64 {id_column}, got {}",
+                row_ids.data_type()
+            ))
+        })?;
+        for (value, row_id) in values.iter().zip(row_ids.values()) {
+            let slot = match value {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            };
+            groups[slot].insert(*row_id);
+        }
+    }
+    let keys = [
+        ScalarValue::Boolean(None),
+        ScalarValue::Boolean(Some(false)),
+        ScalarValue::Boolean(Some(true)),
+    ];
+    Ok(keys
+        .into_iter()
+        .zip(groups)
+        .filter(|(_, bitmap)| !bitmap.is_empty())
+        .collect())
 }
 
 /// Apply `mapping` to every row address in `index` without materializing every
@@ -2794,7 +2957,10 @@ impl BasicTrainer for BitmapIndexPlugin {
         } else {
             serde_json::from_str::<BitmapParameters>(params)?
         };
-        Ok(Box::new(BitmapTrainingRequest::new(params)))
+        Ok(Box::new(BitmapTrainingRequest::new(
+            params,
+            field.data_type(),
+        )))
     }
 
     async fn train_index(
@@ -3132,6 +3298,57 @@ mod tests {
     use rand::{Rng, SeedableRng, rngs::SmallRng};
     use rstest::rstest;
 
+    #[rstest]
+    #[case::utf8_view(ScalarValue::Utf8(Some("é".into())), ScalarValue::Utf8View(Some("é".into())))]
+    #[case::large_binary(ScalarValue::Binary(Some(vec![0, 255])), ScalarValue::LargeBinary(Some(vec![0, 255])))]
+    #[case::fixed_size_binary(ScalarValue::FixedSizeBinary(2, Some(vec![0, 255])), ScalarValue::FixedSizeBinary(2, Some(vec![0, 255])))]
+    #[case::dictionary(
+        ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::from("dictionary value"))
+        ),
+        ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::from("dictionary value"))
+        )
+    )]
+    fn borrowed_in_list_key_matches_stored_key(
+        #[case] stored: ScalarValue,
+        #[case] probe: ScalarValue,
+    ) {
+        let index_map = BTreeMap::from([(OrderableScalarValue(stored), 7_usize)]);
+        let array = probe.to_array_of_size(2).unwrap().slice(1, 1);
+        assert_eq!(
+            in_list_offset(&index_map, array.as_ref(), 0).unwrap(),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn numeric_dictionary_in_list_uses_dictionary_values() {
+        let index_map = [-7_i64, 11, 42]
+            .into_iter()
+            .enumerate()
+            .map(|(offset, v)| {
+                let key = ScalarValue::Dictionary(Box::new(DataType::Int8), Box::new(v.into()));
+                (OrderableScalarValue(key), offset)
+            })
+            .collect();
+        let keys = Int32Array::from(vec![Some(2), Some(3), Some(0), None, Some(1)]);
+        let values = arrow_array::Int64Array::from(vec![Some(-7), None, Some(42), Some(9)]);
+        let probes = arrow_array::DictionaryArray::<arrow_array::types::Int32Type>::try_new(
+            keys,
+            Arc::new(values),
+        )
+        .unwrap();
+
+        let offsets = (0..probes.len())
+            .map(|row| in_list_offset(&index_map, &probes, row))
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(offsets, vec![Some(2), None, Some(0), None, None]);
+    }
+
     /// `calculate_included_frags` reports that coverage cannot be rebuilt from
     /// the index files rather than panicking (it was `unimplemented!()`): the
     /// index keys its rows by row id, which does not identify a fragment once
@@ -3434,10 +3651,9 @@ mod tests {
         }
 
         // Test 4: IsIn query
-        let query = SargableQuery::IsIn(vec![
-            ScalarValue::Utf8(Some("red".to_string())),
-            ScalarValue::Utf8(Some("yellow".to_string())),
-        ]);
+        let query = SargableQuery::IsIn(Arc::new(arrow_array::StringArray::from(vec![
+            "red", "yellow",
+        ])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
         let expected_in_rows = vec![0u64, 3, 4, 6, 9, 10, 11, 14];
@@ -3708,10 +3924,9 @@ mod tests {
 
         // IsIn covering only absent values also stays at 0/0.
         let metrics = LocalMetricsCollector::default();
-        let query = SargableQuery::IsIn(vec![
-            ScalarValue::Utf8(Some("purple".to_string())),
-            ScalarValue::Utf8(Some("teal".to_string())),
-        ]);
+        let query = SargableQuery::IsIn(Arc::new(arrow_array::StringArray::from(vec![
+            "purple", "teal",
+        ])));
         let result = index.search(&query, &metrics).await.unwrap();
         if let SearchResult::Exact(row_ids) = result {
             assert!(row_ids.true_rows().is_empty());
@@ -4961,6 +5176,145 @@ mod tests {
             None => SargableQuery::IsNull(),
         };
         search_addrs_for(index, query).await
+    }
+
+    /// Boolean columns are trained and updated from unordered input; others stay value-sorted.
+    #[tokio::test]
+    async fn test_bitmap_boolean_training_order() {
+        let ordering = |data_type| {
+            BitmapIndexPlugin
+                .new_training_request("", &Field::new("v", data_type, true))
+                .unwrap()
+                .criteria()
+                .ordering
+        };
+        assert_eq!(ordering(DataType::Boolean), TrainingOrdering::None);
+        assert_eq!(ordering(DataType::Utf8), TrainingOrdering::Values);
+
+        let (_bool_dir, bool_index) =
+            train_bitmap_segment_from(bool_value_row_addr_stream(&[(Some(true), addr(0, 0))]))
+                .await;
+        assert_eq!(
+            bool_index.update_criteria().data_criteria.ordering,
+            TrainingOrdering::None
+        );
+        let (_utf8_dir, utf8_index) = train_bitmap_segment(&[(Some("a"), addr(0, 0))]).await;
+        assert_eq!(
+            utf8_index.update_criteria().data_criteria.ordering,
+            TrainingOrdering::Values
+        );
+    }
+
+    type BoolRows = Vec<(Option<bool>, u64)>;
+
+    /// Boolean training data arrives unsorted and across batches, for a fresh
+    /// build (`old`) and an update of that build with `new`.
+    #[rstest]
+    #[case::mixed(
+        vec![
+            vec![(Some(true), addr(0, 0)), (None, addr(0, 1))],
+            vec![(Some(false), addr(0, 2)), (Some(true), addr(0, 3))],
+        ],
+        vec![
+            vec![(Some(false), addr(1, 0)), (None, addr(1, 1))],
+            vec![(Some(true), addr(1, 2)), (Some(false), addr(1, 3))],
+        ],
+    )]
+    #[case::all_nulls(
+        vec![vec![(None, addr(0, 0))], vec![(None, addr(0, 1))]],
+        vec![vec![(None, addr(1, 0))]],
+    )]
+    #[case::only_true(
+        vec![vec![(Some(true), addr(0, 0)), (Some(true), addr(0, 1))]],
+        vec![vec![(Some(true), addr(1, 0))]],
+    )]
+    #[case::only_false(
+        vec![vec![(Some(false), addr(0, 0))]],
+        vec![vec![(Some(false), addr(1, 0)), (Some(false), addr(1, 1))]],
+    )]
+    #[case::nulls_and_true(
+        vec![vec![(Some(true), addr(0, 0)), (None, addr(0, 1))]],
+        vec![vec![(None, addr(1, 0)), (Some(true), addr(1, 1))]],
+    )]
+    #[case::empty(vec![], vec![])]
+    #[case::empty_new(
+        vec![vec![(Some(false), addr(0, 0)), (None, addr(0, 1)), (Some(true), addr(0, 2))]],
+        vec![],
+    )]
+    #[case::old_only_false_and_nulls(
+        vec![vec![(Some(false), addr(0, 0)), (None, addr(0, 1))], vec![(Some(true), addr(0, 2))]],
+        vec![vec![(Some(true), addr(1, 0))]],
+    )]
+    #[case::old_only_true_and_nulls(
+        vec![vec![(Some(true), addr(0, 0)), (None, addr(0, 1))], vec![(Some(false), addr(0, 2))]],
+        vec![vec![(Some(false), addr(1, 0))]],
+    )]
+    #[tokio::test]
+    async fn test_bitmap_boolean_unsorted_input(
+        #[case] old_batches: Vec<BoolRows>,
+        #[case] new_batches: Vec<BoolRows>,
+    ) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Boolean, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let unsorted = |batches: &[BoolRows]| -> SendableRecordBatchStream {
+            let batches = batches
+                .iter()
+                .map(|rows| {
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![
+                            Arc::new(BooleanArray::from_iter(
+                                rows.iter().map(|(value, _)| *value),
+                            )),
+                            Arc::new(UInt64Array::from_iter_values(
+                                rows.iter().map(|(_, addr)| *addr),
+                            )),
+                        ],
+                    )
+                })
+                .collect::<Vec<_>>();
+            Box::pin(RecordBatchStreamAdapter::new(
+                schema.clone(),
+                stream::iter(batches.into_iter().map(|batch| batch.map_err(Into::into))),
+            ))
+        };
+        let expected = |batches: &[&[BoolRows]], key: Option<bool>| {
+            let mut addrs = batches
+                .iter()
+                .flat_map(|side| side.iter().flatten())
+                .filter(|(value, _)| *value == key)
+                .map(|(_, addr)| *addr)
+                .collect::<Vec<_>>();
+            addrs.sort_unstable();
+            addrs
+        };
+        let keys = [None, Some(false), Some(true)];
+
+        let (_old_dir, old) = train_bitmap_segment_from(unsorted(&old_batches)).await;
+        for key in keys {
+            assert_eq!(
+                search_bool_addrs(&old, key).await,
+                expected(&[&old_batches], key),
+                "fresh build, key {key:?}"
+            );
+        }
+
+        let (_dest_dir, dest_store) = test_util::index_store();
+        old.update(unsorted(&new_batches), dest_store.as_ref(), None)
+            .await
+            .unwrap();
+        let updated = BitmapIndex::load(dest_store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        for key in keys {
+            assert_eq!(
+                search_bool_addrs(&updated, key).await,
+                expected(&[&old_batches, &new_batches], key),
+                "update, key {key:?}"
+            );
+        }
     }
 
     /// A 4-way segment merge: three contributing segments plus one whose filter

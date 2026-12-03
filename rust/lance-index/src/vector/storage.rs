@@ -23,7 +23,7 @@ use crate::vector::bq::transform::ERROR_FACTORS_COLUMN;
 use crate::vector::quantizer::QuantizerStorage;
 use arrow::compute::concat_batches;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt8Array, UInt64Array,
     cast::AsArray,
     types::{UInt8Type, UInt64Type},
 };
@@ -36,7 +36,10 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, ROW_ID, Result};
-use lance_encoding::decoder::FilterExpression;
+use lance_encoding::decoder::{FilterExpression, PageEncoding};
+use lance_encoding::format::metadata::{
+    CompressiveEncoding, RepDefLayer, compressive_encoding::Compression, page_layout::Layout,
+};
 use lance_file::reader::{FileReader, ReaderProjection};
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_row_ids_async, remap_row_ids_preserving_layout_async,
@@ -1573,6 +1576,9 @@ pub struct IvfQuantizationStorage<Q: Quantization> {
     /// every plane's projection of the file and a
     /// native partition's; see [`Self::plane_schema`].
     attach_schemas: AttachSchemas,
+    /// Missing ex-plane bytes per row when file metadata proves that whole
+    /// plane reads (including cache hits) use exact, non-null buffers.
+    exact_rabit_ex_row_bytes: OnceLock<Option<usize>>,
 }
 
 impl<Q: Quantization> DeepSizeOf for IvfQuantizationStorage<Q> {
@@ -1583,7 +1589,151 @@ impl<Q: Quantization> DeepSizeOf for IvfQuantizationStorage<Q> {
     }
 }
 
+fn fixed_width_page_has_no_nulls(encoding: &PageEncoding) -> bool {
+    let PageEncoding::Structural(encoding) = encoding else {
+        return false;
+    };
+    let (layers, values_have_no_nulls) = match encoding.layout.as_ref() {
+        Some(Layout::MiniBlockLayout(layout)) if layout.dictionary.is_none() => (
+            &layout.layers,
+            layout
+                .value_compression
+                .as_ref()
+                .is_some_and(fixed_width_values_have_no_nulls),
+        ),
+        Some(Layout::FullZipLayout(layout)) => (
+            &layout.layers,
+            layout
+                .value_compression
+                .as_ref()
+                .is_some_and(fixed_width_values_have_no_nulls),
+        ),
+        Some(Layout::ConstantLayout(layout)) if layout.inline_value.is_some() => {
+            (&layout.layers, true)
+        }
+        _ => return false,
+    };
+    !layers.is_empty()
+        && layers.iter().all(|&layer| {
+            layer == RepDefLayer::RepdefAllValidItem as i32
+                || layer == RepDefLayer::RepdefAllValidList as i32
+        })
+        && values_have_no_nulls
+}
+
+fn fixed_width_values_have_no_nulls(encoding: &CompressiveEncoding) -> bool {
+    match encoding.compression.as_ref() {
+        // Structural fixed-size-list value encodings can keep child validity
+        // in the values themselves, outside the page's definition levels.
+        Some(Compression::FixedSizeList(list)) => {
+            !list.has_validity
+                && list
+                    .values
+                    .as_deref()
+                    .is_some_and(fixed_width_values_have_no_nulls)
+        }
+        Some(Compression::Constant(value)) => value.value.is_some(),
+        Some(Compression::General(compressed)) => compressed
+            .values
+            .as_deref()
+            .is_some_and(fixed_width_values_have_no_nulls),
+        Some(
+            Compression::Flat(_)
+            | Compression::ByteStreamSplit(_)
+            | Compression::OutOfLineBitpacking(_)
+            | Compression::InlineBitpacking(_)
+            | Compression::Range(_)
+            | Compression::Pcodec(_)
+            | Compression::Alp(_),
+        ) => true,
+        _ => false,
+    }
+}
+
 impl IvfQuantizationStorage<RabitQuantizer> {
+    /// Extra bytes charged by the eager flat RaBitQ partition over its sign
+    /// view. Without a proof, shared-heap scheduling must load the whole
+    /// partition to preserve the partition grouping and cutoff tie order.
+    #[doc(hidden)]
+    pub fn fast_sign_eager_extra_bytes(&self, part_id: usize) -> Option<usize> {
+        if cfg!(target_endian = "big")
+            || self.frag_reuse_index.is_some()
+            || self.batch_remapper.is_some()
+        {
+            // Remapping can rebuild the eager batch even when the sign rows survive.
+            return None;
+        }
+        if self.resident_columns_enabled() {
+            if self.entry_columns() != EntryColumns::Codes
+                || self.resident_attach() != ResidentAttach::Share
+            {
+                return None;
+            }
+            // The index normally loads this store on open. Inspect only its
+            // existing buffers; a scheduling decision must not initiate I/O.
+            let store = self.resident_columns.loaded_store()?;
+            let rows = self.ivf.row_range(part_id);
+            for factor in &plane_columns(1)[1..] {
+                if !store.column(factor)?.can_share_f32_rows(rows.clone()) {
+                    return None;
+                }
+            }
+        }
+        (*self.exact_rabit_ex_row_bytes.get_or_init(|| {
+            let file = self.reader.metadata();
+            let schema = self.reader.schema();
+            // Index schemas may declare nullable fields even when all encoded
+            // pages are valid. Only those pages are normalized by exact reads
+            // without retaining validity or padded decoder buffers.
+            for plane in [0, 1] {
+                let projection = lance_file::versions::reader_projection_from_column_names(
+                    file.version(),
+                    schema,
+                    plane_columns(plane),
+                )
+                .ok()?;
+                for column in projection.column_indices {
+                    if !file
+                        .column_infos
+                        .get(column as usize)?
+                        .page_infos
+                        .iter()
+                        .all(|page| fixed_width_page_has_no_nulls(&page.encoding))
+                    {
+                        return None;
+                    }
+                }
+            }
+            // The current blocked ex array aliases its original batch column,
+            // and gated storage builds no second packed copy. The ex cache
+            // codec allocates each value buffer at its exact length too.
+            let mut columns = plane_columns(1).iter().map(|name| schema.field(name));
+            let code = columns.next()??.data_type();
+            let arrow_schema::DataType::FixedSizeList(item, width) = code else {
+                return None;
+            };
+            if item.data_type() != &arrow_schema::DataType::UInt8
+                || usize::try_from(width).ok()?
+                    != blocked_ex_code_bytes(
+                        self.metadata.rotated_dim(),
+                        self.metadata.num_bits.checked_sub(1)?,
+                    )
+                || !columns.all(|field| {
+                    field.is_some_and(|field| field.data_type() == arrow_schema::DataType::Float32)
+                })
+            {
+                return None;
+            }
+            (width as usize).checked_add(EX_PLANE_FACTOR_BYTES)
+        }))?
+        .checked_mul(self.partition_size(part_id))
+        // RecordBatch's DeepSizeOf charges each top-level Arc<dyn Array>
+        // for the array object itself as well as its value buffers.
+        .and_then(|buffers| {
+            buffers.checked_add(size_of::<FixedSizeListArray>() + 2 * size_of::<Float32Array>())
+        })
+    }
+
     /// Load a Fast sign view only if physical and compacted offsets agree.
     pub async fn load_fast_sign_stage(
         &self,
@@ -1702,6 +1852,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             entry_columns: EntryColumns::default(),
             resident_attach: ResidentAttach::default(),
             attach_schemas: AttachSchemas::default(),
+            exact_rabit_ex_row_bytes: OnceLock::new(),
         })
     }
 
@@ -1758,6 +1909,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             entry_columns: EntryColumns::default(),
             resident_attach: ResidentAttach::default(),
             attach_schemas: AttachSchemas::default(),
+            exact_rabit_ex_row_bytes: OnceLock::new(),
         }
     }
 
@@ -1935,6 +2087,69 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
 
     pub fn num_rows(&self) -> u64 {
         self.reader.num_rows()
+    }
+
+    /// Read the row-ID column in bounded batches, applying query-time fragment
+    /// reuse translation. Unmapped rows are represented by null IDs.
+    pub async fn row_id_batches(&self) -> Result<stream::BoxStream<'static, Result<UInt64Array>>> {
+        let mut end = 0u64;
+        for (partition, (&offset, &length)) in
+            self.ivf.offsets.iter().zip(&self.ivf.lengths).enumerate()
+        {
+            if offset as u64 != end
+                || u64::from(length) > self.reader.num_rows().saturating_sub(end)
+            {
+                return Err(Error::index(format!(
+                    "IVF partition {partition} starts at {offset} with {length} rows, expected start {end} within {} storage rows",
+                    self.reader.num_rows()
+                )));
+            }
+            end += u64::from(length);
+        }
+        if end != self.reader.num_rows() {
+            return Err(Error::index(format!(
+                "IVF partitions cover {end} of {} storage rows",
+                self.reader.num_rows()
+            )));
+        }
+        let (projection, _) = self.read_projection(&[ROW_ID])?;
+        let batches = self
+            .reader
+            .read_stream_projected(
+                ReadBatchParams::RangeFull,
+                8192,
+                1,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await?;
+        let batch_remapper = self.batch_remapper.clone();
+        let legacy_remapper = self.frag_reuse_index.clone();
+        Ok(batches
+            .and_then(move |batch| {
+                let batch_remapper = batch_remapper.clone();
+                let legacy_remapper = legacy_remapper.clone();
+                async move {
+                    let ids = batch
+                        .column_by_name(ROW_ID)
+                        .and_then(|ids| ids.as_primitive_opt::<UInt64Type>())
+                        .filter(|ids| ids.null_count() == 0)
+                        .ok_or_else(|| {
+                            Error::index("IVF storage requires non-null uint64 row IDs")
+                        })?;
+                    if let Some(remapper) = batch_remapper {
+                        let ids = remap_row_ids_async(remapper.as_ref(), ids.values()).await?;
+                        Ok(UInt64Array::from_iter(ids))
+                    } else if let Some(remapper) = legacy_remapper {
+                        Ok(UInt64Array::from_iter(
+                            ids.values().iter().map(|&id| remapper.remap_row_id(id)),
+                        ))
+                    } else {
+                        Ok(ids.clone())
+                    }
+                }
+            })
+            .boxed())
     }
 
     pub fn partition_size(&self, part_id: usize) -> usize {

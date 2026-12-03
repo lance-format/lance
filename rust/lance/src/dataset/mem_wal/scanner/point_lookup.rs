@@ -396,14 +396,14 @@ impl LsmPointLookupPlanner {
             && self.batchable(&single_column, &canonical)
         {
             let distinct = distinct_keys(&single_column);
-            let refs = self.collector.in_memory_refs_newest_first();
+            let refs = self.collector.in_memory_refs_with_limits_newest_first();
             if let Some((hits, pending)) = self.probe_in_memory(&refs, &distinct, true)? {
                 // Memtable rows keep a deleted key's nulls, so they are gathered
                 // at the carry schema's nullability.
                 let widened = relax_non_pk_nullability(&canonical, &self.pk_columns);
                 let mut out = Vec::with_capacity(hits.len() + 1);
                 for ((ri, batch_idx), rows) in hits {
-                    let store = &refs[ri].batch_store;
+                    let store = &refs[ri].0.batch_store;
                     let gathered = gather_rows(store, batch_idx, &rows, &widened)?;
                     let tombstones = rows
                         .iter()
@@ -489,14 +489,14 @@ impl LsmPointLookupPlanner {
                 // Probe in-memory memtables newest-first *by reference* (no
                 // source `Arc` clones / allocation in the single-memtable case),
                 // so concurrent readers don't contend on source refcounts.
-                let outcome = self.collector.find_in_memory_newest_first(
-                    |m| -> Result<Option<FastOutcome>> {
+                let outcome = self.collector.find_in_memory_with_limit_newest_first(
+                    |m, limit| -> Result<Option<FastOutcome>> {
                         match probe_memtable(
                             &m.batch_store,
                             &m.index_store,
                             &pk_values[0],
                             target,
-                            self.visibility,
+                            m.index_store.prefix_count(self.visibility).min(limit),
                         )? {
                             Probe::Hit(batch) => Ok(Some(FastOutcome::Hit(batch))),
                             Probe::Deleted => Ok(Some(FastOutcome::Deleted)),
@@ -582,7 +582,7 @@ impl LsmPointLookupPlanner {
                 .await;
         }
         let keys = distinct_keys(keys);
-        let refs = self.collector.in_memory_refs_newest_first();
+        let refs = self.collector.in_memory_refs_with_limits_newest_first();
         let Some((hits, pending)) = self.probe_in_memory(&refs, &keys, false)? else {
             return self
                 .lookup_many_via_per_key(&keys, projection, &target)
@@ -592,7 +592,7 @@ impl LsmPointLookupPlanner {
         let mut out: Vec<RecordBatch> = Vec::with_capacity(hits.len() + 1);
         for ((ri, batch_idx), rows) in hits {
             out.push(gather_rows(
-                &refs[ri].batch_store,
+                &refs[ri].0.batch_store,
                 batch_idx,
                 &rows,
                 &target,
@@ -644,15 +644,16 @@ impl LsmPointLookupPlanner {
     /// `keep_tombstones`. `None` when a memtable has no primary-key index.
     fn probe_in_memory(
         &self,
-        refs: &[&InMemoryMemTableRef],
+        refs: &[(&InMemoryMemTableRef, usize)],
         keys: &[ScalarValue],
         keep_tombstones: bool,
     ) -> Result<Option<(RowsByBatch, Vec<ScalarValue>)>> {
         let mut hits = RowsByBatch::new();
         let mut pending: Vec<ScalarValue> = Vec::new();
         'keys: for key in keys {
-            for (ri, m) in refs.iter().enumerate() {
-                match probe_position(&m.batch_store, &m.index_store, key, self.visibility)? {
+            for (ri, (m, limit)) in refs.iter().copied().enumerate() {
+                let readable_count = m.index_store.prefix_count(self.visibility).min(limit);
+                match probe_position(&m.batch_store, &m.index_store, key, readable_count)? {
                     ProbePos::Found { batch_idx, row } => {
                         if keep_tombstones || !is_tombstone_at(&m.batch_store, batch_idx, row)? {
                             hits.entry((ri, batch_idx)).or_default().push(row as u32);
@@ -913,15 +914,22 @@ impl LsmPointLookupPlanner {
                 batch_store,
                 index_store,
                 schema,
+                shard_id,
+                generation,
                 ..
             } => {
                 use crate::dataset::mem_wal::memtable::scanner::MemTableScanner;
 
-                let mut scanner = MemTableScanner::new_at_visibility(
+                let limit = self
+                    .collector
+                    .memtable_batch_limit(shard_id, generation.as_u64())
+                    .unwrap_or(0);
+                let readable_count = index_store.prefix_count(self.visibility).min(limit);
+                let mut scanner = MemTableScanner::new_at_readable_count(
                     batch_store.clone(),
                     index_store.clone(),
                     schema.clone(),
-                    self.visibility,
+                    readable_count,
                 );
                 // Carry `_tombstone` through so the post-coalesce filter can drop
                 // a deleted key; it survives the sort below.
@@ -1180,7 +1188,7 @@ fn probe_position(
     batch_store: &BatchStore,
     index_store: &IndexStore,
     pk_value: &ScalarValue,
-    visibility: MemTableVisibility,
+    readable_count: usize,
 ) -> Result<ProbePos> {
     // Visible batches are the committed prefix [0, last_visible_idx]; each
     // `StoredBatch` carries its cumulative `row_offset`, so visibility and the
@@ -1191,7 +1199,7 @@ fn probe_position(
     }
     // The cursor is an exclusive count, so the last readable batch sits at
     // `count - 1`. A count of 0 means nothing is readable yet — not "batch 0".
-    let readable_count = index_store.prefix_count(visibility).min(len);
+    let readable_count = readable_count.min(len);
     let Some(last_visible_idx) = readable_count.checked_sub(1) else {
         return Ok(ProbePos::Miss);
     };
@@ -1314,9 +1322,9 @@ fn probe_memtable(
     index_store: &IndexStore,
     pk_value: &ScalarValue,
     target: &SchemaRef,
-    visibility: MemTableVisibility,
+    readable_count: usize,
 ) -> Result<Probe> {
-    match probe_position(batch_store, index_store, pk_value, visibility)? {
+    match probe_position(batch_store, index_store, pk_value, readable_count)? {
         ProbePos::NoIndex => Ok(Probe::NoIndex),
         ProbePos::Miss => Ok(Probe::Miss),
         ProbePos::Found { batch_idx, row } => {

@@ -1062,20 +1062,40 @@ impl BlobObjectWriter {
     pub(crate) async fn write_blob_from_reader(
         &mut self,
         reader: &dyn Reader,
-        range: Range<usize>,
+        range: Range<u64>,
         max_request_size: usize,
     ) -> Result<BlobRange> {
-        let (value, next_offset) = blob_range(self.offset, range.len() as u64)?;
+        let size = range
+            .end
+            .checked_sub(range.start)
+            .ok_or_else(|| Error::invalid_input(format!("invalid blob source range {range:?}")))?;
+        if max_request_size == 0 {
+            return Err(Error::invalid_input(
+                "blob source max_request_size must be positive",
+            ));
+        }
+        let (value, next_offset) = blob_range(self.offset, size)?;
+        // Writer completion reports usize. Reject an unrepresentable destination
+        // before accepting any chunks, even when the source supports larger objects.
+        usize::try_from(next_offset).map_err(|_| {
+            Error::invalid_input(format!(
+                "blob destination size {next_offset} exceeds usize::MAX"
+            ))
+        })?;
         let mut writer = self.take_writer()?;
-        for start in (range.start..range.end).step_by(max_request_size) {
-            let end = start.saturating_add(max_request_size).min(range.end);
-            let copied = writer.copy_range_from_reader(reader, start..end).await?;
+        let mut start = range.start;
+        while start < range.end {
+            let end = start.saturating_add(max_request_size as u64).min(range.end);
+            let copied = writer
+                .copy_range_from_reader_u64(reader, start..end)
+                .await?;
             if copied != end - start {
                 return Err(Error::io(format!(
                     "Blob source '{}' returned {copied} bytes for range {start}..{end}",
                     reader.path()
                 )));
             }
+            start = end;
         }
         self.writer = Some(writer);
         self.offset = next_offset;
@@ -1393,7 +1413,7 @@ impl DedicatedBlobWriter {
     pub(crate) async fn write_from_reader(
         &mut self,
         reader: &dyn Reader,
-        range: Range<usize>,
+        range: Range<u64>,
         max_request_size: usize,
     ) -> Result<()> {
         self.upload
@@ -1977,7 +1997,7 @@ mod tests {
         // children deliberately remain synthetic and cannot advance a manifest
         // field-ID high-water mark.
         let mut descriptor = logical;
-        descriptor.fields[0].unloaded_mut();
+        descriptor.fields[0].unload();
         assert_eq!(descriptor.fields[0].id, 0);
         assert!(
             descriptor.fields[0]

@@ -119,6 +119,42 @@ fn bench_train(c: &mut Criterion) {
     }
 }
 
+/// Flat k-means of `f32` vectors as IVF training runs it: partition
+/// assignment against a fixed centroid table, and balanced Lloyd training.
+fn bench_flat_assignment(c: &mut Criterion) {
+    for (n, dimension, k) in [(64 * 1024, 128, 256), (64 * 1024, 768, 1024)] {
+        let data = FixedSizeListArray::try_new_from_values(
+            generate_random_array(n * dimension as usize),
+            dimension,
+        )
+        .unwrap();
+        let centroids = FixedSizeListArray::try_new_from_values(
+            generate_random_array(k * dimension as usize),
+            dimension,
+        )
+        .unwrap();
+        for distance_type in [DistanceType::L2, DistanceType::Dot] {
+            let mut group = c.benchmark_group(format!(
+                "flat_{}_{}d_{}k_{}rows",
+                distance_type, dimension, k, n
+            ));
+            group.bench_function("compute_membership", |b| {
+                b.iter(|| compute_partitions_arrow_array(&centroids, &data, distance_type))
+            });
+            // As `train_kmeans` sets up IVF training: flat Lloyd with a balance
+            // factor of one divided by the row count.
+            let params = KMeansParams::new(None, 10, 1, distance_type)
+                .with_balance_factor(1.0 / n as f32)
+                .with_hierarchical_k(0)
+                .with_seed(1);
+            group.bench_function("train_10_iters", |b| {
+                b.iter(|| KMeans::new_with_params(&data, k, &params).unwrap())
+            });
+            group.finish();
+        }
+    }
+}
+
 fn bench_pq_build(c: &mut Criterion) {
     let (dimension, num_sub_vectors) = (128, 16);
     let mut group = c.benchmark_group(format!(
@@ -170,12 +206,12 @@ criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10)
     .with_profiler(PProfProfiler::new(100, Output::Flamegraph(None)));
-    targets = bench_train, bench_pq_build);
+    targets = bench_train, bench_flat_assignment, bench_pq_build);
 
 // Non-linux version does not support pprof.
 #[cfg(not(target_os = "linux"))]
 criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10);
-    targets = bench_train, bench_pq_build);
+    targets = bench_train, bench_flat_assignment, bench_pq_build);
 criterion_main!(benches);

@@ -137,6 +137,24 @@ async fn test_offset_mapping_skips_wholly_deleted_fragment() {
 }
 
 #[rstest]
+#[case::past_end(&[7], 7)]
+#[case::after_valid_index(&[0, 8], 8)]
+#[case::before_valid_index(&[9, 1, 10], 9)]
+#[tokio::test]
+async fn test_take_index_out_of_bounds(#[case] indices: &[u64], #[case] reported: u64) {
+    // Two fragments of four rows with one deletion leave seven live rows.
+    let (_dir, table) = number_table(None, &[&[1], &[]]).await;
+    let error = table.take(indices, &Schema::default()).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error.to_string().contains(&format!(
+            "take index {reported} is out of bounds for a table with 7 rows"
+        )),
+        "{error}"
+    );
+}
+
+#[rstest]
 #[case::last_fragment(&[23], &[31], &[7], true, true)]
 #[case::duplicates_unordered(&[23, 21, 23, 22], &[31, 29, 31, 30], &[7], true, true)]
 #[case::multiple_fragments(&[23, 0, 22, 3], &[31, 1, 30, 5], &[0, 1, 7], true, true)]

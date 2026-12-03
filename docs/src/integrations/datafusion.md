@@ -9,6 +9,29 @@ reducing the amount of scanned data when executing your query.
 Additionally, the integration allows streaming data from Lance datasets,
 which allows users to do aggregation larger-than-memory.
 
+## Hybrid search on a dataset
+
+Rust, Python and Java callers can run the following SQL through `Dataset.sql`.
+The two searches use the selected dataset version and combine their candidates
+with reciprocal rank fusion. The four arguments are string literals. The first
+names the dataset registered by the SQL builder, which defaults to `dataset`.
+
+```sql
+SELECT id, _relevance_score
+FROM hybrid(
+    'dataset',
+    '{"column":"embedding","q":[0.1,0.2]}',
+    '{"match":{"column":"text","terms":"lakehouse"}}',
+    '{"vector_candidates":100,"fts_candidates":100,"limit":10}'
+)
+ORDER BY _relevance_score DESC, id
+```
+
+Use the options object's `filter` to restrict both candidate searches. This
+filter sees Blob descriptors, so it can use fields such as `payload['size']`.
+An outer `WHERE` filters the fused winners. The SQL builder's Blob and batch
+settings apply when reading winner payloads.
+
 ## Rust
 
 Lance includes a DataFusion table provider `lance::datafusion::LanceTableProvider`.
