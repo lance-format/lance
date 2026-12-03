@@ -5,7 +5,9 @@
 
 use std::{fmt, sync::Arc};
 
-use arrow_array::{Array, Float32Array};
+use arrow_array::{Array, Float32Array, UInt32Array};
+use arrow_row::{RowConverter, SortField};
+use arrow_schema::SortOptions;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::{TaskContext, memory_pool::MemoryConsumer};
@@ -24,7 +26,7 @@ use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_datafusion::utils::{BYTES_READ_METRIC, IOPS_METRIC, REQUESTS_METRIC};
 use lance_index::scalar::FullTextSearchQuery;
-use lance_index::scalar::inverted::SCORE_COL;
+use lance_index::scalar::inverted::{DOC_INDEX_COL, SCORE_COL};
 
 use super::super::block_list::GenMembership;
 use super::super::exec::filter_blocked_keys;
@@ -70,18 +72,13 @@ impl SourceSearch {
     }
 }
 
-const TIE_COMPLETE_STEP: usize = 128;
-
 fn round_is_tie_complete(
     live_scores: &mut [f32],
     k: usize,
     seen: usize,
-    budget: Option<usize>,
+    budget: usize,
     min_seen_score: f32,
 ) -> bool {
-    let Some(budget) = budget else {
-        return true;
-    };
     if seen < budget {
         return true;
     }
@@ -93,16 +90,9 @@ fn round_is_tie_complete(
 }
 
 fn next_retry_budget(current: usize, k: usize, live: usize) -> Option<usize> {
-    if live >= k {
-        // Enough live rows, but a score tie straddles k: widen once by a fixed
-        // tie margin, then fall back to an unbounded scan.
-        let widened = k.saturating_add(TIE_COMPLETE_STEP);
-        if current < widened {
-            Some(widened)
-        } else {
-            None
-        }
-    } else if current >= i64::MAX as usize {
+    if live >= k || current >= i64::MAX as usize {
+        // Enough live rows, but a score tie straddles k: switch directly to the
+        // streaming unbounded fallback rather than buffering wider payloads.
         None
     } else {
         Some(current.saturating_mul(2).min(i64::MAX as usize))
@@ -132,6 +122,60 @@ fn extract_batch_scores(batch: &arrow_array::RecordBatch) -> DFResult<Vec<f32>> 
 
 type PkBlockFilter = (Arc<[String]>, Arc<[GenMembership]>);
 
+/// Keep only the top-`k` rows of `batch` under the merged FTS order
+/// `(_score DESC, pk_columns ASC, _doc_index ASC)` so downstream `SortExec`
+/// never retains an oversized uncompacted batch during an unbounded fallback.
+fn top_k_batch(
+    batch: arrow_array::RecordBatch,
+    pk_columns: &[String],
+    k: usize,
+) -> DFResult<arrow_array::RecordBatch> {
+    if batch.num_rows() <= k {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    let score_idx = schema.index_of(SCORE_COL).map_err(|_| {
+        DataFusionError::Internal(format!("{SCORE_COL} missing from FTS source batch"))
+    })?;
+    let mut sort_fields = vec![SortField::new_with_options(
+        schema.field(score_idx).data_type().clone(),
+        SortOptions {
+            descending: true,
+            nulls_first: false,
+        },
+    )];
+    let mut key_arrays = vec![batch.column(score_idx).clone()];
+    let asc = SortOptions {
+        descending: false,
+        nulls_first: false,
+    };
+    for pk in pk_columns {
+        if let Ok(idx) = schema.index_of(pk) {
+            sort_fields.push(SortField::new_with_options(
+                schema.field(idx).data_type().clone(),
+                asc,
+            ));
+            key_arrays.push(batch.column(idx).clone());
+        }
+    }
+    if let Ok(idx) = schema.index_of(DOC_INDEX_COL) {
+        sort_fields.push(SortField::new_with_options(
+            schema.field(idx).data_type().clone(),
+            asc,
+        ));
+        key_arrays.push(batch.column(idx).clone());
+    }
+    let converter = RowConverter::new(sort_fields)?;
+    let rows = converter.convert_columns(&key_arrays)?;
+    let mut indices: Vec<u32> = (0..batch.num_rows() as u32).collect();
+    indices.select_nth_unstable_by(k - 1, |&a, &b| {
+        rows.row(a as usize).cmp(&rows.row(b as usize))
+    });
+    indices.truncate(k);
+    let indices = UInt32Array::from(indices);
+    Ok(arrow::compute::take_record_batch(&batch, &indices)?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_refill_stream(
     name: &'static str,
@@ -140,6 +184,7 @@ fn execute_refill_stream(
     search: Arc<SourceSearch>,
     k: usize,
     initial_budget: usize,
+    sort_pk_columns: Arc<[String]>,
     pk_filter: Option<PkBlockFilter>,
     metrics: ExecutionPlanMetricsSet,
     partition: usize,
@@ -164,6 +209,25 @@ fn execute_refill_stream(
                 }
                 seen += batch.num_rows();
                 candidates.add(batch.num_rows());
+                if budget.is_none() {
+                    // The unbounded fallback always completes: stream directly
+                    // to downstream top-k sort without retaining payloads here.
+                    let batch = match &pk_filter {
+                        Some((pk_columns, blocked)) => {
+                            let batch = filter_blocked_keys(batch, pk_columns, blocked).await?;
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            batch
+                        }
+                        None => batch,
+                    };
+                    let batch = top_k_batch(batch, &sort_pk_columns, k)?;
+                    if tx.send(Ok(batch)).await.is_err() {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 let batch_scores = extract_batch_scores(&batch)?;
                 for &score in &batch_scores {
                     if score.total_cmp(&min_seen_score) == std::cmp::Ordering::Less {
@@ -208,7 +272,10 @@ fn execute_refill_stream(
                     Ok(TreeNodeRecursion::Continue)
                 })?;
             }
-            if round_is_tie_complete(&mut live_scores, k, seen, budget, min_seen_score) {
+            let Some(current) = budget else {
+                return Ok(());
+            };
+            if round_is_tie_complete(&mut live_scores, k, seen, current, min_seen_score) {
                 for (batch, _held) in pending {
                     if tx.send(Ok(batch)).await.is_err() {
                         break;
@@ -219,7 +286,6 @@ fn execute_refill_stream(
             // Re-run with a wider (or unbounded) budget on the same snapshot.
             // Discard the earlier prefix: ties need not break in the same order.
             drop(pending);
-            let current = budget.expect("unbounded round always completes");
             budget = next_retry_budget(current, k, live_scores.len());
             plan = Box::pin(search.plan(budget)).await?;
         }
@@ -233,6 +299,7 @@ pub(super) struct FtsRefillExec {
     search: Arc<SourceSearch>,
     k: usize,
     initial_budget: usize,
+    sort_pk_columns: Arc<[String]>,
     pk_filter: Option<PkBlockFilter>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -244,6 +311,7 @@ impl FtsRefillExec {
         search: SourceSearch,
         k: usize,
         initial_budget: usize,
+        sort_pk_columns: Vec<String>,
         pk_filter: Option<(Vec<String>, Vec<GenMembership>)>,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
@@ -257,6 +325,7 @@ impl FtsRefillExec {
             search: Arc::new(search),
             k,
             initial_budget,
+            sort_pk_columns: sort_pk_columns.into(),
             pk_filter: pk_filter.map(|(pks, blocked)| (pks.into(), blocked.into())),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -342,6 +411,7 @@ impl ExecutionPlan for FtsRefillExec {
             self.search.clone(),
             self.k,
             self.initial_budget,
+            self.sort_pk_columns.clone(),
             self.pk_filter.clone(),
             self.metrics.clone(),
             partition,

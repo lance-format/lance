@@ -1489,6 +1489,7 @@ impl LsmFtsSearchPlanner {
                 search,
                 k,
                 initial_budget,
+                self.pk_columns.clone(),
                 pk_filter,
             )));
         }
@@ -2452,6 +2453,73 @@ mod tests {
                 "single memtable LIMIT 1 must be a prefix of LIMIT 2"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn tied_limit_fallback_streams_under_tight_memory_pool() {
+        use datafusion::execution::TaskContext;
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            fts_schema().field(0).clone(),
+            Field::new("text", DataType::Utf8, true),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+        const ROWS: usize = 1024;
+        let payload = "x".repeat(16 * 1024);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from((0..ROWS as i32).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(vec!["lance"; ROWS])),
+                Arc::new(StringArray::from(vec![payload.as_str(); ROWS])),
+            ],
+        )
+        .unwrap();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
+        let (_, row_offset, batch_position) = batch_store.append(batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&batch, row_offset, Some(batch_position))
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let collector = LsmDataSourceCollector::without_base_table(
+            format!("{}/base", tmp.path().display()),
+            vec![],
+        )
+        .with_in_memory_memtables(
+            uuid::Uuid::new_v4(),
+            InMemoryMemTables {
+                active: InMemoryMemTableRef {
+                    batch_store,
+                    index_store: Arc::new(indexes),
+                    schema: schema.clone(),
+                    generation: 1,
+                },
+                frozen: vec![],
+            },
+        );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        let query = FullTextSearchQuery::new("lance".to_string())
+            .with_column("text".to_string())
+            .unwrap();
+        let plan = planner.plan_search(query, Some(1), None).await.unwrap();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024)))
+            .build_arc()
+            .unwrap();
+        let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let batches: Vec<RecordBatch> = plan.execute(0, ctx).unwrap().try_collect().await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert_eq!(
+            batches[0]["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .value(0),
+            0
+        );
     }
 
     #[tokio::test]
