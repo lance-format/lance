@@ -25,7 +25,7 @@ use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
-use pyo3::exceptions::{PyAttributeError, PyStopIteration, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyStopIteration, PyTypeError};
 use pyo3::types::{PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{
@@ -44,7 +44,7 @@ use lance::dataset::refs::{Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
-    MaterializationStyle, RowAddrMask, RowAddrTreeMap,
+    MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{ColumnAlteration, ProjectionRequest, validate_dataset_root_for_drop};
@@ -1134,7 +1134,7 @@ impl Dataset {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(columns=None, columns_with_transform=None, filter=None, search_filter=None, prefilter=None, limit=None, offset=None, nearest=None, batch_size=None, batch_size_bytes=None, io_buffer_size=None, batch_readahead=None, fragment_readahead=None, scan_in_order=None, fragments=None, index_segments=None, with_row_id=None, with_row_address=None, use_stats=None, substrait_filter=None, fast_search=None, full_text_query=None, late_materialization=None, blob_handling=None, use_scalar_index=None, ignored_scalar_indices=None, include_deleted_rows=None, scan_stats_callback=None, strict_batch_size=None, order_by=None, disable_scoring_autoprojection=None, substrait_aggregate=None, row_addr_allowlist=None, row_addr_blocklist=None, minhash_query=None, ordered_results=None))]
+    #[pyo3(signature=(columns=None, columns_with_transform=None, filter=None, search_filter=None, prefilter=None, limit=None, offset=None, nearest=None, batch_size=None, batch_size_bytes=None, io_buffer_size=None, batch_readahead=None, fragment_readahead=None, scan_in_order=None, fragments=None, index_segments=None, with_row_id=None, with_row_address=None, use_stats=None, substrait_filter=None, fast_search=None, full_text_query=None, late_materialization=None, blob_handling=None, use_scalar_index=None, ignored_scalar_indices=None, include_deleted_rows=None, scan_stats_callback=None, strict_batch_size=None, order_by=None, disable_scoring_autoprojection=None, substrait_aggregate=None, row_addr_allowlist=None, row_addr_blocklist=None, minhash_query=None, ordered_results=None, ordered_index=None))]
     fn scanner(
         self_: PyRef<'_, Self>,
         columns: Option<Vec<String>>,
@@ -1173,6 +1173,7 @@ impl Dataset {
         row_addr_blocklist: Option<Vec<u8>>,
         minhash_query: Option<&Bound<PyDict>>,
         ordered_results: Option<bool>,
+        ordered_index: Option<String>,
     ) -> PyResult<Scanner> {
         let mut scanner: LanceScanner = self_.ds.scan();
         if let Some(ordered) = ordered_results {
@@ -1435,6 +1436,10 @@ impl Dataset {
 
         if let Some(ignored_scalar_indices) = ignored_scalar_indices {
             scanner.with_ignored_scalar_indices(ignored_scalar_indices);
+        }
+
+        if let Some(ordered_index) = ordered_index {
+            scanner.ordered_index(ordered_index.parse::<OrderedIndexMode>().infer_error()?);
         }
 
         if let Some(strict_batch_size) = strict_batch_size {
@@ -2700,6 +2705,18 @@ impl Dataset {
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<PyLance<IndexMetadata>> {
+        // An external encoder can release Python while it reads a pinned snapshot.
+        if let Some(kwargs) = kwargs
+            && let Some(expected) = get_dict_opt::<u64>(kwargs, "_expected_dataset_version")?
+        {
+            let current = self.ds.version_id();
+            if current != expected {
+                return Err(PyRuntimeError::new_err(format!(
+                    "The dataset changed during cuVS index preparation from version {expected} to {current}. Retry create_index on the current dataset."
+                )));
+            }
+        }
+
         let columns: Vec<&str> = columns.iter().map(|s| &**s).collect();
         let index_type = index_type.to_uppercase();
         let idx_type = match index_type.as_str() {
@@ -5031,6 +5048,12 @@ fn prepare_vector_index_params(
             ivf_params.precomputed_partitions_file = Some(f.to_string());
         };
 
+        ivf_params.precomputed_partition_artifact_uri =
+            get_dict_opt(kwargs, "precomputed_partition_artifact_uri")?;
+        if ivf_params.precomputed_partition_artifact_uri.is_some() {
+            ivf_params.retrain = get_dict_opt(kwargs, "retrain")?.unwrap_or_default();
+        }
+
         if let Some(storage_options) = storage_options {
             ivf_params.storage_options = Some(storage_options);
         }
@@ -5176,7 +5199,6 @@ mod tests {
     use std::ffi::CStr;
     use std::time::Instant;
 
-    use pyo3::exceptions::PyRuntimeError;
     use pyo3::types::{PyCFunction, PyDictMethods};
 
     use crate::executor::SIGNAL_CHECK_INTERVAL;

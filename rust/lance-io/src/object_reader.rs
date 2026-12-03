@@ -34,7 +34,7 @@ use crate::{
 };
 
 mod streaming;
-pub(crate) use streaming::read_with_meta;
+pub(crate) use streaming::{read_stream_with_meta, read_with_meta};
 
 /// GetResult extension for adapters whose conditional options differ from the
 /// object_store API. Returning an identifier does not imply support for using it.

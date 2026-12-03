@@ -11,8 +11,10 @@ import random
 import re
 import time
 import warnings
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -69,6 +71,7 @@ from ._dataset.transaction import (
 # is what registers `Bitmap` as a `collections.abc.MutableSet`.
 from .bitmap import Bitmap  # noqa: TC001
 from .blob import DEFAULT_BLOB_BUFFER_SIZE, BlobFile, _validate_buffer_size
+from .cuvs import is_cuvs_accelerator
 from .dependencies import (
     _check_for_numpy,
     _check_for_torch,
@@ -706,6 +709,7 @@ class LanceDataset(pa.dataset.Dataset):
         ] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
+        ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
         scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
         strict_batch_size: Optional[bool] = None,
@@ -872,13 +876,20 @@ class LanceDataset(pa.dataset.Dataset):
             corner cases this can make query performance worse and this parameter can
             be used to disable scalar indices in these cases.
         ignored_scalar_indices: iterable of str, default None
-            Logical scalar index names to ignore during expression-filter planning.
+            Logical scalar index names to ignore during expression-filter planning
+            and ordered reads.
             Other scalar indices remain eligible, and the original filter is still
             evaluated. Inverted indices used by ``contains_tokens`` filters are
             included; vector index segments and explicit full-text search queries
             are unaffected. If no index query remains, ``fast_search`` falls back
             to scanning all selected fragments and may return more matching rows.
             See ``ScannerBuilder.ignored_scalar_indices`` for more information.
+        ordered_index: str, default None
+            Whether a scan with ``order_by`` and a limit may read a B-tree index in
+            key order instead of sorting.  ``"auto"``, the default, reads the index
+            when it can serve the ordering, and ``"off"`` always sorts.  An index
+            named in ``ignored_scalar_indices`` never serves the read.  See
+            ``ScannerBuilder.ordered_index`` for more information.
         late_materialization: bool or List[str], default None
             Allows custom control over late materialization.  Late materialization
             fetches non-query columns using a take operation after the filter.  This
@@ -1060,6 +1071,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.use_stats, use_stats)
         setopt(builder.use_scalar_index, use_scalar_index)
         setopt(builder.ignored_scalar_indices, ignored_scalar_indices)
+        setopt(builder.ordered_index, ordered_index)
         setopt(builder.fast_search, fast_search)
         setopt(builder.include_deleted_rows, include_deleted_rows)
         setopt(builder.scan_stats_callback, scan_stats_callback)
@@ -1204,6 +1216,7 @@ class LanceDataset(pa.dataset.Dataset):
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
+        ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
@@ -1272,8 +1285,12 @@ class LanceDataset(pa.dataset.Dataset):
             Allows custom control over scalar index usage.  See
             ``ScannerBuilder.use_scalar_index`` for more information.
         ignored_scalar_indices: iterable of str, default None
-            Scalar index names to ignore during expression-filter planning. See
-            ``ScannerBuilder.ignored_scalar_indices`` for more information.
+            Scalar index names to ignore during expression-filter planning and
+            ordered reads. See ``ScannerBuilder.ignored_scalar_indices`` for more
+            information.
+        ordered_index: str, default None
+            ``"auto"`` or ``"off"``.  See ``ScannerBuilder.ordered_index`` for more
+            information.
         with_row_id: bool, optional, default False
             Return row ID.
         with_row_address: bool, optional, default False
@@ -1343,6 +1360,7 @@ class LanceDataset(pa.dataset.Dataset):
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
             ignored_scalar_indices=ignored_scalar_indices,
+            ordered_index=ordered_index,
             scan_in_order=scan_in_order,
             prefilter=prefilter,
             with_row_id=with_row_id,
@@ -1380,6 +1398,7 @@ class LanceDataset(pa.dataset.Dataset):
         batch_size_bytes: Optional[int] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
+        ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
@@ -1418,6 +1437,7 @@ class LanceDataset(pa.dataset.Dataset):
             late_materialization=late_materialization,
             use_scalar_index=use_scalar_index,
             ignored_scalar_indices=ignored_scalar_indices,
+            ordered_index=ordered_index,
             scan_in_order=scan_in_order,
             prefilter=prefilter,
             with_row_id=with_row_id,
@@ -1873,6 +1893,7 @@ class LanceDataset(pa.dataset.Dataset):
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
+        ordered_index: Optional[str] = None,
         strict_batch_size: Optional[bool] = None,
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
@@ -1905,6 +1926,7 @@ class LanceDataset(pa.dataset.Dataset):
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
             ignored_scalar_indices=ignored_scalar_indices,
+            ordered_index=ordered_index,
             scan_in_order=scan_in_order,
             prefilter=prefilter,
             with_row_id=with_row_id,
@@ -4020,6 +4042,51 @@ class LanceDataset(pa.dataset.Dataset):
         if isinstance(column, str):
             column = [column]
 
+        index_type = index_type.upper()
+        use_cuvs = index_type == "IVF_PQ" and is_cuvs_accelerator(accelerator)
+        if use_cuvs:
+            if fragment_ids is not None:
+                raise ValueError("accelerator='cuvs' requires a whole-dataset build")
+            if not train:
+                raise ValueError("accelerator='cuvs' requires train=True")
+            index_file_version = kwargs.get("index_file_version", "V3")
+            if (
+                not isinstance(index_file_version, str)
+                or index_file_version.lower() != "v3"
+            ):
+                raise ValueError("accelerator='cuvs' requires index_file_version='V3'")
+            if kwargs.get("retrain"):
+                raise ValueError("accelerator='cuvs' requires retrain=False")
+            if (
+                any(
+                    value is not None
+                    for value in (
+                        ivf_centroids,
+                        ivf_centroids_file,
+                        pq_codebook,
+                        precomputed_partition_dataset,
+                    )
+                )
+                or any(
+                    key in kwargs
+                    for key in (
+                        "precomputed_partitions_file",
+                        "precomputed_shuffle_buffers",
+                        "precomputed_shuffle_buffers_path",
+                    )
+                )
+                or kwargs.get("precomputed_partition_artifact_uri") is not None
+            ):
+                raise ValueError(
+                    "accelerator='cuvs' cannot be combined with precomputed inputs"
+                )
+            if len(column) != 1:
+                raise ValueError("accelerator='cuvs' requires a single vector column")
+            if num_sub_vectors is None or num_sub_vectors <= 0:
+                raise ValueError("accelerator='cuvs' requires positive num_sub_vectors")
+            if target_partition_size is not None and target_partition_size <= 0:
+                raise ValueError("target_partition_size must be greater than zero")
+
         # validate args
         for c in column:
             lance_field = self._ds.lance_schema.field_case_insensitive(c)
@@ -4084,7 +4151,6 @@ class LanceDataset(pa.dataset.Dataset):
 
         kwargs["metric_type"] = metric
 
-        index_type = index_type.upper()
         valid_index_types = [
             "IVF_FLAT",
             "IVF_PQ",
@@ -4114,7 +4180,7 @@ class LanceDataset(pa.dataset.Dataset):
         torch_detected = False
         try:
             if accelerator is not None:
-                torch_detected = True
+                torch_detected = not use_cuvs
             else:
                 impl = kwargs.get("implementation")
                 use_torch_flag = kwargs.get("use_torch") is True
@@ -4150,18 +4216,17 @@ class LanceDataset(pa.dataset.Dataset):
                     )
                 index_uuid = None
 
-        if accelerator is not None:
+        if accelerator is not None and num_partitions is None:
+            num_partitions = _target_partition_size_to_num_partitions(
+                self.count_rows(), target_partition_size
+            )
+        if accelerator is not None and not use_cuvs:
             from .vector import (
                 one_pass_assign_ivf_pq_on_accelerator,
                 one_pass_train_ivf_pq_on_accelerator,
             )
 
             LOGGER.info("Doing one-pass ivfpq accelerated computations")
-            if num_partitions is None:
-                num_rows = self.count_rows()
-                num_partitions = _target_partition_size_to_num_partitions(
-                    num_rows, target_partition_size
-                )
             timers["ivf+pq_train:start"] = time.time()
             (
                 ivf_centroids,
@@ -4365,10 +4430,61 @@ class LanceDataset(pa.dataset.Dataset):
         if index_uuid is not None:
             kwargs["index_uuid"] = index_uuid
 
-        timers["final_create_index:start"] = time.time()
-        index = self._ds.create_index(
-            column, index_type, name, replace, train, storage_options, kwargs
-        )
+        native_dataset = self._ds
+        with (
+            TemporaryDirectory(prefix="lance-cuvs-artifact-")
+            if use_cuvs
+            else nullcontext()
+        ) as artifact_dir:
+            if artifact_dir is not None:
+                from .cuvs import build_vector_index_on_cuvs
+
+                cuvs_batch_size = operator.index(
+                    kwargs.pop("cuvs_batch_size", 128 * 1024)
+                )
+                if cuvs_batch_size <= 0:
+                    raise ValueError("cuvs_batch_size must be greater than zero")
+                dataset_uri = native_dataset.uri
+                dataset_version = native_dataset.version()
+                if storage_options is None:
+                    storage_options = native_dataset.latest_storage_options()
+                start = time.time()
+                artifact_uri, ivf_centroids, pq_codebook = build_vector_index_on_cuvs(
+                    dataset_uri,
+                    column[0],
+                    artifact_dir,
+                    dataset_version=dataset_version,
+                    dimension=dimension,
+                    metric_type=metric,
+                    num_partitions=num_partitions,
+                    num_sub_vectors=num_sub_vectors,
+                    sample_rate=kwargs.get("sample_rate", 256),
+                    max_iters=kwargs.get("max_iters", 50),
+                    num_bits=kwargs.get("num_bits", 8),
+                    batch_size=cuvs_batch_size,
+                    filter_nan=filter_nan,
+                    storage_options=storage_options,
+                )
+                LOGGER.info("cuVS ivf+pq build time: %ss", time.time() - start)
+                kwargs["precomputed_partition_artifact_uri"] = artifact_uri
+                kwargs["ivf_centroids"] = pa.RecordBatch.from_arrays(
+                    [ivf_centroids], ["_ivf_centroids"]
+                )
+                kwargs["pq_codebook"] = pa.RecordBatch.from_arrays(
+                    [pq_codebook], ["_pq_codebook"]
+                )
+                kwargs["_expected_dataset_version"] = dataset_version
+                # insert() replaces the native handle, leaving the old version intact.
+                if self._ds is not native_dataset:
+                    raise RuntimeError(
+                        "The dataset changed during cuVS index preparation. "
+                        "Retry create_index on the current dataset."
+                    )
+
+            timers["final_create_index:start"] = time.time()
+            index = native_dataset.create_index(
+                column, index_type, name, replace, train, storage_options, kwargs
+            )
         timers["final_create_index:end"] = time.time()
         final_create_index_time = (
             timers["final_create_index:end"] - timers["final_create_index:start"]
@@ -4466,9 +4582,11 @@ class LanceDataset(pa.dataset.Dataset):
         num_sub_vectors : int, optional
             The number of sub-vectors for PQ (Product Quantization).
         accelerator : str or ``torch.Device``, optional
-            If set, use an accelerator to speed up the training process.
-            Accepted accelerator: "cuda" (Nvidia GPU) and "mps" (Apple Silicon GPU).
-            If not set, use the CPU.
+            Use ``"cuda"`` (Nvidia GPU) or ``"mps"`` (Apple Silicon GPU) with
+            PyTorch, or ``"cuvs"`` with the optional ``pylance-cuvs`` loader and
+            a compatible backend. The cuVS path builds a whole-dataset V3
+            ``IVF_PQ`` index from the current snapshot. It requires ``train=True``
+            and trains its own centroids and codebook. If omitted, use the CPU.
         index_cache_size : int, optional
             Deprecated and ignored. Index building does not read the index cache;
             size it on the dataset with
@@ -4571,6 +4689,15 @@ class LanceDataset(pa.dataset.Dataset):
                 Only 4, 8 are supported.
             - index_file_version
                 The version of the index file. Default is "V3".
+            - cuvs_batch_size
+                Rows per encoding batch with ``accelerator="cuvs"``. The
+                default is 131072 rows. ``sample_rate``, ``max_iters``,
+                ``num_bits``, and ``filter_nan`` are passed to cuVS training.
+            - precomputed_partition_artifact_uri
+                URI of a partition artifact for a whole-dataset V3 IVF_PQ build.
+                Supply the IVF centroids and PQ codebook used to produce that
+                artifact for the dataset snapshot. Use ``retrain=False`` and
+                omit other precomputed partition inputs.
 
         Optional parameters for `IVF_RQ` and `IVF_HNSW_RQ`:
 
@@ -4611,11 +4738,7 @@ class LanceDataset(pa.dataset.Dataset):
                 num_partitions=256,
             )
 
-        Experimental Accelerator (GPU) support:
-
-        - *accelerate*: use GPU to train IVF partitions.
-            Only supports CUDA (Nvidia) or MPS (Apple) currently.
-            Requires PyTorch being installed.
+        This example builds IVF_PQ using PyTorch's CUDA accelerator.
 
         .. code-block:: python
 
@@ -4628,6 +4751,19 @@ class LanceDataset(pa.dataset.Dataset):
                 num_partitions=256,
                 num_sub_vectors=16,
                 accelerator="cuda"
+            )
+
+        The cuVS backend uses the same index type and accepts an encoding batch size.
+
+        .. code-block:: python
+
+            dataset.create_index(
+                "vector",
+                "IVF_PQ",
+                num_partitions=256,
+                num_sub_vectors=16,
+                accelerator="cuvs",
+                cuvs_batch_size=65536,
             )
 
         Note: GPU acceleration is currently supported only for the ``IVF_PQ`` index

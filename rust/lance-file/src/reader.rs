@@ -3180,6 +3180,7 @@ mod tests {
         Array, DictionaryArray, FixedSizeListArray, Float32Array, Int8Array, Int32Array,
         LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
         UInt8Array, UInt32Array, UInt64Array,
+        builder::{ListBuilder, StringBuilder},
         cast::AsArray,
         types::{Float32Type, Float64Type, Int8Type, Int32Type, UInt8Type, UInt32Type, UInt64Type},
     };
@@ -3201,7 +3202,7 @@ mod tests {
             PageEncoding, ReadBatchTask, decode_batch,
         },
         encoder::{EncodedBatch, EncodingOptions, encode_batch},
-        format::metadata,
+        format::metadata::{self, page_layout::Layout},
     };
     use lance_io::{
         ReadBatchParams, scheduler::IoStats, stream::RecordBatchStream, utils::CachedFileSize,
@@ -3225,6 +3226,137 @@ mod tests {
             u16::from_le_bytes([bytes[version_start], bytes[version_start + 1]]),
             u16::from_le_bytes([bytes[version_start + 2], bytes[version_start + 3]]),
         )
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn repeated_variable_values_across_pages(
+        #[values(
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Binary,
+            DataType::LargeBinary
+        )]
+        data_type: DataType,
+    ) {
+        let batches = (0..4)
+            .map(|page| {
+                let values = StringArray::from_iter((0..128).map(|row| {
+                    if row % 13 == 0 {
+                        return None;
+                    }
+                    Some(match page {
+                        0 => "left".to_owned(),
+                        1 if row % 2 == 0 => String::new(),
+                        1 => "dictionary entry β".to_owned(),
+                        2 => "right".to_owned(),
+                        _ => format!("unique value {row}"),
+                    })
+                }));
+                let array = arrow_cast::cast(&values, &data_type).unwrap();
+                RecordBatch::try_from_iter([("payload", array)]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let schema = batches[0].schema();
+        let expected = concat_batches(&schema, &batches).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let reader = FileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 4);
+        let layouts = pages
+            .iter()
+            .map(|page| match &page.encoding {
+                PageEncoding::Structural(layout) => layout.layout.as_ref().unwrap(),
+                other => panic!("unexpected page encoding: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(layouts[0], Layout::ConstantLayout(_)));
+        assert!(
+            matches!(layouts[1], Layout::MiniBlockLayout(layout) if layout.dictionary.is_some())
+        );
+        assert!(matches!(layouts[2], Layout::ConstantLayout(_)));
+        assert!(
+            matches!(layouts[3], Layout::MiniBlockLayout(layout) if layout.dictionary.is_none())
+        );
+
+        // The first read bridges three pages. The second reaches a page without
+        // a direct decode plan and must preserve the already prepared dictionary.
+        for end in [350, 500] {
+            let range = 64..end;
+            let batch = reader
+                .read_stream(
+                    ReadBatchParams::Range(range.clone()),
+                    range.len() as u32,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(
+                batch[0].column(0),
+                expected.slice(range.start, range.len()).column(0)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn constant_list_leaves_across_pages() {
+        let batches = ["", "β"].map(|scalar| {
+            let mut list = ListBuilder::new(StringBuilder::new());
+            list.append(false);
+            list.append(true);
+            list.values().append_value(scalar);
+            list.values().append_null();
+            list.values().append_value(scalar);
+            list.append(true);
+            RecordBatch::try_from_iter([("payload", Arc::new(list.finish()) as _)]).unwrap()
+        });
+        let schema = batches[0].schema();
+        let expected = concat_batches(&schema, &batches).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let batches = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].column(0), expected.column(0));
     }
 
     #[rstest]
