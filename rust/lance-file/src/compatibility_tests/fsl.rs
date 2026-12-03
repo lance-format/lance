@@ -1283,29 +1283,43 @@ fn planar_values(page: &PageInfo) -> (&pb23::PlanarLayout, &pb23::value_plane::C
 }
 
 #[rstest]
-#[case::rle_dense(ChunkLeaf::Rle, &[3, 5], false, 773, 128)]
-#[case::rle_sparse(ChunkLeaf::Rle, &[3, 5], true, 773, 128)]
-#[case::alp(ChunkLeaf::Alp, &[3], false, 773, 256)]
-#[case::alp_multi_segment(ChunkLeaf::Alp, &[3, 256], false, 17, 2)]
-#[case::general_byte_stream_split(ChunkLeaf::ByteStreamSplit, &[3, 5], false, 773, 64)]
+#[case::rle_dense(ChunkLeaf::Rle, &[3, 5], false, false, 773, 128)]
+#[case::rle_sparse(ChunkLeaf::Rle, &[3, 5], true, false, 773, 128)]
+#[case::rle_nullable_items(ChunkLeaf::Rle, &[3, 5], false, true, 773, 128)]
+#[case::alp(ChunkLeaf::Alp, &[3], false, false, 773, 256)]
+#[case::alp_multi_segment(ChunkLeaf::Alp, &[3, 256], false, false, 17, 2)]
+#[case::general_byte_stream_split(ChunkLeaf::ByteStreamSplit, &[3, 5], false, false, 773, 64)]
 #[tokio::test]
 async fn fsl_miniblock_writer_codecs(
     #[case] codec: ChunkLeaf,
     #[case] dimensions: &[i32],
     #[case] sparse: bool,
+    #[case] nullable_items: bool,
     #[case] num_rows: usize,
     #[case] chunk_rows: usize,
 ) {
     let dimension = dimensions.iter().product::<i32>() as usize;
     let mut params = CompressionParams::default();
     let items: ArrayRef = match codec {
-        ChunkLeaf::Rle => Arc::new(UInt32Array::from_iter_values(
-            (0..num_rows as u32).flat_map(|row| {
-                // Keep the rows distinct and their full 32-bit width while most items repeat.
-                std::iter::repeat_n(0xf800_0000 | row / 64, dimension - 1)
-                    .chain([0xe000_0000 | row])
-            }),
-        )),
+        ChunkLeaf::Rle => {
+            let words: Vec<u32> = (0..num_rows as u32)
+                .flat_map(|row| {
+                    // Keep the rows distinct and their full 32-bit width while most items repeat.
+                    std::iter::repeat_n(0xf800_0000 | row / 64, dimension - 1)
+                        .chain([0xe000_0000 | row])
+                })
+                .collect();
+            // Vary the null position within each row so the range and take
+            // cross chunk boundaries with different leaf validity patterns.
+            let validity = nullable_items.then(|| {
+                NullBuffer::from_iter((0..words.len()).map(|index| {
+                    let row = index / dimension;
+                    let item_in_row = index % dimension;
+                    item_in_row != row % dimension
+                }))
+            });
+            Arc::new(UInt32Array::new(words.into(), validity))
+        }
         ChunkLeaf::Alp => Arc::new(Float32Array::from_iter_values(
             (0..num_rows * dimension).map(|item| 1000.0 + item as f32 / 8.0),
         )),
@@ -1358,9 +1372,20 @@ async fn fsl_miniblock_writer_codecs(
         panic!("expected FSL mini-blocks, got {values:?}");
     };
     assert!(chunked.dictionary.is_none());
-    let leaf = fsl_leaf(chunked.compression.as_ref().unwrap(), dimensions);
+    let encoding = chunked.compression.as_ref().unwrap();
+    let leaf = fsl_leaf(encoding, dimensions);
+    if nullable_items {
+        let Some(Compression::FixedSizeList(outer)) = &encoding.compression else {
+            panic!("expected nested FSL, got {encoding:?}");
+        };
+        assert!(!outer.has_validity);
+        let inner = outer.values.as_deref().unwrap().compression.as_ref();
+        assert!(matches!(inner, Some(Compression::FixedSizeList(list)) if list.has_validity));
+    }
     match (codec, leaf) {
-        (ChunkLeaf::Rle, Compression::Rle(_)) => assert_eq!(chunked.num_buffers, 2),
+        (ChunkLeaf::Rle, Compression::Rle(_)) => {
+            assert_eq!(chunked.num_buffers, 2 + u64::from(nullable_items));
+        }
         (ChunkLeaf::Alp, Compression::Alp(alp)) => {
             assert_eq!(alp.bits_per_value, 32);
             assert_eq!(chunked.num_buffers, 4);

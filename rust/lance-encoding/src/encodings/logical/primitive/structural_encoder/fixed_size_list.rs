@@ -453,10 +453,10 @@ impl FixedSizeListPage<'_> {
                 .values
                 .ok_or_else(|| Error::internal("Missing FSL value plane"))?
         };
-        // The file sink assigns page offsets after encoding. Charge compressed
-        // candidates two maximum-width u64 varints per buffer for the offset
-        // and length, and use a lower bound for Flat. Both costs include the
-        // aligned payload and the value descriptor.
+        // Both costs include the value descriptor and each aligned page buffer
+        // in the value layout. The file sink assigns offsets after encoding, so
+        // charge candidates 20 bytes per page buffer for the two entries in the
+        // packed offset and size arrays. Flat omits this charge for a lower bound.
         let buffer_overhead = if is_candidate { 20 } else { 0 };
         Ok(wire_bytes(
             &values,
