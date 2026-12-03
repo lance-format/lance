@@ -418,6 +418,12 @@ Use `BooleanQuery` and `Occur` when some clauses are required and others are for
 
 Set `fuzziness=None` for automatic fuzziness based on term length. Use `prefix_length` to require an exact prefix before edits are allowed.
 
+`max_expansions` bounds the total number of alternatives selected for one
+`MatchQuery`. A fuzzy `AND` with multiple required groups gives each group one
+alternative per round, starting with an exact term when one is present. For
+example, `get user name` needs at least three slots to match all three groups.
+Additional spellings of `get` can use slots left over by the other groups.
+
 ## Search Multiple Columns
 
 Use `MultiMatchQuery` when the best score from any column should win:

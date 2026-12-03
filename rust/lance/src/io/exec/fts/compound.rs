@@ -1274,7 +1274,7 @@ impl ExecutionPlan for CompoundQueryExec {
             };
             if base_scorer.is_some() && scorer_only_fuzzy && !scorer_override_covers_all {
                 return Err(DataFusionError::Execution(
-                    "fuzzy CompoundQueryExec cannot use a scorer-only override over a segment subset; prepare the canonical vocabulary with prepare_bm25_query and pass it with with_prepared_match or with_prepared_leaves"
+                    "fuzzy CompoundQueryExec cannot use a scorer-only override over a segment subset; prepare the canonical vocabulary with prepare_bm25_query_with_operator and pass it with with_prepared_match or with_prepared_leaves"
                     .to_string(),
                 ));
             }
