@@ -1305,7 +1305,7 @@ async fn fsl_miniblock_writer_codecs(
             let words: Vec<u32> = (0..num_rows as u32)
                 .flat_map(|row| {
                     // Keep the rows distinct and their full 32-bit width while most items repeat.
-                    std::iter::repeat_n(0xf800_0000 | row / 64, dimension - 1)
+                    std::iter::repeat_n(0xf800_0000 | (row / 64), dimension - 1)
                         .chain([0xe000_0000 | row])
                 })
                 .collect();
