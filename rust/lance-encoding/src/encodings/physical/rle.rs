@@ -1178,10 +1178,7 @@ impl RleEncoder {
 
         Ok(Some(
             RleChildCandidate {
-                encoding: EncodingUtils::out_of_line_bitpacking(
-                    bits_per_value,
-                    EncodingUtils::flat(packed_bits, None),
-                ),
+                encoding: EncodingUtils::out_of_line_bitpacking(bits_per_value, packed_bits),
                 data: LanceBuffer::from(packed),
                 chunk_sizes: packed_sizes,
                 size: 0,
@@ -3339,7 +3336,7 @@ mod tests {
                 .unwrap();
         let encoding = EncodingUtils::rle(
             EncodingUtils::flat(32, None),
-            EncodingUtils::out_of_line_bitpacking(8, EncodingUtils::flat(3, None)),
+            EncodingUtils::out_of_line_bitpacking(8, 3),
         );
 
         let decompressor = DefaultDecompressionStrategy::default()
@@ -3358,8 +3355,8 @@ mod tests {
     #[cfg(feature = "bitpacking")]
     fn test_rle_rejects_two_count_dependent_child_encodings() {
         let encoding = EncodingUtils::rle(
-            EncodingUtils::out_of_line_bitpacking(32, EncodingUtils::flat(3, None)),
-            EncodingUtils::out_of_line_bitpacking(8, EncodingUtils::flat(3, None)),
+            EncodingUtils::out_of_line_bitpacking(32, 3),
+            EncodingUtils::out_of_line_bitpacking(8, 3),
         );
 
         let err = DefaultDecompressionStrategy::default()

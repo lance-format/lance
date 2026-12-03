@@ -1466,25 +1466,25 @@ fn carried(emitted: &DataType, lance: &LanceField) -> bool {
 const ASSUMED_LIST_LENGTH: f64 = 5.0;
 
 #[derive(Clone, Copy)]
-enum UnmeasuredDictionary {
-    Unknown,
+enum DictionarySizing {
+    /// Cold dictionaries have unknown shared value size; measured ones report
+    /// `get_array_memory_size` (keys plus shared values).
+    SharedValues,
+    /// Count only dictionary keys, even after a scan has cached `get_array_memory_size`.
     KeysOnly,
 }
 
-impl UnmeasuredDictionary {
+impl DictionarySizing {
     fn width(self, key: &DataType) -> Option<f64> {
         match self {
-            Self::Unknown => None,
+            Self::SharedValues => None,
             Self::KeysOnly => key.primitive_width().map(|bytes| bytes as f64),
         }
     }
 }
 
 /// Values per row using the decoder's seeds for variable-sized containers.
-fn seeded_value_bytes_per_row(
-    data_type: &DataType,
-    dictionary: UnmeasuredDictionary,
-) -> Option<f64> {
+fn seeded_value_bytes_per_row(data_type: &DataType, dictionary: DictionarySizing) -> Option<f64> {
     match data_type {
         DataType::Dictionary(key, _) => dictionary.width(key),
         DataType::List(child) | DataType::LargeList(child) => {
@@ -1549,6 +1549,20 @@ pub(crate) fn schema_fixes_width(data_type: &DataType) -> bool {
     }
 }
 
+/// Whether `data_type` contains a dictionary leaf whose shared values buffer is
+/// counted in `get_array_memory_size` and cannot be shrunk by splitting rows.
+pub(crate) fn contains_dictionary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, _) => true,
+        DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::FixedSizeList(child, _)
+        | DataType::Map(child, _) => contains_dictionary(child.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| contains_dictionary(f.data_type())),
+        _ => false,
+    }
+}
+
 /// Estimated Arrow bytes per row of one field.
 ///
 /// Uses schema widths for fixed-size values and assumes a validity bitmap for
@@ -1557,7 +1571,7 @@ pub(crate) fn schema_fixes_width(data_type: &DataType) -> bool {
 fn arrow_bytes_per_row(
     field: &arrow_schema::Field,
     measured: &MeasuredWidths,
-    dictionary: UnmeasuredDictionary,
+    dictionary: DictionarySizing,
 ) -> Option<f64> {
     // A `NullArray` is a row count and nothing else: no values buffer and no
     // validity bitmap whatever the field's nullability says.
@@ -1566,11 +1580,12 @@ fn arrow_bytes_per_row(
     }
     // A measurement covers the whole column, nested children included, and those
     // children were never cached under their own identities. Take it wherever the
-    // schema leaves a leaf unbounded; a fixed layout keeps its exact arithmetic so
-    // one batch's padding cannot displace it.
-    if !schema_fixes_width(field.data_type())
-        && let Some(width) = measured.get(field)
-    {
+    // schema leaves a leaf unbounded, except under `KeysOnly` where a cached
+    // measurement includes shared dictionary values that row splitting cannot shrink.
+    let use_measured = !schema_fixes_width(field.data_type())
+        && !(matches!(dictionary, DictionarySizing::KeysOnly)
+            && contains_dictionary(field.data_type()));
+    if use_measured && let Some(width) = measured.get(field) {
         return Some(width);
     }
     let validity = if field.is_nullable() { 1.0 / 8.0 } else { 0.0 };
@@ -1587,19 +1602,22 @@ fn arrow_bytes_per_row(
         DataType::FixedSizeList(child, dim) => {
             Some(validity + *dim as f64 * arrow_bytes_per_row(child, measured, dictionary)?)
         }
-        // An observed width (including the shared values) already returned above.
+        // An observed width (when `SharedValues` is active) already returned above.
         DataType::Dictionary(key, _) => dictionary.width(key).map(|width| validity + width),
         // Arrow covers fixed-width types missing from `byte_width_opt`.
         other => match other.byte_width_opt().or_else(|| other.primitive_width()) {
             Some(width) => Some(validity + width as f64),
             // The schema is silent here. A width a scan measured beats the seed;
             // `arrow_overhead_bytes_per_row` carries the validity term for both.
-            None => measured.get(field).or_else(|| {
-                Some(
-                    seeded_value_bytes_per_row(other, dictionary)?
-                        + arrow_overhead_bytes_per_row(field),
-                )
-            }),
+            None => use_measured
+                .then(|| measured.get(field))
+                .flatten()
+                .or_else(|| {
+                    Some(
+                        seeded_value_bytes_per_row(other, dictionary)?
+                            + arrow_overhead_bytes_per_row(field),
+                    )
+                }),
         },
     }
 }
@@ -1618,30 +1636,27 @@ pub(crate) fn estimated_bytes_per_row(
         schema,
         dataset_schema,
         measured,
-        UnmeasuredDictionary::Unknown,
+        DictionarySizing::SharedValues,
     )
 }
 
-/// For automatic batching, unmeasured dictionary values are shared across rows.
-/// Use key widths to decide whether the rest of the projection justifies a byte
-/// target. A materialized blob still requires the byte target regardless of size.
+/// For automatic batching, dictionary values are shared across rows even after a
+/// scan caches `get_array_memory_size`. Use key widths for dictionary columns and
+/// measured widths (when available) for the rest of the projection. A materialized
+/// blob still requires the byte target regardless of size.
 pub(crate) fn estimated_batching_bytes_per_row(
     schema: &arrow_schema::Schema,
     dataset_schema: &LanceSchema,
+    measured: &MeasuredWidths,
 ) -> Option<f64> {
-    projection_width(
-        schema,
-        dataset_schema,
-        &MeasuredWidths::default(),
-        UnmeasuredDictionary::KeysOnly,
-    )
+    projection_width(schema, dataset_schema, measured, DictionarySizing::KeysOnly)
 }
 
 fn projection_width(
     schema: &arrow_schema::Schema,
     dataset_schema: &LanceSchema,
     measured: &MeasuredWidths,
-    dictionary: UnmeasuredDictionary,
+    dictionary: DictionarySizing,
 ) -> Option<f64> {
     if carries_blob_payload(schema.fields(), &dataset_schema.fields) {
         return None;
@@ -1918,12 +1933,9 @@ mod tests {
             "scoped prefilter read another fragment's deletion file: {deletion_reads:?}"
         );
         // A block list's exclusions stay effective even outside the scope.
-        let negated = ScalarIndexExpr::Not(Box::new(expression(SargableQuery::IsIn(
-            [2, 4, 10]
-                .into_iter()
-                .map(|id| ScalarValue::Int64(Some(id)))
-                .collect(),
-        ))));
+        let negated = ScalarIndexExpr::Not(Box::new(expression(SargableQuery::IsIn(Arc::new(
+            arrow_array::Int64Array::from(vec![2, 4, 10]),
+        )))));
         let blocked = load(negated.clone()).await.unwrap();
         assert_eq!(
             *blocked,
@@ -2779,11 +2791,17 @@ mod tests {
             ])),
             false,
         );
-        let schema = Schema::new(vec![mixed]);
+        let schema = Schema::new(vec![mixed.clone()]);
         let ds = LanceSchema::try_from(&schema).unwrap();
-        // One 4-byte list offset and five 2-byte keys, plus the wide sibling.
+        let measured = MeasuredWidths::from_iter([(mixed, 999_999.0)]);
+        // One 4-byte list offset and five 2-byte keys, plus the wide sibling,
+        // even after a cached measurement includes shared dictionary values.
         assert_eq!(
-            super::estimated_batching_bytes_per_row(&schema, &ds),
+            super::estimated_batching_bytes_per_row(&schema, &ds, &MeasuredWidths::default()),
+            Some(4110.0)
+        );
+        assert_eq!(
+            super::estimated_batching_bytes_per_row(&schema, &ds, &measured),
             Some(4110.0)
         );
         assert_eq!(
@@ -2810,7 +2828,7 @@ mod tests {
             None
         );
         assert_eq!(
-            super::estimated_batching_bytes_per_row(&emitted, &dataset),
+            super::estimated_batching_bytes_per_row(&emitted, &dataset, &MeasuredWidths::default()),
             None
         );
     }
@@ -2834,11 +2852,15 @@ mod tests {
         let actual = array.get_array_memory_size() as f64 / 1_000.0;
         let measured = MeasuredWidths::from_iter([(field.clone(), actual)]);
         let reported =
-            super::arrow_bytes_per_row(&field, &measured, super::UnmeasuredDictionary::Unknown)
+            super::arrow_bytes_per_row(&field, &measured, super::DictionarySizing::SharedValues)
                 .expect("a measured dictionary reports its measurement");
         assert!(
             reported >= actual / 2.0,
             "actual={actual}, reported={reported}"
+        );
+        assert_eq!(
+            super::arrow_bytes_per_row(&field, &measured, super::DictionarySizing::KeysOnly),
+            Some(2.0)
         );
 
         // Cold, there is no width to report rather than a key-only under-estimate.
@@ -2846,7 +2868,7 @@ mod tests {
             super::arrow_bytes_per_row(
                 &field,
                 &MeasuredWidths::default(),
-                super::UnmeasuredDictionary::Unknown
+                super::DictionarySizing::SharedValues
             ),
             None
         );
@@ -3056,7 +3078,7 @@ mod tests {
             super::arrow_bytes_per_row(
                 &field,
                 &MeasuredWidths::default(),
-                super::UnmeasuredDictionary::Unknown
+                super::DictionarySizing::SharedValues
             ),
             expected
         );

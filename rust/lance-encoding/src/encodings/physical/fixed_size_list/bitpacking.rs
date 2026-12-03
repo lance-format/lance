@@ -359,7 +359,7 @@ impl<'a> IntegerListValues<'a> {
         }
         let encoding = self.encoding(EncodingUtils::out_of_line_bitpacking(
             self.leaf.bits_per_value,
-            EncodingUtils::flat(width, None),
+            width,
         ));
         Ok(Some(ZippedListPlan {
             row_bytes,

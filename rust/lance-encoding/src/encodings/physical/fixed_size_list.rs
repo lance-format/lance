@@ -157,7 +157,7 @@ pub fn validate_fixed_size_list_type(
                 return Some(bitpacking.uncompressed_bits_per_value);
             }
             Compression::Alp(alp) => return Some(alp.bits_per_value.into()),
-            Compression::ByteStreamSplit(bss) => &bss.values,
+            Compression::ByteStreamSplit(bss) => return Some(bss.bits_per_value),
             Compression::Rle(rle) => &rle.values,
             Compression::General(general) => &general.values,
             _ => return None,

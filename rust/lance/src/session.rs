@@ -15,7 +15,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_index::IndexType;
 use lance_io::object_store::ObjectStoreRegistry;
-use lance_io::spill::{LocalSpillStore, SpillStore};
+use lance_io::spill::SpillStore;
 
 pub use lance_core::utils::request_planner::{
     RequestPlannerConfig, RequestTimeModel, RequestTimeSegment,
@@ -97,8 +97,6 @@ pub struct Session {
     pub(crate) row_id_fragment_registry: Arc<crate::dataset::rowids::cache::RowIdFragmentRegistry>,
 
     pub(crate) index_extensions: HashMap<(IndexType, String), Arc<dyn IndexExtension>>,
-
-    spill_store: Arc<dyn SpillStore>,
 
     /// The origin latency class the process declares for the IVF_RQ indexes
     /// this session opens; see [`Self::with_index_origin_latency`]. `None`
@@ -256,7 +254,7 @@ impl Session {
     ///     .with_spill_store(Arc::new(LocalSpillStore::with_cap(1 << 30).unwrap()));
     /// ```
     pub fn with_spill_store(mut self, store: Arc<dyn SpillStore>) -> Self {
-        self.spill_store = store;
+        Arc::make_mut(&mut self.table_session).set_spill_store(store);
         self
     }
 
@@ -413,7 +411,7 @@ impl Session {
     /// Callers use this to obtain reclaimable scratch space for intermediate
     /// state that overflows memory (e.g. index builders).
     pub fn spill_store(&self) -> &dyn SpillStore {
-        &*self.spill_store
+        self.table_session.spill_store()
     }
 
     /// Create a session with custom backends for both caches.
@@ -475,7 +473,6 @@ impl Session {
             table_session: Arc::new(table_session),
             row_id_fragment_registry: Default::default(),
             index_extensions: HashMap::new(),
-            spill_store: Arc::new(LocalSpillStore::default()),
             index_origin_latency: None,
             index_resident_columns: ResidentColumnsSetting::Auto,
             ivf_request_planner: None,
@@ -1168,7 +1165,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_custom_spill_store_injected() {
-        let capped = Arc::new(LocalSpillStore::with_cap(50).unwrap());
+        let capped = Arc::new(lance_io::spill::LocalSpillStore::with_cap(50).unwrap());
         let session = Session::default().with_spill_store(capped);
 
         let (mut writer, _spill) = session.spill_store().new_spill().await.unwrap();

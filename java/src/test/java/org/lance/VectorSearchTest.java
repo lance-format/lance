@@ -67,6 +67,28 @@ public class VectorSearchTest {
   // TODO: fix in https://github.com/lancedb/lance/issues/2956
 
   @Test
+  void testHybridDatasetSql() throws Exception {
+    String queryVector = String.join(",", Collections.nCopies(32, "0"));
+    String sql =
+        "SELECT i, _relevance_score FROM hybrid('dataset', "
+            + "'{\"column\":\"vec\",\"q\":["
+            + queryVector
+            + "]}', "
+            + "'{\"match\":{\"column\":\"s\",\"terms\":\"1\"}}', "
+            + "'{\"vector_candidates\":1,\"fts_candidates\":1,\"limit\":1,\"filter\":\"i = 1\"}')";
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("hybrid_sql"));
+        Dataset data = fixture.create();
+        ArrowReader reader = data.sql(sql).intoBatchRecords()) {
+      assertTrue(reader.loadNextBatch());
+      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+      assertEquals(1, root.getRowCount());
+      assertEquals(1, root.getVector("i").getObject(0));
+      assertEquals(2.0 / 61.0, (double) root.getVector("_relevance_score").getObject(0), 1e-12);
+      assertFalse(reader.loadNextBatch());
+    }
+  }
+
+  @Test
   void test_create_index() throws Exception {
     try (TestVectorDataset testVectorDataset =
         new TestVectorDataset(tempDir.resolve("test_create_index"))) {

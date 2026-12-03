@@ -18,6 +18,7 @@ use lance_encoding::{
         try_raw_per_value, try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
         try_variable_width_miniblock_with_generic_offsets, try_variable_width_per_value,
         try_wide_bitpacking_block, try_wide_bitpacking_miniblock_with_target,
+        with_integer_bitpacking_miniblock,
     },
     compression_config::{CompressionFieldParams, CompressionParams},
     data::DataBlock,
@@ -108,37 +109,36 @@ impl CompressionStrategy for Strategy {
         if let Some(compressor) = try_pcodec_miniblock(field, data, &params)? {
             return Ok(compressor);
         }
-        let compressor = if let Some(compressor) =
-            try_uncompressed_fixed_width_miniblock(data, &params)
-        {
-            compressor
-        } else if let Some(compressor) = try_alp_miniblock(field, data, &params) {
-            compressor
-        } else if let Some(compressor) = try_byte_stream_split_miniblock(data, &params) {
-            compressor
-        } else if let Some(compressor) = try_child_rle_miniblock(data, &params) {
-            compressor
-        } else if let Some(compressor) = try_wide_bitpacking_miniblock_with_target(data, &params) {
-            compressor
-        } else if let Some(compressor) = try_raw_fixed_width_miniblock(data) {
-            compressor
-        } else if let Some(compressor) =
-            try_variable_width_miniblock_with_generic_offsets(field, data, &params)?
-        {
-            compressor
-        } else if let Some(compressor) = try_fixed_packed_struct_miniblock(data)? {
-            compressor
-        } else if let Some(compressor) = try_planar_fixed_size_list_miniblock(data) {
-            compressor
-        } else {
-            return Err(Error::not_supported_source(
-                format!(
-                    "Mini-block compression not yet supported for block type {}",
-                    data.name()
-                )
-                .into(),
-            ));
-        };
+        let compressor =
+            if let Some(compressor) = try_uncompressed_fixed_width_miniblock(data, &params) {
+                compressor
+            } else if let Some(compressor) = try_alp_miniblock(field, data, &params) {
+                compressor
+            } else if let Some(compressor) = try_byte_stream_split_miniblock(data, &params) {
+                compressor
+            } else if let Some(compressor) = try_child_rle_miniblock(data, &params) {
+                compressor
+            } else if let Some(fallback) = try_wide_bitpacking_miniblock_with_target(data, &params)
+                .or_else(|| try_raw_fixed_width_miniblock(data))
+            {
+                with_integer_bitpacking_miniblock(field, data, &params, fallback)
+            } else if let Some(compressor) =
+                try_variable_width_miniblock_with_generic_offsets(field, data, &params)?
+            {
+                compressor
+            } else if let Some(compressor) = try_fixed_packed_struct_miniblock(data)? {
+                compressor
+            } else if let Some(compressor) = try_planar_fixed_size_list_miniblock(data) {
+                compressor
+            } else {
+                return Err(Error::not_supported_source(
+                    format!(
+                        "Mini-block compression not yet supported for block type {}",
+                        data.name()
+                    )
+                    .into(),
+                ));
+            };
         finalize_miniblock_compressor(data, compressor, &params)
     }
 

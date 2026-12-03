@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    RecordBatchReader,
+    RecordBatchReader, UInt32Array,
     types::{UInt32Type, UInt64Type},
 };
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -165,19 +165,8 @@ async fn warm_indexed_inequality_search(index: &dyn ScalarIndex) {
     assert_eq!(row_ids.true_rows().len(), Some(54857600));
 }
 
-async fn warm_indexed_isin_search(index: &dyn ScalarIndex) {
-    let result = index
-        .search(
-            &SargableQuery::IsIn(vec![
-                ScalarValue::UInt32(Some(10000)),
-                ScalarValue::UInt32(Some(50000000)),
-                ScalarValue::UInt32(Some(150000000)), // Not found
-                ScalarValue::UInt32(Some(287123)),
-            ]),
-            &NoOpMetricsCollector,
-        )
-        .await
-        .unwrap();
+async fn warm_indexed_isin_search(index: &dyn ScalarIndex, query: &SargableQuery) {
+    let result = index.search(query, &NoOpMetricsCollector).await.unwrap();
     let SearchResult::Exact(row_ids) = result else {
         panic!("Expected exact results")
     };
@@ -262,8 +251,14 @@ fn bench_warm_indexed(c: &mut Criterion) {
         b.iter(|| rt.block_on(warm_indexed_inequality_search(index.as_ref())))
     });
 
+    let query = SargableQuery::IsIn(Arc::new(UInt32Array::from(vec![
+        10_000,
+        50_000_000,
+        150_000_000,
+        287_123,
+    ])));
     c.bench_function("windexed_is_in", |b| {
-        b.iter(|| rt.block_on(warm_indexed_isin_search(index.as_ref())))
+        b.iter(|| rt.block_on(warm_indexed_isin_search(index.as_ref(), &query)))
     });
 }
 

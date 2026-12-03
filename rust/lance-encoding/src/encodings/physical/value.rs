@@ -30,7 +30,10 @@ pub struct ValueEncoder {}
 
 impl ValueEncoder {
     /// Preserve the default byte and value budgets when no target is set.
-    fn default_values_per_chunk(bytes_per_word: u64, values_per_word: u64) -> Result<u64> {
+    pub(crate) fn default_values_per_chunk(
+        bytes_per_word: u64,
+        values_per_word: u64,
+    ) -> Result<u64> {
         let mut size_bytes = 2 * bytes_per_word;
         let mut num_vals = match values_per_word {
             1 => 2,

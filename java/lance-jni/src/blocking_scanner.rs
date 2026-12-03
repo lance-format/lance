@@ -314,6 +314,7 @@ pub(crate) struct ScannerOptions<'a> {
     pub offset_obj: JObject<'a>,
     pub query_obj: JObject<'a>,
     pub fts_query_obj: JObject<'a>,
+    pub fts_index_name_obj: JObject<'a>,
     pub prefilter: jboolean,
     pub with_row_id: jboolean,
     pub with_row_address: jboolean,
@@ -588,6 +589,10 @@ pub(crate) fn build_scanner_with_options<'a>(
         Ok(())
     })?;
 
+    if let Some(index_name) = env.get_string_opt(&options.fts_index_name_obj)? {
+        scanner.with_fts_index_name(index_name)?;
+    }
+
     if options.fast_search == JNI_TRUE {
         scanner.fast_search();
     }
@@ -695,6 +700,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     offset_obj: JObject<'local>,          // Optional<Integer>
     query_obj: JObject<'local>,           // Optional<Query>
     fts_query_obj: JObject<'local>,       // Optional<FullTextQuery>
+    fts_index_name_obj: JObject<'local>,  // Optional<String>
     prefilter: jboolean,                  // boolean
     with_row_id: jboolean,                // boolean
     with_row_address: jboolean,           // boolean
@@ -731,6 +737,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             offset_obj,
             query_obj,
             fts_query_obj,
+            fts_index_name_obj,
             prefilter,
             with_row_id,
             with_row_address,
@@ -769,6 +776,7 @@ fn inner_create_scanner<'local>(
     offset_obj: JObject<'local>,
     query_obj: JObject<'local>,
     fts_query_obj: JObject<'local>,
+    fts_index_name_obj: JObject<'local>,
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
@@ -806,6 +814,7 @@ fn inner_create_scanner<'local>(
         offset_obj,
         query_obj,
         fts_query_obj,
+        fts_index_name_obj,
         prefilter,
         with_row_id,
         with_row_address,

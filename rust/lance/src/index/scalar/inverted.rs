@@ -3,6 +3,10 @@
 
 #![allow(clippy::redundant_pub_crate)]
 
+mod selection;
+pub use selection::load_segments_with_index_name;
+pub(crate) use selection::{ResolvedFtsIndex, resolve_named_fts_index};
+
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,

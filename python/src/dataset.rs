@@ -25,7 +25,7 @@ use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
-use pyo3::exceptions::{PyAttributeError, PyStopIteration, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyStopIteration, PyTypeError};
 use pyo3::types::{PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{
@@ -1221,78 +1221,97 @@ impl Dataset {
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         if let Some(qf) = search_filter {
+            if let Some(index_name) = qf.index_name {
+                scanner
+                    .with_fts_index_name(index_name)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            }
             scanner
                 .filter_query(qf.inner)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         if let Some(full_text_query) = full_text_query {
             let fts_query = if let Ok(full_text_query) = full_text_query.cast::<PyDict>() {
-                let mut query = full_text_query
+                if let Some(index_name) = full_text_query.get_item("index_name")?
+                    && !index_name.is_none()
+                {
+                    scanner
+                        .with_fts_index_name(index_name.extract::<String>()?)
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                }
+                let query_value = full_text_query
                     .get_item("query")?
-                    .ok_or_else(|| PyKeyError::new_err("query must be specified"))?
-                    .to_string();
-                let columns = if let Some(columns) = full_text_query.get_item("columns")? {
-                    if columns.is_none() {
-                        None
-                    } else {
-                        Some(
-                            columns
-                                .cast::<PyList>()?
-                                .iter()
-                                .map(|c| c.extract::<String>())
-                                .collect::<PyResult<Vec<String>>>()?,
-                        )
-                    }
+                    .ok_or_else(|| PyKeyError::new_err("query must be specified"))?;
+                if let Ok(query) = query_value.cast::<PyFullTextQuery>() {
+                    FullTextSearchQuery::new_query(query.borrow().inner.clone())
                 } else {
-                    None
-                };
-
-                let is_phrase = query.len() >= 2 && query.starts_with('"') && query.ends_with('"');
-                let is_multi_match = columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
-                let document_granularity = match full_text_query.get_item("document_granularity")? {
-                    Some(value) if !value.is_none() => Some(
-                        DocumentGranularity::try_from(value.extract::<String>()?.as_str())
-                            .map_err(|err| PyValueError::new_err(err.to_string()))?,
-                    ),
-                    _ => None,
-                };
-
-                if is_phrase {
-                    // Remove the surrounding quotes for phrase queries
-                    query = query[1..query.len() - 1].to_string();
-                }
-
-                let query: FtsQuery = match (is_phrase, is_multi_match) {
-                    (false, _) => {
-                        let mut query = MatchQuery::new(query);
-                        if let Some(document_granularity) = document_granularity {
-                            query = query.with_document_granularity(document_granularity);
+                    let mut query = query_value.extract::<String>()?;
+                    let columns = if let Some(columns) = full_text_query.get_item("columns")? {
+                        if columns.is_none() {
+                            None
+                        } else {
+                            Some(
+                                columns
+                                    .cast::<PyList>()?
+                                    .iter()
+                                    .map(|c| c.extract::<String>())
+                                    .collect::<PyResult<Vec<String>>>()?,
+                            )
                         }
-                        query.into()
+                    } else {
+                        None
+                    };
+
+                    let is_phrase =
+                        query.len() >= 2 && query.starts_with('"') && query.ends_with('"');
+                    let is_multi_match =
+                        columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
+                    let document_granularity =
+                        match full_text_query.get_item("document_granularity")? {
+                            Some(value) if !value.is_none() => Some(
+                                DocumentGranularity::try_from(value.extract::<String>()?.as_str())
+                                    .map_err(|err| PyValueError::new_err(err.to_string()))?,
+                            ),
+                            _ => None,
+                        };
+
+                    if is_phrase {
+                        // Remove the surrounding quotes for phrase queries
+                        query = query[1..query.len() - 1].to_string();
                     }
-                    (true, false) => {
-                        let mut query = PhraseQuery::new(query);
-                        if let Some(document_granularity) = document_granularity {
-                            query = query.with_document_granularity(document_granularity);
+
+                    let query: FtsQuery = match (is_phrase, is_multi_match) {
+                        (false, _) => {
+                            let mut query = MatchQuery::new(query);
+                            if let Some(document_granularity) = document_granularity {
+                                query = query.with_document_granularity(document_granularity);
+                            }
+                            query.into()
                         }
-                        query.into()
+                        (true, false) => {
+                            let mut query = PhraseQuery::new(query);
+                            if let Some(document_granularity) = document_granularity {
+                                query = query.with_document_granularity(document_granularity);
+                            }
+                            query.into()
+                        }
+                        (true, true) => {
+                            return Err(PyValueError::new_err(
+                                "Phrase queries cannot be used with multiple columns.",
+                            ));
+                        }
+                    };
+                    let mut query = FullTextSearchQuery::new_query(query);
+                    if let Some(cols) = columns {
+                        query = query.with_columns(&cols).map_err(|e| {
+                            PyValueError::new_err(format!(
+                                "Failed to set full text search columns: {}",
+                                e
+                            ))
+                        })?;
                     }
-                    (true, true) => {
-                        return Err(PyValueError::new_err(
-                            "Phrase queries cannot be used with multiple columns.",
-                        ));
-                    }
-                };
-                let mut query = FullTextSearchQuery::new_query(query);
-                if let Some(cols) = columns {
-                    query = query.with_columns(&cols).map_err(|e| {
-                        PyValueError::new_err(format!(
-                            "Failed to set full text search columns: {}",
-                            e
-                        ))
-                    })?;
+                    query
                 }
-                query
             } else if let Ok(query) = full_text_query.cast::<PyFullTextQuery>() {
                 let query = query.borrow();
                 FullTextSearchQuery::new_query(query.inner.clone())
@@ -2705,6 +2724,18 @@ impl Dataset {
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<PyLance<IndexMetadata>> {
+        // An external encoder can release Python while it reads a pinned snapshot.
+        if let Some(kwargs) = kwargs
+            && let Some(expected) = get_dict_opt::<u64>(kwargs, "_expected_dataset_version")?
+        {
+            let current = self.ds.version_id();
+            if current != expected {
+                return Err(PyRuntimeError::new_err(format!(
+                    "The dataset changed during cuVS index preparation from version {expected} to {current}. Retry create_index on the current dataset."
+                )));
+            }
+        }
+
         let columns: Vec<&str> = columns.iter().map(|s| &**s).collect();
         let index_type = index_type.to_uppercase();
         let idx_type = match index_type.as_str() {
@@ -3104,10 +3135,22 @@ impl Dataset {
             .map_err(|err| PyIOError::new_err(err.to_string()))
     }
 
-    fn data_stats(&self) -> PyResult<PyLance<DataStatistics>> {
-        rt().block_on(None, self.ds.calculate_data_stats())?
-            .infer_error()
-            .map(PyLance)
+    #[pyo3(signature = (*, include_blob_objects = false))]
+    fn data_stats(
+        &self,
+        include_blob_objects: bool,
+    ) -> PyResult<PyLance<(DataStatistics, Option<u64>)>> {
+        rt().block_on(None, async {
+            let fields = self.ds.calculate_data_stats().await?;
+            let bytes = if include_blob_objects {
+                Some(self.ds.referenced_blob_object_bytes().await?)
+            } else {
+                None
+            };
+            Ok::<_, lance::Error>((fields, bytes))
+        })?
+        .infer_error()
+        .map(PyLance)
     }
 
     /// Global `[min, max]` for `column` from its ZoneMap index, without a scan.
@@ -5040,6 +5083,12 @@ fn prepare_vector_index_params(
             ivf_params.precomputed_partitions_file = Some(f.to_string());
         };
 
+        ivf_params.precomputed_partition_artifact_uri =
+            get_dict_opt(kwargs, "precomputed_partition_artifact_uri")?;
+        if ivf_params.precomputed_partition_artifact_uri.is_some() {
+            ivf_params.retrain = get_dict_opt(kwargs, "retrain")?.unwrap_or_default();
+        }
+
         if let Some(storage_options) = storage_options {
             ivf_params.storage_options = Some(storage_options);
         }
@@ -5185,7 +5234,6 @@ mod tests {
     use std::ffi::CStr;
     use std::time::Instant;
 
-    use pyo3::exceptions::PyRuntimeError;
     use pyo3::types::{PyCFunction, PyDictMethods};
 
     use crate::executor::SIGNAL_CHECK_INTERVAL;

@@ -50,6 +50,47 @@ fn select_impact_scorer(
     Arc::clone(prepared_scorer)
 }
 
+pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
+    indices: impl ExactSizeIterator<Item = &'a InvertedIndex> + Clone,
+    tokens: &Tokens,
+    params: &FtsSearchParams,
+    operator: Operator,
+    flat: Option<&BTreeMap<u32, BTreeSet<String>>>,
+) -> Result<Tokens> {
+    super::super::select_fuzzy_terms(
+        tokens,
+        operator,
+        params.phrase_slop.is_some(),
+        params.max_expansions,
+        |group, term| {
+            flat.and_then(|groups| groups.get(&group))
+                .is_some_and(|terms| terms.contains(term))
+                || indices
+                    .clone()
+                    .any(|index| index.partitions.iter().any(|p| p.map(term).is_some()))
+        },
+        |group, sources, limit| {
+            let mut candidates = BTreeSet::new();
+            if let Some(flat_terms) = flat.and_then(|groups| groups.get(&group)) {
+                candidates.extend(flat_terms.iter().take(limit).cloned());
+            }
+            if indices.len() != 0 {
+                for source in sources {
+                    let automaton = FuzzyAutomaton::new(source, tokens.token_type(), params)?;
+                    for index in indices.clone() {
+                        index.collect_fuzzy_candidates_with_automaton(
+                            &automaton,
+                            limit,
+                            &mut candidates,
+                        )?;
+                    }
+                }
+            }
+            Ok(candidates)
+        },
+    )
+}
+
 impl InvertedIndex {
     /// Add this segment's lexicographically smallest fuzzy candidates for one
     /// compiled query-token automaton to a caller-owned cross-segment merge
@@ -421,58 +462,7 @@ impl InvertedIndex {
     /// order or splitting the same corpus into more partitions cannot change
     /// which terms a fuzzy query matches.
     pub fn expand_fuzzy_tokens(&self, tokens: &Tokens, params: &FtsSearchParams) -> Result<Tokens> {
-        let initial_capacity = tokens.len().min(params.max_expansions);
-        let mut expanded_tokens = Vec::with_capacity(initial_capacity);
-        let mut expanded_positions = Vec::with_capacity(initial_capacity);
-        let mut expanded_groups = Vec::with_capacity(initial_capacity);
-        let mut seen = HashSet::new();
-        let mut source_terms_by_group = BTreeMap::<u32, (u32, Vec<&str>)>::new();
-        for token_idx in 0..tokens.len() {
-            source_terms_by_group
-                .entry(tokens.position_for_query(token_idx, params.phrase_slop.is_some()))
-                .or_insert_with(|| (tokens.position(token_idx), Vec::new()))
-                .1
-                .push(tokens.get_token(token_idx));
-        }
-        for (group, (position, source_terms)) in source_terms_by_group {
-            let remaining = params.max_expansions.saturating_sub(expanded_tokens.len());
-            if remaining == 0 {
-                break;
-            }
-            // Each partition contributes at most its `remaining`
-            // lexicographically smallest candidates, so the global
-            // lex-smallest `remaining` selection below is unaffected by the
-            // per-partition truncation.
-            let mut candidates = BTreeSet::new();
-            let mut seen_source_terms = HashSet::new();
-            for source_term in source_terms {
-                if !seen_source_terms.insert(source_term) {
-                    continue;
-                }
-                let automaton = FuzzyAutomaton::new(source_term, tokens.token_type(), params)?;
-                self.collect_fuzzy_candidates_with_automaton(
-                    &automaton,
-                    remaining,
-                    &mut candidates,
-                )?;
-            }
-            for candidate in candidates {
-                if expanded_tokens.len() >= params.max_expansions {
-                    break;
-                }
-                if seen.insert((candidate.clone(), group)) {
-                    expanded_tokens.push(candidate);
-                    expanded_positions.push(position);
-                    expanded_groups.push(group);
-                }
-            }
-        }
-        Ok(Tokens::with_positions(
-            expanded_tokens,
-            expanded_positions,
-            tokens.token_type().clone(),
-        )
-        .with_term_groups(expanded_groups))
+        expand_fuzzy_vocabulary(std::iter::once(self), tokens, params, Operator::Or, None)
     }
 
     /// Search documents that match the query and return row ids sorted by BM25 score.
@@ -588,7 +578,13 @@ impl InvertedIndex {
         // final token list, so the matched terms cannot depend on how the
         // corpus happens to be partitioned.
         let tokens = if uses_fuzzy_expansion(params.fuzziness) {
-            let expanded = Arc::new(self.expand_fuzzy_tokens(tokens.as_ref(), params.as_ref())?);
+            let expanded = Arc::new(expand_fuzzy_vocabulary(
+                std::iter::once(self),
+                tokens.as_ref(),
+                params.as_ref(),
+                operator,
+                None,
+            )?);
             if operator == Operator::And || params.phrase_slop.is_some() {
                 // AND/phrase semantics require every original token position
                 // to keep at least one expansion; a position that expands to

@@ -888,6 +888,7 @@ impl FtsCoveringExec {
         input: Arc<dyn ExecutionPlan>,
         projection: &Projection,
         query: &FullTextSearchQuery,
+        index_name: Option<&str>,
         take: impl Fn(Arc<dyn ExecutionPlan>, Projection) -> Result<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if dataset.manifest().reader_feature_flags
@@ -928,7 +929,8 @@ impl FtsCoveringExec {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, segment)| {
-                    (segment.keyed_fields() == [key.id]
+                    (index_name.is_none_or(|name| segment.name == name)
+                        && segment.keyed_fields() == [key.id]
                         && segment.covering_fields.contains(&field.id)
                         && segment
                             .fragment_bitmap

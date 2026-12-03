@@ -641,14 +641,14 @@ impl JsonQuery {
         if let Some(query) = query.downcast_ref::<BloomFilterQuery>() {
             return match query {
                 BloomFilterQuery::Equals(value) => Some(value.data_type()),
-                BloomFilterQuery::IsIn(values) => values.first().map(|v| v.data_type()),
+                BloomFilterQuery::IsIn(values) => Some(values.data_type().clone()),
                 BloomFilterQuery::IsNull() => None,
             };
         }
         if let Some(query) = query.downcast_ref::<SargableQuery>() {
             return match query {
                 SargableQuery::Equals(value) => Some(value.data_type()),
-                SargableQuery::IsIn(values) => values.first().map(|v| v.data_type()),
+                SargableQuery::IsIn(values) => Some(values.data_type().clone()),
                 SargableQuery::LikePrefix(prefix) => Some(prefix.data_type()),
                 SargableQuery::FullTextSearch(_) => Some(DataType::Utf8),
                 SargableQuery::IsNull() => None,
@@ -883,7 +883,7 @@ impl ScalarQueryParser for JsonQueryParser {
         } else {
             (
                 self.target_parser.visit_in_list(column, &keys)?,
-                SargableQuery::IsIn(serialized),
+                SargableQuery::IsIn(ScalarValue::iter_to_array(serialized).ok()?),
             )
         };
         let Some(ScalarIndexExpr::Query(mut search)) = target.scalar_query else {

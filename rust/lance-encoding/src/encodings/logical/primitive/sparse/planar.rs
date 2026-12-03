@@ -601,26 +601,14 @@ impl PlanarSparseScheduler {
                         "Sparse chunked values contain dense level metadata",
                     ));
                 }
-                if v.compression.is_none() || v.dictionary.is_some() != (v.num_dictionary_items > 0)
-                {
-                    return Err(Error::invalid_input(
-                        "Sparse chunked value compression or dictionary is invalid",
-                    ));
-                }
                 ValueStorage::Chunked(MiniBlockScheduler::try_new(
                     buffers,
                     page.priority,
                     leaf_slots,
-                    &metadata::MiniBlockLayout {
-                        value_compression: v.compression.clone(),
-                        dictionary: v.dictionary.clone(),
-                        num_dictionary_items: v.num_dictionary_items,
-                        num_buffers: v.num_buffers,
-                        num_items: leaf_slots,
-                        layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
-                        has_large_chunk: true,
-                        ..Default::default()
-                    },
+                    &v.miniblock_layout(
+                        vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+                        leaf_slots,
+                    )?,
                     decompressors,
                 )?)
             }
