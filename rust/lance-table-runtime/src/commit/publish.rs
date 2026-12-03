@@ -259,7 +259,7 @@ async fn read_manifest_transaction(
     if let Some(position) = manifest.transaction_section {
         let reader = if let Some(size) = location.size {
             object_store
-                .open_with_size(&location.path, size as usize)
+                .open_with_size_u64(&location.path, size)
                 .await?
         } else {
             object_store.open(&location.path).await?

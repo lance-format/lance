@@ -2493,13 +2493,9 @@ impl<'a> CleanupTask<'a> {
             .ok_or_else(|| Error::index("Index details is not for the fragment reuse index"))?;
         let content =
             crate::index::frag_reuse::extract_raw_frag_reuse_content(details, |file| async move {
-                let end = file
-                    .offset
-                    .checked_add(file.size)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| {
-                        Error::corrupt_file_named("FRI details", "external FRI range overflow")
-                    })?;
+                let end = file.offset.checked_add(file.size).ok_or_else(|| {
+                    Error::corrupt_file_named("FRI details", "external FRI range overflow")
+                })?;
                 let (store, indices_dir) = match entry.base_id {
                     None => (None, branch_root.clone().join(crate::dataset::INDICES_DIR)),
                     Some(id) => {
@@ -2544,7 +2540,7 @@ impl<'a> CleanupTask<'a> {
                 store
                     .open(&path)
                     .await?
-                    .get_range(file.offset as usize..end)
+                    .get_range_u64(file.offset..end)
                     .await
                     .map_err(Error::from)
             })

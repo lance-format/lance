@@ -349,7 +349,9 @@ impl TaggedManifest {
                 // Read the selected sections and their manifest in one response.
                 // The initial footer provides offsets, not an object identity.
                 let mut body = if let Some(reader) = snapshot {
-                    reader.get_range_stream(first..size).await?
+                    reader
+                        .get_range_stream_u64(first as u64..size as u64)
+                        .await?
                 } else {
                     let (_, observed, body) = store
                         .read_object_stream(
