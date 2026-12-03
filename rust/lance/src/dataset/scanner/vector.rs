@@ -420,65 +420,7 @@ impl Scanner {
 
         if let Some((index_name, index_segments, index_metric)) = index_and_segments {
             if let Some(factor) = self.quantized_refine_factor {
-                let candidate_count = q.k
-                    .checked_mul(q.refine_factor.unwrap_or(1) as usize)
-                    .and_then(|count| count.checked_mul(factor as usize))
-                    .ok_or_else(|| Error::invalid_input(format!(
-                        "quantized refinement candidate count overflows: k={}, quantized_refine_factor={factor}, exact_refine_factor={}",
-                        q.k, q.refine_factor.unwrap_or(1)
-                    )))?;
-                if matches!(&vector_type, DataType::List(_)) {
-                    return Err(Error::not_supported(
-                        "quantized refinement is not supported for multivector columns",
-                    ));
-                }
-                for segment in &index_segments {
-                    let unsupported_index = || {
-                        Error::not_supported(format!(
-                            "quantized refinement requires an IVF_RQ flat, IVF_SQ, or IVF_HNSW_SQ index, got {} (segment {})",
-                            segment
-                                .index_details
-                                .as_ref()
-                                .map(|details| {
-                                    crate::index::vector::details::derive_vector_index_type(details)
-                                })
-                                .unwrap_or_else(|| "legacy index".to_string()),
-                            segment.uuid
-                        ))
-                    };
-                    let raw_details = segment
-                        .index_details
-                        .as_ref()
-                        .ok_or_else(unsupported_index)?;
-                    let details = raw_details
-                        .to_msg::<VectorIndexDetails>()
-                        .map_err(|error| {
-                            Error::index(format!(
-                                "invalid vector index details for segment {}: {error}",
-                                segment.uuid
-                            ))
-                        })?;
-                    match &details.compression {
-                        Some(Compression::Rq(_)) if details.hnsw_index_config.is_none() => {}
-                        Some(Compression::Sq(sq)) => {
-                            if sq.num_bits != 8 {
-                                return Err(Error::not_supported(format!(
-                                    "quantized refinement requires SQ8, got SQ num_bits={}",
-                                    sq.num_bits
-                                )));
-                            }
-                            if details.hnsw_index_config.is_some()
-                                && let Some(ef) = q.ef
-                                && ef < candidate_count
-                            {
-                                return Err(Error::invalid_input(format!(
-                                    "ef must be greater than or equal to the quantized refinement candidate count: ef={ef}, candidate_count={candidate_count}"
-                                )));
-                            }
-                        }
-                        _ => return Err(unsupported_index()),
-                    }
-                }
+                Self::validate_quantized_refine(&q, &vector_type, &index_segments, factor)?;
             }
             // Use the index's metric type
             q.metric_type = Some(index_metric);
@@ -617,10 +559,26 @@ impl Scanner {
 
             Ok(knn_node)
         } else {
-            if self.quantized_refine_factor.is_some() {
-                return Err(Error::not_supported(
-                    "quantized refinement requires an IVF_RQ flat, IVF_SQ, or IVF_HNSW_SQ vector index",
-                ));
+            if let Some(factor) = self.quantized_refine_factor {
+                // An index still awaiting training answers by flat search, as
+                // long as it could refine once trained.
+                let awaiting_training = indices
+                    .iter()
+                    .filter(|index| {
+                        index.fields.first() == Some(&column_id)
+                            && is_definition_only_segment(index)
+                            && (q.metric_type.is_none()
+                                || q.metric_type
+                                    == crate::index::vector::details::metric_type_from_index_metadata(index))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if awaiting_training.is_empty() {
+                    return Err(Error::not_supported(
+                        "quantized refinement requires an IVF_RQ flat, IVF_SQ, or IVF_HNSW_SQ vector index",
+                    ));
+                }
+                Self::validate_quantized_refine(&q, &vector_type, &awaiting_training, factor)?;
             }
             if self.fast_search {
                 return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(
@@ -1455,6 +1413,75 @@ impl Scanner {
         } else {
             self.dataset.table_state.fragment_bitmap.as_ref().clone()
         }
+    }
+
+    /// Reject a quantized refinement that `segments` could not serve.
+    fn validate_quantized_refine(
+        q: &Query,
+        vector_type: &DataType,
+        segments: &[IndexMetadata],
+        factor: u32,
+    ) -> Result<()> {
+        let candidate_count = q.k
+            .checked_mul(q.refine_factor.unwrap_or(1) as usize)
+            .and_then(|count| count.checked_mul(factor as usize))
+            .ok_or_else(|| Error::invalid_input(format!(
+                "quantized refinement candidate count overflows: k={}, quantized_refine_factor={factor}, exact_refine_factor={}",
+                q.k, q.refine_factor.unwrap_or(1)
+            )))?;
+        if matches!(vector_type, DataType::List(_)) {
+            return Err(Error::not_supported(
+                "quantized refinement is not supported for multivector columns",
+            ));
+        }
+        for segment in segments {
+            let unsupported_index = || {
+                Error::not_supported(format!(
+                    "quantized refinement requires an IVF_RQ flat, IVF_SQ, or IVF_HNSW_SQ index, got {} (segment {})",
+                    segment
+                        .index_details
+                        .as_ref()
+                        .map(|details| {
+                            crate::index::vector::details::derive_vector_index_type(details)
+                        })
+                        .unwrap_or_else(|| "legacy index".to_string()),
+                    segment.uuid
+                ))
+            };
+            let raw_details = segment
+                .index_details
+                .as_ref()
+                .ok_or_else(unsupported_index)?;
+            let details = raw_details
+                .to_msg::<VectorIndexDetails>()
+                .map_err(|error| {
+                    Error::index(format!(
+                        "invalid vector index details for segment {}: {error}",
+                        segment.uuid
+                    ))
+                })?;
+            match &details.compression {
+                Some(Compression::Rq(_)) if details.hnsw_index_config.is_none() => {}
+                Some(Compression::Sq(sq)) => {
+                    if sq.num_bits != 8 {
+                        return Err(Error::not_supported(format!(
+                            "quantized refinement requires SQ8, got SQ num_bits={}",
+                            sq.num_bits
+                        )));
+                    }
+                    if details.hnsw_index_config.is_some()
+                        && let Some(ef) = q.ef
+                        && ef < candidate_count
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "ef must be greater than or equal to the quantized refinement candidate count: ef={ef}, candidate_count={candidate_count}"
+                        )));
+                    }
+                }
+                _ => return Err(unsupported_index()),
+            }
+        }
+        Ok(())
     }
 
     fn retain_relevant_index_segments(

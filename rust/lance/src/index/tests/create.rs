@@ -659,6 +659,128 @@ async fn test_create_index_without_a_codebook_trains_on_a_small_table(
     );
 }
 
+/// An index declared before its column holds a vector is recorded as a
+/// definition whatever its type, and optimize trains it once vectors arrive.
+#[rstest]
+#[case::ivf_flat(VectorIndexParams::ivf_flat(1, DistanceType::L2))]
+#[case::ivf_pq(VectorIndexParams::ivf_pq(1, 8, 4, DistanceType::L2, 1))]
+#[case::ivf_sq(VectorIndexParams::with_ivf_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    SQBuildParams::default()
+))]
+#[case::ivf_rq(VectorIndexParams::ivf_rq(1, 8, DistanceType::L2))]
+#[case::ivf_hnsw_flat(VectorIndexParams::ivf_hnsw(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    HnswBuildParams::default()
+))]
+#[case::ivf_hnsw_pq(VectorIndexParams::with_ivf_hnsw_pq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    HnswBuildParams::default(),
+    PQBuildParams::new(4, 8)
+))]
+#[case::ivf_hnsw_sq(VectorIndexParams::with_ivf_hnsw_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    HnswBuildParams::default(),
+    SQBuildParams::default()
+))]
+#[case::ivf_hnsw_rq(VectorIndexParams::with_ivf_hnsw_rq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    HnswBuildParams::default(),
+    lance_index::vector::bq::RQBuildParams::default()
+))]
+#[tokio::test]
+async fn test_index_over_no_vectors_trains_once_they_arrive(#[case] params: VectorIndexParams) {
+    let test_dir = tempfile::tempdir().unwrap();
+    let mut dataset = partly_null_vector_dataset(test_dir.path(), 100, 0).await;
+
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .expect("a column with no vectors still accepts an index");
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .expect("optimize has nothing to train on yet");
+    assert!(segment_covers_nothing(
+        &dataset.load_indices().await.unwrap()[0]
+    ));
+
+    let mut dataset = append_vectors(test_dir.path(), 3000).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let indices = dataset.load_indices().await.unwrap();
+    assert_eq!(indices.len(), 1);
+    assert!(!segment_covers_nothing(&indices[0]));
+
+    let results = dataset
+        .scan()
+        .nearest("vector", &Float32Array::from(vec![0.0_f32; 16]), 5)
+        .unwrap()
+        .fast_search()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(results.num_rows(), 5);
+}
+
+/// Quantized refinement against an index still awaiting training answers by
+/// flat search, unless the index is of a type that could never refine.
+#[tokio::test]
+async fn test_quantized_refine_against_a_definition_only_index() {
+    let query = Float32Array::from(vec![0.0_f32; 16]);
+    let sq = VectorIndexParams::with_ivf_sq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(1),
+        SQBuildParams::default(),
+    );
+    let pq = VectorIndexParams::ivf_pq(1, 8, 4, DistanceType::L2, 1);
+    for (params, refines) in [(sq, true), (pq, false)] {
+        let test_dir = tempfile::tempdir().unwrap();
+        let mut dataset = partly_null_vector_dataset(test_dir.path(), 100, 0).await;
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, false)
+            .await
+            .unwrap();
+        let dataset = append_vectors(test_dir.path(), 100).await;
+        assert!(segment_covers_nothing(
+            &dataset.load_indices().await.unwrap()[0]
+        ));
+
+        let mut scan = dataset.scan();
+        scan.nearest("vector", &query, 5)
+            .unwrap()
+            .quantized_refine(2);
+        match scan.try_into_batch().await {
+            Ok(results) => assert!(refines && results.num_rows() == 5),
+            Err(error) => assert!(!refines && error.to_string().contains("got IVF_PQ")),
+        }
+    }
+}
+
+/// Rows of empty lists hold no vectors either.
+#[tokio::test]
+async fn test_index_over_empty_multivector_lists_records_a_definition() {
+    let test_dir = tempfile::tempdir().unwrap();
+    let mut dataset = multivector_dataset_with(test_dir.path(), &[0; 100]).await;
+
+    let params = VectorIndexParams::ivf_flat(1, DistanceType::Cosine);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+
+    assert!(segment_covers_nothing(
+        &dataset.load_indices().await.unwrap()[0]
+    ));
+}
+
 /// A multivector row holds a list, so the floor counts the vectors in the
 /// lists rather than the rows that carry them.
 #[tokio::test]
