@@ -2232,6 +2232,9 @@ public class Dataset implements Closeable {
    * <p>The zonemap index file is typically small (one row per zone), so this is a lightweight
    * metadata-only operation suitable for calling on the driver during scan planning.
    *
+   * <p>Each zone names its index and segment. A segment can keep zones that no longer describe the
+   * data; see {@link #getAllZonemapStats(String)} for which zones to keep.
+   *
    * @param columnName the column name
    * @return list of per-zone statistics, ordered by (fragment_id, zone_start)
    */
@@ -2245,6 +2248,42 @@ public class Dataset implements Closeable {
   }
 
   private native List<ZoneStats> nativeGetZonemapStats(String columnName);
+
+  /**
+   * Read the zone statistics of every zonemap index on a column.
+   *
+   * <p>{@link #getZonemapStats(String)} reads the first zonemap index it finds on the column; this
+   * method reads every one and returns the zones of each of its segments as they are persisted.
+   * Each zone carries the name of its index ({@link ZoneStats#getIndexName()}) and the UUID of its
+   * segment ({@link ZoneStats#getSegmentUuid()}). Bounds are converted, and a column whose type
+   * cannot be converted yields an empty list, exactly as in {@link #getZonemapStats(String)}. For
+   * an unsigned 64-bit column, a value above {@link Long#MAX_VALUE} in any segment of any of these
+   * indices yields an empty list.
+   *
+   * <p>Like the Rust {@code zone_statistics}, the result is not a snapshot of the current data. A
+   * segment keeps the zones of a fragment that was deleted, or whose column was replaced in place,
+   * after the segment was built, so a fragment can appear in several segments with values from
+   * different times. A caller that needs the current values keeps a zone only when the zone's
+   * fragment is still in the dataset and the fragment set of the zone's segment ({@link
+   * org.lance.index.Index#fragments()}) contains it; that set can still list removed fragments.
+   * Fragment ids and zone starts stay in the address space the segment was built in: after a
+   * compaction that deferred index remapping, a segment's zones name the fragments it replaced, so
+   * the check above keeps none of them. Data overlays committed after a segment was built are not
+   * reflected in its zones.
+   *
+   * @param columnName the column name
+   * @return the zones, grouped by index and then by segment
+   */
+  public List<ZoneStats> getAllZonemapStats(String columnName) {
+    Preconditions.checkArgument(
+        columnName != null && !columnName.isEmpty(), "columnName cannot be null or empty");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetAllZonemapStats(columnName);
+    }
+  }
+
+  private native List<ZoneStats> nativeGetAllZonemapStats(String columnName);
 
   /**
    * Get the table config of the dataset.
