@@ -18,8 +18,10 @@ use crate::{Dataset, io::exec::Planner};
 use crate::{Error, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, LargeListArray, ListArray, RecordBatch, StructArray, new_null_array,
+    Array, ArrayRef, GenericListArray, LargeListArray, ListArray, OffsetSizeTrait, RecordBatch,
+    StructArray, new_null_array,
 };
+use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, NullBuffer};
 use arrow_cast::CastOptions;
 use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::DFSchema;
@@ -820,9 +822,7 @@ impl UpdateJob {
                 })?;
                 Arc::new(json_array.into_inner())
             } else if let Some(declared) = blob_columns.get(column) {
-                map_blob_values(&new_values, declared, &|values: &ArrayRef| {
-                    logical_blobs(values, column)
-                })?
+                map_blob_values(&new_values, declared, None, column)?
             } else {
                 new_values
             };
@@ -1018,24 +1018,29 @@ fn logical_blob_field(blob: &Field) -> Field {
     .with_metadata(blob.metadata().clone())
 }
 
-/// `values` of `field` with each blob v2 field beneath it replaced by
-/// `blob(values)` in the logical layout; nesting, offsets and nulls are kept.
+/// `values` of `field` with each blob v2 field beneath it laid out as logical
+/// blob v2 values by `logical_blobs`; nesting, offsets and nulls are kept.
+/// `live` marks the rows that are logically present (`None`: all of them):
+/// rows under a null parent or outside the live list offsets are dead and are
+/// never refused.
 fn map_blob_values(
     values: &ArrayRef,
     field: &Field,
-    blob: &dyn Fn(&ArrayRef) -> DFResult<ArrayRef>,
+    live: Option<&NullBuffer>,
+    column: &str,
 ) -> DFResult<ArrayRef> {
     if field.is_blob_v2() {
-        return blob(values);
+        return logical_blobs(values, field, live, column);
     }
     let output = map_blob_fields(field, &logical_blob_field);
     Ok(match (field.data_type(), output.data_type()) {
         (DataType::Struct(children), DataType::Struct(fields)) => {
             let values = values.as_struct();
+            let live = NullBuffer::union(live, values.nulls());
             let columns = children
                 .iter()
                 .zip(values.columns())
-                .map(|(child, column)| map_blob_values(column, child, blob))
+                .map(|(child, values)| map_blob_values(values, child, live.as_ref(), column))
                 .collect::<DFResult<Vec<_>>>()?;
             Arc::new(StructArray::try_new(
                 fields.clone(),
@@ -1045,19 +1050,21 @@ fn map_blob_values(
         }
         (DataType::List(item), DataType::List(output)) => {
             let values = values.as_list::<i32>();
+            let live = live_list_items(values, live);
             Arc::new(ListArray::try_new(
                 output.clone(),
                 values.offsets().clone(),
-                map_blob_values(values.values(), item, blob)?,
+                map_blob_values(values.values(), item, live.as_ref(), column)?,
                 values.nulls().cloned(),
             )?)
         }
         (DataType::LargeList(item), DataType::LargeList(output)) => {
             let values = values.as_list::<i64>();
+            let live = live_list_items(values, live);
             Arc::new(LargeListArray::try_new(
                 output.clone(),
                 values.offsets().clone(),
-                map_blob_values(values.values(), item, blob)?,
+                map_blob_values(values.values(), item, live.as_ref(), column)?,
                 values.nulls().cloned(),
             )?)
         }
@@ -1065,21 +1072,88 @@ fn map_blob_values(
     })
 }
 
-/// Lay out values assigned to a blob v2 field of `column` as logical blob v2
-/// values: an external reference struct is cast by field name, and bytes
-/// become inline `data`.
-fn logical_blobs(values: &ArrayRef, column: &str) -> DFResult<ArrayRef> {
-    if matches!(values.data_type(), DataType::Struct(_)) {
-        // Strict, so a negative or overflowing bound fails instead of becoming null.
+/// The items of `list` that belong to a live, non-null row; items outside
+/// every such row's offsets are dead.
+fn live_list_items<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    live: Option<&NullBuffer>,
+) -> Option<NullBuffer> {
+    let rows = NullBuffer::union(live, list.nulls());
+    let offsets = list.offsets();
+    let items = list.values().len();
+    let first = offsets[0].as_usize();
+    let last = offsets[offsets.len() - 1].as_usize();
+    if rows.is_none() && first == 0 && last == items {
+        return None;
+    }
+    let mut builder = BooleanBufferBuilder::new(items);
+    builder.append_n(first, false);
+    for (row, bounds) in offsets.windows(2).enumerate() {
+        let row_live = match &rows {
+            Some(rows) => rows.is_valid(row),
+            None => true,
+        };
+        builder.append_n(bounds[1].as_usize() - bounds[0].as_usize(), row_live);
+    }
+    builder.append_n(items - last, false);
+    Some(NullBuffer::new(builder.finish()))
+}
+
+/// Lay out values assigned to the blob v2 field `blob` of `column` as logical
+/// blob v2 values: an external reference struct is converted by field name,
+/// and bytes become inline `data`. Only rows marked by `live` are checked.
+fn logical_blobs(
+    values: &ArrayRef,
+    blob: &Field,
+    live: Option<&NullBuffer>,
+    column: &str,
+) -> DFResult<ArrayRef> {
+    if let DataType::Struct(reference) = values.data_type() {
+        // The evaluated type can differ from the type `set` checked, for
+        // example after a CASE coerces its branches.
+        check_external_blob_reference(reference, blob, column)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let refuse = |reason: String| {
+            DataFusionError::External(Box::new(Error::invalid_input(format!(
+                "Cannot assign the external blob reference in column '{column}': {reason}"
+            ))))
+        };
+        // Safe, so a bound in a dead row cannot fail the batch; live rows are
+        // checked below.
         let options = CastOptions {
-            safe: false,
+            safe: true,
             ..Default::default()
         };
-        return cast_column(values, &BLOB_V2_LOGICAL_TYPE, &options).map_err(|error| {
-            DataFusionError::External(Box::new(Error::invalid_input(format!(
-                "Cannot assign the external blob reference in column '{column}': {error}"
-            ))))
-        });
+        let logical = cast_column(values, &BLOB_V2_LOGICAL_TYPE, &options)
+            .map_err(|error| refuse(error.to_string()))?;
+        let source = values.as_struct();
+        let live = NullBuffer::union(live, source.nulls());
+        for bound in ["position", "size"] {
+            let (Some(source), Some(converted)) = (
+                source.column_by_name(bound),
+                logical.as_struct().column_by_name(bound),
+            ) else {
+                continue;
+            };
+            let source_nulls = source.logical_nulls();
+            let refused = (0..source.len()).any(|row| {
+                let row_live = match &live {
+                    Some(live) => live.is_valid(row),
+                    None => true,
+                };
+                let source_set = match &source_nulls {
+                    Some(nulls) => nulls.is_valid(row),
+                    None => true,
+                };
+                row_live && source_set && converted.is_null(row)
+            });
+            if refused {
+                return Err(refuse(format!(
+                    "`{bound}` must be a non-negative integer that fits in 64 bits"
+                )));
+            }
+        }
+        return Ok(logical);
     }
     let children = BLOB_V2_LOGICAL_FIELDS
         .iter()
@@ -3713,7 +3787,7 @@ mod tests {
     )]
     #[case::negative_position(
         "named_struct('uri', '{inside}', 'position', -1, 'size', 4)",
-        "Can't cast value -1"
+        "`position` must be a non-negative integer"
     )]
     #[tokio::test]
     async fn test_update_refuses_invalid_external_blob_v2(
@@ -3743,6 +3817,185 @@ mod tests {
         assert!(error.to_string().contains(&fill(expected)), "{error}");
         let reopened = Dataset::open(&dataset_uri).await.unwrap();
         assert_eq!(reopened.version().version, version);
+    }
+
+    /// A value whose evaluated type or content is not a valid external
+    /// reference fails the update, whether `set` or the evaluation refuses it,
+    /// without committing a version.
+    #[rstest]
+    #[case::coerced_float_bound(
+        "blob",
+        "named_struct('uri', '{inside}', 'position', CASE WHEN id = 0 THEN 0 ELSE 1.5 END, 'size', 4)",
+        Some("{uri} or {uri, position, size}")
+    )]
+    #[case::mixed_struct_branches(
+        "blob",
+        "CASE WHEN id = 0 THEN named_struct('uri', '{inside}', 'x', 1, 'y', 4) \
+         ELSE named_struct('uri', '{inside}', 'position', 1, 'size', 4) END",
+        None
+    )]
+    #[case::nested_outside_bases(
+        "struct",
+        "named_struct('blob', named_struct('uri', '{outside}'))",
+        Some("'{outside}'")
+    )]
+    #[tokio::test]
+    async fn test_update_refuses_evaluated_external_blob_v2(
+        #[case] shape: &str,
+        #[case] value: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let (dir, dataset_uri, dataset) = write_external_base_dataset(shape).await;
+        let inside = write_external_object(&dir, "external/objects/new.bin", b"external payload");
+        let outside = write_external_object(&dir, "outside.bin", b"outside payload");
+        let fill = |text: &str| {
+            text.replace("{inside}", &inside)
+                .replace("{outside}", &outside)
+        };
+        let version = dataset.version().version;
+
+        let error = match UpdateBuilder::new(dataset).set("col", &fill(value)) {
+            Ok(builder) => match builder.build().unwrap().execute().await {
+                Ok(_) => panic!("the update is refused"),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        if let Some(expected) = expected {
+            assert!(error.to_string().contains(&fill(expected)), "{error}");
+        }
+        let reopened = Dataset::open(&dataset_uri).await.unwrap();
+        assert_eq!(reopened.version().version, version);
+    }
+
+    /// An external reference struct of `uri`, `position` and `size`, with
+    /// `valid` as its validity.
+    fn external_reference(positions: Vec<i64>, valid: Option<Vec<bool>>) -> ArrayRef {
+        let rows = positions.len();
+        let fields = Fields::from(vec![
+            Field::new("uri", DataType::Utf8, true),
+            Field::new("position", DataType::Int64, true),
+            Field::new("size", DataType::Int64, true),
+        ]);
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["file:///objects/new.bin"; rows])),
+            Arc::new(Int64Array::from(positions)),
+            Arc::new(Int64Array::from(vec![4; rows])),
+        ];
+        Arc::new(StructArray::try_new(fields, columns, valid.map(NullBuffer::from)).unwrap())
+    }
+
+    /// A negative bound is refused only in a live reference: a null
+    /// reference, a null parent struct, or list items outside the live
+    /// offsets never fail the conversion.
+    #[test]
+    fn test_map_blob_values_checks_only_live_bounds() {
+        use crate::blob_field;
+
+        let blob = blob_field("col", true);
+        let converted = map_blob_values(
+            &external_reference(vec![-1, 1], Some(vec![false, true])),
+            &blob,
+            None,
+            "col",
+        )
+        .unwrap();
+        assert!(converted.is_null(0));
+        assert!(converted.is_valid(1));
+
+        let Err(error) =
+            map_blob_values(&external_reference(vec![1, -1], None), &blob, None, "col")
+        else {
+            panic!("a live negative position is refused")
+        };
+        let message = error.to_string();
+        assert!(message.contains("column 'col'"), "{message}");
+        assert!(message.contains("`position`"), "{message}");
+        assert!(
+            matches!(
+                &error,
+                DataFusionError::External(source)
+                    if matches!(source.downcast_ref::<Error>(), Some(Error::InvalidInput { .. }))
+            ),
+            "{error:?}"
+        );
+
+        let item = Arc::new(Field::new(
+            "item",
+            external_reference(vec![], None).data_type().clone(),
+            true,
+        ));
+        let list_field = Field::new(
+            "col",
+            DataType::List(Arc::new(blob_field("item", true))),
+            true,
+        );
+        // The item at index 1 lies only under a null list row.
+        let under_null_row = ListArray::try_new(
+            item.clone(),
+            arrow_buffer::OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+            external_reference(vec![1, -1, 1], None),
+            Some(NullBuffer::from(vec![true, false, true])),
+        )
+        .unwrap();
+        let converted = map_blob_values(
+            &(Arc::new(under_null_row) as ArrayRef),
+            &list_field,
+            None,
+            "col",
+        )
+        .unwrap();
+        assert!(converted.is_null(1));
+        // The item at index 1 lies outside the live offsets.
+        let outside_offsets = ListArray::try_new(
+            item,
+            arrow_buffer::OffsetBuffer::new(vec![0, 1].into()),
+            external_reference(vec![1, -1], None),
+            None,
+        )
+        .unwrap();
+        map_blob_values(
+            &(Arc::new(outside_offsets) as ArrayRef),
+            &list_field,
+            None,
+            "col",
+        )
+        .unwrap();
+        let sliced = ListArray::try_new(
+            Arc::new(Field::new(
+                "item",
+                external_reference(vec![], None).data_type().clone(),
+                true,
+            )),
+            arrow_buffer::OffsetBuffer::new(vec![0, 1, 2].into()),
+            external_reference(vec![-1, 1], None),
+            None,
+        )
+        .unwrap()
+        .slice(1, 1);
+        map_blob_values(&(Arc::new(sliced) as ArrayRef), &list_field, None, "col").unwrap();
+
+        let parent_field = Field::new(
+            "col",
+            DataType::Struct(vec![Arc::new(blob_field("blob", true))].into()),
+            true,
+        );
+        let reference = external_reference(vec![-1], None);
+        let parent = StructArray::try_new(
+            vec![Arc::new(Field::new(
+                "blob",
+                reference.data_type().clone(),
+                true,
+            ))]
+            .into(),
+            vec![reference],
+            Some(NullBuffer::from(vec![false])),
+        )
+        .unwrap();
+        let converted =
+            map_blob_values(&(Arc::new(parent) as ArrayRef), &parent_field, None, "col").unwrap();
+        assert!(converted.is_null(0));
     }
 
     /// Only assigned columns are checked against the registered bases: an
