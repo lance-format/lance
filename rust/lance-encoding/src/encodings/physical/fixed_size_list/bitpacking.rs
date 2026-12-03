@@ -21,7 +21,7 @@ use crate::encodings::physical::bitpacking::{
 use crate::format::{EncodingUtils, metadata::CompressiveEncoding};
 use crate::statistics::{ComputeStat, GetStat, Stat};
 
-pub(crate) struct InlineListPlan {
+pub struct InlineListPlan {
     pub(crate) chunks: Vec<MiniBlockChunk>,
     pub(crate) encoding: CompressiveEncoding,
     widths: Vec<u8>,
@@ -29,7 +29,7 @@ pub(crate) struct InlineListPlan {
     rows_per_chunk: u64,
 }
 
-pub(crate) struct ZippedListPlan {
+pub struct ZippedListPlan {
     pub(crate) row_bytes: u64,
     pub(crate) encoding: CompressiveEncoding,
     width: u64,

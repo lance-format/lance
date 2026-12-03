@@ -27,7 +27,7 @@ use crate::format::{EncodingUtils, metadata, metadata::compressive_encoding::Com
 
 #[cfg(feature = "bitpacking")]
 pub mod bitpacking;
-pub(crate) mod miniblock;
+pub mod miniblock;
 
 #[derive(Debug)]
 pub(super) struct FixedSizeListLayer {
@@ -118,7 +118,7 @@ impl FixedSizeListShape {
 }
 
 /// The physical leaf and the outer-to-inner validity buffers of a list page.
-pub(crate) struct FixedSizeListValues<'a> {
+pub struct FixedSizeListValues<'a> {
     shape: FixedSizeListShape,
     validity: Vec<&'a LanceBuffer>,
     leaf: FixedWidthDataBlock,

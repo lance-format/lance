@@ -19,7 +19,7 @@ use crate::encodings::physical::rle::{RleEncoder, select_run_length_width};
 use crate::format::metadata::CompressiveEncoding;
 
 #[derive(Clone, Copy)]
-pub(crate) enum ListLeafCodec {
+pub enum ListLeafCodec {
     Rle,
     Alp,
     ByteStreamSplit(CompressionConfig),
