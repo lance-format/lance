@@ -1955,10 +1955,12 @@ async fn miniblock_take_request_shape(page: &crate::encoder::EncodedPage) -> [us
     });
     let io: Arc<dyn EncodingsIo> = recorder.clone();
     let decompression = DefaultDecompressionStrategy::default();
+    let planar_page_rows =
+        matches!(&page.description, PageEncoding::Planar(_)).then_some(page.num_rows);
     let mut cold = MiniBlockScheduler::try_new(
         &buffer_offsets_and_sizes,
         0,
-        page.num_rows,
+        planar_page_rows,
         &miniblock_layout(page),
         &decompression,
     )
@@ -1980,7 +1982,7 @@ async fn miniblock_take_request_shape(page: &crate::encoder::EncodedPage) -> [us
     let mut warm = MiniBlockScheduler::try_new(
         &buffer_offsets_and_sizes,
         0,
-        page.num_rows,
+        planar_page_rows,
         &miniblock_layout(page),
         &decompression,
     )

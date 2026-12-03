@@ -26,7 +26,7 @@ use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
 use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyStopIteration, PyTypeError};
-use pyo3::types::{PyBytes, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{
     PyResult,
@@ -92,8 +92,8 @@ use crate::file::object_store_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
 use crate::indices::{
-    PyIndexConfig, PyIndexDescription, PyIndexScanStatistics, PyIndexTermStatistics,
-    extract_index_segments, parse_index_segment_ids,
+    PyIndexConfig, PyIndexDescription, PyIndexLabelStatistics, PyIndexNGramStatistics,
+    PyIndexScanStatistics, PyIndexTermStatistics, extract_index_segments, parse_index_segment_ids,
 };
 use crate::namespace::extract_namespace_arc;
 use crate::rt;
@@ -1042,6 +1042,127 @@ impl Dataset {
     ) -> PyResult<Vec<PyIndexTermStatistics>> {
         scan_statistics_error(
             rt().block_on(None, self.ds.index_term_statistics(index_name, &terms))?,
+        )
+        .map(|results| results.into_iter().map(Into::into).collect())
+    }
+
+    fn index_label_statistics(
+        &self,
+        py: Python<'_>,
+        index_name: &str,
+        labels: Vec<Py<PyAny>>,
+    ) -> PyResult<Vec<PyIndexLabelStatistics>> {
+        let label_type = scan_statistics_error(
+            rt().block_on(None, self.ds.index_label_statistics_key_type(index_name))?,
+        )?;
+        let arrow = py.import("pyarrow")?;
+        let target = label_type.to_pyarrow(py)?;
+        let scalar_type = arrow.getattr("Scalar")?;
+        let to_scalar_value = |scalar, dtype: &Bound<'_, PyAny>| {
+            let single = PyList::new(py, [scalar])?;
+            let array = arrow.call_method1("array", (single, dtype))?;
+            let data = make_array(ArrayData::from_pyarrow_bound(&array)?);
+            ScalarValue::try_from_array(&data, 0)
+                .map_err(|error| PyValueError::new_err(error.to_string()))
+        };
+        let labels = labels
+            .into_iter()
+            .map(|label| -> PyResult<ScalarValue> {
+                let label = label.into_bound(py);
+                let convert = || -> PyResult<ScalarValue> {
+                    let scalar = if label.is_instance(&scalar_type)? {
+                        label.clone()
+                    } else if label_type.is_integer()
+                        && label.is_instance_of::<PyInt>()
+                        && !label.is_instance_of::<PyBool>()
+                    {
+                        arrow.call_method1("scalar", (&label, &target))?
+                    } else {
+                        arrow.call_method1("scalar", (&label,))?
+                    };
+                    let source = DataType::from_pyarrow_bound(&scalar.getattr("type")?)?;
+                    let [source_value_type, target_value_type] =
+                        [&source, &label_type].map(|mut data_type| {
+                            while let DataType::Dictionary(_, value_type) = data_type {
+                                data_type = value_type.as_ref();
+                            }
+                            data_type
+                        });
+                    if target_value_type.is_integer() && !source_value_type.is_integer() {
+                        return Err(PyValueError::new_err("expected an integer label"));
+                    }
+                    if matches!(
+                        target_value_type,
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    ) && !matches!(
+                        source_value_type,
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    ) {
+                        return Err(PyValueError::new_err("expected a string label"));
+                    }
+                    let converted = if source == label_type {
+                        scalar
+                    } else if (*source_value_type == DataType::Boolean)
+                        != (*target_value_type == DataType::Boolean)
+                    {
+                        return Err(PyValueError::new_err(format!(
+                            "cannot use a {source} key for {label_type} labels"
+                        )));
+                    } else {
+                        let converted = scalar.call_method1("cast", (&target,))?;
+                        let is_exact = match (
+                            source_value_type.is_floating(),
+                            target_value_type.is_floating(),
+                        ) {
+                            (true, true) => {
+                                let mut original = scalar;
+                                let mut data_type = &source;
+                                while let DataType::Dictionary(_, value_type) = data_type {
+                                    original = original.getattr("value")?;
+                                    data_type = value_type.as_ref();
+                                }
+                                // ScalarValue equality checks float bits. as_py() can quiet a NaN.
+                                let original_type = source_value_type.to_pyarrow(py)?;
+                                let roundtrip =
+                                    converted.call_method1("cast", (&original_type,))?;
+                                to_scalar_value(original, &original_type)?
+                                    == to_scalar_value(roundtrip, &original_type)?
+                            }
+                            (true, false) | (false, true) => {
+                                let original = scalar.call_method0("as_py")?;
+                                let result = converted.call_method0("as_py")?;
+                                // Python compares integers and floats without rounding the integer.
+                                original.eq(&result)?
+                            }
+                            (false, false) => true,
+                        };
+                        if !is_exact {
+                            return Err(PyValueError::new_err(format!(
+                                "key cannot be represented exactly as {label_type}"
+                            )));
+                        }
+                        converted
+                    };
+                    to_scalar_value(converted, &target)
+                };
+                convert().map_err(|error| PyValueError::new_err(format!(
+                "LabelList index '{index_name}' expects labels of type {label_type}: {error}"
+            )))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        scan_statistics_error(
+            rt().block_on(None, self.ds.index_label_statistics(index_name, &labels))?,
+        )
+        .map(|results| results.into_iter().map(PyIndexLabelStatistics).collect())
+    }
+
+    fn index_ngram_statistics(
+        &self,
+        index_name: &str,
+        ngrams: Vec<String>,
+    ) -> PyResult<Vec<PyIndexNGramStatistics>> {
+        scan_statistics_error(
+            rt().block_on(None, self.ds.index_ngram_statistics(index_name, &ngrams))?,
         )
         .map(|results| results.into_iter().map(Into::into).collect())
     }

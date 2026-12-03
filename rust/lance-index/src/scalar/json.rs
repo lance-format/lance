@@ -2184,6 +2184,11 @@ impl crate::pb::JsonIndexDetails {
             .unwrap_or(0)
     }
 
+    /// Arrow type explicitly recorded by this wrapper.
+    pub fn recorded_target_data_type(&self) -> Option<DataType> {
+        JsonIndexTargetType::from_pb(self.target_data_type).map(Into::into)
+    }
+
     /// The query domain this wrapper proves from recorded metadata for its resolved target.
     /// An omitted type needs recovery unless the training contract fixes the type.
     pub fn recorded_domain(

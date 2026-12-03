@@ -601,10 +601,12 @@ impl PlanarSparseScheduler {
                         "Sparse chunked values contain dense level metadata",
                     ));
                 }
+                // Sparse values carry no dense chunk levels, so no repetition index
+                // reads a Planar row count here.
                 ValueStorage::Chunked(MiniBlockScheduler::try_new(
                     buffers,
                     page.priority,
-                    leaf_slots,
+                    None,
                     &v.miniblock_layout(
                         vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
                         leaf_slots,

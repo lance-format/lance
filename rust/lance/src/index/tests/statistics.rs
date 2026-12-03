@@ -2963,6 +2963,13 @@ async fn test_index_scan_statistics_json_target_metadata() {
             })
         );
         assert!(stats.coverage.is_some());
+        requests.lock().unwrap().clear();
+        let physical = tracked
+            .index_scan_statistics("supported", options.with_scalar_stats(true))
+            .await
+            .unwrap();
+        assert!(physical.segments[0].scalar.is_none());
+        assert_only_manifest_requests(&tracked, &requests);
         for segment in [&missing, &malformed] {
             let error = tracked
                 .index_scan_statistics(&segment.name, options)
@@ -3680,6 +3687,21 @@ async fn test_index_scan_statistics_minhash_registered_identity() {
     }
 
     let foreign = declare("/example.MinHashLshIndexDetails");
+    let scan = dataset
+        .index_scan_statistics(name, options.with_scalar_stats(true))
+        .await
+        .unwrap();
+    let summary = scan.segments[0].scalar.as_ref().unwrap();
+    assert_eq!(summary.num_hashes, Some(16));
+    assert_eq!(summary.num_bands, Some(4));
+    assert_eq!(summary.shingle_size, Some(2));
+    assert_eq!(summary.num_signatures, Some(2));
+    let count = scan.index_entry_count.unwrap();
+    assert_eq!(
+        count.unit,
+        crate::index::IndexScanEntryUnit::MinHashSignature
+    );
+    assert_eq!(count.count, 2);
     persist_fixture(&mut dataset, vec![foreign]).await;
     for detail in [false, true] {
         let stats = dataset
@@ -4572,4 +4594,202 @@ async fn test_index_scan_statistics_hnsw_historical_offsets(#[case] fixture: &st
         partitions[&0].num_nodes,
         dataset.count_rows(None).await.unwrap() as u64
     );
+}
+
+#[tokio::test]
+async fn test_index_scan_statistics_keyed_postings_across_segments() {
+    let labels = arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![Some(7), Some(7), None]),
+        Some(vec![]),
+        None,
+        Some(vec![Some(7)]),
+        Some(vec![None]),
+        Some(vec![Some(9)]),
+    ]);
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from_iter_values(0..6)) as _),
+        ("labels", Arc::new(labels) as _),
+        (
+            "text",
+            Arc::new(StringArray::from(vec![
+                Some("abc abc"),
+                Some(""),
+                None,
+                Some("abc"),
+                Some("xyz"),
+                Some(""),
+            ])) as _,
+        ),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut segments = Vec::new();
+    for (column, index_type, params) in [
+        (
+            "labels",
+            IndexType::LabelList,
+            ScalarIndexParams::for_builtin(BuiltinIndexType::LabelList),
+        ),
+        (
+            "text",
+            IndexType::NGram,
+            ScalarIndexParams::for_builtin(BuiltinIndexType::NGram),
+        ),
+    ] {
+        for fragment in [0, 1] {
+            segments.push(
+                CreateIndexBuilder::new(&mut dataset, &[column], index_type, &params)
+                    .fragments(vec![fragment])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+    }
+    let mut definition = segments[0].clone();
+    definition.uuid = Uuid::new_v4();
+    definition.fragment_bitmap = Some(RoaringBitmap::new());
+    definition.files = Some(Vec::new());
+    segments.push(definition);
+    persist_fixture(&mut dataset, segments.clone()).await;
+    let (tracked, requests) = observe_scan_requests(&dataset);
+    let options = IndexScanStatisticsOptions::default();
+    let names = ["labels_idx".to_owned(), "text_idx".to_owned()];
+    let default = tracked
+        .index_scan_statistics_many(&names, options)
+        .await
+        .unwrap();
+    assert!(default.iter().all(|index| {
+        index
+            .segments
+            .iter()
+            .all(|segment| segment.scalar.is_none())
+    }));
+    assert_only_manifest_requests(&tracked, &requests);
+    let bulk = tracked
+        .index_scan_statistics_many(&names, options.with_scalar_stats(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        bulk[0].segments[0].scalar.as_ref().unwrap().num_labels,
+        Some(1)
+    );
+    assert_eq!(
+        bulk[0].segments[1].scalar.as_ref().unwrap().num_labels,
+        Some(2)
+    );
+    assert_eq!(bulk[0].segments[2].index_entry_count.unwrap().count, 0);
+    assert_eq!(
+        bulk[1]
+            .segments
+            .iter()
+            .map(|segment| segment.scalar.as_ref().unwrap().num_ngrams)
+            .collect::<Vec<_>>(),
+        [Some(1), Some(2)]
+    );
+    assert!(bulk.iter().all(|index| index.index_entry_count.is_none()));
+
+    let labels = [7, 8, 7].map(datafusion::scalar::ScalarValue::from);
+    let hit = tracked
+        .index_label_statistics("labels_idx", &labels)
+        .await
+        .unwrap();
+    assert_eq!(
+        hit.iter().map(|key| key.row_count).collect::<Vec<_>>(),
+        [Some(2), Some(0), Some(2)]
+    );
+    let tokens = ["abc".to_owned(), "000".to_owned(), "abc".to_owned()];
+    let hit = tracked
+        .index_ngram_statistics("text_idx", &tokens)
+        .await
+        .unwrap();
+    assert_eq!(
+        hit.iter()
+            .map(|key| key.document_frequency)
+            .collect::<Vec<_>>(),
+        [Some(2), Some(0), Some(2)]
+    );
+    let expected_bytes = [
+        0,
+        u64::from(lance_core::utils::address::RowAddress::first_row(1)),
+    ]
+    .into_iter()
+    .map(|row| roaring::RoaringTreemap::from_iter([row]).serialized_size() as u64)
+    .sum();
+    assert_eq!(hit[0].serialized_posting_bytes, Some(expected_bytes));
+    assert_eq!(hit[1].serialized_posting_bytes, Some(0));
+    assert_eq!(
+        hit[0].serialized_posting_bytes,
+        hit[2].serialized_posting_bytes
+    );
+
+    let (transition, mut destinations) = prepare_partition(&dataset, &[0], 10).await;
+    destinations.push(dataset.fragments()[1].clone());
+    let fri = install(
+        &mut dataset,
+        InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        }
+        .encode_to_vec(),
+        destinations,
+        true,
+    )
+    .await;
+    segments.push(fri);
+    persist_fixture(&mut dataset, segments.clone()).await;
+    let original = dataset
+        .index_ngram_statistics("text_idx", &tokens)
+        .await
+        .unwrap();
+    assert_eq!(original[0].document_frequency, Some(2));
+    assert_eq!(original[0].serialized_posting_bytes, Some(expected_bytes));
+
+    segments[1].index_version = i32::MAX;
+    persist_fixture(&mut dataset, segments).await;
+    let unavailable = dataset
+        .index_label_statistics("labels_idx", &labels)
+        .await
+        .unwrap();
+    assert!(
+        unavailable
+            .iter()
+            .all(|key| key.row_count.is_none() && key.serialized_bitmap_bytes.is_none())
+    );
+}
+
+#[cfg(not(feature = "geo"))]
+#[tokio::test]
+async fn test_index_scan_statistics_rtree_without_geo() {
+    let mut dataset = fixture().await;
+    let mut segment = manifest_index(&dataset, "i_idx").await;
+    segment.index_details = Some(Arc::new(
+        prost_types::Any::from_msg(&lance_index::pb::RTreeIndexDetails::default()).unwrap(),
+    ));
+    segment.files = Some(vec![IndexFile {
+        path: "page_data.lance".into(),
+        size_bytes: 64,
+        file_metadata_size_bytes: None,
+    }]);
+    persist_fixture(&mut dataset, vec![segment]).await;
+    let (tracked, requests) = observe_scan_requests(&dataset);
+    let stats = tracked
+        .index_scan_statistics(
+            "i_idx",
+            IndexScanStatisticsOptions::default().with_scalar_stats(true),
+        )
+        .await
+        .unwrap();
+    assert!(stats.segments[0].scalar.is_none());
+    assert!(stats.index_entry_count.is_none());
+    assert_only_manifest_requests(&tracked, &requests);
 }
