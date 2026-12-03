@@ -10,6 +10,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
+use lance_io::object_store::strong_etag;
 use lance_io::traits::Reader;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::ensure_can_read_manifest;
@@ -18,7 +19,7 @@ use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
 use lance_table::transaction::Transaction;
 
 use crate::Table;
-use crate::manifest::{ManifestSections, decode_index_metadata, strong_etag};
+use crate::manifest::{ManifestSections, decode_index_metadata};
 use crate::table::CatchUpSnapshot;
 
 struct NewTransactionResult<'a> {

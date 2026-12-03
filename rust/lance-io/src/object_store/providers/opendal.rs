@@ -9,6 +9,8 @@ use opendal::layers::RetryLayer;
 use opendal::raw::{SystemTime, Timestamp, with_error_response_context};
 use opendal::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Operator};
 
+use crate::object_store::opendal_store::OpendalStore;
+
 /// Largest server-provided `Retry-After` delay this transport waits for.
 ///
 /// A larger delay is surfaced as a permanent error instead of retrying before
@@ -102,11 +104,11 @@ impl HttpTransport for IdentityEncodingTransport {
     }
 }
 
-pub(in crate::object_store) fn finish_opendal_operator(
+pub(in crate::object_store) fn finish_opendal_store(
     operator: Operator,
     max_retries: usize,
-) -> Operator {
-    finish_opendal_operator_inner(operator, max_retries, false)
+) -> OpendalStore {
+    finish_opendal_store_inner(operator, max_retries, false)
 }
 
 /// Finish a Hugging Face operator.
@@ -116,18 +118,26 @@ pub(in crate::object_store) fn finish_opendal_operator(
 /// server-directed delay and every attempt shares one `client_max_retries` budget.
 /// A delay above the transport bound is surfaced immediately without retrying.
 #[cfg(feature = "huggingface")]
-pub(in crate::object_store) fn finish_huggingface_operator(
+pub(in crate::object_store) fn finish_huggingface_store(
     operator: Operator,
     max_retries: usize,
-) -> Operator {
-    finish_opendal_operator_inner(operator, max_retries, true)
+) -> OpendalStore {
+    finish_opendal_store_inner(operator, max_retries, true).with_huggingface_rate_limit()
 }
 
-fn finish_opendal_operator_inner(
+fn finish_opendal_store_inner(
     operator: Operator,
     max_retries: usize,
     honor_retry_after: bool,
-) -> Operator {
+) -> OpendalStore {
+    let operator = configure_opendal_transport(operator, honor_retry_after && max_retries > 0);
+    if max_retries == 0 {
+        return OpendalStore::new(operator);
+    }
+    OpendalStore::new(with_retry_layer(operator.clone(), max_retries)).with_snapshot_reads(operator)
+}
+
+pub(super) fn configure_opendal_transport(operator: Operator, honor_retry_after: bool) -> Operator {
     // OpenDAL's auto-registration process constructor can emit an ARM64 branch
     // outside the +/-128 MiB range in large dynamic libraries. Initialize the
     // registry and default transport explicitly at the operator boundary.
@@ -137,14 +147,12 @@ fn finish_opendal_operator_inner(
     let context =
         base_context.with_http_transport(HttpTransporter::new(IdentityEncodingTransport {
             inner: base_context.http_transport().clone(),
-            honor_retry_after: honor_retry_after && max_retries > 0,
+            honor_retry_after,
         }));
-    let operator = operator.with_context(context);
+    operator.with_context(context)
+}
 
-    if max_retries == 0 {
-        return operator;
-    }
-
+fn with_retry_layer(operator: Operator, max_retries: usize) -> Operator {
     let retry_layer = RetryLayer::new()
         .with_max_times(max_retries)
         .with_min_delay(Duration::from_millis(100))
@@ -185,7 +193,7 @@ mod tests {
     fn test_finish_opendal_operator_installs_defaults() {
         let operator = Operator::new(opendal::services::Memory::default())
             .expect("memory operator should be created");
-        let _ = finish_opendal_operator(operator, 0);
+        let _ = configure_opendal_transport(operator, false);
 
         let operator =
             Operator::via_iter("memory", []).expect("memory service should be registered");
@@ -388,7 +396,7 @@ mod tests {
 
     fn build_test_operator(service: RetryTestService, max_retries: usize) -> Operator {
         let operator = Operator::from_parts(OperationContext::default(), Arc::new(service));
-        finish_opendal_operator(operator, max_retries)
+        with_retry_layer(configure_opendal_transport(operator, false), max_retries)
     }
 
     #[tokio::test(start_paused = true)]
@@ -527,7 +535,7 @@ mod tests {
             .secret_access_key("test")
             .disable_config_load()
             .disable_ec2_metadata();
-        let operator = finish_opendal_operator(Operator::new(builder).unwrap(), 0);
+        let operator = configure_opendal_transport(Operator::new(builder).unwrap(), false);
 
         let data = operator
             .read("data.manifest")

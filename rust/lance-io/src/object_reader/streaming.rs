@@ -11,6 +11,7 @@ use object_store::{GetOptions, GetResult, ObjectMeta, ObjectStore, Result, path:
 
 use super::{ConditionalGetSupport, GetRequest};
 use crate::object_store::hf_throttle::is_huggingface_rate_limited;
+use crate::object_store::{SnapshotGet, strong_etag};
 use crate::traits::ByteStream;
 
 // One budget bounds the entire download, including requests to reopen a failed body.
@@ -152,11 +153,16 @@ impl StreamingDownload {
             }
             // Prefer one supported guard: some adapters return versions in metadata
             // but cannot use them as request conditions (e.g. OpenDAL GCS).
-            self.request.options.if_match = self
-                .meta
-                .e_tag
-                .clone()
-                .filter(|_| self.conditions.is_none_or(|support| support.has_if_match));
+            self.request.options.if_match = self.meta.e_tag.clone().filter(|etag| {
+                self.conditions.is_none_or(|support| support.has_if_match)
+                    && (self
+                        .request
+                        .options
+                        .extensions
+                        .get::<SnapshotGet>()
+                        .is_none()
+                        || strong_etag(etag))
+            });
             self.request.options.version = self.meta.version.clone().filter(|_| {
                 self.request.options.if_match.is_none()
                     && self.conditions.is_none_or(|support| support.has_version)
@@ -318,6 +324,7 @@ mod tests {
         #[case] is_replaced: bool,
         #[case] has_request_errors: bool,
         #[values(false, true)] is_range: bool,
+        #[values(false, true)] snapshot: bool,
     ) {
         let range = if is_range { 3..13 } else { 0..16 };
         let mut responses = Vec::new();
@@ -345,7 +352,10 @@ mod tests {
             ("skip_signature".into(), "true".into()),
             ("disable_config_load".into(), "true".into()),
             ("disable_vm_metadata".into(), "true".into()),
-            ("client_max_retries".into(), "0".into()),
+            (
+                "client_max_retries".into(),
+                if snapshot { "3" } else { "0" }.into(),
+            ),
             ("download_retry_count".into(), retry_count.to_string()),
         ]);
         let params = ObjectStoreParams {
@@ -358,13 +368,24 @@ mod tests {
             .new_store(Url::parse("gs://test-bucket").unwrap(), &params)
             .await
             .unwrap();
-        let reader = store.open(&Path::from("data.lance")).await.unwrap();
-        let mut stream = if is_range {
-            reader.get_range_stream(range.clone()).await
+        let path = Path::from("data.lance");
+        let mut stream = if snapshot {
+            let options = GetOptions {
+                range: is_range.then(|| (range.start as u64..range.end as u64).into()),
+                ..Default::default()
+            };
+            store.read_snapshot_stream(&path, options).await.unwrap().2
+        } else if is_range {
+            store
+                .open(&path)
+                .await
+                .unwrap()
+                .get_range_stream(range.clone())
+                .await
+                .unwrap()
         } else {
-            reader.get_stream().await
-        }
-        .unwrap();
+            store.open(&path).await.unwrap().get_stream().await.unwrap()
+        };
         assert_eq!(
             stream.next().await.unwrap().unwrap(),
             &DATA[range.start..range.start + 4]

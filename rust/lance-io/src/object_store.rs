@@ -92,6 +92,16 @@ struct DecodedFileNames {
     encode_for_read: bool,
 }
 
+/// Keep body retries at the reader boundary, where response metadata is checked.
+#[derive(Clone)]
+pub(crate) struct SnapshotGet;
+
+/// Whether an ETag can identify one generation in a conditional read.
+#[doc(hidden)]
+pub fn strong_etag(etag: &str) -> bool {
+    !etag.is_empty() && etag != "*" && !etag.starts_with("W/")
+}
+
 /// Rewrite the listed files of `dir` to locations that reopen them.
 ///
 /// PrefixStore may have removed only part of the displayed parent, and file reads use the
@@ -2001,6 +2011,17 @@ impl ObjectStore {
             self.download_retry_count,
         )
         .await
+    }
+
+    /// Read a snapshot whose body retries must verify the resumed generation.
+    #[doc(hidden)]
+    pub async fn read_snapshot_stream(
+        &self,
+        path: &Path,
+        mut options: object_store::GetOptions,
+    ) -> object_store::Result<(ObjectMeta, Range<u64>, crate::traits::ByteStream)> {
+        options.extensions.insert(SnapshotGet);
+        self.read_object_stream(path, options).await
     }
 
     /// Publish a payload without buffering it through a Lance writer.

@@ -6,7 +6,7 @@ use std::{borrow::Cow, sync::Arc};
 use byteorder::{ByteOrder, LittleEndian};
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, strong_etag};
 use lance_io::traits::Reader;
 use lance_io::utils::{
     read_last_block, read_message, read_message_from_buf, read_metadata_offset, read_struct,
@@ -27,10 +27,6 @@ use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs
 mod tagged_manifest;
 mod tagged_reader;
 pub use tagged_manifest::TaggedManifest;
-
-pub fn strong_etag(etag: &str) -> bool {
-    !etag.is_empty() && etag != "*" && !etag.starts_with("W/")
-}
 
 pub fn decode_index_metadata(
     section: pb::IndexSection,
@@ -110,7 +106,7 @@ impl Table {
         session: &TableSession,
     ) -> Result<(ManifestLocation, Box<dyn Reader>)> {
         let (meta, _, body) = object_store
-            .read_object_stream(&listed.path, Default::default())
+            .read_snapshot_stream(&listed.path, Default::default())
             .await?;
         let expected = listed.e_tag.as_deref().filter(|etag| strong_etag(etag));
         let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));

@@ -19,7 +19,7 @@ use crate::object_store::{
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_huggingface_operator;
+use super::opendal::finish_huggingface_store;
 
 /// Hugging Face object store provider backed by OpenDAL.
 #[derive(Default, Debug)]
@@ -197,9 +197,7 @@ fn build_hf_store_inner(
     let operator = Operator::new(builder).map_err(|e| {
         Error::invalid_input(format!("Failed to create Huggingface operator: {:?}", e))
     })?;
-    let operator = finish_huggingface_operator(operator, max_retries);
-
-    Ok(OpendalStore::new_huggingface(operator))
+    Ok(finish_huggingface_store(operator, max_retries))
 }
 
 /// Repository identity used by the store prefix.

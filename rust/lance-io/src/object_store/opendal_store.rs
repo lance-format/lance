@@ -17,6 +17,7 @@ use object_store_opendal::OpendalStore as InnerOpendalStore;
 use opendal::{ErrorKind, Operator};
 
 use crate::object_reader::ConditionalGetSupport;
+use crate::object_store::SnapshotGet;
 use crate::object_store::hf_throttle::mark_huggingface_rate_limited;
 
 /// Adapts OpenDAL listing paths to the spelling used by the request.
@@ -29,6 +30,7 @@ use crate::object_store::hf_throttle::mark_huggingface_rate_limited;
 #[derive(Debug, Clone)]
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
+    snapshot_reads: Option<InnerOpendalStore>,
     #[cfg(feature = "aws")]
     s3: Option<Operator>,
     /// Mark rate-limit errors so Hugging Face's outer retry loops stop repeating
@@ -40,26 +42,28 @@ impl OpendalStore {
     pub(super) fn new(operator: Operator) -> Self {
         Self {
             inner: InnerOpendalStore::new(operator),
+            snapshot_reads: None,
             marks_huggingface_rate_limit: false,
             #[cfg(feature = "aws")]
             s3: None,
         }
     }
 
+    pub(super) fn with_snapshot_reads(mut self, operator: Operator) -> Self {
+        self.snapshot_reads = Some(InnerOpendalStore::new(operator));
+        self
+    }
+
     #[cfg(feature = "aws")]
-    pub(super) fn new_s3(operator: Operator, conditional: Operator) -> Self {
-        Self {
-            s3: Some(conditional),
-            ..Self::new(operator)
-        }
+    pub(super) fn with_s3_conditionals(mut self, conditional: Operator) -> Self {
+        self.s3 = Some(conditional);
+        self
     }
 
     #[cfg(feature = "huggingface")]
-    pub(super) fn new_huggingface(operator: Operator) -> Self {
-        Self {
-            marks_huggingface_rate_limit: true,
-            ..Self::new(operator)
-        }
+    pub(super) fn with_huggingface_rate_limit(mut self) -> Self {
+        self.marks_huggingface_rate_limit = true;
+        self
     }
 }
 
@@ -150,16 +154,19 @@ impl OSObjectStore for OpendalStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        let mut result = self
-            .inner
-            .get_opts(location, options)
-            .await
-            .map_err(|error| {
-                maybe_mark_huggingface_rate_limit(self.marks_huggingface_rate_limit, error)
-            })?;
+        // OpenDAL's RetryLayer can resume a body without exposing the new
+        // response's identity. Leave snapshot retries to Lance's reader.
+        let inner = if options.extensions.get::<SnapshotGet>().is_some() {
+            self.snapshot_reads.as_ref().unwrap_or(&self.inner)
+        } else {
+            &self.inner
+        };
+        let mut result = inner.get_opts(location, options).await.map_err(|error| {
+            maybe_mark_huggingface_rate_limit(self.marks_huggingface_rate_limit, error)
+        })?;
         // The bridge can fall back to stat, passing the same conditions to both
         // operations. Require support on both before using a guard to resume.
-        let capability = self.inner.info().capability();
+        let capability = inner.info().capability();
         result.extensions.insert(ConditionalGetSupport {
             has_if_match: capability.read_with_if_match && capability.stat_with_if_match,
             has_version: capability.read_with_version && capability.stat_with_version,
