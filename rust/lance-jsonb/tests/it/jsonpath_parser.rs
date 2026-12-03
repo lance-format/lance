@@ -91,6 +91,11 @@ fn test_json_path_display_round_trip() {
         r#"$."st\"ore"."b""#,
         r#"$["a\"b"]"#,
         r#"$.x?(@.y == "a\"b")"#,
+        r#"$.x?(@.a == 1 && @.b == 2 && @.c == 3)"#,
+        r#"$.x?(@.a == 1 || @.b == 2 && @.c == 3)"#,
+        r#"$.x?(@.a == 1 && @.b == 2 || @.c == 3)"#,
+        r#"$.x?(@.a == 1 && (@.b == 2 || @.c == 3))"#,
+        r#"$.x?(@.a == 1 && (@.b == 2 && @.c == 3))"#,
     ];
     for case in cases {
         let json_path = parse_json_path(case.as_bytes()).unwrap();
@@ -99,6 +104,22 @@ fn test_json_path_display_round_trip() {
             parse_json_path(text.as_bytes()),
             Ok(json_path),
             "{case} rendered as {text}"
+        );
+    }
+
+    // A flat logical chain renders without a parenthesis per level: with one,
+    // re-parsing would exceed the parser's nesting limit.
+    let chain = |op: &str, operators: usize| {
+        let rest = vec![format!(" {op} @.a == 1"); operators].concat();
+        format!("$.a?(@.a == 1{rest})")
+    };
+    for path in [chain("&&", 100), chain("||", 100), chain("&&", 256)] {
+        let json_path = parse_json_path(path.as_bytes()).unwrap();
+        let text = json_path.to_string();
+        assert_eq!(
+            parse_json_path(text.as_bytes()),
+            Ok(json_path),
+            "{path} rendered as {text}"
         );
     }
 }
