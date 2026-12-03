@@ -3888,29 +3888,37 @@ mod tests {
         }
     }
 
-    /// Rewrites the flat repetition index of one encoded page and reopens the file.
+    /// Corrupts the flat repetition index of a written file in place and reopens it.
     ///
-    /// The reader must reject an index that cannot describe the page's rows rather
-    /// than read a wrong row mapping.
-    async fn read_encoded_batch_with_corrupt_index(
+    /// Patching the on-disk bytes keeps the real page layout, buffer alignment and file
+    /// size, so the reader is exercised against a file a writer could have produced.
+    async fn read_corrupt_flat_index_file(
         corrupt_index: impl FnOnce(&mut Vec<u64>, u64),
     ) -> lance_core::Error {
         let batch = dense_repetition_index_batch(2201);
-        let schema = Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap());
-        let strategy = crate::versions::v2_3::encoding_strategy(Default::default());
-        let mut encoded = encode_batch(
-            &batch,
-            schema,
-            strategy.as_ref(),
-            &EncodingOptions::default(),
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &fs,
+            ConcreteFileVersion::V2_3,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let reader = FileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
         )
         .await
         .unwrap();
-        assert_eq!(encoded.page_table.len(), 1);
-        let column = Arc::get_mut(&mut encoded.page_table[0]).unwrap();
-        let [page] = Arc::get_mut(&mut column.page_infos).unwrap() else {
-            panic!("expected a single page");
-        };
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
         let PageEncoding::Planar(layout) = &page.encoding else {
             panic!("expected Planar metadata");
         };
@@ -3921,18 +3929,22 @@ mod tests {
         };
         let levels = values.levels.as_ref().unwrap();
         assert_eq!(levels.repetition_index_depth, 1);
-        // This fixture keeps the flat u64 index, so its stride is depth + 1.
+        // The fixture keeps the flat u64 index, so its stride is depth + 1.
         assert!(levels.repetition_index.is_none());
         assert!(values.dictionary.is_none());
-
-        let buffers = Arc::make_mut(&mut page.buffer_offsets_and_sizes);
+        let buffers = &page.buffer_offsets_and_sizes;
         let num_chunks = buffers[0].1 / 4;
-        let (offset, size) = buffers[2];
+        let (index_start, index_bytes) = buffers[2];
         assert!(num_chunks >= 2);
-        assert_eq!(size, num_chunks * 16);
+        assert_eq!(index_bytes, num_chunks * 16);
 
-        let index = &encoded.data[offset as usize..(offset + size) as usize];
-        let mut words = index
+        let mut file = fs
+            .object_store
+            .read_one_all(&fs.tmp_path)
+            .await
+            .unwrap()
+            .to_vec();
+        let mut words = file[index_start as usize..(index_start + index_bytes) as usize]
             .as_chunks::<8>()
             .0
             .iter()
@@ -3940,19 +3952,15 @@ mod tests {
             .map(u64::from_le_bytes)
             .collect::<Vec<_>>();
         corrupt_index(&mut words, page.num_rows);
-        let mut data = encoded.data.to_vec();
-        let replacement_offset = data.len().next_multiple_of(PAGE_BUFFER_ALIGNMENT);
-        data.resize(replacement_offset, 0);
-        data.extend(words.into_iter().flat_map(u64::to_le_bytes));
-        buffers[2] = (
-            replacement_offset as u64,
-            (data.len() - replacement_offset) as u64,
-        );
-        encoded.data = data.into();
+        for (position, word) in words.iter().enumerate() {
+            let offset = index_start as usize + position * 8;
+            file[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        fs.object_store
+            .put(&fs.tmp_path, &Bytes::from(file))
+            .await
+            .unwrap();
 
-        let file = crate::versions::v2_3::encode_self_described_batch(&encoded).unwrap();
-        let fs = FsFixture::default();
-        fs.object_store.put(&fs.tmp_path, &file).await.unwrap();
         let reader = FileReader::try_open(
             fs.scheduler
                 .open_file(&fs.tmp_path, &CachedFileSize::unknown())
@@ -3982,10 +3990,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::trailing_word(
-        |words: &mut Vec<u64>, _| words.push(0),
-        "not a whole number of 2-word chunk entries"
-    )]
     #[case::zero_row_chunk(
         |words: &mut Vec<u64>, _| {
             words.fill(0);
@@ -4032,7 +4036,7 @@ mod tests {
         #[case] corrupt_index: fn(&mut Vec<u64>, u64),
         #[case] expected_error: &str,
     ) {
-        let error = read_encoded_batch_with_corrupt_index(corrupt_index).await;
+        let error = read_corrupt_flat_index_file(corrupt_index).await;
         assert!(
             matches!(error, lance_core::Error::CorruptFile { .. }),
             "{error}"

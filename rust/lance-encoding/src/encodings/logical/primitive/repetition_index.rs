@@ -196,7 +196,7 @@ impl RepetitionIndex {
                         "chunk {chunk} has {ends} row ends and {partial} partial events, exceeding u16 levels"
                     )));
                 }
-                Ok((ends, partial != 0))
+                Ok((u64::from(ends), partial != 0))
             }),
             packed.page_rows,
         )
@@ -510,7 +510,7 @@ mod tests {
                 "not a whole number of 2-word chunk entries",
             ),
             (
-                flat_words(&[1, 0, 0, 0]),
+                flat_words(&[1, 0]),
                 2,
                 "expected 2 rows with no final trailer, got 1 rows",
             ),
