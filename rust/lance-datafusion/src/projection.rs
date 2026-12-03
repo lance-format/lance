@@ -224,10 +224,15 @@ pub fn inlinable_derived_columns(
     plan: &ProjectionPlan,
     filterable_schema: &ArrowSchema,
 ) -> Result<HashMap<String, Expr>> {
+    let known_columns: HashSet<&str> = filterable_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
     let candidates: HashMap<String, Expr> = plan
         .requested_output_expr
         .iter()
-        .filter(|column| filterable_schema.field_with_name(&column.name).is_err())
+        .filter(|column| !known_columns.contains(column.name.as_str()))
         .filter(|column| !plan.scoring_exprs.contains_key(&column.name))
         .map(|column| (column.name.clone(), column.expr.clone()))
         .collect();
@@ -973,5 +978,30 @@ mod tests {
             vec!["b"],
             "the projection must follow the requested name, not the colliding id"
         );
+    }
+
+    #[test]
+    fn test_inlinable_derived_columns_with_wide_schema() {
+        let arrow_schema = ArrowSchema::new(
+            (0..512)
+                .map(|i| ArrowField::new(format!("c{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        let base = Arc::new(Schema::try_from(&arrow_schema).unwrap());
+        let mut plan = ProjectionPlan::full(base).unwrap();
+
+        assert!(
+            inlinable_derived_columns(&plan, &arrow_schema)
+                .unwrap()
+                .is_empty()
+        );
+
+        plan.requested_output_expr.push(OutputColumn {
+            name: "alias_c0".to_string(),
+            expr: Expr::Column(Column::from_name("c0")),
+        });
+        let definitions = inlinable_derived_columns(&plan, &arrow_schema).unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert!(definitions.contains_key("alias_c0"));
     }
 }

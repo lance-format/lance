@@ -588,13 +588,13 @@ impl Scanner {
         let filter_schema =
             self.filterable_schema_with_fts_granularity(fts_document_granularity)?;
         let planner = Planner::new(Arc::new(filter_schema.as_ref().into()));
-        let derived_columns = inlinable_derived_columns(
-            &self.projection_plan,
-            &ArrowSchema::from(filter_schema.as_ref()),
-        )?;
 
         // Check expr filter
         let filter_plan = if let Some(filter) = self.filter.expr_filter.as_ref() {
+            let derived_columns = inlinable_derived_columns(
+                &self.projection_plan,
+                &ArrowSchema::from(filter_schema.as_ref()),
+            )?;
             let expr = planner.optimize_expr(filter.to_datafusion_with_derived_columns(
                 self.dataset.schema(),
                 filter_schema.as_ref(),

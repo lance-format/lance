@@ -3309,3 +3309,57 @@ async fn test_filter_on_decimal_derived_alias() {
         &[1055]
     );
 }
+
+#[tokio::test]
+async fn test_derived_column_filter_on_wide_schema() {
+    let columns: Vec<(String, ArrayRef)> = (0..64)
+        .map(|i| {
+            (
+                format!("c{i}"),
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let full_scan = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(full_scan.num_columns(), 64);
+
+    let without_filter = dataset
+        .scan()
+        .project_with_transform(&[("double_c0", "c0 * 2")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        without_filter["double_c0"]
+            .as_primitive::<Int32Type>()
+            .values(),
+        &[2, 4, 6]
+    );
+
+    let with_filter = dataset
+        .scan()
+        .project_with_transform(&[("double_c0", "c0 * 2")])
+        .unwrap()
+        .filter("double_c0 > 4")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        with_filter["double_c0"]
+            .as_primitive::<Int32Type>()
+            .values(),
+        &[6]
+    );
+}
