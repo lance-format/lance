@@ -4637,7 +4637,7 @@ mod tests {
     fn test_build_chunk_index_rejects_mismatched_rep_index() {
         // Two chunks in the metadata, but a repetition index that only covers one.
         let words = Words::from_bytes(bytes::Bytes::from(vec![1u8, 0, 0, 0]), false).unwrap();
-        let (index_encoding, rep) = flat_repetition_index(&[0, 0]);
+        let (index_encoding, rep) = flat_repetition_index(&[1, 0], 1);
         let error = build_chunk_index(&words, 2, 0, 16, Some((&index_encoding, rep)))
             .expect_err("a repetition index that misses a chunk must fail");
         assert!(
@@ -4645,7 +4645,9 @@ mod tests {
             "expected CorruptFile, got: {error:?}"
         );
         assert!(
-            error.to_string().contains("chunks"),
+            error
+                .to_string()
+                .contains("repetition index covers 1 chunks but the page has 2 chunks"),
             "unexpected error: {error}"
         );
     }
