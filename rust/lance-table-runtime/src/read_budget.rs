@@ -92,7 +92,7 @@ fn take_rows(ranges: &mut VecDeque<Range<u64>>, mut rows: u64) -> Vec<Range<u64>
 /// The rows of a unit of about one of `scan`'s units of memory, for a read of
 /// `rows` rows loading `estimate`, assuming each row takes an even share.
 fn rows_per_unit(rows: u64, estimate: ReadEstimate, batch_size: u64, scan: &ScanBudget) -> u64 {
-    let units = (scan.memory(estimate) / scan.unit_bytes() as f64).ceil();
+    let units = (scan.memory(estimate, rows) / scan.unit_bytes() as f64).ceil();
     let rows_per_unit = rows.div_ceil((units as u64).max(1));
     // Whole batches avoid short batches at unit ends, but a unit smaller than
     // one batch is decoded as its own smaller batch rather than rounded up past
@@ -227,6 +227,10 @@ impl Drop for WaitTimer<'_> {
 struct DecodedRatio {
     /// NaN until a batch has been decoded.
     decoded_per_raw: AtomicU64,
+    /// Decoded bytes per row; NaN until a batch has been decoded. A small
+    /// read loads whole chunks and dictionaries, so its decoded size per byte
+    /// read understates a larger read's; its size per row does not.
+    decoded_per_row: AtomicU64,
     /// Whether a batch with bytes of unknown decoded size has been measured.
     measured: AtomicBool,
 }
@@ -235,6 +239,7 @@ impl DecodedRatio {
     fn new() -> Self {
         Self {
             decoded_per_raw: AtomicU64::new(f64::NAN.to_bits()),
+            decoded_per_row: AtomicU64::new(f64::NAN.to_bits()),
             measured: AtomicBool::new(false),
         }
     }
@@ -252,19 +257,27 @@ impl DecodedRatio {
         self.learned().unwrap_or(UNMEASURED_DECODED_PER_RAW)
     }
 
-    /// What `estimate` decodes to: the metadata's figure where it knows, and
-    /// the learned or assumed ratio for the rest.
-    fn expected(&self, estimate: ReadEstimate) -> f64 {
-        estimate.known_decoded_bytes() as f64 + estimate.unknown_bytes as f64 * self.per_raw()
+    /// What `rows` loading `estimate` decode to: the metadata's figure where
+    /// it knows and the learned or assumed ratio for the rest, or the learned
+    /// size per row if that is more.
+    fn expected(&self, estimate: ReadEstimate, rows: u64) -> f64 {
+        let per_raw =
+            estimate.known_decoded_bytes() as f64 + estimate.unknown_bytes as f64 * self.per_raw();
+        let per_row = f64::from_bits(self.decoded_per_row.load(Ordering::Relaxed));
+        if per_row.is_nan() {
+            per_raw
+        } else {
+            per_raw.max(rows as f64 * per_row)
+        }
     }
 
     /// What to reserve for `estimate`'s decoded data. Until a batch is
     /// decoded, the assumed ratio may raise it only up to `unit_bytes` in
     /// all, so a read larger than one unit, such as a take's whole batch,
     /// does not reserve several times its size.
-    fn decoded(&self, estimate: ReadEstimate, unit_bytes: u64) -> u64 {
+    fn decoded(&self, estimate: ReadEstimate, rows: u64, unit_bytes: u64) -> u64 {
         if self.learned().is_some() {
-            return self.expected(estimate).round() as u64;
+            return self.expected(estimate, rows).round() as u64;
         }
         let known = estimate.known_decoded_bytes() as f64;
         let unknown = estimate.unknown_bytes as f64;
@@ -275,19 +288,24 @@ impl DecodedRatio {
                 .max(unknown)) as u64
     }
 
-    fn learn(&self, observed: f64) {
-        let _ = self
-            .decoded_per_raw
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
-                let current = f64::from_bits(bits);
-                let next = if current.is_nan() || observed >= current {
-                    observed
-                } else {
-                    current + (observed - current) * DECODED_FALL_WEIGHT
-                };
-                Some(next.to_bits())
-            });
+    fn learn(&self, per_raw: f64, per_row: f64) {
+        rise_at_once_fall_slowly(&self.decoded_per_raw, per_raw);
+        rise_at_once_fall_slowly(&self.decoded_per_row, per_row);
     }
+}
+
+/// Moves the ratio in `cell` toward `observed`: at once when it is larger,
+/// since under-reserving can overrun the limit, and slowly when smaller.
+fn rise_at_once_fall_slowly(cell: &AtomicU64, observed: f64) {
+    let _ = cell.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+        let current = f64::from_bits(bits);
+        let next = if current.is_nan() || observed >= current {
+            observed
+        } else {
+            current + (observed - current) * DECODED_FALL_WEIGHT
+        };
+        Some(next.to_bits())
+    });
 }
 
 /// Holds back a reader's units of unknown decoded size while one of them is
@@ -422,10 +440,10 @@ impl ScanBudget {
         self.reader.unit_bytes()
     }
 
-    /// The memory a read of `estimate` is expected to take: its pages and
-    /// their decoded data.
-    pub fn memory(&self, estimate: ReadEstimate) -> f64 {
-        estimate.bytes as f64 + self.decoded.expected(estimate)
+    /// The memory a read of `rows` loading `estimate` is expected to take:
+    /// its pages and their decoded data.
+    pub fn memory(&self, estimate: ReadEstimate, rows: u64) -> f64 {
+        estimate.bytes as f64 + self.decoded.expected(estimate, rows)
     }
 
     /// The next unit's place in line. Call in the order the scan consumes
@@ -474,7 +492,7 @@ impl UnitAdmission {
                     }
                     // Sized in turn, so a unit admitted once the scan has
                     // measured a batch reserves the measured size.
-                    Some(estimate.bytes + decoded.decoded(estimate, unit_bytes))
+                    Some(estimate.bytes + decoded.decoded(estimate, rows, unit_bytes))
                 })
                 .await
         };
@@ -579,7 +597,10 @@ impl UnitReservation {
                 self.estimate.unknown_bytes
             };
             let unknown = (decoded - self.estimate.known_decoded_bytes() as f64).max(0.0);
-            self.scan.decoded.learn(unknown / unknown_read as f64);
+            let per_row = batch.get_array_memory_size() as f64 / batch.num_rows() as f64;
+            self.scan
+                .decoded
+                .learn(unknown / unknown_read as f64, per_row);
             if first {
                 self.scan.decoded.measured.store(true, Ordering::Release);
             }
@@ -789,7 +810,7 @@ mod tests {
         let (_, scan) = scan_budget();
         let probe = scan.gate.try_probe(&scan.reader);
         let waiting = wait(scan.clone());
-        scan.decoded.learn(2.0);
+        scan.decoded.learn(2.0, 1.0);
         scan.decoded.measured.store(true, Ordering::Release);
         drop(probe);
         assert!(!waiting.await.unwrap(), "a measured scan needs no probe");
@@ -881,12 +902,22 @@ mod tests {
     fn test_decoded_size_rises_at_once_and_falls_slowly() {
         let decoded = DecodedRatio::new();
         assert_eq!(decoded.per_raw(), UNMEASURED_DECODED_PER_RAW);
-        decoded.learn(4.0);
+        decoded.learn(4.0, 4.0);
         assert_eq!(decoded.per_raw(), 4.0);
-        decoded.learn(8.0);
+        decoded.learn(8.0, 8.0);
         assert_eq!(decoded.per_raw(), 8.0);
-        decoded.learn(0.0);
+        decoded.learn(0.0, 0.0);
         assert_eq!(decoded.per_raw(), 8.0 * (1.0 - DECODED_FALL_WEIGHT));
+    }
+
+    /// A read is expected to decode to the more of its bytes times the
+    /// learned ratio and its rows times the learned size per row.
+    #[test]
+    fn test_expected_decoded_size_takes_the_larger_estimate() {
+        let decoded = DecodedRatio::new();
+        decoded.learn(2.0, 50.0);
+        assert_eq!(decoded.expected(estimate(100, 0, 100), 10), 500.0);
+        assert_eq!(decoded.expected(estimate(1000, 0, 1000), 10), 2000.0);
     }
 
     #[test]

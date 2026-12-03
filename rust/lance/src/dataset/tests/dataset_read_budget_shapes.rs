@@ -39,6 +39,9 @@ enum Uneven {
     LongOutliers,
     /// 4 KiB of repetitive JSON per row, compressed per value.
     CompressibleText,
+    /// 512-byte strings with 100 distinct values, so they are stored as a
+    /// dictionary and small per-row indices.
+    FewDistinct,
 }
 
 impl Uneven {
@@ -60,6 +63,9 @@ impl Uneven {
                 .collect(),
             Self::LongOutliers => (0..rows)
                 .map(|row| Some(text(if row % 200 == 0 { 400 * 1024 } else { 300 })))
+                .collect(),
+            Self::FewDistinct => (0..rows)
+                .map(|row| Some(format!("{:03}", row % 100).repeat(171)[..512].to_string()))
                 .collect(),
             Self::CompressibleText => {
                 metadata.insert(COMPRESSION_META_KEY.to_string(), "zstd".to_string());
@@ -237,23 +243,51 @@ async fn test_compressible_scans_stay_near_the_limit() {
     .await;
     let dataset = open(&dir, Some(LIMIT)).await;
     let budget = dataset.session.read_budget().unwrap().clone();
-    let scans = (0..4).map(|_| {
-        let dataset = dataset.clone();
-        async move {
-            let mut stream = dataset.scan().try_into_stream().await.unwrap();
-            let mut rows = 0;
-            while let Some(batch) = stream.try_next().await.unwrap() {
-                rows += batch.num_rows();
-            }
-            rows
-        }
-    });
+    let scans = (0..4).map(|_| scan_rows(&dataset));
     let rows = within(300, futures::future::join_all(scans)).await;
     assert_eq!(rows, vec![16 * 2048; 4]);
     let peak = budget.stats().peak_reserved_bytes;
     assert!(
         peak <= 2 * LIMIT,
         "scans reserved {peak} bytes under a limit of {LIMIT}"
+    );
+    assert_released(&dataset);
+}
+
+/// Scans `dataset` and counts its rows.
+async fn scan_rows(dataset: &Arc<Dataset>) -> usize {
+    let mut stream = dataset.scan().try_into_stream().await.unwrap();
+    let mut rows = 0;
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        rows += batch.num_rows();
+    }
+    rows
+}
+
+/// A scan of one large fragment of dictionary-encoded strings stays near the
+/// limit. Its small first unit loads the whole dictionary, so its decoded
+/// size per byte read is far below that of larger units; units after it are
+/// also sized by its decoded size per row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_dictionary_scan_stays_near_the_limit() {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    const ROWS: usize = 65_536;
+    let dir = TempStrDir::default();
+    write_fragments(
+        &dir,
+        LanceFileVersion::V2_2,
+        Uneven::FewDistinct,
+        ROWS,
+        None,
+    )
+    .await;
+    let dataset = open(&dir, Some(LIMIT)).await;
+    let budget = dataset.session.read_budget().unwrap().clone();
+    assert_eq!(within(300, scan_rows(&dataset)).await, ROWS);
+    let peak = budget.stats().peak_reserved_bytes;
+    assert!(
+        peak <= 2 * LIMIT,
+        "a scan reserved {peak} bytes under a limit of {LIMIT}"
     );
     assert_released(&dataset);
 }

@@ -282,7 +282,7 @@ impl RowStreamRead {
                 return batch_rows;
             }
         };
-        let memory_per_row = (scan_budget.memory(estimate) / rows as f64).max(1.0);
+        let memory_per_row = (scan_budget.memory(estimate, rows) / rows as f64).max(1.0);
         (scan_budget.unit_bytes() as f64 / memory_per_row).clamp(1.0, batch_rows as f64) as usize
     }
 }
