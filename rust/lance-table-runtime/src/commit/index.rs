@@ -18,6 +18,7 @@ use lance_table::transaction::{Operation, action::Action};
 
 use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
 use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
+use crate::manifest::TaggedManifest;
 use crate::{Table, TableState};
 
 use super::CommitIndexHook;
@@ -30,6 +31,15 @@ impl TableState {
         manifest: &Arc<Manifest>,
     ) -> Result<Vec<IndexMetadata>> {
         if let Some(binding) = self.selected_manifest(manifest) {
+            Box::pin(binding.read_indices(self, manifest)).await
+        } else if let Some(snapshot) = self.catch_up_snapshot(manifest) {
+            if let Some(indices) = &snapshot.indices {
+                return Ok((**indices).clone());
+            }
+            let etag = self.manifest_location.e_tag.as_deref().ok_or_else(|| {
+                Error::internal("catch-up snapshot has neither index metadata nor an ETag")
+            })?;
+            let binding = TaggedManifest::with_etag(manifest, etag);
             Box::pin(binding.read_indices(self, manifest)).await
         } else {
             read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await
@@ -54,6 +64,11 @@ impl TableState {
                     etag,
                 ))
             }),
+            None if self.manifest_location.e_tag.is_none()
+                && self.catch_up_snapshot(manifest).is_some() =>
+            {
+                None
+            }
             None => Some(Cow::Borrowed(parent)),
         }
     }
@@ -66,6 +81,13 @@ impl Table {
     /// This listing retains the stored coverage. A legacy fragment-reuse
     /// history can translate that coverage to different fragment IDs.
     pub async fn load_index_metadata(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+        if let Some(indices) = self
+            .state
+            .catch_up_snapshot(&self.manifest)
+            .and_then(|snapshot| snapshot.indices.as_ref())
+        {
+            return Ok(indices.clone());
+        }
         let load = || async {
             let indices = self.state.read_index_metadata(&self.manifest).await?;
             self.state

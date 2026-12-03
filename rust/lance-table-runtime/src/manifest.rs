@@ -28,6 +28,22 @@ mod tagged_manifest;
 mod tagged_reader;
 pub use tagged_manifest::TaggedManifest;
 
+pub fn strong_etag(etag: &str) -> bool {
+    !etag.is_empty() && etag != "*" && !etag.starts_with("W/")
+}
+
+pub fn decode_index_metadata(
+    section: pb::IndexSection,
+    manifest: &Manifest,
+) -> Result<Vec<IndexMetadata>> {
+    let contract = CoveringContract::of(manifest);
+    section
+        .indices
+        .into_iter()
+        .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 enum ManifestRead<'a> {
     Ordinary,
@@ -96,18 +112,28 @@ impl Table {
         let (meta, _, body) = object_store
             .read_object_stream(&listed.path, Default::default())
             .await?;
-        if listed.size != Some(meta.size) || meta.e_tag.is_some() && meta.e_tag != listed.e_tag {
+        let expected = listed.e_tag.as_deref().filter(|etag| strong_etag(etag));
+        let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));
+        if listed.size.is_some_and(|size| size != meta.size)
+            || (expected.is_some() && observed.is_some() && expected != observed)
+        {
             return Err(Error::commit_conflict_source(
                 listed.version,
                 format!("manifest {} changed during commit catch-up", listed.path).into(),
             ));
         }
         let mut location = listed.clone();
-        if meta.e_tag.is_none() {
+        location.size = Some(meta.size);
+        if expected.is_none() || expected != observed {
             location.e_tag = None;
             location.last_modified = None;
         }
-        let reader = tagged_reader::spill_snapshot(body, session.spill_store()).await?;
+        let reader: Box<dyn Reader> = if meta.size <= object_store.block_size() as u64 {
+            let bytes = object_store::collect_bytes(body, Some(meta.size)).await?;
+            Box::new(tagged_reader::TaggedReader::from_tail(&location, bytes))
+        } else {
+            tagged_reader::spill_snapshot(body, session.spill_store()).await?
+        };
         Ok((location, reader))
     }
 
@@ -415,12 +441,7 @@ impl Table {
             // from, and an index this build cannot decode still has to survive
             // into the next manifest. Version filtering happens on the way out,
             // when a consumer chooses indices for a query.
-            let contract = CoveringContract::of(&manifest);
-            let indices: Vec<IndexMetadata> = section
-                .indices
-                .into_iter()
-                .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
-                .collect::<Result<Vec<_>>>()?;
+            let indices = decode_index_metadata(section, &manifest)?;
             let metadata_key = IndexMetadataKey {
                 version: manifest_location.version,
                 store_identity: &object_store.store_prefix,
@@ -534,12 +555,22 @@ impl TableView<'_> {
         if let Some(snapshot) = self.state.selected_manifest(self.manifest) {
             return Box::pin(snapshot.read_transaction(self.state, self.manifest.version)).await;
         }
-        if let Some(transaction) = self.state.catch_up_transaction(self.manifest) {
-            return Ok(Some(transaction.clone()));
-        }
         let transaction_key = TransactionKey {
             version: self.manifest.version,
         };
+        if let Some(snapshot) = self.state.catch_up_snapshot(self.manifest) {
+            if self.state.manifest_location.e_tag.is_some()
+                && let Some(cached) = self
+                    .state
+                    .metadata_cache
+                    .get_with_key(&transaction_key)
+                    .await
+                && cached.uuid == snapshot.transaction.uuid
+            {
+                return Ok(Some((*cached).clone()));
+            }
+            return Ok(Some((*snapshot.transaction).clone()));
+        }
         if let Some(transaction) = self
             .state
             .metadata_cache
