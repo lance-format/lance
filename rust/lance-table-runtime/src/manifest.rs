@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use lance_core::{Error, Result, box_error};
@@ -21,7 +21,7 @@ use lance_table::io::{commit::ManifestLocation, manifest::read_manifest};
 use lance_table::transaction::Transaction;
 use prost::Message;
 
-use crate::caches::{IndexMetadataKey, ManifestKey, TransactionKey};
+use crate::caches::{IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey};
 use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
 
 mod tagged_manifest;
@@ -466,10 +466,12 @@ impl Table {
             }
         }
 
-        // If transaction is also in the last block, we can take the opportunity to
-        // decode them now and cache them.
+        // Ordinary reads prefetch only when the location identifies a generation.
+        // Catch-up and tagged reads can keep the transaction with their snapshot.
+        let transaction_key = ManifestTransactionKey::new(object_store, manifest_location);
         let mut transaction = None;
-        if let Some(transaction_offset) = manifest.transaction_section
+        if (catch_up || tagged_manifest.is_some() || transaction_key.is_some())
+            && let Some(transaction_offset) = manifest.transaction_section
             && let Some(distance) = manifest_size.checked_sub(transaction_offset)
             && distance <= last_block.len()
         {
@@ -483,17 +485,17 @@ impl Table {
         }
         if !catch_up && let Some(transaction) = transaction.take() {
             let metadata_cache = session.metadata_cache().for_dataset(uri);
-            let scoped = tagged_manifest
-                .as_ref()
-                .map(|tx| tx.transaction_cache(&metadata_cache, object_store, manifest_location));
-            let metadata_key = TransactionKey {
-                version: manifest_location.version,
-            };
-            scoped
-                .as_ref()
-                .unwrap_or(&metadata_cache)
-                .insert_with_key(&metadata_key, transaction)
-                .await;
+            if let Some(snapshot) = &tagged_manifest {
+                let key = TransactionKey {
+                    version: manifest_location.version,
+                };
+                snapshot
+                    .transaction_cache(&metadata_cache, object_store, manifest_location)
+                    .insert_with_key(&key, transaction)
+                    .await;
+            } else if let Some(key) = transaction_key {
+                metadata_cache.insert_with_key(&key, transaction).await;
+            }
         }
 
         populate_manifest_schema_dictionaries(&mut manifest, object_reader).await?;
@@ -555,39 +557,38 @@ impl TableView<'_> {
         if let Some(snapshot) = self.state.selected_manifest(self.manifest) {
             return Box::pin(snapshot.read_transaction(self.state, self.manifest.version)).await;
         }
-        let transaction_key = TransactionKey {
-            version: self.manifest.version,
-        };
         if let Some(snapshot) = self.state.catch_up_snapshot(self.manifest) {
-            if self.state.manifest_location.e_tag.is_some()
-                && let Some(cached) = self
-                    .state
-                    .metadata_cache
-                    .get_with_key(&transaction_key)
-                    .await
-                && cached.uuid == snapshot.transaction.uuid
-            {
-                return Ok(Some((*cached).clone()));
-            }
             return Ok(Some((*snapshot.transaction).clone()));
         }
-        if let Some(transaction) = self
-            .state
-            .metadata_cache
-            .get_with_key(&transaction_key)
-            .await
+        let state = self.state;
+        if state.manifest_location.version == self.manifest.version
+            && let Some(key) =
+                ManifestTransactionKey::new(&state.object_store, &state.manifest_location)
+            && let Some(transaction) = state.metadata_cache.get_with_key(&key).await
         {
             return Ok(Some((*transaction).clone()));
         }
+        Ok(self
+            .load_ordinary_transaction()
+            .await?
+            .map(Arc::unwrap_or_clone))
+    }
 
-        let transaction = self
-            .read_transaction_by_version(self.manifest.version)
+    async fn load_ordinary_transaction(&self) -> Result<Option<Arc<Transaction>>> {
+        let state = self.state;
+        let (record, location) = self
+            .read_ordinary_version_transaction(self.manifest.version)
             .await?;
-
-        if let Some(tx) = transaction.as_ref() {
-            self.state
+        let transaction = record.transaction.map(Arc::new);
+        // A numbered lookup on a named branch may have resolved a newer
+        // publication of the same version. Cache using the location read.
+        if let Some(transaction) = &transaction
+            && location.version == record.version
+            && let Some(key) = ManifestTransactionKey::new(&state.object_store, &location)
+        {
+            state
                 .metadata_cache
-                .insert_with_key(&transaction_key, Arc::new(tx.clone()))
+                .insert_with_key(&key, transaction.clone())
                 .await;
         }
         Ok(transaction)
@@ -602,10 +603,8 @@ impl TableView<'_> {
     /// On a cache miss the manifest is read transiently. A lookup constructs no
     /// `Table`, decodes no `IndexSection`, and writes no session cache entries.
     ///
-    /// Neither path consults or populates the session's transaction cache
-    /// (unlike [`Self::read_transaction`]): that cache is keyed only by
-    /// version number, which is not safe to reuse across a dataset dropped
-    /// and recreated at the same URI within the same session (see #8916).
+    /// The transaction is read from storage without using the session's
+    /// transaction cache.
     ///
     /// On a handle opened through a named-branch tag, numbered reads resolve
     /// the current version record in storage. The timestamp and transaction
@@ -618,16 +617,28 @@ impl TableView<'_> {
         if self.state.selected_manifest(self.manifest).is_some() {
             return Box::pin(tagged_manifest::read_version_record(self, version)).await;
         }
+        self.read_ordinary_version_transaction(version)
+            .await
+            .map(|(record, _)| record)
+    }
+
+    async fn read_ordinary_version_transaction(
+        &self,
+        version: u64,
+    ) -> Result<(VersionTransaction, Cow<'_, ManifestLocation>)> {
         if version == self.manifest.version && self.manifest.branch.is_none() {
             let transaction = self
                 .state
                 .read_transaction_from_storage(self.manifest, &self.state.manifest_location)
                 .await?;
-            return Ok(VersionTransaction {
-                version,
-                timestamp: self.manifest.timestamp(),
-                transaction,
-            });
+            return Ok((
+                VersionTransaction {
+                    version,
+                    timestamp: self.manifest.timestamp(),
+                    transaction,
+                },
+                Cow::Borrowed(&self.state.manifest_location),
+            ));
         }
 
         // A fresh handle may have loaded its manifest before binding the branch
@@ -692,11 +703,14 @@ impl TableView<'_> {
             .await?;
         self.ensure_branch_exists().await?;
 
-        Ok(VersionTransaction {
-            version: manifest.version,
-            timestamp: manifest.timestamp(),
-            transaction,
-        })
+        Ok((
+            VersionTransaction {
+                version: manifest.version,
+                timestamp: manifest.timestamp(),
+                transaction,
+            },
+            Cow::Owned(manifest_location),
+        ))
     }
 
     /// Read the transaction file for this version of the dataset.

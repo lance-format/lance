@@ -76,6 +76,53 @@ def test_simple_predicates(dataset):
         assert dataset.to_table(filter=expr) == dataset.to_table().filter(expr)
 
 
+@pytest.mark.parametrize("value_set", [[1, None], [None], [1], []])
+@pytest.mark.parametrize("skip_nulls", [False, True])
+@pytest.mark.parametrize("use_index", [False, True])
+@pytest.mark.parametrize("all_null", [False, True])
+def test_pyarrow_isin_null_value_set(
+    tmp_path: Path, value_set, skip_nulls, use_index, all_null
+):
+    values = [None] * 6 if all_null else [1, None, 2, 1, None, 2]
+    table = pa.table({"i": pa.array(values, pa.int64())})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=3)
+    assert len(dataset.get_fragments()) == 2
+    if use_index:
+        dataset.create_scalar_index("i", "BTREE")
+
+    expr = pc.is_in(
+        pc.field("i"),
+        value_set=pa.array(value_set, pa.int64()),
+        skip_nulls=skip_nulls,
+    )
+    if not skip_nulls:
+        assert expr.equals(pc.field("i").isin(pa.array(value_set, pa.int64())))
+    if None in value_set:
+        # PyArrow drops skip_nulls during Substrait serialization, so both modes
+        # must be rejected rather than silently applying SQL IN semantics.
+        for predicate in [expr, ~expr, expr | (pc.field("i") == 2)]:
+            with pytest.raises(ValueError, match="skip_nulls"):
+                dataset.to_table(filter=predicate)
+            with pytest.raises(ValueError, match="skip_nulls"):
+                dataset.count_rows(filter=predicate)
+            with pytest.raises(ValueError, match="skip_nulls"):
+                dataset.get_fragments()[0].to_table(filter=predicate)
+        if not skip_nulls:
+            non_null_values = pa.array(
+                [value for value in value_set if value is not None], pa.int64()
+            )
+            explicit_null_match = (
+                pc.field("i").isin(non_null_values) | pc.field("i").is_null()
+            )
+            assert dataset.to_table(filter=explicit_null_match) == table.filter(expr)
+    else:
+        assert dataset.to_table(filter=expr) == table.filter(expr)
+
+    assert dataset.to_table(filter="i IN (1, NULL)")["i"].to_pylist() == [
+        value for value in values if value == 1
+    ]
+
+
 def test_pyarrow_predicate_with_default_row_id(tmp_path: Path):
     table = pa.table({"uid": [1, 2, 3], "number": [10, 20, 10]})
     lance.write_dataset(table, tmp_path)

@@ -901,7 +901,7 @@ mod tests {
     use prost_types::Any;
     use uuid::Uuid;
 
-    use crate::caches::{IndexMetadataKey, TransactionKey};
+    use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
     use crate::paths::DATA_DIR;
     use crate::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 
@@ -1040,7 +1040,14 @@ mod tests {
 
         let session = table.session();
         let metadata_cache = session.metadata_cache().for_dataset(uri);
-        let transaction_key = TransactionKey { version: 2 };
+        let store = table.object_store(None).await.unwrap();
+        let location = table
+            .state
+            .commit_handler
+            .resolve_version_location(&table.state.base, 2, &store.inner)
+            .await
+            .unwrap();
+        let transaction_key = ManifestTransactionKey::new(&store, &location).unwrap();
         let record = table.read_version_transaction(2).await.unwrap();
         assert_eq!(record.timestamp.timestamp(), 2);
         assert_eq!(record.transaction, Some(transaction.clone()));
@@ -1063,7 +1070,6 @@ mod tests {
             table.get_transactions(2).await.unwrap(),
             [Some(transaction), None]
         );
-        let store = table.object_store(None).await.unwrap();
         let index_key = IndexMetadataKey {
             version: 2,
             store_identity: &store.store_prefix,

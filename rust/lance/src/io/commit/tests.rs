@@ -44,6 +44,7 @@ use crate::dataset::{
 };
 use crate::index::vector::VectorIndexParams;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+use crate::session::caches::ManifestTransactionKey;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
 #[rstest::rstest]
@@ -2024,10 +2025,9 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
     let uri = tmp.as_str();
     let original = create_append_test_dataset(uri).await;
     let old_append = stage_append(original.clone(), -1, "old-job").await;
-    let old_uuid = old_append.uuid.clone();
     let original = CommitBuilder::new(original)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
-        .execute(old_append)
+        .execute(old_append.clone())
         .await
         .unwrap();
     let session = original.session.clone();
@@ -2040,6 +2040,7 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
             .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
     }
     let new_uuid = new_append.uuid.clone();
+    assert_ne!(old_append.uuid, new_uuid);
     let recreated = CommitBuilder::new(recreated)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
         .execute(new_append)
@@ -2063,13 +2064,22 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].0, 2);
     assert_eq!(cached[0].1.uuid, new_uuid);
-    assert_ne!(cached[0].1.uuid, old_uuid);
     assert_eq!(latest.version().version, 2);
     assert_eq!(
         latest.read_transaction().await.unwrap().unwrap().uuid,
         new_uuid
     );
 
+    // Even a conflicting entry under the current generation's key must not
+    // affect idempotency, which makes its decision from the recorded history.
+    let cache_key =
+        ManifestTransactionKey::new(&latest.table_state.object_store, latest.manifest_location())
+            .unwrap();
+    latest
+        .table_state
+        .metadata_cache
+        .insert_with_key(&cache_key, Arc::new(old_append))
+        .await;
     let append = stage_append(base.clone(), 2, key).await;
     let result = CommitBuilder::new(base)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)

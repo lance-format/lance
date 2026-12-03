@@ -3308,7 +3308,6 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
     #[values(FirstCommitSeenAs::InMemory, FirstCommitSeenAs::SeparateSession)]
     first_commit_seen_as: FirstCommitSeenAs,
 ) {
-    let is_in_memory = first_commit_seen_as == FirstCommitSeenAs::InMemory;
     let is_separate_session = first_commit_seen_as == FirstCommitSeenAs::SeparateSession;
     // How the rebase sees the compaction does not matter: an index rebasing
     // past it finds the moves recorded in the latest manifest's reuse index.
@@ -3377,9 +3376,9 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             results.push(task.execute(&dataset).await.unwrap());
         }
         create_index(&mut other).await.unwrap();
-        let index_key = TransactionKey {
-            version: other.version().version,
-        };
+        let index_location = other.manifest_location();
+        let index_key =
+            ManifestTransactionKey::new(&other.table_state.object_store, index_location).unwrap();
         let committed_index = dataset
             .table_state
             .metadata_cache
@@ -3389,7 +3388,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             assert!(committed_index.is_none());
         } else {
             assert!(committed_index.is_some());
-            let listed = listed_manifest(&dataset, index_key.version).await;
+            let listed = listed_manifest(&dataset, index_location.version).await;
             let listed_key = ManifestKey {
                 version: listed.version,
                 e_tag: listed.e_tag.as_deref(),
@@ -3412,15 +3411,15 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         )
         .await
         .map(|_| ());
-        let seen = dataset
-            .table_state
-            .metadata_cache
-            .get_with_key(&index_key)
-            .await
-            .expect("the rebase caches the index commit it read");
-        if let Some(committed_index) = committed_index {
-            assert_eq!(Arc::ptr_eq(&seen, &committed_index), is_in_memory);
-        }
+        assert_eq!(
+            dataset
+                .table_state
+                .metadata_cache
+                .get_with_key(&index_key)
+                .await,
+            committed_index,
+            "catch-up must leave the ordinary transaction cache alone"
+        );
         if matches!(expected, RaceOutcome::ConflictThenRejected) {
             assert!(
                 matches!(result, Err(Error::RetryableCommitConflict { .. })),
@@ -3440,9 +3439,10 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         }
     } else {
         compact_files(&mut dataset, options, None).await.unwrap();
-        let rewrite_key = TransactionKey {
-            version: dataset.version().version,
-        };
+        let rewrite_location = dataset.manifest_location();
+        let rewrite_key =
+            ManifestTransactionKey::new(&dataset.table_state.object_store, rewrite_location)
+                .unwrap();
         let cached_rewrite = other
             .table_state
             .metadata_cache
@@ -3453,7 +3453,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             let from_storage = Dataset::open(dir.as_str())
                 .await
                 .unwrap()
-                .read_transaction_by_version(rewrite_key.version)
+                .read_transaction_by_version(rewrite_location.version)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3466,13 +3466,13 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             ));
         } else {
             assert!(matches!(
-                cached_rewrite.unwrap().operation,
+                cached_rewrite.as_ref().unwrap().operation,
                 Operation::Rewrite {
                     frag_reuse_index: Some(_),
                     ..
                 }
             ));
-            let listed = listed_manifest(&other, rewrite_key.version).await;
+            let listed = listed_manifest(&other, rewrite_location.version).await;
             let listed_key = ManifestKey {
                 version: listed.version,
                 e_tag: listed.e_tag.as_deref(),
@@ -3488,21 +3488,14 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             );
         }
         let result = create_index(&mut other).await;
-        let seen = other
-            .table_state
-            .metadata_cache
-            .get_with_key(&rewrite_key)
-            .await
-            .expect("the rebase caches the rewrite it read");
         assert_eq!(
-            matches!(
-                seen.operation,
-                Operation::Rewrite {
-                    frag_reuse_index: Some(_),
-                    ..
-                }
-            ),
-            is_in_memory
+            other
+                .table_state
+                .metadata_cache
+                .get_with_key(&rewrite_key)
+                .await,
+            cached_rewrite,
+            "catch-up must leave the ordinary transaction cache alone"
         );
         if matches!(expected, RaceOutcome::ConflictThenRejected) {
             assert!(

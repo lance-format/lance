@@ -18,7 +18,6 @@ use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
 use lance_table::transaction::Transaction;
 
 use crate::Table;
-use crate::caches::{IndexMetadataKey, ManifestKey, TransactionKey};
 use crate::manifest::{ManifestSections, decode_index_metadata, strong_etag};
 use crate::table::CatchUpSnapshot;
 
@@ -37,8 +36,7 @@ struct LatestSnapshot {
 pub enum TransactionReadSource {
     /// Reuse transaction records bound to a listed manifest generation.
     SessionCache,
-    /// Read the transaction from its manifest or the file it references.
-    /// A version-only cache entry may belong to a previous table at the URI.
+    /// Read the transaction from storage without consulting transaction caches.
     Storage,
 }
 
@@ -103,7 +101,8 @@ struct CatchUpTransaction {
     // Keep the allocation identity alive without retaining the object store.
     store: Weak<dyn object_store::ObjectStore>,
     transaction: Arc<Transaction>,
-    // The latest manifest can still be resident in the ordinary manifest cache.
+    // The latest snapshot can be held by another catch-up reader or the
+    // ordinary caches populated by a confirmed write.
     manifest: Option<Weak<Manifest>>,
     // Follow the verified allocation, even if the index cache key is replaced.
     indices: Option<Weak<Vec<IndexMetadata>>>,
@@ -296,28 +295,6 @@ async fn read_bound_indices(
     )?)))
 }
 
-async fn warm_transaction_cache(dataset: &Table, version: u64, transaction: &Arc<Transaction>) {
-    let state = &dataset.state;
-    if state.metadata_cache.capacity_bytes() == Some(0) {
-        return;
-    }
-    // Preserve in-process metadata omitted from the persisted transaction
-    // when the UUID matches. A recreated table can reuse the version number.
-    if let Ok(cached) = state
-        .metadata_cache
-        .get_or_insert_with_key(TransactionKey { version }, || async {
-            Ok((**transaction).clone())
-        })
-        .await
-        && cached.uuid != transaction.uuid
-    {
-        state
-            .metadata_cache
-            .insert_with_key(&TransactionKey { version }, transaction.clone())
-            .await;
-    }
-}
-
 async fn finish_transaction(
     dataset: &Table,
     location: &ManifestLocation,
@@ -382,37 +359,15 @@ async fn finish_transaction(
         }
     };
     let version = sections.manifest.version;
-    if location.e_tag.is_some() && matches!(source, TransactionReadSource::SessionCache) {
-        warm_transaction_cache(dataset, version, &transaction).await;
-    }
     if let Some(indices) = &indices {
         state
             .session
             .observe_index_metadata(&sections.manifest, indices);
-        if is_verified && let Some(etag) = location.e_tag.as_deref() {
-            let key = IndexMetadataKey {
-                version,
-                store_identity: &state.object_store.store_prefix,
-                e_tag: Some(etag),
-            };
-            dataset
-                .index_cache()
-                .insert_with_key(&key, indices.clone())
-                .await;
-        }
     }
     let manifest = is_latest.then(|| Arc::new(sections.manifest));
     if is_verified && matches!(source, TransactionReadSource::SessionCache) {
-        if let Some(manifest) = &manifest {
-            let key = ManifestKey {
-                version,
-                e_tag: location.e_tag.as_deref(),
-            };
-            state
-                .metadata_cache
-                .insert_with_key(&key, manifest.clone())
-                .await;
-        }
+        // Ordinary cache keys can coincide across independent backing stores.
+        // Keep read results under the key tied to this store allocation.
         cache_catch_up_transaction(
             dataset,
             &location,

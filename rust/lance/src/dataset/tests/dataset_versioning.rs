@@ -22,7 +22,7 @@ use crate::dataset::{
 };
 use crate::datatypes::Schema;
 use crate::io::commit::load_and_sort_new_transactions;
-use crate::session::caches::TransactionKey;
+use crate::session::caches::ManifestTransactionKey;
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
 };
@@ -6058,6 +6058,11 @@ async fn test_catch_up_fallback_after_table_recreation(
     let mut original = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
     original.append(id_rows(1, 1), None).await.unwrap();
     let old_transaction = original.read_transaction().await.unwrap().unwrap();
+    let old_key = ManifestTransactionKey::new(
+        &original.table_state.object_store,
+        original.manifest_location(),
+    )
+    .unwrap();
     let session = original.session.clone();
     std::fs::remove_dir_all(dir.std_path()).unwrap();
 
@@ -6079,12 +6084,17 @@ async fn test_catch_up_fallback_after_table_recreation(
             ..Default::default()
         })
             as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
-    let key = TransactionKey { version: 2 };
+    let new_key = ManifestTransactionKey::new(
+        &recreated.table_state.object_store,
+        recreated.manifest_location(),
+    )
+    .unwrap();
     let cache = &base.table_state.metadata_cache;
     assert_eq!(
-        cache.get_with_key(&key).await.unwrap().uuid,
+        cache.get_with_key(&old_key).await.unwrap().uuid,
         old_transaction.uuid
     );
+    assert!(cache.get_with_key(&new_key).await.is_none());
 
     let (latest, transactions) =
         load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
@@ -6099,15 +6109,11 @@ async fn test_catch_up_fallback_after_table_recreation(
         latest.read_transaction().await.unwrap().unwrap().uuid,
         new_transaction.uuid
     );
-    let expected_shared = if is_tokenless {
-        old_transaction
-    } else {
-        new_transaction
-    };
     assert_eq!(
-        cache.get_with_key(&key).await.unwrap().uuid,
-        expected_shared.uuid
+        cache.get_with_key(&old_key).await.unwrap().uuid,
+        old_transaction.uuid
     );
+    assert!(cache.get_with_key(&new_key).await.is_none());
 }
 
 #[cfg(unix)]
@@ -6156,7 +6162,7 @@ async fn test_catch_up_refuses_replaced_manifest_generation(
     .await
     .unwrap();
     assert_eq!(Some(replacement_write.size as u64), listed.size);
-    let path = listed.path;
+    let path = listed.path.clone();
     let replacement_file = to_local_path(&replacement);
     let original_bytes = std::fs::read(to_local_path(&path)).unwrap();
     const BLOCK_SIZE: usize = 2048;
@@ -6194,10 +6200,11 @@ async fn test_catch_up_refuses_replaced_manifest_generation(
     );
     assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
     assert!(error.to_string().contains("changed during commit catch-up"));
+    let key = ManifestTransactionKey::new(&base.table_state.object_store, &listed).unwrap();
     assert!(
         base.table_state
             .metadata_cache
-            .get_with_key(&TransactionKey { version: 2 })
+            .get_with_key(&key)
             .await
             .is_none()
     );
@@ -6219,7 +6226,8 @@ async fn test_catch_up_cache_hit_pins_latest_transaction() {
     stale.uuid = uuid::Uuid::new_v4().to_string();
     let stale = Arc::new(stale);
     let cache = &base.table_state.metadata_cache;
-    let key = TransactionKey { version: 2 };
+    let key = ManifestTransactionKey::new(&held.table_state.object_store, held.manifest_location())
+        .unwrap();
     cache.insert_with_key(&key, stale.clone()).await;
 
     let (latest, transactions) =
