@@ -21,7 +21,8 @@ pub(crate) use field_types::ExpectedTypes;
 pub use field_types::FieldTypeMismatch;
 
 /// Page buffers in current Lance files are aligned to 64 bytes.
-pub(crate) const PAGE_BUFFER_ALIGNMENT: usize = 64;
+pub(crate) const PAGE_BUFFER_ALIGNMENT: usize =
+    lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT as usize;
 pub(crate) const ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES: &str = "LANCE_FILE_WRITER_MAX_PAGE_BYTES";
 
 /// Summary of a completed Lance file write.
