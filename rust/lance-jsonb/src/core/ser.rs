@@ -15,7 +15,6 @@ use serde::ser::SerializeSeq;
 use super::constants::*;
 use super::jentry::JEntry;
 use crate::RawJsonb;
-use crate::constants::enter_container;
 use crate::extension::ExtensionValue;
 use crate::number::Number;
 use crate::value::Object;
@@ -36,55 +35,15 @@ impl RawJsonb<'_> {
 }
 
 impl Serialize for RawJsonb<'_> {
-    #[inline]
+    /// Serializes the stored value. A value stored before the writer bounded
+    /// its nesting depth can be deeper than the parser accepts today, so this
+    /// path has no depth limit of its own; it fails only on bytes that do not
+    /// decode, which lets `to_string` take its lossy fallback.
     fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        NestedJsonb {
-            raw: *self,
-            depth: 0,
-        }
-        .serialize(serializer)
-    }
-}
-
-/// A `RawJsonb` with the number of containers enclosing it, so that
-/// serializing deeply nested data fails instead of overflowing the stack.
-///
-/// serde takes the elements of a sequence or map as values that implement
-/// `Serialize`, so the depth travels with the value rather than as an
-/// argument.
-struct NestedJsonb<'a> {
-    raw: RawJsonb<'a>,
-    depth: usize,
-}
-
-impl<'a> NestedJsonb<'a> {
-    /// The depth inside this value, which is an array or an object; an error
-    /// once that is deeper than `MAX_NESTING_DEPTH`. The top-level value
-    /// starts at depth 0, so a document nests as deep as the parser accepts.
-    fn entered<S: serde::Serializer>(&self) -> core::result::Result<usize, S::Error> {
-        enter_container(self.depth)
-            .ok_or_else(|| ser::Error::custom("JSONB nested deeper than the limit"))
-    }
-
-    /// The container stored in `payload`, which this value encloses, for a
-    /// value nested at `depth`.
-    fn nested(payload: &'a [u8], depth: usize) -> Self {
-        Self {
-            raw: RawJsonb::new(payload),
-            depth,
-        }
-    }
-}
-
-impl Serialize for NestedJsonb<'_> {
-    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let raw = &self.raw;
+        let raw = self;
         let mut index = 0;
         let (header_type, header_len) = raw
             .read_header(index)
@@ -133,7 +92,6 @@ impl Serialize for NestedJsonb<'_> {
                 }
             }
             ARRAY_CONTAINER_TAG => {
-                let depth = self.entered::<S>()?;
                 let mut serialize_seq = serializer.serialize_seq(Some(header_len))?;
 
                 let mut payload_start = index + 4 * header_len;
@@ -171,9 +129,8 @@ impl Serialize for NestedJsonb<'_> {
                             serialize_seq.serialize_element(&s)?;
                         }
                         CONTAINER_TAG => {
-                            let inner = NestedJsonb::nested(
+                            let inner = RawJsonb::new(
                                 raw.serialize_payload::<S>(payload_start, payload_end)?,
-                                depth,
                             );
                             serialize_seq.serialize_element(&inner)?;
                         }
@@ -186,7 +143,6 @@ impl Serialize for NestedJsonb<'_> {
                 serialize_seq.end()
             }
             OBJECT_CONTAINER_TAG => {
-                let depth = self.entered::<S>()?;
                 let mut serialize_map = serializer.serialize_map(Some(header_len))?;
 
                 let mut keys = VecDeque::with_capacity(header_len);
@@ -248,9 +204,8 @@ impl Serialize for NestedJsonb<'_> {
                             serialize_map.serialize_entry(&k, &s)?;
                         }
                         CONTAINER_TAG => {
-                            let inner = NestedJsonb::nested(
+                            let inner = RawJsonb::new(
                                 raw.serialize_payload::<S>(payload_start, payload_end)?,
-                                depth,
                             );
                             serialize_map.serialize_entry(&k, &inner)?;
                         }

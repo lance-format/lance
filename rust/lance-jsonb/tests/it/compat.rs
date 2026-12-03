@@ -283,32 +283,65 @@ fn nested_arrays(depth: usize) -> Vec<u8> {
     bytes
 }
 
+/// `depth` objects with the key `a` around a scalar null. Each level is an
+/// object header, the key JEntry, the value JEntry and the key itself. Both
+/// container shapes are built so that a depth check reintroduced on either
+/// one fails the test.
+fn nested_objects(depth: usize) -> Vec<u8> {
+    let mut bytes = vec![0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+    for _ in 0..depth {
+        let mut outer = 0x4000_0001u32.to_be_bytes().to_vec();
+        outer.extend_from_slice(&0x1000_0001u32.to_be_bytes());
+        outer.extend_from_slice(&(0x5000_0000u32 | bytes.len() as u32).to_be_bytes());
+        outer.extend_from_slice(b"a");
+        outer.extend_from_slice(&bytes);
+        bytes = outer;
+    }
+    bytes
+}
+
+/// Values stored before the writer gained its nesting limit can be deeper
+/// than the parser accepts today. Reading them back therefore has no depth
+/// limit of its own; only the parser does.
 #[test]
-fn test_nesting_depth_limit() {
-    let text = |depth: usize| format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+fn test_stored_values_past_the_parse_limit_still_decode() {
+    let array_text = |depth: usize| format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+    let object_text =
+        |depth: usize| format!("{}null{}", "{\"a\":".repeat(depth), "}".repeat(depth));
 
-    let at_limit = nested_arrays(MAX_NESTING_DEPTH);
-    assert_eq!(
-        RawJsonb::new(&at_limit).to_string(),
-        text(MAX_NESTING_DEPTH)
-    );
-    let value: serde_json::Value = from_raw_jsonb(&RawJsonb::new(&at_limit)).unwrap();
-    let expected: serde_json::Value = serde_json::from_str(&text(MAX_NESTING_DEPTH)).unwrap();
-    assert_eq!(value, expected);
+    for depth in [
+        MAX_NESTING_DEPTH,
+        MAX_NESTING_DEPTH + 1,
+        2 * MAX_NESTING_DEPTH,
+    ] {
+        let bytes = nested_arrays(depth);
+        assert_eq!(
+            RawJsonb::new(&bytes).to_string(),
+            array_text(depth),
+            "arrays at depth {depth}"
+        );
+        let bytes = nested_objects(depth);
+        assert_eq!(
+            RawJsonb::new(&bytes).to_string(),
+            object_text(depth),
+            "objects at depth {depth}"
+        );
+    }
 
-    // Stored bytes can nest deeper than the parser accepts. Serializing and
-    // deserializing them has to fail rather than overflow the stack;
-    // `to_string` then falls back to its lossy text.
-    let past_limit = nested_arrays(MAX_NESTING_DEPTH + 1);
-    let raw = RawJsonb::new(&past_limit);
-    assert!(serde_json::to_string(&raw).is_err());
-    assert_eq!(
-        raw.to_string(),
-        String::from_utf8_lossy(&past_limit).to_string()
-    );
-    let error = from_raw_jsonb::<serde_json::Value>(&raw).unwrap_err();
-    assert!(
-        error.to_string().contains("nested deeper than the limit"),
-        "{error}"
-    );
+    // `serde_json::from_str` keeps its own limit of 128 levels, so the
+    // comparison goes through this crate's deserializer and serde_json's
+    // serializer instead.
+    for (bytes, text) in [
+        (
+            nested_arrays(MAX_NESTING_DEPTH + 1),
+            array_text(MAX_NESTING_DEPTH + 1),
+        ),
+        (
+            nested_objects(MAX_NESTING_DEPTH + 1),
+            object_text(MAX_NESTING_DEPTH + 1),
+        ),
+    ] {
+        let value: serde_json::Value = from_raw_jsonb(&RawJsonb::new(&bytes)).unwrap();
+        assert_eq!(serde_json::to_string(&value).unwrap(), text);
+    }
 }

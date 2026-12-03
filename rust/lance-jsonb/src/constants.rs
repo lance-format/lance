@@ -19,18 +19,19 @@ pub const TT: char = '\x09'; // \t Horizontal Tab
 pub const MAX_DECIMAL128_PRECISION: usize = 38;
 pub const MAX_DECIMAL256_PRECISION: usize = 76;
 
-/// The greatest number of arrays and objects that may enclose one value, in
-/// JSON text being parsed, in JSONB being serialized and in JSONB being
-/// deserialized. Deeper input is rejected instead of recursing until the
-/// stack overflows.
+/// The greatest number of arrays and objects that may enclose one value in
+/// JSON text being parsed. Deeper input is rejected instead of recursing until
+/// the stack overflows.
+///
+/// The limit applies to the parser only. Reading stored JSONB — serializing it
+/// or deserializing it — stays unbounded: values written before this limit
+/// existed can nest deeper, and rejecting them would turn valid rows into
+/// read failures. Their depth is bounded by what the writer of the day
+/// accepted, not by this constant.
 ///
 /// This is what `serde_json` accepts: its recursion limit is 128 and it
 /// rejects the 128th nested container. Matching it keeps anything Lance
-/// accepts readable by `serde_json`. It is also well inside what the
-/// recursive paths fit on a 2 MiB thread stack, the default for Tokio workers
-/// and test threads: in a debug build `RawJsonb::to_string` needs about
-/// 5.5 KiB of stack per level and overflows between 377 and 384 levels, so a
-/// limit of 512 would leave that path unprotected.
+/// accepts readable by `serde_json`.
 pub const MAX_NESTING_DEPTH: usize = 127;
 
 /// The nesting depth after entering one more array or object, or `None` when
