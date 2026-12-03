@@ -4,6 +4,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
+use futures::TryStreamExt;
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStore, strong_etag};
@@ -20,6 +21,7 @@ use lance_table::format::{
 use lance_table::io::{commit::ManifestLocation, manifest::read_manifest};
 use lance_table::transaction::Transaction;
 use prost::Message;
+use sha2::{Digest, Sha256};
 
 use crate::caches::{IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey};
 use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
@@ -110,13 +112,23 @@ impl Table {
             .await?;
         let expected = listed.e_tag.as_deref().filter(|etag| strong_etag(etag));
         let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));
-        if listed.size.is_some_and(|size| size != meta.size)
-            || (expected.is_some() && observed.is_some() && expected != observed)
+        if listed.size.is_some_and(|size| size != meta.size) {
+            return Err(snapshot_conflict(listed));
+        }
+        let mut expected_lfs_oid = None;
+        if let (Some(expected), Some(observed)) = (expected, observed)
+            && expected != observed
         {
-            return Err(Error::commit_conflict_source(
-                listed.version,
-                format!("manifest {} changed during commit catch-up", listed.path).into(),
-            ));
+            // The Hub lists an LFS SHA-256 OID. Its HTTP download can report
+            // the Xet storage hash for the same object instead.
+            if object_store.scheme() == "hf"
+                && expected.len() == 64
+                && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                expected_lfs_oid = Some(expected);
+            } else {
+                return Err(snapshot_conflict(listed));
+            }
         }
         let mut location = listed.clone();
         location.size = Some(meta.size);
@@ -130,6 +142,7 @@ impl Table {
             object_store.block_size(),
             body,
             session,
+            expected_lfs_oid,
         )
         .await?;
         Ok((location, reader))
@@ -862,17 +875,35 @@ async fn buffer_catch_up_snapshot(
     block_size: usize,
     body: ByteStream,
     session: &TableSession,
+    expected_lfs_oid: Option<&str>,
 ) -> Result<Box<dyn Reader>> {
     usize::try_from(size)
         .map_err(|_| Error::invalid_input(format!("manifest size {size} exceeds usize::MAX")))?;
-    if size <= block_size.min(isize::MAX as usize) as u64 {
+    let mut hasher = expected_lfs_oid.map(|_| Sha256::new());
+    let body = body.inspect_ok(|chunk| {
+        if let Some(hasher) = &mut hasher {
+            hasher.update(chunk);
+        }
+    });
+    let reader: Box<dyn Reader> = if size <= block_size.min(isize::MAX as usize) as u64 {
         let bytes = object_store::collect_bytes(body, Some(size)).await?;
-        Ok(Box::new(tagged_reader::TaggedReader::from_tail(
-            location, bytes,
-        )))
+        Box::new(tagged_reader::TaggedReader::from_tail(location, bytes))
     } else {
-        tagged_reader::spill_snapshot(body, session.spill_store()).await
+        tagged_reader::spill_snapshot(body, session.spill_store()).await?
+    };
+    if let Some((oid, digest)) = expected_lfs_oid.zip(hasher)
+        && !oid.eq_ignore_ascii_case(&format!("{:x}", digest.finalize()))
+    {
+        return Err(snapshot_conflict(location));
     }
+    Ok(reader)
+}
+
+fn snapshot_conflict(location: &ManifestLocation) -> Error {
+    Error::commit_conflict_source(
+        location.version,
+        format!("manifest {} changed during commit catch-up", location.path).into(),
+    )
 }
 
 #[cfg(test)]
@@ -891,11 +922,50 @@ mod tests {
         let body =
             futures::stream::iter([Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"b"))])
                 .boxed();
-        let reader =
-            buffer_catch_up_snapshot(&location, size, usize::MAX, body, &table.state.session)
-                .await
-                .unwrap();
+        let reader = buffer_catch_up_snapshot(
+            &location,
+            size,
+            usize::MAX,
+            body,
+            &table.state.session,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(reader.get_all().await.unwrap(), b"ab".as_slice());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_catch_up_snapshot_verifies_lfs_oid(
+        #[values(4, 64)] block_size: usize,
+        #[values(false, true)] replaced: bool,
+    ) {
+        let table = crate::test_util::test_commit_table(4, 2).await;
+        let mut location = table.manifest_location().clone();
+        let oid = format!("{:x}", Sha256::digest(b"manifest"));
+        let bytes = if replaced { b"maniFEST" } else { b"manifest" };
+        let body = futures::stream::iter([
+            Ok(Bytes::from_static(&bytes[..4])),
+            Ok(Bytes::from_static(&bytes[4..])),
+        ])
+        .boxed();
+        let size = bytes.len() as u64;
+        location.size = Some(size);
+        let result = buffer_catch_up_snapshot(
+            &location,
+            size,
+            block_size,
+            body,
+            &table.state.session,
+            Some(&oid),
+        )
+        .await;
+        if replaced {
+            assert!(matches!(result, Err(Error::CommitConflict { .. })));
+        } else {
+            assert_eq!(result.unwrap().get_all().await.unwrap(), bytes.as_slice());
+        }
     }
 
     #[test]

@@ -9,11 +9,7 @@ use lance_core::{
     Error, Result,
     deepsize::{Context, DeepSizeOf},
 };
-use lance_io::{
-    object_store::ObjectStore,
-    spill::SpillStore,
-    traits::{ByteStream, Reader},
-};
+use lance_io::{object_store::ObjectStore, spill::SpillStore, traits::Reader};
 use lance_table::io::commit::ManifestLocation;
 use object_store::path::Path;
 use tokio::io::AsyncWriteExt;
@@ -128,7 +124,7 @@ pub(super) async fn dictionary_snapshot(
 }
 
 pub(super) async fn spill_snapshot(
-    mut body: ByteStream,
+    mut body: impl futures::Stream<Item = object_store::Result<Bytes>> + Send + Unpin,
     spills: &dyn SpillStore,
 ) -> Result<Box<dyn Reader>> {
     let (mut writer, spill) = spills.new_spill().await?;
