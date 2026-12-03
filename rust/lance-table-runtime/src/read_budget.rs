@@ -78,18 +78,18 @@ pub fn split_ranges(ranges: &[Range<u64>], rows_per_unit: u64) -> Vec<Vec<Range<
     units
 }
 
-/// Splits `ranges` of `reader` into units of about one `unit_size` of
+/// Splits `ranges` of `reader` into units of about one of `scan`'s units of
 /// memory each.
 pub async fn plan_units(
     reader: &FragmentReader,
     ranges: &[Range<u64>],
     batch_size: u32,
-    unit_size: &UnitSize,
+    scan: &ScanBudget,
 ) -> Result<Vec<ReadUnit>> {
     let estimate = reader.estimate_read(ranges.to_vec().into()).await?;
     let rows = range_rows(ranges);
     let batch_size = (batch_size as u64).max(1);
-    let units = (unit_size.memory(estimate) / unit_size.unit_bytes as f64).ceil();
+    let units = (scan.memory(estimate) / scan.unit_bytes() as f64).ceil();
     let rows_per_unit = rows.div_ceil((units as u64).max(1));
     // Whole batches avoid short batches at unit ends, but a unit smaller than
     // one batch is decoded as its own smaller batch rather than rounded up past
@@ -147,14 +147,14 @@ impl Drop for WaitTimer<'_> {
 
 /// What the bytes whose decoded size the metadata does not give decode to,
 /// per byte read, learned from a scan's decoded batches.
-struct DecodedSize {
+struct DecodedRatio {
     /// NaN until a batch has been decoded.
     decoded_per_raw: AtomicU64,
     /// Whether a batch with bytes of unknown decoded size has been measured.
     measured: AtomicBool,
 }
 
-impl DecodedSize {
+impl DecodedRatio {
     fn new() -> Self {
         Self {
             decoded_per_raw: AtomicU64::new(f64::NAN.to_bits()),
@@ -242,11 +242,13 @@ impl Drop for GateProbe {
     }
 }
 
-/// One scan's use of the read memory budget.
+/// One scan's use of the read memory budget. A clone is the same reader;
+/// another independently consumed stream takes a [`Self::sibling`].
+#[derive(Clone)]
 pub struct ScanBudget {
     reader: BudgetReader,
     whole_read: bool,
-    decoded: Arc<DecodedSize>,
+    decoded: Arc<DecodedRatio>,
     gate: Arc<StartGate>,
     /// Where the scan's reads add the time they waited for the budget.
     wait_time: WaitTime,
@@ -257,7 +259,7 @@ impl ScanBudget {
         Self {
             reader,
             whole_read: false,
-            decoded: Arc::new(DecodedSize::new()),
+            decoded: Arc::new(DecodedRatio::new()),
             gate: Arc::default(),
             wait_time,
         }
@@ -300,12 +302,15 @@ impl ScanBudget {
         self.reader.sibling()
     }
 
-    /// The memory per unit the scan splits fragments into.
-    pub fn unit_size(&self) -> UnitSize {
-        UnitSize {
-            unit_bytes: self.reader.unit_bytes(),
-            decoded: self.decoded.clone(),
-        }
+    /// The memory, pages plus decoded data, that the scan's units aim for.
+    pub fn unit_bytes(&self) -> u64 {
+        self.reader.unit_bytes()
+    }
+
+    /// The memory a read of `estimate` is expected to take: its pages and
+    /// their decoded data.
+    pub fn memory(&self, estimate: ReadEstimate) -> f64 {
+        estimate.bytes as f64 + self.decoded.expected(estimate)
     }
 
     /// The next unit's place in line. Call in the order the scan consumes
@@ -313,47 +318,26 @@ impl ScanBudget {
     pub fn admission(&self) -> UnitAdmission {
         UnitAdmission {
             admission: self.reader.admission(),
-            reader: self.reader.clone(),
-            decoded: self.decoded.clone(),
-            gate: self.gate.clone(),
-            unit_bytes: self.reader.unit_bytes(),
-            wait_time: self.wait_time.clone(),
+            scan: self.clone(),
         }
-    }
-}
-
-/// The memory, pages plus decoded data, that a scan's units aim for.
-#[derive(Clone)]
-pub struct UnitSize {
-    pub unit_bytes: u64,
-    decoded: Arc<DecodedSize>,
-}
-
-impl UnitSize {
-    /// The memory a read of `estimate` is expected to take: its pages and
-    /// their decoded data.
-    pub fn memory(&self, estimate: ReadEstimate) -> f64 {
-        estimate.bytes as f64 + self.decoded.expected(estimate)
     }
 }
 
 pub struct UnitAdmission {
     admission: Admission,
-    reader: BudgetReader,
-    decoded: Arc<DecodedSize>,
-    gate: Arc<StartGate>,
-    unit_bytes: u64,
-    wait_time: WaitTime,
+    scan: ScanBudget,
 }
 
 impl UnitAdmission {
     /// Waits until `rows` loading `estimate` may be read and reserves their
     /// pages and decoded data, which are in memory at once.
-    pub async fn reserve(self, rows: u64, estimate: ReadEstimate) -> Arc<UnitBudget> {
+    pub async fn reserve(self, rows: u64, estimate: ReadEstimate) -> Arc<UnitReservation> {
         let mut probe = None;
+        let scan = self.scan;
         let reservation = {
-            let _waiting = self.wait_time.timer();
-            let (decoded, gate, reader) = (&self.decoded, &self.gate, &self.reader);
+            let _waiting = scan.wait_time.timer();
+            let (decoded, gate, reader) = (&scan.decoded, &scan.gate, &scan.reader);
+            let unit_bytes = scan.unit_bytes();
             self.admission
                 .reserve_when(|| {
                     if estimate.unknown_bytes > 0 && !decoded.measured() && probe.is_none() {
@@ -371,16 +355,15 @@ impl UnitAdmission {
                     }
                     // Sized in turn, so a unit admitted once the scan has
                     // measured a batch reserves the measured size.
-                    Some(estimate.bytes + decoded.decoded(estimate, self.unit_bytes))
+                    Some(estimate.bytes + decoded.decoded(estimate, unit_bytes))
                 })
                 .await
         };
-        Arc::new(UnitBudget {
+        Arc::new(UnitReservation {
             reservation,
-            reader: self.reader,
+            scan,
             estimate,
             rows,
-            decoded: self.decoded,
             loaded: Mutex::new(UnitLoad {
                 measured: false,
                 requested: 0,
@@ -393,27 +376,26 @@ impl UnitAdmission {
 
 /// The memory reserved for decoding one unit: its pages and decoded data,
 /// released once the unit is decoded. Its output batches move their share
-/// out with [`UnitBudget::charge_output`] and keep it until emitted.
+/// out with [`UnitReservation::charge_output`] and keep it until emitted.
 ///
 /// The estimate splits a page's bytes evenly over its rows, so a unit whose
 /// rows hold most of a page's bytes, such as the only non-null rows of a
 /// mostly-null page, requests more than estimated. The unit records its
 /// requests as they are submitted, before their data arrives, and grows its
 /// reservation to cover them.
-pub struct UnitBudget {
+pub struct UnitReservation {
     reservation: Reservation,
-    reader: BudgetReader,
+    scan: ScanBudget,
     estimate: ReadEstimate,
     rows: u64,
-    decoded: Arc<DecodedSize>,
     /// Held while the reservation is resized, so no batch moves its share out
     /// of a reservation that is about to be replaced.
     loaded: Mutex<UnitLoad>,
 }
 
-impl std::fmt::Debug for UnitBudget {
+impl std::fmt::Debug for UnitReservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UnitBudget")
+        f.debug_struct("UnitReservation")
             .field("estimate", &self.estimate)
             .field("rows", &self.rows)
             .field("loaded", &self.loaded)
@@ -436,7 +418,7 @@ struct UnitLoad {
     probe: Option<GateProbe>,
 }
 
-impl UnitBudget {
+impl UnitReservation {
     /// Charges an output batch of the unit until the batch is dropped, taken
     /// from the unit's decoded share so it is not counted twice. Never waits.
     pub fn charge_output(&self, bytes: u64) -> Reservation {
@@ -449,7 +431,7 @@ impl UnitBudget {
     /// A reader for the blob payloads of the unit's batches, which are
     /// admitted after the unit itself.
     pub fn payload_reader(&self) -> BudgetReader {
-        self.reader.sibling()
+        self.scan.payload_reader()
     }
 
     /// Resizes the reservation from the unit's first decoded batch, and
@@ -467,7 +449,7 @@ impl UnitBudget {
                 self.reservation
                     .resize(loaded.reserved_pages + decoded as u64);
                 if self.estimate.unknown_bytes > 0 {
-                    self.decoded.measured.store(true, Ordering::Release);
+                    self.scan.decoded.measured.store(true, Ordering::Release);
                 }
                 loaded.probe = None;
             }
@@ -484,13 +466,13 @@ impl UnitBudget {
             };
             if unknown_read > 0 {
                 let unknown = (decoded - self.estimate.known_decoded_bytes() as f64).max(0.0);
-                self.decoded.learn(unknown / unknown_read as f64);
+                self.scan.decoded.learn(unknown / unknown_read as f64);
             }
         }
     }
 }
 
-impl IoStatsRecorder for UnitBudget {
+impl IoStatsRecorder for UnitReservation {
     /// Grows the reservation once the unit has requested more than it
     /// reserved for its pages, with their expected decoded size until the
     /// first batch has measured it. Never waits: the requests are already
@@ -507,7 +489,7 @@ impl IoStatsRecorder for UnitBudget {
         let decoded = if loaded.measured || self.estimate.unknown_bytes == 0 {
             0
         } else {
-            (extra as f64 * self.decoded.per_raw()) as u64
+            (extra as f64 * self.scan.decoded.per_raw()) as u64
         };
         self.reservation.grow(extra + decoded);
     }
@@ -550,7 +532,7 @@ mod tests {
     /// the assumed ratio for the rest; after, what batches decoded to per
     /// unknown byte read.
     #[tokio::test]
-    async fn test_unit_budget_learns_decoded_size() {
+    async fn test_unit_reservation_learns_decoded_size() {
         let (budget, scan) = scan_budget();
         let unmeasured = 1000 + 100 + (500.0 * UNMEASURED_DECODED_PER_RAW) as u64;
         let unit = scan
@@ -652,7 +634,7 @@ mod tests {
     /// the extra bytes and, until a batch is measured, their expected decoded
     /// size; the scan learns its decoded size per byte actually read.
     #[tokio::test]
-    async fn test_unit_budget_grows_to_what_it_requests() {
+    async fn test_unit_reservation_grows_to_what_it_requests() {
         let (budget, scan) = scan_budget();
         let unit = scan
             .admission()
@@ -732,7 +714,7 @@ mod tests {
     /// moves it only part of the way.
     #[test]
     fn test_decoded_size_rises_at_once_and_falls_slowly() {
-        let decoded = DecodedSize::new();
+        let decoded = DecodedRatio::new();
         assert_eq!(decoded.per_raw(), UNMEASURED_DECODED_PER_RAW);
         decoded.learn(4.0);
         assert_eq!(decoded.per_raw(), 4.0);

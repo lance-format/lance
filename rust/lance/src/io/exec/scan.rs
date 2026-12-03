@@ -124,11 +124,11 @@ fn budgeted_fragment_batches(
     force_row_address: bool,
     scan_budget: ScanBudget,
 ) -> BoxStream<'static, Result<FragmentBatchStream>> {
-    let unit_size = scan_budget.unit_size();
+    let planning = scan_budget.clone();
     let batch_size = config.batch_size as u32;
     stream::iter(file_fragments.into_iter().enumerate())
         .map(move |(priority, file_fragment)| {
-            let unit_size = unit_size.clone();
+            let planning = planning.clone();
             let open = open_scan_fragment(
                 file_fragment.fragment.clone(),
                 projection.clone(),
@@ -149,7 +149,7 @@ fn budgeted_fragment_batches(
                         Some(range) => range.start as u64..range.end as u64,
                         None => 0..file_fragment.fragment.physical_rows().await? as u64,
                     };
-                    let units = plan_units(&reader, &[rows], batch_size, &unit_size).await?;
+                    let units = plan_units(&reader, &[rows], batch_size, &planning).await?;
                     Ok::<_, DataFusionError>(stream::iter(units.into_iter().map(move |unit| {
                         Ok::<_, DataFusionError>((reader.clone(), range.is_some(), unit))
                     })))
@@ -166,10 +166,10 @@ fn budgeted_fragment_batches(
             let admission = scan_budget.admission();
             let read = async move {
                 let (reader, has_scan_range, unit) = unit?;
-                let unit_budget = admission.reserve(unit.rows(), unit.estimate).await;
+                let unit_reservation = admission.reserve(unit.rows(), unit.estimate).await;
                 // The unit records its requests so its reservation covers
                 // what it loads.
-                let reader = reader.with_io_stats(unit_budget.clone());
+                let reader = reader.with_io_stats(unit_reservation.clone());
                 let batches = if has_scan_range {
                     // A unit of one range is one contiguous range.
                     let range =
@@ -182,13 +182,13 @@ fn budgeted_fragment_batches(
                 Result::Ok(
                     batches
                         .map(move |batch_fut| {
-                            let unit_budget = unit_budget.clone();
+                            let unit_reservation = unit_reservation.clone();
                             Result::Ok(
                                 batch_fut
                                     .map(move |batch| {
                                         let batch = batch
                                             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                                        unit_budget.observe_decoded(&batch);
+                                        unit_reservation.observe_decoded(&batch);
                                         Ok(batch)
                                     })
                                     .boxed(),

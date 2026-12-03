@@ -12,26 +12,26 @@ const SAMPLED_ROWS: u64 = 64;
 pub(super) type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);
 pub(super) type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
 
-/// The units of a budgeted read that its partitions take from.
+/// The units of a budgeted read, which its partitions take from a bounded
+/// channel, so a partition whose consumer stops polling holds no lock the
+/// others need.
 pub(super) struct SharedUnits {
-    units: Arc<UnitQueue>,
+    units: async_channel::Receiver<Result<FragmentUnit>>,
+    _producer: SpawnedTask<()>,
     scan_budget: ScanBudget,
     /// Units each partition reads ahead: the scan's read-ahead split among
     /// its partitions.
     readahead: usize,
 }
 
-/// The units of a budgeted read, shared by its partitions through a bounded
-/// channel, so a partition whose consumer stops polling holds no lock the
-/// others need.
-struct UnitQueue {
-    receiver: async_channel::Receiver<Result<FragmentUnit>>,
-    _producer: SpawnedTask<()>,
-}
-
-impl UnitQueue {
-    fn new(mut units: FragmentUnitStream, capacity: usize) -> Arc<Self> {
-        let (sender, receiver) = async_channel::bounded(capacity.max(1));
+impl SharedUnits {
+    fn new(
+        mut units: FragmentUnitStream,
+        readahead: usize,
+        partitions: usize,
+        scan_budget: ScanBudget,
+    ) -> Self {
+        let (sender, receiver) = async_channel::bounded(readahead.max(1));
         let producer = SpawnedTask::spawn(capture_compute_concurrency(async move {
             while let Some(unit) = units.next().await {
                 if sender.send(unit).await.is_err() {
@@ -39,17 +39,12 @@ impl UnitQueue {
                 }
             }
         }));
-        Arc::new(Self {
-            receiver,
+        Self {
+            units: receiver,
             _producer: producer,
-        })
-    }
-
-    /// The next unit, or `None` once the read has none left. Shaped for
-    /// [`futures::stream::unfold`].
-    async fn pop(self: Arc<Self>) -> Option<(Result<FragmentUnit>, Arc<Self>)> {
-        let unit = self.receiver.recv().await.ok()?;
-        Some((unit, self))
+            scan_budget,
+            readahead: readahead.div_ceil(partitions.max(1)),
+        }
     }
 }
 
@@ -72,44 +67,36 @@ impl FilteredReadStream {
                 Self::budgeted_whole_read_stream(opener, scoped_fragments, readahead, scan_budget);
             return (tasks, None);
         }
-        let units = Self::budgeted_unit_stream(
-            opener,
-            scoped_fragments,
-            readahead,
-            scan_budget.unit_size(),
-        );
+        let units =
+            Self::budgeted_unit_stream(opener, scoped_fragments, readahead, scan_budget.clone());
         match threading_mode {
             FilteredReadThreadingMode::OnePartitionMultipleThreads(_) => (
                 Self::budgeted_task_stream(units, readahead, scan_budget),
                 None,
             ),
             FilteredReadThreadingMode::MultiplePartitions(partitions) => {
-                let shared = SharedUnits {
-                    units: UnitQueue::new(units, readahead),
-                    scan_budget,
-                    readahead: readahead.div_ceil(partitions.max(1)),
-                };
+                let shared = SharedUnits::new(units, readahead, partitions, scan_budget);
                 (futures::stream::empty().boxed(), Some(shared))
             }
         }
     }
 
     /// Opens the fragments and splits each one's ranges into units of about
-    /// `unit_size` of memory.
+    /// one of `scan`'s units of memory.
     fn budgeted_unit_stream(
         opener: FragmentOpener,
         scoped_fragments: Vec<ScopedFragmentRead>,
         readahead: usize,
-        unit_size: UnitSize,
+        scan: ScanBudget,
     ) -> FragmentUnitStream {
         futures::stream::iter(scoped_fragments)
             .map(move |scoped_fragment| {
-                let unit_size = unit_size.clone();
+                let scan = scan.clone();
                 let opener = opener.clone();
                 SpawnedTask::spawn(capture_compute_concurrency(
                     async move {
                         let fragment = opener.open(scoped_fragment).await?;
-                        let units = fragment.plan_units(&unit_size).await?;
+                        let units = fragment.plan_units(&scan).await?;
                         Ok::<_, Error>(futures::stream::iter(
                             units
                                 .into_iter()
@@ -136,8 +123,10 @@ impl FilteredReadStream {
             if fragment.reached_soft_limit() {
                 return Ok::<_, Error>(futures::stream::empty().boxed());
             }
-            let unit_budget = admission.reserve(unit.rows(), unit.estimate).await;
-            fragment.read_ranges(unit.ranges, Some(unit_budget)).await
+            let unit_reservation = admission.reserve(unit.rows(), unit.estimate).await;
+            fragment
+                .read_ranges(unit.ranges, Some(unit_reservation))
+                .await
         };
         SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
             .map(|thread_result| thread_result.unwrap())
@@ -163,7 +152,9 @@ impl FilteredReadStream {
         shared: &SharedUnits,
     ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
         let scan_budget = shared.scan_budget.sibling();
-        futures::stream::unfold(shared.units.clone(), UnitQueue::pop)
+        shared
+            .units
+            .clone()
             .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
             .buffered(shared.readahead.max(1))
             .try_flatten()
@@ -191,11 +182,11 @@ impl FilteredReadStream {
                 rows += fragment_rows;
                 estimate = estimate + fragment_estimate;
             }
-            let unit_budget = admission.reserve(rows, estimate).await;
+            let unit_reservation = admission.reserve(rows, estimate).await;
             let reads = futures::future::try_join_all(
                 fragments
                     .iter()
-                    .map(|fragment| fragment.read_all(Some(unit_budget.clone()))),
+                    .map(|fragment| fragment.read_all(Some(unit_reservation.clone()))),
             )
             .await?;
             Ok::<_, Error>(futures::stream::iter(reads).flatten())
@@ -251,8 +242,7 @@ impl RowStreamRead {
                 return batch_rows;
             }
         };
-        let unit_size = scan_budget.unit_size();
-        let memory_per_row = (unit_size.memory(estimate) / rows as f64).max(1.0);
-        (unit_size.unit_bytes as f64 / memory_per_row).clamp(1.0, batch_rows as f64) as usize
+        let memory_per_row = (scan_budget.memory(estimate) / rows as f64).max(1.0);
+        (scan_budget.unit_bytes() as f64 / memory_per_row).clamp(1.0, batch_rows as f64) as usize
     }
 }

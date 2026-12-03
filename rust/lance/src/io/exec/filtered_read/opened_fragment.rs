@@ -120,8 +120,8 @@ impl OpenedFragmentRead {
             .is_some_and(|limit| self.rows_read.load(Ordering::Relaxed) >= limit as usize)
     }
 
-    pub(super) async fn plan_units(&self, unit_size: &UnitSize) -> Result<Vec<ReadUnit>> {
-        read_budget::plan_units(&self.reader, &self.ranges, self.batch_size, unit_size).await
+    pub(super) async fn plan_units(&self, scan: &ScanBudget) -> Result<Vec<ReadUnit>> {
+        read_budget::plan_units(&self.reader, &self.ranges, self.batch_size, scan).await
     }
 
     /// The rows and estimate of all of the planned ranges.
@@ -135,15 +135,16 @@ impl OpenedFragmentRead {
 
     pub(super) async fn read_all(
         &self,
-        unit_budget: Option<Arc<UnitBudget>>,
+        unit_reservation: Option<Arc<UnitReservation>>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
-        self.read_ranges(self.ranges.clone(), unit_budget).await
+        self.read_ranges(self.ranges.clone(), unit_reservation)
+            .await
     }
 
     pub(super) async fn read_ranges(
         &self,
         ranges: Vec<Range<u64>>,
-        unit_budget: Option<Arc<UnitBudget>>,
+        unit_reservation: Option<Arc<UnitReservation>>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
         let dataset = self.dataset.clone();
         let global_metrics = self.global_metrics.clone();
@@ -159,10 +160,10 @@ impl OpenedFragmentRead {
         let drop_row_addr = self.drop_row_addr;
         let fragment_id = self.fragment_id;
         let fragment_id_column = self.fragment_id_column.clone();
-        let unit_budget_for_output = unit_budget.clone();
-        let payload_reader = unit_budget.as_ref().map(|unit| unit.payload_reader());
+        let unit_reservation_for_output = unit_reservation.clone();
+        let payload_reader = unit_reservation.as_ref().map(|unit| unit.payload_reader());
         // A unit records its requests so its reservation covers what it loads.
-        let unit_reader = unit_budget
+        let unit_reader = unit_reservation
             .as_ref()
             .map(|unit| self.reader.with_io_stats(unit.clone()));
         let fragment_stream = unit_reader
@@ -174,11 +175,11 @@ impl OpenedFragmentRead {
                 let global_metrics = global_metrics.clone();
                 let fragment_counted = fragment_counted.clone();
                 let range_tracker = range_tracker.clone();
-                let decoded_budget = unit_budget.clone();
+                let measured_unit = unit_reservation.clone();
                 let batch_fut = batch_fut
                     .inspect_ok(move |batch| {
-                        if let Some(unit_budget) = &decoded_budget {
-                            unit_budget.observe_decoded(batch);
+                        if let Some(unit_reservation) = &measured_unit {
+                            unit_reservation.observe_decoded(batch);
                         }
                         let num_rows = batch.num_rows();
                         global_metrics.rows_scanned.add(num_rows);
@@ -217,13 +218,13 @@ impl OpenedFragmentRead {
                     let materialization_context = materialization_context.clone();
                     let admission = materialization_context
                         .admission(payload_reader.as_ref().map(BudgetReader::admission));
-                    let unit_budget = unit_budget.clone();
+                    let unit_reservation = unit_reservation.clone();
                     batch_fut
                         .and_then(move |batch| async move {
                             // The descriptors are charged as output; the
                             // payloads are admitted before they are read.
-                            let descriptors = unit_budget.map(|unit_budget| {
-                                unit_budget.charge_output(batch.get_array_memory_size() as u64)
+                            let descriptors = unit_reservation.map(|unit_reservation| {
+                                unit_reservation.charge_output(batch.get_array_memory_size() as u64)
                             });
                             let materialized =
                                 crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
@@ -255,7 +256,7 @@ impl OpenedFragmentRead {
             })
             .map(move |batch_fut_result| {
                 let batch_fut = batch_fut_result?;
-                let unit_budget = unit_budget_for_output.clone();
+                let unit_reservation = unit_reservation_for_output.clone();
                 let fragment_id_column = fragment_id_column.clone();
                 Ok(batch_fut
                     .and_then(move |mut batch| async move {
@@ -264,10 +265,10 @@ impl OpenedFragmentRead {
                             batch = batch.with_batch(tagged);
                         }
                         // Blob batches were charged before materialization.
-                        let batch = match unit_budget.filter(|_| !materialize_blob_v2_binary) {
-                            Some(unit_budget) => {
+                        let batch = match unit_reservation.filter(|_| !materialize_blob_v2_binary) {
+                            Some(unit_reservation) => {
                                 let bytes = batch.batch().get_array_memory_size() as u64;
-                                batch.with_reservation(Arc::new(unit_budget.charge_output(bytes)))
+                                batch.with_reservation(Arc::new(unit_reservation.charge_output(bytes)))
                             }
                             None => batch,
                         };

@@ -47,7 +47,8 @@ use tracing::error;
 
 use crate::dataset::Dataset;
 use crate::dataset::blob::{
-    BlobMaterializationContext, materialize_blob_v2_binary_batch_with_admission,
+    BlobMaterializationContext, MaterializedBlobBatch,
+    materialize_blob_v2_binary_batch_with_admission,
 };
 use crate::dataset::fragment::{FragReadConfig, FragmentReader};
 use crate::dataset::rowids::get_row_id_index;
@@ -112,12 +113,6 @@ struct TakeStream {
     scan_budget: Option<ScanBudget>,
     /// The metrics for the stream
     metrics: TakeStreamMetrics,
-}
-
-/// The output of taking one input batch, charged until it is emitted.
-struct TakenBatches {
-    batches: Vec<RecordBatch>,
-    reservations: Vec<Arc<dyn Send + Sync>>,
 }
 
 impl TakeStream {
@@ -278,7 +273,7 @@ impl TakeStream {
         batch: RecordBatch,
         batch_number: u32,
         admission: Option<UnitAdmission>,
-    ) -> DataFusionResult<TakenBatches> {
+    ) -> DataFusionResult<Vec<MaterializedBlobBatch>> {
         let compute_timer = self.metrics.baseline_metrics.elapsed_compute().timer();
         let (row_addrs_arr, validity_mask) = self.get_row_addrs(&batch).await?;
 
@@ -369,7 +364,7 @@ impl TakeStream {
 
         // The whole batch is taken and collected at once, so it is one unit of
         // the read budget.
-        let unit_budget = match admission {
+        let unit_reservation = match admission {
             Some(admission) => {
                 let mut estimate = ReadEstimate::default();
                 for ((_, offsets), reader) in groups.iter().zip(&readers) {
@@ -391,11 +386,11 @@ impl TakeStream {
 
         let mut futures = FuturesOrdered::new();
         for ((_, offsets), reader) in groups.into_iter().zip(readers) {
-            let unit_budget = unit_budget.clone();
+            let unit_reservation = unit_reservation.clone();
             // The take records its requests so its reservation covers what it
             // loads.
-            let reader = match &unit_budget {
-                Some(unit_budget) => Arc::new(reader.with_io_stats(unit_budget.clone())),
+            let reader = match &unit_reservation {
+                Some(unit_reservation) => Arc::new(reader.with_io_stats(unit_reservation.clone())),
                 None => reader,
             };
             futures.push_back(
@@ -405,8 +400,8 @@ impl TakeStream {
                         .await?
                         .buffered(get_num_compute_intensive_cpus())
                         .inspect_ok(move |batch| {
-                            if let Some(unit_budget) = &unit_budget {
-                                unit_budget.observe_decoded(batch);
+                            if let Some(unit_reservation) = &unit_reservation {
+                                unit_reservation.observe_decoded(batch);
                             }
                         })
                         .try_collect::<Vec<_>>()
@@ -429,10 +424,9 @@ impl TakeStream {
             .collect::<Vec<_>>();
 
         if batches.is_empty() {
-            return Ok(TakenBatches {
-                batches: vec![RecordBatch::new_empty(self.output_schema.clone())],
-                reservations: Vec::new(),
-            });
+            return Ok(vec![MaterializedBlobBatch::unreserved(
+                RecordBatch::new_empty(self.output_schema.clone()),
+            )]);
         }
 
         let _compute_timer = self.metrics.baseline_metrics.elapsed_compute().timer();
@@ -472,12 +466,12 @@ impl TakeStream {
         // The taken data keeps its share until emitted; the rest is released
         // when this returns. Blob payloads are admitted before they are read.
         let mut reservations: Vec<Arc<dyn Send + Sync>> = Vec::new();
-        if let Some(unit_budget) = &unit_budget {
+        if let Some(unit_reservation) = &unit_reservation {
             let bytes = taken
                 .iter()
                 .map(RecordBatch::get_array_memory_size)
                 .sum::<usize>();
-            reservations.push(Arc::new(unit_budget.charge_output(bytes as u64)));
+            reservations.push(Arc::new(unit_reservation.charge_output(bytes as u64)));
         }
         let mut output = Vec::with_capacity(taken.len());
         let mut offset = 0;
@@ -488,9 +482,9 @@ impl TakeStream {
             if let Some(context) = &blob_context {
                 // Each part's payloads wait on their own reader, so a part never
                 // waits for the payloads of an earlier one it still holds.
-                let payloads = unit_budget
+                let payloads = unit_reservation
                     .as_ref()
-                    .map(|unit_budget| unit_budget.payload_reader().admission());
+                    .map(|unit_reservation| unit_reservation.payload_reader().admission());
                 let (materialized, payload_reservations) =
                     materialize_blob_v2_binary_batch_with_admission(
                         &self.dataset,
@@ -517,10 +511,17 @@ impl TakeStream {
                 output.push(merged);
             }
         }
-        Ok(TakenBatches {
-            batches: output,
-            reservations,
-        })
+        // Every output batch keeps the input batch's charges, so they are
+        // released once the last of them is emitted.
+        Ok(output
+            .into_iter()
+            .map(|batch| {
+                reservations.iter().cloned().fold(
+                    MaterializedBlobBatch::unreserved(batch),
+                    MaterializedBlobBatch::with_reservation,
+                )
+            })
+            .collect())
     }
 
     fn apply<S: Stream<Item = Result<RecordBatch>> + Send + 'static>(
@@ -550,14 +551,7 @@ impl TakeStream {
             .boxed();
         batches
             .try_buffered(get_num_compute_intensive_cpus())
-            .map_ok(|taken| {
-                // Released once the last of the batch's results is emitted.
-                let reservations = taken.reservations;
-                futures::stream::iter(taken.batches).map(move |batch| {
-                    let _ = &reservations;
-                    Ok(batch)
-                })
-            })
+            .map_ok(|taken| futures::stream::iter(taken).map(|batch| Ok(batch.into_batch())))
             .try_flatten()
             .map(move |result| {
                 if result.is_ok() {
@@ -1410,7 +1404,9 @@ mod tests {
             .map_batch(input.clone(), 0, None)
             .await
             .unwrap()
-            .batches;
+            .into_iter()
+            .map(MaterializedBlobBatch::into_batch)
+            .collect::<Vec<_>>();
         assert_eq!(output.len(), 4);
         for (row, batch) in output.iter().enumerate() {
             assert_eq!(batch.num_rows(), 1);

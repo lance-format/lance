@@ -127,10 +127,10 @@ async fn read_budgeted_units(dataset: &Arc<Dataset>, units: u64) -> Vec<(u64, u6
         let ranges: Arc<[Range<u64>]> = vec![unit * rows / units..(unit + 1) * rows / units].into();
         let estimate = reader.estimate_read(ranges.clone()).await.unwrap();
         let unit_rows = ranges[0].end - ranges[0].start;
-        let unit_budget = scan.admission().reserve(unit_rows, estimate).await;
+        let unit_reservation = scan.admission().reserve(unit_rows, estimate).await;
         let (batches, io) = with_io_stats(dataset, async {
             reader
-                .with_io_stats(unit_budget.clone())
+                .with_io_stats(unit_reservation.clone())
                 .read_ranges(ranges, 1024)
                 .await
                 .unwrap()
@@ -144,14 +144,14 @@ async fn read_budgeted_units(dataset: &Arc<Dataset>, units: u64) -> Vec<(u64, u6
         let mut outputs = Vec::new();
         let mut decoded = 0;
         for batch in &batches {
-            unit_budget.observe_decoded(batch);
+            unit_reservation.observe_decoded(batch);
             let bytes = batch.get_array_memory_size() as u64;
             decoded += bytes;
-            outputs.push(unit_budget.charge_output(bytes));
+            outputs.push(unit_reservation.charge_output(bytes));
         }
         reads.push((read_bytes, decoded, budget.reserved_bytes()));
         drop(outputs);
-        drop(unit_budget);
+        drop(unit_reservation);
         assert_eq!(budget.reserved_bytes(), 0);
     }
     reads
