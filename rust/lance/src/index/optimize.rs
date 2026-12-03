@@ -119,7 +119,7 @@ use super::append::{
     append_vector_segment, append_zonemap_segment, expects_definition_only,
     fragment_reuse_affects_segments, index_field_path, is_definition_only_segment,
     merge_indices_with_unindexed_frags, partition_dormant_vector_segments,
-    select_segments_to_merge, tagged_segment_coverage,
+    select_scalar_segments_to_optimize, select_segments_to_merge, tagged_segment_coverage,
 };
 use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
@@ -922,7 +922,9 @@ async fn unsplit_index_needs_rewrite(
     }
     let last = *segments.last().expect("an index has at least one segment");
     if !segment_has_vector_details(last) {
-        return Ok(select_segments_to_merge(dataset, segments, options).len() >= 2);
+        return Ok(
+            select_scalar_segments_to_optimize(dataset, segments, unindexed, options).is_some(),
+        );
     }
     if segments
         .iter()
@@ -1088,10 +1090,11 @@ async fn plan_split_scalar_index(
              current format",
         );
     }
-    let selected: Vec<IndexMetadata> = select_segments_to_merge(dataset, segments, options)
-        .into_iter()
-        .cloned()
-        .collect();
+    let Some(selected) = select_scalar_segments_to_optimize(dataset, segments, &fragments, options)
+    else {
+        return Ok(None);
+    };
+    let selected: Vec<_> = selected.into_iter().cloned().collect();
     // The single-process merge removes a selected segment whose fragments are
     // all gone along with the rest; the split merge cannot absorb it.
     let dead = selected
@@ -1104,9 +1107,6 @@ async fn plan_split_scalar_index(
         .map(|segment| segment.uuid)
         .collect();
     let absorbed = if segment_has_zonemap_details(last) {
-        if fragments.is_empty() && selected.len() <= 1 {
-            return Ok(None);
-        }
         let live = live_maintenance_candidates(dataset, selected);
         unblocked_maintenance_candidates(dataset, name, live).await?
     } else {
@@ -1128,10 +1128,11 @@ async fn zonemap_needs_unsplit(
     unindexed: &[Fragment],
     options: &OptimizeOptions,
 ) -> Result<bool> {
-    let mut candidates = select_segments_to_merge(dataset, segments, options);
-    if unindexed.is_empty() && candidates.len() <= 1 {
+    let Some(mut candidates) =
+        select_scalar_segments_to_optimize(dataset, segments, unindexed, options)
+    else {
         return Ok(false);
-    }
+    };
     candidates.retain(|segment| has_live_coverage(dataset, segment));
     if candidates.is_empty()
         || split_maintenance_blocker(dataset, candidates.iter().copied())

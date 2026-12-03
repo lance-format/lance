@@ -918,6 +918,19 @@ pub fn select_segments_to_merge<'a>(
     selected
 }
 
+/// Select the old segments for scalar optimize. With no new fragments, at
+/// least two old segments must be selected. An empty selection with new
+/// fragments is an append-only build.
+pub(super) fn select_scalar_segments_to_optimize<'a>(
+    dataset: &Dataset,
+    segments: &[&'a IndexMetadata],
+    unindexed: &[Fragment],
+    options: &OptimizeOptions,
+) -> Option<Vec<&'a IndexMetadata>> {
+    let selected = select_segments_to_merge(dataset, segments, options);
+    (!unindexed.is_empty() || selected.len() > 1).then_some(selected)
+}
+
 /// Whether a scalar index can merge multiple segments without rescanning their data.
 fn has_segment_merge_primitive(index_type: IndexType) -> bool {
     match index_type {
@@ -956,12 +969,11 @@ async fn merge_scalar_indices<'a>(
         ));
     }
 
-    let mut selected_old_indices = select_segments_to_merge(dataset.as_ref(), old_indices, options);
-
-    // No new data + ≤1 old selected = rewriting one segment to itself.
-    if unindexed.is_empty() && selected_old_indices.len() <= 1 {
+    let Some(mut selected_old_indices) =
+        select_scalar_segments_to_optimize(&dataset, old_indices, unindexed, options)
+    else {
         return Ok(None);
-    }
+    };
 
     // Whether a segment's type moved to an address-domain format version, so
     // that it may predate that move: BTree, Bitmap, LabelList, NGram, RTree,
@@ -2343,11 +2355,14 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             let index_type = indices[0].index_type();
             match index_type {
                 IndexType::Inverted => {
-                    let mut selected_old_indices =
-                        select_segments_to_merge(dataset.as_ref(), old_indices, options);
-                    if unindexed.is_empty() && selected_old_indices.len() <= 1 {
+                    let Some(mut selected_old_indices) = select_scalar_segments_to_optimize(
+                        &dataset,
+                        old_indices,
+                        unindexed,
+                        options,
+                    ) else {
                         return Ok(None);
-                    }
+                    };
                     let reference_idx = selected_old_indices
                         .first()
                         .copied()
