@@ -44,6 +44,8 @@ pub(super) struct ModernSearchRequest<'a> {
     /// Dictionary lookups already done for `tokens` while preparing the
     /// query's statistics, when they were resolved against this segment.
     pub(super) term_ids: Option<SegmentTermIds<'a>>,
+    /// Non-negative query boost applied before top-k ranking.
+    pub(super) score_boost: f32,
 }
 
 /// Per-partition token ids of a prepared query's unique terms, recorded while
@@ -461,6 +463,7 @@ pub(super) struct ModernScoringContext {
     pub(super) impact_scorer: Arc<MemBM25Scorer>,
     pub(super) impact_shared_threshold: Arc<AtomicU32>,
     pub(super) shared_norm_addends: SharedNormAddends,
+    pub(super) score_boost: f32,
 }
 
 /// What a modern partition contributes to the global merge.
@@ -524,6 +527,7 @@ pub(super) fn score_modern_partition(
         context.shared_norm_addends.clone(),
         context.metrics.as_ref(),
         threshold,
+        context.score_boost,
     )?;
     if band.score_floor_overflow {
         return Ok(Some(ModernPartitionOutcome::Overflow {
@@ -545,9 +549,10 @@ pub(super) fn score_modern_partition(
         },
         context.impact_scorer.as_ref(),
     );
-    if context.params.constant_score {
-        // Zero the score: not a ranking key downstream.
-        scored.iter_mut().for_each(|(_, score)| *score = 0.0);
+    if context.score_boost != 1.0 {
+        scored.iter_mut().for_each(|(_, score)| {
+            *score = crate::scalar::inverted::wand::apply_score_boost(*score, context.score_boost);
+        });
     }
     Ok(
         (!scored.is_empty()).then_some(ModernPartitionOutcome::Scored {

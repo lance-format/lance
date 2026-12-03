@@ -2314,6 +2314,7 @@ impl FtsMemIndex {
             Operator::Or,
             &SearchOptions::new(),
             RowPosition::MAX,
+            1.0,
         )
     }
 
@@ -2383,16 +2384,19 @@ impl FtsMemIndex {
         operator: Operator,
         options: &SearchOptions,
         max_visible: RowPosition,
+        boost: f32,
     ) -> Vec<FtsEntry> {
         if operator == Operator::And && has_grouped_terms(query_tokens) {
             let groups = query_position_groups(query_tokens, false)
                 .into_iter()
                 .map(|group| group.tokens)
                 .collect();
-            return self.search_groups_and(view, groups, options.include_tail);
+            let mut results = self.search_groups_and(view, groups, options.include_tail);
+            apply_boost(&mut results, boost);
+            return results;
         }
         let tokens = query_tokens_to_vec(query_tokens);
-        self.search_match_strings(view, &tokens, operator, options, max_visible)
+        self.search_match_strings(view, &tokens, operator, options, max_visible, boost)
     }
 
     fn search_match_strings(
@@ -2402,6 +2406,7 @@ impl FtsMemIndex {
         operator: Operator,
         options: &SearchOptions,
         max_visible: RowPosition,
+        boost: f32,
     ) -> Vec<FtsEntry> {
         if tokens.is_empty() {
             return Vec::new();
@@ -2417,7 +2422,7 @@ impl FtsMemIndex {
         }
         match (operator, options.limit) {
             (Operator::Or, Some(k)) if k > 0 => {
-                let mut topk = TopK::new(k, max_visible);
+                let mut topk = TopK::new(k, max_visible, boost);
                 // Scan the block-max partitions first to warm the shared
                 // threshold, then the (un-skippable) tail last — so the tail
                 // scan can be skipped wholesale when its score bound can't beat
@@ -2461,6 +2466,7 @@ impl FtsMemIndex {
                         false,
                     ));
                 }
+                apply_boost(&mut results, boost);
                 results
             }
         }
@@ -2547,8 +2553,14 @@ impl FtsMemIndex {
         let mut result_map: Option<HashMap<DocumentKey, f32>> = None;
         let options = SearchOptions::new().with_include_tail(include_tail);
         for group in groups {
-            let group_results =
-                self.search_match_strings(view, &group, Operator::Or, &options, RowPosition::MAX);
+            let group_results = self.search_match_strings(
+                view,
+                &group,
+                Operator::Or,
+                &options,
+                RowPosition::MAX,
+                1.0,
+            );
             let group_map = group_results
                 .into_iter()
                 .map(|entry| (entry.key(), entry.score))
@@ -2603,6 +2615,7 @@ impl FtsMemIndex {
                 Operator::Or,
                 &SearchOptions::new().with_include_tail(include_tail),
                 RowPosition::MAX,
+                1.0,
             );
         }
         // A multi-token phrase needs token positions; without them (the index
@@ -2794,6 +2807,7 @@ impl FtsMemIndex {
                     Operator::Or,
                     &SearchOptions::new().with_include_tail(include_tail),
                     RowPosition::MAX,
+                    1.0,
                 )
             }
         }
@@ -2948,19 +2962,7 @@ impl FtsMemIndex {
                 ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                // `search_match` cuts on its own BM25 score, so a boost of 0.0
-                // makes that cut disagree with the boosted order. Without a limit
-                // the cut happens in `search_with_options`, after `apply_boost`.
-                // An unbounded leaf is bounded by `max_memtable_rows`, 100_000 by
-                // default.
-                let mut leaf_options = options.clone();
-                if *boost <= 0.0 {
-                    leaf_options.limit = None;
-                }
-                let mut results =
-                    self.search_match(view, &tokens, *operator, &leaf_options, max_visible);
-                apply_boost(&mut results, *boost);
-                results
+                self.search_match(view, &tokens, *operator, options, max_visible, *boost)
             }
             FtsQueryExpr::Phrase {
                 query, slop, boost, ..
@@ -5192,25 +5194,50 @@ impl Ord for ScoredEntry {
 struct TopK {
     k: usize,
     max_visible: RowPosition,
+    boost: f32,
     heap: BinaryHeap<Reverse<ScoredEntry>>,
 }
 
 impl TopK {
-    fn new(k: usize, max_visible: RowPosition) -> Self {
+    fn new(k: usize, max_visible: RowPosition, boost: f32) -> Self {
         Self {
             k,
             max_visible,
+            boost,
             heap: BinaryHeap::with_capacity(k + 1),
         }
     }
 
-    /// The k-th score (`-inf` until the heap fills). The WAND and MaxScore
-    /// bounds compare this, so it stays score-only.
+    /// Raw-space pruning threshold (`-inf` until the heap fills or when pruning
+    /// must be disabled). When `boost != 1.0`, returns the greatest finite raw
+    /// score whose boosted value stays strictly below the k-th boosted score so
+    /// raw scores that collapse onto the k-th boosted score are never pruned.
     fn threshold(&self) -> f32 {
-        if self.heap.len() >= self.k {
-            self.heap.peek().unwrap().0.score
-        } else {
+        if self.heap.len() < self.k {
+            return f32::NEG_INFINITY;
+        }
+        let kth = self.heap.peek().unwrap().0.score;
+        if self.boost == 1.0 {
+            return kth;
+        }
+        if !self.boost.is_finite() || self.boost <= 0.0 || kth.is_nan() || kth <= 0.0 {
+            return f32::NEG_INFINITY;
+        }
+        let mut lo = 0_u32;
+        let mut hi = f32::MAX.to_bits();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let raw = f32::from_bits(mid);
+            if raw * self.boost < kth {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if lo == 0 {
             f32::NEG_INFINITY
+        } else {
+            f32::from_bits(lo)
         }
     }
 
@@ -5220,6 +5247,13 @@ impl TopK {
         if key.row_position > self.max_visible {
             return;
         }
+        let score = if self.boost == 1.0 {
+            score
+        } else if self.boost == 0.0 {
+            if score.is_nan() { f32::NAN } else { 0.0 }
+        } else {
+            score * self.boost
+        };
         let entry = ScoredEntry { score, key };
         if self.heap.len() < self.k {
             self.heap.push(Reverse(entry));
@@ -8697,6 +8731,63 @@ mod tests {
             vec![0, 1, 2, 3, 4, 5],
             "tied hits must come back in row position order"
         );
+    }
+
+    #[test]
+    fn test_positive_score_collapse_boost_preserves_prefix() {
+        for (boost, filler_rows, expected_score) in [
+            (0.0_f32, 0usize, 0.0_f32),
+            (f32::from_bits(1), 0usize, 0.0_f32),
+            (f32::MAX, 40usize, f32::INFINITY),
+        ] {
+            let index = FtsMemIndex::new(1, "description".to_string());
+            let mut ids = vec![0, 1, 2];
+            let mut texts = vec!["alpha filler filler filler", "alpha filler", "alpha"];
+            for i in 3..(3 + filler_rows as i32) {
+                ids.push(i);
+                texts.push("zebra zebra zebra zebra");
+            }
+            let batch = RecordBatch::try_new(
+                create_test_schema(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(texts)),
+                ],
+            )
+            .unwrap();
+            index.insert(&batch, 0).unwrap();
+            index.freeze(&index.state.load_full()).unwrap();
+
+            let query = FtsQueryExpr::Match {
+                column: None,
+                query: "alpha".to_string(),
+                operator: Operator::Or,
+                boost,
+            };
+            let full =
+                index.search_with_options(&query, SearchOptions::new().with_include_tail(false));
+            assert_eq!(full.len(), 3);
+            assert!(
+                full.iter().all(|e| e.score == expected_score),
+                "boost {boost:e} must collapse all scores to {expected_score}: {full:?}"
+            );
+            let expected: Vec<u64> = full.iter().map(|e| e.row_position).collect();
+            assert_eq!(expected, vec![0, 1, 2]);
+            for limit in [1, 2, 3] {
+                let limited = index.search_with_options(
+                    &query,
+                    SearchOptions::new()
+                        .with_limit(limit)
+                        .with_include_tail(false),
+                );
+                let got: Vec<u64> = limited.iter().map(|e| e.row_position).collect();
+                assert_eq!(
+                    got,
+                    expected[..limit],
+                    "boost {boost:e} limit {limit} must be a prefix of the exhaustive order"
+                );
+            }
+        }
     }
 
     #[test]

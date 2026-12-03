@@ -17,13 +17,7 @@ use crate::scalar::inverted::documents::ElementCoordinateKey;
 /// Collector for a walk whose row addresses are resident and strictly ascend with
 /// the DocId order the walk visits.
 fn ascending_address_collector(limit: usize) -> TopKCollector {
-    TopKCollector::new(
-        limit,
-        limit,
-        TieOrdering::AscendingRowAddresses,
-        None,
-        false,
-    )
+    TopKCollector::new(limit, limit, TieOrdering::AscendingRowAddresses, None, 1.0)
 }
 
 /// Collector for a walk whose row addresses are resident but whose DocId order
@@ -31,19 +25,19 @@ fn ascending_address_collector(limit: usize) -> TopKCollector {
 /// coordinates are attached: the partition is row granularity, or its adapter
 /// loaded no coordinate columns.
 fn row_address_collector(limit: usize) -> TopKCollector {
-    TopKCollector::new(limit, limit, TieOrdering::ByRowAddress, None, false)
+    TopKCollector::new(limit, limit, TieOrdering::ByRowAddress, None, 1.0)
 }
 
 /// Collector for a walk with resident addresses, a DocId order that does not
 /// follow them, and a caller that scores every hit with a constant.
 fn constant_score_collector(limit: usize) -> TopKCollector {
-    TopKCollector::new(limit, limit, TieOrdering::ByRowAddress, None, true)
+    TopKCollector::new(limit, limit, TieOrdering::ByRowAddress, None, 0.0)
 }
 
 /// Collector for an address-ordered walk over a partition of `coordinate_rank`
 /// at most four: the packed key covers every rank and needs no columns.
 fn ranked_element_collector(limit: usize) -> TopKCollector {
-    TopKCollector::new(limit, limit, TieOrdering::ByRowAddress, None, false)
+    TopKCollector::new(limit, limit, TieOrdering::ByRowAddress, None, 1.0)
 }
 
 /// Collector for an address-ordered walk whose element paths run past one packed
@@ -54,13 +48,13 @@ fn deep_element_collector(limit: usize, columns: Vec<UInt32Array>) -> TopKCollec
         limit,
         TieOrdering::ByRowAddress,
         Some(resident_coordinates_for_test(columns)),
-        false,
+        1.0,
     )
 }
 
 /// Collector for a walk that has no resident row addresses.
 fn deferred_address_collector(limit: usize) -> TopKCollector {
-    TopKCollector::new(limit, limit, TieOrdering::DeferredAddresses, None, false)
+    TopKCollector::new(limit, limit, TieOrdering::DeferredAddresses, None, 1.0)
 }
 
 /// A caller that scores every hit with a constant: the tie order fills the heap,
@@ -107,7 +101,7 @@ fn test_constant_score_collector_ranks_on_the_tie_order() -> Result<()> {
 /// The stop needs ascending addresses and a full heap.
 #[test]
 fn test_constant_score_walk_stops_past_the_kth_address() -> Result<()> {
-    let mut collector = TopKCollector::new(2, 2, TieOrdering::AscendingRowAddresses, None, true);
+    let mut collector = TopKCollector::new(2, 2, TieOrdering::AscendingRowAddresses, None, 0.0);
     assert!(!collector.constant_score_walk_is_done(999));
     for address in 0..2_u64 {
         collector.insert(

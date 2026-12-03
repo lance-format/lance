@@ -1542,6 +1542,7 @@ impl InvertedPartition {
     /// walk ranks every k-th-score tie and
     /// [`Wand::score_floor_overflow`] cannot be set.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bm25_search_legacy(
         &self,
         docs: &DocSet,
@@ -1552,6 +1553,7 @@ impl InvertedPartition {
         impact_scorer: Option<Arc<MemBM25Scorer>>,
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
+        score_boost: f32,
     ) -> Result<Vec<DocCandidate<u64>>> {
         let documents = LegacyWandDocuments::new(docs, mask);
         let (candidates, band) = self.bm25_search_with_documents(
@@ -1563,6 +1565,7 @@ impl InvertedPartition {
             None,
             metrics,
             shared_threshold,
+            score_boost,
         )?;
         debug_assert!(
             !band.score_floor_overflow,
@@ -1592,6 +1595,7 @@ impl InvertedPartition {
         shared_norm_addends: SharedNormAddends,
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
+        score_boost: f32,
     ) -> Result<(Vec<DocCandidate<DocId>>, WandBandStatus)> {
         if visibility.is_all() {
             let documents = ModernWandDocuments::all(lengths)
@@ -1606,6 +1610,7 @@ impl InvertedPartition {
                 Some(shared_norm_addends),
                 metrics,
                 shared_threshold,
+                score_boost,
             )
         } else {
             let documents = ModernWandDocuments::filtered(lengths, visibility)
@@ -1620,6 +1625,7 @@ impl InvertedPartition {
                 Some(shared_norm_addends),
                 metrics,
                 shared_threshold,
+                score_boost,
             )
         }
     }
@@ -1636,6 +1642,7 @@ impl InvertedPartition {
         shared_norm_addends: Option<SharedNormAddends>,
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
+        score_boost: f32,
     ) -> Result<(Vec<DocCandidate<D::Candidate>>, WandBandStatus)> {
         if postings.is_empty() {
             return Ok((Vec::new(), WandBandStatus::default()));
@@ -1643,6 +1650,7 @@ impl InvertedPartition {
 
         if let Some(scorer) = impact_scorer {
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
+                .with_score_boost(score_boost)
                 .with_shared_threshold(shared_threshold);
             if let Some(shared_norm_addends) = shared_norm_addends {
                 wand = wand.with_shared_norm_addends(shared_norm_addends);
@@ -1652,6 +1660,7 @@ impl InvertedPartition {
         } else {
             let scorer = IndexBM25Scorer::new(std::iter::once(self));
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
+                .with_score_boost(score_boost)
                 .with_shared_threshold(shared_threshold);
             let hits = wand.search(params, metrics)?;
             Ok((hits, WandBandStatus::of(&wand)))

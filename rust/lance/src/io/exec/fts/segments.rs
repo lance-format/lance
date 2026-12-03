@@ -519,23 +519,25 @@ pub(super) async fn search_prepared_segments(
             async move {
                 if let Some(initial_score_floor) = initial_score_floor {
                     index
-                        .bm25_search_prepared_documents_with_score_floor(
+                        .bm25_search_prepared_documents_with_score_floor_and_boost(
                             prepared.query.clone(),
                             prepared.params.clone(),
                             prepared.operator,
                             pre_filter,
                             metrics,
                             initial_score_floor,
+                            prepared.boost,
                         )
                         .await
                 } else {
                     index
-                        .bm25_search_prepared_documents(
+                        .bm25_search_prepared_documents_with_boost(
                             prepared.query.clone(),
                             prepared.params.clone(),
                             prepared.operator,
                             pre_filter,
                             metrics,
+                            prepared.boost,
                         )
                         .await
                 }

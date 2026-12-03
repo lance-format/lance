@@ -438,9 +438,7 @@ fn test_a_constant_score_walk_selects_the_lowest_row_addresses(#[case] limit: us
         docs.len(),
     );
 
-    let params = FtsSearchParams::new()
-        .with_limit(Some(limit))
-        .with_constant_score(true);
+    let params = FtsSearchParams::new().with_limit(Some(limit));
     let steps = CountWalkSteps::default();
     let hits = Wand::new(
         Operator::Or,
@@ -450,6 +448,7 @@ fn test_a_constant_score_walk_selects_the_lowest_row_addresses(#[case] limit: us
             scored: Arc::new(AtomicUsize::new(0)),
         },
     )
+    .with_score_boost(0.0)
     .search(&params, &steps)
     .unwrap();
 

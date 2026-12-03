@@ -383,23 +383,6 @@ fn normalize_fts_zero_boosts(query: &mut FtsQuery) {
     }
 }
 
-/// Search parameters for a Match leaf: pushed limit kept, score ranking off at
-/// a zero boost.
-///
-/// The collector ranks hits by its own BM25 score and cuts top-k there, while
-/// `MatchQueryExec` multiplies emitted scores by `MatchQuery::boost`. A boost
-/// of 0.0 ranks nothing, so a collector-side cut would drop rows the final
-/// order keeps. `constant_score` tells the index to rank on the tie order and
-/// return that constant. `validate_fts_query_contract` admits no other
-/// non-positive boost.
-fn match_leaf_params(query: &MatchQuery, params: &FtsSearchParams) -> FtsSearchParams {
-    if query.boost > 0.0 {
-        params.clone()
-    } else {
-        params.clone().with_constant_score(true)
-    }
-}
-
 /// Keep AUTO fuzziness exact at the public dataset-planning boundary.
 ///
 /// Low-level index preparation already understands `fuzziness=None`, but a
@@ -1938,7 +1921,7 @@ impl Scanner {
         // their positions, as `plan_phrase_query` does.
         let (phrase, match_query, match_params) = match query {
             FtsQuery::Match(query) if query.fuzziness == Some(0) => {
-                (None, query.clone(), match_leaf_params(query, params))
+                (None, query.clone(), params.clone())
             }
             FtsQuery::Phrase(query)
                 if query.document_granularity == Some(DocumentGranularity::Row) =>
@@ -2140,7 +2123,7 @@ impl Scanner {
         }
 
         let is_fuzzy = uses_fuzzy_expansion(query.fuzziness);
-        let search_params = match_leaf_params(query, params);
+        let search_params = params.clone();
         let (match_plan, flat_match_plan, shared_scorer) = match &index {
             Some(index) => {
                 let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;

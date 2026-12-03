@@ -23,6 +23,94 @@ use super::doc_source::DocCandidate;
 /// the caller re-walks the partition with row addresses attached.
 pub(in crate::scalar::inverted) const SCORE_FLOOR_BUFFER: usize = 128;
 
+/// Apply a non-negative query boost to a raw BM25 score.
+///
+/// A zero boost maps every non-NaN score to `0.0` (avoiding `inf * 0.0 = NaN`).
+#[inline]
+pub(in crate::scalar::inverted) fn apply_score_boost(raw_score: f32, boost: f32) -> f32 {
+    if boost == 1.0 {
+        raw_score
+    } else if boost == 0.0 {
+        if raw_score.is_nan() { f32::NAN } else { 0.0 }
+    } else {
+        raw_score * boost
+    }
+}
+
+/// Greatest finite non-negative raw score whose boosted score stays strictly
+/// below `scaled_score_floor`.
+///
+/// Used as an exclusive raw-space WAND threshold when ties at
+/// `scaled_score_floor` must survive pruning. Returns `0.0` when pruning must
+/// be disabled (zero/negative/NaN floor or non-positive boost).
+pub(in crate::scalar::inverted) fn exclusive_raw_score_floor(
+    scaled_score_floor: f32,
+    boost: f32,
+) -> f32 {
+    if !boost.is_finite()
+        || boost <= 0.0
+        || scaled_score_floor.is_nan()
+        || scaled_score_floor <= 0.0
+    {
+        return 0.0;
+    }
+    if boost == 1.0 {
+        return if scaled_score_floor.is_infinite() {
+            f32::MAX
+        } else {
+            super::admit_ties_floor(scaled_score_floor)
+        };
+    }
+    let mut lo = 0_u32;
+    let mut hi = f32::MAX.to_bits();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let raw = f32::from_bits(mid);
+        if raw * boost < scaled_score_floor {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    f32::from_bits(lo)
+}
+
+/// Greatest finite non-negative raw score whose boosted score is at most
+/// `scaled_score_floor`.
+///
+/// Used as a strict exclusive raw-space WAND threshold when ascending row
+/// addresses prove that later ties at `scaled_score_floor` cannot win.
+pub(in crate::scalar::inverted) fn strict_raw_score_floor(
+    scaled_score_floor: f32,
+    boost: f32,
+) -> f32 {
+    if !boost.is_finite()
+        || boost <= 0.0
+        || scaled_score_floor.is_nan()
+        || scaled_score_floor <= 0.0
+    {
+        return 0.0;
+    }
+    if scaled_score_floor.is_infinite() {
+        return f32::MAX;
+    }
+    if boost == 1.0 {
+        return scaled_score_floor;
+    }
+    let mut lo = 0_u32;
+    let mut hi = f32::MAX.to_bits();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let raw = f32::from_bits(mid);
+        if raw * boost <= scaled_score_floor {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    f32::from_bits(lo)
+}
+
 /// The part of the result order below the score that a walk can rank: the row
 /// address, then the element coordinate that separates one row's elements.
 /// `coordinate` is `None` where the walk has no element coordinates; a
@@ -237,8 +325,10 @@ pub(super) struct TopKCollector {
     /// Element ranks past the packed key. Heap records hold a cloned handle: the
     /// compare path allocates nothing.
     deeper_coordinates: Option<ResidentDocCoordinates>,
-    /// True when every score is the caller's constant: BM25 ranks nothing.
-    constant_score: bool,
+    /// Non-negative query boost applied before ranking. `0.0` maps every match
+    /// to `0.0` so BM25 ranks nothing; positive boosts are applied here so
+    /// distinct raw scores that collapse in `f32` tie before cutoff.
+    score_boost: f32,
     /// Set when the collector gave up on the pass rather than merely dropping
     /// candidates, so a later improvement cannot make the flag obsolete.
     aborted: bool,
@@ -250,7 +340,7 @@ impl TopKCollector {
         initial_capacity: usize,
         tie_ordering: TieOrdering,
         deeper_coordinates: Option<ResidentDocCoordinates>,
-        constant_score: bool,
+        score_boost: f32,
     ) -> Self {
         let initial_capacity = initial_capacity.min(limit);
         Self {
@@ -262,7 +352,7 @@ impl TopKCollector {
             tie_band: Vec::new(),
             band_truncated: false,
             deeper_coordinates,
-            constant_score,
+            score_boost,
             aborted: false,
         }
     }
@@ -309,14 +399,15 @@ impl TopKCollector {
             return Ok(false);
         }
 
-        // Store the constant: a later merge ranks on the stored score.
-        let doc = if self.constant_score {
-            ScoredDoc {
-                score: OrderedFloat(0.0),
-                ..doc
-            }
-        } else {
-            doc
+        // Rank on the final boosted score so distinct raw scores that collapse
+        // under multiplication tie here rather than after cutoff.
+        let boosted = apply_score_boost(doc.score.0, self.score_boost);
+        if boosted.is_nan() {
+            return Ok(false);
+        }
+        let doc = ScoredDoc {
+            score: OrderedFloat(boosted),
+            ..doc
         };
 
         if self.heap.len() < self.limit {
@@ -503,14 +594,18 @@ impl TopKCollector {
         if score.is_nan() {
             return true;
         }
-        if self.constant_score {
+        if self.score_boost == 0.0 {
             // Score floors are inert: the k-th score is the caller's constant.
             return false;
         }
+        let boosted = apply_score_boost(score, self.score_boost);
+        if boosted.is_nan() {
+            return true;
+        }
         self.kth_score_if_full()
             .is_some_and(|kth| match self.tie_ordering {
-                TieOrdering::AscendingRowAddresses => score <= kth,
-                TieOrdering::ByRowAddress | TieOrdering::DeferredAddresses => score < kth,
+                TieOrdering::AscendingRowAddresses => boosted <= kth,
+                TieOrdering::ByRowAddress | TieOrdering::DeferredAddresses => boosted < kth,
             })
     }
 
@@ -522,10 +617,15 @@ impl TopKCollector {
         }
     }
 
-    /// True when a constant-score walk has nothing left to find: addresses ascend
-    /// with DocId, and every document past the k-th entry's address loses.
+    /// True when a constant-score (or +inf-saturated) walk has nothing left to
+    /// find: addresses ascend with DocId, and every document past the k-th
+    /// entry's address loses.
     pub(super) fn constant_score_walk_is_done(&self, address: u64) -> bool {
-        self.constant_score
+        let score_saturated = self.score_boost == 0.0
+            || self
+                .kth_score_if_full()
+                .is_some_and(|kth| kth.is_infinite() && kth.is_sign_positive());
+        score_saturated
             && self.tie_ordering == TieOrdering::AscendingRowAddresses
             && self.heap.len() == self.limit
             && self

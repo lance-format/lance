@@ -54,7 +54,9 @@ pub use posting::PostingIterator;
 pub(super) use posting::{GroupedTermScorer, validate_modern_posting_doc_ids};
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
-pub(super) use collector::SCORE_FLOOR_BUFFER;
+pub(super) use collector::{
+    SCORE_FLOOR_BUFFER, apply_score_boost, exclusive_raw_score_floor, strict_raw_score_floor,
+};
 use collector::{TieOrdering, TopKCollector};
 
 const TERMINATED_DOC_ID: u64 = u64::MAX;
@@ -349,8 +351,10 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // Which tiebreak the document adapter allows, fixed at construction so the
     // collector and every score floor treat a k-th-score tie the same way.
     tie_ordering: TieOrdering,
-    // From `FtsSearchParams::constant_score`.
-    constant_score: bool,
+    // Non-negative query boost applied before ranking. `0.0` turns every score
+    // into `0.0` (constant-score mode); positive boosts are applied inside the
+    // collector so raw scores that collapse in `f32` tie before cutoff.
+    score_boost: f32,
     // Coordinate columns for the ranks past one packed key; `None` when the key
     // covers every rank or the walk ranks no coordinates.
     deeper_coordinates: Option<ResidentDocCoordinates>,
@@ -508,7 +512,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             documents,
             scorer,
             tie_ordering,
-            constant_score: false,
+            score_boost: 1.0,
             deeper_coordinates,
             shared_threshold: None,
             shared_norm_addends: None,
@@ -525,7 +529,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             initial_capacity,
             self.tie_ordering,
             self.deeper_coordinates.clone(),
-            self.constant_score,
+            self.score_boost,
         )
     }
 
@@ -585,6 +589,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         self
     }
 
+    /// Apply a non-negative query boost before top-k ranking.
+    pub(crate) fn with_score_boost(mut self, score_boost: f32) -> Self {
+        self.score_boost = score_boost;
+        self
+    }
+
     /// Share one cross-partition top-k floor across a query's partitions.
     pub(crate) fn with_shared_threshold(mut self, shared: Arc<AtomicU32>) -> Self {
         self.shared_threshold = Some(shared);
@@ -625,8 +635,22 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// reach the merge, which ranks them by row_id.
     fn tie_admitting_floor(&self, kth: f32) -> f32 {
         match self.floor_mode {
-            CompetitiveFloorMode::Exclusive => admit_ties_floor(kth),
-            CompetitiveFloorMode::Inclusive => kth,
+            CompetitiveFloorMode::Exclusive => exclusive_raw_score_floor(kth, self.score_boost),
+            CompetitiveFloorMode::Inclusive => {
+                if self.score_boost == 1.0 {
+                    kth
+                } else if !self.score_boost.is_finite()
+                    || self.score_boost <= 0.0
+                    || kth.is_nan()
+                    || kth <= 0.0
+                {
+                    0.0
+                } else {
+                    let exclusive = exclusive_raw_score_floor(kth, self.score_boost);
+                    let next = exclusive.next_up();
+                    if next.is_finite() { next } else { exclusive }
+                }
+            }
         }
     }
 
@@ -637,8 +661,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// tie has to reach the collector, so the floor drops one ULP.
     fn local_score_floor(&self, kth: f32, wand_factor: f32) -> f32 {
         let scaled = kth * wand_factor;
-        if self.tie_ordering == TieOrdering::AscendingRowAddresses {
-            scaled
+        if self.tie_ordering == TieOrdering::AscendingRowAddresses
+            && self.floor_mode == CompetitiveFloorMode::Exclusive
+        {
+            strict_raw_score_floor(scaled, self.score_boost)
         } else {
             self.tie_admitting_floor(scaled)
         }
@@ -697,7 +723,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         if limit == 0 {
             return Ok(vec![]);
         }
-        self.constant_score = params.constant_score;
 
         if params.phrase_slop.is_some() {
             self.invalidate_score_first_and_window();
@@ -719,7 +744,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         //
         // The bulk path has no stop on the tie order and scores every match.
         if *USE_MAXSCORE_SEARCH
-            && !self.constant_score
+            && self.score_boost > 0.0
             && self.operator == Operator::Or
             && params.phrase_slop.is_none()
             && !self.head.is_empty()
@@ -735,7 +760,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // from a slice-level merge over decompressed blocks instead of per-doc
         // `next()` leapfrogging through boxed iterators.
         if self.operator == Operator::And
-            && !self.constant_score
+            && self.score_boost > 0.0
             && !self.lead.is_empty()
             && self
                 .lead

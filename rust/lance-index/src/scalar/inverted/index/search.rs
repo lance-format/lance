@@ -513,6 +513,7 @@ impl InvertedIndex {
             metrics,
             base_scorer,
             None,
+            1.0,
         )
         .await
     }
@@ -553,6 +554,34 @@ impl InvertedIndex {
             metrics,
             base_scorer,
             Some(initial_score_floor),
+            1.0,
+        )
+        .await
+    }
+
+    /// Search logical FTS documents with a non-negative query boost applied
+    /// before top-k ranking.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bm25_search_documents_with_boost(
+        &self,
+        tokens: Arc<Tokens>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        base_scorer: Option<&MemBM25Scorer>,
+        score_boost: f32,
+    ) -> Result<Vec<ScoredDoc>> {
+        self.bm25_search_documents_impl(
+            tokens,
+            params,
+            operator,
+            prefilter,
+            metrics,
+            base_scorer,
+            None,
+            score_boost,
         )
         .await
     }
@@ -567,6 +596,7 @@ impl InvertedIndex {
         metrics: Arc<dyn MetricsCollector>,
         base_scorer: Option<&MemBM25Scorer>,
         initial_score_floor: Option<f32>,
+        score_boost: f32,
     ) -> Result<Vec<ScoredDoc>> {
         if base_scorer.is_some() && uses_fuzzy_expansion(params.fuzziness) {
             return Err(Error::invalid_input(
@@ -623,6 +653,7 @@ impl InvertedIndex {
             None,
             initial_score_floor,
             None,
+            score_boost,
         )
         .await
     }
@@ -660,7 +691,32 @@ impl InvertedIndex {
         metrics: Arc<dyn MetricsCollector>,
     ) -> Result<Vec<ScoredDoc>> {
         self.bm25_search_prepared_documents_impl(
-            prepared, params, operator, prefilter, metrics, None,
+            prepared, params, operator, prefilter, metrics, None, 1.0,
+        )
+        .await
+    }
+
+    /// Search logical FTS documents with a prepared vocabulary/scorer pair and
+    /// a non-negative query boost applied before top-k ranking.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bm25_search_prepared_documents_with_boost(
+        &self,
+        prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        score_boost: f32,
+    ) -> Result<Vec<ScoredDoc>> {
+        self.bm25_search_prepared_documents_impl(
+            prepared,
+            params,
+            operator,
+            prefilter,
+            metrics,
+            None,
+            score_boost,
         )
         .await
     }
@@ -677,6 +733,33 @@ impl InvertedIndex {
         prefilter: Arc<dyn PreFilter>,
         metrics: Arc<dyn MetricsCollector>,
         initial_score_floor: f32,
+    ) -> Result<Vec<ScoredDoc>> {
+        self.bm25_search_prepared_documents_with_score_floor_and_boost(
+            prepared,
+            params,
+            operator,
+            prefilter,
+            metrics,
+            initial_score_floor,
+            1.0,
+        )
+        .await
+    }
+
+    /// Search logical FTS documents with a prepared vocabulary/scorer pair,
+    /// an exclusive initial boosted-score floor, and a non-negative query boost
+    /// applied before top-k ranking.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bm25_search_prepared_documents_with_score_floor_and_boost(
+        &self,
+        prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        initial_score_floor: f32,
+        score_boost: f32,
     ) -> Result<Vec<ScoredDoc>> {
         if self.is_legacy() {
             return Err(Error::invalid_input(
@@ -695,6 +778,7 @@ impl InvertedIndex {
             prefilter,
             metrics,
             Some(initial_score_floor),
+            score_boost,
         )
         .await
     }
@@ -708,6 +792,7 @@ impl InvertedIndex {
         prefilter: Arc<dyn PreFilter>,
         metrics: Arc<dyn MetricsCollector>,
         initial_score_floor: Option<f32>,
+        score_boost: f32,
     ) -> Result<Vec<ScoredDoc>> {
         if (operator == Operator::And || params.phrase_slop.is_some())
             && !prepared.has_all_query_positions()
@@ -729,6 +814,7 @@ impl InvertedIndex {
             reusable_scorer,
             initial_score_floor,
             term_ids,
+            score_boost,
         )
         .await
     }
@@ -748,6 +834,7 @@ impl InvertedIndex {
         prepared_scorer: Option<&Arc<MemBM25Scorer>>,
         initial_score_floor: Option<f32>,
         term_ids: Option<SegmentTermIds<'_>>,
+        score_boost: f32,
     ) -> Result<Vec<ScoredDoc>> {
         // The wand only consults `scorer.doc_weight`, which is metadata-free.
         // Candidate rescoring also consults `query_weight`. The impact scorer
@@ -777,6 +864,7 @@ impl InvertedIndex {
                     scorer,
                     impact_scorer,
                     limit,
+                    score_boost,
                 )
                 .await?;
             Ok(row_ids
@@ -795,6 +883,7 @@ impl InvertedIndex {
                 limit,
                 initial_score_floor,
                 term_ids,
+                score_boost,
             })
             .await
         }
@@ -811,6 +900,7 @@ impl InvertedIndex {
         scorer: &MemBM25Scorer,
         impact_scorer: Arc<MemBM25Scorer>,
         limit: usize,
+        score_boost: f32,
     ) -> Result<(Vec<u64>, Vec<f32>)> {
         let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
         let io_parallelism = self.store.io_parallelism();
@@ -898,6 +988,7 @@ impl InvertedIndex {
                                 wand_scorer,
                                 metrics.as_ref(),
                                 threshold,
+                                score_boost,
                             )?;
                             results.push(PartitionCandidates {
                                 idf_by_position,
@@ -920,8 +1011,8 @@ impl InvertedIndex {
             .try_flatten();
         while let Some(partition) = parts.try_next().await? {
             for (row_id, score) in rescore_partition_candidates(partition, scorer) {
-                // The merge must see the constant the collector ranked with.
-                let score = if params.constant_score { 0.0 } else { score };
+                // The merge must see the boosted score the collector ranked with.
+                let score = crate::scalar::inverted::wand::apply_score_boost(score, score_boost);
                 push_top_k_document(&mut ranked, limit, ScoredDoc::new(row_id, score));
             }
         }
@@ -1058,6 +1149,7 @@ impl InvertedIndex {
             limit,
             initial_score_floor,
             term_ids,
+            score_boost,
         } = request;
         if self.partitions.len() > u32::MAX as usize {
             return Err(Error::index(format!(
@@ -1108,6 +1200,7 @@ impl InvertedIndex {
             impact_scorer: impact_scorer.clone(),
             impact_shared_threshold: impact_shared_threshold.clone(),
             shared_norm_addends: shared_norm_addends.clone(),
+            score_boost,
         };
         let parts = searched_partitions
             .chunks(chunk_size)
@@ -1132,8 +1225,8 @@ impl InvertedIndex {
                                 &context,
                                 &mask,
                                 partition_term_ids,
-                                // A constant-score walk selects ties by address and needs it on the first pass.
-                                context.params.constant_score,
+                                // A zero-boost walk selects ties by address and needs it on the first pass.
+                                context.score_boost == 0.0,
                             )
                             .await
                         }

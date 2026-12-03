@@ -798,6 +798,7 @@ async fn search_test_impact_partition(
             SharedNormAddends::default(),
             &NoOpMetricsCollector,
             shared_threshold,
+            1.0,
         )
         .unwrap();
     assert!(!band.score_floor_overflow);
@@ -956,6 +957,7 @@ async fn assert_no_impact_bulk_conjunction_preserves_winner(with_phrase: bool) {
                 shared_norm_addends.clone(),
                 &NoOpMetricsCollector,
                 shared_threshold.clone(),
+                1.0,
             )
             .unwrap();
         results.push(candidates);
@@ -1016,6 +1018,7 @@ async fn assert_no_impact_bulk_conjunction_preserves_winner(with_phrase: bool) {
             shared_norm_addends.clone(),
             &NoOpMetricsCollector,
             Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits())),
+            1.0,
         )
         .unwrap();
     assert!(

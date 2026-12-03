@@ -4539,14 +4539,22 @@ async fn test_match_query_offset_only_pages_tile_an_ordered_result(#[case] boost
     }
 }
 
+#[rstest]
+#[case::zero_boost(0.0, 0)]
+#[case::underflow_boost(f32::from_bits(1), 0)]
+#[case::overflow_boost(f32::MAX, 40)]
 #[tokio::test]
-async fn test_match_query_zero_score_tie_is_a_stable_prefix_with_an_unindexed_row() {
-    // A zero boost leaves every hit at score 0.0, so the tiebreak alone orders
-    // them. The appended row is scored outside the index, so top-k merges an
-    // indexed arm with an unindexed one.
-    let indexed =
-        arrow_array::record_batch!(("text", Utf8, vec!["common filler filler filler", "common"]))
-            .unwrap();
+async fn test_match_query_zero_score_tie_is_a_stable_prefix_with_an_unindexed_row(
+    #[case] boost: f32,
+    #[case] filler_rows: usize,
+) {
+    // A zero boost or a positive boost that underflows/overflows distinct raw
+    // BM25 scores into one equal final score leaves the tiebreak to order them.
+    // The appended row is scored outside the index, so top-k merges an indexed
+    // arm with an unindexed one.
+    let mut indexed_texts = vec!["common filler filler filler", "common"];
+    indexed_texts.resize(2 + filler_rows, "zebra zebra zebra zebra");
+    let indexed = arrow_array::record_batch!(("text", Utf8, indexed_texts)).unwrap();
     let schema = indexed.schema();
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![indexed].into_iter().map(Ok), schema.clone()),
@@ -4571,15 +4579,20 @@ async fn test_match_query_zero_score_tie_is_a_stable_prefix_with_an_unindexed_ro
         let mut scan = dataset.scan();
         scan.with_row_id();
         let rows = scan.try_into_batch().await.unwrap();
-        rows[ROW_ID].as_primitive::<UInt64Type>().value(2)
+        rows[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .value(rows.num_rows() - 1)
     };
     let expected = vec![0, 1, appended_row_id];
 
-    let query = compound_match_query("common", "text", 0.0);
+    let query = compound_match_query("common", "text", boost);
     let row_ids = |hits: &[(u64, f32)]| hits.iter().map(|(row_id, _)| *row_id).collect::<Vec<_>>();
 
     let top_two = compound_fts_results(&dataset, query.clone(), Some(2)).await;
-    assert_tied_scores(&top_two, |(_, score)| *score);
+    assert!(
+        top_two.iter().all(|(_, score)| *score == top_two[0].1),
+        "premise: boost {boost:e} must collapse both scores to one equal value: {top_two:?}"
+    );
     assert_eq!(row_ids(&top_two), expected[..2]);
 
     let top_three = compound_fts_results(&dataset, query.clone(), Some(3)).await;
