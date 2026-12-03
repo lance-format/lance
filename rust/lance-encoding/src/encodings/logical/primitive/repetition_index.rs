@@ -23,8 +23,11 @@ use crate::format::metadata::CompressiveEncoding;
 pub(super) struct RepetitionIndex {
     range: Range<u64>,
     stride: usize,
-    /// Top-level rows the index must account for, in either representation.
-    page_rows: u64,
+    /// Top-level row count of the 2.3 dense Planar page this index belongs to.
+    ///
+    /// Stable 2.1/2.2 pages have no such declaration and keep the historical row
+    /// mapping, so this is `None` for them.
+    planar_page_rows: Option<u64>,
     packed: Option<PackedIndex>,
 }
 
@@ -32,6 +35,7 @@ pub(super) struct RepetitionIndex {
 struct PackedIndex {
     decoder: SequenceDecoder,
     num_chunks: usize,
+    page_rows: u64,
 }
 
 fn corrupt(details: impl Into<String>) -> Error {
@@ -39,16 +43,14 @@ fn corrupt(details: impl Into<String>) -> Error {
 }
 
 impl RepetitionIndex {
-    pub(super) fn flat((offset, size): (u64, u64), depth: u32, page_rows: u64) -> Result<Self> {
+    pub(super) fn flat(
+        (offset, size): (u64, u64),
+        depth: u16,
+        planar_page_rows: Option<u64>,
+    ) -> Result<Self> {
         if depth == 0 {
             return Err(corrupt("index buffer requires positive depth"));
         }
-        // Chunk level counts are u16, so a deeper index cannot describe a page.
-        let depth = u16::try_from(depth).map_err(|_| {
-            corrupt(format!(
-                "index depth {depth} exceeds the u16 level count of a chunk"
-            ))
-        })?;
         let end = offset.checked_add(size).ok_or_else(|| {
             corrupt(format!(
                 "index range overflows: offset={offset}, size={size}"
@@ -57,7 +59,7 @@ impl RepetitionIndex {
         Ok(Self {
             range: offset..end,
             stride: usize::from(depth) + 1,
-            page_rows,
+            planar_page_rows,
             packed: None,
         })
     }
@@ -67,6 +69,10 @@ impl RepetitionIndex {
         encoding: &CompressiveEncoding,
         metadata_size: u64,
     ) -> Result<Self> {
+        // Only a 2.3 dense Planar page declares the rows a packed index must cover.
+        let page_rows = self
+            .planar_page_rows
+            .ok_or_else(|| corrupt("packed repetition index requires a dense Planar page"))?;
         // The dense 2.3 metadata buffer has one u32 word for each chunk.
         if metadata_size == 0 || !metadata_size.is_multiple_of(4) {
             return Err(corrupt(format!(
@@ -74,10 +80,9 @@ impl RepetitionIndex {
             )));
         }
         let num_chunks = metadata_size / 4;
-        if self.page_rows == 0 || self.page_rows.div_ceil(u64::from(u16::MAX)) > num_chunks {
+        if page_rows == 0 || page_rows.div_ceil(u64::from(u16::MAX)) > num_chunks {
             return Err(corrupt(format!(
-                "{} rows do not fit the level counts of {num_chunks} chunks",
-                self.page_rows
+                "{page_rows} rows do not fit the level counts of {num_chunks} chunks"
             )));
         }
         let num_values = num_chunks
@@ -98,6 +103,7 @@ impl RepetitionIndex {
         self.packed = Some(PackedIndex {
             decoder,
             num_chunks,
+            page_rows,
         });
         Ok(self)
     }
@@ -113,11 +119,11 @@ impl RepetitionIndex {
         num_chunks: usize,
     ) -> Result<(PrefixSums, Box<[u8]>)> {
         let Some(packed) = &self.packed else {
-            let (row_starts, has_trailer) = parse_nested_rep(
-                bytes.as_deref().unwrap_or_default(),
-                self.stride,
-                self.page_rows,
-            )?;
+            let bytes = bytes.as_deref().unwrap_or_default();
+            let (row_starts, has_trailer) = match self.planar_page_rows {
+                Some(page_rows) => self.decode_planar_flat(bytes, page_rows)?,
+                None => self.decode_stable_flat(bytes)?,
+            };
             if row_starts.num_chunks() != num_chunks {
                 return Err(corrupt(format!(
                     "repetition index covers {} chunks but the page has {num_chunks} chunks",
@@ -192,7 +198,53 @@ impl RepetitionIndex {
                 }
                 Ok((ends, partial != 0))
             }),
-            self.page_rows,
+            packed.page_rows,
+        )
+    }
+
+    /// Decodes the flat u64 index of a stable 2.1/2.2 page.
+    ///
+    /// These pages declare no row count, so the historical mapping is kept as is.
+    fn decode_stable_flat(&self, bytes: &[u8]) -> Result<(PrefixSums, Box<[u8]>)> {
+        if !bytes.len().is_multiple_of(8) {
+            return Err(corrupt(format!(
+                "repetition index has {} bytes, which is not a whole number of u64 words",
+                bytes.len(),
+            )));
+        }
+        Ok(parse_nested_rep(bytes, self.stride))
+    }
+
+    /// Decodes the flat u64 index of a 2.3 dense Planar page.
+    ///
+    /// The page declares its top-level row count, so a truncated or inconsistent
+    /// index is rejected instead of read as a wrong row mapping.
+    fn decode_planar_flat(&self, bytes: &[u8], page_rows: u64) -> Result<(PrefixSums, Box<[u8]>)> {
+        const WORD: usize = std::mem::size_of::<u64>();
+        if !bytes.len().is_multiple_of(WORD) {
+            return Err(corrupt(format!(
+                "{} bytes are not a whole number of {WORD}-byte words",
+                bytes.len()
+            )));
+        }
+        let (words, _) = bytes.as_chunks::<WORD>();
+        if !words.len().is_multiple_of(self.stride) {
+            return Err(corrupt(format!(
+                "{} words are not a whole number of {}-word chunk entries",
+                words.len(),
+                self.stride
+            )));
+        }
+        // Read the two counts straight from the little-endian words; the remaining
+        // entries of a deep index are not needed for the row mapping.
+        build_checked_nested_rep(
+            words.chunks_exact(self.stride).map(|chunk| {
+                Ok((
+                    u64::from_le_bytes(chunk[0]),
+                    u64::from_le_bytes(chunk[1]) != 0,
+                ))
+            }),
+            page_rows,
         )
     }
 }
@@ -286,13 +338,14 @@ mod tests {
             0, 0, 1, 0, 0, 0,
         ]);
         let flat = Bytes::from(flat_words(&[3, 7, 99, 0, 65535, 4, 1, 0, 9, 65535, 0, 1]));
-        let (packed, packed_flags) = RepetitionIndex::flat((0, golden.len() as u64), 2, 65539)
-            .unwrap()
-            .with_encoding(&EncodingUtils::flat(32, None), 16)
-            .unwrap()
-            .decode(Some(golden), 4)
-            .unwrap();
-        let (flat, flat_flags) = RepetitionIndex::flat((0, flat.len() as u64), 2, 65539)
+        let (packed, packed_flags) =
+            RepetitionIndex::flat((0, golden.len() as u64), 2, Some(65539))
+                .unwrap()
+                .with_encoding(&EncodingUtils::flat(32, None), 16)
+                .unwrap()
+                .decode(Some(golden), 4)
+                .unwrap();
+        let (flat, flat_flags) = RepetitionIndex::flat((0, flat.len() as u64), 2, Some(65539))
             .unwrap()
             .decode(Some(flat), 4)
             .unwrap();
@@ -349,7 +402,7 @@ mod tests {
         #[case] rows: u64,
         #[case] message: &str,
     ) {
-        let index = RepetitionIndex::flat((0, bytes.len() as u64), u32::from(depth), rows)
+        let index = RepetitionIndex::flat((0, bytes.len() as u64), depth, Some(rows))
             .unwrap()
             .with_encoding(&EncodingUtils::flat(32, None), 4)
             .unwrap();
@@ -365,40 +418,124 @@ mod tests {
 
     #[test]
     fn packed_repetition_index_checks_range_and_cardinality_before_reading() {
-        let error = RepetitionIndex::flat((u64::MAX, 1), 1, 1).unwrap_err();
+        let error = RepetitionIndex::flat((u64::MAX, 1), 1, Some(1)).unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }));
         assert!(error.to_string().contains("index range overflows"));
 
-        let error = RepetitionIndex::flat((0, 1), u32::from(u16::MAX), 1)
+        let error = RepetitionIndex::flat((0, 1), u16::MAX, Some(1))
             .unwrap()
             .with_encoding(&EncodingUtils::flat(32, None), u64::MAX - 3)
             .unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }));
         assert!(error.to_string().contains("packed value count overflows"));
 
-        let error = RepetitionIndex::flat((0, 0), 1, 1)
+        let error = RepetitionIndex::flat((0, 0), 1, Some(1))
             .unwrap()
             .with_encoding(&EncodingUtils::flat(32, None), 4)
             .unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }));
         assert!(error.to_string().contains("payload requirement"));
 
-        let error = RepetitionIndex::flat((0, 8), 1, 1)
+        let error = RepetitionIndex::flat((0, 8), 1, Some(1))
             .unwrap()
             .with_encoding(&EncodingUtils::flat(64, None), 4)
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("expected 32"));
 
-        let error = RepetitionIndex::flat((0, 0), u32::from(u16::MAX) + 1, 1).unwrap_err();
+        // A packed descriptor needs the 2.3 dense Planar page that declares its rows.
+        let error = RepetitionIndex::flat((0, 4), 1, None)
+            .unwrap()
+            .with_encoding(&EncodingUtils::flat(32, None), 4)
+            .unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }));
-        assert!(error.to_string().contains("exceeds the u16 level count"));
+        assert!(
+            error.to_string().contains("requires a dense Planar page"),
+            "{error}"
+        );
+    }
 
-        // A flat index must account for the page's rows even when its counts fit.
-        let index = RepetitionIndex::flat((0, 16), 1, 2).unwrap();
-        let words = Bytes::from(flat_words(&[1, 0, 1, 0]));
-        let error = index.decode(Some(words), 2).unwrap_err();
+    /// Bytes of a flat index whose two chunks end two rows.
+    fn two_row_flat_index() -> Bytes {
+        Bytes::from(flat_words(&[1, 0, 1, 0]))
+    }
+
+    #[test]
+    fn planar_flat_index_rejects_a_wrong_row_total() {
+        // The index maps two rows, so a three-row page cannot use it.
+        let index = RepetitionIndex::flat((0, 16), 1, Some(3)).unwrap();
+        let error = index.decode(Some(two_row_flat_index()), 2).unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }));
-        assert!(error.to_string().contains("expected 2 rows"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("expected 3 rows with no final trailer, got 2 rows"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn stable_flat_index_keeps_its_row_mapping() {
+        // Stable 2.1/2.2 pages declare no row count, so the historical mapping is
+        // unchanged: the same bytes map exactly as the stable parser maps them.
+        let bytes = two_row_flat_index();
+        let (expected, expected_flags) = parse_nested_rep(&bytes, 2);
+        let index = RepetitionIndex::flat((0, bytes.len() as u64), 1, None).unwrap();
+        let (actual, actual_flags) = index.decode(Some(bytes), 2).unwrap();
+        assert_eq!(actual.num_chunks(), expected.num_chunks());
+        for chunk in 0..=expected.num_chunks() {
+            assert_eq!(actual.get(chunk), expected.get(chunk));
+        }
+        assert_eq!(*actual_flags, *expected_flags);
+
+        let error = RepetitionIndex::flat((0, 4), 1, None)
+            .unwrap()
+            .decode(Some(Bytes::from_static(&[1, 2, 3])), 1)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not a whole number of u64 words")
+        );
+    }
+
+    #[test]
+    fn planar_flat_index_rejects_malformed_bytes() {
+        // Each chunk is two u64 words: row ends and leftover events.
+        let cases: Vec<(Vec<u8>, u64, &str)> = vec![
+            (vec![1, 2, 3], 1, "not a whole number of 8-byte words"),
+            (
+                flat_words(&[1, 0, 0, 0, 1, 0, 0]),
+                2,
+                "not a whole number of 2-word chunk entries",
+            ),
+            (
+                flat_words(&[1, 0, 0, 0]),
+                2,
+                "expected 2 rows with no final trailer, got 1 rows",
+            ),
+            (
+                flat_words(&[1, 0, 0, 0, 0, 0]),
+                2,
+                "invalid row mapping for chunk 1",
+            ),
+            (
+                flat_words(&[u64::MAX, 1]),
+                2,
+                "invalid row mapping for chunk 0",
+            ),
+            (
+                flat_words(&[0, 1, 0, 0]),
+                2,
+                "invalid row mapping for chunk 1",
+            ),
+            (flat_words(&[1, 0, 1, 1]), 3, "final trailer=true"),
+        ];
+        for (bytes, rows, message) in cases {
+            let index = RepetitionIndex::flat((0, bytes.len() as u64), 1, Some(rows)).unwrap();
+            let error = index.decode(Some(Bytes::from(bytes)), 2).unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 }

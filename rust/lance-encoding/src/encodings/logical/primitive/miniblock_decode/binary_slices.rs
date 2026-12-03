@@ -184,10 +184,12 @@ impl MiniBlockScheduler {
                 "invalid metadata word length",
             ));
         }
+        // The binary slice path never carries a repetition index, so it declares no
+        // Planar row count for one.
         let mut scheduler = Self::try_new(
             &page.buffer_offsets_and_sizes,
             page.priority,
-            page.num_rows,
+            None,
             layout,
             &DefaultDecompressionStrategy {},
         )?;

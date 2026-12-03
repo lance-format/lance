@@ -378,10 +378,14 @@ impl StructuralPrimitiveFieldScheduler {
         use metadata::page_layout::Layout;
         Ok(match page_layout.layout.as_ref().expect_ok()? {
             Layout::MiniBlockLayout(mini_block) => {
+                // Only a 2.3 dense Planar page declares the top-level row count that
+                // its repetition index must cover; stable pages keep their mapping.
+                let planar_page_rows = matches!(&page_info.encoding, PageEncoding::Planar(_))
+                    .then_some(page_info.num_rows);
                 let mut scheduler = MiniBlockScheduler::try_new(
                     &page_info.buffer_offsets_and_sizes,
                     page_info.priority,
-                    page_info.num_rows,
+                    planar_page_rows,
                     mini_block,
                     decompressors,
                 )?;

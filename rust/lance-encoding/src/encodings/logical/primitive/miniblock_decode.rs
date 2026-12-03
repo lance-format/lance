@@ -1551,10 +1551,13 @@ pub struct MiniBlockScheduler {
 }
 
 impl MiniBlockScheduler {
+    /// `planar_page_rows` carries the top-level row count only for a 2.3 dense
+    /// Planar page. Stable 2.1/2.2 pages pass `None` and keep their historical
+    /// row mapping.
     pub(super) fn try_new(
         buffer_offsets_and_sizes: &[(u64, u64)],
         priority: u64,
-        num_rows: u64,
+        planar_page_rows: Option<u64>,
         layout: &metadata::MiniBlockLayout,
         decompressors: &dyn DecompressionStrategy,
     ) -> Result<Self> {
@@ -1639,9 +1642,25 @@ impl MiniBlockScheduler {
             let buffer = buffer_offsets_and_sizes.last().copied().ok_or_else(|| {
                 Error::corrupt_file_named("miniblock", "repetition index buffer is missing")
             })?;
-            // The index maps the page's top-level rows, so both representations are
-            // validated against the page row count.
-            let index = RepetitionIndex::flat(buffer, layout.repetition_index_depth, num_rows)?;
+            let index = match planar_page_rows {
+                // A 2.3 dense Planar page declares the rows its index must cover, and
+                // its format validator bounds the depth to the u16 chunk level count.
+                Some(page_rows) => {
+                    let depth = u16::try_from(layout.repetition_index_depth).map_err(|_| {
+                        Error::corrupt_file_named(
+                            "miniblock repetition index",
+                            format!(
+                                "index depth {} exceeds the u16 chunk level count",
+                                layout.repetition_index_depth
+                            ),
+                        )
+                    })?;
+                    RepetitionIndex::flat(buffer, depth, Some(page_rows))?
+                }
+                // Stable pages keep the narrow stride they were written with and are
+                // decoded exactly as before.
+                None => RepetitionIndex::flat(buffer, layout.repetition_index_depth as u16, None)?,
+            };
             Some(match layout.repetition_index.as_deref() {
                 Some(encoding) => index.with_encoding(encoding, buffer_offsets_and_sizes[0].1)?,
                 None => index,
@@ -3657,7 +3676,7 @@ mod tests {
         // Convert repetition index to bytes for testing
         let rep_data: Vec<u64> = vec![5, 2, 3, 0, 4, 7, 2, 0];
         let rep_bytes: Vec<u8> = rep_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2, 14);
+        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2);
 
         let check = |user_ranges, expected_instructions| {
             let instructions = ChunkInstructions::schedule_instructions(&chunk_index, user_ranges);
@@ -3803,7 +3822,7 @@ mod tests {
             1, 0, // chunk 2: the next row starts
         ];
         let rep_bytes: Vec<u8> = rep_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2, 2);
+        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2);
 
         let instructions = ChunkInstructions::schedule_instructions(&chunk_index, &[0..1]);
 
@@ -3854,7 +3873,7 @@ mod tests {
         // Convert repetition index to bytes for testing
         let rep_data: Vec<u64> = vec![5, 2, 3, 0, 4, 7, 2, 0];
         let rep_bytes: Vec<u8> = rep_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2, 14);
+        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2);
         let user_ranges = vec![1..7, 10..14];
 
         // First, schedule the ranges
@@ -3939,7 +3958,7 @@ mod tests {
         // Regression case.  Need a chunk with preamble, rows, and trailer (the middle chunk here)
         let rep_data: Vec<u64> = vec![5, 2, 3, 3, 20, 0];
         let rep_bytes: Vec<u8> = rep_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2, 28);
+        let chunk_index = MiniBlockChunkIndex::new_nested_for_test(&rep_bytes, 2);
         let user_ranges = vec![0..28];
 
         // First, schedule the ranges
@@ -4024,7 +4043,7 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<_>>();
-        let index = RepetitionIndex::flat((0, bytes.len() as u64), 1, page_rows).unwrap();
+        let index = RepetitionIndex::flat((0, bytes.len() as u64), 1, Some(page_rows)).unwrap();
         (index, Some(Bytes::from(bytes)))
     }
 
@@ -4240,7 +4259,7 @@ mod tests {
         let scheduler = super::MiniBlockScheduler::try_new(
             &buffer_offsets_and_sizes,
             /*priority=*/ 0,
-            /*num_rows=*/ rows,
+            /*planar_page_rows=*/ Some(rows),
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4282,7 +4301,7 @@ mod tests {
         let scheduler = super::MiniBlockScheduler::try_new(
             &buffer_offsets_and_sizes,
             /*priority=*/ 0,
-            /*num_rows=*/ rows,
+            /*planar_page_rows=*/ Some(rows),
             &layout,
             &DefaultDecompressionStrategy::default(),
         )
@@ -4321,7 +4340,7 @@ mod tests {
         let scheduler = super::MiniBlockScheduler::try_new(
             &[(0, 0), (0, 0), (0, 0)],
             /*priority=*/ 0,
-            /*num_rows=*/ 3,
+            /*planar_page_rows=*/ Some(3),
             &layout,
             &DefaultDecompressionStrategy::default(),
         )

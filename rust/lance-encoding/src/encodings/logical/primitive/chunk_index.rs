@@ -66,6 +66,20 @@ impl PrefixSums {
         }
     }
 
+    /// Builds a `PrefixSums` from an already-cumulative array (`[0, .., total]`),
+    /// narrowing to `u32` when the total fits.  Avoids the deltas buffer
+    /// [`Self::from_deltas`] would need.
+    fn from_prefix(prefix: Vec<u64>) -> Self {
+        debug_assert!(!prefix.is_empty());
+        debug_assert_eq!(prefix[0], 0);
+        let total = prefix.last().copied().unwrap_or(0);
+        if total <= u32::MAX as u64 {
+            Self::U32(prefix.into_iter().map(|v| v as u32).collect())
+        } else {
+            Self::U64(prefix)
+        }
+    }
+
     /// Cumulative value at position `i` (i.e. the start of chunk `i`).
     pub fn get(&self, i: usize) -> u64 {
         match self {
@@ -354,9 +368,8 @@ impl MiniBlockChunkIndex {
     /// byte offsets and item counts.  Only the row axis is populated, which is
     /// all the scheduler exercises.
     #[cfg(test)]
-    pub fn new_nested_for_test(rep_bytes: &[u8], stride: usize, page_rows: u64) -> Self {
-        let (row_starts, has_trailer) =
-            parse_nested_rep(rep_bytes, stride, page_rows).expect("valid test repetition index");
+    pub fn new_nested_for_test(rep_bytes: &[u8], stride: usize) -> Self {
+        let (row_starts, has_trailer) = parse_nested_rep(rep_bytes, stride);
         let num_chunks = row_starts.num_chunks();
         let byte_starts = PrefixSums::from_deltas(
             std::iter::repeat_n(8u64, num_chunks),
@@ -378,56 +391,51 @@ impl MiniBlockChunkIndex {
     }
 }
 
-/// Parses a flat mini-block repetition index into the compact nested row mapping.
+/// Parses a mini-block repetition index into the compact nested row mapping.
 ///
-/// Bytes are little-endian `u64`s in groups of `stride`; the first two are `ends`
-/// (rows finishing in the chunk) and `partial` (leftover events). Only cumulative
-/// row starts and a trailer bit are kept: `has_preamble[i] = has_trailer[i-1]` and
+/// Bytes are `u64`s in groups of `stride`; the first two are `ends` (lists
+/// finishing in the chunk) and `partial` (leftover items).  Only cumulative row
+/// starts and a trailer bit are kept: `has_preamble[i] = has_trailer[i-1]` and
 /// `starts_including_trailer = ends + has_trailer - has_preamble`.
-///
-/// The recovered mapping must account for exactly `page_rows` top-level rows, so a
-/// truncated or inconsistent index is rejected instead of read as a wrong mapping.
-pub fn parse_nested_rep(
-    rep_bytes: &[u8],
-    stride: usize,
-    page_rows: u64,
-) -> Result<(PrefixSums, Box<[u8]>)> {
+pub fn parse_nested_rep(rep_bytes: &[u8], stride: usize) -> (PrefixSums, Box<[u8]>) {
+    // Read the two `u64`s per group straight from the little-endian bytes rather
+    // than copying the buffer to reinterpret it.  The caller guarantees
+    // `rep_bytes.len() % 8 == 0`, so the 8-byte windows stay in bounds.
     const WORD: usize = std::mem::size_of::<u64>();
-    if stride < 2 {
-        return Err(Error::corrupt_file_named(
-            "miniblock repetition index",
-            format!("row mapping needs a stride of at least 2 words, got {stride}"),
-        ));
+    let read_word = |word_idx: usize| -> u64 {
+        let byte = word_idx * WORD;
+        u64::from_le_bytes(rep_bytes[byte..byte + WORD].try_into().unwrap())
+    };
+    let num_chunks = (rep_bytes.len() / WORD) / stride;
+
+    let mut has_trailer_bits = vec![0u8; num_chunks.div_ceil(8)];
+    // Accumulate the cumulative row starts in a single pass (entry 0 is 0, the
+    // trailing entry is the total) so there is no separate deltas buffer.
+    let mut row_starts = Vec::with_capacity(num_chunks + 1);
+    row_starts.push(0u64);
+    let mut acc = 0u64;
+    let mut chunk_has_preamble = false;
+
+    for i in 0..num_chunks {
+        let base_idx = i * stride;
+        let ends = read_word(base_idx);
+        let partial = read_word(base_idx + 1);
+
+        let has_trailer = partial > 0;
+        let starts_including_trailer = ends + (has_trailer as u64) - (chunk_has_preamble as u64);
+
+        if has_trailer {
+            bit_util::set_bit(&mut has_trailer_bits, i);
+        }
+        acc += starts_including_trailer;
+        row_starts.push(acc);
+
+        chunk_has_preamble = has_trailer;
     }
-    if !rep_bytes.len().is_multiple_of(WORD) {
-        return Err(Error::corrupt_file_named(
-            "miniblock repetition index",
-            format!(
-                "{} bytes are not a whole number of {WORD}-byte words",
-                rep_bytes.len()
-            ),
-        ));
-    }
-    let (words, _) = rep_bytes.as_chunks::<WORD>();
-    if !words.len().is_multiple_of(stride) {
-        return Err(Error::corrupt_file_named(
-            "miniblock repetition index",
-            format!(
-                "{} words are not a whole number of {stride}-word chunk entries",
-                words.len()
-            ),
-        ));
-    }
-    // Read the two counts straight from the little-endian words rather than
-    // copying the buffer to reinterpret it.
-    build_checked_nested_rep(
-        words.chunks_exact(stride).map(|chunk| {
-            Ok((
-                u64::from_le_bytes(chunk[0]),
-                u64::from_le_bytes(chunk[1]) != 0,
-            ))
-        }),
-        page_rows,
+
+    (
+        PrefixSums::from_prefix(row_starts),
+        has_trailer_bits.into_boxed_slice(),
     )
 }
 
@@ -514,7 +522,6 @@ pub(super) fn build_checked_nested_rep(
 mod tests {
     use super::*;
     use crate::buffer::LanceBuffer;
-    use rstest::rstest;
 
     /// Reference decode: the previous per-block repetition index, used as an
     /// oracle for the compact `parse_nested_rep`.
@@ -599,10 +606,7 @@ mod tests {
         for values in cases {
             let bytes = rep_bytes(&values);
             let reference = reference_decode(&bytes, 2);
-            let page_rows = reference
-                .last()
-                .map_or(0, |block| block.first_row + block.starts_including_trailer);
-            let (row_starts, has_trailer) = parse_nested_rep(&bytes, 2, page_rows).unwrap();
+            let (row_starts, has_trailer) = parse_nested_rep(&bytes, 2);
             assert_eq!(row_starts.num_chunks(), reference.len());
             assert_eq!(has_trailer.len(), reference.len().div_ceil(8));
             for (i, block) in reference.iter().enumerate() {
@@ -620,28 +624,7 @@ mod tests {
                 let derived_preamble = i > 0 && bit_util::get_bit(has_trailer.as_ref(), i - 1);
                 assert_eq!(derived_preamble, block.has_preamble, "has_preamble[{i}]");
             }
-            if page_rows > 0 {
-                let error = parse_nested_rep(&bytes, 2, page_rows + 1)
-                    .expect_err("a wrong row total must be rejected");
-                assert!(error.to_string().contains("expected"), "{error}");
-            }
         }
-    }
-
-    #[rstest]
-    #[case::partial_word(&[1_u8, 2, 3], 2, 1, "not a whole number of 8-byte words")]
-    #[case::partial_chunk(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0], 2, 2, "chunk entries")]
-    #[case::short_stride(&[1, 0, 0, 0, 0, 0, 0, 0], 1, 1, "at least 2 words")]
-    #[case::trailing_shortfall(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2, 2, "expected 2 rows")]
-    fn flat_index_rejects_malformed_bytes(
-        #[case] bytes: &[u8],
-        #[case] stride: usize,
-        #[case] page_rows: u64,
-        #[case] message: &str,
-    ) {
-        let error = parse_nested_rep(bytes, stride, page_rows).unwrap_err();
-        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
-        assert!(error.to_string().contains(message), "{error}");
     }
 
     #[test]
