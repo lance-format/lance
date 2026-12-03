@@ -3,7 +3,7 @@
 
 //! io_uring-based I/O for disks with high IOPS capacity (e.g. NVMe)
 //!
-//! This module provides two implementations of the [`Reader`](crate::traits::Reader) trait
+//! This module provides two implementations of the [`Reader`] trait
 //! using Linux's io_uring interface for asynchronous I/O.
 //!
 //! One of these uses a pool of dedicated background threads which each own an io_uring instance.
