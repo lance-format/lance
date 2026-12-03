@@ -43,6 +43,8 @@ use url::Url;
 
 use super::local::LocalObjectReader;
 #[cfg(target_os = "linux")]
+use crate::direct::DirectObjectReader;
+#[cfg(target_os = "linux")]
 use crate::uring::{UringCurrentThreadReader, UringReader};
 pub mod copy_diagnostics;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -1285,7 +1287,7 @@ impl ObjectStore {
 
     /// Returns true if the object store pointed to a local file system.
     pub fn is_local(&self) -> bool {
-        self.scheme == "file" || self.scheme == "file+uring"
+        self.scheme == "file" || self.scheme == "file+uring" || self.scheme == "file+direct"
     }
 
     /// Returns true when object paths directly encode absolute local filesystem paths.
@@ -1693,6 +1695,17 @@ impl ObjectStore {
                 .await
             }
             #[cfg(target_os = "linux")]
+            "file+direct" if self.has_direct_local_paths() => {
+                DirectObjectReader::open_with_tracker(
+                    path,
+                    self.block_size,
+                    None,
+                    Arc::new(self.io_tracker.clone()),
+                    io_parallelism,
+                )
+                .await
+            }
+            #[cfg(target_os = "linux")]
             "file+uring" if self.has_direct_local_paths() => {
                 // Check if current-thread mode enabled
                 let use_current_thread = std::env::var("LANCE_URING_CURRENT_THREAD")
@@ -1784,6 +1797,17 @@ impl ObjectStore {
         match self.scheme.as_str() {
             "file" if self.has_direct_local_paths() => {
                 LocalObjectReader::open_with_tracker(
+                    path,
+                    self.block_size,
+                    Some(known_size),
+                    Arc::new(self.io_tracker.clone()),
+                    io_parallelism,
+                )
+                .await
+            }
+            #[cfg(target_os = "linux")]
+            "file+direct" if self.has_direct_local_paths() => {
+                DirectObjectReader::open_with_tracker(
                     path,
                     self.block_size,
                     Some(known_size),
