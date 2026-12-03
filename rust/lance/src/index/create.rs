@@ -4797,9 +4797,9 @@ mod tests {
                     1,
                 ))]))
             }
-            IndexType::BloomFilter => Box::new(BloomFilterQuery::IsIn(
-                (0..4).map(|id| ScalarValue::Int32(Some(id))).collect(),
-            )),
+            IndexType::BloomFilter => Box::new(BloomFilterQuery::IsIn(Arc::new(
+                arrow_array::Int32Array::from_iter_values(0..4),
+            ))),
             _ => Box::new(SargableQuery::Range(
                 Bound::Included(ScalarValue::Int32(Some(0))),
                 Bound::Excluded(ScalarValue::Int32(Some(4))),
