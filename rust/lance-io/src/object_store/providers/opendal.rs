@@ -3,10 +3,11 @@
 
 use std::time::Duration;
 
-use http::header::{ACCEPT_ENCODING, HeaderValue, RETRY_AFTER};
-use http::{Request, Response, StatusCode};
+use http::header::{ACCEPT_ENCODING, ETAG, HeaderValue, IF_MATCH, RANGE, RETRY_AFTER};
+use http::{Method, Request, Response, StatusCode};
+use object_store::GetRange;
 use opendal::layers::RetryLayer;
-use opendal::raw::{SystemTime, Timestamp, with_error_response_context};
+use opendal::raw::{SystemTime, Timestamp, parse_content_range, with_error_response_context};
 use opendal::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Operator};
 
 use crate::object_store::opendal_store::OpendalStore;
@@ -66,6 +67,7 @@ fn retry_after_exceeded(delay: Duration) -> Error {
 struct IdentityEncodingTransport {
     inner: HttpTransporter,
     honor_retry_after: bool,
+    validate_snapshot: bool,
 }
 
 impl HttpTransport for IdentityEncodingTransport {
@@ -74,7 +76,37 @@ impl HttpTransport for IdentityEncodingTransport {
             .entry(ACCEPT_ENCODING)
             .or_insert(HeaderValue::from_static("identity"));
 
+        if self.validate_snapshot && req.method() == Method::HEAD {
+            // A separate stat cannot establish the metadata for this body.
+            return Err(snapshot_error(
+                "snapshot metadata must come from the GET response",
+            ));
+        }
+        let validate_resp = self.validate_snapshot && req.method() == Method::GET;
+        let requested = if validate_resp {
+            req.headers()
+                .get(RANGE)
+                .map(parse_snapshot_range)
+                .transpose()?
+        } else {
+            None
+        };
+        let if_match = validate_resp
+            .then(|| req.headers().get(IF_MATCH).cloned())
+            .flatten();
         let response = self.inner.fetch(req).await?;
+        if validate_resp && response.status().is_success() {
+            if let Some(etag) = if_match.as_ref()
+                && response.headers().get(ETAG) != Some(etag)
+            {
+                return Err(snapshot_error(
+                    "snapshot response did not match its requested ETag",
+                ));
+            }
+            if requested.is_some() || response.status() == StatusCode::PARTIAL_CONTENT {
+                validate_snapshot_range(requested.as_ref(), &response)?;
+            }
+        }
         if !self.honor_retry_after || response.status() != StatusCode::TOO_MANY_REQUESTS {
             return Ok(response);
         }
@@ -104,6 +136,52 @@ impl HttpTransport for IdentityEncodingTransport {
     }
 }
 
+fn snapshot_error(message: &str) -> Error {
+    Error::new(ErrorKind::ConditionNotMatch, message)
+}
+
+fn parse_snapshot_range(header: &HeaderValue) -> opendal::Result<GetRange> {
+    fn parse(header: &HeaderValue) -> Option<GetRange> {
+        let (start, end) = header
+            .to_str()
+            .ok()?
+            .strip_prefix("bytes=")?
+            .split_once('-')?;
+        if start.is_empty() {
+            return Some(GetRange::Suffix(end.parse().ok()?));
+        }
+        let start = start.parse().ok()?;
+        if end.is_empty() {
+            return Some(GetRange::Offset(start));
+        }
+        let end = end.parse::<u64>().ok()?.checked_add(1)?;
+        Some(GetRange::Bounded(start..end))
+    }
+    parse(header).ok_or_else(|| snapshot_error("invalid snapshot request range"))
+}
+
+fn validate_snapshot_range(
+    requested: Option<&GetRange>,
+    response: &Response<HttpBody>,
+) -> opendal::Result<()> {
+    let matches_request = || {
+        let actual = parse_content_range(response.headers()).ok()??;
+        let size = actual.size()?;
+        let range = actual.range_inclusive()?;
+        let expected = match requested {
+            Some(requested) => requested.as_range(size).ok()?,
+            None => 0..size,
+        };
+        Some(*range.start() == expected.start && range.end().checked_add(1)? == expected.end)
+    };
+    if response.status() != StatusCode::PARTIAL_CONTENT || matches_request() != Some(true) {
+        return Err(snapshot_error(
+            "snapshot response Content-Range does not match the request",
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::object_store) fn finish_opendal_store(
     operator: Operator,
     max_retries: usize,
@@ -130,14 +208,24 @@ fn finish_opendal_store_inner(
     max_retries: usize,
     honor_retry_after: bool,
 ) -> OpendalStore {
-    let operator = configure_opendal_transport(operator, honor_retry_after && max_retries > 0);
+    let honor_retry_after = honor_retry_after && max_retries > 0;
+    let snapshot_reads = configure_transport(operator.clone(), honor_retry_after, true);
+    let operator = configure_opendal_transport(operator, honor_retry_after);
     if max_retries == 0 {
-        return OpendalStore::new(operator);
+        return OpendalStore::new(operator).with_snapshot_reads(snapshot_reads);
     }
-    OpendalStore::new(with_retry_layer(operator.clone(), max_retries)).with_snapshot_reads(operator)
+    OpendalStore::new(with_retry_layer(operator, max_retries)).with_snapshot_reads(snapshot_reads)
 }
 
 pub(super) fn configure_opendal_transport(operator: Operator, honor_retry_after: bool) -> Operator {
+    configure_transport(operator, honor_retry_after, false)
+}
+
+fn configure_transport(
+    operator: Operator,
+    honor_retry_after: bool,
+    validate_snapshot: bool,
+) -> Operator {
     // OpenDAL's auto-registration process constructor can emit an ARM64 branch
     // outside the +/-128 MiB range in large dynamic libraries. Initialize the
     // registry and default transport explicitly at the operator boundary.
@@ -148,6 +236,7 @@ pub(super) fn configure_opendal_transport(operator: Operator, honor_retry_after:
         base_context.with_http_transport(HttpTransporter::new(IdentityEncodingTransport {
             inner: base_context.http_transport().clone(),
             honor_retry_after,
+            validate_snapshot,
         }));
     operator.with_context(context)
 }

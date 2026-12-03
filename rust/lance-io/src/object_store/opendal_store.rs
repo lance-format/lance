@@ -156,12 +156,21 @@ impl OSObjectStore for OpendalStore {
     ) -> object_store::Result<GetResult> {
         // OpenDAL's RetryLayer can resume a body without exposing the new
         // response's identity. Leave snapshot retries to Lance's reader.
-        let inner = if options.extensions.get::<SnapshotGet>().is_some() {
+        let snapshot = options.extensions.get::<SnapshotGet>().is_some();
+        let inner = if snapshot {
             self.snapshot_reads.as_ref().unwrap_or(&self.inner)
         } else {
             &self.inner
         };
         let mut result = inner.get_opts(location, options).await.map_err(|error| {
+            if snapshot
+                && let object_store::Error::Generic { source, .. } = &error
+                && source
+                    .downcast_ref::<opendal::Error>()
+                    .is_some_and(opendal::Error::is_temporary)
+            {
+                return error;
+            }
             maybe_mark_huggingface_rate_limit(self.marks_huggingface_rate_limit, error)
         })?;
         // The bridge can fall back to stat, passing the same conditions to both
@@ -171,6 +180,9 @@ impl OSObjectStore for OpendalStore {
             has_if_match: capability.read_with_if_match && capability.stat_with_if_match,
             has_version: capability.read_with_version && capability.stat_with_version,
         });
+        if snapshot && self.snapshot_reads.is_some() {
+            result.extensions.insert(SnapshotGet);
+        }
         Ok(result)
     }
 

@@ -29,6 +29,7 @@ use tracing::instrument;
 
 use crate::{
     object_store::DEFAULT_CLOUD_IO_PARALLELISM,
+    object_store::SnapshotGet,
     object_store::hf_throttle::is_huggingface_rate_limited,
     traits::{ByteStream, Reader, buffer_length, checked_usize, range_length},
 };
@@ -165,17 +166,18 @@ impl CloudObjectReader {
         if let Err(error) = buffer_length(&range) {
             return futures::future::ready(Err(error)).boxed();
         }
+        let mut options = GetOptions {
+            range: Some(range.clone().into()),
+            ..Default::default()
+        };
+        if let Some((etag, _)) = &self.expected_generation {
+            options.if_match = Some(etag.to_string());
+            options.extensions.insert(SnapshotGet);
+        }
         let get_request = Arc::new(GetRequest {
             object_store: self.object_store.clone(),
             path: self.path.clone(),
-            options: GetOptions {
-                range: Some(range.clone().into()),
-                if_match: self
-                    .expected_generation
-                    .as_ref()
-                    .map(|(etag, _)| etag.to_string()),
-                ..Default::default()
-            },
+            options,
         });
         let download_retry_count = self.download_retry_count;
         let expected_range = self
@@ -1198,6 +1200,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_rejects_weak_etag_from_a_resuming_client() {
+        let mut response = stream_response(0..16, vec![]).unwrap();
+        response.meta.e_tag = Some("W/\"original\"".into());
+        let store = streaming_store(vec![Ok(response)]);
+        let mut options = GetOptions::default();
+        options.extensions.insert(SnapshotGet);
+        let error = read_stream_with_meta(store, &Path::from("data.lance"), options, 1)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, object_store::Error::Precondition { .. }));
+        assert!(error.to_string().contains("weak ETag"), "{error}");
+    }
+
+    #[tokio::test]
     async fn streamed_copy_resumes_above_4gib() {
         let end = u64::MAX;
         let start = end - 4;
@@ -1320,7 +1337,7 @@ mod tests {
         });
         let store = streaming_store(vec![Ok(response)]);
         let reader = reader(store.clone(), 2).with_expected_generation("original-etag", 16);
-        let result = reader.get_range(0..4).await;
+        let result = reader.get_range_u64(0..4).await;
         assert!(matches!(
             result,
             Err(object_store::Error::Precondition { .. })

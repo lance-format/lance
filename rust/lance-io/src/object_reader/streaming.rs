@@ -113,6 +113,20 @@ pub async fn read_stream_with_meta(
 
 async fn open_download(request: GetRequest, mut retries: usize) -> Result<StreamingDownload> {
     let result = request_with_retry(&request, &mut retries).await?;
+    if request.options.extensions.get::<SnapshotGet>().is_some()
+        && result.extensions.get::<SnapshotGet>().is_none()
+        && result
+            .meta
+            .e_tag
+            .as_deref()
+            .is_some_and(|etag| !strong_etag(etag))
+    {
+        // A native client can resume internally using a weak validator.
+        return Err(object_store::Error::Precondition {
+            path: request.path.to_string(),
+            source: "cannot verify a snapshot download with a weak ETag".into(),
+        });
+    }
     let expected_range = match &request.options.range {
         Some(range) => range.as_range(result.meta.size).map_err(|error| {
             Error::invalid_input(format!(
@@ -352,6 +366,32 @@ mod tests {
         )
     }
 
+    async fn gcs_store(
+        server: &PartialBodyServer,
+        client_retries: usize,
+        retries: usize,
+    ) -> crate::object_store::ObjectStore {
+        let options = HashMap::from([
+            ("use_opendal".into(), "true".into()),
+            ("endpoint".into(), server.endpoint.clone()),
+            ("skip_signature".into(), "true".into()),
+            ("disable_config_load".into(), "true".into()),
+            ("disable_vm_metadata".into(), "true".into()),
+            ("client_max_retries".into(), client_retries.to_string()),
+            ("download_retry_count".into(), retries.to_string()),
+        ]);
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        GcsStoreProvider
+            .new_store(Url::parse("gs://test-bucket").unwrap(), &params)
+            .await
+            .unwrap()
+    }
+
     #[rstest]
     #[case::resume(1, false, false)]
     #[case::changed_object(1, true, false)]
@@ -385,28 +425,7 @@ mod tests {
             },
         ));
         let server = PartialBodyServer::start(responses, partial_response).await;
-        let options = HashMap::from([
-            ("use_opendal".into(), "true".into()),
-            ("endpoint".into(), server.endpoint.clone()),
-            ("skip_signature".into(), "true".into()),
-            ("disable_config_load".into(), "true".into()),
-            ("disable_vm_metadata".into(), "true".into()),
-            (
-                "client_max_retries".into(),
-                if snapshot { "3" } else { "0" }.into(),
-            ),
-            ("download_retry_count".into(), retry_count.to_string()),
-        ]);
-        let params = ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                options,
-            ))),
-            ..Default::default()
-        };
-        let store = GcsStoreProvider
-            .new_store(Url::parse("gs://test-bucket").unwrap(), &params)
-            .await
-            .unwrap();
+        let store = gcs_store(&server, if snapshot { 3 } else { 0 }, retry_count).await;
         let path = Path::from("data.lance");
         let mut stream = if snapshot {
             let options = GetOptions {
@@ -434,7 +453,12 @@ mod tests {
         if is_replaced {
             let error = next.unwrap_err();
             assert!(matches!(error, object_store::Error::Precondition { .. }));
-            assert!(error.to_string().contains("object changed"), "{error}");
+            let message = if snapshot {
+                "did not match its requested ETag"
+            } else {
+                "object changed"
+            };
+            assert!(error.to_string().contains(message), "{error}");
         } else if retry_count == 2 {
             let error = next.unwrap_err();
             assert!(matches!(error, object_store::Error::Generic { .. }));
@@ -460,6 +484,113 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_resume_rejects_shifted_response_range() {
+        let server = PartialBodyServer::start(
+            vec![
+                response(0..16, true, "original"),
+                response(0..12, false, "original"),
+            ],
+            0,
+        )
+        .await;
+        let store = gcs_store(&server, 3, 1).await;
+        let (_, _, mut body) = store
+            .read_snapshot_stream(&Path::from("data.lance"), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(body.next().await.unwrap().unwrap(), &DATA[..4]);
+        server.close_body.notify_one();
+        let error = body.next().await.unwrap().unwrap_err();
+        assert!(matches!(error, object_store::Error::Precondition { .. }));
+        assert!(error.to_string().contains("Content-Range"), "{error}");
+        assert!(body.next().await.is_none());
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("range: bytes=4-15\r\n"));
+    }
+
+    #[tokio::test]
+    async fn expected_generation_does_not_resume_inside_opendal() {
+        let server = PartialBodyServer::start(
+            vec![
+                response(3..13, true, "original"),
+                response(3..13, false, "replacement"),
+            ],
+            0,
+        )
+        .await;
+        let store = gcs_store(&server, 3, 1).await;
+        let reader = store
+            .open_with_expected_generation(&Path::from("data.lance"), 16, "\"original\"")
+            .await
+            .unwrap();
+        server.close_body.notify_one();
+        let error = reader.get_range_u64(3..13).await.unwrap_err();
+        assert!(matches!(error, object_store::Error::Precondition { .. }));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert!(request.contains("range: bytes=3-12\r\n"), "{request}");
+            assert!(request.contains("if-match: \"original\"\r\n"), "{request}");
+        }
+    }
+
+    #[cfg(feature = "huggingface")]
+    #[rstest]
+    #[case::temporary(0, true)]
+    #[case::above_retry_bound(301, false)]
+    #[tokio::test]
+    async fn snapshot_huggingface_respects_retry_after(
+        #[case] retry_after: u32,
+        #[case] retryable: bool,
+    ) {
+        let throttled = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let server = PartialBodyServer::start(
+            vec![throttled, response(0..16, false, "original")],
+            usize::MAX,
+        )
+        .await;
+        let options = HashMap::from([
+            ("client_max_retries".into(), "3".into()),
+            ("download_retry_count".into(), "1".into()),
+            ("download_mode".into(), "http".into()),
+        ]);
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let store = HuggingfaceStoreProvider
+            .new_store_with_test_endpoint(
+                Url::parse("hf://datasets/acme/repo").unwrap(),
+                &params,
+                &server.endpoint,
+            )
+            .await
+            .unwrap();
+        let result = store
+            .read_snapshot_stream(&Path::from("data.lance"), Default::default())
+            .await;
+        if retryable {
+            let (_, _, body) = result.unwrap();
+            assert_eq!(
+                object_store::collect_bytes(body, Some(16)).await.unwrap(),
+                DATA
+            );
+        } else {
+            let error = result.err().unwrap();
+            assert!(error.to_string().contains("exceeds"), "{error}");
+        }
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            usize::from(retryable) + 1
+        );
     }
 
     #[cfg(feature = "huggingface")]
