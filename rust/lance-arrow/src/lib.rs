@@ -172,11 +172,11 @@ impl DataTypeExt for DataType {
                 IntervalUnit::DayTime => Some(8),
                 IntervalUnit::MonthDayNano => Some(16),
             },
-            Self::FixedSizeBinary(s) => Some(*s as usize),
-            Self::FixedSizeList(dt, s) => dt
-                .data_type()
-                .byte_width_opt()
-                .map(|width| width * *s as usize),
+            Self::FixedSizeBinary(s) => usize::try_from(*s).ok(),
+            Self::FixedSizeList(dt, s) => {
+                let size = usize::try_from(*s).ok()?;
+                dt.data_type().byte_width_opt()?.checked_mul(size)
+            }
             _ => None,
         }
     }
@@ -2848,6 +2848,14 @@ mod tests {
         );
         assert_eq!(
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Utf8, true)), 5)
+                .byte_width_opt(),
+            None
+        );
+        // A negative size is not a fixed stride; it must not be cast to a huge
+        // usize width.
+        assert_eq!(DataType::FixedSizeBinary(-1).byte_width_opt(), None);
+        assert_eq!(
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int8, true)), -1)
                 .byte_width_opt(),
             None
         );
