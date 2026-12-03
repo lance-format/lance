@@ -369,7 +369,7 @@ mod tests {
 
     #[rstest]
     #[case::resident(false, None)]
-    #[case::spilled(true, None)]
+    #[case::spilled_deferred(true, None)]
     #[case::budget_exhausted(true, Some(128))]
     #[tokio::test]
     async fn clusters_chunked_page_initialization_buffers(
@@ -426,11 +426,15 @@ mod tests {
             writer = writer.with_page_metadata_spill(store.clone(), Path::from("pages.spill"));
         }
         let global = Bytes::from_static(b"user global buffer");
-        assert_eq!(writer.pending_encoded_bytes(0), 0);
-        writer
-            .write_batch(&batch.slice(0, ROWS_PER_PAGE))
-            .await
-            .unwrap();
+        let first_batch = batch.slice(0, ROWS_PER_PAGE);
+        if spill {
+            writer.write_batch_deferred(&first_batch, 1).await.unwrap();
+            assert_eq!(writer.sink.tell().await.unwrap(), 0);
+            assert_eq!(writer.pending_encoded_bytes(0), 0);
+        } else {
+            writer.write_batch(&first_batch).await.unwrap();
+        }
+        // Draining the queued page writes leaves their staged tail bytes pending.
         let global_position = writer.tell().await.unwrap();
         let pending_before_global = writer.pending_encoded_bytes(global_position);
         assert!(pending_before_global > 0);
