@@ -71,7 +71,6 @@ from .indices import IndexDescription as IndexDescription
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
 from .indices import IndexTermStatistics as IndexTermStatistics
-from .lance import PySearchFilter
 from .optimize import (
     Compaction as Compaction,
 )
@@ -1231,6 +1230,14 @@ class PyFullTextQuery:
         boosts: Optional[List[float]] = None,
         operator: str = "OR",
     ) -> PyFullTextQuery: ...
+
+class PySearchFilter:
+    @staticmethod
+    def from_full_text_query(
+        query: PyFullTextQuery, index_name: Optional[str] = None
+    ) -> PySearchFilter: ...
+    @staticmethod
+    def from_vector_search_query(query: Dict[str, Any]) -> PySearchFilter: ...
 
 class ScanStatistics:
     """Statistics about a scan operation."""

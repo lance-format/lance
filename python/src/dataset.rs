@@ -1221,78 +1221,97 @@ impl Dataset {
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         if let Some(qf) = search_filter {
+            if let Some(index_name) = qf.index_name {
+                scanner
+                    .with_fts_index_name(index_name)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            }
             scanner
                 .filter_query(qf.inner)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         if let Some(full_text_query) = full_text_query {
             let fts_query = if let Ok(full_text_query) = full_text_query.cast::<PyDict>() {
-                let mut query = full_text_query
+                if let Some(index_name) = full_text_query.get_item("index_name")?
+                    && !index_name.is_none()
+                {
+                    scanner
+                        .with_fts_index_name(index_name.extract::<String>()?)
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                }
+                let query_value = full_text_query
                     .get_item("query")?
-                    .ok_or_else(|| PyKeyError::new_err("query must be specified"))?
-                    .to_string();
-                let columns = if let Some(columns) = full_text_query.get_item("columns")? {
-                    if columns.is_none() {
-                        None
-                    } else {
-                        Some(
-                            columns
-                                .cast::<PyList>()?
-                                .iter()
-                                .map(|c| c.extract::<String>())
-                                .collect::<PyResult<Vec<String>>>()?,
-                        )
-                    }
+                    .ok_or_else(|| PyKeyError::new_err("query must be specified"))?;
+                if let Ok(query) = query_value.cast::<PyFullTextQuery>() {
+                    FullTextSearchQuery::new_query(query.borrow().inner.clone())
                 } else {
-                    None
-                };
-
-                let is_phrase = query.len() >= 2 && query.starts_with('"') && query.ends_with('"');
-                let is_multi_match = columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
-                let document_granularity = match full_text_query.get_item("document_granularity")? {
-                    Some(value) if !value.is_none() => Some(
-                        DocumentGranularity::try_from(value.extract::<String>()?.as_str())
-                            .map_err(|err| PyValueError::new_err(err.to_string()))?,
-                    ),
-                    _ => None,
-                };
-
-                if is_phrase {
-                    // Remove the surrounding quotes for phrase queries
-                    query = query[1..query.len() - 1].to_string();
-                }
-
-                let query: FtsQuery = match (is_phrase, is_multi_match) {
-                    (false, _) => {
-                        let mut query = MatchQuery::new(query);
-                        if let Some(document_granularity) = document_granularity {
-                            query = query.with_document_granularity(document_granularity);
+                    let mut query = query_value.extract::<String>()?;
+                    let columns = if let Some(columns) = full_text_query.get_item("columns")? {
+                        if columns.is_none() {
+                            None
+                        } else {
+                            Some(
+                                columns
+                                    .cast::<PyList>()?
+                                    .iter()
+                                    .map(|c| c.extract::<String>())
+                                    .collect::<PyResult<Vec<String>>>()?,
+                            )
                         }
-                        query.into()
+                    } else {
+                        None
+                    };
+
+                    let is_phrase =
+                        query.len() >= 2 && query.starts_with('"') && query.ends_with('"');
+                    let is_multi_match =
+                        columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
+                    let document_granularity =
+                        match full_text_query.get_item("document_granularity")? {
+                            Some(value) if !value.is_none() => Some(
+                                DocumentGranularity::try_from(value.extract::<String>()?.as_str())
+                                    .map_err(|err| PyValueError::new_err(err.to_string()))?,
+                            ),
+                            _ => None,
+                        };
+
+                    if is_phrase {
+                        // Remove the surrounding quotes for phrase queries
+                        query = query[1..query.len() - 1].to_string();
                     }
-                    (true, false) => {
-                        let mut query = PhraseQuery::new(query);
-                        if let Some(document_granularity) = document_granularity {
-                            query = query.with_document_granularity(document_granularity);
+
+                    let query: FtsQuery = match (is_phrase, is_multi_match) {
+                        (false, _) => {
+                            let mut query = MatchQuery::new(query);
+                            if let Some(document_granularity) = document_granularity {
+                                query = query.with_document_granularity(document_granularity);
+                            }
+                            query.into()
                         }
-                        query.into()
+                        (true, false) => {
+                            let mut query = PhraseQuery::new(query);
+                            if let Some(document_granularity) = document_granularity {
+                                query = query.with_document_granularity(document_granularity);
+                            }
+                            query.into()
+                        }
+                        (true, true) => {
+                            return Err(PyValueError::new_err(
+                                "Phrase queries cannot be used with multiple columns.",
+                            ));
+                        }
+                    };
+                    let mut query = FullTextSearchQuery::new_query(query);
+                    if let Some(cols) = columns {
+                        query = query.with_columns(&cols).map_err(|e| {
+                            PyValueError::new_err(format!(
+                                "Failed to set full text search columns: {}",
+                                e
+                            ))
+                        })?;
                     }
-                    (true, true) => {
-                        return Err(PyValueError::new_err(
-                            "Phrase queries cannot be used with multiple columns.",
-                        ));
-                    }
-                };
-                let mut query = FullTextSearchQuery::new_query(query);
-                if let Some(cols) = columns {
-                    query = query.with_columns(&cols).map_err(|e| {
-                        PyValueError::new_err(format!(
-                            "Failed to set full text search columns: {}",
-                            e
-                        ))
-                    })?;
+                    query
                 }
-                query
             } else if let Ok(query) = full_text_query.cast::<PyFullTextQuery>() {
                 let query = query.borrow();
                 FullTextSearchQuery::new_query(query.inner.clone())

@@ -60,6 +60,8 @@ struct Options {
     filter: Option<String>,
     #[serde(default)]
     with_row_id: bool,
+    /// Logical FTS index; vector selection is independent.
+    index_name: Option<String>,
 }
 
 impl Options {
@@ -182,6 +184,8 @@ impl VectorQuery {
 /// overflow and nonzero values that underflow to zero are rejected.
 /// The FTS object uses the existing full-text query syntax. Options require positive
 /// `vector_candidates`, `fts_candidates` and `limit`; `rrf_k` defaults to 60.
+/// Optional `index_name` selects one logical FTS index for the full-text branch;
+/// absent or null preserves unnamed selection. Vector selection is independent.
 /// Each row's Float64 `_relevance_score` is the sum of `1 / (rrf_k + rank)`
 /// over its appearances, with one-based ranks in each independent candidate set.
 /// Ties within the returned candidates are resolved by logical row ID.
@@ -483,6 +487,9 @@ impl TableProvider for HybridTableProvider {
         vector.disable_scoring_autoprojection().prefilter(true);
         vector.project(&[ROW_ID, "_distance"])?;
         let mut fts = self.scanner();
+        if let Some(index_name) = &self.options.index_name {
+            fts.with_fts_index_name(index_name)?;
+        }
         let query = fts.resolve_full_text_search_query(&self.fts_query).await?;
         if fts
             .fts_document_granularity(&query.query)?

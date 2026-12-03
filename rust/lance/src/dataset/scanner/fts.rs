@@ -33,7 +33,6 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use lance_arrow::SchemaExt as ArrowSchemaExt;
 use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
-use lance_index::IndexCriteria;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
@@ -54,12 +53,11 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
-use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar::fetch_index_details;
 use crate::index::scalar::inverted::{
-    fts_index_fragment_bitmap, load_segment_details, load_segments, normalize_inverted_details,
-    resolve_fts_field, resolve_query_document_granularity, validate_combined_fields_target_column,
+    load_segment_details, normalize_inverted_details, resolve_fts_field,
+    resolve_query_document_granularity, validate_combined_fields_target_column,
 };
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::fts::segments::open_fts_segments_without_coverage;
@@ -483,7 +481,7 @@ impl Scanner {
         let column = columns.into_iter().next().ok_or_else(|| {
             Error::invalid_input("fts_global_statistics query does not reference a column")
         })?;
-        let segments = load_segments(&self.dataset, &column, document_granularity)
+        let segments = self.fts_segments(&column, document_granularity)
             .await?
             .ok_or_else(|| {
                 Error::invalid_input(format!(
@@ -713,8 +711,9 @@ impl Scanner {
         document_granularity: DocumentGranularity,
         accum: &mut RoaringBitmap,
     ) -> Result<bool> {
-        let Some(fragment_bitmap) =
-            fts_index_fragment_bitmap(&self.dataset, column, document_granularity).await?
+        let Some(fragment_bitmap) = self
+            .fts_fragment_bitmap(column, document_granularity)
+            .await?
         else {
             return Ok(false);
         };
@@ -1121,7 +1120,9 @@ impl Scanner {
     ) -> Result<FullTextSearchQuery> {
         let mut resolved = query.clone();
         normalize_fts_zero_boosts(&mut resolved.query);
-        if resolved.query.is_missing_column() {
+        if let Some(index) = self.named_fts_index().await? {
+            self.bind_named_fts_query(&mut resolved.query, index)?;
+        } else if resolved.query.is_missing_column() {
             if Self::query_requests_list_element(&resolved.query) {
                 return Err(Error::invalid_input(
                     "ListElement FTS queries must explicitly specify a field path".to_string(),
@@ -1132,9 +1133,11 @@ impl Scanner {
             Self::set_missing_query_granularity(&mut resolved.query, DocumentGranularity::Row);
         }
         apply_dataset_planner_auto_fuzziness_compatibility_gate(&mut resolved.query);
-        resolved.query = self
-            .resolve_fts_query_document_granularity(resolved.query)
-            .await?;
+        if self.fts_index_name().is_none() {
+            resolved.query = self
+                .resolve_fts_query_document_granularity(resolved.query)
+                .await?;
+        }
         self.fts_document_granularity(&resolved.query)?;
         Ok(resolved)
     }
@@ -1243,14 +1246,7 @@ impl Scanner {
         let segment_groups = futures::future::try_join_all(columns.into_iter().map(|column| {
             let phrase_columns = &phrase_columns;
             async move {
-                let index = self
-                    .dataset
-                    .load_scalar_index(
-                        IndexCriteria::default()
-                            .for_column(&column)
-                            .supports_fts()
-                            .with_fts_document_granularity(document_granularity),
-                    )
+                let index = self.fts_index_metadata(&column, document_granularity)
                     .await?;
                 let Some(index) = index else {
                     return Ok(None);
@@ -1280,7 +1276,7 @@ impl Scanner {
                 let segments = match overlay_plan {
                     FtsOverlayPlan::Unchanged(Some(segments)) => segments,
                     FtsOverlayPlan::Unchanged(None) => {
-                        load_segments(&self.dataset, &column, document_granularity)
+                        self.fts_segments(&column, document_granularity)
                             .await?
                             .ok_or_else(|| {
                                 Error::invalid_input(format!(
@@ -1379,25 +1375,31 @@ impl Scanner {
                         None,
                     )
                     .await?;
-                return Ok(Some(Arc::new(HybridCompoundQueryExec::new(
+                let mut exec = HybridCompoundQueryExec::new(
                     self.dataset.clone(),
                     query.clone(),
                     params.clone(),
                     column,
                     segments,
                     plan,
-                ))));
+                );
+                if let Some(index_name) = self.fts_index_name() {
+                    exec = exec.with_index_name(index_name)?;
+                }
+                return Ok(Some(Arc::new(exec)));
             }
-            return Ok(Some(Arc::new(
-                CompoundQueryExec::new_with_segments(
-                    self.dataset.clone(),
-                    query.clone(),
-                    params.clone(),
-                    prefilter_source.clone(),
-                    segments,
-                )
-                .with_external_mask(self.external_row_mask.clone()),
-            )));
+            let mut exec = CompoundQueryExec::new_with_segments(
+                self.dataset.clone(),
+                query.clone(),
+                params.clone(),
+                prefilter_source.clone(),
+                segments,
+            )
+            .with_external_mask(self.external_row_mask.clone());
+            if let Some(index_name) = self.fts_index_name() {
+                exec = exec.with_index_name(index_name)?;
+            }
+            return Ok(Some(Arc::new(exec)));
         }
 
         let mut coverage_groups = segment_groups.iter();
@@ -1708,13 +1710,7 @@ impl Scanner {
         resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
         let output_schema = fts_schema(document_granularity);
         let index = self
-            .dataset
-            .load_scalar_index(
-                IndexCriteria::default()
-                    .for_column(&column)
-                    .supports_fts()
-                    .with_fts_document_granularity(document_granularity),
-            )
+            .fts_index_metadata(&column, document_granularity)
             .await?;
         let target_fragments: &[Fragment] = self
             .fragments
@@ -1790,7 +1786,8 @@ impl Scanner {
                 let overlay_block = stale_rows.block_mask().await?;
                 let segments = match preset_segments {
                     Some(segments) => segments,
-                    None => load_segments(&self.dataset, &column, document_granularity)
+                    None => self
+                        .fts_segments(&column, document_granularity)
                         .await?
                         .ok_or_else(|| {
                             Error::internal(format!(
@@ -1816,6 +1813,9 @@ impl Scanner {
                     segments,
                     document_granularity,
                 );
+                if let Some(index_name) = self.fts_index_name() {
+                    phrase_exec = phrase_exec.with_index_name(index_name)?;
+                }
                 if let Some(overlay_block) = overlay_block {
                     phrase_exec = phrase_exec.with_overlay_block(overlay_block);
                 }
@@ -1941,13 +1941,7 @@ impl Scanner {
         }
 
         let index = self
-            .dataset
-            .load_scalar_index(
-                IndexCriteria::default()
-                    .for_column(column)
-                    .supports_fts()
-                    .with_fts_document_granularity(DocumentGranularity::Row),
-            )
+            .fts_index_metadata(column, DocumentGranularity::Row)
             .await?;
         let (corpus_fragments, segments) = if let Some(index) = index {
             // Keep the full residual corpus, including fragments outside candidate selection.
@@ -1963,7 +1957,8 @@ impl Scanner {
             };
             let segments = match segments {
                 Some(segments) => segments,
-                None => load_segments(&self.dataset, column, DocumentGranularity::Row)
+                None => self
+                    .fts_segments(column, DocumentGranularity::Row)
                     .await?
                     .ok_or_else(|| Error::internal("FTS index has no physical segments"))?,
             };
@@ -2003,8 +1998,8 @@ impl Scanner {
             Some(segments) => {
                 let shared_scorer = Arc::new(SharedFtsScorer::new());
                 let indexed_plan: Arc<dyn ExecutionPlan> = match phrase {
-                    Some(phrase) => Arc::new(
-                        PhraseQueryExec::new_with_segments_and_document_granularity(
+                    Some(phrase) => {
+                        let mut exec = PhraseQueryExec::new_with_segments_and_document_granularity(
                             self.dataset.clone(),
                             phrase.clone(),
                             params.clone(),
@@ -2013,10 +2008,14 @@ impl Scanner {
                             DocumentGranularity::Row,
                         )
                         .with_shared_scorer(shared_scorer.clone())
-                        .with_external_mask(self.external_row_mask.clone()),
-                    ),
-                    None => Arc::new(
-                        MatchQueryExec::new_with_segments_and_document_granularity(
+                        .with_external_mask(self.external_row_mask.clone());
+                        if let Some(index_name) = self.fts_index_name() {
+                            exec = exec.with_index_name(index_name)?;
+                        }
+                        Arc::new(exec)
+                    }
+                    None => {
+                        let mut exec = MatchQueryExec::new_with_segments_and_document_granularity(
                             self.dataset.clone(),
                             match_query.clone(),
                             params.clone(),
@@ -2025,8 +2024,12 @@ impl Scanner {
                             DocumentGranularity::Row,
                         )
                         .with_shared_scorer(shared_scorer.clone())
-                        .with_external_mask(self.external_row_mask.clone()),
-                    ),
+                        .with_external_mask(self.external_row_mask.clone());
+                        if let Some(index_name) = self.fts_index_name() {
+                            exec = exec.with_index_name(index_name)?;
+                        }
+                        Arc::new(exec)
+                    }
                 };
                 (Some(indexed_plan), Some(shared_scorer))
             }
@@ -2072,13 +2075,7 @@ impl Scanner {
         let output_schema = fts_schema(document_granularity);
 
         let index = self
-            .dataset
-            .load_scalar_index(
-                IndexCriteria::default()
-                    .for_column(&column)
-                    .supports_fts()
-                    .with_fts_document_granularity(document_granularity),
-            )
+            .fts_index_metadata(&column, document_granularity)
             .await?;
 
         // Get target fragments
@@ -2211,6 +2208,9 @@ impl Scanner {
                         document_granularity,
                     ),
                 };
+                if let Some(index_name) = self.fts_index_name() {
+                    match_exec = match_exec.with_index_name(index_name)?;
+                }
                 if let Some(overlay_block) = overlay_block {
                     match_exec = match_exec.with_overlay_block(overlay_block);
                 }
@@ -2399,6 +2399,9 @@ impl Scanner {
             document_granularity,
             document_column,
         );
+        if let Some(index_name) = self.fts_index_name() {
+            flat_match_plan = flat_match_plan.with_index_name(index_name)?;
+        }
         if let Some(shared_scorer) = shared_scorer {
             flat_match_plan = flat_match_plan.with_shared_scorer(shared_scorer);
         }
@@ -2503,13 +2506,7 @@ impl Scanner {
         let mut needs_whole_corpus = false;
         for column in query.column_names() {
             let column_uncovered: RoaringBitmap = match self
-                .dataset
-                .load_scalar_index(
-                    IndexCriteria::default()
-                        .for_column(column)
-                        .supports_fts()
-                        .with_fts_document_granularity(DocumentGranularity::Row),
-                )
+                .fts_index_metadata(column, DocumentGranularity::Row)
                 .await?
             {
                 Some(index) => {
@@ -2604,7 +2601,7 @@ impl Scanner {
         // children must score against.
         let index_exec = |covered: Option<RoaringBitmap>,
                           shared_scorer: Option<Arc<SharedFtsScorer<CombinedFieldsBM25Scorer>>>|
-         -> Arc<dyn ExecutionPlan> {
+         -> Result<Arc<dyn ExecutionPlan>> {
             let mut exec = CombinedFieldsQueryExec::new(
                 self.dataset.clone(),
                 query.clone(),
@@ -2612,6 +2609,9 @@ impl Scanner {
                 prefilter_source.clone(),
             )
             .with_external_mask(self.external_row_mask.clone());
+            if let Some(index_name) = self.fts_index_name() {
+                exec = exec.with_index_name(index_name)?;
+            }
             if let Some(covered) = covered {
                 exec = exec.with_covered_fragments(covered);
             }
@@ -2621,7 +2621,7 @@ impl Scanner {
             if let Some(shared_scorer) = shared_scorer {
                 exec = exec.with_shared_scorer(shared_scorer);
             }
-            Arc::new(exec)
+            Ok(Arc::new(exec))
         };
 
         // Every target column covers every target fragment, with no overlay-stale
@@ -2629,7 +2629,7 @@ impl Scanner {
         // by score with the top-k limit applied, so no union/sort is needed, and
         // there are no fragments to restrict the prefilter to.
         if uncovered_fragments.is_empty() && stale_rows.is_empty() {
-            return Ok(index_exec(None, None));
+            return index_exec(None, None);
         }
         // `fast_search` is index-only by contract, but must still drop the
         // partially covered fragments and the stale rows so no partial or
@@ -2642,7 +2642,7 @@ impl Scanner {
                     DocumentGranularity::Row,
                 ))));
             }
-            return Ok(index_exec(Some(covered), None));
+            return index_exec(Some(covered), None);
         }
 
         // A legacy segment names no stale rows, so nothing can be folded on top of the
@@ -2697,7 +2697,7 @@ impl Scanner {
             flat_plan
         } else {
             let union = UnionExec::try_new(vec![
-                index_exec(Some(covered), shared_scorer.clone()),
+                index_exec(Some(covered), shared_scorer.clone())?,
                 flat_plan,
             ])?;
             Arc::new(RepartitionExec::try_new(
@@ -2790,6 +2790,9 @@ impl Scanner {
             stats_scope,
             emit_prefilter,
         )?;
+        if let Some(index_name) = self.fts_index_name() {
+            flat_plan = flat_plan.with_index_name(index_name)?;
+        }
         if let Some(shared_scorer) = shared_scorer {
             flat_plan = flat_plan.with_shared_scorer(shared_scorer);
         }
@@ -2821,8 +2824,7 @@ impl Scanner {
             return Ok(FtsOverlayPlan::Unchanged(None));
         }
 
-        let Some(segments) = load_segments(&self.dataset, column, document_granularity).await?
-        else {
+        let Some(segments) = self.fts_segments(column, document_granularity).await? else {
             return Ok(FtsOverlayPlan::Unchanged(None));
         };
 
@@ -2889,13 +2891,17 @@ impl Scanner {
                     input
                 };
 
-                Ok(Arc::new(FlatMatchFilterExec::new_with_resolved_field(
+                let mut exec = FlatMatchFilterExec::new_with_resolved_field(
                     input,
                     self.dataset.clone(),
                     match_query.clone(),
                     q.params(),
                     resolved,
-                )))
+                );
+                if let Some(index_name) = self.fts_index_name() {
+                    exec = exec.with_index_name(index_name)?;
+                }
+                Ok(Arc::new(exec))
             }
             _ => Err(Error::not_supported(
                 "Only Match queries are supported currently when using FTS as a post-filter",
@@ -2960,14 +2966,18 @@ impl Scanner {
                     input
                 };
 
-                Ok(Arc::new(FlatMatchQueryExec::new_with_document_granularity(
+                let mut exec = FlatMatchQueryExec::new_with_document_granularity(
                     self.dataset.clone(),
                     match_query.clone(),
                     q.params(),
                     input,
                     document_granularity,
                     document_column,
-                )))
+                );
+                if let Some(index_name) = self.fts_index_name() {
+                    exec = exec.with_index_name(index_name)?;
+                }
+                Ok(Arc::new(exec))
             }
             _ => {
                 let default_filter = ExprFilterPlan::default();

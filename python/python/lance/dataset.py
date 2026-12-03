@@ -755,7 +755,9 @@ class LanceDataset(pa.dataset.Dataset):
              filter=PhraseQuery("hello world", "col")
 
             - Dictionary is a combined filter containing both expression filter with
-             key `expr_filter` and search filter with key `search_filter`. Example:
+             key `expr_filter` and search filter with key `search_filter`. An FTS
+             search filter can also specify its logical index with `index_name`.
+             Example:
            .. code-block:: python
 
                 scanner = ds.scanner(
@@ -913,7 +915,7 @@ class LanceDataset(pa.dataset.Dataset):
             - "all_binary": read blob columns as binary / large_binary values
             - "blobs_descriptions": read blob columns as descriptions (default)
             - "all_descriptions": read all binary columns as descriptions
-        full_text_query: str or dict, optional
+        full_text_query: str, FullTextQuery or dict, optional
             query string to search for, the results will be ranked by BM25.
             e.g. "hello world", would match documents containing "hello" or "world".
             or a dictionary with the following keys:
@@ -921,8 +923,14 @@ class LanceDataset(pa.dataset.Dataset):
             - columns: list[str]
                 The columns to search,
                 currently only supports a single column in the columns list.
-            - query: str
-                The query string to search for.
+            - query: str or FullTextQuery
+                The query string or typed query to search for.
+            - index_name: str, optional
+                Select a logical FTS index. Missing or incompatible names raise
+                an error. If columns are omitted, use the named index's field.
+                Unindexed rows retain that index's analyzer during fallback.
+                Without a name, the first compatible index in snapshot metadata
+                order is selected, including indices with empty coverage.
         fast_search:  bool, default False
             If True, then vector search, full text search, and scalar-indexed
             filters will only search indexed fragments, which yields faster
@@ -1300,7 +1308,7 @@ class LanceDataset(pa.dataset.Dataset):
         fast_search: bool, optional, default False
             Only search indexed fragments for vector, full text, and scalar-indexed
             filter queries. This may skip recently appended unindexed data.
-        full_text_query: str or dict, optional
+        full_text_query: str, FullTextQuery or dict, optional
             query string to search for, the results will be ranked by BM25.
             e.g. "hello world", would match documents contains "hello" or "world".
             or a dictionary with the following keys:
@@ -1308,8 +1316,14 @@ class LanceDataset(pa.dataset.Dataset):
             - columns: list[str]
                 The columns to search,
                 currently only supports a single column in the columns list.
-            - query: str
-                The query string to search for.
+            - query: str or FullTextQuery
+                The query string or typed query to search for.
+            - index_name: str, optional
+                Select a logical FTS index. Missing or incompatible names raise
+                an error. If columns are omitted, use the named index's field.
+                Unindexed rows retain that index's analyzer during fallback.
+                Without a name, the first compatible index in snapshot metadata
+                order is selected, including indices with empty coverage.
         include_deleted_rows: bool, optional, default False
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set

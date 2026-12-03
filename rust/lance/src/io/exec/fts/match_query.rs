@@ -76,6 +76,9 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 ///         exec.prefilter_source().clone(), exec.document_granularity(),
 ///     )
 /// }.with_external_mask(exec.external_mask().cloned());
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
 /// if let Some(mask) = exec.overlay_block() {
 ///     rebuilt = rebuilt.with_overlay_block(mask.clone());
 /// }
@@ -153,6 +156,23 @@ impl DisplayAs for MatchQueryExec {
 }
 
 impl MatchQueryExec {
+    /// Pin the logical FTS index without changing the explicit segment scope.
+    ///
+    /// UUID selections are checked against this name when the stream is polled.
+    /// Pre-resolved metadata must agree with the name but remains caller-trusted.
+    /// See [`Self`] for a reconstruction example.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_index_name(index_name.into())?;
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for the existing selection rules.
+    /// Preserve it when reconstructing this node; see [`Self`].
+    pub fn index_name(&self) -> Option<&str> {
+        self.segment_selection.index_name()
+    }
+
     /// Merge the fuzzy fields from `query` into `params` so that the stored
     /// params reflect what BM25 stat collection and search will actually use.
     pub(super) fn effective_params(query: &MatchQuery, params: FtsSearchParams) -> FtsSearchParams {
@@ -205,7 +225,7 @@ impl MatchQueryExec {
             base_scorer: None,
             prepared_query: None,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::AllCommitted,
+            segment_selection: FtsSegmentSelection::all_committed(),
             overlay_block: None,
             document_granularity,
             schema,
@@ -271,7 +291,7 @@ impl MatchQueryExec {
             base_scorer: None,
             prepared_query: None,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::ExactResolved(Arc::from(segments)),
+            segment_selection: FtsSegmentSelection::exact_resolved(Arc::from(segments)),
             overlay_block: None,
             document_granularity,
             schema,

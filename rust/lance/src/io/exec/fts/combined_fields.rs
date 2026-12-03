@@ -23,7 +23,9 @@ use roaring::RoaringBitmap;
 
 use crate::Dataset;
 use crate::index::frag_reuse::resolve_query_segment_coverages;
-use crate::index::scalar::inverted::{load_segment_details, load_segment_params, load_segments};
+use crate::index::scalar::inverted::{
+    load_segment_details, load_segment_params, load_segments_with_index_name,
+};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{
     PreFilterMasks, build_prefilter_in_domain, build_prefilter_restricted_to_fragments_in_domain,
@@ -48,7 +50,7 @@ use super::segments::{
     fts_row_addr_to_row_id, fts_segments_are_address_domain, open_fts_segments,
     widen_limit_for_tie_rerank,
 };
-use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
+use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
 /// Cross-field BM25F full-text search (`combined_fields`).
 ///
@@ -72,6 +74,9 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 ///     exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
 ///     exec.prefilter_source().clone(),
 /// ).with_external_mask(exec.external_mask().cloned());
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
 /// if let Some(fragments) = exec.covered_fragments() {
 ///     rebuilt = rebuilt.with_covered_fragments(fragments.clone());
 /// }
@@ -89,6 +94,7 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 pub struct CombinedFieldsQueryExec {
     dataset: Arc<Dataset>,
     query: CombinedFieldsQuery,
+    index_name: Option<String>,
     /// Tokens `execute()` actually produced, for `analyze_plan`. One snapshot
     /// covers every target column because `validate_combined_tokenizers`
     /// requires them to share a tokenizer, so the scan tokenizes once.
@@ -114,6 +120,30 @@ pub struct CombinedFieldsQueryExec {
 }
 
 impl CombinedFieldsQueryExec {
+    /// Select one logical index for a single-field BM25F query.
+    ///
+    /// A name cannot select indices for multiple fields. See [`Self`] for a
+    /// reconstruction example that preserves this selection.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        let index_name = index_name.into();
+        validate_index_name(&index_name, None)?;
+        if self.query.column_names().len() != 1 {
+            return Err(DataFusionError::Plan(format!(
+                "FTS index_name '{index_name}' requires exactly one field, got {}",
+                self.query.column_names().len()
+            )));
+        }
+        self.index_name = Some(index_name);
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for per-field default selection.
+    /// Preserve it during reconstruction; see [`Self`].
+    pub fn index_name(&self) -> Option<&str> {
+        self.index_name.as_deref()
+    }
+
     pub fn new(
         dataset: Arc<Dataset>,
         query: CombinedFieldsQuery,
@@ -129,6 +159,7 @@ impl CombinedFieldsQueryExec {
         Self {
             dataset,
             query,
+            index_name: None,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
             prefilter_source,
@@ -261,6 +292,7 @@ impl CombinedFieldsQueryExec {
         Self {
             dataset: self.dataset.clone(),
             query: self.query.clone(),
+            index_name: self.index_name.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
             prefilter_source,
@@ -324,6 +356,12 @@ pub(super) enum CombinedFieldsIndexRequirement {
     AtLeastOneColumn,
 }
 
+/// The logical index constraint and presence requirement for a BM25F scan.
+pub(super) struct CombinedFieldsIndexSelection<'a> {
+    pub(super) requirement: CombinedFieldsIndexRequirement,
+    pub(super) index_name: Option<&'a str>,
+}
+
 /// What [`open_combined_fields_scan`] hands back to either `combined_fields` exec.
 pub(super) struct CombinedFieldsScan {
     pub(super) columns: Vec<CombinedFieldColumn>,
@@ -351,7 +389,7 @@ pub(super) async fn open_combined_fields_scan(
     dataset: &Dataset,
     query: &CombinedFieldsQuery,
     selected_fragments: Option<&RoaringBitmap>,
-    index_requirement: CombinedFieldsIndexRequirement,
+    index_selection: CombinedFieldsIndexSelection<'_>,
     stale_rows: &[Arc<RowAddrTreeMap>],
     tokenized_query: &OnceLock<TokenizedQuery>,
     metrics: &FtsIndexMetrics,
@@ -361,9 +399,13 @@ pub(super) async fn open_combined_fields_scan(
     let mut reference_tokenizer: Option<(&str, InvertedIndexParams)> = None;
 
     for (slot, (column, weight)) in query.weighted_columns().enumerate() {
-        let segments = match index_requirement {
+        let mut selection = FtsSegmentSelection::all_committed();
+        if let Some(index_name) = index_selection.index_name {
+            selection = selection.with_index_name(index_name.to_owned())?;
+        }
+        let segments = match index_selection.requirement {
             CombinedFieldsIndexRequirement::EveryColumn => Some(
-                FtsSegmentSelection::AllCommitted
+                selection
                     .resolve(
                         dataset,
                         column,
@@ -372,11 +414,14 @@ pub(super) async fn open_combined_fields_scan(
                     )
                     .await?,
             ),
-            CombinedFieldsIndexRequirement::AtLeastOneColumn => {
-                load_segments(dataset, column, DocumentGranularity::Row)
-                    .await?
-                    .map(Arc::from)
-            }
+            CombinedFieldsIndexRequirement::AtLeastOneColumn => load_segments_with_index_name(
+                dataset,
+                column,
+                DocumentGranularity::Row,
+                index_selection.index_name,
+            )
+            .await?
+            .map(Arc::from),
         };
         let (indices, omitted_segments) = match segments {
             Some(segments) => {
@@ -484,7 +529,7 @@ pub(super) async fn open_combined_fields_scan(
     );
 
     // Fields share a tokenizer (validated above), so tokenize once.
-    let (_, params) = reference_tokenizer.ok_or_else(|| match index_requirement {
+    let (_, params) = reference_tokenizer.ok_or_else(|| match index_selection.requirement {
         // Not a user error: `EveryColumn` resolution already failed for any
         // column without an index, and `CombinedFieldsQuery::try_new` rejects
         // an empty column list, so reaching this means one of those two
@@ -572,6 +617,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let query = self.query.clone();
+        let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
         let ds = self.dataset.clone();
@@ -603,7 +649,10 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 &ds,
                 &query,
                 selected_fragments,
-                CombinedFieldsIndexRequirement::EveryColumn,
+                CombinedFieldsIndexSelection {
+                    requirement: CombinedFieldsIndexRequirement::EveryColumn,
+                    index_name: index_name.as_deref(),
+                },
                 // Nothing to subtract: this side either scores against index
                 // statistics alone or against the scorer the flat sibling built,
                 // and only that sibling folds a stale row in.
@@ -822,7 +871,10 @@ mod tests {
             &dataset,
             &query,
             None,
-            CombinedFieldsIndexRequirement::EveryColumn,
+            CombinedFieldsIndexSelection {
+                requirement: CombinedFieldsIndexRequirement::EveryColumn,
+                index_name: None,
+            },
             &[],
             &OnceLock::new(),
             &metrics,
