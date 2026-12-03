@@ -1151,6 +1151,9 @@ pub struct WalReadEntry {
 ///
 /// Entries are Arrow IPC streams, so any reader decodes compressed and
 /// uncompressed entries alike; a shard may mix both across positions.
+/// Buffers that do not shrink are stored uncompressed, but are still
+/// compressed once to find out, so already-compressed payloads (for example
+/// images written inline rather than preplaced) cost CPU for no gain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalCompression {
     /// Zstandard, applied per buffer by the Arrow IPC writer.
@@ -1330,13 +1333,29 @@ impl WalAppender {
         generation: Option<u64>,
     ) -> Result<WalAppendResult> {
         validate_appender_batches(&batches)?;
-        let wal_data = Bytes::from(serialize_appender_batches(
-            &batches,
-            self.writer_epoch,
-            target,
-            generation,
-            self.compression,
-        )?);
+        let wal_data = Bytes::from(match self.compression {
+            // Serializing copies buffers; that stays on the flush task.
+            None => {
+                serialize_appender_batches(&batches, self.writer_epoch, target, generation, None)?
+            }
+            // Compressing a multi-MB entry is CPU-bound, so it runs off the
+            // async workers to avoid stalling other tasks (other shards' puts).
+            Some(compression) => {
+                let (batches, epoch, target) =
+                    (batches.clone(), self.writer_epoch, target.cloned());
+                tokio::task::spawn_blocking(move || {
+                    serialize_appender_batches(
+                        &batches,
+                        epoch,
+                        target.as_ref(),
+                        generation,
+                        Some(compression),
+                    )
+                })
+                .await
+                .map_err(|e| Error::io(format!("WAL compression task failed: {e}")))??
+            }
+        });
         let wal_bytes = wal_data.len();
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
