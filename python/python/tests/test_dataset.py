@@ -1714,6 +1714,27 @@ def test_take_index_out_of_bounds(tmp_path: Path, indices: List[int]):
         dataset.take(indices)
 
 
+@pytest.mark.parametrize(
+    "indices",
+    [
+        [0, -1],
+        [np.int64(0), np.int64(-1)],
+        np.array([2, -3]),
+        pa.array([1, -2], pa.int64()),
+        pa.chunked_array([[0], [-1]]),
+    ],
+)
+def test_take_negative_indices(tmp_path: Path, indices):
+    dataset = lance.write_dataset(pa.table({"x": range(5)}), tmp_path)
+    fragment = dataset.get_fragments()[0]
+
+    match = "indices must be non-negative integers"
+    with pytest.raises(ValueError, match=match):
+        dataset.take(indices)
+    with pytest.raises(ValueError, match=match):
+        fragment.take(indices)
+
+
 def test_take_with_columns(tmp_path: Path):
     table1 = pa.Table.from_pylist([{"a": 1, "b": 2}, {"a": 10, "b": 20}])
     base_dir = tmp_path / "test"

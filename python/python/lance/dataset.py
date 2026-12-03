@@ -105,6 +105,7 @@ from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
 from .util import (
+    _check_take_indices,
     _normalize_index_segment_ids,
     _target_partition_size_to_num_partitions,
     td_to_micros,
@@ -2067,6 +2068,7 @@ class LanceDataset(pa.dataset.Dataset):
                 raise TypeError("io_parallelism must be an integer") from err
             if io_parallelism <= 0:
                 raise ValueError("io_parallelism must be greater than 0")
+        _check_take_indices(indices)
         columns_with_transform = None
         if isinstance(columns, dict):
             columns_with_transform = list(columns.items())
