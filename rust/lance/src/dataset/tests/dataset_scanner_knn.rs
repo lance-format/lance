@@ -25,11 +25,15 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID};
-use lance_datafusion::exec::ExecutionSummaryCounts;
+use lance_datafusion::exec::{
+    ExecutionSummaryCounts, LanceExecutionOptions, collect_execution_metrics, execute_plan,
+};
+use lance_datafusion::utils::{BYTES_READ_METRIC, IOPS_METRIC, REQUESTS_METRIC};
 use lance_datagen::{ArrayGeneratorExt, BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -553,7 +557,7 @@ async fn test_cross_column_refinement_sliced_batch_query(#[values(false, true)] 
     }
 }
 
-async fn nested_vector_test_dataset(dim: u32) -> (TempStrDir, Dataset) {
+async fn nested_vector_test_dataset(dim: u32, two_levels: bool) -> (TempStrDir, Dataset) {
     let path = TempStrDir::default();
     let vec_field = ArrowField::new(
         "vec",
@@ -563,11 +567,18 @@ async fn nested_vector_test_dataset(dim: u32) -> (TempStrDir, Dataset) {
         ),
         true,
     );
-    let payload_field = ArrowField::new(
-        "payload",
-        DataType::Struct(vec![vec_field.clone()].into()),
-        true,
+    let sibling = Arc::new(ArrowField::new("sibling", DataType::Int32, false));
+    let leaves = vec![Arc::new(vec_field.clone()), sibling.clone()].into();
+    let inner = Arc::new(
+        ArrowField::new("inner", DataType::Struct(leaves), true)
+            .with_metadata(HashMap::from([("role".into(), "embedding".into())])),
     );
+    let payload_type = if two_levels {
+        DataType::Struct(vec![inner.clone()].into())
+    } else {
+        inner.data_type().clone()
+    };
+    let payload_field = ArrowField::new("payload", payload_type, true);
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("i", DataType::Int32, true),
         payload_field.clone(),
@@ -578,10 +589,20 @@ async fn nested_vector_test_dataset(dim: u32) -> (TempStrDir, Dataset) {
             let vector_values: Float32Array = (0..dim * 80).map(|v| v as f32).collect();
             let vectors =
                 FixedSizeListArray::try_new_from_values(vector_values, dim as i32).unwrap();
-            let payload = StructArray::from(vec![(
-                Arc::new(vec_field.clone()),
-                Arc::new(vectors) as ArrayRef,
-            )]);
+            let payload = StructArray::from(vec![
+                (Arc::new(vec_field.clone()), Arc::new(vectors) as ArrayRef),
+                (
+                    sibling.clone(),
+                    Arc::new(Int32Array::from_iter_values(
+                        batch_idx * 80..(batch_idx + 1) * 80,
+                    )) as ArrayRef,
+                ),
+            ]);
+            let payload = if two_levels {
+                StructArray::from(vec![(inner.clone(), Arc::new(payload) as ArrayRef)])
+            } else {
+                payload
+            };
             RecordBatch::try_new(
                 schema.clone(),
                 vec![
@@ -910,7 +931,7 @@ async fn test_batch_knn_flat_filter_keeps_non_vector_columns() {
 #[tokio::test]
 async fn test_batch_knn_flat_nested_vector_projection() {
     const VECTOR_COLUMN: &str = "payload.vec";
-    let (_tmp, dataset) = nested_vector_test_dataset(32).await;
+    let (_tmp, dataset) = nested_vector_test_dataset(32, false).await;
     let k = 2;
     let (queries, _query_values) = batch_knn_two_queries();
 
@@ -3173,11 +3194,17 @@ async fn test_knn_with_unindexed_rows_applies_distance_range_to_exact_distances(
 }
 
 #[rstest]
-#[case::rq4(RefinementIndex::Rq(4))]
-#[case::sq8(RefinementIndex::Sq)]
-#[case::hnsw_sq8(RefinementIndex::HnswSq)]
+#[case::rq4(RefinementIndex::Rq(4), true, false)]
+#[case::rq8_exact(RefinementIndex::Rq(8), true, true)]
+#[case::sq8_exact(RefinementIndex::Sq, true, true)]
+#[case::sq8(RefinementIndex::Sq, true, false)]
+#[case::hnsw_sq8(RefinementIndex::HnswSq, false, false)]
 #[tokio::test]
-async fn test_batch_knn_quantized_refinement_uses_rerank_path(#[case] index: RefinementIndex) {
+async fn test_batch_knn_quantized_refinement_matches_single(
+    #[case] index: RefinementIndex,
+    #[case] shared: bool,
+    #[case] exact_refine: bool,
+) {
     let mut test_ds = TestVectorDataset::new(LanceFileVersion::Stable, true)
         .await
         .unwrap();
@@ -3193,10 +3220,23 @@ async fn test_batch_knn_quantized_refinement_uses_rerank_path(#[case] index: Ref
         .project(&[ROW_ID])
         .unwrap();
 
+    if exact_refine {
+        scan.refine(2);
+    }
     let plan = scan.explain_plan(false).await.unwrap();
-    assert!(!plan.contains("ANNIvfBatch"), "{plan}");
+    assert_eq!(plan.contains("ANNIvfBatch"), shared, "{plan}");
+    assert_eq!(
+        plan.contains("BatchRefine"),
+        shared && exact_refine,
+        "{plan}"
+    );
     assert!(plan.contains("quantized_refine_factor=40"), "{plan}");
 
+    let uncached = {
+        let mut dataset = test_ds.dataset.clone();
+        dataset.index_cache = Arc::new(DSIndexCache(LanceCache::no_cache()));
+        dataset
+    };
     let batch = scan.try_into_batch().await.unwrap();
     assert_eq!(batch.num_rows(), queries.len() * 10);
     for i in 0..queries.len() {
@@ -3208,7 +3248,7 @@ async fn test_batch_knn_quantized_refinement_uses_rerank_path(#[case] index: Ref
         );
         let actual = arrow::compute::filter_record_batch(&batch, &mask).unwrap();
         let key = queries.value(i);
-        let mut single = test_ds.dataset.scan();
+        let mut single = uncached.scan();
         single
             .nearest("vec", key.as_ref(), 10)
             .unwrap()
@@ -3219,6 +3259,9 @@ async fn test_batch_knn_quantized_refinement_uses_rerank_path(#[case] index: Ref
         let mut exact = single.clone();
         exact.use_index(false);
         single.quantized_refine(40);
+        if exact_refine {
+            single.refine(2);
+        }
         let single = single.try_into_batch().await.unwrap();
         assert_eq!(actual[ROW_ID].as_ref(), single[ROW_ID].as_ref());
         assert_eq!(actual[DIST_COL].as_ref(), single[DIST_COL].as_ref());
@@ -3228,6 +3271,956 @@ async fn test_batch_knn_quantized_refinement_uses_rerank_path(#[case] index: Ref
             .filter(|id| expected.contains(id))
             .count();
         assert!(overlap >= 5, "recall={overlap}/10, index={index:?}");
+    }
+}
+
+#[rstest]
+#[case::rq4_cosine(RefinementIndex::Rq(4), DistanceType::Cosine, 2, false)]
+#[case::rq8_dot(RefinementIndex::Rq(8), DistanceType::Dot, 1, false)]
+#[case::sq8_cosine(RefinementIndex::Sq, DistanceType::Cosine, 7, true)]
+#[tokio::test]
+async fn test_batch_knn_quantized_refinement_bounded(
+    #[case] index: RefinementIndex,
+    #[case] metric: DistanceType,
+    #[case] factor: u32,
+    #[case] exact: bool,
+) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, true)
+        .await
+        .unwrap();
+    let dataset = &mut fixture.dataset;
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx".to_string()),
+            &index.params(metric),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset.delete("i = 1 OR i = 81").await.unwrap();
+    let (keys, _) = batch_knn_two_queries();
+    let mut scan = dataset.scan();
+    let (lower, upper) = match metric {
+        DistanceType::Cosine => (Some(0.0), Some(0.1)),
+        _ => (Some(-1e8), Some(-1.0)),
+    };
+    scan.nearest("vec", &keys, 5)
+        .unwrap()
+        .nprobes(2)
+        .distance_range(lower, upper)
+        .quantized_refine(factor)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap();
+    if exact {
+        scan.refine(2);
+    }
+    if metric == DistanceType::Dot {
+        scan.filter("i < 155").unwrap().prefilter(true);
+    }
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("ANNIvfBatch"), "{plan}");
+    let mut independent = scan.clone();
+    independent.with_fragments(dataset.fragments().to_vec());
+    let expected = independent.try_into_batch().await.unwrap();
+    assert!(expected.num_rows() > 0);
+    assert_eq!(scan.try_into_batch().await.unwrap(), expected);
+}
+
+#[rstest]
+#[case::rq_fast_then_accurate(RefinementIndex::Rq(4), None)]
+#[case::rq_bounded(RefinementIndex::Rq(8), Some(5_000_000.0))]
+#[case::sq8(RefinementIndex::Sq, None)]
+#[tokio::test]
+async fn test_batch_knn_quantized_refinement_prepares_segment_ownership_once(
+    #[case] index: RefinementIndex,
+    #[case] upper: Option<f32>,
+    #[values(false, true)] stable_ids: bool,
+) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, stable_ids)
+        .await
+        .unwrap();
+    index.build(&mut fixture.dataset).await;
+    fixture.append_data_with_range(400, 480).await.unwrap();
+    let dataset = &mut fixture.dataset;
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    dataset.delete("i = 1 OR i = 401").await.unwrap();
+    let segments = dataset.load_indices_by_name("idx").await.unwrap();
+    assert!(segments.len() > 1);
+    dataset.index_cache = Arc::new(DSIndexCache(LanceCache::no_cache()));
+
+    let (keys, values) = batch_knn_two_queries();
+    let configure = |key: &dyn Array, filter: &str| {
+        let mut scan = dataset.scan();
+        scan.nearest("vec", key, 5)
+            .unwrap()
+            .nprobes(2)
+            .quantized_refine(4)
+            .distance_range(None, upper)
+            .filter(filter)
+            .unwrap()
+            .prefilter(true)
+            .with_row_id()
+            .project(&[ROW_ID])
+            .unwrap();
+        scan
+    };
+    let scan = configure(&keys, "i % 3 != 0");
+    let analyzed = scan.analyze_plan().await.unwrap();
+    let batch = analyzed
+        .lines()
+        .find(|line| line.contains("ANNIvfBatch"))
+        .unwrap();
+    assert!(
+        batch.contains(&format!(
+            "quantized_segment_ownership_checks={}",
+            segments.len()
+        )),
+        "{analyzed}"
+    );
+    let actual = scan.try_into_batch().await.unwrap();
+    for index in 0..keys.len() {
+        let mask = BooleanArray::from_iter(
+            actual[QUERY_INDEX_COL]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .map(|&id| Some(id == index as i32)),
+        );
+        let actual = arrow::compute::filter_record_batch(&actual, &mask).unwrap();
+        let expected = configure(keys.value(index).as_ref(), "i % 3 != 0")
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert!(expected.num_rows() > 0);
+        assert_eq!(batch_row_ids(&actual), batch_row_ids(&expected));
+        let score_bits = |batch: &RecordBatch| {
+            batch[DIST_COL]
+                .as_primitive::<Float32Type>()
+                .values()
+                .iter()
+                .map(|distance| distance.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(score_bits(&actual), score_bits(&expected));
+    }
+
+    let keys_many = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..129).flat_map(|i| {
+            let start = (i % 2) * 32;
+            values[start..start + 32].iter().copied()
+        })),
+        32,
+    )
+    .unwrap();
+    let configure_exact = |key: &dyn Array, filter: &str| {
+        let mut scan = configure(key, filter);
+        scan.refine(2).project(&["vec"]).unwrap();
+        scan
+    };
+    let stats = Arc::new(Mutex::new(ExecutionSummaryCounts::default()));
+    let scan_filtered = |filter: &str| {
+        let mut scan = configure_exact(&keys_many, filter);
+        let captured = stats.clone();
+        scan.scan_stats_callback(Arc::new(move |summary| {
+            *captured.lock().unwrap() = summary.clone();
+        }));
+        scan
+    };
+
+    let scan = scan_filtered("i < 0");
+    let analyzed = scan.analyze_plan().await.unwrap();
+    let batch = analyzed
+        .lines()
+        .find(|line| line.contains("ANNIvfBatch"))
+        .unwrap();
+    assert!(
+        batch.contains(&format!("index_segments_skipped={}", segments.len())),
+        "{analyzed}"
+    );
+    let empty = scan.try_into_batch().await.unwrap();
+    assert_eq!(empty.num_rows(), 0);
+    {
+        let stats = stats.lock().unwrap();
+        assert_eq!(stats.parts_loaded, 0);
+        assert_eq!(
+            stats
+                .all_counts
+                .get("partitions_searched")
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            stats.all_counts.get("index_segments_skipped"),
+            Some(&segments.len())
+        );
+    }
+
+    let filter = "i < 400";
+    let scan = scan_filtered(filter);
+    let analyzed = scan.analyze_plan().await.unwrap();
+    let batch = analyzed
+        .lines()
+        .find(|line| line.contains("ANNIvfBatch"))
+        .unwrap();
+    assert!(batch.contains("index_segments_skipped=1"), "{analyzed}");
+    let actual = scan.try_into_batch().await.unwrap();
+    assert_eq!(actual.schema(), empty.schema());
+    assert!(empty.schema().field_with_name("vec").is_ok());
+    {
+        let stats = stats.lock().unwrap();
+        assert_eq!(stats.all_counts.get("partitions_searched"), Some(&4));
+        assert_eq!(stats.all_counts.get("index_segments_skipped"), Some(&1));
+    }
+
+    let first = configure_exact(keys.value(0).as_ref(), filter)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let second = configure_exact(keys.value(1).as_ref(), filter)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual.num_rows(), 129 * 5);
+    for (i, expected) in [&first, &second].into_iter().cycle().take(129).enumerate() {
+        let slice = actual.slice(i * 5, 5);
+        assert_eq!(
+            slice[QUERY_INDEX_COL].as_primitive::<Int32Type>().values(),
+            &[i as i32; 5]
+        );
+        for column in [ROW_ID, "vec"] {
+            assert_eq!(slice[column].as_ref(), expected[column].as_ref());
+        }
+        let actual_scores = slice[DIST_COL].as_primitive::<Float32Type>();
+        let expected_scores = expected[DIST_COL].as_primitive::<Float32Type>();
+        assert!(
+            actual_scores
+                .values()
+                .iter()
+                .zip(expected_scores.values())
+                .all(|(actual, expected)| actual.to_bits() == expected.to_bits())
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_batch_knn_quantized_refinement_routes_spread_queries(
+    #[values(false, true)] has_filter: bool,
+    #[values(false, true)] repeats_spread: bool,
+) {
+    const DIM: i32 = 32;
+    const PARTITIONS: usize = 129;
+    const ROWS_PER_PARTITION: usize = 6;
+
+    let vectors = |rows_per_partition| {
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values((0..PARTITIONS).flat_map(|partition| {
+                (0..rows_per_partition).flat_map(move |row| {
+                    std::iter::repeat_n((partition * 64 + row) as f32, DIM as usize)
+                })
+            })),
+            DIM,
+        )
+        .unwrap()
+    };
+    let centers = vectors(1);
+    let keys = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..PARTITIONS).flat_map(|partition| {
+            let partition = if repeats_spread && partition < 120 {
+                partition % 32
+            } else {
+                partition.min(120)
+            };
+            std::iter::repeat_n((partition * 64) as f32, DIM as usize)
+        })),
+        DIM,
+    )
+    .unwrap();
+    let vectors = Arc::new(vectors(ROWS_PER_PARTITION));
+    let vector_field = Arc::new(ArrowField::new("vec", vectors.data_type().clone(), true));
+    let inner = StructArray::new(vec![vector_field].into(), vec![vectors], None);
+    let inner_field = Arc::new(
+        ArrowField::new("inner", inner.data_type().clone(), true)
+            .with_metadata(HashMap::from([("role".into(), "embedding".into())])),
+    );
+    let payload = StructArray::new(vec![inner_field].into(), vec![Arc::new(inner)], None);
+    let data = RecordBatch::try_from_iter([
+        ("payload", Arc::new(payload) as ArrayRef),
+        (
+            "selected",
+            Arc::new(Int32Array::from(vec![1; PARTITIONS * ROWS_PER_PARTITION])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let path = TempStrDir::default();
+    let schema = data.schema();
+    let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(data)], schema), &path, None)
+        .await
+        .unwrap();
+    let ivf = IvfBuildParams::try_with_centroids(PARTITIONS, Arc::new(centers)).unwrap();
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        ivf,
+        RQBuildParams::with_rotation_type(4, RQRotationType::Fast),
+    );
+    dataset
+        .create_index(
+            &["payload.inner.vec"],
+            IndexType::Vector,
+            None,
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    if has_filter {
+        dataset
+            .create_index(
+                &["selected"],
+                IndexType::Bitmap,
+                Some("routing_bitmap".into()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    let configure = |dataset: &Dataset, keys: &dyn Array, has_filter: bool| {
+        let mut scan = dataset.scan();
+        // Force multiple chunks without requiring large partitions.
+        scan.nearest("payload.inner.vec", keys, 200)
+            .unwrap()
+            .nprobes(1)
+            .quantized_refine(16)
+            .refine(1)
+            .with_row_id()
+            .project(&["payload"])
+            .unwrap();
+        if has_filter {
+            scan.filter("selected = 1").unwrap().prefilter(true);
+        }
+        scan
+    };
+    let dataset = Dataset::open(&path).await.unwrap();
+    let stats = Arc::new(Mutex::new(ExecutionSummaryCounts::default()));
+    let mut scan = configure(&dataset, &keys, has_filter);
+    let captured = stats.clone();
+    scan.scan_stats_callback(Arc::new(move |summary| {
+        *captured.lock().unwrap() = summary.clone()
+    }));
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("exact_routes=shared,independent"), "{plan}");
+    fn refinement_io(node: &dyn ExecutionPlan) -> Option<[usize; 3]> {
+        if node.name() == "BatchRefineExec" {
+            let metrics = node.metrics().unwrap();
+            return Some(
+                [IOPS_METRIC, REQUESTS_METRIC, BYTES_READ_METRIC]
+                    .map(|name| metrics.sum_by_name(name).unwrap().as_usize()),
+            );
+        }
+        node.children()
+            .into_iter()
+            .find_map(|child| refinement_io(child.as_ref()))
+    }
+    let execute_with_accounting = async |scan: &Scanner| {
+        let plan = scan.create_plan().await.unwrap();
+        let stream = execute_plan(plan.clone(), scan.execution_options()).unwrap();
+        let schema = stream.schema();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        let exact = refinement_io(plan.as_ref()).unwrap();
+        assert!(exact.iter().all(|total| *total > 0));
+        let mut ann = ExecutionSummaryCounts::default();
+        collect_execution_metrics(find_ann_ivf_batch_exec(plan.as_ref()).unwrap(), &mut ann);
+        let reported = stats.lock().unwrap();
+        assert_eq!(
+            [reported.iops, reported.requests, reported.bytes_read],
+            [
+                ann.iops + exact[0],
+                ann.requests + exact[1],
+                ann.bytes_read + exact[2]
+            ]
+        );
+        (concat_batches(&schema, &batches).unwrap(), ann)
+    };
+    let (result, cold_ann) = execute_with_accounting(&scan).await;
+    assert!(cold_ann.iops > 0);
+    assert_eq!(result.num_rows(), PARTITIONS * ROWS_PER_PARTITION);
+    let cold = stats.lock().unwrap().clone();
+    let count =
+        |stats: &ExecutionSummaryCounts, name| stats.all_counts.get(name).copied().unwrap_or(0);
+    let has_parallel_workers = get_num_compute_intensive_cpus() > 1;
+    assert_eq!(
+        count(&cold, "quantized_independent_chunks") > 0,
+        has_parallel_workers
+    );
+    assert!(count(&cold, "quantized_shared_chunks") > 0);
+    assert_eq!(
+        count(&cold, "refine_row_stream_takes") > 0,
+        has_parallel_workers
+    );
+    assert_eq!(
+        count(&cold, "quantized_cached_spread_chunks") > 0,
+        has_parallel_workers && repeats_spread
+    );
+    assert_eq!(
+        count(&cold, "quantized_prefilter_preparations"),
+        usize::from(has_filter)
+    );
+
+    let (fully_warm, warm_ann) = execute_with_accounting(&scan).await;
+    assert_eq!(
+        [warm_ann.iops, warm_ann.requests, warm_ann.bytes_read],
+        [0; 3]
+    );
+    assert_eq!(fully_warm, result);
+    let warm = stats.lock().unwrap().clone();
+    assert_eq!(
+        count(&warm, "quantized_independent_chunks") > 0,
+        has_parallel_workers
+    );
+    assert_eq!(
+        count(&warm, "refine_row_stream_takes") > 0,
+        has_parallel_workers
+    );
+    assert!(count(&warm, "quantized_shared_chunks") > 0);
+    assert_eq!(
+        count(&warm, "refine_shared_winner_gathers"),
+        count(&warm, "quantized_shared_chunks")
+    );
+    assert_eq!(warm.parts_loaded, 0);
+    assert_eq!(
+        count(&warm, "quantized_prefilter_preparations"),
+        usize::from(has_filter)
+    );
+
+    if !repeats_spread && has_parallel_workers {
+        let plan = scan.create_plan().await.unwrap();
+        let mut stream = execute_plan(plan.clone(), scan.execution_options()).unwrap();
+        let first = stream.try_next().await.unwrap().unwrap();
+        assert!(first.num_rows() < fully_warm.num_rows());
+        assert_eq!(first, fully_warm.slice(0, first.num_rows()));
+        drop(stream);
+        let mut cancelled = ExecutionSummaryCounts::default();
+        collect_execution_metrics(
+            find_ann_ivf_batch_exec(plan.as_ref()).unwrap(),
+            &mut cancelled,
+        );
+        assert_eq!(count(&cancelled, "quantized_independent_chunks"), 1);
+        assert_eq!(count(&cancelled, "quantized_shared_chunks"), 0);
+    }
+
+    let partially_warm = Dataset::open(&path).await.unwrap();
+    let mut primer = configure(&partially_warm, &keys.slice(0, 1), false);
+    let captured = stats.clone();
+    primer.scan_stats_callback(Arc::new(move |summary| {
+        *captured.lock().unwrap() = summary.clone();
+    }));
+    primer.try_into_batch().await.unwrap();
+    assert_eq!(stats.lock().unwrap().parts_loaded, 1);
+    let mut scan = configure(&partially_warm, &keys, has_filter);
+    let captured = stats.clone();
+    scan.scan_stats_callback(Arc::new(move |summary| {
+        *captured.lock().unwrap() = summary.clone()
+    }));
+    assert_eq!(scan.try_into_batch().await.unwrap(), result);
+    let partial = stats.lock().unwrap().clone();
+    assert!(partial.parts_loaded < cold.parts_loaded);
+    if has_parallel_workers {
+        assert_eq!(
+            count(&partial, "quantized_probe_cache_misses") + 1,
+            count(&cold, "quantized_probe_cache_misses")
+        );
+    }
+    assert_eq!(
+        count(&partial, "quantized_independent_chunks"),
+        count(&cold, "quantized_independent_chunks")
+    );
+    let mut independent = configure(&partially_warm, &keys, has_filter);
+    independent.query_parallelism(1);
+    assert_eq!(independent.try_into_batch().await.unwrap(), result);
+
+    let mut scan = configure(&dataset, &keys, has_filter);
+    let captured = stats.clone();
+    scan.scan_stats_callback(Arc::new(move |summary| {
+        *captured.lock().unwrap() = summary.clone();
+    }));
+    let stream = scan
+        .try_into_dfstream(LanceExecutionOptions {
+            target_partition: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(concat_batches(&result.schema(), &batches).unwrap(), result);
+    assert_eq!(
+        count(&stats.lock().unwrap(), "quantized_independent_chunks"),
+        0
+    );
+
+    if !repeats_spread {
+        let overlap = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.0; PARTITIONS * DIM as usize]),
+            DIM,
+        )
+        .unwrap();
+        let mut scan = configure(&dataset, &overlap, has_filter);
+        let captured = stats.clone();
+        scan.scan_stats_callback(Arc::new(move |summary| {
+            *captured.lock().unwrap() = summary.clone();
+        }));
+        let (actual, overlap_ann) = execute_with_accounting(&scan).await;
+        assert_eq!(overlap_ann.iops, 0);
+        let warm_overlap = stats.lock().unwrap().clone();
+        assert_eq!(warm_overlap.parts_loaded, 0);
+        assert_eq!(count(&warm_overlap, "quantized_independent_chunks"), 0);
+        let shared = count(&warm_overlap, "quantized_shared_chunks");
+        assert!(shared > 0);
+        assert_eq!(count(&warm_overlap, "refine_shared_winner_gathers"), shared);
+        assert_eq!(actual.num_rows(), PARTITIONS * ROWS_PER_PARTITION);
+        let expected = result.slice(0, ROWS_PER_PARTITION);
+        for query in 0..PARTITIONS {
+            let rows = actual.slice(query * ROWS_PER_PARTITION, ROWS_PER_PARTITION);
+            assert_eq!(
+                rows[QUERY_INDEX_COL].as_primitive::<Int32Type>().values(),
+                &[query as i32; ROWS_PER_PARTITION]
+            );
+            for name in [ROW_ID, DIST_COL, "payload"] {
+                assert_eq!(
+                    rows[name].as_ref(),
+                    expected[name].as_ref(),
+                    "query {query}, column {name}"
+                );
+            }
+        }
+    }
+
+    if !has_filter {
+        let cancelled = Dataset::open(&path).await.unwrap();
+        let mut stream = configure(&cancelled, &keys, false)
+            .try_into_stream()
+            .await
+            .unwrap();
+        let first = stream.try_next().await.unwrap().unwrap();
+        assert!(first.num_rows() < result.num_rows());
+        drop(stream);
+
+        let mut tail = configure(&cancelled, &keys.slice(120, 1), false);
+        let captured = stats.clone();
+        tail.scan_stats_callback(Arc::new(move |summary| {
+            *captured.lock().unwrap() = summary.clone();
+        }));
+        assert_eq!(
+            tail.try_into_batch().await.unwrap().num_rows(),
+            ROWS_PER_PARTITION
+        );
+        assert_eq!(stats.lock().unwrap().parts_loaded, 1);
+    }
+
+    if has_filter {
+        let broken = Dataset::open(&path).await.unwrap();
+        let indices = broken.load_indices_by_name("routing_bitmap").await.unwrap();
+        assert_eq!(indices.len(), 1);
+        broken
+            .table_state
+            .object_store
+            .delete(
+                &broken
+                    .indices_dir()
+                    .join(indices[0].uuid.to_string())
+                    .join(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME),
+            )
+            .await
+            .unwrap();
+        let scan = configure(&broken, &keys, true);
+        assert!(
+            scan.explain_plan(false)
+                .await
+                .unwrap()
+                .contains("ScalarIndexQuery")
+        );
+        let error = scan.try_into_batch().await.unwrap_err();
+        assert!(error.to_string().contains("bitmap"), "{error}");
+    }
+}
+
+#[rstest]
+#[case::automatic(0)]
+#[case::sequential(1)]
+#[case::explicit_width(2)]
+#[case::all_cores(-1)]
+#[tokio::test]
+async fn test_batch_knn_quantized_refinement_query_parallelism(
+    #[case] parallelism: i32,
+    #[values(1, 2)] query_count: usize,
+) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, true)
+        .await
+        .unwrap();
+    RefinementIndex::Sq.build(&mut fixture.dataset).await;
+    let dataset = &fixture.dataset;
+    let (keys, _) = batch_knn_two_queries();
+    let keys = keys.slice(0, query_count);
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &keys, 5)
+        .unwrap()
+        .nprobes(2)
+        .quantized_refine(2)
+        .query_parallelism(parallelism)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert_eq!(plan.contains("ANNIvfBatch"), parallelism == 0, "{plan}");
+    let mut independent = scan.clone();
+    independent.with_fragments(dataset.fragments().to_vec());
+    let expected = independent.try_into_batch().await.unwrap();
+    assert_eq!(expected.num_rows(), query_count * 5);
+    assert_eq!(scan.try_into_batch().await.unwrap(), expected);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_batch_knn_quantized_refinement_mixes_hits_and_misses() {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    RefinementIndex::Rq(4).build(&mut fixture.dataset).await;
+    let dataset = &fixture.dataset;
+    let (keys, _) = batch_knn_two_queries();
+    let configure = |key: &dyn Array| {
+        let mut scan = dataset.scan();
+        scan.nearest("vec", key, 5)
+            .unwrap()
+            .nprobes(2)
+            .quantized_refine(2)
+            .with_row_id()
+            .project(&[ROW_ID])
+            .unwrap();
+        scan
+    };
+    configure(keys.value(0).as_ref())
+        .try_into_batch()
+        .await
+        .unwrap();
+    let before = refinement_cache_activity(dataset).await;
+    let scan = configure(&keys);
+    let first = scan.try_into_batch().await.unwrap();
+    let mixed = refinement_cache_activity(dataset).await;
+    assert_eq!(mixed.hits - before.hits, 2);
+    assert_eq!(mixed.misses - before.misses, 2);
+    assert_eq!(scan.try_into_batch().await.unwrap(), first);
+    let warm = refinement_cache_activity(dataset).await;
+    assert_eq!(warm.hits - mixed.hits, 4);
+    assert_eq!(warm.misses, mixed.misses);
+
+    dataset.index_cache.clear().await;
+    let cold = refinement_cache_activity(dataset).await;
+    assert_eq!(scan.try_into_batch().await.unwrap(), first);
+    assert_eq!(
+        refinement_cache_activity(dataset).await.misses - cold.misses,
+        4
+    );
+}
+
+#[rstest]
+#[case::adaptive(false, false)]
+#[case::partial(true, false)]
+#[case::fast_partial(true, true)]
+#[tokio::test]
+async fn test_batch_knn_quantized_refinement_fallback(
+    #[case] partial: bool,
+    #[case] fast_search: bool,
+) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, true)
+        .await
+        .unwrap();
+    RefinementIndex::Sq.build(&mut fixture.dataset).await;
+    if partial {
+        fixture.append_new_data().await.unwrap();
+    }
+    let (keys, _) = batch_knn_two_queries();
+    let mut scan = fixture.dataset.scan();
+    scan.nearest("vec", &keys, 5).unwrap().quantized_refine(2);
+    if partial {
+        scan.nprobes(2);
+    }
+    if fast_search {
+        scan.fast_search();
+    }
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("ANNIvfBatch"), "{plan}");
+    assert!(plan.contains("quantized_refine_factor=2"), "{plan}");
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 10);
+}
+
+#[tokio::test]
+async fn test_batch_knn_quantized_refinement_shares_partition_reads() {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, true)
+        .await
+        .unwrap();
+    RefinementIndex::Sq.build(&mut fixture.dataset).await;
+    fixture.dataset.index_cache = Arc::new(DSIndexCache(LanceCache::no_cache()));
+
+    let keys = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..32).chain(2400..2432).map(|value| value as f32)),
+        32,
+    )
+    .unwrap();
+    let mut scan = fixture.dataset.scan();
+    scan.nearest("vec", &keys, 4)
+        .unwrap()
+        .nprobes(2)
+        .quantized_refine(3)
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap();
+    let stats = Arc::new(Mutex::new(ExecutionSummaryCounts::default()));
+    let captured = stats.clone();
+    scan.scan_stats_callback(Arc::new(move |summary| {
+        *captured.lock().unwrap() = summary.clone();
+    }));
+    let mut independent = scan.clone();
+    independent.with_fragments(fixture.dataset.fragments().to_vec());
+    let expected = independent.try_into_batch().await.unwrap();
+    let independent_loads = stats.lock().unwrap().parts_loaded;
+    assert_eq!(independent_loads, 4);
+    let ids = batch_row_ids(&expected);
+    assert!(ids[..4].iter().all(|id| !ids[4..].contains(id)));
+
+    // There are no original vectors available on the shared, cold path.
+    for fragment in fixture.dataset.fragments().iter() {
+        for file in &fragment.files {
+            fixture
+                .dataset
+                .table_state
+                .object_store
+                .delete(&fixture.dataset.data_dir().join(file.path.as_str()))
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(scan.try_into_batch().await.unwrap(), expected);
+    assert_eq!(stats.lock().unwrap().parts_loaded, 2);
+}
+
+#[rstest]
+#[case::vector_only(false, Some(&["vec"][..]), false)]
+#[case::default_projection(false, None, false)]
+#[case::nested_and_sibling(true, Some(&["payload"][..]), false)]
+#[case::empty(false, Some(&["vec"][..]), true)]
+#[tokio::test]
+async fn test_batch_knn_quantized_refinement_retains_projected_vectors(
+    #[case] nested: bool,
+    #[case] projection: Option<&[&str]>,
+    #[case] empty: bool,
+) {
+    let (_directory, mut dataset, column) = if nested {
+        let (directory, dataset) = nested_vector_test_dataset(32, true).await;
+        (directory, dataset, "payload.inner.vec")
+    } else {
+        let fixture = TestVectorDataset::new(LanceFileVersion::Stable, true)
+            .await
+            .unwrap();
+        (fixture.tmp_dir, fixture.dataset, "vec")
+    };
+    dataset
+        .create_index(
+            &[column],
+            IndexType::Vector,
+            Some("idx".to_string()),
+            &RefinementIndex::Sq.params(DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let (keys, _) = batch_knn_two_queries();
+    let mut coarse = dataset.scan();
+    coarse
+        .nearest(column, &keys, 6)
+        .unwrap()
+        .nprobes(2)
+        .quantized_refine(2)
+        .distance_range(None, empty.then_some(-1.0))
+        .with_row_id()
+        .project(&[ROW_ID])
+        .unwrap();
+    let candidates = coarse.try_into_batch().await.unwrap();
+    let unique = batch_row_ids(&candidates)
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .len();
+
+    let mut scan = dataset.scan();
+    scan.nearest(column, &keys, 3)
+        .unwrap()
+        .nprobes(2)
+        .quantized_refine(2)
+        .refine(2)
+        .distance_range(None, empty.then_some(-1.0))
+        .with_row_id();
+    if let Some(projection) = projection {
+        scan.project(projection).unwrap();
+    }
+    let analyzed = scan.analyze_plan().await.unwrap();
+    let refine = analyzed
+        .lines()
+        .find(|line| line.contains("BatchRefine:"))
+        .unwrap();
+    assert!(
+        refine.contains(&format!("refine_vectors_read={unique}")),
+        "{analyzed}"
+    );
+    assert!(
+        refine.contains(&format!("refine_read_batches={}", usize::from(unique != 0))),
+        "{analyzed}"
+    );
+    let takes = analyzed
+        .lines()
+        .filter(|line| line.contains("source=stream") || line.contains("Take:"))
+        .collect::<Vec<_>>();
+    if nested {
+        assert_eq!(takes.len(), 1, "{analyzed}");
+        assert!(
+            takes[0].contains("projection=[payload.inner.sibling], source=stream(_rowid)"),
+            "{analyzed}"
+        );
+    } else if projection.is_some() {
+        assert!(takes.is_empty(), "{analyzed}");
+    }
+    let mut independent = scan.clone();
+    independent.query_parallelism(1);
+    let expected = independent.try_into_batch().await.unwrap();
+    let actual = scan.try_into_batch().await.unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.num_rows(), if empty { 0 } else { 6 });
+    if nested {
+        assert_eq!(
+            actual.schema().field_with_name("payload").unwrap(),
+            &ArrowField::from(dataset.schema().field("payload").unwrap())
+        );
+        let payload = actual["payload"].as_struct();
+        let inner = payload.column_by_name("inner").unwrap().as_struct();
+        assert_eq!(payload.fields()[0].metadata()["role"], "embedding");
+        let vectors = inner.column_by_name("vec").unwrap().as_fixed_size_list();
+        let siblings = inner
+            .column_by_name("sibling")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let query_indices = actual[QUERY_INDEX_COL].as_primitive::<Int32Type>();
+        let distances = actual[DIST_COL].as_primitive::<Float32Type>();
+        let row_ids = actual[ROW_ID].as_primitive::<UInt64Type>();
+        for row in 0..actual.num_rows() {
+            let sibling = siblings.value(row);
+            assert_eq!(sibling as u64, row_ids.value(row));
+            let vector = vectors.value(row);
+            let vector = vector.as_primitive::<Float32Type>();
+            let start = (sibling % 80) * 32;
+            assert!(
+                vector
+                    .values()
+                    .iter()
+                    .copied()
+                    .eq((start..start + 32).map(|v| v as f32))
+            );
+            let key = keys.value(query_indices.value(row) as usize);
+            let key = key.as_primitive::<Float32Type>();
+            let distance: f32 = key
+                .values()
+                .iter()
+                .zip(vector.values())
+                .map(|(q, v)| (q - v).powi(2))
+                .sum();
+            assert_eq!(distances.value(row), distance);
+        }
+    }
+}
+
+#[rstest]
+#[case::quantized(false)]
+#[case::exact(true)]
+#[tokio::test]
+async fn test_batch_knn_quantized_refinement_streams_query_chunks(
+    #[case] exact: bool,
+    #[values(false, true)] has_spread_probes: bool,
+) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, true)
+        .await
+        .unwrap();
+    RefinementIndex::Sq.build(&mut fixture.dataset).await;
+    let query_vectors = [0..32, 2400..2432, 32..64];
+    let query_indices = (0..128)
+        .map(|index| usize::from(has_spread_probes) * (index % 2))
+        .chain([2])
+        .collect::<Vec<_>>();
+    let keys = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values(
+            query_indices
+                .iter()
+                .flat_map(|&index| query_vectors[index].clone().map(|value| value as f32)),
+        ),
+        32,
+    )
+    .unwrap();
+    let dataset = &fixture.dataset;
+    let configure = |key: &dyn Array| {
+        let mut scan = dataset.scan();
+        scan.nearest("vec", key, 3)
+            .unwrap()
+            .nprobes(1)
+            .quantized_refine(1)
+            .with_row_id()
+            .project(&[ROW_ID])
+            .unwrap();
+        if exact {
+            scan.refine(2);
+        }
+        scan
+    };
+    let scan = configure(&keys);
+    let before = refinement_cache_activity(dataset).await;
+    let mut stream = scan.try_into_stream().await.unwrap();
+    let first = stream.try_next().await.unwrap().unwrap();
+    assert_eq!(first.num_rows(), 128 * 3);
+    drop(stream);
+    // Dropping the stream after one chunk must leave the later query unscored.
+    assert_eq!(
+        refinement_cache_activity(dataset).await.misses - before.misses,
+        1 + u64::from(has_spread_probes)
+    );
+
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 129 * 3);
+    let mut independent = Vec::with_capacity(query_vectors.len());
+    for vector in query_vectors {
+        let key = Float32Array::from_iter_values(vector.map(|value| value as f32));
+        independent.push(configure(&key).try_into_batch().await.unwrap());
+    }
+    for (row, index) in query_indices.into_iter().enumerate() {
+        let actual = batch.slice(row * 3, 3);
+        assert_eq!(
+            actual[QUERY_INDEX_COL].as_primitive::<Int32Type>().values(),
+            &[row as i32; 3]
+        );
+        let expected = &independent[index];
+        assert_eq!(actual[ROW_ID].as_ref(), expected[ROW_ID].as_ref());
+        let actual_scores = actual[DIST_COL].as_primitive::<Float32Type>();
+        let expected_scores = expected[DIST_COL].as_primitive::<Float32Type>();
+        assert!(
+            actual_scores
+                .values()
+                .iter()
+                .zip(expected_scores.values())
+                .all(|(actual, expected)| actual.to_bits() == expected.to_bits())
+        );
     }
 }
 

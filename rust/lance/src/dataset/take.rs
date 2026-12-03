@@ -295,6 +295,7 @@ async fn execute_take(
         })
         .transpose()?;
     let table = dataset.table_view().to_table();
+    let io_stats = io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>);
     match projection {
         ProjectionRequest::Schema(schema) => {
             let projection = TakeProjection::try_new(Arc::new(table.clone()), &schema)?;
@@ -306,7 +307,7 @@ async fn execute_take(
                         io_parallelism,
                         ..Default::default()
                     },
-                    io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>),
+                    io_stats,
                 )
                 .await
         }
@@ -332,7 +333,7 @@ async fn take_expressions(
     selection: TakeSelection<'_>,
     mut projection: Arc<ProjectionPlan>,
     options: TakeOptions,
-    io_stats: Option<Arc<TakeIoStats>>,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> Result<RecordBatch> {
     let batch = table
         .take_physical_with_io_stats(
@@ -340,7 +341,7 @@ async fn take_expressions(
             &projection.physical_projection,
             projection.must_add_row_offset,
             options,
-            io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>),
+            io_stats,
         )
         .await?;
     let Some(batch) = batch else {
@@ -580,6 +581,13 @@ impl TakeBuilder {
 
     /// Execute the take operation and return a single batch
     pub async fn execute(self) -> Result<RecordBatch> {
+        self.execute_with_io_stats(None).await
+    }
+
+    pub(crate) async fn execute_with_io_stats(
+        self,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<RecordBatch> {
         let strict = self.missing_row_policy == MissingRowPolicy::Error;
         if strict && self.ignore_deletions {
             return Err(Error::invalid_input(
@@ -643,11 +651,11 @@ impl TakeBuilder {
         let batch = match self.output {
             TakeOutput::Schema(projection) => {
                 table
-                    .take_with_options(selection, &projection, options)
+                    .take_with_options_with_io_stats(selection, &projection, options, io_stats)
                     .await?
             }
             TakeOutput::Expressions(projection) => {
-                take_expressions(&table, selection, projection, options, None).await?
+                take_expressions(&table, selection, projection, options, io_stats).await?
             }
         };
         // A physical-address take omits deleted rows without naming them.

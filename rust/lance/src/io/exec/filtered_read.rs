@@ -56,6 +56,7 @@ use lance_arrow::{DataTypeExt, RecordBatchExt};
 use lance_core::datatypes::{Field, OnMissing, Schema as LanceSchema, format_field_path_minimal};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::futures::FinallyStreamExt;
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID, ROW_ID_FIELD,
@@ -328,6 +329,7 @@ pub struct FilteredReadGlobalMetrics {
     ranges_scanned: Count,
     rows_scanned: Count,
     io_metrics: IoMetrics,
+    scoped_io_stats: Option<Arc<dyn IoStatsRecorder>>,
 }
 
 impl FilteredReadGlobalMetrics {
@@ -337,6 +339,7 @@ impl FilteredReadGlobalMetrics {
             ranges_scanned: metrics.new_count(RANGES_SCANNED_METRIC, 0),
             rows_scanned: metrics.new_count(ROWS_SCANNED_METRIC, 0),
             io_metrics: IoMetrics::new(metrics, 0),
+            scoped_io_stats: None,
         }
     }
 }
@@ -2020,6 +2023,7 @@ fn projected_column_names(projection: &Projection) -> Vec<String> {
 /// Options for a filtered read.
 #[derive(Debug, Clone)]
 pub struct FilteredReadOptions {
+    scoped_io_stats: Option<Arc<dyn IoStatsRecorder>>,
     /// A terminal ranked page may attach columns in storage or completion order.
     pub(crate) unordered_row_stream: bool,
     /// Upper bound on already selected, reorderable search hits, when known.
@@ -2129,6 +2133,7 @@ impl FilteredReadOptions {
 
     pub fn new(projection: Projection) -> Self {
         Self {
+            scoped_io_stats: None,
             unordered_row_stream: false,
             selected_page_rows: None,
             #[cfg(test)]
@@ -2156,6 +2161,12 @@ impl FilteredReadOptions {
                 get_num_compute_intensive_cpus(),
             ),
         }
+    }
+
+    /// Attribute row-stream file reads to the enclosing operation.
+    pub(crate) fn with_row_stream_io_stats(mut self, io_stats: Arc<dyn IoStatsRecorder>) -> Self {
+        self.scoped_io_stats = Some(io_stats);
+        self
     }
 
     fn with_fragment_id_schema(&self, schema: SchemaRef) -> SchemaRef {
@@ -3462,6 +3473,8 @@ impl RowStreamRead {
         let base_schedulers =
             FilteredReadStream::make_base_schedulers(&dataset, &source.read_options);
         let dataset_budget = dataset.session.read_budget().cloned();
+        let mut global_metrics = FilteredReadGlobalMetrics::new(metrics);
+        global_metrics.scoped_io_stats = source.read_options.scoped_io_stats.clone();
         Self {
             dataset,
             source,
@@ -3471,7 +3484,7 @@ impl RowStreamRead {
             base_schedulers,
             materialization_context,
             stable_row_id_fragments: OnceCell::new(),
-            global_metrics: Arc::new(FilteredReadGlobalMetrics::new(metrics)),
+            global_metrics: Arc::new(global_metrics),
             baseline_metrics: BaselineMetrics::new(metrics, partition),
             // `collect_all` gathers each batch's whole read before returning it.
             scan_budget: dataset_budget.map(|budget| {

@@ -37,7 +37,7 @@ use futures::stream::FuturesUnordered;
 use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryOwner, CacheEntryReader, CacheEntryWriter, CacheKey,
-    CacheKeySchema, CacheLoadOrigin, KeyBuilder, LanceCache, WeakLanceCache,
+    CacheKeySchema, CacheLoadOrigin, CacheTier, KeyBuilder, LanceCache, WeakLanceCache,
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::request_planner::{RequestPlanner, RequestPlannerConfig};
@@ -3647,83 +3647,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         pre_filter: Arc<dyn PreFilter>,
         metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
-        let (part_entry, pre_filter) = {
-            // Match split preparation without counting CPU queueing or search.
-            let _prepare_timer = IndexTimer::new(metrics, IndexTiming::PartitionPrepare);
-            let part_entry = self.load_query_partition(partition_id, metrics).await?;
-            {
-                let _wait_timer = IndexTimer::new(metrics, IndexTiming::PrefilterWait);
-                pre_filter.wait_for_ready().await?;
-            }
-            let pre_filter = Self::prefilter_for_partition(
-                &self.index_cache,
-                partition_id,
-                &part_entry,
-                pre_filter,
-            )
-            .await?;
-            (part_entry, pre_filter)
-        };
-        if pre_filter.selects_nothing() {
-            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
-        }
-
-        let partition_centroid = self.ivf.centroid(partition_id);
-        let rq_search_cache = self.rq_search_cache.clone();
-        let raw_query_context = self.prepare_rq_raw_query_context(&query.key)?;
-        let query = Self::preprocess_partition_query(
-            self.use_query_residual,
-            self.use_residual_scratch,
+        self.search_loaded_partition(
             partition_id,
-            partition_centroid.as_ref(),
             query,
-        )?;
-        let scratch_pool = self.scratch_pool.clone();
-        let use_query_residual = self.use_query_residual;
-        let use_residual_scratch = self.use_residual_scratch;
-        let queued = Instant::now();
-        let reservation = partition_memory();
-        let (batch, local_metrics) = spawn_cpu(move || {
-            let _reservation = reservation;
-            let part_entry = part_entry;
-            let local_metrics = LocalMetricsCollector::default();
-            local_metrics.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
-            let search_timer = IndexTimer::new(&local_metrics, IndexTiming::Search);
-            let param = part_entry
-                .index
-                .partition_query_params(&query, &query.key, query.dist_q_c);
-            let refine_factor = query.refine_factor.unwrap_or(1) as usize;
-            let k = query.k * refine_factor;
-            let rotated_partition_centroid =
-                rotated_partition_centroid_slice(rq_search_cache.as_deref(), partition_id);
-            let residual = Self::query_context_for_scratch(
-                use_query_residual,
-                use_residual_scratch,
-                partition_id,
-                partition_centroid.as_ref(),
-                rotated_partition_centroid,
-                raw_query_context.as_deref(),
-            )?;
-            let batch = scratch_pool.with_scratch(|scratch| {
-                part_entry.index.search_with_scratch(
-                    query.key,
-                    k,
-                    param,
-                    &part_entry.storage,
-                    pre_filter,
-                    &local_metrics,
-                    residual,
-                    scratch,
-                )
-            })?;
-            drop(search_timer);
-            Result::Ok((batch, local_metrics))
-        })
-        .await?;
-
-        local_metrics.dump_into(metrics);
-
-        Ok(batch)
+            pre_filter,
+            metrics,
+            self.load_query_partition(partition_id, metrics),
+        )
+        .await
     }
 
     async fn prepare_partition_rows(
@@ -4336,7 +4267,259 @@ pub type IvfHnswSqIndex = IVFIndex<HNSW, ScalarQuantizer>;
 pub type IvfHnswPqIndex = IVFIndex<HNSW, ProductQuantizer>;
 
 // Only the concrete RQ and SQ dispatch above instantiates these methods.
+#[async_trait]
+pub(crate) trait SharedQuantizedPartition: Send + Sync {
+    /// Score one query against this partition. Only unbounded IVF_RQ passes
+    /// a Fast discovery budget. Every other case uses native flat top-k.
+    async fn search(&self, query: &Query) -> Result<RecordBatch>;
+}
+
+pub(crate) async fn load_shared_quantized_partition<'a>(
+    index: &'a dyn VectorIndex,
+    partition_id: usize,
+    pre_filter: Arc<dyn PreFilter>,
+    metrics: &'a dyn MetricsCollector,
+    candidate_limit: Option<usize>,
+) -> Result<Box<dyn SharedQuantizedPartition + 'a>> {
+    if let Some(index) = index.as_any().downcast_ref::<RabitIndex>() {
+        return index
+            .load_quantized_batch_partition(partition_id, pre_filter, metrics, candidate_limit)
+            .await;
+    }
+    if let Some(index) = index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, ScalarQuantizer>>()
+    {
+        return index
+            .load_quantized_batch_partition(partition_id, pre_filter, metrics, None)
+            .await;
+    }
+    Err(Error::internal(format!(
+        "shared quantized refinement requires flat IVF_RQ or IVF_SQ, got {}",
+        index.index_type()
+    )))
+}
+
+/// Predict whether the shared quantized loader must fetch partition data.
+pub(crate) async fn quantized_partition_cache_miss(
+    index: &dyn VectorIndex,
+    partition: usize,
+    is_reranking: bool,
+) -> bool {
+    async fn cache_miss<Q: Quantization + 'static>(
+        index: &IVFIndex<FlatIndex, Q>,
+        partition: usize,
+        is_reranking: bool,
+    ) -> bool {
+        // Fast-to-Accurate reranking uses load_partition, even for an index
+        // whose native partition search uses separate sign and exact planes.
+        if !is_reranking && index.uses_rabit_plane_cache() {
+            for plane in [0, 1] {
+                if index
+                    .raw_cache
+                    .peek_tier_with_key(&index.storage.plane_key(partition, plane))
+                    .await
+                    == CacheTier::Absent
+                {
+                    return true;
+                }
+            }
+            false
+        } else if index.caches_partition_codes() {
+            index
+                .raw_cache
+                .peek_tier_with_key(&PartitionCodesKey { partition })
+                .await
+                == CacheTier::Absent
+        } else {
+            index
+                .index_cache
+                .peek_tier_with_key(&IVFPartitionKey::<FlatIndex, Q>::new(partition))
+                .await
+                == CacheTier::Absent
+        }
+    }
+
+    if let Some(index) = index.as_any().downcast_ref::<RabitIndex>() {
+        cache_miss(index, partition, is_reranking).await
+    } else if let Some(index) = index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, ScalarQuantizer>>()
+    {
+        cache_miss(index, partition, false).await
+    } else {
+        false
+    }
+}
+
+struct QuantizedBatchPartition<'a, Q: Quantization + 'static> {
+    index: &'a IVFIndex<FlatIndex, Q>,
+    partition_id: usize,
+    entry: Arc<PartitionEntry<FlatIndex, Q>>,
+    pre_filter: Arc<dyn PreFilter>,
+    metrics: &'a dyn MetricsCollector,
+    candidate_limit: Option<usize>,
+}
+
+#[async_trait]
+impl<Q: Quantization + 'static> SharedQuantizedPartition for QuantizedBatchPartition<'_, Q> {
+    async fn search(&self, query: &Query) -> Result<RecordBatch> {
+        let Some(candidate_limit) = self.candidate_limit else {
+            return self
+                .index
+                .search_loaded_partition(
+                    self.partition_id,
+                    query,
+                    self.pre_filter.clone(),
+                    self.metrics,
+                    std::future::ready(Ok(self.entry.clone())),
+                )
+                .await;
+        };
+        let mut coarse_query = query.clone();
+        coarse_query.approx_mode = ApproxMode::Fast;
+        let candidates = self
+            .index
+            .search_loaded_partition_with_candidates(
+                self.partition_id,
+                &coarse_query,
+                self.pre_filter.clone(),
+                self.metrics,
+                candidate_limit,
+                std::future::ready(Ok(self.entry.clone())),
+            )
+            .await?;
+        let offsets = candidates
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.offset_in_partition)
+            .collect::<Vec<_>>();
+        // Discovery already loaded the complete codes. Rescoring addresses
+        // that same storage by this query's physical offsets.
+        self.index
+            .score_loaded_partition_candidates(
+                self.partition_id,
+                query,
+                &offsets,
+                self.metrics,
+                std::future::ready(Ok(self.entry.clone())),
+            )
+            .await
+    }
+}
+
+impl<Q: Quantization + 'static> IVFIndex<FlatIndex, Q> {
+    async fn load_quantized_batch_partition<'a>(
+        &'a self,
+        partition_id: usize,
+        pre_filter: Arc<dyn PreFilter>,
+        metrics: &'a dyn MetricsCollector,
+        candidate_limit: Option<usize>,
+    ) -> Result<Box<dyn SharedQuantizedPartition + 'a>> {
+        let entry = if candidate_limit.is_some() {
+            self.load_partition(partition_id, true, metrics).await?
+        } else {
+            self.load_query_partition(partition_id, metrics).await?
+        };
+        Ok(Box::new(QuantizedBatchPartition {
+            index: self,
+            partition_id,
+            entry,
+            pre_filter,
+            metrics,
+            candidate_limit,
+        }))
+    }
+}
+
 impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
+    async fn search_loaded_partition(
+        &self,
+        partition_id: usize,
+        query: &Query,
+        pre_filter: Arc<dyn PreFilter>,
+        metrics: &dyn MetricsCollector,
+        load: impl Future<Output = Result<Arc<PartitionEntry<S, Q>>>>,
+    ) -> Result<RecordBatch> {
+        let (part_entry, pre_filter) = {
+            // Match split preparation without counting CPU queueing or search.
+            let _prepare_timer = IndexTimer::new(metrics, IndexTiming::PartitionPrepare);
+            let part_entry = load.await?;
+            {
+                let _wait_timer = IndexTimer::new(metrics, IndexTiming::PrefilterWait);
+                pre_filter.wait_for_ready().await?;
+            }
+            let pre_filter = Self::prefilter_for_partition(
+                &self.index_cache,
+                partition_id,
+                &part_entry,
+                pre_filter,
+            )
+            .await?;
+            (part_entry, pre_filter)
+        };
+        if pre_filter.selects_nothing() {
+            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
+        }
+
+        let partition_centroid = self.ivf.centroid(partition_id);
+        let rq_search_cache = self.rq_search_cache.clone();
+        let raw_query_context = self.prepare_rq_raw_query_context(&query.key)?;
+        let query = Self::preprocess_partition_query(
+            self.use_query_residual,
+            self.use_residual_scratch,
+            partition_id,
+            partition_centroid.as_ref(),
+            query,
+        )?;
+        let scratch_pool = self.scratch_pool.clone();
+        let use_query_residual = self.use_query_residual;
+        let use_residual_scratch = self.use_residual_scratch;
+        let queued = Instant::now();
+        let reservation = partition_memory();
+        let (batch, local_metrics) = spawn_cpu(move || {
+            let _reservation = reservation;
+            let part_entry = part_entry;
+            let local_metrics = LocalMetricsCollector::default();
+            local_metrics.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
+            let search_timer = IndexTimer::new(&local_metrics, IndexTiming::Search);
+            let param = part_entry
+                .index
+                .partition_query_params(&query, &query.key, query.dist_q_c);
+            let refine_factor = query.refine_factor.unwrap_or(1) as usize;
+            let k = query.k * refine_factor;
+            let rotated_partition_centroid =
+                rotated_partition_centroid_slice(rq_search_cache.as_deref(), partition_id);
+            let residual = Self::query_context_for_scratch(
+                use_query_residual,
+                use_residual_scratch,
+                partition_id,
+                partition_centroid.as_ref(),
+                rotated_partition_centroid,
+                raw_query_context.as_deref(),
+            )?;
+            let batch = scratch_pool.with_scratch(|scratch| {
+                part_entry.index.search_with_scratch(
+                    query.key,
+                    k,
+                    param,
+                    &part_entry.storage,
+                    pre_filter,
+                    &local_metrics,
+                    residual,
+                    scratch,
+                )
+            })?;
+            drop(search_timer);
+            Result::Ok((batch, local_metrics))
+        })
+        .await?;
+
+        local_metrics.dump_into(metrics);
+
+        Ok(batch)
+    }
+
     async fn search_quantized_partition_with_candidates(
         &self,
         partition_id: usize,
@@ -4345,12 +4528,32 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
         candidate_limit: usize,
     ) -> Result<PartitionSearchResult> {
+        self.search_loaded_partition_with_candidates(
+            partition_id,
+            query,
+            pre_filter,
+            metrics,
+            candidate_limit,
+            self.load_partition(partition_id, true, metrics),
+        )
+        .await
+    }
+
+    async fn search_loaded_partition_with_candidates(
+        &self,
+        partition_id: usize,
+        query: &Query,
+        pre_filter: Arc<dyn PreFilter>,
+        metrics: &dyn MetricsCollector,
+        candidate_limit: usize,
+        load: impl Future<Output = Result<Arc<PartitionEntry<S, Q>>>>,
+    ) -> Result<PartitionSearchResult> {
         let partition_id_u32 = u32::try_from(partition_id).map_err(|_| {
             Error::invalid_input(format!(
                 "partition id {partition_id} exceeds the candidate identity limit"
             ))
         })?;
-        let part_entry = self.load_partition(partition_id, true, metrics).await?;
+        let part_entry = load.await?;
         pre_filter.wait_for_ready().await?;
 
         let partition_centroid = self.ivf.centroid(partition_id);
@@ -4418,9 +4621,27 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
         offsets_in_partition: &[u32],
         metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
+        self.score_loaded_partition_candidates(
+            partition_id,
+            query,
+            offsets_in_partition,
+            metrics,
+            self.load_partition(partition_id, true, metrics),
+        )
+        .await
+    }
+
+    async fn score_loaded_partition_candidates(
+        &self,
+        partition_id: usize,
+        query: &Query,
+        offsets_in_partition: &[u32],
+        metrics: &dyn MetricsCollector,
+        load: impl Future<Output = Result<Arc<PartitionEntry<S, Q>>>>,
+    ) -> Result<RecordBatch> {
         let mut query = query.clone();
         query.dist_q_c = self.query_centroid_distance(partition_id, &query)?;
-        let part_entry = self.load_partition(partition_id, true, metrics).await?;
+        let part_entry = load.await?;
         let partition_centroid = self.ivf.centroid(partition_id);
         let rq_search_cache = self.rq_search_cache.clone();
         let raw_query_context = self.prepare_rq_raw_query_context(&query.key)?;
