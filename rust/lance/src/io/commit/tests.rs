@@ -2341,6 +2341,336 @@ async fn test_late_manifest_keeps_external_transaction_and_original_error() {
     );
 }
 
+/// What a commit handler was told about one publication attempt.
+#[derive(Clone, Debug, PartialEq)]
+struct RecordedTransactionId {
+    transaction_uuid: String,
+    read_version: u64,
+    inline: bool,
+}
+
+/// Records the transaction identity of every attempt that reaches it through
+/// `commit_with_transaction_id`, then publishes with the rename handler.
+#[derive(Debug, Default)]
+struct TransactionIdRecordingCommitHandler {
+    attempts: Mutex<Vec<RecordedTransactionId>>,
+    /// Lose the first attempt without writing anything, so the commit path
+    /// has to publish again.
+    conflict_first_attempt: bool,
+}
+
+#[async_trait::async_trait]
+impl CommitHandler for TransactionIdRecordingCommitHandler {
+    fn is_version_not_found_definitive(&self) -> bool {
+        true
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        RenameCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+
+    async fn commit_with_transaction_id(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        let first_attempt = {
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push(RecordedTransactionId {
+                transaction_uuid: transaction_uuid.to_string(),
+                read_version,
+                inline: transaction.is_some(),
+            });
+            attempts.len() == 1
+        };
+        if first_attempt && self.conflict_first_attempt {
+            return Err(CommitError::CommitConflict);
+        }
+        RenameCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+/// A decorator that forwards both publication methods to the handler it wraps.
+#[derive(Debug)]
+struct ForwardingCommitHandler {
+    inner: Arc<dyn CommitHandler>,
+}
+
+#[async_trait::async_trait]
+impl CommitHandler for ForwardingCommitHandler {
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.inner
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+
+    async fn commit_with_transaction_id(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.inner
+            .commit_with_transaction_id(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+                transaction_uuid,
+                read_version,
+            )
+            .await
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PublicationPath {
+    Create,
+    Mainline,
+    Detached,
+}
+
+/// Transaction properties that push the transaction over the inline limit
+/// when `spill` is set.
+fn spill_padding(spill: bool) -> Option<Arc<HashMap<String, String>>> {
+    spill.then(|| {
+        Arc::new(HashMap::from([(
+            "padding".to_string(),
+            "x".repeat(MAX_INLINE_TRANSACTION_BYTES),
+        )]))
+    })
+}
+
+/// Commit one transaction through `handler` on `path` and return the
+/// dataset at the committed version.
+async fn commit_through_handler(
+    uri: &str,
+    path: PublicationPath,
+    spill: bool,
+    handler: Arc<dyn CommitHandler>,
+) -> Dataset {
+    let schema = simple_schema();
+    let transaction_properties = spill_padding(spill);
+    match path {
+        PublicationPath::Create => {
+            let params = WriteParams {
+                commit_handler: Some(handler),
+                transaction_properties,
+                ..Default::default()
+            };
+            let reader = RecordBatchIterator::new(
+                vec![Ok(simple_batch(&schema, vec![1, 2, 3]))],
+                schema.clone(),
+            );
+            Dataset::write(reader, uri, Some(params)).await.unwrap()
+        }
+        PublicationPath::Mainline | PublicationPath::Detached => {
+            let dataset = create_append_test_dataset(uri).await;
+            let transaction = InsertBuilder::new(dataset.clone())
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    transaction_properties,
+                    ..Default::default()
+                })
+                .execute_uncommitted(vec![simple_batch(&schema, vec![4, 5, 6])])
+                .await
+                .unwrap();
+            CommitBuilder::new(dataset)
+                .with_commit_handler(handler)
+                .with_detached(matches!(path, PublicationPath::Detached))
+                .execute(transaction)
+                .await
+                .unwrap()
+        }
+    }
+}
+
+/// A handler overriding `commit_with_transaction_id` learns the uuid and read
+/// version of the transaction it publishes, also when the transaction spills
+/// to its own file, and also behind a decorator that forwards the method.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_commit_handler_receives_attempted_transaction_id(
+    #[values(
+        PublicationPath::Create,
+        PublicationPath::Mainline,
+        PublicationPath::Detached
+    )]
+    path: PublicationPath,
+    #[values(false, true)] spill: bool,
+    #[values(false, true)] decorated: bool,
+) {
+    let tmp = TempStrDir::default();
+    let recorder = Arc::new(TransactionIdRecordingCommitHandler::default());
+    let handler: Arc<dyn CommitHandler> = if decorated {
+        Arc::new(ForwardingCommitHandler {
+            inner: recorder.clone(),
+        })
+    } else {
+        recorder.clone()
+    };
+
+    let committed = commit_through_handler(tmp.as_str(), path, spill, handler).await;
+
+    assert_eq!(
+        lance_table::format::is_detached_version(committed.version().version),
+        matches!(path, PublicationPath::Detached)
+    );
+    assert_eq!(committed.manifest.transaction_section.is_some(), !spill);
+    let persisted = committed.read_transaction().await.unwrap().unwrap();
+    let attempts = recorder.attempts.lock().unwrap().clone();
+    assert_eq!(
+        attempts,
+        vec![RecordedTransactionId {
+            transaction_uuid: persisted.uuid,
+            read_version: persisted.read_version,
+            inline: !spill,
+        }]
+    );
+}
+
+/// A retried publication tells the handler the transaction identity again,
+/// with the same inline decision as the first attempt.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_commit_handler_receives_transaction_id_on_retry(
+    #[values(PublicationPath::Mainline, PublicationPath::Detached)] path: PublicationPath,
+    #[values(false, true)] spill: bool,
+) {
+    let tmp = TempStrDir::default();
+    let recorder = Arc::new(TransactionIdRecordingCommitHandler {
+        conflict_first_attempt: true,
+        ..Default::default()
+    });
+
+    let committed = commit_through_handler(tmp.as_str(), path, spill, recorder.clone()).await;
+
+    assert_eq!(committed.manifest.transaction_section.is_some(), !spill);
+    let persisted = committed.read_transaction().await.unwrap().unwrap();
+    let expected = RecordedTransactionId {
+        transaction_uuid: persisted.uuid,
+        read_version: persisted.read_version,
+        inline: !spill,
+    };
+    let attempts = recorder.attempts.lock().unwrap().clone();
+    assert_eq!(attempts, vec![expected.clone(), expected]);
+}
+
+/// Records what a handler implementing only `commit` is passed.
+#[derive(Debug, Default)]
+struct InlineRecordingCommitHandler {
+    inline: Mutex<Vec<bool>>,
+}
+
+#[async_trait::async_trait]
+impl CommitHandler for InlineRecordingCommitHandler {
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.inline.lock().unwrap().push(transaction.is_some());
+        RenameCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+/// A handler that implements only `commit` keeps receiving the inline copy
+/// below the limit and `None` above it.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_commit_only_handler_receives_inline_transaction(#[values(false, true)] spill: bool) {
+    let tmp = TempStrDir::default();
+    let handler = Arc::new(InlineRecordingCommitHandler::default());
+
+    let committed = commit_through_handler(
+        tmp.as_str(),
+        PublicationPath::Mainline,
+        spill,
+        handler.clone(),
+    )
+    .await;
+
+    assert_eq!(committed.manifest.transaction_section.is_some(), !spill);
+    assert_eq!(*handler.inline.lock().unwrap(), vec![!spill]);
+}
+
 /// When the commit errors AND verification itself is unavailable, the
 /// commit status is unknown: surface `CommitStatusUnknown` and delete
 /// nothing.

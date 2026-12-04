@@ -331,6 +331,10 @@ pub const MAX_INLINE_TRANSACTION_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_INLINE_TRANSACTION_BYTES: usize = 64 * 1024;
 
 /// Commit a manifest file and create a copy at the latest manifest path.
+///
+/// The commit handler is called through [`CommitHandler::commit`], so it is
+/// not told which transaction is published. Lance's own commit paths call
+/// [`CommitHandler::commit_with_transaction_id`] instead.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_manifest_file(
     object_store: &ObjectStore,
@@ -341,6 +345,70 @@ pub async fn write_manifest_file(
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
+    may_change_schema: bool,
+    hooks: CommitHooks<'_>,
+) -> std::result::Result<ManifestLocation, CommitError> {
+    publish_manifest(
+        object_store,
+        commit_handler,
+        base_path,
+        manifest,
+        indices,
+        config,
+        naming_scheme,
+        transaction,
+        None,
+        may_change_schema,
+        hooks,
+    )
+    .await
+}
+
+/// [`write_manifest_file`] for a publication attempt of `attempted`, whose
+/// uuid and read version reach the handler through
+/// [`CommitHandler::commit_with_transaction_id`] whether or not `transaction`
+/// carries an inline copy.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_manifest_file_for_transaction(
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    manifest: &mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    config: &ManifestBuildConfig,
+    naming_scheme: ManifestNamingScheme,
+    transaction: Option<lance_table::format::Transaction>,
+    attempted: &Transaction,
+    may_change_schema: bool,
+    hooks: CommitHooks<'_>,
+) -> std::result::Result<ManifestLocation, CommitError> {
+    publish_manifest(
+        object_store,
+        commit_handler,
+        base_path,
+        manifest,
+        indices,
+        config,
+        naming_scheme,
+        transaction,
+        Some(attempted),
+        may_change_schema,
+        hooks,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_manifest(
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    manifest: &mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    config: &ManifestBuildConfig,
+    naming_scheme: ManifestNamingScheme,
+    transaction: Option<lance_table::format::Transaction>,
+    attempted: Option<&Transaction>,
     may_change_schema: bool,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
@@ -445,15 +513,34 @@ pub async fn write_manifest_file(
 
     manifest.update_max_fragment_id();
 
-    commit_handler
-        .commit(
-            manifest,
-            indices,
-            base_path,
-            object_store,
-            write_manifest_file_to_path,
-            naming_scheme,
-            transaction,
-        )
-        .await
+    match attempted {
+        Some(attempted) => {
+            commit_handler
+                .commit_with_transaction_id(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    write_manifest_file_to_path,
+                    naming_scheme,
+                    transaction,
+                    &attempted.uuid,
+                    attempted.read_version,
+                )
+                .await
+        }
+        None => {
+            commit_handler
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    write_manifest_file_to_path,
+                    naming_scheme,
+                    transaction,
+                )
+                .await
+        }
+    }
 }

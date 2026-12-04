@@ -22,7 +22,7 @@ use super::CommitHooks;
 use super::migration::fix_schema;
 use super::publish::{
     CommitOutcome, cleanup_spilled_clone_files, cleanup_transaction_file, verify_commit_outcome,
-    write_manifest_file, write_transaction_file,
+    write_manifest_file_for_transaction, write_transaction_file,
 };
 
 /// Give a new table its field IDs. `inherited` IDs are an existing table's,
@@ -252,7 +252,7 @@ pub async fn commit_new_dataset(
         fix_schema(&mut manifest)?;
     }
 
-    let result = write_manifest_file(
+    let result = write_manifest_file_for_transaction(
         object_store,
         commit_handler.as_ref(),
         base_path,
@@ -265,6 +265,7 @@ pub async fn commit_new_dataset(
         &build_config,
         manifest_naming_scheme,
         inline_transaction.then(|| pb_transaction.into()),
+        transaction,
         may_change_schema,
         hooks,
     )

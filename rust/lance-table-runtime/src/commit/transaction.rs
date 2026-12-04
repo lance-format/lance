@@ -35,8 +35,8 @@ use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{index_usability, load_attempt_indices, validate_new_segments};
 use super::migration::{check_fragment_ids, fix_schema, migrate_indices, migrate_manifest};
 use super::publish::{
-    CommitOutcome, cleanup_transaction_file, verify_commit_outcome, write_manifest_file,
-    write_transaction_file,
+    CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
+    write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
 use super::transactions::{TransactionReadSource, load_and_sort_new_transactions_with_location};
@@ -1052,7 +1052,7 @@ async fn commit_transaction_inner(
         original_dataset.view().ensure_branch_exists().await?;
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
-        let result = write_manifest_file(
+        let result = write_manifest_file_for_transaction(
             object_store,
             commit_handler,
             &dataset.state.base,
@@ -1065,6 +1065,7 @@ async fn commit_transaction_inner(
             &attempt_build_config,
             manifest_naming_scheme,
             inline_transaction.then(|| pb_transaction.into()),
+            &attempt_transaction,
             may_change_schema,
             hooks,
         )
