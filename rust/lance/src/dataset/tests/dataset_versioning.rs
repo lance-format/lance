@@ -17,8 +17,8 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::dataset::{
-    AutoCleanupParams, MergeInsertBuilder, NewColumnTransform, TransactionReadSource,
-    UpdateBuilder, WhenNotMatched,
+    AutoCleanupParams, DatasetRuntimeConfig, MergeInsertBuilder, NewColumnTransform,
+    TransactionReadSource, UpdateBuilder, WhenNotMatched,
 };
 use crate::datatypes::Schema;
 use crate::io::commit::load_and_sort_new_transactions;
@@ -31,6 +31,7 @@ use arrow_array::RecordBatch;
 use arrow_array::RecordBatchReader;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
+use arrow_array::{Int8DictionaryArray, StringArray};
 use arrow_array::{RecordBatchIterator, UInt32Array, types::Int32Type};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::utils::tempfile::{TempDir, TempStdDir, TempStrDir};
@@ -58,6 +59,7 @@ use object_store::{
     ObjectStore as OSObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, path::Path,
 };
+use prost::Message;
 use rstest::rstest;
 use std::cmp::Ordering;
 use url::Url;
@@ -2106,6 +2108,770 @@ async fn test_deleted_branch_rejects_stale_writes(
     } else {
         assert!(root.list_branches().await.unwrap().is_empty());
     }
+}
+
+#[rstest]
+#[case::root("table")]
+#[case::root_under_tree("tree/table")]
+#[tokio::test]
+async fn test_cold_open_branch_tag(#[case] suffix: &str) {
+    let dir = TempStrDir::default();
+    let uri = format!("{dir}/{suffix}");
+    let mut root = Dataset::write(id_rows(0, 2), uri.as_str(), None)
+        .await
+        .unwrap();
+    let mut branch = root.create_branch("team/dev", 1, None).await.unwrap();
+    branch.append(id_rows(10, 1), None).await.unwrap();
+    branch.tags().create("snapshot", 2).await.unwrap();
+    branch.append(id_rows(20, 1), None).await.unwrap();
+
+    let mut future = root.manifest().clone();
+    future.version += 1;
+    future.reader_feature_flags |= lance_table::feature_flags::FLAG_UNKNOWN;
+    let path = root
+        .manifest_location()
+        .naming_scheme
+        .manifest_path(&root.table_state.base, future.version);
+    lance_table::io::commit::write_manifest_file_to_path(
+        &root.table_state.object_store,
+        &mut future,
+        None,
+        &path,
+        None,
+    )
+    .await
+    .unwrap();
+    let error = Dataset::open(root.uri()).await.unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    let exact = DatasetBuilder::from_uri(branch.uri())
+        .with_version(2)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(exact.count_rows(None).await.unwrap(), 3);
+
+    let snapshot = DatasetBuilder::from_uri(root.uri())
+        .with_tag("snapshot")
+        .load()
+        .await
+        .expect("tagged snapshot");
+    assert_eq!(snapshot.manifest().branch.as_deref(), Some("team/dev"));
+    assert_eq!(snapshot.version().version, 2);
+    assert_eq!(snapshot.count_rows(None).await.unwrap(), 3);
+
+    // A branch-local tag object is not authoritative, even when its name matches.
+    let mut shadow = root.tags().get("snapshot").await.unwrap();
+    shadow.version = 3;
+    branch
+        .table_state
+        .object_store
+        .put(
+            &tag_path(&branch.table_state.base, "snapshot"),
+            &serde_json::to_vec(&shadow).unwrap(),
+        )
+        .await
+        .unwrap();
+    let from_branch = DatasetBuilder::from_uri(branch.uri())
+        .with_tag("snapshot")
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(from_branch.version().version, 2);
+    assert_eq!(from_branch.count_rows(None).await.unwrap(), 3);
+
+    shadow.branch = None;
+    shadow.version = 999;
+    branch
+        .table_state
+        .object_store
+        .put(
+            &tag_path(&branch.table_state.base, "snapshot"),
+            &serde_json::to_vec(&shadow).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        DatasetBuilder::from_uri(branch.uri())
+            .with_tag("snapshot")
+            .load()
+            .await
+            .unwrap()
+            .version_id(),
+        2
+    );
+
+    let target = exact.manifest_location().path.clone();
+    let mut unreadable = exact.manifest().clone();
+    unreadable.reader_feature_flags |= lance_table::feature_flags::FLAG_UNKNOWN;
+    lance_table::io::commit::write_manifest_file_to_path(
+        &branch.table_state.object_store,
+        &mut unreadable,
+        None,
+        &target,
+        None,
+    )
+    .await
+    .unwrap();
+    let error = DatasetBuilder::from_uri(root.uri())
+        .with_tag("snapshot")
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(error.to_string().contains("Flags:"), "{error}");
+
+    let mut wrong = branch.manifest().clone();
+    lance_table::io::commit::write_manifest_file_to_path(
+        &branch.table_state.object_store,
+        &mut wrong,
+        None,
+        &target,
+        None,
+    )
+    .await
+    .unwrap();
+    let error = DatasetBuilder::from_uri(root.uri())
+        .with_tag("snapshot")
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+    assert!(error.to_string().contains("team/dev@2"), "{error}");
+    branch
+        .table_state
+        .object_store
+        .delete(&target)
+        .await
+        .unwrap();
+    let error = DatasetBuilder::from_uri(root.uri())
+        .with_tag("snapshot")
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::DatasetNotFound { .. }), "{error}");
+}
+
+#[derive(Debug)]
+struct BranchTagReadPolicy(Arc<Mutex<ProxyObjectStorePolicy>>);
+
+impl lance_io::object_store::WrappingObjectStore for BranchTagReadPolicy {
+    fn wrap(&self, _: &str, original: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
+        Arc::new(ProxyObjectStore::new(original, self.0.clone()))
+    }
+
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        Some(original)
+    }
+}
+
+#[rstest]
+#[case::cold(false, true)]
+#[case::warm(true, true)]
+#[case::cold_without_etag(false, false)]
+#[case::warm_without_etag(true, false)]
+#[tokio::test]
+async fn test_tag_checkout_branch_replacement(#[case] warm: bool, #[case] has_etag: bool) {
+    let dir = TempDir::default();
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{}", dir.path_str());
+    let mut root = Dataset::write(id_rows(0, 1), uri.as_str(), None)
+        .await
+        .unwrap();
+    let mut original = root.create_branch("dev", 1, None).await.unwrap();
+    original.append(id_rows(10, 1), None).await.unwrap();
+    original.tags().create("pin", 2).await.unwrap();
+
+    let change = Arc::new(AtomicBool::new(false));
+    let branch_ref = branch_contents_path(&root.table_state.base, "dev");
+    let mut policy = ProxyObjectStorePolicy::new();
+    if !has_etag {
+        policy.set_obj_meta_policy(
+            "no_etag",
+            Arc::new(|_, mut meta| {
+                meta.e_tag = None;
+                Ok(meta)
+            }),
+        );
+    }
+    let pending = change.clone();
+    let peer = root.clone();
+    policy.set_before_policy(
+        "replace_branch",
+        Arc::new(move |method, path| {
+            if method == "get_opts"
+                && path == &branch_ref
+                && pending.swap(false, AtomicOrdering::SeqCst)
+            {
+                let mut peer = peer.clone();
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            peer.tags().update("pin", 1).await.unwrap();
+                            peer.delete_branch("dev").await.unwrap();
+                            let mut branch = peer.create_branch("dev", 1, None).await.unwrap();
+                            branch.append(id_rows(20, 3), None).await.unwrap();
+                        });
+                })
+                .join()
+                .unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let options = ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
+        ..Default::default()
+    };
+    let reader = DatasetBuilder::from_uri(&uri)
+        .with_session(Arc::default())
+        .with_store_params(options);
+    let attachment = reader.clone().load().await.unwrap();
+    let read_tag = || async {
+        if warm {
+            attachment.checkout_version("pin").await
+        } else {
+            reader.clone().with_tag("pin").load().await
+        }
+    };
+    let old = read_tag().await.unwrap();
+    assert_eq!(old.count_rows(None).await.unwrap(), 2);
+    let old_transaction = attachment
+        .checkout_version(("dev", 2))
+        .await
+        .unwrap()
+        .read_transaction()
+        .await
+        .unwrap()
+        .unwrap();
+
+    change.store(true, AtomicOrdering::SeqCst);
+    match read_tag().await {
+        Ok(table) => {
+            let count = table.count_rows(None).await.unwrap();
+            assert!([1, 2].contains(&count), "pin never selected {count} rows");
+        }
+        Err(Error::RefConflict { message }) => {
+            assert!(
+                message.contains("tag pin changed during checkout"),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("unexpected checkout error: {other}"),
+    }
+    assert!(!change.load(AtomicOrdering::SeqCst));
+    assert_eq!(read_tag().await.unwrap().count_rows(None).await.unwrap(), 1);
+    root.tags().update("pin", ("dev", 2)).await.unwrap();
+    let selected = read_tag().await.unwrap();
+    let count = selected.count_rows(None).await.unwrap();
+    assert_eq!(count, 4, "new pin never selected the previous generation");
+    let actual = selected.read_transaction().await.unwrap().unwrap().uuid;
+    let committed = selected
+        .read_version_transaction(2)
+        .await
+        .unwrap()
+        .transaction
+        .unwrap()
+        .uuid;
+    assert_ne!(old_transaction.uuid, committed);
+    assert_eq!(actual, committed);
+    let old_rebound = old
+        .reconfigure(DatasetRuntimeConfig {
+            session: Some(Arc::default()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        old_rebound.read_transaction().await.unwrap().unwrap().uuid,
+        old_transaction.uuid
+    );
+    assert_eq!(
+        old.read_transaction().await.unwrap().unwrap().uuid,
+        old_transaction.uuid,
+        "the retained tag handle must read its original transaction"
+    );
+    let rebound = selected
+        .reconfigure(DatasetRuntimeConfig {
+            session: Some(attachment.session.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rebound.read_transaction().await.unwrap().unwrap().uuid,
+        committed
+    );
+}
+
+#[rstest]
+#[case::conditional(true, 2048, false)]
+#[case::tokenless_tail(false, 65536, false)]
+#[case::tokenless_dictionary_outside_tail(false, 128, false)]
+#[case::tokenless_spill_cap(false, 128, true)]
+#[tokio::test]
+async fn test_tag_checkout_branch_replacement_dictionary(
+    #[case] etag: bool,
+    #[case] block_size: usize,
+    #[case] limit_spill: bool,
+) {
+    let dir = TempDir::default();
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{}", dir.path_str());
+    let column: Int8DictionaryArray = std::iter::once(Some("before")).collect();
+    let batch =
+        RecordBatch::try_from_iter([("word", Arc::new(column) as arrow_array::ArrayRef)]).unwrap();
+    let mut root = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let dev = root.create_branch("dev", 1, None).await.unwrap();
+    dev.tags().create("pin", 1).await.unwrap();
+    let path = dev.manifest_location().path.clone();
+    let replacement = dev.table_state.base.clone().join("replacement.manifest");
+    let mut manifest = dev.manifest().clone();
+    manifest
+        .schema
+        .metadata
+        .insert("publication".into(), "after!".into());
+    manifest.schema.fields[0]
+        .dictionary
+        .as_mut()
+        .unwrap()
+        .values = Some(Arc::new(StringArray::from(vec!["after!"])));
+    lance_table::io::commit::write_manifest_file_to_path(
+        &dev.table_state.object_store,
+        &mut manifest,
+        None,
+        &replacement,
+        None,
+    )
+    .await
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut policy = ProxyObjectStorePolicy::new();
+    let target_path = path.clone();
+    let observed = reads.clone();
+    policy.set_obj_meta_policy(
+        "manifest_head",
+        Arc::new(move |method, mut meta| {
+            if method == "head" && meta.location == target_path {
+                observed.store(0, AtomicOrdering::SeqCst);
+                if !etag {
+                    meta.e_tag = None;
+                }
+            }
+            Ok(meta)
+        }),
+    );
+    policy.set_before_policy(
+        "replace_between_reads",
+        Arc::new(move |method, target| {
+            if !limit_spill
+                && method == "get_opts"
+                && target == &path
+                && reads.fetch_add(1, AtomicOrdering::SeqCst) == 1
+                && std::path::Path::new(&to_local_path(&replacement)).exists()
+            {
+                std::fs::rename(to_local_path(&replacement), to_local_path(&path))?;
+            }
+            Ok(())
+        }),
+    );
+    let mut session = crate::session::Session::default();
+    if limit_spill {
+        session = session.with_spill_store(Arc::new(
+            lance_io::spill::LocalSpillStore::with_cap(1).unwrap(),
+        ));
+    }
+    let opened = DatasetBuilder::from_uri(&uri)
+        .with_session(Arc::new(session))
+        .with_tag("pin")
+        .with_store_params(ObjectStoreParams {
+            block_size: Some(block_size),
+            object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
+            ..Default::default()
+        })
+        .load()
+        .await;
+    if limit_spill {
+        let error = opened.unwrap_err();
+        assert!(error.to_string().contains("cap"), "{error}");
+        return;
+    }
+    match opened {
+        Ok(snapshot) => {
+            let schema = snapshot.schema();
+            let expected = schema
+                .metadata
+                .get("publication")
+                .map_or("before", String::as_str);
+            let values = schema.fields[0]
+                .dictionary
+                .as_ref()
+                .unwrap()
+                .values
+                .as_ref()
+                .unwrap();
+            assert_eq!(values.as_string::<i32>().value(0), expected);
+        }
+        Err(err) => {
+            let message = err.to_string().to_lowercase();
+            assert!(
+                message.contains("changed") || message.contains("precondition"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[rstest]
+#[case::tokenless_tail(false, 32, false)]
+#[case::tokenless_stream(false, 8192, false)]
+#[case::conditional(true, 8192, false)]
+#[case::tokenless_default_writer(false, 8192, true)]
+#[tokio::test]
+async fn test_tag_checkout_branch_replacement_inline(
+    #[case] etag: bool,
+    #[case] payload_size: usize,
+    #[case] sidecar: bool,
+) {
+    let dir = TempDir::default();
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{}", dir.path_str());
+    let mut root = Dataset::write(id_rows(0, 1), uri.as_str(), None)
+        .await
+        .unwrap();
+    let params = |byte: &str| WriteParams {
+        disable_transaction_file: !sidecar,
+        transaction_properties: Some(Arc::new(HashMap::from([(
+            "payload".into(),
+            byte.repeat(payload_size),
+        )]))),
+        ..Default::default()
+    };
+    let mut dev = root.create_branch("dev", 1, None).await.unwrap();
+    dev.append(id_rows(10, 1), Some(params("a"))).await.unwrap();
+    dev.tags().create("pin", 2).await.unwrap();
+    let original_manifest = dir.std_path().join("original.manifest");
+    std::fs::copy(
+        to_local_path(&dev.manifest_location().path),
+        &original_manifest,
+    )
+    .unwrap();
+    let mut policy = ProxyObjectStorePolicy::new();
+    if !etag {
+        policy.set_obj_meta_policy(
+            "no_etag",
+            Arc::new(|_, mut meta| {
+                meta.e_tag = None;
+                Ok(meta)
+            }),
+        );
+    }
+    let policy = Arc::new(Mutex::new(policy));
+    let reader = DatasetBuilder::from_uri(&uri)
+        .with_metadata_cache_size_bytes(0)
+        .with_store_params(ObjectStoreParams {
+            block_size: Some(if payload_size > 2048 { 128 } else { 2048 }),
+            object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(policy.clone()))),
+            ..Default::default()
+        })
+        .with_tag("pin");
+    let old = reader.clone().load().await.unwrap();
+    let original = dev.read_transaction().await.unwrap().unwrap().uuid;
+    assert_eq!(old.manifest.transaction_file.is_some(), sidecar);
+    if sidecar {
+        assert!(old.manifest.index_section.is_none());
+        assert!(
+            old.manifest.transaction_section.unwrap() as u64 + 128
+                < old.manifest_location().size.unwrap()
+        );
+        let sidecar_path = |table: &Dataset| {
+            to_local_path(
+                &table
+                    .table_state
+                    .transactions_dir()
+                    .join(table.manifest().transaction_file.as_deref().unwrap()),
+            )
+        };
+        // The inline transaction remains authoritative if an external file is
+        // replaced by a different valid transaction or is removed entirely.
+        assert_ne!(
+            root.read_transaction().await.unwrap().unwrap().uuid,
+            original
+        );
+        std::fs::copy(sidecar_path(&root), sidecar_path(&dev)).unwrap();
+        assert_eq!(
+            old.read_transaction().await.unwrap().unwrap().uuid,
+            original
+        );
+        std::fs::remove_file(sidecar_path(&dev)).unwrap();
+    }
+    assert_eq!(
+        old.read_transaction().await.unwrap().unwrap().uuid,
+        original
+    );
+    root.tags().update("pin", 1).await.unwrap();
+    root.delete_branch("dev").await.unwrap();
+    let mut replacement = root.create_branch("dev", 1, None).await.unwrap();
+    replacement
+        .append(id_rows(20, 1), Some(params("b")))
+        .await
+        .unwrap();
+    root.tags().update("pin", ("dev", 2)).await.unwrap();
+    let fresh = reader.clone().load().await.unwrap();
+    let current = fresh.read_transaction().await.unwrap().unwrap().uuid;
+    assert_ne!(current, original);
+    let stale = old.read_transaction().await.unwrap_err();
+    assert!(matches!(stale, Error::RefConflict { .. }), "{stale}");
+    for version in [1, 2] {
+        let stale = old.read_version_transaction(version).await.unwrap_err();
+        assert!(matches!(stale, Error::RefNotFound { .. }), "{stale}");
+        let stale = old.read_transaction_by_version(version).await.unwrap_err();
+        assert!(matches!(stale, Error::RefNotFound { .. }), "{stale}");
+    }
+
+    // Both held and historical numeric reads follow the live registration.
+    root.tags().create("historical", ("dev", 1)).await.unwrap();
+    let historical = reader
+        .with_tag("historical")
+        .with_metadata_cache_size_bytes(1 << 20)
+        .load()
+        .await
+        .unwrap();
+    let entries = historical.session.metadata_cache_stats().await.num_entries;
+    for handle in [&fresh, &historical] {
+        let record = handle.read_version_transaction(2).await.unwrap();
+        assert_eq!(record.timestamp, replacement.manifest().timestamp());
+        assert_eq!(record.transaction.unwrap().uuid, current);
+    }
+    let path = fresh.manifest_location().path.clone();
+    let reads = Arc::new(AtomicUsize::new(0));
+    if payload_size > 2048 {
+        // Publish the original bytes again under the same registration, after
+        // the reader has obtained the replacement header but before its inline
+        // transaction fits. A previous header paired with the new UUID is invalid.
+        let counter = reads.clone();
+        let target = path.clone();
+        let previous = original_manifest.clone();
+        let mut policy = policy.lock().unwrap();
+        policy.set_obj_meta_policy(
+            "count_body_reads",
+            Arc::new(move |method, meta| {
+                if method == "head" && meta.location == target {
+                    counter.store(0, AtomicOrdering::SeqCst);
+                }
+                Ok(meta)
+            }),
+        );
+        policy.set_before_policy(
+            "republish",
+            Arc::new(move |method, target| {
+                if method == "get_opts"
+                    && target == &path
+                    && reads.fetch_add(1, AtomicOrdering::SeqCst) == 2
+                    && previous.exists()
+                {
+                    std::fs::rename(&previous, to_local_path(target))?;
+                }
+                Ok(())
+            }),
+        );
+    } else {
+        std::fs::rename(&original_manifest, to_local_path(&path)).unwrap();
+    }
+    let raced = fresh.read_version_transaction(2).await;
+    assert!(!original_manifest.exists(), "the replacement must have run");
+    match raced {
+        Ok(record) => assert_eq!(
+            (record.timestamp, record.transaction.unwrap().uuid),
+            (dev.manifest().timestamp(), original.clone())
+        ),
+        Err(error) => assert!(matches!(error, Error::RefConflict { .. }), "{error}"),
+    }
+    for handle in [&fresh, &historical] {
+        let record = handle.read_version_transaction(2).await.unwrap();
+        assert_eq!(record.timestamp, dev.manifest().timestamp());
+        assert_eq!(record.transaction.unwrap().uuid, original);
+    }
+    assert_eq!(
+        historical.session.metadata_cache_stats().await.num_entries,
+        entries
+    );
+}
+
+#[rstest]
+#[case::conditional(true, Some(2048))]
+#[case::tokenless_tail(false, Some(65536))]
+#[case::tokenless_stream(false, Some(128))]
+#[case::prefetched_transaction(false, None)]
+#[tokio::test]
+async fn test_tag_checkout_branch_replacement_index_section(
+    #[case] etag: bool,
+    #[case] block_size: Option<usize>,
+) {
+    use crate::index::DatasetIndexExt;
+    use lance_index::{IndexType, scalar::ScalarIndexParams};
+    let dir = TempDir::default();
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{}", dir.path_str());
+    let mut root = Dataset::write(id_rows(0, 2), &uri, None).await.unwrap();
+    let mut first = root.create_branch("dev", 1, None).await.unwrap();
+    let original = first
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("first".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    first.tags().create("pin", 2).await.unwrap();
+    let prefetched = if block_size.is_none() {
+        let offset = first.manifest.transaction_section.unwrap();
+        assert!(first.manifest.index_section.unwrap() < offset);
+        Some((
+            first.read_transaction().await.unwrap().unwrap().uuid,
+            first
+                .table_state
+                .transactions_dir()
+                .join(first.manifest.transaction_file.as_ref().unwrap().as_str()),
+        ))
+    } else {
+        None
+    };
+    let block_size = block_size.unwrap_or_else(|| {
+        first.manifest_location().size.unwrap() as usize
+            - first.manifest.transaction_section.unwrap()
+    });
+    let mut policy = ProxyObjectStorePolicy::new();
+    if !etag {
+        policy.set_obj_meta_policy(
+            "no_etag",
+            Arc::new(|_, mut meta| {
+                meta.e_tag = None;
+                Ok(meta)
+            }),
+        );
+    }
+    let reader = DatasetBuilder::from_uri(&uri)
+        .with_tag("pin")
+        .with_metadata_cache_size_bytes(if prefetched.is_some() { 1 << 20 } else { 0 })
+        .with_index_cache_size_bytes(0)
+        .with_store_params(ObjectStoreParams {
+            block_size: Some(block_size),
+            object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
+            ..Default::default()
+        });
+    let retained = reader.clone().load().await.unwrap();
+    assert_eq!(
+        retained.load_indices().await.unwrap()[0].uuid,
+        original.uuid
+    );
+    if prefetched.is_none() {
+        let selected = first.read_transaction().await.unwrap().unwrap().uuid;
+        let sidecar = first
+            .table_state
+            .transactions_dir()
+            .join(first.manifest.transaction_file.as_deref().unwrap());
+        first
+            .table_state
+            .object_store
+            .delete(&sidecar)
+            .await
+            .unwrap();
+        assert_eq!(
+            retained.read_transaction().await.unwrap().unwrap().uuid,
+            selected
+        );
+    }
+    root.tags().update("pin", 1).await.unwrap();
+    root.delete_branch("dev").await.unwrap();
+    let mut second = root.create_branch("dev", 1, None).await.unwrap();
+    let replacement = second
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("other".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    root.tags().update("pin", ("dev", 2)).await.unwrap();
+    assert_ne!(original.uuid, replacement.uuid);
+    assert_eq!(
+        reader.load().await.unwrap().load_indices().await.unwrap()[0].uuid,
+        replacement.uuid
+    );
+    let stale = retained.load_indices().await.unwrap_err();
+    assert!(matches!(stale, Error::RefConflict { .. }), "{stale}");
+    if let Some((uuid, old_sidecar)) = prefetched {
+        assert!(
+            !first
+                .table_state
+                .object_store
+                .exists(&old_sidecar)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            retained.read_transaction().await.unwrap().unwrap().uuid,
+            uuid
+        );
+    }
+}
+
+#[rstest]
+#[case::cold(false)]
+#[case::warm(true)]
+#[tokio::test]
+async fn test_tag_checkout_branch_replacement_after_deserialization(#[case] warm: bool) {
+    let dir = TempDir::default();
+    let mut root = Dataset::write(id_rows(0, 1), dir.path_str().as_str(), None)
+        .await
+        .unwrap();
+    let mut old = root.create_branch("dev", 1, None).await.unwrap();
+    old.append(id_rows(10, 1), None).await.unwrap();
+    let saved = lance_table::format::pb::Manifest::from(old.manifest.as_ref()).encode_to_vec();
+    root.delete_branch("dev").await.unwrap();
+    let mut new = root.create_branch("dev", 1, None).await.unwrap();
+    new.append(id_rows(20, 3), None).await.unwrap();
+    new.tags().create("pin", 2).await.unwrap();
+
+    let reader = DatasetBuilder::from_uri(new.uri())
+        .with_serialized_manifest(&saved)
+        .unwrap();
+    let selected = if warm {
+        reader
+            .load()
+            .await
+            .unwrap()
+            .checkout_version("pin")
+            .await
+            .unwrap()
+    } else {
+        reader.with_tag("pin").load().await.unwrap()
+    };
+    assert_eq!(
+        selected.count_rows(None).await.unwrap(),
+        4,
+        "pin never selected the serialized branch"
+    );
 }
 
 #[tokio::test]
@@ -5101,6 +5867,8 @@ async fn test_branch() {
 /// consumer can stop early on; the store may still have materialized every key.
 #[derive(Debug, Default)]
 struct ManifestReadProbe {
+    reject_if_match: bool,
+    interrupt_if_match: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
     listed_manifests: Arc<AtomicUsize>,
@@ -5110,6 +5878,8 @@ impl lance_io::object_store::WrappingObjectStore for ManifestReadProbe {
     fn wrap(&self, _prefix: &str, original: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
         Arc::new(ManifestReadProbeStore {
             inner: original,
+            reject_if_match: self.reject_if_match,
+            interrupt_if_match: self.interrupt_if_match.clone(),
             in_flight: self.in_flight.clone(),
             peak_in_flight: self.peak_in_flight.clone(),
             listed_manifests: self.listed_manifests.clone(),
@@ -5128,6 +5898,8 @@ impl lance_io::object_store::WrappingObjectStore for ManifestReadProbe {
 #[derive(Debug)]
 struct ManifestReadProbeStore {
     inner: Arc<dyn OSObjectStore>,
+    reject_if_match: bool,
+    interrupt_if_match: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
     listed_manifests: Arc<AtomicUsize>,
@@ -5161,6 +5933,25 @@ impl OSObjectStore for ManifestReadProbeStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         if !path.as_ref().contains("_versions/") {
             return self.inner.get_opts(path, options).await;
+        }
+        if self.reject_if_match && options.if_match.is_some() {
+            return Err(object_store::Error::NotSupported {
+                source: "conditional reads unavailable".into(),
+            });
+        }
+        if options.if_match.is_some() && self.interrupt_if_match.swap(false, AtomicOrdering::SeqCst)
+        {
+            let mut result = self.inner.get_opts(path, options).await?;
+            result.payload = object_store::GetResultPayload::Stream(
+                futures::stream::once(async {
+                    Err(object_store::Error::Generic {
+                        store: "ManifestReadProbe",
+                        source: "interrupted download".into(),
+                    })
+                })
+                .boxed(),
+            );
+            return Ok(result);
         }
         let in_flight = self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         self.peak_in_flight
@@ -5208,6 +5999,51 @@ impl OSObjectStore for ManifestReadProbeStore {
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
+}
+
+#[rstest]
+#[case::unsupported(true)]
+#[case::interrupted(false)]
+#[tokio::test]
+async fn test_tag_checkout_branch_replacement_conditional_read(#[case] unsupported: bool) {
+    let mut root = Dataset::write(id_rows(0, 1), "memory://", None)
+        .await
+        .unwrap();
+    let mut dev = root.create_branch("dev", 1, None).await.unwrap();
+    dev.append(
+        id_rows(1, 1),
+        Some(WriteParams {
+            disable_transaction_file: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dev.tags().create("pin", 2).await.unwrap();
+    assert!(
+        root.checkout_version(("dev", 2))
+            .await
+            .unwrap()
+            .manifest_location()
+            .e_tag
+            .is_some()
+    );
+    let interrupted = Arc::new(AtomicBool::new(!unsupported));
+    let probe = ManifestReadProbe {
+        reject_if_match: unsupported,
+        interrupt_if_match: interrupted.clone(),
+        ..Default::default()
+    };
+    let wrapped = root.with_object_store_wrappers(vec![
+        Arc::new(probe) as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    let pinned = wrapped.checkout_version("pin").await.unwrap();
+    assert_eq!(pinned.manifest_location().e_tag.is_none(), unsupported);
+    assert!(!interrupted.load(AtomicOrdering::SeqCst));
+    assert_eq!(
+        pinned.read_transaction().await.unwrap().unwrap().uuid,
+        dev.read_transaction().await.unwrap().unwrap().uuid
+    );
 }
 
 #[tokio::test]
