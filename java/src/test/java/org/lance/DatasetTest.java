@@ -700,6 +700,34 @@ public class DatasetTest {
   }
 
   @Test
+  void testDatasetRestoreFrom(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("dataset_restore_from").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      try (Dataset latest = testDataset.write(1, 5);
+          Dataset target = latest.checkoutVersion(1)) {
+        IllegalArgumentException negative =
+            assertThrows(IllegalArgumentException.class, () -> target.restoreFrom(-1));
+        assertTrue(negative.getMessage().contains("non-negative"));
+
+        // Another writer publishes after the caller observed version 2.
+        testDataset.write(2, 5).close();
+        RuntimeException conflict =
+            assertThrows(RuntimeException.class, () -> target.restoreFrom(2));
+        assertTrue(conflict.getMessage().contains("latest version advanced"));
+        assertEquals(1, target.version());
+        assertEquals(3, target.latestVersion());
+
+        target.restoreFrom(3);
+        assertEquals(4, target.version());
+        assertEquals(0, target.countRows());
+      }
+    }
+  }
+
+  @Test
   void testDatasetUri(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("dataset_uri").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {

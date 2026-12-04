@@ -820,6 +820,98 @@ def test_asof_checkout(tmp_path: Path):
     assert lance.dataset(base_dir, version=1, asof=pd.NaT).version == 1
 
 
+def test_asof_recent_cutoff_does_not_list_every_version(tmp_path: Path, monkeypatch):
+    base_dir = tmp_path / "test"
+    table = pa.table({"a": [1]})
+    lance.write_dataset(table, base_dir)
+    for _ in range(39):
+        lance.write_dataset(table, base_dir, mode="append")
+    cutoff = datetime.now() + timedelta(days=1)
+
+    requested = []
+    original = lance.LanceDataset.versions
+
+    def spy(self, *args, **kwargs):
+        versions = original(self, *args, **kwargs)
+        requested.append(len(versions))
+        return versions
+
+    monkeypatch.setattr(lance.LanceDataset, "versions", spy)
+
+    assert lance.dataset(base_dir, asof=cutoff).version == 40
+    assert sum(requested) <= 16
+
+    # A cutoff older than the newest page falls back to one full listing.
+    first_ts = original(lance.dataset(base_dir), limit=1)[0]["timestamp"]
+    assert (
+        lance.dataset(base_dir, asof=first_ts + timedelta(microseconds=1)).version == 1
+    )
+    with pytest.raises(ValueError, match="earlier than the first version"):
+        lance.dataset(base_dir, asof=first_ts)
+
+
+class _FakeVersions:
+    """A history whose commit timestamps are out of order, like versions()."""
+
+    def __init__(self, stamps):
+        self.stamps = stamps  # stamps[i] is the timestamp of version i + 1
+
+    def versions(self, limit=None, descending=False):
+        rows = [{"version": i + 1, "timestamp": ts} for i, ts in enumerate(self.stamps)]
+        rows.sort(key=lambda v: v["version"], reverse=descending)
+        return rows[:limit]
+
+
+@pytest.mark.parametrize("aware", [False, True], ids=["naive", "aware"])
+def test_asof_latest_version_before_matches_full_scan(aware):
+    from lance import _latest_version_before
+
+    base = datetime(2026, 1, 1)
+    # 100 versions with scrambled commit times, beyond the newest page.
+    offsets = [(i * 37) % 100 for i in range(100)]
+    stamps = [base + timedelta(minutes=m) for m in offsets]
+
+    for cutoff_minutes in (-1, 0, 1, 50, 99, 100, 1000):
+        cutoff = base + timedelta(minutes=cutoff_minutes)
+        if aware:
+            cutoff = cutoff.astimezone(timezone.utc)
+        fake = _FakeVersions(list(stamps))
+        expected = max(
+            (
+                i + 1
+                for i, ts in enumerate(stamps)
+                if (ts.astimezone() if aware else ts) < cutoff
+            ),
+            default=None,
+        )
+        assert _latest_version_before(fake, cutoff, aware) == expected
+
+
+def test_asof_cleanup_between_listings_keeps_newest_retained(
+    tmp_path: Path, monkeypatch
+):
+    table = pa.table({"x": [1]})
+    ds = lance.write_dataset(table, tmp_path)
+    for _ in range(39):
+        ds = lance.write_dataset(table, tmp_path, mode="append")
+    original = lance.LanceDataset.versions
+    cutoff = original(ds)[19]["timestamp"] + timedelta(microseconds=1)
+
+    calls = []
+
+    def versions(self, **kwargs):
+        calls.append(kwargs)
+        result = original(self, **kwargs)
+        if len(calls) == 1:
+            # Cleanup lands after the newest page was read.
+            ds.cleanup_old_versions(versions=list(range(25, 31)))
+        return result
+
+    monkeypatch.setattr(lance.LanceDataset, "versions", versions)
+    assert lance.dataset(tmp_path, asof=cutoff).version == 20
+    assert {18, 20}.issubset(v["version"] for v in original(ds))
+
+
 class _NoOffsetTzInfo(tzinfo):
     """A tzinfo without a UTC offset; Python treats such datetimes as naive."""
 
@@ -908,7 +1000,13 @@ def test_asof_aware_cutoff_in_repeated_local_hour(tmp_path: Path, monkeypatch):
                 start=1,
             )
         ]
-        monkeypatch.setattr(lance.LanceDataset, "versions", lambda self: versions)
+        monkeypatch.setattr(
+            lance.LanceDataset,
+            "versions",
+            lambda self, offset=None, limit=None, descending=False: (
+                versions[::-1] if descending else versions
+            )[offset or 0 :][:limit],
+        )
 
         cutoff = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc)
         assert lance.dataset(tmp_path, asof=cutoff).version == 2
@@ -8991,6 +9089,31 @@ def test_dataset_restore(tmp_path: Path):
     dataset.restore()
     assert dataset.version == 3
     assert dataset.count_rows() == 100
+
+
+def test_dataset_restore_from(tmp_path: Path):
+    from lance.commit import CommitConflictError
+
+    lance.write_dataset(pa.table({"a": range(100)}), tmp_path)
+    ds = lance.dataset(tmp_path)
+    ds.delete("a >= 50")
+    expected = ds.latest_version
+    target = lance.dataset(tmp_path, version=1)
+    # Another writer publishes after the caller observed `expected`.
+    ds.delete("a >= 25")
+    assert ds.latest_version == expected + 1
+
+    with pytest.raises(CommitConflictError, match="latest version advanced") as e:
+        target.restore_from(expected)
+    assert e.value.retryable is True
+    assert target.version == 1
+    assert lance.dataset(tmp_path).version == expected + 1
+
+    target.restore_from(expected_latest_version=expected + 1)
+    assert target.version == expected + 2
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == expected + 2
+    assert reopened.count_rows() == 100
 
 
 def test_mixed_mode_overwrite(tmp_path: Path):

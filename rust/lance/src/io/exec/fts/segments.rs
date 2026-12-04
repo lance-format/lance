@@ -530,6 +530,36 @@ pub(super) async fn search_prepared_segments(
     initial_score_floor: Option<f32>,
     unordered_results: bool,
 ) -> Result<Vec<ScoredDoc>> {
+    if indices.len() == 1 {
+        let index = &indices[0];
+        let mut documents = if let Some(initial_score_floor) = initial_score_floor {
+            index
+                .bm25_search_prepared_documents_with_score_floor(
+                    prepared.query.clone(),
+                    prepared.params.clone(),
+                    prepared.operator,
+                    pre_filter,
+                    metrics,
+                    initial_score_floor,
+                )
+                .await?
+        } else {
+            index
+                .bm25_search_prepared_documents(
+                    prepared.query.clone(),
+                    prepared.params.clone(),
+                    prepared.operator,
+                    pre_filter,
+                    metrics,
+                )
+                .await?
+        };
+        if let Some(limit) = prepared.params.limit {
+            documents.truncate(limit);
+        }
+        return Ok(documents);
+    }
+
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
     let searches = indices
         .iter()
@@ -608,6 +638,38 @@ pub(super) async fn search_segments(
     base_scorer: Arc<MemBM25Scorer>,
     initial_score_floor: Option<f32>,
 ) -> Result<Vec<ScoredDoc>> {
+    if indices.len() == 1 {
+        let index = &indices[0];
+        let mut documents = if let Some(initial_score_floor) = initial_score_floor {
+            index
+                .bm25_search_documents_with_score_floor(
+                    tokens,
+                    params.clone(),
+                    operator,
+                    pre_filter,
+                    metrics,
+                    Some(base_scorer.as_ref()),
+                    initial_score_floor,
+                )
+                .await?
+        } else {
+            index
+                .bm25_search_documents(
+                    tokens,
+                    params.clone(),
+                    operator,
+                    pre_filter,
+                    metrics,
+                    Some(base_scorer.as_ref()),
+                )
+                .await?
+        };
+        if let Some(limit) = params.limit {
+            documents.truncate(limit);
+        }
+        return Ok(documents);
+    }
+
     let limit = params.limit.unwrap_or(usize::MAX);
     let mut candidates = std::collections::BinaryHeap::new();
     let searches = indices

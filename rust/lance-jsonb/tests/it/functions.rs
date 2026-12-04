@@ -517,6 +517,34 @@ fn test_json_text_is_not_decoded_as_jsonb() {
 }
 
 #[test]
+fn test_check_root_header_distinguishes_jsonb_from_text() {
+    for text in [
+        r#"{"a": [1, "two", null, true, {}, []], "b": 2.5}"#,
+        r#"[0, -1, 3.25, 1e300]"#,
+        r#""s""#,
+        "true",
+        "[]",
+        "{}",
+    ] {
+        let owned: OwnedJsonb = text.parse().unwrap();
+        assert!(owned.as_raw().check_root_header().is_ok(), "{text}");
+    }
+
+    // '[' overlaps the object header range. Whitespace, quotes and digits
+    // overlap the scalar header range.
+    for text in [
+        br#"{"a": 1}"#.as_slice(),
+        b"[1, 2, 3]".as_slice(),
+        b"    null".as_slice(),
+        br#""2024-01-01""#.as_slice(),
+        b"12345678".as_slice(),
+        b"1234\n\n\n\n".as_slice(),
+    ] {
+        assert!(RawJsonb::new(text).check_root_header().is_err(), "{text:?}");
+    }
+}
+
+#[test]
 fn test_invalid_utf8_is_rejected() {
     fn with_invalid_utf8(json: &str, payload_offset: usize) -> OwnedJsonb {
         let mut data = json.parse::<OwnedJsonb>().unwrap().to_vec();

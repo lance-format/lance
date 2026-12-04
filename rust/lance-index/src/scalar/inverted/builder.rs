@@ -776,34 +776,78 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         covered: &[i32],
     ) -> Result<Vec<IndexFile>> {
+        validate_format_version_block_size(self.format_version, self.params.block_size)?;
+        let target = self.partition_write_target();
+        let posting_schema = inverted_list_schema_for_version_with_block_size(
+            self.params.with_position,
+            self.format_version,
+            self.params.block_size,
+        );
+        let can_copy = target == PartitionWriteTarget::Staged
+            || !src_store.is_same_storage_binding(dest_store);
         let mut files = Vec::new();
-        for part in self.partitions.iter() {
+        // A deletion requires a full posting builder. Finish writing each
+        // partition before loading the next so only one builder stays resident.
+        for &part_id in &self.partitions {
+            let reader = src_store.open_index_file(&doc_file_path(part_id)).await?;
+            let carried = (!covered.is_empty()).then(|| RemappedColumns {
+                reader: reader.clone(),
+                fields: covered,
+                removed: &[],
+            });
+            let mut docs = DocSet::load(reader, false, None).await?;
+            let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
+            if can_copy && docs.remap(&resolved).is_empty() {
+                let posting_src = posting_file_path(part_id);
+                let source_schema =
+                    Schema::from(src_store.open_index_file(&posting_src).await?.schema());
+                // Keep the copy path for partitions already in the segment's
+                // write format. Older distributed partitions can need a rewrite
+                // even when every document keeps its slot.
+                if source_schema == *posting_schema {
+                    drop(resolved);
+                    let token_src = token_file_path(part_id);
+                    let posting_dst = target.posting_path(part_id);
+                    let token_dst = target.token_path(part_id);
+                    let doc_dst = target.doc_path(part_id);
+                    let (posting_file, token_file, doc_file) = tokio::try_join!(
+                        src_store.copy_index_file_to(&posting_src, &posting_dst, dest_store),
+                        src_store.copy_index_file_to(&token_src, &token_dst, dest_store),
+                        InnerBuilder::write_docs_inner(
+                            part_id,
+                            docs.identity_column(),
+                            dest_store,
+                            &docs,
+                            &doc_dst,
+                            carried,
+                        ),
+                    )?;
+                    files.extend([posting_file, token_file, doc_file]);
+                    continue;
+                }
+            }
+            drop(docs);
+
             let part = InvertedPartition::load(
                 src_store.clone(),
-                *part,
+                part_id,
                 None,
                 &LanceCache::no_cache(),
                 self.token_set_format,
             )
             .await?;
             let format_version = part.remap_format(self.format_version, self.params.block_size)?;
-            let source_docs = if covered.is_empty() {
-                None
-            } else {
-                Some(src_store.open_index_file(&doc_file_path(part.id())).await?)
-            };
             let mut builder = part.into_builder_for_format(format_version).await?;
-            let removed = builder.remap_with(mapping).await?;
-            let target = self.partition_write_target();
+            let removed = builder.remap_with(resolved.as_ref().into()).await?;
+            drop(resolved);
             let schema = inverted_list_schema_for_version_with_block_size(
                 builder.with_position,
                 builder.format_version,
                 builder.block_size,
             );
-            let carried = source_docs.map(|reader| RemappedColumns {
-                reader,
+            let carried = carried.map(|columns| RemappedColumns {
                 removed: &removed,
-                fields: covered,
+                ..columns
             });
             files.extend(
                 builder
@@ -1639,7 +1683,7 @@ impl InnerBuilder {
                 schema,
             ),
             Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path),
-            Self::write_docs_inner(id, identity_column, store, docs, &doc_path, carried),
+            Self::write_docs_inner(id, identity_column, store, &docs, &doc_path, carried),
         )?;
         Ok(vec![posting_file, token_file, doc_file])
     }
@@ -1809,7 +1853,7 @@ impl InnerBuilder {
         id: u64,
         identity_column: &'static str,
         store: &dyn IndexStore,
-        docs: Arc<DocSet>,
+        docs: &DocSet,
         path: &str,
         carried: Option<RemappedColumns<'_>>,
     ) -> Result<IndexFile> {
@@ -7282,6 +7326,88 @@ mod tests {
             &initial_deleted,
             "remap should preserve deleted fragments"
         );
+    }
+
+    #[tokio::test]
+    async fn test_remap_copies_only_partitions_without_deletions() -> Result<()> {
+        let objects = Arc::new(ObjectStore::memory());
+        let source = Arc::new(NoRenameStore::new(Arc::new(LanceIndexStore::new(
+            objects.clone(),
+            Path::from("source"),
+            Arc::new(LanceCache::no_cache()),
+        ))));
+        let destination = Arc::new(LanceIndexStore::new(
+            objects,
+            Path::from("destination"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let params = InvertedIndexParams::default().block_size(256)?;
+        let format = params.resolved_format_version();
+        let block_size = params.posting_block_size();
+        let partitions: &[(u64, &[(u64, &str)])] = &[
+            (0, &[(10, "first"), (11, "second"), (12, "unchanged")]),
+            (1, &[(20, "deleted"), (21, "survivor")]),
+            (2, &[(30, "emptied")]),
+        ];
+        for &(id, rows) in partitions {
+            let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+                id,
+                false,
+                TokenSetFormat::Fst,
+                format,
+                block_size,
+            );
+            for &(row, token) in rows {
+                let doc_id = partition.docs.append(row, 1);
+                partition.tokens.get_or_add(token);
+                let mut posting = PostingListBuilder::new_with_block_size(false, block_size);
+                posting.add(doc_id, PositionRecorder::Count(1));
+                partition.posting_lists.push(posting);
+            }
+            partition.write(source.as_ref()).await?;
+        }
+        InvertedIndexBuilder::new(params)
+            .write_metadata(source.as_ref(), &[0, 1, 2])
+            .await?;
+        let index = InvertedIndex::load(source.clone(), None, &LanceCache::no_cache()).await?;
+        let mapping = RowAddrRemap::direct(
+            [
+                (10, Some(50)),
+                (11, Some(40)),
+                (20, None),
+                (21, Some(41)),
+                (30, None),
+            ]
+            .into(),
+        );
+        index.remap(&mapping, destination.as_ref()).await?;
+
+        assert_eq!(
+            source.copy_count.load(Ordering::SeqCst),
+            2,
+            "only the unchanged postings and tokens should be copied"
+        );
+        let remapped = InvertedIndex::load(destination, None, &LanceCache::no_cache()).await?;
+        for (token, expected_row) in [
+            ("first", Some(50)),
+            ("second", Some(40)),
+            ("unchanged", Some(12)),
+            ("deleted", None),
+            ("survivor", Some(41)),
+            ("emptied", None),
+        ] {
+            let rows = consolidation_search(&remapped, &[token], Operator::Or, false)
+                .await
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                expected_row.into_iter().collect::<Vec<_>>(),
+                "{token}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

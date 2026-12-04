@@ -2,12 +2,17 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use arrow_array::{RecordBatchIterator, StringArray};
 use datafusion::execution::memory_pool::UnboundedMemoryPool;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index::{
     IndexType,
-    scalar::{IndexStore, InvertedIndexParams, inverted::InvertedIndex},
+    scalar::{
+        IndexStore, InvertedIndexParams,
+        inverted::{InvertedIndex, InvertedIndexPlugin},
+    },
 };
 use lance_io::object_store::{ObjectStoreParams, uri_to_url};
 use object_store::{memory::InMemory, throttle::ThrottledStore};
@@ -16,12 +21,13 @@ use std::time::Duration;
 use crate::{dataset::WriteParams, index::DatasetIndexExt};
 
 async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
-    fixture_with_columns(rows, &["id"]).await
+    fixture_with_columns(rows, &["id"], false).await
 }
 
 async fn fixture_with_columns(
     rows: usize,
     columns: &[&str],
+    stable_row_ids: bool,
 ) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
     let uri = "s3://example-bucket/remote-covering-test";
     let backing = Arc::new(ThrottledStore::new(InMemory::new(), Default::default()));
@@ -53,6 +59,7 @@ async fn fixture_with_columns(
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
         uri,
         Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
             store_params: Some(store),
             commit_handler: Some(Arc::new(
                 lance_table::io::commit::ConditionalPutCommitHandler,
@@ -102,7 +109,7 @@ async fn fixture_with_columns(
 
 #[tokio::test]
 async fn undeclared_column_withdraws_the_whole_document_file() -> Result<()> {
-    let (mut payload, uuid, partition, _) = fixture_with_columns(12, &["id", "tag"]).await?;
+    let (mut payload, uuid, partition, _) = fixture_with_columns(12, &["id", "tag"], false).await?;
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let metrics = Arc::new(CoveringMetrics::default());
     let stage = CoveringOutput::new(&pool, &metrics);
@@ -150,6 +157,56 @@ async fn undeclared_column_withdraws_the_whole_document_file() -> Result<()> {
     assert_eq!(docs.num_rows(), 11);
     assert_eq!(docs.schema().fields.len(), 2);
     assert!(!docs.schema().metadata.contains_key("covering_field_ids"));
+    Ok(())
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn remap_preserves_covering_values_and_source_with_and_without_deletions(
+    #[values(false, true)] stable_row_ids: bool,
+) -> Result<()> {
+    let (payload, _, partition, _) = fixture_with_columns(3, &["id"], stable_row_ids).await?;
+    let segment = &payload.files.indices[0];
+    let source = LanceIndexStore::from_dataset_for_existing(&payload.dataset, segment).await?;
+    let path = format!("part_{partition}_docs.lance");
+    let original = source.open_index_file(&path).await?;
+    let snapshot = &original.schema().metadata[COVERING_SOURCE];
+    let field_ids = &original.schema().metadata["covering_field_ids"];
+    let identity = InvertedIndexPlugin::identity_column_for_version(segment.index_version as u32);
+    let index = InvertedIndex::load(Arc::new(source), None, &LanceCache::no_cache())
+        .in_domain_of_version(segment.index_version as u32)
+        .await?;
+    for delete_middle in [false, true] {
+        let dest = LanceIndexStore::from_dataset_for_new(&payload.dataset, &Uuid::new_v4())?;
+        let mapping = RowAddrRemap::direct(
+            [
+                (0, Some(2)),
+                (1, (!delete_middle).then_some(0)),
+                (2, Some(1)),
+            ]
+            .into(),
+        );
+        index
+            .remap_with_columns((&mapping).into(), &dest, &segment.covering_fields)
+            .await?;
+
+        let docs = dest.open_index_file(&path).await?;
+        assert_eq!(docs.schema().metadata.get(COVERING_SOURCE), Some(snapshot));
+        assert_eq!(
+            docs.schema().metadata.get("covering_field_ids"),
+            Some(field_ids)
+        );
+        let batch = docs.read_range(0..docs.num_rows(), None).await?;
+        let addresses = batch[identity].as_primitive::<UInt64Type>().values();
+        let values = batch["id"].as_string::<i32>();
+        let mut pairs: Vec<_> = addresses.iter().copied().zip(values.iter()).collect();
+        pairs.sort_unstable();
+        let mut expected = vec![(1, Some("winner-2")), (2, Some("winner-0"))];
+        if !delete_middle {
+            expected.insert(0, (0, Some("winner-1")));
+        }
+        assert_eq!(pairs, expected);
+    }
     Ok(())
 }
 

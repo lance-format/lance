@@ -1774,9 +1774,43 @@ pub(super) struct FetchedPostings {
 }
 
 impl FetchedPostings {
+    /// Fast O(1) byte-weight estimate for scoring-batch scheduling, avoiding
+    /// per-partition `deepsize::Context` `HashSet` allocations on warm queries.
+    pub(super) fn approx_retained_bytes(&self) -> usize {
+        self.postings
+            .iter()
+            .fold(0usize, |total, (_, _, _, posting)| {
+                let bytes = match posting {
+                    PostingList::Plain(posting) => posting.row_ids.len().saturating_mul(12),
+                    PostingList::Compressed(posting) => {
+                        let positions = match &posting.positions {
+                            Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
+                                positions.get_buffer_memory_size()
+                            }
+                            Some(CompressedPositionStorage::SharedStream(positions)) => {
+                                positions.size()
+                            }
+                            None => 0,
+                        };
+                        let impacts = posting
+                            .impacts
+                            .as_ref()
+                            .map_or(0, |impacts| impacts.entries().get_buffer_memory_size());
+                        posting
+                            .blocks
+                            .get_buffer_memory_size()
+                            .saturating_add(positions)
+                            .saturating_add(impacts)
+                    }
+                };
+                total.saturating_add(bytes)
+            })
+    }
+
     /// Approximate the cache-backed payload held until this partition is scored.
     /// Group slices can retain whole Arrow allocations. Shared position streams
     /// already track the capacity accepted by their ownership checks.
+    #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> usize {
         let mut context = lance_core::deepsize::Context::default();
         self.postings
