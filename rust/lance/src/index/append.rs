@@ -928,7 +928,32 @@ pub(super) fn select_scalar_segments_to_optimize<'a>(
     options: &OptimizeOptions,
 ) -> Option<Vec<&'a IndexMetadata>> {
     let selected = select_segments_to_merge(dataset, segments, options);
-    (!unindexed.is_empty() || selected.len() > 1).then_some(selected)
+    (!unindexed.is_empty()
+        || selected.len() > 1
+        // Rewriting one segment to itself is otherwise a no-op, but a retrain
+        // asks for exactly that, and for a row-id-domain segment that rewrite
+        // is what migrates it.
+        || options.retrain
+        || stores_legacy_row_ids_on_stable_row_id_dataset(dataset, segments))
+    .then_some(selected)
+}
+
+/// Whether these segments still store row ids on a dataset whose row ids and
+/// row addresses differ, so that rebuilding them would migrate them.
+///
+/// Full coverage is the steady state of such an index: a table indexed once
+/// before its type moved to the row-address domain, then left alone. Nothing
+/// about it is stale except the domain, so every "nothing new to index, one
+/// segment, nothing to do" shortcut would otherwise skip it forever -- leaving
+/// it out of deferred compaction and, for FTS, on a deprecated read path.
+pub(super) fn stores_legacy_row_ids_on_stable_row_id_dataset(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+) -> bool {
+    dataset.manifest.uses_stable_row_ids()
+        && segments
+            .iter()
+            .any(|segment| !segment.results_are_row_addrs())
 }
 
 /// Whether a scalar index can merge multiple segments without rescanning their data.
@@ -1243,6 +1268,7 @@ async fn merge_scalar_indices<'a>(
     // Otherwise (e.g. ≥2 selected segments of a type without an N:1 merge
     // primitive) the index is rebuilt from scratch over `frag_bitmap`.
     let can_merge_segments = !effective_old_frags.is_empty()
+        && !options.retrain
         && !update_criteria.requires_old_data
         && !ngram_requires_rebuild
         && !legacy_domain_mismatch
@@ -5346,6 +5372,88 @@ mod tests {
         for id in ["song-63", "song-99", "song-127"] {
             assert_eq!(query_id_count(&dataset, id).await, 1, "missing row {id}");
         }
+    }
+
+    /// A row-id-domain segment that already covers every fragment is the
+    /// steady state of a table indexed once before the row-address migration
+    /// and never appended to since. Nothing about it is stale except the
+    /// domain, so the "no new data, one segment, nothing to do" shortcut used
+    /// to return before the rebuild that would migrate it -- leaving the index
+    /// on the deprecated read path for good, with `retrain` silently doing
+    /// nothing. Both a plain optimize and an explicit retrain must move it.
+    #[rstest::rstest]
+    #[case::plain(false)]
+    #[case::retrain(true)]
+    #[tokio::test]
+    async fn test_optimize_migrates_a_fully_covering_legacy_fts_segment(#[case] retrain: bool) {
+        let test_dir = TempStrDir::default();
+        let test_uri = test_dir.as_str();
+        let ids = Int32Array::from_iter_values(0..8);
+        let bodies = StringArray::from_iter_values((0..8).map(|i| format!("common song{i}")));
+        let initial = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("body", DataType::Utf8, false),
+            ])),
+            vec![Arc::new(ids), Arc::new(bodies)],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(initial.clone())], initial.schema()),
+            test_uri,
+            Some(WriteParams {
+                max_rows_per_file: 8,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = InvertedIndexParams::default().num_workers(1);
+        let segment = crate::index::create::CreateIndexBuilder::new(
+            &mut dataset,
+            &["body"],
+            IndexType::Inverted,
+            &params,
+        )
+        .name("body_idx".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        let legacy_segment = crate::utils::test::as_legacy_row_id_fts_segment(&dataset, segment)
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("body_idx", "body", vec![legacy_segment])
+            .await
+            .unwrap();
+        assert!(
+            !dataset.load_indices_by_name("body_idx").await.unwrap()[0].results_are_row_addrs(),
+            "the fixture must start in the row-id domain"
+        );
+
+        let options = if retrain {
+            OptimizeOptions::retrain()
+        } else {
+            OptimizeOptions::default()
+        };
+        dataset.optimize_indices(&options).await.unwrap();
+
+        let committed = dataset.load_indices_by_name("body_idx").await.unwrap();
+        assert_eq!(committed.len(), 1, "expected one segment: {committed:?}");
+        assert!(
+            committed[0].results_are_row_addrs(),
+            "optimize must migrate a fully-covering row-id-domain segment"
+        );
+
+        // The migrated index must still find every row.
+        let mut scan = dataset.scan();
+        scan.full_text_search(FullTextSearchQuery::new("common".to_owned()))
+            .unwrap()
+            .project(&["id"])
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), 8, "every row must still be findable");
     }
 
     /// The same stray-legacy-segment gap for FTS, which reaches the rebuild
